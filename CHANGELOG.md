@@ -14,6 +14,8 @@
 - Chat restores the clipboard even if you close the sending tab while a picture is on its way.
 - Chat prepares large pasted pictures in the background and limits how much picture data drafts
   can keep across all tabs.
+- Chat keeps a picture send queued if Claude Code redraws its input while the picture is being
+  prepared. A failed picture job no longer disables later pastes or sends.
 
 ## 0.1.7 (2026-11-28)
 

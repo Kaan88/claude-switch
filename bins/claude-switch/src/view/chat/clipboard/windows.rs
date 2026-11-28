@@ -278,12 +278,19 @@ fn preferred_picture(
     }
 }
 
-pub(in crate::view::chat) struct PreparedPicture(Vec<(u32, PreparedBlock)>);
+pub(in crate::view::chat) struct PreparedPicture {
+    formats: Vec<(u32, PreparedBlock)>,
+    bytes: usize,
+}
 
 impl PreparedPicture {
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     #[cfg(test)]
     pub fn sample() -> Self {
-        Self(Vec::new())
+        Self { formats: Vec::new(), bytes: 0 }
     }
 }
 
@@ -293,14 +300,16 @@ pub(in crate::view::chat) fn prepare(
 ) -> Result<Task<PreparedPicture>, &'static str> {
     let source = picture.format.clone();
     Task::start(Lane::Handoff, wake, move || {
-        let mut entries = Vec::new();
+        let mut formats = Vec::new();
+        let mut bytes = source.bytes.len();
         if !matches!(source.id, DIB | DIB_V5) {
             let size = dib_size(&source.bytes).ok_or(WRITE)?;
             let block = PreparedBlock::fill(DIB_V5, size, |out| png_into_dib(&source.bytes, out)).ok_or(WRITE)?;
-            entries.push((DIB_V5, block));
+            formats.push((DIB_V5, block));
+            bytes += size;
         }
-        entries.push((source.id, PreparedBlock::copy(source.id, &source.bytes).ok_or(WRITE)?));
-        Ok(PreparedPicture(entries))
+        formats.push((source.id, PreparedBlock::copy(source.id, &source.bytes).ok_or(WRITE)?));
+        Ok(PreparedPicture { formats, bytes })
     })
 }
 
@@ -344,7 +353,7 @@ impl Lease {
         // allocation here. Back up the clipboard under the same lock used for the replacement.
         let mut marker = Entry::bytes(session.marker, &[1]).ok_or(write_failed)?;
         let mut entries = vec![Entry::bytes(session.excluded, &[0; 4]).ok_or(write_failed)?];
-        entries.extend(picture.0.into_iter().map(|(id, block)| block.into_entry(id)));
+        entries.extend(picture.formats.into_iter().map(|(id, block)| block.into_entry(id)));
         let open = Open::new(Some(&session.owner)).map_err(ShowError::Other)?;
         if self.saved.is_some() {
             if !session.owner.owns(session.marker) {

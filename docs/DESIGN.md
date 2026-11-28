@@ -2284,6 +2284,10 @@ Another bounded worker prepares the first picture for the handoff, then prepares
 one while Claude Code reads the current picture. PNGs decode into the final Windows DIB block
 with room left for its header from the start (up to 8192 pixels on either side and 96 MiB of
 decoded pixels). The UI publishes those blocks without copying the decoded image again.
+If a redraw or existing terminal text temporarily blocks the first Alt+V, the send returns to
+the normal queue without holding the clipboard. The first prepared bitmap stays cached when
+there is room in the process-wide budget; otherwise it is rebuilt when the input is ready.
+A picture job that panics fails that job, not the worker lane; a disconnected lane restarts.
 Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
 to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
 confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during

@@ -363,6 +363,27 @@ pub(super) struct Lease;
 #[cfg(not(windows))]
 pub(super) struct PreparedPicture;
 
+/// A queued send no longer holds the clipboard permit. Charge its cached native block to
+/// the draft budget so several tabs waiting for the prompt cannot keep unbounded copies.
+pub(super) struct QueuedPicture {
+    pub picture: PreparedPicture,
+    _charge: budget::Charge<'static>,
+}
+
+impl QueuedPicture {
+    pub fn keep(picture: PreparedPicture) -> Option<Self> {
+        let charge = budget::DRAFT_PICTURES.reserve(picture.bytes())?;
+        Some(Self { picture, _charge: charge })
+    }
+}
+
+#[cfg(not(windows))]
+impl PreparedPicture {
+    fn bytes(&self) -> usize {
+        0
+    }
+}
+
 #[cfg(all(not(windows), test))]
 impl PreparedPicture {
     pub fn sample() -> Self {
