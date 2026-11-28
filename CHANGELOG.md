@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Long handovers in the same tab can approve the one-time Read of their own saved file. Chat
+  also shows Claude Code’s outside-read question in auto mode as a permission card.
+
 - Automatic handover now uses the account’s compaction window for the current model, unless a
   window is set in the environment.
 

@@ -395,7 +395,8 @@ pub(super) fn permission(screen: &Screen) -> Option<Permission> {
     let mut menu = menu(screen)?;
     let above = menu.above_box(BODY_ROWS);
     let (&question, body) = above.split_last()?;
-    PERMISSION_ASKS.iter().any(|ask| question.starts_with(ask)).then_some(())?;
+    (question == crate::attention::OUTSIDE_READ_ASK || PERMISSION_ASKS.iter().any(|ask| question.starts_with(ask)))
+        .then_some(())?;
     let question = question.to_owned();
     let body = body.iter().map(|s| (*s).to_owned()).collect();
     // A long choice wraps onto the rows under it ("Yes, and always allow access to <path> from

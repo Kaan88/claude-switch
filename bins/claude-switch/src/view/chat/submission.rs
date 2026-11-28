@@ -521,6 +521,7 @@ impl AppState {
             was_working: busy_title(&tab.program_title) || screen::working(&tab.term.screen),
             was_interrupted: screen::interrupted(&tab.term.screen),
         };
+        chat.handover_read = None;
         chat.stopped = pane.model.chat.prompt.map(|p| (pane.model.chat.generation, p));
         match write(tab, b"\x1b", "Stopped") {
             Ok(()) => {
@@ -1227,6 +1228,10 @@ fn submit_enter(tab: &mut Tab, input: EnterOnly) {
         chat.refused(ENTER_ONLY, None);
         return;
     }
+    let first_read = match &input.completion {
+        Completion::Message(text) if !input.into_turn => super::in_place::FirstRead::submitted(tab, text),
+        _ => None,
+    };
     let pane = tab.pane.as_mut().unwrap();
     // Where the transcript ends now: Claude Code records the message only after this Enter.
     let floor = pane
@@ -1234,6 +1239,7 @@ fn submit_enter(tab: &mut Tab, input: EnterOnly) {
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)));
     let generation = pane.model.chat.generation;
     let chat = &mut pane.chat;
+    chat.handover_read = first_read;
     chat.note_sent();
     match input.completion {
         Completion::Message(_) => {

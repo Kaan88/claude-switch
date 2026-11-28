@@ -984,8 +984,12 @@ tab's first message the handover goes whole, pasted on the input (script `long-p
 `recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
 wait); above it the first message asks the session to read the saved file, as for a new tab, since
 a longer paste could be slow to show and the wait would end after `/clear` already ran. The
-running session has no rule for that file, which lies outside the project folder: in manual mode
-Claude Code asks first, and Chat's card answers. When the message is taken, the
+running session has no rule for that file, which lies outside the project folder. If Claude Code
+asks during the verified first turn, Switch uses Chat's permission reader to approve just that
+Read, once. It requires the full prompt and the exact absolute path (Windows slash, drive-path
+verbatim prefix and case differences aside); it never adds an allow rule or agrees to keep allowing
+outside reads. The permission keys check the same on-screen request again before Enter. A different
+or unreadable request is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
@@ -1966,7 +1970,9 @@ to the terminal: a prompt whose top rule is not on the screen (taller than the t
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a
 decline with text (how the comment field draws was never recorded, and the transcript cannot
 confirm it for a call it does not hold). The pending call's own card stays as it was where it
-applies, and the plan approval is no such prompt (its menu has no "No" choice). Two identical
+applies, and the plan approval is no such prompt (its menu has no "No" choice). Auto mode's first
+read outside the working directories is also a permission card: its question says “Allow this read
+outside the working directories?” and the one-time Yes is after both No choices. Two identical
 prompts in a row cannot be told apart: the first answer then stops after eight seconds with "the
 prompt is still open", and the card answers the second on the next click.
 

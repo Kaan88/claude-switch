@@ -193,6 +193,8 @@ pub struct Chat {
     pub(crate) awaiting_transcript: bool,
     /// A message went from Chat while awaiting; later sends wait for that transcript.
     pub(super) first_sent: bool,
+    /// The exact saved file an in-place handover just asked its new session to read.
+    handover_read: Option<in_place::FirstRead>,
     /// The tab was started with Claude Code's classic renderer (Settings).
     pub(crate) classic_renderer: bool,
     /// Settings › Chat › "Answer menus from the chat" is off: no card for the CLI's menus,
@@ -328,6 +330,7 @@ impl Chat {
     }
 
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
+        self.handover_read = None;
         self.interrupt_submission();
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).
@@ -542,6 +545,7 @@ impl Chat {
     /// The tab now follows another session of the same process: nothing staged carries over.
     /// `end` is the followed transcript's length then: only records after it count as new.
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
+        self.handover_read = None;
         self.interrupt_submission();
         self.forget_queued();
         self.first_sent = false;

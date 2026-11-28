@@ -50,10 +50,67 @@ pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
 
 /// The screen still shows this prompt, row for row: its menu, for the highlight.
 pub(super) fn still_shown(want: &Prompt, screen: &Screen) -> Option<screens::Menu> {
+    if screen.modes().alt_screen {
+        return None;
+    }
     let prompt = screens::permission(screen)?;
     let rows = screens::permission_rows(screen, &prompt)?;
     (want.whole && rows == want.rows && prompt.question == want.question && prompt.menu.texts() == want.choices)
         .then_some(prompt.menu)
+}
+
+/// Normalize only spellings that still name the same absolute Windows path. No basename,
+/// substring, `~`, relative path, traversal or directory-grant matching.
+fn windows_read_path(path: &str) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    let path = slash.strip_prefix("//?/").unwrap_or(&slash);
+    let (root, rest) = path.split_once(":/")?;
+    (root.len() == 1
+        && root.as_bytes()[0].is_ascii_alphabetic()
+        && rest.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && !rest.contains([':', '*', '?', '"', '<', '>', '|', '\u{2026}'])
+        && !rest.chars().any(char::is_control))
+    .then(|| path.to_ascii_lowercase())
+}
+
+pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<(Prompt, usize)> {
+    use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
+
+    if screen.modes().alt_screen {
+        return None;
+    }
+    let prompt = shown(screen)?;
+    if !prompt.whole {
+        return None;
+    }
+    let mut rows = prompt.rows.iter().filter(|row| !screens::is_rule(row)).map(String::as_str);
+    let title = rows.next()?;
+    let once = match (title, prompt.question.as_str()) {
+        ("Read file", "Do you want to proceed?")
+            if prompt.choices.first().is_some_and(|text| text == "Yes")
+                && prompt.choices.last().is_some_and(|text| text == "No") =>
+        {
+            0
+        }
+        (OUTSIDE_READ_TITLE, OUTSIDE_READ_ASK) if prompt.choices == OUTSIDE_READ_CHOICES => 3,
+        _ => return None,
+    };
+    let file = rows.next()?.strip_prefix("Read(")?.strip_suffix(')')?;
+    if windows_read_path(file)? != windows_read_path(saved.to_str()?)? {
+        return None;
+    }
+    // The outside-read dialog adds fixed explanatory text after the call. In particular, don't
+    // accept a second target, a symlink warning, or some other information about the actual Read.
+    let rest = screens::collapse(&rows.collect::<Vec<_>>().join(" "));
+    if !rest.is_empty()
+        && !(once == 3
+            && rest.starts_with("Auto mode and the sandbox read outside the working directories without asking. ")
+            && rest.ends_with("To undo, remove permissions.blockReadsOutsideWorkingDirectories from your user settings; file tools follow next session, sandboxed commands at once.")
+            && !rest.contains("Read("))
+    {
+        return None;
+    }
+    Some((prompt, once))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

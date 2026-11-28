@@ -1351,6 +1351,26 @@ fn ready(tab: &Tab) -> bool {
         && (pane.chat.demo || pane.chat.scripted() || tab.term.running())
 }
 
+pub(super) fn handover_read_shown(screen: &Screen, saved: &std::path::Path) -> bool {
+    prompt::handover_read(screen, saved).is_some()
+}
+
+/// The in-place handover authorizes only a one-time Read of its saved file. Use the same
+/// row-for-row subject and checked highlight/Enter as a permission card.
+pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &std::path::Path) -> bool {
+    if !ready(tab) || tab.pane.as_ref().is_none_or(|pane| pane.chat.waiting().is_some() || pane.chat.enter_only()) {
+        return false;
+    }
+    let Some((shown, target)) = prompt::handover_read(&tab.term.screen, saved) else { return false };
+    let Some(from) = prompt::still_shown(&shown, &tab.term.screen).and_then(|menu| menu.highlight()) else {
+        return false;
+    };
+    let epoch = tab.pane.as_ref().unwrap().chat.output_epoch;
+    let subject = Subject::Prompt(shown);
+    let step = Step { item: None, subject, target, then: Then::Choose, stage: Stage::Moving, due: now + STEP, epoch };
+    start(tab, now, step, from)
+}
+
 /// The rewind's card is the one shown: while it runs or offers its choices, and once it stopped
 /// only while no question, permission prompt or CLI menu needs the card (they come first).
 fn rewind_shown(card: &Card, model: &Model) -> bool {

@@ -2,6 +2,60 @@
 //! fed the prompts recorded from Claude Code 2.1.332: a subagent's (the main transcript holds no
 //! pending call then) and the two prompts of two calls made in one message.
 use super::*;
+
+#[test]
+fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
+    use screens::recorded::{PERM_READ_OUTSIDE, recorded};
+    use std::path::Path;
+    let screen = recorded(PERM_READ_OUTSIDE);
+    let saved = Path::new(r"\\?\c:/USERS/user1/AppData/Local/Temp/cs-hand/data/handover/one/h.md");
+    let (prompt, choice) = handover_read(&screen, saved).expect("the real manual-mode Read");
+    assert_eq!((choice, prompt.choices[choice].as_str()), (0, "Yes"));
+    for bad in [
+        r"h.md",
+        r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\H.md.old",
+        r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\.\h.md",
+        r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\two\h.md",
+    ] {
+        assert!(handover_read(&screen, Path::new(bad)).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() {
+    use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
+    use std::path::Path;
+
+    let make = |title: &str, call: &str, rule: bool| {
+        let mut screen = Screen::new(100, 20, 0);
+        let top = if rule { format!("{}\r\n", "─".repeat(100)) } else { String::new() };
+        let choices = OUTSIDE_READ_CHOICES
+            .iter()
+            .enumerate()
+            .map(|(i, label)| format!(" {}{}. {label}\r\n", if i == 0 { "❯ " } else { "  " }, i + 1))
+            .collect::<String>();
+        screen
+            .feed(format!("{top} {title}\r\n {call}\r\n {OUTSIDE_READ_ASK}\r\n{choices}\r\n Esc to cancel").as_bytes());
+        screen
+    };
+    let saved = Path::new("C:/data/one file.md");
+    let right = r"Read(\\?\c:\DATA\one file.md)";
+    let screen = make(OUTSIDE_READ_TITLE, right, true);
+    assert!(crate::attention::screen_permission_prompt(&screen));
+    assert!(screens::panel(&screen).is_none());
+    assert!(shown(&screen).unwrap().whole, "Chat has a full permission card");
+    assert_eq!(handover_read(&screen, saved).unwrap().1, 3);
+    for screen in [
+        make("Read outside the working directories · from an agent", right, true),
+        make(OUTSIDE_READ_TITLE, right, false),
+        make(OUTSIDE_READ_TITLE, "Read(C:/data/one  file.md)", true),
+        make(OUTSIDE_READ_TITLE, "Read(C:/data/one file.md…)", true),
+        make(OUTSIDE_READ_TITLE, "Write(C:/data/one file.md)", true),
+        make(OUTSIDE_READ_TITLE, "Read(C:/data/one file.md)\r\n Symlink target: C:/other.md", true),
+    ] {
+        assert!(handover_read(&screen, saved).is_none());
+    }
+}
 use crate::view::chat::question::screens::recorded::{
     PERM_AGENT_BASH, PERM_AGENT_BASH_DOWN, PERM_AGENT_BASH_NO, PERM_AGENT_GONE, PERM_AGENT_WRITE, PERM_TWO_AFTER,
     PERM_TWO_FIRST, PERM_TWO_SECOND, PLAN, recorded,

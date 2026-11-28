@@ -149,16 +149,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   thumbnail, each removable. Start from `view/chat/clipboard.rs` (`Picture`), `Chat::image_wait`
   (`view/chat.rs`) and how the draft holds its pictures; record a two-picture paste with
   `recorder compat` to see the markers Claude Code gives.
-- **A handover continued in the same tab stops at a permission question** (owner, 2026-11-29,
-  blocking for the automatic handover). With "Continue in: this tab", a handover too long for one
-  message is sent as "Read the handover file at …" after `/clear`, and Claude Code asks before
-  reading it (the file is outside the project). A new tab gets `--allowedTools=Read(//c/…/file.md)`
-  (`compact_open::read_rule`), but a session continued in place keeps the process it had, started
-  without that rule (`handover_in_place.rs`); and Chat showed no card for it ("Answer the permission
-  question in the terminal", Mode —), so an unattended handover waits for the owner. Options: answer
-  Yes from Switch when the question is exactly Read of the file it just saved (from the screen, as
-  Chat's cards are read); or send the text itself in place (the reason it is not: a long paste may
-  show late after `/clear`); or start every Claude tab with the handover folder allowed for Read.
+- Try a long handover continued in the same tab in manual and auto mode. Switch now approves the
+  exact saved file for that first turn only, and Chat recognizes auto mode's outside-read card.
+  Tested with the recorded manual prompt and a fixture based on the 2.1.332 auto-mode renderer.
 - **The `/rename` after a handover sometimes never goes; it must always** (owner, 2026-11-29). After
   `switch-compact` the new session's name sometimes just waits. Read from `view/chat/rename.rs`
   (`send_cli_rename`), the ways it can wait without end, to be confirmed with a recording: it runs

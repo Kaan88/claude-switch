@@ -229,6 +229,9 @@ impl AppState {
         if self.progress_chat_tabs(now, window_allows_writes) {
             cx.request_redraw_all();
         }
+        if self.handover_reads_tick(now, window_allows_writes) {
+            cx.request_redraw_all();
+        }
         if window_allows_writes && self.send_cli_rename(now) {
             cx.request_redraw_all();
         }
@@ -288,7 +291,7 @@ impl AppState {
             } else if pane.model.session_id().is_some() {
                 chat.observe(&pane.model.chat, now);
             }
-            if !chat.enabled {
+            if !chat.enabled && chat.handover_read.is_none() && chat.question_notice().is_none() {
                 continue;
             }
             let reported = chat.observe_cli(&pane.model.chat, &tab.term.screen, now);
@@ -326,11 +329,13 @@ impl AppState {
 
     pub(super) fn has_chat_work(tab: &Tab) -> bool {
         tab.pane.as_ref().is_some_and(|pane| {
-            pane.chat.enabled
-                && (pane.chat.queue.is_some()
-                    || pane.chat.waiting().is_some()
-                    || pane.chat.command_in_flight()
-                    || !pane.chat.queued.is_empty())
+            pane.chat.handover_read.is_some()
+                || pane.chat.question_notice().is_some()
+                || pane.chat.enabled
+                    && (pane.chat.queue.is_some()
+                        || pane.chat.waiting().is_some()
+                        || pane.chat.command_in_flight()
+                        || !pane.chat.queued.is_empty())
         })
     }
 
