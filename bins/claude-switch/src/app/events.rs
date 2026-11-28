@@ -449,6 +449,16 @@ impl AppState {
             cx.request_redraw_all();
             return;
         }
+        if !self.finish_chat_clipboard() {
+            self.quit = false;
+            self.error(
+                "Chat could not put your clipboard back",
+                "Close again to exit. The clipboard may still contain a staged picture or only part of its earlier contents."
+                    .into(),
+            );
+            cx.request_redraw_all();
+            return;
+        }
         cx.exit();
     }
 }

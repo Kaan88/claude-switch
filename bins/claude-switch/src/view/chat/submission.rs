@@ -142,6 +142,11 @@ pub(super) struct ImageWait {
     into_turn: bool,
 }
 
+pub(super) struct ClipboardOffer {
+    intent: Intent,
+    stamp: Stamp,
+}
+
 fn marker_text(ids: &[u32]) -> String {
     ids.iter().map(|id| format!("[Image #{id}]")).collect::<Vec<_>>().join(" ")
 }
@@ -169,6 +174,7 @@ impl Chat {
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
+        self.clear_clipboard_offer();
         // Whatever the CLI's input holds now may be the user's own.
         (self.staging.takeback, self.staging.command) = (None, None);
         // A command Chat typed on its own is no longer followed (and never cleared): the input
@@ -218,6 +224,13 @@ impl Chat {
     fn refused(&mut self, error: &'static str, retry: Option<Intent>) {
         self.error = Some(error);
         self.retry = retry;
+    }
+
+    pub(super) fn clear_clipboard_offer(&mut self) {
+        self.clipboard_offer = None;
+        if self.error == Some(clipboard::UNSAVED) {
+            self.error = None;
+        }
     }
 
     fn submitted(&mut self) {
@@ -367,10 +380,23 @@ impl AppState {
             // No readable prompt and no turn: the explicit override.
             Intent::Override
         };
-        Self::send_with_intent(tab, now, intent);
+        Self::send_with_intent(tab, now, intent, false);
     }
 
-    fn send_with_intent(tab: &mut Tab, now: Instant, intent: Intent) {
+    pub(super) fn send_without_clipboard_backup(tab: &mut Tab, now: Instant) {
+        let pane = tab.pane.as_mut().unwrap();
+        let chat = &mut pane.chat;
+        if chat.locked() || chat.error != Some(clipboard::UNSAVED) || pane.model.agent.is_some() {
+            return;
+        }
+        let Some(offer) = chat.clipboard_offer.take() else { return };
+        chat.clear_clipboard_offer();
+        if offer.stamp.matches(tab) {
+            Self::send_with_intent(tab, now, offer.intent, true);
+        }
+    }
+
+    fn send_with_intent(tab: &mut Tab, now: Instant, intent: Intent, allow_clipboard_loss: bool) {
         clear_recovery(tab, now);
         let error = blocked(tab, now, intent);
         let drafted =
@@ -402,6 +428,7 @@ impl AppState {
         if chat.waiting().is_some() || chat.enter_only() || chat.queue.is_some() && intent == Intent::Draft {
             return;
         }
+        chat.clear_clipboard_offer();
         if chat.editor.text.trim().is_empty() && chat.chips.is_empty() {
             return;
         }
@@ -471,7 +498,10 @@ impl AppState {
         let demo_text: String = chat.editor.text.chars().take(400).collect();
         if has_pictures {
             chat.queue = None;
-            let clipboard = match (!chat.demo && !chat.scripted()).then(clipboard::Lease::start).transpose() {
+            let clipboard = match (!chat.demo && !chat.scripted())
+                .then(|| clipboard::Lease::start(chat.clipboard_restore.clone()))
+                .transpose()
+            {
                 Ok(clipboard) => clipboard,
                 Err(error) => return chat.refused(error, None),
             };
@@ -484,7 +514,7 @@ impl AppState {
                 demo_text,
                 into_turn,
             };
-            stage_picture(tab, wait);
+            stage_picture(tab, wait, Some((intent, allow_clipboard_loss)));
         } else {
             finish(tab, now, &bytes, Completion::Message(demo_text), Vec::new(), into_turn);
         }
@@ -559,7 +589,7 @@ impl AppState {
                         if chat.chips.iter().filter_map(Chip::picture).nth(wait.markers.len()).is_some() {
                             wait.stamp.epoch = chat.output_epoch;
                             wait.due = now + IMAGE_TIMEOUT;
-                            stage_picture(tab, wait);
+                            stage_picture(tab, wait, None);
                         } else {
                             drop(wait.clipboard.take());
                             let text = if wait.demo_text.is_empty() { "[Picture]".into() } else { wait.demo_text };
@@ -746,7 +776,7 @@ impl AppState {
                 && (chat.demo || clean_prompt(&tab.term.screen))
             {
                 tab.pane.as_mut().unwrap().chat.queue = None;
-                Self::send_with_intent(tab, now, intent);
+                Self::send_with_intent(tab, now, intent, false);
                 return true;
             }
         }
@@ -1180,14 +1210,28 @@ pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
     Some(if payload.is_empty() { Vec::new() } else { mdshared_term::input::encode_paste(&payload, true) })
 }
 
-fn stage_picture(tab: &mut Tab, mut wait: ImageWait) {
+fn stage_picture(tab: &mut Tab, mut wait: ImageWait, initial: Option<(Intent, bool)>) {
     let pane = tab.pane.as_mut().unwrap();
     let chat = &mut pane.chat;
-    if let Some(clipboard) = &mut wait.clipboard {
+    let allow_loss = initial.is_some_and(|(_, allowed)| allowed);
+    let showing = if let Some(clipboard) = &mut wait.clipboard {
         let picture = chat.chips.iter().filter_map(Chip::picture).nth(wait.markers.len()).unwrap();
-        if let Err(error) =
-            clipboard.show(picture).and_then(|()| clipboard.unchanged().then_some(()).ok_or(IMAGE_INTERRUPTED))
-        {
+        clipboard
+            .show(picture, allow_loss)
+            .and_then(|()| clipboard.unchanged().then_some(()).ok_or(clipboard::ShowError::Other(IMAGE_INTERRUPTED)))
+    } else {
+        #[cfg(test)]
+        if chat.fail_clipboard_backup && initial.is_some() && !allow_loss {
+            return offer_clipboard_loss(chat, wait.stamp, initial);
+        }
+        Ok(())
+    };
+    match showing {
+        Ok(()) => {}
+        Err(clipboard::ShowError::Unsaved) => {
+            return offer_clipboard_loss(chat, wait.stamp, initial);
+        }
+        Err(clipboard::ShowError::Other(error)) => {
             if !wait.markers.is_empty() {
                 chat.staging.recovery = Some(Recovery::Picture(wait.stamp));
             }
@@ -1205,6 +1249,12 @@ fn stage_picture(tab: &mut Tab, mut wait: ImageWait) {
         chat.refused(error, None);
     }
     tab.pane.as_mut().unwrap().note_composer_input_into_turn(into_turn);
+}
+
+fn offer_clipboard_loss(chat: &mut Chat, stamp: Stamp, initial: Option<(Intent, bool)>) {
+    let (intent, _) = initial.expect("only the first picture can need a backup");
+    chat.clipboard_offer = Some(ClipboardOffer { intent, stamp });
+    chat.refused(clipboard::UNSAVED, None);
 }
 
 fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, images: Vec<u32>, into_turn: bool) {

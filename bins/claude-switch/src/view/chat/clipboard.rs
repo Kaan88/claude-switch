@@ -1,11 +1,51 @@
 //! Each draft picture owns a snapshot, not a reference to a changing clipboard.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::{Lease, picture};
+pub(super) use windows::{Lease, picture, restore_pending, restore_tick, shutdown};
+
+pub(super) const UNSAVED: &str = "This clipboard can’t be put back.";
+pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
+
+#[derive(Clone, Default)]
+pub(super) struct RestoreReport(Rc<Cell<bool>>);
+
+impl RestoreReport {
+    pub fn failed(&self) -> bool {
+        self.0.get()
+    }
+
+    pub fn set_failed(&self, failed: bool) {
+        self.0.set(failed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShowError {
+    Unsaved,
+    Other(&'static str),
+}
+
+fn backup<T>(saved: Option<Vec<T>>, allow_loss: bool) -> Result<Vec<T>, ShowError> {
+    match saved {
+        Some(saved) => Ok(saved),
+        None if allow_loss => Ok(Vec::new()),
+        None => Err(ShowError::Unsaved),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RestorePoll {
+    Idle,
+    Wait(Instant),
+    Done { failed: bool },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Picture {
@@ -45,6 +85,7 @@ const MAX_PICTURE_BYTES: usize = 96 * 1024 * 1024;
 pub(super) const MAX_DRAFT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const MAX_PICTURES: usize = 20;
 const PICTURE_SIZE: &str = "A pasted picture can use at most 96 MiB. Try copying a smaller picture.";
+const PNG_DIMENSIONS: &str = "A pasted PNG can be at most 8192 pixels on either side. Try copying a smaller picture.";
 pub(super) const DRAFT_SIZE: &str =
     "This draft can hold at most 256 MiB of pasted pictures. Remove a picture and try again.";
 pub(super) const DRAFT_COUNT: &str = "This draft can hold at most 20 pasted pictures. Remove a picture and try again.";
@@ -136,12 +177,42 @@ fn dib(data: &[u8]) -> Option<Dib<'_>> {
     Some(Dib { w, h, pixels, bottom_up: height > 0, alpha, bpp, stride, srgb })
 }
 
-fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let (w, h) = (
+fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    (data.get(..16)? == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").then_some(())?;
+    Some((
         u32::from_be_bytes(data.get(16..20)?.try_into().ok()?),
         u32::from_be_bytes(data.get(20..24)?.try_into().ok()?),
-    );
-    valid_dimensions(w, h).then(|| mdshared_text::decode_png_rgba(data))?
+    ))
+}
+
+fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let (w, h) = png_dimensions(data)?;
+    if !valid_dimensions(w, h) {
+        return None;
+    }
+    // The toolkit's general preview decoder caps the side at 4096. The composer can handle
+    // dual-screen pictures: enforce its own pixel budget both before and after decoding.
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let size = reader.output_buffer_size()?;
+    if size > MAX_PICTURE_BYTES {
+        return None;
+    }
+    let mut pixels = vec![0; size];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    if !valid_dimensions(frame.width, frame.height) || frame.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    pixels.truncate(frame.buffer_size());
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        png::ColorType::Grayscale => pixels.into_iter().flat_map(|g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels.as_chunks::<2>().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some((rgba, frame.width, frame.height))
 }
 
 fn png_thumbnail((pixels, w, h): (Vec<u8>, u32, u32)) -> Option<Thumbnail> {
@@ -182,7 +253,7 @@ fn smaller_png(dib: &Dib<'_>, original: usize) -> Option<Vec<u8>> {
 /// Materialize a DIB only for the handoff, without retaining it in the draft.
 fn png_as_dib(data: &[u8]) -> Option<Vec<u8>> {
     let (mut pixels, w, h) = decode_png(data)?;
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let mut header = [0; 124];
@@ -198,6 +269,7 @@ fn png_as_dib(data: &[u8]) -> Option<Vec<u8>> {
         (48, 0xff),
         (52, 0xff00_0000),
         (56, 0x7352_4742),
+        (108, 4), // LCS_GM_IMAGES
     ] {
         header[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -210,11 +282,11 @@ pub(super) struct Lease;
 
 #[cfg(not(windows))]
 impl Lease {
-    pub fn start() -> Result<Self, &'static str> {
+    pub fn start(_: RestoreReport) -> Result<Self, &'static str> {
         Err("Picture input is unavailable on this platform.")
     }
 
-    pub fn show(&mut self, _: &Picture) -> Result<(), &'static str> {
+    pub fn show(&mut self, _: &Picture, _: bool) -> Result<(), ShowError> {
         unreachable!()
     }
 
@@ -226,6 +298,21 @@ impl Lease {
 #[cfg(not(windows))]
 pub(super) fn picture() -> Result<Option<Picture>, &'static str> {
     Ok(None)
+}
+
+#[cfg(not(windows))]
+pub(super) fn restore_pending() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(super) fn restore_tick(_: Instant) -> RestorePoll {
+    RestorePoll::Idle
+}
+
+#[cfg(not(windows))]
+pub(super) fn shutdown() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -257,12 +344,30 @@ mod tests {
         assert_eq!(check_draft([MAX_DRAFT_BYTES].into_iter(), 1), Err(DRAFT_SIZE));
         assert_eq!(check_draft([1; 20].into_iter(), 1), Err(DRAFT_COUNT));
 
-        // Exercise the same encoder/decoder with a small, highly compressible DIB.
-        let pixels = vec![40; 64 * 64 * 4];
-        let src = Dib { w: 64, h: 64, pixels: &pixels, bottom_up: false, alpha: true, bpp: 4, stride: 256, srgb: true };
+        // Exercise the same encoder/decoder on pixels wider than the toolkit's preview limit.
+        // The height is small to keep this test quick; the check above covers the full byte budget.
+        let pixels = vec![40; (w * 4 * 8) as usize];
+        let src = Dib {
+            w,
+            h: 8,
+            pixels: &pixels,
+            bottom_up: false,
+            alpha: true,
+            bpp: 4,
+            stride: (w * 4) as usize,
+            srgb: true,
+        };
         let encoded = smaller_png(&src, pixels.len()).unwrap();
         let roundtrip = png_as_dib(&encoded).unwrap();
         assert_eq!(&roundtrip[124..], &pixels);
-        assert_eq!(dib(&roundtrip).unwrap().pixel(63, 63), [40; 4]);
+        assert_eq!(dib(&roundtrip).unwrap().pixel(7679, 7), [40; 4]);
+    }
+
+    #[test]
+    fn an_unrestorable_clipboard_requires_consent_but_consent_keeps_any_available_backup() {
+        assert_eq!(backup::<u8>(None, false), Err(ShowError::Unsaved));
+        assert_eq!(backup::<u8>(None, true), Ok(vec![]));
+        assert_eq!(backup(Some(vec![42]), true), Ok(vec![42]));
+        assert_eq!(backup(Some(vec![42]), false), Ok(vec![42]));
     }
 }

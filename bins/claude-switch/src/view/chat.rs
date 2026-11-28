@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::{ChatInfo, ChatPhase};
 
 use editor::ComposerEditor;
-use submission::{ImageWait, Intent, Queue};
+use submission::{ClipboardOffer, ImageWait, Intent, Queue};
 
 pub const QUIET: Duration = Duration::from_millis(750);
 const TOOL_WAIT: Duration = Duration::from_secs(4);
@@ -251,6 +251,8 @@ pub struct Chat {
     /// What the last refused Send now said, which its next success takes back.
     send_now_refused: Option<&'static str>,
     image_wait: Option<ImageWait>,
+    clipboard_offer: Option<ClipboardOffer>,
+    clipboard_restore: clipboard::RestoreReport,
     staging: submission::Staging,
     commands: commands::Picker,
     popups: popups::Popups,
@@ -284,6 +286,8 @@ pub struct Chat {
     writes: Vec<Vec<u8>>,
     #[cfg(test)]
     fail_enter_once: bool,
+    #[cfg(test)]
+    fail_clipboard_backup: bool,
     /// A test's tab: gated like a real one (not the demo), with its writes only recorded.
     #[cfg(test)]
     pub(super) scripted: bool,

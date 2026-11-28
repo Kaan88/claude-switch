@@ -384,7 +384,7 @@ fn an_uncertain_draft_is_held_and_cancel_or_send_now_stay_explicit() {
     );
 }
 
-fn image_draft(tab: &mut crate::tabs::Tab, text: &str) {
+pub(super) fn image_draft(tab: &mut crate::tabs::Tab, text: &str) {
     tab.term = crate::term::Term::empty((80, 20));
     tab.term.feed("\x1b[?2004h❯ ".as_bytes());
     let chat = &mut tab.pane.as_mut().unwrap().chat;

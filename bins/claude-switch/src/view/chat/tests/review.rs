@@ -225,3 +225,52 @@ fn clipboard_text_wins_without_consulting_the_bitmap_and_picture_can_be_requeste
     chat.remove_chip(0);
     assert_eq!(chat.chips, [two]);
 }
+
+#[test]
+fn an_unsaved_clipboard_needs_an_explicit_fresh_choice_and_never_overrides_the_gate() {
+    for permitted in [false, true] {
+        let mut app = demo();
+        let tab = app.tabs.shown_mut().unwrap();
+        let now = Instant::now();
+        image_draft(tab, "caption");
+        tab.pane.as_mut().unwrap().chat.fail_clipboard_backup = true;
+        AppState::send_without_clipboard_backup(tab, now);
+        assert!(tab.pane.as_ref().unwrap().chat.writes.is_empty(), "no consent action before an offer");
+        for _ in 0..2 {
+            AppState::chat_send(tab, now, true);
+            let chat = &tab.pane.as_ref().unwrap().chat;
+            assert_eq!(chat.error, Some(clipboard::UNSAVED));
+            assert!(chat.clipboard_offer.is_some() && chat.writes.is_empty() && !chat.locked());
+        }
+        if !permitted {
+            tab.term.feed(b"\r\nDo you want to proceed?\r\n1. Yes\r\n2. No\r\nEsc to cancel");
+        }
+        AppState::send_without_clipboard_backup(tab, now);
+        let chat = &tab.pane.as_ref().unwrap().chat;
+        assert!(chat.clipboard_offer.is_none());
+        if permitted {
+            assert_eq!(chat.writes, [b"\x1bv"]);
+        } else {
+            assert!(chat.writes.is_empty());
+        }
+        assert_eq!(chat.editor.text, "caption");
+    }
+}
+
+#[test]
+fn a_restore_failure_is_reported_only_in_the_originating_chat_even_after_send() {
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    image_draft(tab, "");
+    let report = tab.pane.as_ref().unwrap().chat.clipboard_restore.clone();
+    AppState::chat_send(tab, now, true);
+    assert!(AppState::advance_submission(tab, now, true));
+    report.set_failed(true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.chips.is_empty());
+    assert_eq!(chat.notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
+    assert_ne!(Chat::default().notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
+    report.set_failed(false);
+    assert_ne!(chat.notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
+}

@@ -91,6 +91,7 @@ const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
 const CHIPS_PER_PAGE: usize = 3;
+const SEND_WITHOUT_BACKUP: &str = "Send anyway (your clipboard will not be put back)";
 
 pub(super) struct Suggestions {
     bounds: Rect,
@@ -152,6 +153,7 @@ impl Chat {
         self.reason
             .filter(|r| *r == super::Reason::Permission)
             .map(super::Reason::label)
+            .or_else(|| (self.clipboard_restore.failed() && !self.locked()).then_some(super::clipboard::RESTORE_FAILED))
             .or(error)
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
@@ -433,14 +435,21 @@ impl Draw<'_> {
     fn notice(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo) {
         let Some(note) = chat.notice(info) else { return };
         let r = chat.layout.notice.inset(2.0);
-        p.rbox(r, 5.0, if chat.error.is_some() { self.pal.warn_bg } else { self.pal.bar });
+        let restore_failed = note == super::clipboard::RESTORE_FAILED;
+        p.rbox(r, 5.0, if chat.error.is_some() || restore_failed { self.pal.warn_bg } else { self.pal.bar });
+        let consent_width = (note == super::clipboard::UNSAVED && chat.clipboard_offer.is_some() && !chat.locked())
+            .then(|| p.measure(Face::Semibold, PILL_FONT, SEND_WITHOUT_BACKUP) + 18.0);
         let mut x = r.right() - 3.0;
         let mut add = |text: &str, w: f32, control| {
             x -= w;
             self.hit(p, Rect::new(x, r.y + 2.0, w, r.h - 4.0), text, control, false);
             x -= 4.0;
         };
-        if chat.enter_only() {
+        if restore_failed {
+            add("Dismiss", 66.0, Control::DismissClipboardNotice);
+        } else if let Some(w) = consent_width {
+            add(SEND_WITHOUT_BACKUP, w.min(r.w - 6.0), Control::SendWithoutClipboardBackup);
+        } else if chat.enter_only() {
             add("Cancel", 54.0, Control::CancelSend);
             if chat.reason.is_none() {
                 add("Press Enter", 94.0, Control::PressEnter);
@@ -796,6 +805,41 @@ mod tests {
     use crate::view::chat::{Layout, clipboard};
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::Gfx;
+
+    #[test]
+    fn the_clipboard_loss_choice_fits_and_is_not_the_send_gate_override() {
+        let mut app = super::super::tests::demo();
+        let pal = *app.pal();
+        let tab = app.tabs.shown_mut().unwrap();
+        super::super::tests::image_draft(tab, "");
+        tab.pane.as_mut().unwrap().chat.fail_clipboard_backup = true;
+        crate::state::AppState::chat_send(tab, std::time::Instant::now(), true);
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        assert_eq!(chat.notice(&ChatInfo::default()), Some(clipboard::UNSAVED));
+        chat.layout = Layout::new(Rect::new(0.0, 0.0, 760.0, 480.0), true, false, None, true, true);
+        let mut bitmap = Bitmap::new(1140, 720);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.5);
+        let mut hits = Vec::new();
+        Draw {
+            pal: &pal,
+            focused: true,
+            wide: false,
+            hover: None,
+            hits: &mut hits,
+            pins: &[],
+            chips: &DEFAULT_CHIPS,
+            own: &[],
+            stop: None,
+            welcome: false,
+            agent: None,
+        }
+        .notice(&mut p, chat, &ChatInfo::default());
+        let [(rect, target)] = &hits[..] else { panic!("only the explicit clipboard choice should be shown") };
+        assert_eq!(target, &Target::Chat(Control::SendWithoutClipboardBackup));
+        assert!(chat.layout.notice.contains(rect.x, rect.cy()));
+        assert!(rect.w >= p.measure(Face::Semibold, PILL_FONT, SEND_WITHOUT_BACKUP) + 8.0);
+    }
 
     /// Every chip label fits its chip (the pill's debug assertion) and the chips stay apart and
     /// inside the toolbar: each effort level, set or a model's default, each permission mode and

@@ -2267,15 +2267,23 @@ its own picture data and thumbnail in memory, in paste order. Each attachment ha
 button, with paging for more than three at a time. A draft can hold up to 20 pasted pictures and
 256 MiB of picture data, up to 96 MiB per picture. Each picture stores only one format: PNG if
 available, then DIBV5, then DIB. A compatible DIB is packed as PNG when smaller, using the
-existing PNG encoder. PNGs become DIBs temporarily for Windows to supply a bitmap to Claude Code.
-A picture send starts only from a visibly empty input. Switch saves the current Windows clipboard
-before replacing it, stages the first picture there and sends Alt+V alone. It gives Claude Code up
+existing PNG encoder. PNGs become DIBs temporarily for Windows to supply a bitmap to Claude Code;
+the conversion is limited to 8192 pixels on either side and 96 MiB of decoded pixels.
+A picture send starts only from a visibly empty input. Switch backs up the current Windows
+clipboard before replacing it (including classic and enhanced metafiles and palettes; up to 64
+formats and 192 MiB). If something cannot be backed up, no key goes until the user explicitly
+chooses **Send anyway (your clipboard will not be put back)**. This does not override the send gate
+and never carries over to a queued or later send. If no backup can be taken even on that attempt,
+Switch clears its temporary image at the end instead of restoring the original.
+Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
 to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
-confirmed, before setting the next picture and sending its Alt+V. The previous clipboard contents
-are put back when staging ends unless something else copied meanwhile (a busy clipboard is retried
-briefly); if they cannot be saved safely, the send stops before the first key. The temporary
-images are excluded from clipboard history and sync. Only after all markers show does Chat paste
-any text, confirm its echo, and write one Enter. Timeout or an intervening input, permission,
+confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during
+this handoff pastes Switch’s temporary picture.** Windows clipboard history and sync exclude it.
+The clipboard owner and a private format identify it; Windows synthesizing a bitmap is not a new
+copy. Switch puts the backup back unless another app copied something meanwhile. The originating
+Chat says if restoration fails. A busy clipboard is retried for up to two seconds; normal app
+shutdown waits within that same limit and reports a failure before exiting. Only after all markers
+show does Chat paste any text, confirm its echo, and write one Enter. Timeout or an intervening input, permission,
 clipboard or session change retains the draft. Failed picture or command staging blocks new sends until newer
 terminal output shows a quiet, clean prompt. If paste succeeded but Enter did not, **Press Enter**
 rechecks the staged input and retries only the Enter key. The composer keeps line breaks (the

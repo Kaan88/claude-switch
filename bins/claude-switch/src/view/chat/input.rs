@@ -28,6 +28,8 @@ pub enum Control {
     Attach,
     Send,
     Override,
+    SendWithoutClipboardBackup,
+    DismissClipboardNotice,
     SendNow,
     PressEnter,
     CancelSend,
@@ -228,6 +230,11 @@ impl AppState {
         if self.progress_chat_tabs(now, window_allows_writes) {
             cx.request_redraw_all();
         }
+        match clipboard::restore_tick(Instant::now()) {
+            clipboard::RestorePoll::Wait(at) => cx.wake_at(at),
+            clipboard::RestorePoll::Done { .. } => cx.request_redraw_all(),
+            clipboard::RestorePoll::Idle => {}
+        }
         if window_allows_writes && self.send_cli_rename(now) {
             cx.request_redraw_all();
         }
@@ -338,6 +345,19 @@ impl AppState {
         if listing || self.tabs.list.iter().any(Self::has_chat_work) {
             cx.wake_at(cx.now() + SUBMISSION_POLL);
         }
+        if clipboard::restore_pending() {
+            cx.wake_at(cx.now());
+        }
+    }
+
+    /// End an active Alt+V wait first, then give the clipboard its bounded restore window.
+    pub fn finish_chat_clipboard(&mut self) -> bool {
+        for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
+            if pane.chat.image_wait.is_some() {
+                pane.chat.interrupt_staging();
+            }
+        }
+        clipboard::shutdown()
     }
 
     /// A key over Chat is either for the editor or for the explicitly focused drawer.
@@ -673,7 +693,14 @@ impl AppState {
             }
             _ => {}
         }
-        if matches!(control, Control::Send | Control::Override | Control::SendNow | Control::PressEnter) {
+        if matches!(
+            control,
+            Control::Send
+                | Control::Override
+                | Control::SendNow
+                | Control::PressEnter
+                | Control::SendWithoutClipboardBackup
+        ) {
             self.end_chat_recall();
             // Don't let a pre-click tick submit the queue before processing an explicit Send now.
             // Stop returned above through `stop_conversation`, which wakes the terminals itself.
@@ -712,6 +739,8 @@ impl AppState {
             }
             Control::Attach if !chat.locked() => self.chat_attach_menu(),
             Control::CancelSend => chat.stop_waiting(),
+            Control::SendWithoutClipboardBackup => Self::send_without_clipboard_backup(tab, cx.now()),
+            Control::DismissClipboardNotice => chat.clipboard_restore.set_failed(false),
             Control::Send | Control::Override | Control::SendNow
                 if control == Control::Send
                     || (control == Control::SendNow && chat.queue.is_some())
@@ -773,6 +802,7 @@ impl AppState {
                 let chip = Chip::Path(path.clone());
                 if !chat.chips.contains(&chip) {
                     chat.recall.end();
+                    chat.clear_clipboard_offer();
                     chat.chips.push(chip);
                 }
             }
@@ -918,6 +948,7 @@ impl Chat {
             picture.bytes(),
         )?;
         self.recall.end();
+        self.clear_clipboard_offer();
         self.chips.push(Chip::Clipboard(picture));
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
@@ -927,6 +958,7 @@ impl Chat {
 
     pub(super) fn remove_chip(&mut self, i: usize) {
         self.recall.end();
+        self.clear_clipboard_offer();
         self.chips.remove(i);
         self.chip_page = self.chip_page.min(self.attachment_pages() - 1);
         if self.chips.is_empty() && self.error == Some(submission::REMOVE_ATTACHMENTS) {
