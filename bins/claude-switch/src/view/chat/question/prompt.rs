@@ -67,7 +67,7 @@ fn windows_read_path(path: &str) -> Option<String> {
     let (root, rest) = path.split_once(":/")?;
     (root.len() == 1
         && root.as_bytes()[0].is_ascii_alphabetic()
-        && rest.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && rest.split('/').all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
         && !rest.contains([':', '*', '?', '"', '<', '>', '|', '\u{2026}'])
         && !rest.chars().any(char::is_control))
     .then(|| path.to_ascii_lowercase())
@@ -106,7 +106,7 @@ pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<
         && !(once == 3
             && rest.starts_with("Auto mode and the sandbox read outside the working directories without asking. ")
             && rest.ends_with("To undo, remove permissions.blockReadsOutsideWorkingDirectories from your user settings; file tools follow next session, sandboxed commands at once.")
-            && !rest.contains("Read("))
+            && !["Read(", "Symlink target:", "via a symlink"].iter().any(|text| rest.contains(text)))
     {
         return None;
     }

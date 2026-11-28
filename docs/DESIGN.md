@@ -986,10 +986,11 @@ wait); above it the first message asks the session to read the saved file, as fo
 a longer paste could be slow to show and the wait would end after `/clear` already ran. The
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
-Read, once. It requires the full prompt and the exact absolute path (Windows slash, drive-path
-verbatim prefix and case differences aside); it never adds an allow rule or agrees to keep allowing
-outside reads. The permission keys check the same on-screen request again before Enter. A different
-or unreadable request is left to the user. When the message is taken, the
+Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
+verbatim prefix and ASCII case differences aside). A path that wraps at a terminal cell is read
+across those cells, but a clipped or ambiguous path is not guessed. Switch never adds an allow
+rule or agrees to keep allowing outside reads. The permission keys check the same on-screen
+request again before Enter. A different or unreadable request is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
@@ -1698,8 +1699,8 @@ that could not go, leaves it with Chat while a key went to the message box withi
 the box or a card's field holds text, or the conversation has a selection (Ctrl+C is meant for it
 and never reaches the CLI that way). An automatically opened drawer closes on observable turn
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
-Chat never answers a dialog by itself; the only dialog keys are a card's, after a click (see
-Questions and Permission prompts).
+Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
+exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, a permission prompt Chat cannot read whole is shown with the drawer closed, or a send is

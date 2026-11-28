@@ -26,18 +26,19 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
     use std::path::Path;
 
-    let make = |title: &str, call: &str, rule: bool| {
+    let draw = |title: &str, call: &str, rule: bool, highlight: usize| {
         let mut screen = Screen::new(100, 20, 0);
         let top = if rule { format!("{}\r\n", "─".repeat(100)) } else { String::new() };
         let choices = OUTSIDE_READ_CHOICES
             .iter()
             .enumerate()
-            .map(|(i, label)| format!(" {}{}. {label}\r\n", if i == 0 { "❯ " } else { "  " }, i + 1))
+            .map(|(i, label)| format!(" {}{}. {label}\r\n", if i == highlight { "❯ " } else { "  " }, i + 1))
             .collect::<String>();
         screen
             .feed(format!("{top} {title}\r\n {call}\r\n {OUTSIDE_READ_ASK}\r\n{choices}\r\n Esc to cancel").as_bytes());
         screen
     };
+    let make = |title: &str, call: &str, rule: bool| draw(title, call, rule, 0);
     let saved = Path::new("C:/data/one file.md");
     let right = r"Read(\\?\c:\DATA\one file.md)";
     let screen = make(OUTSIDE_READ_TITLE, right, true);
@@ -55,7 +56,30 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     ] {
         assert!(handover_read(&screen, saved).is_none());
     }
+
+    let path = format!("C:/data/{}/handover.md", "long".repeat(30));
+    let wrap = make(OUTSIDE_READ_TITLE, &format!("Read({path})"), true);
+    assert!(handover_read(&wrap, Path::new(&path)).is_some(), "an exact terminal-cell wrap can be read");
+
+    let mut f = Live::new();
+    let now = f.now;
+    f.tab().term.screen = screen;
+    assert!(super::super::approve_handover_read(f.tab(), now, saved));
+    assert_eq!(f.writes(), [downs(3)], "only move the highlight, never Enter on the broad grant");
+    f.tab().term.screen = draw(OUTSIDE_READ_TITLE, "Read(C:/data/other.md)", true, 3);
+    f.chat().output(now, true, false);
+    super::super::advance(f.tab(), now + TICK, true);
+    assert!(f.writes().is_empty(), "a different request gets no Enter even on the one-time choice");
+    super::super::advance(f.tab(), now + STEP, true);
+    f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 0);
+    assert!(super::super::approve_handover_read(f.tab(), now + STEP, saved));
+    assert_eq!(f.writes(), [downs(3)]);
+    f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 3);
+    f.chat().output(now + STEP, true, false);
+    super::super::advance(f.tab(), now + STEP + TICK, true);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
 }
+
 use crate::view::chat::question::screens::recorded::{
     PERM_AGENT_BASH, PERM_AGENT_BASH_DOWN, PERM_AGENT_BASH_NO, PERM_AGENT_GONE, PERM_AGENT_WRITE, PERM_TWO_AFTER,
     PERM_TWO_FIRST, PERM_TWO_SECOND, PLAN, recorded,

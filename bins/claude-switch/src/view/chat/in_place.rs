@@ -74,7 +74,7 @@ impl AppState {
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.pane else { continue };
             let Some(read) = &pane.chat.handover_read else { continue };
-            if now >= read.due
+            if now >= read.due && pane.model.chat.prompt.is_none()
                 || tab.term.ended.is_some()
                 || pane.pinned_id() != Some(read.session.as_str())
                 || pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
