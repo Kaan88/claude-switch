@@ -141,8 +141,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   (removes the marker). Mind the send rule for messages starting with `1. ` (0.1.7).
 - **Done: Chat shows incoming session messages, Monitor events and task notifications** as
   expandable lines, including messages from idle agents and one report per hand-back. Long
-  reports mark cuts, and only a visible turn-starting delivery can reveal a rewind without
-  counting as a prompt. Peer lines leave out artifact boilerplate.
+  reports mark cuts. A visible turn-starting delivery can reveal a rewind without counting as
+  a prompt, but cannot hide a typed message with no linked child. Peer lines leave out artifact
+  boilerplate.
   Checked against Claude Code 2.1.330 and 2.1.332 shapes and with synthetic replay; not tried live.
 - **Automatic handover ignores a per-model compaction window** (owner, 2026-11-29). With the
   handover on and "When the context reaches" at Claude Code's point, an Opus 5.5 tab at 528k was not

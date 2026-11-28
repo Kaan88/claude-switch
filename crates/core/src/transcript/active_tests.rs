@@ -324,6 +324,59 @@ fn a_delivery_can_replace_a_typed_sibling_but_cannot_be_replaced_as_a_prompt() {
 }
 
 #[test]
+fn a_delivery_racing_an_unanswered_prompt_keeps_the_prompt() {
+    let folder = Folder::new("delivery-race");
+    let path = folder.0.join("s.jsonl");
+    let head = prompt("u1", None, "one")
+        + &answer("a1", "u1", "first")
+        + &line(json!({"type":"system","subtype":"turn_duration","uuid":"end","parentUuid":"a1","durationMs":10}));
+    let typed = line(json!({"type":"user","version":"2.1.332","uuid":"typed","parentUuid":"end",
+        "turnOrigin":"human","origin":{"kind":"human"},"message":{"role":"user","content":"Check the labels."}}));
+    let delivery = line(json!({"type":"user","version":"2.1.332","uuid":"delivery","parentUuid":"end",
+        "turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+        "message":{"role":"user","content":"<task-notification><summary>The trays are ready.</summary></task-notification>"}}));
+    let reply = answer("reply", "delivery", "I'll move the trays.");
+    fs::write(&path, head + &typed).unwrap();
+    let mut reader = Reader::open(&path, 8192).unwrap();
+    let typed_at = reader.chat().prompt.unwrap();
+    append(&path, &delivery);
+    assert!(!reader.poll().unwrap().branch_changed);
+    let shown = ["> one", "first", "> Check the labels.", "! The trays are ready."];
+    assert_eq!(texts(&reader), shown);
+    append(&path, &reply);
+    assert!(!reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader)[..4], shown);
+    assert_eq!(texts(&reader)[4], "I'll move the trays.");
+    assert_eq!(reader.chat().prompt, Some(typed_at));
+    assert_eq!(texts(&Reader::open(&path, 8192).unwrap()), texts(&reader), "a fresh read agrees");
+
+    // A later typed sibling is still allowed to replace a typed prompt with no children.
+    append(&path, &prompt("u3", Some("end"), "Try again."));
+    assert!(reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader), ["> one", "first", "! The trays are ready.", "I'll move the trays.", "> Try again."]);
+}
+
+#[test]
+fn a_delivery_can_reveal_a_rewind_with_only_an_unshown_linked_child() {
+    let folder = Folder::new("delivery-after-linked-child");
+    let path = folder.0.join("s.jsonl");
+    let head = prompt("u1", None, "one")
+        + &answer("a1", "u1", "first")
+        + &prompt("u2", Some("a1"), "two")
+        + &line(json!({"type":"progress","uuid":"child","parentUuid":"u2","data":{}}));
+    fs::write(&path, head).unwrap();
+    let mut reader = Reader::open(&path, 8192).unwrap();
+    assert_eq!(texts(&reader), ["> one", "first", "> two"]);
+    append(
+        &path,
+        &line(json!({"type":"user","uuid":"delivery","parentUuid":"a1","turnOrigin":"peer","isMeta":true,
+            "origin":{"kind":"peer","name":"scout","body":"Ready."},"message":{"content":"Peer envelope"}})),
+    );
+    assert!(reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader), ["> one", "first", "! @scout: Ready."]);
+}
+
+#[test]
 fn only_a_visible_idle_turn_starting_delivery_can_reveal_a_rewind() {
     let payload = "<task-notification><summary>Task finished.</summary></task-notification>";
     for mut record in [

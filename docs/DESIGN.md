@@ -614,8 +614,9 @@ selected kinds above. Compaction and API errors keep their cards.
 Incoming deliveries use the quiet, expandable notice row, not a prompt bubble. They do not
 become the newest human prompt, confirm a send, appear in recall or Rewind, or split a Branch cut
 or a set of changed files. An idle delivery that starts a turn can reveal a rewind only if it
-produces a visible row: it can replace an older typed sibling at the same parent, but cannot
-itself be replaced as a prompt. Queued deliveries and hidden records never replace a prompt.
+produces a visible row and the older typed sibling at the same parent has a linked child. If
+the typed prompt has no child, it may have raced the delivery, so it stays visible. A delivery
+cannot itself be replaced as a prompt. Queued deliveries and hidden records never replace one.
 
 The embedded Markdown viewer renders assistant answers and named Markdown files. Conversation row
 heights are cached and only visible slices are rasterized. Bare or inline-code Markdown paths and
@@ -2178,12 +2179,14 @@ the next turn is recorded; that turn names an earlier message as its parent, and
 the reader shows the active branch only (`transcript/active.rs`): the chain from the newest record
 back through `parentUuid` (through a compaction boundary by its `logicalParentUuid`). A record is
 left out only when its own parents reach the chain through a typed prompt written before the
-chain's next record there, and that next record is a typed prompt or a visible idle delivery
-(`turnOrigin: "peer"` or `"task_notification"` and a notice to show). This also applies at
-the start when the chain is whole. The replaced sibling must still be a typed prompt; a delivery
-and its reply are not themselves replaced as siblings. A recap or notice parented to the previous
-turn and written after a new prompt becomes the newest record without hiding that prompt. Records
-whose parents lead out of the loaded slice stay until history pages in,
+chain's next record there. A newer typed prompt is enough. A visible idle delivery
+(`turnOrigin: "peer"` or `"task_notification"` and a notice to show) can replace the older prompt
+only if that prompt has a linked child in the loaded records. An answer, progress or another
+linked record counts as a child; without one, a delivery leaves the older prompt visible. This
+also applies at the start when the chain is whole. A delivery and its reply are not themselves
+replaced as siblings. A recap or notice parented to the previous turn and written after a new
+prompt becomes the newest record without hiding that prompt. Records whose parents lead out of
+the loaded slice stay until history pages in,
 and records without a `uuid`, sidechains, a subagent's transcript, and records hanging off the chain
 that do not start with a prompt (tool results recorded against their call, progress, notices) are
 never left out. The Details pages follow the same branch, with two exceptions for what a rewind

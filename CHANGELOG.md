@@ -5,7 +5,8 @@
 - Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
   task notifications as small expandable lines, not as messages you typed.
 - Chat keeps incoming replies visible and removes rewound turns even when the next turn starts
-  with a delivery rather than a message you typed.
+  with a delivery rather than a message you typed. If an incoming delivery races a message you
+  typed that has no reply or other linked record, both stay visible.
 - Chat and the Session view show a finished background agent's report once, as a task
   notification. Messages from other sessions no longer show Claude Code's boilerplate about
   artifacts.

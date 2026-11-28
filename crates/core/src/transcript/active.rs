@@ -7,16 +7,17 @@
 //!
 //! Only what the loaded records prove is hidden: a record is off the branch when, following its own
 //! parents, it reaches a record on the chain through a typed prompt that was written before the
-//! chain's own next record there, and that next record starts a turn (a typed prompt or an idle
-//! delivery). A prompt is never hidden because a later notice
-//! or recap parented to an earlier record became the newest record. Records whose parents lead out of
-//! the loaded slice, records without a `uuid`, sidechains, and records hanging off the chain that do
-//! not start with a prompt (progress, tool results, notices) are never hidden.
+//! chain's own next record there. A typed prompt can replace that older prompt; an idle delivery
+//! can do so only when the older prompt has a linked child. A prompt with no child may have raced
+//! the delivery rather than been rewound. A notice or recap cannot replace a prompt. Records whose
+//! parents lead out of the loaded slice, records without a `uuid`, sidechains, and records hanging
+//! off the chain that do not start with a prompt (progress, tool results, notices) are never hidden.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 struct Node {
     offset: u64,
@@ -84,7 +85,7 @@ fn is_prompt(content: &RawValue) -> bool {
 #[derive(Clone, Copy)]
 struct Next {
     offset: u64,
-    starts_turn: bool,
+    start: TurnStart,
 }
 
 enum Verdict {
@@ -174,11 +175,10 @@ impl Active {
         let Some((leaf, _)) = self.nodes.iter().max_by_key(|(_, node)| node.offset) else {
             return BTreeSet::new();
         };
-        // The chain, each record with the chain's record after it: its offset, and whether it is a
-        // turn start (which can be a delivery even though only a typed prompt can be replaced).
+        // The chain, each record with the chain's record after it and how it starts a turn, if any.
         let mut chain: HashMap<&str, Next> = HashMap::new();
         let mut at = leaf.as_str();
-        let mut next = Next { offset: u64::MAX, starts_turn: false };
+        let mut next = Next { offset: u64::MAX, start: TurnStart::None };
         // The chain's first record when the chain is whole back to its start.
         let mut start = None;
         loop {
@@ -186,7 +186,7 @@ impl Active {
             if chain.insert(at, next).is_some() {
                 break;
             }
-            next = Next { offset: node.offset, starts_turn: node.start != TurnStart::None };
+            next = Next { offset: node.offset, start: node.start };
             match node.parent.as_deref() {
                 None => {
                     start = Some(next);
@@ -196,6 +196,9 @@ impl Active {
                 Some(_) => break,
             }
         }
+        // Only a delivery competing with an older typed prompt needs the set of parents. Build it
+        // from the loaded links, including records that have no conversation row.
+        let parents = OnceCell::<HashSet<&str>>::new();
         let mut verdicts: HashMap<&str, bool> = HashMap::new();
         let mut hidden = BTreeSet::new();
         for (uuid, node) in &self.nodes {
@@ -210,10 +213,18 @@ impl Active {
                     break if known { Verdict::Hide } else { Verdict::Keep };
                 }
                 let current = &self.nodes[here];
-                // A prompt written before the chain's own next turn at the same place: replaced
-                // by a rewind. A notice or recap parented to an earlier record replaces nothing.
-                let replaced =
-                    |next: Next| current.start == TurnStart::Prompt && next.starts_turn && current.offset < next.offset;
+                let replaced = |next: Next| {
+                    current.start == TurnStart::Prompt
+                        && current.offset < next.offset
+                        && match next.start {
+                            TurnStart::Prompt => true,
+                            // Without a child, this may be a typed prompt that raced the delivery.
+                            TurnStart::Delivery => parents
+                                .get_or_init(|| self.nodes.values().filter_map(|node| node.parent.as_deref()).collect())
+                                .contains(here),
+                            TurnStart::None => false,
+                        }
+                };
                 match current.parent.as_deref() {
                     Some(parent) if chain.contains_key(parent) => {
                         break if replaced(chain[parent]) { Verdict::Hide } else { Verdict::Keep };
