@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
+  task notifications as small expandable lines, not as messages you typed.
+- Chat no longer mistakes an incoming message for a rewind and hides Claude's reply.
+
 ## 0.1.7 (2026-11-28)
 
 - Plugin: `/switch-handover:switch-compact` reports Claude Switch's result again when Claude runs it
