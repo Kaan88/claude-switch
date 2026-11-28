@@ -324,6 +324,36 @@ fn send_waits_for_placeholders_and_does_not_send_past_a_failed_picture() {
 }
 
 #[test]
+fn placeholders_keep_paste_order_count_toward_draft_space_and_can_be_removed() {
+    let mut chat = Chat::default();
+    let (first, one) = clipboard::worker::Task::controlled();
+    let (removed, two) = clipboard::worker::Task::controlled();
+    let (last, three) = clipboard::worker::Task::controlled();
+    let limit = clipboard::draft_room(std::iter::empty()).unwrap();
+    for (i, task) in [one, two, three].into_iter().enumerate() {
+        chat.paste_from(
+            true,
+            || None,
+            |room| {
+                assert_eq!(room, limit - 12 * i);
+                Ok(Some(Chip::Loading(clipboard::LoadingPicture { bytes: 12, task })))
+            },
+        );
+    }
+
+    last.send(Ok(clipboard::Picture::sample(3))).unwrap();
+    assert!(chat.collect_pictures());
+    assert!(matches!(chat.chips[0], Chip::Loading(_)));
+    assert_eq!(chat.chips[2], Chip::Clipboard(clipboard::Picture::sample(3)));
+    chat.remove_chip(1);
+    assert!(removed.send(Ok(clipboard::Picture::sample(2))).is_err());
+    first.send(Ok(clipboard::Picture::sample(1))).unwrap();
+    assert!(chat.collect_pictures());
+    assert_eq!(chat.chips, [1, 3].map(|n| Chip::Clipboard(clipboard::Picture::sample(n))));
+    assert_eq!(clipboard::draft_room(chat.chips.iter().filter_map(Chip::picture_bytes)), Ok(limit - 2));
+}
+
+#[test]
 fn prefetch_and_marker_must_both_be_ready_and_a_changed_cli_line_vetoes_the_next_picture() {
     for change_line in [false, true] {
         let mut app = demo();

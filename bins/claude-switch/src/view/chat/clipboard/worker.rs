@@ -50,7 +50,7 @@ pub(in crate::view::chat) struct Task<T> {
 }
 
 impl<T: Send + 'static> Task<T> {
-    pub fn start(
+    pub(super) fn start(
         lane: Lane,
         wake: Option<Wake>,
         work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,

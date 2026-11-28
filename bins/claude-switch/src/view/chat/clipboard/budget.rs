@@ -20,8 +20,14 @@ impl Budget {
     }
 
     pub fn reserve(&self, bytes: usize) -> Option<Charge<'_>> {
-        self.used.fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|n| *n <= self.limit)).ok()?;
-        Some(Charge { budget: self, bytes })
+        let mut used = self.used.load(Relaxed);
+        loop {
+            let next = used.checked_add(bytes).filter(|n| *n <= self.limit)?;
+            match self.used.compare_exchange_weak(used, next, Relaxed, Relaxed) {
+                Ok(_) => return Some(Charge { budget: self, bytes }),
+                Err(current) => used = current,
+            }
+        }
     }
 }
 
