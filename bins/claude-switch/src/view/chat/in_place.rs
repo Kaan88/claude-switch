@@ -99,7 +99,10 @@ impl AppState {
                 continue;
             }
             let Some(tab) = self.tabs.get_mut(id) else { continue };
-            let Some(read) = tab.pane.as_ref().and_then(|p| p.chat.handover_read.as_ref()) else { continue };
+            let Some(pane) = &tab.pane else { continue };
+            let Some(read) = pane.chat.handover_read.as_ref().filter(|read| read.is_first_prompt(&pane.model)) else {
+                continue;
+            };
             let saved = read.saved.clone();
             if super::question::approve_handover_read(tab, now, &saved) {
                 tab.pane.as_mut().unwrap().chat.handover_read = None;

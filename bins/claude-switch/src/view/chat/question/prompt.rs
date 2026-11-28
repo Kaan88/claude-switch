@@ -98,7 +98,7 @@ pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
 
 /// Only with an exact pending Read in the transcript can the renderer's line breaks stand for
 /// a wrap (and, at a word boundary, a missing space). Every other character must still be shown.
-fn wrapped_read_matches(first: &str, rows: &mut std::vec::IntoIter<&str>, saved: &Path) -> Option<()> {
+fn wrapped_read_matches<'a>(first: &str, rows: &mut impl Iterator<Item = &'a str>, saved: &Path) -> Option<()> {
     let expected = windows_read_path(saved.to_str()?)?;
     let first = first.replace('\\', "/");
     let first = first.strip_prefix("//?/").unwrap_or(&first);
@@ -146,8 +146,7 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -
     if !prompt.whole {
         return None;
     }
-    let mut rows =
-        prompt.rows.iter().filter(|row| !screens::is_rule(row)).map(String::as_str).collect::<Vec<_>>().into_iter();
+    let mut rows = prompt.rows.iter().filter(|row| !screens::is_rule(row)).map(String::as_str);
     let title = rows.next()?;
     let once = match (title, prompt.question.as_str()) {
         ("Read file", "Do you want to proceed?")
@@ -160,10 +159,11 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -
         _ => return None,
     };
     let first = rows.next()?.strip_prefix("Read(")?;
-    match first.strip_suffix(')') {
-        Some(file) if same_read_path(file, saved) => {}
-        None if corroborated => wrapped_read_matches(first, &mut rows, saved)?,
-        _ => return None,
+    if !first.strip_suffix(')').is_some_and(|file| same_read_path(file, saved)) {
+        if !corroborated {
+            return None;
+        }
+        wrapped_read_matches(first, &mut rows, saved)?;
     }
     // The outside-read dialog adds fixed explanatory text after the call. In particular, don't
     // accept a second target, a symlink warning, or some other information about the actual Read.

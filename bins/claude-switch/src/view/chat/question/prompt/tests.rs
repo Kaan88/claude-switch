@@ -94,6 +94,19 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     f.chat().output(now + STEP, true, false);
     super::super::advance(f.tab(), now + STEP + TICK, true);
     assert_eq!(f.writes(), [b"\r".to_vec()]);
+
+    let mut f = Live::new();
+    f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 0);
+    f.read_card();
+    let now = f.now;
+    assert!(super::super::approve_handover_read(f.tab(), now, saved));
+    assert_eq!(f.writes(), [downs(3)]);
+    assert!(f.click(Hit::Option(2)));
+    assert_eq!(f.writes(), [downs(2)], "the user's choice replaces the automatic move");
+    f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 3);
+    f.chat().output(now, true, false);
+    super::super::advance(f.tab(), now + TICK, true);
+    assert!(!f.writes().iter().any(|key| key == b"\r"), "a late automatic highlight cannot approve");
 }
 
 #[test]

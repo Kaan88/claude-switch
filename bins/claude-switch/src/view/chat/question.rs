@@ -369,6 +369,7 @@ enum Subject {
         shown: prompt::Prompt,
         path: std::path::PathBuf,
         call: Option<ItemId>,
+        turn: (u64, Option<u64>),
     },
     /// Claude Code's list of blocked calls: its rows with their marks.
     Blocked {
@@ -1394,8 +1395,9 @@ pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &std::pa
     let Some(from) = prompt::still_shown(&shown, &tab.term.screen).and_then(|menu| menu.highlight()) else {
         return false;
     };
-    let epoch = tab.pane.as_ref().unwrap().chat.output_epoch;
-    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call: call.map(|(item, _)| item) };
+    let epoch = pane.chat.output_epoch;
+    let turn = (pane.model.chat.generation, pane.model.chat.prompt);
+    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call: call.map(|(item, _)| item), turn };
     let step = Step { item: None, subject, target, then: Then::Choose, stage: Stage::Moving, due: now + STEP, epoch };
     start(tab, now, step, from)
 }
@@ -1856,8 +1858,8 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         | background::advance_agent(tab, now, may_write)
         | agent_send::advance(tab, now, may_write)
         | rewind::advance(tab, now, may_write);
-    let pane = tab.pane.as_mut().expect("Chat pane");
-    let changed = changed | pane.chat.clear_busy();
+    let changed = changed | tab.pane.as_mut().expect("Chat pane").chat.clear_busy();
+    let pane = tab.pane.as_ref().expect("Chat pane");
     let Some(mut step) = pane.chat.question.step.clone() else { return changed };
     if step.item.is_some() && pending(&pane.model).map(|p| p.item) != step.item {
         // The transcript resolved or replaced the call; `sync_question` cleared the step.
@@ -1866,12 +1868,14 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let fresh = pane.chat.output_epoch != step.epoch;
     let action = match &step.subject {
         _ if !ready(tab) => Action::Fail(BLOCKED),
-        Subject::HandoverRead { path, call, .. }
+        Subject::HandoverRead { path, call, turn, .. }
             if step.stage != Stage::Sent
-                && !handover_call(&pane.model, path).is_some_and(|pending| {
-                    call.is_none_or(|id| pending.is_some_and(|(found, _)| found == id))
-                        && handover_read_shown(&pane.model, &tab.term.screen, path)
-                }) =>
+                && (*turn != (pane.model.chat.generation, pane.model.chat.prompt)
+                    || !handover_call(&pane.model, path).is_some_and(|pending| {
+                        call.is_none_or(|id| pending.is_some_and(|(found, _)| found == id))
+                            && prompt::handover_read(&tab.term.screen, path, pending.is_some_and(|(_, alone)| alone))
+                                .is_some()
+                    })) =>
         {
             Action::Fail(CHANGED)
         }
