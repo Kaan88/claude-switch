@@ -44,6 +44,16 @@
 - Chat: the Compact chip sends `/switch-handover:switch-compact` to Claude Code. You can still
   choose `/compact` in Settings.
 - Handovers: “When the context reaches” now offers 40% without editing the config file.
+- Chat shows the tabs, current question and final answer review even when Claude Code hasn't
+  written the form to the transcript. Answer from the card without opening the terminal.
+- Chat distinguishes a question from a permission request when it asks you to answer in the terminal.
+- If Claude's latest reply is still missing from the transcript while a card waits, Chat shows
+  a plain-text excerpt above the card and removes it when the transcript catches up.
+- Chat keeps question forms usable when the terminal wraps their key hints. If a form cannot
+  be read, Chat shows the terminal card. Reply excerpts skip CLI status messages and don't
+  reappear after a redraw once their transcript text is present.
+- Esc still cancels a single question when its key hints wrap. New screen text is not hidden
+  just because it starts like an earlier reply.
 
 ## 0.1.7 (2026-11-28)
 

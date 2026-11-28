@@ -15,6 +15,7 @@ mod queued;
 pub(crate) mod readme_shots;
 mod recall;
 mod rename;
+mod screen_context;
 mod screen_report;
 mod shell;
 mod shortcuts;
@@ -61,6 +62,8 @@ pub enum Reason {
     Ended,
     /// Claude asked a question the card in the conversation can answer.
     Question,
+    /// Claude asked a question, but Chat cannot safely drive the screen.
+    QuestionTerminal,
     /// A permission prompt the card in the conversation can answer.
     Approval,
     /// A CLI menu or dialog the card in the conversation shows.
@@ -77,6 +80,7 @@ impl Reason {
             Self::Identity => "The current session could not be verified. Check the terminal.",
             Self::Ended => "Claude Code has ended.",
             Self::Question => "Answer Claude's question above.",
+            Self::QuestionTerminal => "Answer Claude's question in the terminal.",
             Self::Approval => "Answer Claude's request above.",
             Self::Menu => "Choose in Claude Code's menu above, or open the terminal.",
         }
@@ -222,6 +226,7 @@ pub struct Chat {
     question: question::Card,
     /// The part of the terminal screen Chat cannot read, shown in the conversation.
     terminal_card: terminal_card::Card,
+    screen_context: screen_context::Context,
     mode_step: Option<submission::mode::ModeStep>,
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
@@ -510,15 +515,21 @@ impl Chat {
         // A question card answers its own menu, whatever its words.
         let question_card =
             info.pending.is_some() && self.question.answerable == info.pending && !self.question.approval;
-        if crate::attention::screen_permission_prompt(&term.screen)
-            || !question_card && question::screens::permission_like(&term.screen)
-        {
+        let permission = crate::attention::screen_permission_prompt(&term.screen);
+        if !permission {
+            if self.question.menu.as_ref().is_some_and(|menu| menu.question) {
+                return (Gate::Check, Some(Reason::Question));
+            }
+            if question::screens::form_waits(&term.screen) {
+                return (Gate::Check, Some(if question_card { Reason::Question } else { Reason::QuestionTerminal }));
+            }
+        }
+        if permission || !question_card && question::screens::permission_like(&term.screen) {
             // The card answers it: the pending call's own card when the prompt names that call,
             // else the card that shows the prompt as the screen has it. The terminal only for a
             // prompt Chat cannot read whole.
             let card = info.pending.is_some() && self.question.approval && self.question.answerable == info.pending;
-            let card =
-                card || self.question.prompt_answers() && crate::attention::screen_permission_prompt(&term.screen);
+            let card = card || self.question.prompt_answers() && permission;
             return (Gate::Check, Some(if card { Reason::Approval } else { Reason::Permission }));
         }
         if self.demo
@@ -586,6 +597,7 @@ impl Chat {
         self.handover_read = None;
         self.interrupt_submission();
         self.forget_queued();
+        self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;
         self.pending = None;
@@ -628,12 +640,18 @@ impl Chat {
         self.reason = reason;
         // A question or request the card can answer does not open the drawer, and closes one it opened.
         // A command's results and menus now show in the conversation: a slash command alone does
-        // not open it either. Nor does a screen Chat cannot read (Claude Code may be waiting, the
-        // bell): `terminal_card` shows it in the conversation and opens the drawer on a click.
+        // not open it either. Nor does an unreadable question, unclear wait or bell: the
+        // terminal card shows those in the conversation and opens the drawer on a click.
         let reason = reason.filter(|r| {
             !matches!(
                 r,
-                Reason::Question | Reason::Approval | Reason::Menu | Reason::Slash | Reason::Tool | Reason::Bell
+                Reason::Question
+                    | Reason::QuestionTerminal
+                    | Reason::Approval
+                    | Reason::Menu
+                    | Reason::Slash
+                    | Reason::Tool
+                    | Reason::Bell
             )
         });
         match (self.drawer, reason) {

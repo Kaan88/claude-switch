@@ -43,11 +43,12 @@ fn which_refusals_show_the_card() {
         Reason::Identity,
         Reason::Ended,
         Reason::Question,
+        Reason::QuestionTerminal,
         Reason::Approval,
         Reason::Menu,
     ];
     for reason in all {
-        let shows = matches!(reason, Reason::Tool | Reason::Bell | Reason::Permission);
+        let shows = matches!(reason, Reason::Tool | Reason::Bell | Reason::Permission | Reason::QuestionTerminal);
         assert_eq!(cause(&chat_for(reason)), shows.then_some(Cause::Reason(reason)), "{reason:?}");
         // The terminal in view shows it already.
         let mut open = chat_for(reason);

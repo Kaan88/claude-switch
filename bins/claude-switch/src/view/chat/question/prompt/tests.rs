@@ -188,7 +188,7 @@ fn the_lone_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
         let now = f.now;
         f.chat().output(now, true, false);
     };
-    for change in ["different path", "different call", "no pending call", "second pending call"] {
+    for change in ["different path", "different call", "no pending call", "second pending call", "screen form"] {
         let mut f = Live::new();
         let now = f.now;
         set_screen(&mut f, 0);
@@ -210,15 +210,56 @@ fn the_lone_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
                 pending_tool(&mut f, 91, "Read", &windows_path);
             }
             "no pending call" => f.tab().pane.as_mut().unwrap().model.chat.pending = None,
-            _ => {
+            "second pending call" => {
                 pending_tool(&mut f, 89, "Bash", "other tool");
                 f.tab().pane.as_mut().unwrap().model.chat.pending = Some(90);
             }
+            _ => {}
         }
-        set_screen(&mut f, 3);
+        if change == "screen form" {
+            f.show(screens::recorded::FORM_REVIEW);
+        } else {
+            set_screen(&mut f, 3);
+        }
         super::super::advance(f.tab(), now + TICK, true);
-        assert!(f.writes().is_empty(), "the unchanged screen cannot override {change}");
+        assert!(f.writes().is_empty(), "automatic Enter must stop for {change}");
     }
+}
+
+#[test]
+fn a_screen_form_is_not_a_handover_read_and_its_in_flight_answer_blocks_one() {
+    use super::super::{advance, approve_handover_read, handover_read_shown};
+    use screens::recorded::{PERM_READ_OUTSIDE, PREVIEW_FORM};
+
+    let path = RECORDED_READ.strip_prefix("Read(").unwrap().strip_suffix(')').unwrap();
+    let saved = Path::new(path);
+    let mut f = Live::new();
+    f.show(PREVIEW_FORM);
+    pending_tool(&mut f, 90, "Read", path);
+    let now = f.now;
+    assert!(!approve_handover_read(f.tab(), now, saved), "a matching call cannot authorize a form");
+    assert!(f.writes().is_empty());
+
+    f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+    f.pass(QUIET);
+    assert!(f.click(Hit::Option(1)));
+    assert_eq!(f.writes(), [downs(1)]);
+    let now = f.now;
+
+    // The transcript and screen now corroborate the Read, but the form's arrow is still in
+    // flight. Refreshing the card for the new transcript call must not drop the form step.
+    pending_tool(&mut f, 90, "Read", path);
+    f.show(PERM_READ_OUTSIDE);
+    advance(f.tab(), now + TICK, true);
+    let tab = f.tab();
+    assert!(handover_read_shown(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved));
+    assert!(!approve_handover_read(tab, now + TICK, saved));
+    assert!(f.writes().is_empty());
+
+    advance(f.tab(), now + STEP, true);
+    assert!(f.writes().is_empty(), "the form's answer cannot land on the Read");
+    assert!(approve_handover_read(f.tab(), now + STEP, saved));
+    assert_eq!(f.writes(), [b"\r".to_vec()], "the exact Read is eligible after the form step ends");
 }
 
 use crate::view::chat::question::screens::recorded::{

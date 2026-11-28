@@ -133,6 +133,29 @@ fn solid_rule(text: &str) -> bool {
 /// How many rows with text under a menu's footer are passed over to find it.
 const UNDER_FOOTER: usize = 6;
 
+/// Find the start of a complete selection footer even if the last line ("Esc to cancel")
+/// also looks like a footer on its own. It is one contiguous block, at most three rows.
+fn select_footer(rows: &[String], at: usize) -> Option<usize> {
+    const MAX_ROWS: usize = 3;
+    let starts = |row: &str| row.to_ascii_lowercase().starts_with("enter to select");
+    for start in (at.saturating_sub(MAX_ROWS - 1)..=at).rev().filter(|&row| starts(&rows[row])) {
+        let mut compact = String::new();
+        for (i, text) in rows[start..].iter().take(MAX_ROWS).enumerate() {
+            if text.is_empty() || i > 0 && starts(text) {
+                break;
+            }
+            compact.extend(text.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_lowercase()));
+            if compact.ends_with("esctocancel") {
+                if start + i >= at {
+                    return Some(start);
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// The footer of whatever the CLI draws at the bottom: the last non-empty row, or the row right
 /// above it when the footer wrapped (it then ends with its `·` separator). `rows` are the screen's
 /// cleaned rows; the last row is found on the screen itself, where an empty input (`❯`) counts.
@@ -162,7 +185,7 @@ fn footer_row(screen: &Screen, rows: &[String]) -> Option<usize> {
             footer
         }
     };
-    Some(footer)
+    Some(select_footer(rows, footer).unwrap_or(footer))
 }
 
 /// The row of the footer of a menu, picker or dialog that has the screen, if one shows.
@@ -482,6 +505,79 @@ pub(super) struct Panel {
     /// A question's own header (" ☐ Colour" reads "Colour"); empty for a form's row of tabs and
     /// for any other menu.
     pub header: String,
+    pub form: Option<FormTabs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FormTabs {
+    /// The question headers and whether the CLI marks them answered.
+    pub questions: Vec<(String, bool)>,
+    /// The highlighted tab, when it can be read (Submit is after the questions).
+    pub current: Option<usize>,
+    /// The terminal's review, not a reconstruction of answers on unseen pages.
+    pub answers: Vec<(String, String)>,
+}
+
+/// Read the tab labels from raw cells: `clean` would lose the tab separators and the selected
+/// tab's background. The outer arrows and the final Submit marker are part of the shape.
+fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
+    let raw = screen.row_text(row);
+    let raw = raw.trim_end();
+    let inside = raw.strip_prefix("←  ")?.strip_suffix("  →")?;
+    let tabs: Vec<_> = inside.split("  ").collect();
+    let (submit, questions) = tabs.split_last()?;
+    if !matches!(*submit, "✔ Submit" | "√ Submit") || !(1..=4).contains(&questions.len()) {
+        return None;
+    }
+    let questions: Vec<(String, bool)> = questions
+        .iter()
+        .map(|tab| {
+            let (label, answered) = [("☐ ", false), ("☒ ", true), ("[ ] ", false), ("[×] ", true), ("[x] ", true)]
+                .into_iter()
+                .find_map(|(marker, answered)| tab.strip_prefix(marker).map(|label| (label.trim(), answered)))?;
+            (!label.is_empty()).then(|| (label.to_owned(), answered))
+        })
+        .collect::<Option<_>>()?;
+    let line = screen.line(row)?;
+    let normal = screen.cell(row, 0);
+    let mut cells = line.cells().iter().filter(|c| !c.is_spacer()).skip(3);
+    let selected: Vec<_> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tab)| {
+            let c = cells.next()?;
+            let _ = cells.nth(tab.chars().count());
+            (c.bg != normal.bg || c.attrs.contains(mdshared_term::Attrs::INVERSE)).then_some(i)
+        })
+        .collect();
+    let current = if let [at] = selected.as_slice() { Some(*at) } else { None };
+    Some(FormTabs { questions, current, answers: Vec::new() })
+}
+
+/// The form header immediately under a rule, above this menu's entries. Search up to the
+/// footer so a cut-off choice list still gets a question notice rather than a permission notice.
+fn form_header(screen: &Screen, footer: usize) -> Option<(usize, FormTabs)> {
+    (1.max(footer.saturating_sub(MENU_ROWS))..footer).rev().find_map(|row| {
+        let raw = screen.row_text(row - 1);
+        let rule = raw.trim();
+        let named = crate::view::chat::submission::screen::named_rule(rule);
+        ((solid_rule(rule) && rule.chars().count() >= screen.cols()) || named)
+            .then(|| form_tabs(screen, row))
+            .flatten()
+            .map(|tabs| (row, tabs))
+    })
+}
+
+fn form_page_waits(screen: &Screen) -> bool {
+    live_footer(screen).is_some_and(|footer| {
+        let hint = screen.row_text(footer).to_ascii_lowercase();
+        hint.contains("enter to select") && form_header(screen, footer).is_some()
+    })
+}
+
+/// A recognisable question form even if the options or the review aren't readable in full.
+pub(in crate::view::chat) fn form_waits(screen: &Screen) -> bool {
+    !screen.modes().alt_screen && (form_page_waits(screen) || review(screen).is_some())
 }
 
 /// A question's header without its box.
@@ -522,6 +618,12 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
     let entries = (last - 1..=last)
         .map(|row| Entry { row, highlighted: rows[row].0, text: numbered(&rows[row].1).map_or("", |n| n.1).to_owned() })
         .collect();
+    let anchor = (0..last).rev().find(|&row| rows[row].1 == REVIEW)?;
+    let bar = (0..anchor).rev().find(|&row| !rows[row].1.is_empty())?;
+    let mut form = form_tabs(screen, bar)?;
+    (form.questions.len() == review.answers.len()).then_some(())?;
+    form.current = Some(form.questions.len());
+    form.answers = review.answers.clone();
     let answers: Vec<String> = review.answers.iter().map(|(q, a)| format!("{q} → {a}")).collect();
     let menu = Menu { entries, lines: rows.into_iter().map(|(_, text)| text).collect(), footer: last + 1 };
     Some(Panel {
@@ -532,6 +634,7 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
         notes: Vec::new(),
         question: true,
         header: String::new(),
+        form: Some(form),
     })
 }
 
@@ -540,6 +643,9 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
 pub(in crate::view::chat) fn permission_like(screen: &Screen) -> bool {
     if crate::attention::screen_permission_prompt(screen) {
         return true;
+    }
+    if form_page_waits(screen) {
+        return false;
     }
     let lines: Vec<String> =
         (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1.to_lowercase().replace('’', "'")).collect();
@@ -564,11 +670,18 @@ pub(in crate::view::chat) fn permission_like(screen: &Screen) -> bool {
 }
 
 pub(super) fn panel(screen: &Screen) -> Option<Panel> {
-    if permission_like(screen) || screen.modes().alt_screen {
+    if screen.modes().alt_screen || crate::attention::screen_permission_prompt(screen) {
         return None;
     }
     if let Some(review) = review_panel(screen) {
         return Some(review);
+    }
+    if form_page_waits(screen) {
+        // Don't fall through to a generic numbered menu if the page can't be read in full.
+        return form_panel(screen);
+    }
+    if permission_like(screen) {
+        return None;
     }
     let lines: Vec<String> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
     // Only a footer at the bottom of what the CLI draws: an old menu left in the output above has
@@ -577,8 +690,13 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
     // The list of calls auto mode blocked is never a menu of plain choices: Enter on a row
     // approves that call, and Esc applies what was marked. Its own card reads it (`blocked`);
     // one it cannot read shows as rows only, with Esc only while Esc just closes.
-    let blocked = lines[footer].to_lowercase().contains(BLOCKED_APPROVE);
-    let esc = lines[footer].to_lowercase().contains(if blocked { "esc to close" } else { "esc" });
+    let hint = lines[footer].to_lowercase();
+    let blocked = hint.contains(BLOCKED_APPROVE);
+    let esc = if blocked {
+        hint.contains("esc to close")
+    } else {
+        hint.contains("esc") || select_footer(&lines, footer).is_some()
+    };
     let menu = if blocked { None } else { walk_menu(screen) };
     let mut title = menu.as_ref().and_then(|m| m.above(4).last().map(|s| (*s).to_owned())).unwrap_or_default();
     // A question Claude asks: its text is every row between its tab row and its choices, and
@@ -617,7 +735,67 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
         rows.remove(0);
     }
     let rows = rows.into_iter().map(|(_, text)| text.clone()).collect();
-    Some(Panel { title, menu, rows, esc, notes, question, header })
+    Some(Panel { title, menu, rows, esc, notes, question, header, form: None })
+}
+
+fn form_panel(screen: &Screen) -> Option<Panel> {
+    let menu = walk_menu(screen)?;
+    let (bar, mut tabs) = form_header(screen, menu.footer)?;
+    let first = menu.entries.first()?.row;
+    let (chat, choices) = menu.entries.split_last()?;
+    (bar < first && chat.text == CHAT_ABOUT && choices.len() >= 2).then_some(())?;
+    select_footer(&menu.lines, menu.footer)?;
+    let text = &menu.lines[bar + 1..first];
+    (!text.iter().any(|row| rule(row))).then_some(())?;
+    let title = collapse(&text.join(" "));
+    (!title.is_empty()).then_some(())?;
+    let notes = menu
+        .entries
+        .iter()
+        .zip(menu.entries.iter().skip(1))
+        .map(|(entry, next)| rows_between(&menu, entry.row + 1, next.row))
+        .collect();
+    // Text-only recordings have no selected-tab colours. Sequentially answered forms can still
+    // show the next unanswered tab when all the ticks precede it.
+    if tabs.current.is_none()
+        && let Some(at) = tabs.questions.iter().position(|(_, answered)| !answered)
+        && tabs.questions[at..].iter().all(|(_, answered)| !answered)
+    {
+        tabs.current = Some(at);
+    }
+    let header = tabs.current.and_then(|at| tabs.questions.get(at)).map(|q| q.0.clone()).unwrap_or_default();
+    Some(Panel {
+        title,
+        menu: Some(menu),
+        rows: Vec::new(),
+        esc: true,
+        notes,
+        question: true,
+        header,
+        form: Some(tabs),
+    })
+}
+
+/// The rule separating terminal conversation from a waiting card. Prefer the rule above its
+/// first choice, not the inner rule above "Chat about this". No guessed start for a clipped card.
+pub(in crate::view::chat) fn context_boundary(screen: &Screen) -> Option<usize> {
+    let full = |row| {
+        let raw = screen.row_text(row);
+        let text = raw.trim();
+        solid_rule(text) && text.chars().count() >= screen.cols()
+            || crate::view::chat::submission::screen::named_rule(text)
+    };
+    if review(screen).is_some() {
+        let anchor = (0..screen.rows()).rev().find(|&row| clean(&screen.row_text(row)).1 == REVIEW)?;
+        return Some(form_header(screen, anchor)?.0 - 1);
+    }
+    let footer = live_footer(screen)?;
+    if let Some((row, _)) = form_header(screen, footer) {
+        return Some(row - 1);
+    }
+    let view = question_view(screen);
+    let first = menu(&view).and_then(|m| m.entries.first().map(|e| e.row)).unwrap_or(footer);
+    (first.saturating_sub(MENU_ROWS)..first).rev().find(|&row| full(row))
 }
 
 /// Where a panel starts: under the nearest full-width solid rule above its footer. A panel

@@ -1626,7 +1626,7 @@ the terminal"). Ready is the CLI's input shown idle: the live cursor's input row
 under the input box's rule where Claude Code draws without Unicode; boxed rows too) visibly empty,
 SGR-faint placeholder and suggestion characters aside; no working line (the interrupt hint in the
 rows under the input, or the CLI's own spinner line right above it: never those words in an answer);
-no recognized menu, permission question or alternate screen; bracketed-paste mode; and at least
+no recognized menu, question, permission prompt or alternate screen; bracketed-paste mode; and at least
 750 ms without terminal output or input. A message Chat just submitted must have shown first (newer
 output, or five seconds). The transcript only hints: it shows no completion for a resumed session,
 its last record after an Esc reads as a running turn, and a command or a key in the terminal leaves
@@ -1715,8 +1715,10 @@ the CLI may be waiting for an answer ("Claude Code may be waiting for your answe
 terminal."). Under the working line the same silence is a slow tool. A BEL counts only while the
 screen shows neither the working line nor an idle input (an idle input clears the bell). Neither
 that wait nor the bell opens the drawer by itself any more: the terminal card shows the screen
-instead (below). A permission prompt Chat cannot read whole and a process exit still open it.
-When it opens for a permission prompt Chat cannot read whole, or a card's answer could not go, or
+instead (below). An unreadable question form also gets the terminal card and says "Answer
+Claude's question in the terminal". An unreadable permission prompt still opens the drawer
+and says "permission question", and a process exit still opens it. When the drawer opens
+for a permission prompt, or a card's answer could not go, or
 "Open terminal" on a card or **Answer in terminal** on the terminal card is clicked, the terminal
 takes the keyboard, so the answer can be typed at once; an automatic opening, or a card's answer
 that could not go, leaves it with Chat while a key went to the message box within the last second,
@@ -1727,7 +1729,7 @@ Chat sends dialog keys only after a click (see Questions and Permission prompts)
 exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
-rang, a permission prompt Chat cannot read whole is shown with the drawer closed, or a send is
+rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
 refused because the screen cannot be read (the check, prompt, input, menu and full-screen
 refusals, while the gate is not Ready), and the drawer is closed and no question card shows the
 prompt, a card above the message box shows the part of the live screen that matters, with the
@@ -1747,6 +1749,28 @@ one a card in Chat answers: a question, a request, a menu, a slash command; for 
 screen readable again), unless the user resized, closed or reopened the drawer, or typed in Chat,
 since the click. The card goes once Chat can read the screen again or the terminal is in view. Stop sends Escape at most once per freshly
 verified active turn.
+
+**Text before a waiting card** (`view/chat/screen_context.rs`). Claude Code can draw its reply
+and a waiting question before it writes either to the transcript. While a question or a
+screen-read card waits, Chat looks up from the card's top rule for the latest visible assistant
+prose block. It needs Claude's column-zero bullet and stops at a user prompt or a CLI status
+bullet such as "Updated plan". A bullet followed by a `⎿` result isn't prose. It does not copy
+the user's echo, tool output, the working line, or the dialog itself. It looks back at most 48
+screen rows and shows at most 10 rows and 1,600 characters, further limited by the window.
+The excerpt is literal text, without control or bidi override characters, links, or Markdown
+rendering. "From terminal · Not yet in transcript" marks it above the card. It never becomes
+a conversation item, a prompt, or input to the CLI. If the terminal card has that same block,
+its grid starts below it instead.
+
+The excerpt is omitted when it matches assistant text in the current turn, including the
+transcript's parsed text (fences without their language, reference labels, wrapped table cells).
+Record arrival alone doesn't tell which text the excerpt is: older assistant prose, tool,
+queue and notice records do not replace it. A confirmed match is remembered for that turn and
+assistant item through redraws; changed text is checked against that item again, not matched
+just by a shared prefix. The transcript is
+drawn normally and the excerpt is removed, not appended or duplicated. The excerpt goes when
+the card is gone.
+
 **Command results and shell mode.** A `<local-command-stdout>` (or `-stderr`) record becomes a finished
 row named after the slash command before it, and `<bash-input>` with its `<bash-stdout>`/`<bash-stderr>`
 becomes a "Shell" row (`! command`). Both are quiet tool rows (see the conversation look above). A
@@ -1806,7 +1830,8 @@ Any menu whose footer (an "Esc to …"/"Enter to …" hint, or arrows with navig
 last row by the input shows as a card when no question or permission card covers it: its title row
 and its numbered choices as buttons, answered like a question (arrows, then Enter once the screen
 shows the highlight on that row with the same title and choices); the step ends as soon as that
-menu is gone. A menu without numbered rows is a "Claude Code panel", read from its own top: under the
+menu is gone. Esc is offered when the selection footer ends in "Esc to cancel", even when the
+hint wraps onto a separate row. A menu without numbered rows is a "Claude Code panel", read from its own top: under the
 nearest full-width solid rule above its footer, without the settings dialog's tab row ("Settings
 Status Config Usage Stats"), whose selected (inverse) tab becomes the card's title. A panel taller
 than the terminal has no rule on screen; it is then read from the top of the screen, unless the rows
@@ -1822,7 +1847,9 @@ prompt never shows as a menu card: within 24 rows of its footer a "Do you want t
 to" row, "Tab to amend", "don't ask again" or "tell Claude what to do", or Yes and No choices over
 "Esc to cancel". Only the menu's own rows are read for these: those below the nearest rule above
 the footer (the CLI draws its prompts and menus under one), so the same words in the conversation
-above do not count; with no rule in those 24 rows, all of them do. Unless a question card answers that menu, the gate treats it as a permission
+above do not count; with no rule in those 24 rows, all of them do. A question form has its own
+positive screen shape (see Forms), so words in its question do not make it a permission prompt.
+Otherwise, unless a transcript question card answers the menu, the gate treats it as a permission
 prompt: one Chat recognises gets a permission card (see Permission prompts), one that only looks
 like a prompt is left to the terminal (drawer, notice). The list of calls auto mode blocked
 (/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu either: Enter
@@ -1831,11 +1858,10 @@ on a row approves that call, so it has a card of its own (see Denied permissions
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it
 is answered or declined (checked with copies of the transcript while a question waited 30 s; a
 `Write`, `Bash` or `ExitPlanMode` call is written at once). So while a question waits the screen is
-all there is, and it shows through the menu card (see CLI menus): "Claude asks", the question's
-text (every row between its tab row, " ☐ Header" or a form's "←  ☐ A  ☐ B  ✔ Submit  →", and its
-choices), each choice with the description the screen shows under it, a form page's unnumbered
-Next or Submit row where the arrow keys reach it, and the review ("Review your answers", which has
-no footer) as its two entries with the answers in the title. A click moves the highlight and
+all there is, and it shows through the question card read from the screen: "Claude asks", the
+question's text (every row between its header and its choices), and each choice with the
+description the screen shows under it. Forms also show the tabs and the terminal's final review
+(see Forms). A click moves the highlight and
 presses Enter under the menu card's checks; a box is ticked the same way. The working line reads
 "Waiting for your answer" while that card shows, whatever the transcript says. The user's own answer goes
 through the card's field while the question's "Type something" row is as the CLI first draws it
@@ -1900,11 +1926,11 @@ only while current, so its mark wins (recorded, fixture `preview_chat`). So a ca
 key. Notes (`n`) are left to the terminal. Whether the transcript holds the call while the
 question waits differs from run to run (two tries of the same recording: once it did, once not):
 Chat shows the card built from the call, with its previews, whenever the call is there, and the
-menu card read from the screen (choices, "Chat about this", no preview) otherwise; the check's
+question card read from the screen (choices, "Chat about this", no preview) otherwise; the check's
 `asked` key accepts either.
 
 **Forms.** Several questions, or a multi-select one, are a form (decided 2026-11-27: it was the main
-reason to open the terminal). The card shows one question at a time under a row of tabs, as the
+reason to open the terminal). With the call in the transcript, the card shows one question at a time under a row of tabs, as the
 terminal's form has them (2026-11-28): each question's header (or "Question n" without one), then
 Submit. A tab turns the card's page; an answered question's tab has a tick, the shown one is
 filled, and the one the terminal's form shows now has a dot (the same reading as before every key:
@@ -1939,6 +1965,19 @@ the run before the next key, says why and leaves the rest to the terminal. "Chat
 Esc act on the form question the screen shows. Recorded from Claude Code 2.1.332 (the `ask_*`,
 `form_*` and `multi_*` fixtures): a lone single-choice question has no tab row and no review; a lone
 multi-select question has both. A call whose input cannot be read stays terminal-only.
+
+Without the call, Chat reads the form's tab bar and options from the terminal. It shows the tab
+labels, ticks and current page, but the tabs do not navigate: other pages' questions aren't on
+screen yet. Choosing a single answer advances the terminal's form; multi-select choices tick
+on that page, and **Next** or **Review answers** advances. Chat uses the same arrow and Enter
+keys, and waits for a fresh screen with the same form and choice under the highlight before
+Enter after a move. A click drawn for an old page does not answer a new one. At Submit the
+screen card lists the terminal review's question-and-answer pairs, one per tab; **Submit answers**
+confirms only that same review, and **Cancel** uses the terminal's own cancellation choice. A
+clipped or changed page or review is not answered by guessing. The footer is read as a block
+from "Enter to select" through "Esc to cancel", including wrapped hints. Tests replay the `preview_form_*`
+and `form_*` recordings without the transcript call and use a synthetic four-tab screen for the
+reported shape.
 
 **Permission prompts.** These used to be answered only in the terminal. The owner gave that rule up
 (2026-11-27): "give that up, otherwise all I see is that chat has stopped. convenience trumps". The
