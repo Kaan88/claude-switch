@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Handovers: “When the context reaches” now offers 40% without editing the config file.
+
 ## 0.1.7 (2026-11-28)
 
 - Plugin: `/switch-handover:switch-compact` reports Claude Switch's result again when Claude runs it

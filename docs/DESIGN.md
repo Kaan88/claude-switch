@@ -915,7 +915,7 @@ it ask first, since nothing else keeps its context in bounds. Sign-in tabs never
 A worker reads each watched tab's verified transcript tail (512 KiB, at most every 5 seconds and
 only when the file changed) for the last request's context size (input plus cache tokens, as the
 Chat view's context chip), the model and whether the turn has ended with no tool pending. The
-threshold is **When the context reaches**: either a set percentage (50–90 %; a hand-edited value
+threshold is **When the context reaches**: either a set percentage (40–90 %; a hand-edited value
 from 40 to 95 is kept) or, by default, where Claude Code would have compacted, as far as Switch
 can read it: the window is `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` from the
 account's `settings.json` (its `env` first, then Switch's own environment), otherwise the
