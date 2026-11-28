@@ -70,7 +70,24 @@ fn windows_read_path(path: &str) -> Option<String> {
         && rest.split('/').all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
         && !rest.contains([':', '*', '?', '"', '<', '>', '|', '\u{2026}'])
         && !rest.chars().any(char::is_control))
-    .then(|| path.to_ascii_lowercase())
+    .then(|| path.to_owned())
+}
+
+#[cfg(windows)]
+fn same_path_case(a: &str, b: &str) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let a: Vec<_> = a.encode_utf16().collect();
+    let b: Vec<_> = b.encode_utf16().collect();
+    let (Ok(na), Ok(nb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else { return false };
+    // SAFETY: both pointers are valid for the corresponding UTF-16 lengths for the whole call.
+    let order = unsafe { CompareStringOrdinal(a.as_ptr(), na, b.as_ptr(), nb, 1) };
+    order == CSTR_EQUAL
+}
+
+#[cfg(not(windows))]
+fn same_path_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<(Prompt, usize)> {
@@ -96,7 +113,7 @@ pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<
         _ => return None,
     };
     let file = rows.next()?.strip_prefix("Read(")?.strip_suffix(')')?;
-    if windows_read_path(file)? != windows_read_path(saved.to_str()?)? {
+    if !same_path_case(&windows_read_path(file)?, &windows_read_path(saved.to_str()?)?) {
         return None;
     }
     // The outside-read dialog adds fixed explanatory text after the call. In particular, don't

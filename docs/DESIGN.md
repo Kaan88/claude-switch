@@ -987,7 +987,7 @@ a longer paste could be slow to show and the wait would end after `/clear` alrea
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
-verbatim prefix and ASCII case differences aside). A path that wraps at a terminal cell is read
+verbatim prefix and ordinal case differences aside). A path that wraps at a terminal cell is read
 across those cells, but a clipped or ambiguous path is not guessed. Switch never adds an allow
 rule or agrees to keep allowing outside reads. The permission keys check the same on-screen
 request again before Enter. A different or unreadable request is left to the user. When the message is taken, the

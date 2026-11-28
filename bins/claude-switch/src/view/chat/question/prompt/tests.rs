@@ -11,6 +11,12 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     let saved = Path::new(r"\\?\c:/USERS/user1/AppData/Local/Temp/cs-hand/data/handover/one/h.md");
     let (prompt, choice) = handover_read(&screen, saved).expect("the real manual-mode Read");
     assert_eq!((choice, prompt.choices[choice].as_str()), (0, "Yes"));
+    #[cfg(windows)]
+    {
+        let screen = recorded(&PERM_READ_OUTSIDE.replace(r"\one\h.md)", r"\öNE\h.md)"));
+        let saved = Path::new(r"\\?\c:/USERS/user1/AppData/Local/Temp/cs-hand/data/handover/Öne/H.md");
+        assert!(handover_read(&screen, saved).is_some(), "Windows compares non-ASCII case ordinally");
+    }
     for bad in [
         r"h.md",
         r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\H.md.old",
