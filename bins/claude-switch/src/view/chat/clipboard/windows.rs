@@ -15,8 +15,8 @@ use windows_sys::w;
 
 use super::{
     Backup, DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture,
-    RestorePoll, RestoreReport, ShowError, budget, dib, dib_size, png_dimensions, png_into_dib, png_thumbnail,
-    smaller_png, valid_dimensions,
+    RestorePoll, RestoreReport, ShowError, StartError, budget, dib, dib_size, png_dimensions, png_into_dib,
+    png_thumbnail, smaller_png, valid_dimensions,
     worker::{Lane, Task},
 };
 use formats::{Entry, PreparedBlock};
@@ -329,18 +329,18 @@ pub(in crate::view::chat) struct Lease {
 }
 
 impl Lease {
-    pub fn start(report: RestoreReport, wake: Option<crate::view::Wake>) -> Result<Self, &'static str> {
+    pub fn start(report: RestoreReport, wake: Option<crate::view::Wake>) -> Result<Self, StartError> {
         if STAGING.swap(true, Ordering::AcqRel) {
-            return Err(BUSY);
+            return Err(StartError::Busy);
         }
         let _permit = Permit;
-        let owner = Owner::new()?;
+        let owner = Owner::new().map_err(StartError::Other)?;
         // SAFETY: Registered names are static and NUL terminated. The second format opts
         // temporary pictures out of Windows clipboard history and sync.
         let marker = unsafe { RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.1")) };
         let excluded = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
         if marker == 0 || excluded == 0 {
-            return Err(WRITE);
+            return Err(StartError::Other(WRITE));
         }
         let session = Session { _permit, owner, marker, excluded, report, wake };
         Ok(Self { session: Some(session), saved: None, failed: false })

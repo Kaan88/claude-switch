@@ -16,6 +16,8 @@
   can keep across all tabs.
 - Chat keeps a picture send queued if Claude Code redraws its input while the picture is being
   prepared. A failed picture job no longer disables later pastes or sends.
+- Queued picture sends keep their send mode while waiting for the clipboard. If a picture worker
+  exits, attachments it couldn’t process report an error instead of staying on Loading.
 
 ## 0.1.7 (2026-11-28)
 

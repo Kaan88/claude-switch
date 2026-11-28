@@ -33,6 +33,12 @@ impl RestoreReport {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartError {
+    Busy,
+    Other(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShowError {
     Unsaved,
     Other(&'static str),
@@ -393,8 +399,8 @@ impl PreparedPicture {
 
 #[cfg(not(windows))]
 impl Lease {
-    pub fn start(_: RestoreReport, _: Option<super::super::Wake>) -> Result<Self, &'static str> {
-        Err("Picture input is unavailable on this platform.")
+    pub fn start(_: RestoreReport, _: Option<super::super::Wake>) -> Result<Self, StartError> {
+        Err(StartError::Other("Picture input is unavailable on this platform."))
     }
 
     pub fn show(&mut self, _: PreparedPicture, _: bool) -> Result<(), ShowError> {

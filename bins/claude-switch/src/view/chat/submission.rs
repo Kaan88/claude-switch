@@ -100,9 +100,8 @@ pub(super) struct Queue {
     /// Queued while a new chat's transcript was still to come: the reader starting on it is not
     /// another session.
     awaiting: bool,
-    /// Send now was asked for while the CLI's input did not read empty: the draft goes into the
-    /// running turn by itself once it does, instead of waiting for the turn's end.
-    now: bool,
+    /// Keep the requested gate when waiting for a clean input or for the clipboard permit.
+    intent: Intent,
     prepared: Option<clipboard::QueuedPicture>,
 }
 
@@ -115,7 +114,7 @@ struct Stop {
 impl Queue {
     /// Send now was asked for and waits for an input that reads empty.
     pub(super) fn sends_now(&self) -> bool {
-        self.now
+        self.intent == Intent::Now
     }
 
     fn completed(&self, info: &ChatInfo) -> bool {
@@ -185,7 +184,14 @@ impl Chat {
     /// A draft queued behind the running turn, as Queue makes it.
     #[cfg(test)]
     pub(super) fn queue_draft(&mut self, generation: u64) {
-        self.queue = Some(Queue { generation, latest: None, stop: None, awaiting: false, now: false, prepared: None });
+        self.queue = Some(Queue {
+            generation,
+            latest: None,
+            stop: None,
+            awaiting: false,
+            intent: Intent::Draft,
+            prepared: None,
+        });
     }
 
     pub(super) fn interrupt_submission(&mut self) {
@@ -282,6 +288,17 @@ impl Chat {
             return Ok(None);
         }
         clipboard::prepare(picture, self.clipboard_wake.clone()).map(Some)
+    }
+
+    fn picture_lease(&self) -> Result<Option<clipboard::Lease>, clipboard::StartError> {
+        #[cfg(test)]
+        if self.picture_lease_busy {
+            return Err(clipboard::StartError::Busy);
+        }
+        if self.demo || self.scripted() {
+            return Ok(None);
+        }
+        clipboard::Lease::start(self.clipboard_restore.clone(), self.clipboard_wake.clone()).map(Some)
     }
 }
 
@@ -415,7 +432,7 @@ fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clip
         latest: pane.model.chat.latest.map(|x| x.0),
         stop: None,
         awaiting: chat.awaiting_transcript,
-        now: young_call || intent == Intent::Now,
+        intent: if young_call { Intent::Now } else { intent },
         prepared: prepared.or(previous),
     });
     chat.error = None;
@@ -472,7 +489,7 @@ impl AppState {
         now: Instant,
         intent: Intent,
         allow_clipboard_loss: bool,
-        prepared: Option<clipboard::QueuedPicture>,
+        released: Option<Queue>,
     ) {
         clear_recovery(tab, now);
         let error = blocked(tab, now, intent);
@@ -533,7 +550,7 @@ impl AppState {
             && error.is_none()
             && (chat.pictures_loading() || !chat.demo && !clean_prompt(&tab.term.screen));
         if draft_waits(intent, error) || picture_waits {
-            queue_send(tab, now, intent, prepared);
+            queue_send(tab, now, intent, released.and_then(|queue| queue.prepared));
             return;
         }
         // Send now while the input does not read empty: it may be mid-redraw, or hold what was
@@ -542,7 +559,7 @@ impl AppState {
             && error == Some(NOT_EMPTY)
             && let Some(queue) = chat.queue.as_mut()
         {
-            queue.now = true;
+            queue.intent = Intent::Now;
             chat.error = None;
             chat.retry = None;
             return;
@@ -553,15 +570,28 @@ impl AppState {
         }
         let demo_text: String = chat.editor.text.chars().take(400).collect();
         if has_pictures {
-            let previous = chat.queue.take().and_then(|queue| queue.prepared);
-            let prepared = prepared.or(previous);
-            let clipboard = match (!chat.demo && !chat.scripted())
-                .then(|| clipboard::Lease::start(chat.clipboard_restore.clone(), chat.clipboard_wake.clone()))
-                .transpose()
-            {
+            let clipboard = match chat.picture_lease() {
                 Ok(clipboard) => clipboard,
-                Err(error) => return chat.refused(error, None),
+                Err(clipboard::StartError::Busy) => {
+                    // A restored queue keeps its prepared block, original intent, and stop
+                    // stamp. No clipboard was changed; retry on a later Chat tick.
+                    if let Some(queue) = released {
+                        chat.queue = Some(queue);
+                    } else if let Some(queue) = chat.queue.as_mut() {
+                        queue.intent = intent;
+                        chat.error = None;
+                        chat.retry = None;
+                    } else {
+                        queue_send(tab, now, intent, None);
+                    }
+                    return;
+                }
+                Err(clipboard::StartError::Other(error)) => {
+                    chat.queue = None;
+                    return chat.refused(error, None);
+                }
             };
+            let prepared = released.or_else(|| chat.queue.take()).and_then(|queue| queue.prepared);
             let mut wait = ImageWait {
                 due: now + IMAGE_TIMEOUT,
                 stamp,
@@ -795,13 +825,7 @@ impl AppState {
                 chat.refused("The session changed or ended. The queue was cancelled; draft kept.", None);
                 return true;
             }
-            let intent = if queue.interrupted(tab, now) {
-                Intent::Interrupted
-            } else if queue.now {
-                Intent::Now
-            } else {
-                Intent::Draft
-            };
+            let intent = if queue.interrupted(tab, now) { Intent::Interrupted } else { queue.intent };
             // The screen's idle input releases it as a newer completion does: the transcript may
             // never show one (an interrupted turn, a command, a resumed session).
             let idle = chat.screen_idle(&tab.term, now);
@@ -811,13 +835,15 @@ impl AppState {
                 && !chat.pictures_loading()
                 && chat.waiting().is_none()
                 && !chat.enter_only()
-                && (matches!(intent, Intent::Interrupted | Intent::Now) || idle || queue.completed(&pane.model.chat))
+                && (matches!(intent, Intent::Interrupted | Intent::Now | Intent::Override)
+                    || idle
+                    || queue.completed(&pane.model.chat))
                 && blocked(tab, now, intent).is_none()
                 && (chat.demo || clean_prompt(&tab.term.screen))
             {
-                let prepared = tab.pane.as_mut().unwrap().chat.queue.take().and_then(|queue| queue.prepared);
-                Self::send_with_intent(tab, now, intent, false, prepared);
-                return true;
+                let released = tab.pane.as_mut().unwrap().chat.queue.take();
+                Self::send_with_intent(tab, now, intent, false, released);
+                return changed || tab.pane.as_ref().unwrap().chat.queue.is_none();
             }
         }
         if chat.staging.retry.as_ref().is_some_and(|retry| !retry.stamp.matches(tab)) {

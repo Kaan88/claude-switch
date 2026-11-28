@@ -2287,7 +2287,9 @@ decoded pixels). The UI publishes those blocks without copying the decoded image
 If a redraw or existing terminal text temporarily blocks the first Alt+V, the send returns to
 the normal queue without holding the clipboard. The first prepared bitmap stays cached when
 there is room in the process-wide budget; otherwise it is rebuilt when the input is ready.
-A picture job that panics fails that job, not the worker lane; a disconnected lane restarts.
+The queue keeps the requested send gate and the prepared bitmap while another handoff or restore
+holds the clipboard permit. A picture job that panics fails that job, not the worker lane. If a
+lane exits, its buffered jobs wake the app with errors and the next request restarts the lane.
 Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
 to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
 confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during

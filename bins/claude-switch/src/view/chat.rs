@@ -301,6 +301,8 @@ pub struct Chat {
     #[cfg(test)]
     fail_clipboard_backup: bool,
     #[cfg(test)]
+    picture_lease_busy: bool,
+    #[cfg(test)]
     handoff_tasks: std::collections::VecDeque<clipboard::worker::Task<clipboard::PreparedPicture>>,
     /// A test's tab: gated like a real one (not the demo), with its writes only recorded.
     #[cfg(test)]
