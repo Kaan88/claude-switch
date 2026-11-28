@@ -96,41 +96,25 @@ pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
         .is_some_and(|(a, b)| same_path_case(&a, &b))
 }
 
-/// Only with an exact pending Read in the transcript can the renderer's line breaks stand for
-/// a wrap (and, at a word boundary, a missing space). Every other character must still be shown.
-fn wrapped_read_matches<'a>(first: &str, rows: &mut impl Iterator<Item = &'a str>, saved: &Path) -> Option<()> {
-    let expected = windows_read_path(saved.to_str()?)?;
-    let first = first.replace('\\', "/");
-    let first = first.strip_prefix("//?/").unwrap_or(&first);
-    let mut remaining = expected.as_str();
-    let mut consume = |piece: &str, seam: bool| {
-        let prefix = |s: &str| {
-            let end = s.char_indices().nth(piece.chars().count()).map_or(s.len(), |(i, _)| i);
-            same_path_case(&s[..end], piece).then_some(end)
-        };
-        if let Some(n) = prefix(remaining) {
-            remaining = &remaining[n..];
-            true
-        } else if seam
-            && let Some(after) = remaining.strip_prefix(' ')
-            && let Some(n) = prefix(after)
-        {
-            remaining = &after[n..];
-            true
-        } else {
-            false
-        }
-    };
-    if !consume(first, false) {
+/// With the transcript's corroboration, join only actual terminal wraps. No trimming continuation
+/// indentation or inferring a space at a seam: a software wrap is not an exact on-screen path.
+fn wrapped_read_matches(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {
+    if !screen.line(rows.start)?.wrapped() {
         return None;
     }
+    let mut text = String::new();
     for row in rows {
-        let row = row.trim_start_matches(' ').replace('\\', "/");
-        if let Some(last) = row.strip_suffix(')') {
-            return (consume(last, true) && remaining.is_empty()).then_some(());
-        }
-        if !consume(&row, true) {
+        let line = screen.line(row)?;
+        let mut chars = line.cells().iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch);
+        // A blank at the end of a wrapped row could be cell padding, e.g. before a wide glyph.
+        if line.wrapped() && chars.clone().next_back().is_none_or(char::is_whitespace) {
             return None;
+        }
+        text.extend(&mut chars);
+        if !line.wrapped() {
+            let text = text.trim_end();
+            let file = text.strip_prefix(' ').unwrap_or(text).strip_prefix("Read(")?.strip_suffix(')')?;
+            return same_read_path(file, saved).then_some(row);
         }
     }
     None
@@ -142,32 +126,36 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -
     if screen.modes().alt_screen {
         return None;
     }
-    let prompt = shown(screen)?;
-    if !prompt.whole {
-        return None;
-    }
-    let mut rows = prompt.rows.iter().filter(|row| !screens::is_rule(row)).map(String::as_str);
-    let title = rows.next()?;
-    let once = match (title, prompt.question.as_str()) {
+    let permission = screens::permission(screen)?;
+    let body = screens::permission_body(screen, &permission)?;
+    let rows: Vec<_> = body.clone().filter_map(|row| Some((row, screens::permission_row(screen, row)?))).collect();
+    let mut visible = rows.iter().filter(|(_, text)| !screens::is_rule(text));
+    let (_, title) = visible.next()?;
+    let choices = permission.menu.texts();
+    let once = match (title.as_str(), permission.question.as_str()) {
         ("Read file", "Do you want to proceed?")
-            if prompt.choices.first().is_some_and(|text| text == "Yes")
-                && prompt.choices.last().is_some_and(|text| text == "No") =>
+            if choices.first().is_some_and(|text| text == "Yes") && choices.last().is_some_and(|text| text == "No") =>
         {
             0
         }
-        (OUTSIDE_READ_TITLE, OUTSIDE_READ_ASK) if prompt.choices == OUTSIDE_READ_CHOICES => 3,
+        (OUTSIDE_READ_TITLE, OUTSIDE_READ_ASK) if choices == OUTSIDE_READ_CHOICES => 3,
         _ => return None,
     };
-    let first = rows.next()?.strip_prefix("Read(")?;
-    if !first.strip_suffix(')').is_some_and(|file| same_read_path(file, saved)) {
-        if !corroborated {
-            return None;
-        }
-        wrapped_read_matches(first, &mut rows, saved)?;
-    }
+    let (row, text) = visible.next()?;
+    let file = text.strip_prefix("Read(")?;
+    let end = if file.strip_suffix(')').is_some_and(|file| same_read_path(file, saved)) && !screen.line(*row)?.wrapped()
+    {
+        *row
+    } else if corroborated {
+        wrapped_read_matches(screen, *row..body.end, saved)?
+    } else {
+        return None;
+    };
     // The outside-read dialog adds fixed explanatory text after the call. In particular, don't
     // accept a second target, a symlink warning, or some other information about the actual Read.
-    let rest = screens::collapse(&rows.collect::<Vec<_>>().join(" "));
+    let rest = screens::collapse(
+        &visible.filter(|(row, _)| *row > end).map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" "),
+    );
     if !rest.is_empty()
         && !(once == 3
             && rest.starts_with("Auto mode and the sandbox read outside the working directories without asking. ")
@@ -176,7 +164,15 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -
     {
         return None;
     }
-    Some((prompt, once))
+    Some((
+        Prompt {
+            rows: rows.into_iter().map(|(_, text)| text).collect(),
+            question: permission.question,
+            choices,
+            whole: true,
+        },
+        once,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

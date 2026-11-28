@@ -202,6 +202,7 @@ impl AppState {
         tab.rename = None;
         tab.cli_rename = live.then(|| crate::tabs::CliRename::new(session, name));
         tab.cli_rename_status = live.then_some("Waiting for an idle Claude Code prompt.");
+        tab.cli_rename_notice_floor = None;
         if live {
             self.toast("Renamed in Switch. Claude Code gets the name when its prompt is idle.".into(), now);
         }
@@ -311,9 +312,15 @@ mod tests {
         let t = app.tabs.get(tab).unwrap();
         assert_eq!(t.rename, None, "the label follows the mark, which also survives a restart");
         assert_eq!(t.cli_rename, Some(crate::tabs::CliRename::new(session.id.clone(), "toolkit")));
+        let t = app.tabs.get_mut(tab).unwrap();
+        t.cli_rename = None;
+        t.cli_rename_status = Some("Earlier failed rename");
+        t.cli_rename_notice_floor = Some((0, 0, now + std::time::Duration::from_secs(30)));
         app.rename_tab(now, tab, "");
         assert_eq!(app.marks.name(&session.id), None, "blank goes back to the derived name");
-        assert_eq!(app.tabs.get(tab).unwrap().cli_rename, None, "and asks Claude Code for nothing");
+        let t = app.tabs.get(tab).unwrap();
+        assert_eq!(t.cli_rename, None, "and asks Claude Code for nothing");
+        assert!(t.cli_rename_status.is_none() && t.cli_rename_notice_floor.is_none(), "no stale notice or watch");
     }
 
     #[test]

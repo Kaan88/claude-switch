@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Auto Handover caps configured windows at 200K when long context is explicitly disabled.
+- Automatic handover Read approval joins only actual terminal-cell wraps and never infers
+  missing spaces in the saved path.
+- A final rename warning no longer keeps an idle hidden tab polling indefinitely.
 
 - Pending renames yield to terminal typing, stop bounded take-back attempts if the line won't
   clear, and leave unrelated Chat drafts and notices alone. Rename warnings clear after the next turn.

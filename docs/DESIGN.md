@@ -994,8 +994,9 @@ running session has no rule for that file, which lies outside the project folder
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
 verbatim prefix and ordinal case differences aside). A pending transcript call, when present, must
-also be a Read whose `file_path` is that exact file. A wrapped path is read only when the transcript
-corroborates it and the screen shows every part; without the call the screen must show the whole path on one row.
+also be a Read whose `file_path` is that exact file. A wrapped path requires that corroboration
+and an exact join of terminal-cell wraps; a software wrap or a missing space is left for the user
+to answer. Without a pending call, the screen must show the whole path on one row.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
@@ -1441,6 +1442,7 @@ be read at rest. If the line clears, Switch tries the rename again (at most thre
 If terminal input takes over, the process ends, or the session changes, Switch releases the
 stage and never clears anyone else's text. If it could not confirm or complete the rename, the
 tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
+Dedicated polling for that notice stops after 30 seconds; ordinary transcript updates still clear it.
 Other commands typed by Chat still follow their
 ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
 a minute, after which a line still found there is reported. A blank name clears the mark and

@@ -152,12 +152,15 @@ as the second account, Windows Terminal, the desktop hand-over.
 - Try a long handover continued in the same tab in manual and auto mode. Switch now approves the
   exact saved file for that first turn only, and Chat recognizes auto mode's outside-read card.
   Verify manual No still wins if the screen has not redrawn, and a wrapped path is only accepted
-  with the exact pending Read. Tested with the recorded manual prompt and synthetic renderer wraps.
+  with the exact pending Read and terminal-cell wraps. Tests cover the recorded manual prompt,
+  actual terminal-cell wraps, and rejected software wraps that omit a space.
 - Try a handover rename in the running app, including the old `screen-1795900378252` case
   (`/rename toolkit` left typed). Check a hidden tab, recent typing in both terminal layouts,
-  bounded take-back, composer notices, and the warning dot clearing after the next turn.
+  bounded take-back, composer notices, and the warning dot clearing after the next turn even
+  after the 30-second dedicated watch has stopped.
 - In a live account with a long-context opt-in, check that a 500K configured window on a model
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
+  With `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, verify the same setting instead trips at 190K.
 
 ## Later (the owner's list)
 

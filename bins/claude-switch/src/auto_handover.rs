@@ -649,11 +649,15 @@ mod tests {
     #[test]
     fn disabling_long_context_caps_the_configured_window_at_200k() {
         let dir = crate::testing::Scratch::created("cs-auto-short-window");
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"1"},"autoCompactWindow":500000}"#,
-        )
-        .unwrap();
+        let settings = serde_json::json!({
+            "env": {
+                "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "",
+                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": ""
+            },
+            "autoCompactWindow": 500000
+        });
+        std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let mut opus = sample(189_999, true);
         opus.model = Some("claude-opus-4-6[1m]".into());
         let limits = account_limits(&dir, opus.model.as_deref());

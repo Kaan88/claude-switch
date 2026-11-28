@@ -248,7 +248,7 @@ impl AppState {
             let Some(pane) = &tab.pane else { continue };
             if Self::has_chat_work(tab) || Some(tab.id) == active && pane.chat.enabled && pane.chat.commands.loading() {
                 cx.wake_at(now + SUBMISSION_POLL);
-            } else if tab.watches_rename_notice() && (Some(tab.id) != active || !shown_reader) {
+            } else if tab.watches_rename_notice(now) && (Some(tab.id) != active || !shown_reader) {
                 cx.wake_at(pane.next.filter(|at| *at > now).unwrap_or(now + RENAME_NOTICE_POLL));
             }
             if let Some(deadline) = submission::stage_deadline(&pane.chat, now) {
@@ -283,7 +283,7 @@ impl AppState {
                 pane.chat.menus_off = menus_off;
             }
             let work = Self::has_chat_work(tab);
-            let notice = tab.watches_rename_notice();
+            let notice = tab.watches_rename_notice(now);
             if !shown && !work && !notice {
                 continue;
             }

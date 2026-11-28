@@ -73,7 +73,16 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     assert!(super::handover_read(&wrap, Path::new(&path), true).is_some());
     let soft = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\n file.md)", true);
     assert!(handover_read(&soft, saved).is_none());
-    assert!(super::handover_read(&soft, saved, true).is_some(), "a corroborated renderer wrap");
+    assert!(super::handover_read(&soft, saved, true).is_none(), "a soft wrap cannot supply the missing space");
+    let soft_without_space = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\nfile.md)", true);
+    assert!(super::handover_read(&soft_without_space, Path::new("C:/data/onefile.md"), true).is_none());
+
+    // The first row is exactly 100 cells including the margin and `Read(`. A terminal wrap
+    // continues it, but cannot stand for a missing space in the saved path.
+    let prefix = format!("C:/data/{}", "x".repeat(86));
+    let no_space = make(OUTSIDE_READ_TITLE, &format!("Read({prefix}file.md)"), true);
+    assert!(no_space.line(2).unwrap().wrapped());
+    assert!(super::handover_read(&no_space, Path::new(&format!("{prefix} file.md")), true).is_none());
     let clipped = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\n …file.md)", true);
     assert!(super::handover_read(&clipped, saved, true).is_none());
 
@@ -115,12 +124,15 @@ fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
     use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
     use claude_switch_core::transcript::{Item, ItemId};
 
-    let path = Path::new("C:/data/one file.md");
+    let path = format!("C:/data/one file/{}.md", "long".repeat(30));
+    let path = Path::new(&path);
+    let windows_path = format!("\\\\?\\{}", path.to_str().unwrap().to_ascii_uppercase().replace('/', "\\"));
     let set_screen = |f: &mut Live, highlighted| {
         let mut screen = Screen::new(100, 20, 0);
         let mut text = format!(
-            "{}\r\n {OUTSIDE_READ_TITLE}\r\n Read(C:/data/one\r\n file.md)\r\n {OUTSIDE_READ_ASK}\r\n",
-            "─".repeat(100)
+            "{}\r\n {OUTSIDE_READ_TITLE}\r\n Read({})\r\n {OUTSIDE_READ_ASK}\r\n",
+            "─".repeat(100),
+            path.display(),
         );
         for (i, label) in OUTSIDE_READ_CHOICES.iter().enumerate() {
             text.push_str(&format!(" {}{}. {label}\r\n", if i == highlighted { "❯ " } else { "  " }, i + 1));
@@ -159,9 +171,9 @@ fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
     assert!(!super::super::approve_handover_read(f.tab(), now, path));
     pending(&mut f, "Read", "C:/data/wrong.md");
     assert!(!super::super::approve_handover_read(f.tab(), now, path));
-    pending(&mut f, "Bash", "C:/data/one file.md");
+    pending(&mut f, "Bash", &windows_path);
     assert!(!super::super::approve_handover_read(f.tab(), now, path));
-    pending(&mut f, "Read", r"\\?\c:\DATA\one file.md");
+    pending(&mut f, "Read", &windows_path);
     assert!(super::super::approve_handover_read(f.tab(), now, path));
     assert_eq!(f.writes(), [downs(3)]);
     pending(&mut f, "Read", "C:/data/wrong.md");

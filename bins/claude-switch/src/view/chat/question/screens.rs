@@ -428,6 +428,12 @@ pub(super) fn permission(screen: &Screen) -> Option<Permission> {
 /// prompt is taller than the terminal) or the rows do not end in the prompt's question: what
 /// cannot be read whole is not shown as whole.
 pub(super) fn permission_rows(screen: &Screen, prompt: &Permission) -> Option<Vec<String>> {
+    let rows: Vec<_> = permission_body(screen, prompt)?.filter_map(|row| permission_row(screen, row)).collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// Physical rows of the body, including blanks, for checks that need the terminal's wrap flags.
+pub(super) fn permission_body(screen: &Screen, prompt: &Permission) -> Option<std::ops::Range<usize>> {
     let first = prompt.menu.entries.first()?.row;
     let top_rule = |row: usize| {
         let text = screen.row_text(row);
@@ -435,16 +441,14 @@ pub(super) fn permission_rows(screen: &Screen, prompt: &Permission) -> Option<Ve
         text.chars().count() >= screen.cols() && solid_rule(text)
     };
     let top = (0..first).rev().find(|&row| top_rule(row))?;
-    let mut rows: Vec<String> = (top + 1..first)
-        .map(|row| {
-            let text = screen.row_text(row);
-            let text = text.trim_end();
-            text.strip_prefix(' ').unwrap_or(text).to_owned()
-        })
-        .filter(|text| !text.trim().is_empty())
-        .collect();
-    let question = rows.pop()?;
-    (collapse(&question) == prompt.question && !rows.is_empty()).then_some(rows)
+    let question = (top + 1..first).rev().find(|&row| !screen.row_text(row).trim().is_empty())?;
+    (collapse(&screen.row_text(question)) == prompt.question).then_some(top + 1..question)
+}
+
+pub(super) fn permission_row(screen: &Screen, row: usize) -> Option<String> {
+    let text = screen.row_text(row);
+    let text = text.trim_end();
+    (!text.is_empty()).then(|| text.strip_prefix(' ').unwrap_or(text).to_owned())
 }
 
 /// A dashed or solid rule row, as `permission_rows` keeps them.

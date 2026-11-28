@@ -9,6 +9,7 @@ use crate::tabs::{CliRename, Tab};
 /// Attempts before Chat leaves the rename to the user.
 const TRIES: u8 = 3;
 const TYPING_HOLD: Duration = Duration::from_secs(3);
+const NOTICE_WATCH: Duration = Duration::from_secs(30);
 pub(super) const GAVE_UP: &str =
     "Claude Code did not take the session's new name. Type /rename and the name in the terminal to set it.";
 const FIRST_TURN: &str = "Waiting for the handover's first turn.";
@@ -26,26 +27,29 @@ pub(super) fn line(name: &str) -> String {
 }
 
 impl Tab {
-    fn finish_cli_rename(&mut self, status: Option<&'static str>) {
+    fn finish_cli_rename(&mut self, now: Instant, status: Option<&'static str>) {
         self.cli_rename = None;
         self.cli_rename_status = status;
         self.cli_rename_notice_floor = status.and_then(|_| {
             let pane = self.pane.as_ref()?;
             let chat = &pane.model.chat;
             let next = chat.latest.map_or(0, |(at, _)| at.saturating_add(1));
-            Some((chat.generation, pane.transcript_end().unwrap_or(0).max(next)))
+            Some((chat.generation, pane.transcript_end().unwrap_or(0).max(next), now + NOTICE_WATCH))
         });
     }
 
-    pub(super) fn watches_rename_notice(&self) -> bool {
-        self.cli_rename.is_none() && self.cli_rename_notice_floor.is_some() && self.term.ended.is_none()
+    pub(super) fn watches_rename_notice(&self, now: Instant) -> bool {
+        self.cli_rename.is_none()
+            && self.cli_rename_status.is_some()
+            && self.term.ended.is_none()
+            && self.cli_rename_notice_floor.is_some_and(|(_, _, until)| now < until)
     }
 
     pub(super) fn expire_rename_notice(&mut self) -> bool {
         if self.cli_rename.is_some() {
             return false;
         }
-        let Some((generation, floor)) = self.cli_rename_notice_floor else { return false };
+        let Some((generation, floor, _)) = self.cli_rename_notice_floor else { return false };
         let Some(pane) = &self.pane else { return false };
         let chat = &pane.model.chat;
         if chat.generation != generation
@@ -53,7 +57,8 @@ impl Tab {
                 .latest
                 .is_some_and(|(at, phase)| phase == super::ChatPhase::EndTurn && chat.pending.is_none() && at >= floor)
         {
-            self.finish_cli_rename(None);
+            self.cli_rename_status = None;
+            self.cli_rename_notice_floor = None;
             return true;
         }
         false
@@ -82,7 +87,7 @@ impl AppState {
             if let Some(pane) = &mut tab.pane {
                 pane.chat.clear_managed_rename();
             }
-            tab.finish_cli_rename(Some("Claude Code ended before the new name was confirmed."));
+            tab.finish_cli_rename(now, Some("Claude Code ended before the new name was confirmed."));
             return false;
         }
         // A session followed after `/clear` has no transcript (so no verified ID) until its first
@@ -100,7 +105,7 @@ impl AppState {
             if let Some(pane) = &mut tab.pane {
                 pane.chat.clear_managed_rename();
             }
-            tab.finish_cli_rename(None); // Another session now runs here; never rename that one.
+            tab.finish_cli_rename(now, None); // Another session now runs here; never rename that one.
             return false;
         }
         let Some(pane) = tab.pane.as_mut() else {
@@ -139,7 +144,7 @@ impl AppState {
                 tab.cli_rename = Some(CliRename { sent: false, ..next });
                 tab.cli_rename_status = status;
             } else {
-                tab.finish_cli_rename(status);
+                tab.finish_cli_rename(now, status);
             }
             return false;
         }
@@ -163,7 +168,7 @@ impl AppState {
         }
         let line = line(&rename.name);
         if submission::slash_bytes(&line).is_none() {
-            tab.finish_cli_rename(Some(GAVE_UP));
+            tab.finish_cli_rename(now, Some(GAVE_UP));
             return false;
         }
         tab.pane.as_mut().unwrap().chat.staging.result = None;
@@ -570,12 +575,39 @@ mod tests {
         f.chat().fail_clear_once = true;
         tick(&mut f, SECOND);
         assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
-        assert!(!AppState::has_chat_work(f.tab()) && f.tab().watches_rename_notice());
+        let now = f.now;
+        assert!(!AppState::has_chat_work(f.tab()) && f.tab().watches_rename_notice(now));
         assert!(!f.tab().expire_rename_notice(), "old completion is not the next turn");
         f.turn();
         assert!(!f.tab().expire_rename_notice(), "the new turn is still running");
         f.tab().pane.as_mut().unwrap().model.chat.latest = Some((500, super::super::ChatPhase::EndTurn));
         assert!(f.tab().expire_rename_notice());
-        assert!(f.tab().cli_rename_status.is_none() && !f.tab().watches_rename_notice());
+        assert!(f.tab().cli_rename_status.is_none() && !f.tab().watches_rename_notice(now));
+    }
+
+    #[test]
+    fn an_idle_hidden_tab_stops_polling_for_its_rename_notice() {
+        let mut f = withdrawing();
+        f.chat().fail_clear_once = true;
+        tick(&mut f, SECOND);
+        let id = f.tab().id;
+        let now = f.now;
+        assert!(f.tab().watches_rename_notice(now));
+        f.app.tabs.active = None;
+        f.chat().enabled = false;
+        let next = Some(now + SECOND);
+        f.tab().pane.as_mut().unwrap().next = next;
+
+        f.pass(NOTICE_WATCH);
+        let now = f.now;
+        assert!(!f.tab().watches_rename_notice(now));
+        assert_eq!(f.tab().pane.as_ref().unwrap().next, next, "no hidden poll");
+        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT), "the notice itself has not expired");
+
+        // A later ordinary transcript sample on the shown tab still clears the notice.
+        f.app.tabs.active = Some(id);
+        f.tab().pane.as_mut().unwrap().model.chat.latest = Some((500, super::super::ChatPhase::EndTurn));
+        f.pass(SECOND);
+        assert!(f.tab().cli_rename_status.is_none() && f.tab().cli_rename_notice_floor.is_none());
     }
 }
