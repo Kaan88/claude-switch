@@ -211,6 +211,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   through the review, and check the finding appears only once when the transcript catches up.
   Review follow-up checked status bullets, transcript matches across partial redraws, footers
   at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
+  The second review also checked Esc on a wrapped single-question footer at 42 columns and
+  that a remembered reply doesn't hide new text with the same opening words.
   Also seen (screen report `screen-1795902032054`, 00:40, tab "mdplay"): `/rename mdplay` stood on
   the input while a turn was working (item "The `/rename` after a handover…").
 

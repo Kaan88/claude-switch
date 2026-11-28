@@ -8,8 +8,8 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::QUIET;
 use crate::view::chat::question::screens::recorded::{
-    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, FORM_FOUR_SCREEN, FORM_MULTI, FORM_MULTI_NEXT,
-    FORM_MULTI_TYPE, FORM_MULTI_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
+    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, ASK_SINGLE, FORM_FOUR_SCREEN, FORM_MULTI,
+    FORM_MULTI_NEXT, FORM_MULTI_TYPE, FORM_MULTI_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
 };
 use crate::view::chat::question::screens::recorded::{
     PLAIN_EMPTIED, PLAIN_IDLE, PLAIN_INTERRUPTED, PLAIN_NAMED, PLAIN_QUESTION, PLAIN_RESTORED, PLAIN_TRUST,
@@ -865,6 +865,21 @@ fn a_forms_typed_answer_ticks_its_box_and_is_left_for_next_or_submit() {
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(4)));
     assert_eq!(f.writes(), [downs(1)]);
+}
+
+#[test]
+fn a_single_question_can_be_cancelled_from_the_card_with_a_wrapped_footer() {
+    let body = ASK_SINGLE.lines().skip_while(|row| !row.starts_with("────")).collect::<Vec<_>>().join("\n");
+    let body = body.replace(&"─".repeat(100), &"─".repeat(42)).replace(" · Esc to cancel", " ·\nEsc to cancel");
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&format!("cursor 0 0\n@size 42 40\n{body}"));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    let now = f.now;
+    assert!(question::press(f.tab(), now, Hit::Escape));
+    assert_eq!(f.writes(), [b"\x1b".to_vec()]);
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    assert_eq!(f.chat().question.probe().1, None);
 }
 
 #[test]

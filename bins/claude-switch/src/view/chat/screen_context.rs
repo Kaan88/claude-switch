@@ -164,10 +164,16 @@ fn table_words(text: &str) -> Option<String> {
 
 fn transcript_has(markdown: &str, keys: &[&str]) -> bool {
     let contains = |haystack: String| keys.iter().any(|key| !key.is_empty() && haystack.contains(key));
-    contains(words(markdown))
+    let has = |slice: &str| {
+        contains(words(slice))
         // Parsing discards fence info strings and link destinations, and reads table cells
         // without markup. Only the transcript is parsed here, never the screen text.
-        || contains(words(&mdview_core::parse(markdown).text))
+        || contains(words(&mdview_core::parse(slice).text))
+    };
+    // Bound both lookups, including when rechecking a remembered item after a redraw.
+    let head = markdown.floor_char_boundary(TRANSCRIPT_BYTES.min(markdown.len()));
+    let tail = markdown.ceil_char_boundary(markdown.len().saturating_sub(TRANSCRIPT_BYTES));
+    has(&markdown[..head]) || tail > 0 && has(&markdown[tail..])
 }
 
 fn reconcile(context: &mut Context, model: &Model, boundary: usize, excerpt: String) {
@@ -194,23 +200,18 @@ fn reconcile(context: &mut Context, model: &Model, boundary: usize, excerpt: Str
         .take(8);
     let remembered = context.covered.as_ref().is_some_and(|covered| {
         (covered.generation, covered.prompt) == (generation, prompt)
-            && model.items.contains_key(&covered.assistant)
-            && !key.is_empty()
-            && (covered.key.starts_with(&key) || key.starts_with(&covered.key))
+            && model.items.get(&covered.assistant).is_some_and(|item| match &item.kind {
+                // A longer or changed screen reading may be new prose, not just reflow.
+                ItemKind::Assistant { markdown } => covered.key == key || transcript_has(markdown, &[&key, &raw]),
+                _ => false,
+            })
     });
     // Search by position within this turn. A record arriving after the excerpt appeared may
     // describe earlier prose, even when it was appended at a larger byte offset.
     let covered = if remembered {
         true
     } else if !key.is_empty()
-        && let Some((assistant, _)) = current.find(|(_, markdown)| {
-            // Bound the comparison as well as the terminal excerpt. Check both ends of a long
-            // transcript block; the excerpt starts at a visible bullet, not arbitrary scrollback.
-            let head = markdown.floor_char_boundary(TRANSCRIPT_BYTES.min(markdown.len()));
-            let tail = markdown.ceil_char_boundary(markdown.len().saturating_sub(TRANSCRIPT_BYTES));
-            let keys = [&*key, &*raw];
-            transcript_has(&markdown[..head], &keys) || tail > 0 && transcript_has(&markdown[tail..], &keys)
-        })
+        && let Some((assistant, _)) = current.find(|(_, markdown)| transcript_has(markdown, &[&key, &raw]))
     {
         context.covered = Some(Covered { generation, prompt, assistant, key: key.clone() });
         true
@@ -378,7 +379,11 @@ mod tests {
         put(
             &mut model,
             12,
-            ItemKind::Assistant { markdown: "**The meters currently read the signal after processing.**".into() },
+            ItemKind::Assistant {
+                markdown: "**The meters currently read the signal after processing.**\n\
+                           A separate input meter would make comparisons easier."
+                    .into(),
+            },
         );
         assert!(observe(&mut chat, &model, &screen));
         assert!(chat.screen_context.text().is_none());
@@ -387,7 +392,10 @@ mod tests {
         assert!(chat.screen_context.seen.is_none());
         assert_eq!(chat.screen_context.covered.as_ref().unwrap().assistant.offset, 12);
         // The new screen exposes a further row. The known block doesn't reappear just because
-        // this reading's key is longer than the last one.
+        // this reading's key is longer than the last one, even when the item is beyond the scan.
+        for offset in 20..90 {
+            put(&mut model, offset, ItemKind::Assistant { markdown: "Other recorded prose.".into() });
+        }
         let resized = FORM_FOUR_SCREEN
             .replace("cursor 19 80", "cursor 19 80\n@size 110 40")
             .replace(&"─".repeat(100), &"─".repeat(110));
@@ -399,6 +407,18 @@ mod tests {
         model.chat.prompt = Some(40);
         assert!(observe(&mut chat, &model, &taller));
         assert!(chat.screen_context.text().is_some());
+    }
+
+    #[test]
+    fn a_remembered_match_does_not_hide_new_prose_starting_with_the_same_word() {
+        let mut context = Context::default();
+        let mut model = model();
+        put(&mut model, 12, ItemKind::Assistant { markdown: "Done.".into() });
+        reconcile(&mut context, &model, 10, "Done.".into());
+        assert!(context.text().is_none());
+        let fresh = "Done with the first part; now I need your input.";
+        reconcile(&mut context, &model, 10, fresh.into());
+        assert_eq!(context.text(), Some(fresh));
     }
 
     #[test]

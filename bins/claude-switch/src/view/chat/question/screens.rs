@@ -685,8 +685,13 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
     // The list of calls auto mode blocked is never a menu of plain choices: Enter on a row
     // approves that call, and Esc applies what was marked. Its own card reads it (`blocked`);
     // one it cannot read shows as rows only, with Esc only while Esc just closes.
-    let blocked = lines[footer].to_lowercase().contains(BLOCKED_APPROVE);
-    let esc = lines[footer].to_lowercase().contains(if blocked { "esc to close" } else { "esc" });
+    let hint = lines[footer].to_lowercase();
+    let blocked = hint.contains(BLOCKED_APPROVE);
+    let esc = if blocked {
+        hint.contains("esc to close")
+    } else {
+        hint.contains("esc") || select_footer(&lines, footer).is_some()
+    };
     let menu = if blocked { None } else { walk_menu(screen) };
     let mut title = menu.as_ref().and_then(|m| m.above(4).last().map(|s| (*s).to_owned())).unwrap_or_default();
     // A question Claude asks: its text is every row between its tab row and its choices, and

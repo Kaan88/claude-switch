@@ -1732,7 +1732,8 @@ The excerpt is omitted when it matches assistant text in the current turn, inclu
 transcript's parsed text (fences without their language, reference labels, wrapped table cells).
 Record arrival alone doesn't tell which text the excerpt is: older assistant prose, tool,
 queue and notice records do not replace it. A confirmed match is remembered for that turn and
-assistant item through redraws and changes in how much of that block fits. The transcript is
+assistant item through redraws; changed text is checked against that item again, not matched
+just by a shared prefix. The transcript is
 drawn normally and the excerpt is removed, not appended or duplicated. The excerpt goes when
 the card is gone.
 
@@ -1795,7 +1796,8 @@ Any menu whose footer (an "Esc to …"/"Enter to …" hint, or arrows with navig
 last row by the input shows as a card when no question or permission card covers it: its title row
 and its numbered choices as buttons, answered like a question (arrows, then Enter once the screen
 shows the highlight on that row with the same title and choices); the step ends as soon as that
-menu is gone. A menu without numbered rows is a "Claude Code panel", read from its own top: under the
+menu is gone. Esc is offered when the selection footer ends in "Esc to cancel", even when the
+hint wraps onto a separate row. A menu without numbered rows is a "Claude Code panel", read from its own top: under the
 nearest full-width solid rule above its footer, without the settings dialog's tab row ("Settings
 Status Config Usage Stats"), whose selected (inverse) tab becomes the card's title. A panel taller
 than the terminal has no rule on screen; it is then read from the top of the screen, unless the rows

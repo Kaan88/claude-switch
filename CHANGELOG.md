@@ -10,6 +10,8 @@
 - Chat keeps question forms usable when the terminal wraps their key hints. If a form cannot
   be read, Chat shows the terminal card. Reply excerpts skip CLI status messages and don't
   reappear after a redraw once their transcript text is present.
+- Esc still cancels a single question when its key hints wrap. New screen text is not hidden
+  just because it starts like an earlier reply.
 
 ## 0.1.7 (2026-11-28)
 
