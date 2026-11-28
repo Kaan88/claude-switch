@@ -919,11 +919,16 @@ threshold is **When the context reaches**: either a set percentage (40–90 %; a
 from 40 to 95 is kept) or, by default, where Claude Code would have compacted, as far as Switch
 can read it. Claude Code 2.1.332 resolves `CLAUDE_CODE_AUTO_COMPACT_WINDOW` first (the account's
 `settings.json` `env` first, then Switch's inherited environment), then that file's
-`modelSettings.<model>.autoCompactWindow`, then its top-level `autoCompactWindow`. The transcript's
-model and settings keys are compared by canonical spelling (including dated, `[1m]`, Bedrock
-and Vertex spellings); an exact canonical key wins over another spelling. Per-model `"auto"`
-skips the top-level setting. Switch does not resolve provider-specific aliases or read the other
-settings scopes. Without a configured window Switch uses the model's context window (1M for
+`modelSettings.<model>.autoCompactWindow`, then its top-level `autoCompactWindow`. The transcript
+model's literal key wins when it has a valid value, then the canonical key, then the first
+matching spelling (including dated, `[1m]`, Bedrock and Vertex spellings). Claude Code resolves
+alias keys against its active model defaults. Switch resolves `opus`, `sonnet`, `opusplan` (Sonnet),
+`haiku` and `fable` from the account's `ANTHROPIC_DEFAULT_*_MODEL` environment overrides or the
+2.1.332 built-in defaults. It does not resolve live provider/account routes or `best`, or read other
+settings scopes. Per-model `"auto"` skips the top-level setting. A positive environment window
+below 100K is raised to 100K; settings values below 100K are ignored. A configured window is capped
+at 1M, not at a 200K guess from a transcript model ID that might omit the `[1m]` opt-in.
+Without a configured window Switch uses the model's context window (1M for
 `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
 and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`; 200K otherwise, and 1M once the context
 is past 200K), and the point is 95 % of it, lowered by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (which,

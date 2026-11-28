@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Automatic handover keeps configured windows above 200K even when the transcript omits the
+  long-context suffix, and recognizes per-model settings named by a model alias.
+
 - Session names reach Claude Code after an in-place handover even in a background tab or in
   terminal view. A tab waiting to rename says why, and Switch takes back and retries a rename
   that Claude Code left on the input.
