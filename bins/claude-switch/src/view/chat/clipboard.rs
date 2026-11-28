@@ -232,11 +232,11 @@ fn png_reader(data: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
 }
 
 fn rgba(pixel: &[u8]) -> [u8; 4] {
-    match pixel {
-        &[r, g, b, a] => [r, g, b, a],
-        &[r, g, b] => [r, g, b, 255],
-        &[g, a] => [g, g, g, a],
-        &[g] => [g, g, g, 255],
+    match *pixel {
+        [r, g, b, a] => [r, g, b, a],
+        [r, g, b] => [r, g, b, 255],
+        [g, a] => [g, g, g, a],
+        [g] => [g, g, g, 255],
         _ => unreachable!("PNG was normalized to one to four byte channels"),
     }
 }
