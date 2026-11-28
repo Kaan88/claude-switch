@@ -640,7 +640,7 @@ mod review;
 /// as "Compact and open…" (the handover dialog for the shown tab); with "Claude Code /compact" it
 /// is the CLI's `/compact` with its confirmation, as before.
 #[test]
-fn the_compact_chip_runs_the_handover_or_claude_codes_compact() {
+fn the_compact_chip_types_the_plugin_skill_or_claude_codes_compact() {
     use crate::dialogs::{Dialog, Pending};
     use crate::state::AppState;
     use crate::view::chat::composer::chips_of;
@@ -649,20 +649,13 @@ fn the_compact_chip_runs_the_handover_or_claude_codes_compact() {
     assert!(app.config.chat.compact_handover);
     let chips = chips_of(&app.config.chat);
     assert!(chips.contains(&Control::Handover) && !chips.contains(&Control::Compact), "{chips:?}");
-    assert_eq!(chip_slash(Control::Handover), None, "the handover chip types nothing into the CLI");
-    // The handover's own checks: a session the list has not indexed gets no dialog.
-    app.handover_chip(Instant::now());
-    assert_eq!(app.compact_source(), None);
-    app.dialog = None;
-    app.apply_scan(crate::demo::scan(&app.config));
-    let session = app.sessions[0].id.clone();
+    let line = chip_slash(Control::Handover).unwrap();
+    assert_eq!(line, "/switch-handover:switch-compact");
     let tab = app.tabs.shown_mut().unwrap();
-    (tab.session, tab.resume_id) = (Some(session.clone()), Some(session.clone()));
-    let id = tab.id;
-    app.handover_chip(Instant::now());
-    assert_eq!(app.compact_source(), Some((session.as_str(), Some(id))), "the handover dialog for this tab");
-    assert!(app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.writes.is_empty());
-    app.dialog = None;
+    assert!(AppState::prepare_slash(tab, Instant::now(), line, false).is_none(), "no Switch handover dialog");
+    assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [line.as_bytes().to_vec()]);
+    AppState::advance_submission(tab, Instant::now(), true);
+    assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [line.as_bytes().to_vec(), b"\r".to_vec()]);
 
     app.config.chat.compact_handover = false;
     let chips = chips_of(&app.config.chat);

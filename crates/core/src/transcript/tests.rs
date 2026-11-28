@@ -304,6 +304,15 @@ fn summaries_use_tool_specific_fields_and_preserve_inline_spaces() {
 }
 
 #[test]
+fn a_read_uses_only_file_path_as_its_exact_target() {
+    let informal = json!({"path":"C:/handover/one.md"});
+    assert_eq!(tool_summary("Read", &informal), "C:/handover/one.md");
+    assert_eq!(tool_path("Read", &informal), None);
+    let both = json!({"file_path":"C:/handover/two.md","path":"C:/handover/one.md"});
+    assert_eq!(tool_path("Read", &both), Some("C:/handover/two.md"));
+}
+
+#[test]
 fn latest_task_snapshot_wins_and_actions_replay_in_file_order() {
     let folder = Folder::new();
     let path = folder.session();

@@ -28,6 +28,22 @@
   prepared. A failed picture job no longer disables later pastes or sends.
 - Queued picture sends keep their send mode while waiting for the clipboard. If a picture worker
   exits, attachments it couldn’t process report an error instead of staying on Loading.
+- Auto Handover uses the account’s compaction window for the current model, including settings
+  named by a model alias, unless a window is set in the environment. A missing long-context suffix
+  does not shorten a configured window. Claude Code’s long-context opt-out caps the window at
+  200K unless the session has already grown past that cap.
+- Long handovers in the same tab can approve a one-time Read of their saved file only when it
+  matches the transcript’s lone pending call. Wrapped permission-card paths are matched without
+  trusting stale wrap flags or inferring spaces. A user answer takes priority, and Chat shows
+  Claude Code’s outside-read question as a permission card in auto mode too.
+- Session names reach Claude Code after an in-place handover even in a background tab or in
+  terminal view. The tab says why a rename is waiting. Switch yields to terminal typing and can
+  take back and retry a rename without touching unrelated Chat drafts or notices. Take-back stops
+  after a bounded number of attempts; a warning clears after the next turn without keeping an idle
+  hidden tab polling indefinitely.
+- Chat: the Compact chip sends `/switch-handover:switch-compact` to Claude Code. You can still
+  choose `/compact` in Settings.
+- Handovers: “When the context reaches” now offers 40% without editing the config file.
 
 ## 0.1.7 (2026-11-28)
 

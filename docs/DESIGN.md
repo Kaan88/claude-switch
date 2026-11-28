@@ -928,12 +928,25 @@ it ask first, since nothing else keeps its context in bounds. Sign-in tabs never
 A worker reads each watched tab's verified transcript tail (512 KiB, at most every 5 seconds and
 only when the file changed) for the last request's context size (input plus cache tokens, as the
 Chat view's context chip), the model and whether the turn has ended with no tool pending. The
-threshold is **When the context reaches**: either a set percentage (50–90 %; a hand-edited value
+threshold is **When the context reaches**: either a set percentage (40–90 %; a hand-edited value
 from 40 to 95 is kept) or, by default, where Claude Code would have compacted, as far as Switch
-can read it: the window is `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` from the
-account's `settings.json` (its `env` first, then Switch's own environment), otherwise the
-model's context window (1M for `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
-and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`; 200K otherwise, and 1M once the context
+can read it. Claude Code 2.1.332 resolves `CLAUDE_CODE_AUTO_COMPACT_WINDOW` first (the account's
+`settings.json` `env` first, then Switch's inherited environment), then that file's
+`modelSettings.<model>.autoCompactWindow`, then its top-level `autoCompactWindow`. The transcript
+model's literal key wins when it has a valid value, then the canonical key, then the first
+matching spelling (including dated, `[1m]`, Bedrock and Vertex spellings). Claude Code resolves
+alias keys against its active model defaults. Switch resolves `opus`, `sonnet`, `opusplan` (Sonnet),
+`haiku` and `fable` from the account's `ANTHROPIC_DEFAULT_*_MODEL` environment overrides or the
+2.1.332 built-in defaults. It does not resolve live provider/account routes or `best`, or read other
+settings scopes. Per-model `"auto"` skips the top-level setting. A positive environment window
+below 100K is raised to 100K; settings values below 100K are ignored. A configured window is capped
+at 1M unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled and the context has not passed 200K.
+The switch uses Claude Code's trimmed, case-insensitive `1`, `true`, `yes`, or `on`. A context
+already above 200K proves the session is long; a transcript model ID that omits `[1m]` does not
+lower the configured cap either.
+Without a configured window Switch uses the model's context window (1M for
+`[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
+and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled; 200K otherwise, and 1M once the context
 is past 200K), and the point is 95 % of it, lowered by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (which,
 as in Claude Code, cannot raise it). Claude Code's docs give no exact default percentage (a
 native 1M window compacts at about 967K); 95 % is a little earlier, so the next turn cannot
@@ -992,8 +1005,18 @@ tab's first message the handover goes whole, pasted on the input (script `long-p
 `recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
 wait); above it the first message asks the session to read the saved file, as for a new tab, since
 a longer paste could be slow to show and the wait would end after `/clear` already ran. The
-running session has no rule for that file, which lies outside the project folder: in manual mode
-Claude Code asks first, and Chat's card answers. When the message is taken, the
+running session has no rule for that file, which lies outside the project folder. If Claude Code
+asks during the verified first turn, Switch uses Chat's permission reader to approve just that
+Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
+verbatim prefix and ordinal case differences aside). The transcript must show a lone pending Read
+whose `file_path` is that exact file, with no subagent that could be asking. If the transcript has
+not caught up yet, Switch waits; it never approves from the screen alone. For a path split over
+rows, Switch removes one margin cell from each continuation and ignores terminal padding. It does
+not infer spaces, require full rows, or use terminal wrap flags, which can survive a redraw.
+Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
+the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
+automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
+is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
@@ -1417,31 +1440,29 @@ account-copy path uses the same fork and cache warning as the Sessions list, and
 opens the handover dialog. Renaming a tab that runs a Claude session the list knows renames
 the session: its Switch mark (so the list, search, the tab label and a restored tab use it;
 `terminal-tabs.json` still holds identifiers only) and, when the tab's live identity is verified,
-Claude Code's own name through `/rename <name>`. That command is never typed directly: it waits
-on the tab until the tab is shown in the Chat view and is handed to the Chat view's slash gate,
-which refuses a running turn, a pending tool, a menu, a full-screen view or a prompt that is not
-idle and empty, and shows why; its own retry clears the refusal once the prompt is idle, and
-the next tick sends. A handover's rename goes only once Chat has read the new session's first prompt: after a
-handover's `/clear` the gate cannot tell the new session's first turn from an idle input before
-that, and a `/rename` typed then was left on the input when a permission prompt took the screen
-before its Enter. It is followed until Claude Code took it, like every command Chat types on its
-own (a button's, a handover's `/clear`): after Enter the input must let go of the line within
-three seconds (other text read at rest, or an empty input; one reading of a redraw caught half
-way is not enough); a line that was not entered (its echo never came, a prompt was drawn over it,
-or Enter did not take) comes off again with Ctrl+U, one press at a time and only while the input
-shows exactly that line at rest and the gate would let a key go (no running turn, menu, pending
-call or other session; once the input can be read again: a prompt over it is answered from its
-card meanwhile; time a turn runs, which holds the Ctrl+U back, does not count against the
-minute); text of anyone else's is never cleared, and terminal input or another session ends the
-following without a key (after Enter, a rename so ended is dropped without a word: most likely
-Claude Code took it). An input Chat cannot read for a minute after Enter (a panel the command
-opened, as `/config` or a bare `/model` do) means the command ran: following ends without a word,
-unless the input, once readable at rest again, shows exactly the line, which the box then says. A
-`/rename` that was not entered is then typed again, at most three times, after which the box says to rename
-in the terminal. A command that did not run ends its tracking with it, so no line left on the
-input holds every later message without a word. A handover's `/rename` waits for the new
-session's first prompt at most two minutes; then the box says to rename in the terminal. The demo has no CLI to follow. A tab that starts running another session drops the waiting rename. A blank
-name clears the mark and sends nothing (a bare `/rename` would make Claude Code generate a name).
+Claude Code's own name through `/rename <name>`. The slash gate runs this for every tab in either
+layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
+running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
+terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
+says what it is waiting for. An in-place handover's rename also waits for evidence of the new
+session's first turn (its prompt or completion), without a deadline while waiting. A handover
+that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
+
+Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
+line at rest. Changing layouts, scrolling or cancelling a draft preserves only that rename's
+own stage. Drawer focus still holds other sends and card actions. If the rename was not entered,
+Switch waits for the same verified session's live input to show its exact line at rest, with no
+turn, menu or other interaction on screen, and takes it off with Ctrl+U. Take-back has a press
+limit, requires fresh output before repeating a key, and counts time only while the input can
+be read at rest. If the line clears, Switch tries the rename again (at most three attempts).
+If terminal input takes over, the process ends, or the session changes, Switch releases the
+stage and never clears anyone else's text. If it could not confirm or complete the rename, the
+tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
+Dedicated polling for that notice stops after 30 seconds; ordinary transcript updates still clear it.
+Other commands typed by Chat still follow their
+ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
+a minute, after which a line still found there is reported. A blank name clears the mark and
+sends nothing (a bare `/rename` would make Claude Code generate a name).
 Claude Code's docs say a session answers to the name set with `/rename` or `--name` in
 cross-session messaging; its per-process record (`~/.claude/sessions/<pid>.json`, `name`,
 `nameSource: "user"`) is not documented. The transcript is never edited. A plain terminal tab,
@@ -1702,8 +1723,8 @@ that could not go, leaves it with Chat while a key went to the message box withi
 the box or a card's field holds text, or the conversation has a selection (Ctrl+C is meant for it
 and never reaches the CLI that way). An automatically opened drawer closes on observable turn
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
-Chat never answers a dialog by itself; the only dialog keys are a card's, after a click (see
-Questions and Permission prompts).
+Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
+exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, a permission prompt Chat cannot read whole is shown with the drawer closed, or a send is
@@ -1974,7 +1995,9 @@ to the terminal: a prompt whose top rule is not on the screen (taller than the t
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a
 decline with text (how the comment field draws was never recorded, and the transcript cannot
 confirm it for a call it does not hold). The pending call's own card stays as it was where it
-applies, and the plan approval is no such prompt (its menu has no "No" choice). Two identical
+applies, and the plan approval is no such prompt (its menu has no "No" choice). Auto mode's first
+read outside the working directories is also a permission card: its question says “Allow this read
+outside the working directories?” and the one-time Yes is after both No choices. Two identical
 prompts in a row cannot be told apart: the first answer then stops after eight seconds with "the
 prompt is still open", and the card answers the second on the next click.
 
@@ -2074,10 +2097,10 @@ by slot) are text rows, saved as typed whenever the text is a command line (a CL
 after the others, labelled with its line (or only "/name" when the line is wider than 150 px), drawn
 only when it fits whole before the right group; a click runs it as a direct slash command, with the
 same checks and the Compact/Clear confirmation. Typing "/" still opens the list with every chip
-hidden. "Compact chip runs" (`chat.compactChip`): "Switch handover" (`"handover"`, the default)
-labels the chip "Handover" and a click starts the handover exactly as "Compact and open…" in the
-menus and the palette does (the dialog for the shown tab, with its identity and one-at-a-time
-checks, continuing in place where it can); "Claude Code /compact" (`"cli"`) labels it "/compact"
+hidden. "Compact chip runs" (`chat.compactChip`): "Switch handover plugin" (`"handover"`, the default)
+labels the chip "Handover" and sends `/switch-handover:switch-compact` to Claude Code as typed, through
+the same gate as the other command chips. It requires the plugin in that Claude Code session and
+does not open Switch's handover dialog. "Claude Code /compact" (`"cli"`) labels it "/compact"
 and sends the CLI's `/compact` as before, with its confirmation. Both labels fit the chip's one
 width, so the choice never moves the toolbar. Restore defaults resets chips and commands, not this
 choice or the switch below. "Answer menus from the

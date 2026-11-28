@@ -28,6 +28,7 @@ const TAIL: usize = 512 * 1024;
 /// The context window when nothing says otherwise, and the long-context one.
 const WINDOW: u64 = 200_000;
 const LONG_WINDOW: u64 = 1_000_000;
+const MIN_COMPACT_WINDOW: u64 = 100_000;
 /// Where Claude Code compacts by default, as a share of the window (see DESIGN.md).
 pub const CLAUDE_PERCENT: u8 = 95;
 
@@ -92,11 +93,11 @@ fn long_by_default(model: &str) -> bool {
 /// and long-by-default models unless 1M context is turned off; also once the context is past
 /// the ordinary window, which it otherwise cannot be).
 pub fn window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
-    if let Some(window) = limits.window.filter(|w| (100_000..=LONG_WINDOW).contains(w)) {
-        return window.max(context);
-    }
     let long = model.is_some_and(|m| m.to_ascii_lowercase().contains("[1m]") || long_by_default(m));
-    if long && !limits.no_long || context > WINDOW { LONG_WINDOW } else { WINDOW }
+    // A transcript can omit the [1m] opt-in. The guess is only for unconfigured windows.
+    let cap = if limits.no_long && context <= WINDOW { WINDOW } else { LONG_WINDOW };
+    let model_window = if long || context > WINDOW { cap } else { WINDOW };
+    limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).map_or(model_window, |w| w.max(context).min(cap))
 }
 
 /// The context size that triggers a handover: the owner's percentage, else Claude Code's own
@@ -120,14 +121,92 @@ fn tokens(text: &str) -> Option<u64> {
         Some(d) => (d, 1_000),
         None => text.strip_suffix('m').map_or((text.as_str(), 1), |d| (d, 1_000_000)),
     };
-    digits.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| (n * scale as f64) as u64)
+    let n = digits.trim().parse::<f64>().ok()? * f64::from(scale);
+    (n >= 1.0 && n.round() <= 9_007_199_254_740_991.0).then(|| (n.round() as u64).max(MIN_COMPACT_WINDOW))
+}
+
+/// Claude Code 2.1.332's boolean env parser: lowercase and JavaScript `trim()`, then an allowlist.
+fn env_enabled(text: &str) -> bool {
+    let text = text.trim_matches(|c: char| c == '\u{feff}' || c != '\u{85}' && c.is_whitespace());
+    ["1", "true", "yes", "on"].iter().any(|value| text.eq_ignore_ascii_case(value))
+}
+
+/// Claude Code compares canonical identities, not a substring of the settings key. Normalize
+/// the model spellings visible in transcripts without guessing aliases that depend on provider
+/// or account routing.
+fn model_key(model: &str) -> String {
+    use regex_automata::meta::Regex;
+    use std::sync::LazyLock;
+
+    static ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:[a-z-]+\.)?anthropic\.)?",
+            r"(claude-(?:(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:[-.]\d{1,2})?",
+            r"|3-(?:[57]-)?(?:opus|sonnet|haiku)))",
+            r"(?:-fast|-latest)?(?:-v\d{1,3}@\d{8}|[-@]\d{8})?(?:-v\d{1,3}(?::\d{1,3})?)?$",
+        ))
+        .expect("canonical Claude model spelling")
+    });
+    let model = model.to_ascii_lowercase();
+    let model = model.strip_suffix("[1m]").unwrap_or(&model);
+    let plain = model.rsplit('/').next().unwrap_or(model);
+    let mut found = ID.create_captures();
+    ID.captures(plain, &mut found);
+    let Some(span) = found.get_group(1) else { return model.to_owned() };
+    match &plain[span] {
+        "claude-opus-4" => "claude-opus-4-0".to_owned(),
+        "claude-sonnet-4" => "claude-sonnet-4-0".to_owned(),
+        base => base.replace('.', "-"),
+    }
+}
+
+/// Claude Code 2.1.332's settings key resolves aliases before canonicalizing. We can see the
+/// account's default-model env overrides and the bundle's built-ins, not live provider routing.
+fn alias_key(model: &str, var: &impl Fn(&str) -> Option<String>) -> String {
+    let normalized = model.trim().to_ascii_lowercase();
+    let alias = normalized.strip_suffix("[1m]").unwrap_or(&normalized);
+    let (env, default) = match alias {
+        "opus" => ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"),
+        "sonnet" | "opusplan" => ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-6"),
+        "haiku" => ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5"),
+        "fable" => ("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-2"),
+        _ => return model_key(model),
+    };
+    model_key(var(env).as_deref().unwrap_or(default))
+}
+
+fn settings_window(
+    settings: &serde_json::Value,
+    model: Option<&str>,
+    var: &impl Fn(&str) -> Option<String>,
+) -> Option<u64> {
+    // The bundle's settings schema discards sub-minimum values (unlike the env parser).
+    let usable = |v: &serde_json::Value| {
+        let n = v.as_f64()?;
+        (n.fract() == 0.0 && (MIN_COMPACT_WINDOW as f64..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
+    };
+    let per_model = model.and_then(|model| {
+        let map = settings["modelSettings"].as_object()?;
+        let window = |entry: &serde_json::Value| match &entry["autoCompactWindow"] {
+            v if v.as_str() == Some("auto") => Some(None),
+            v => usable(v).map(Some),
+        };
+        let key = alias_key(model, var);
+        // Prefer a literal transcript ID before the canonical key and other matching spellings.
+        map.get(model)
+            .and_then(window)
+            .or_else(|| map.get(&key).and_then(window))
+            .or_else(|| map.iter().filter(|(name, _)| alias_key(name, var) == key).find_map(|(_, entry)| window(entry)))
+    });
+    // Per-model "auto" deliberately masks the account's top-level window.
+    per_model.unwrap_or_else(|| usable(&settings["autoCompactWindow"]))
 }
 
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and
 /// `CLAUDE_CODE_DISABLE_1M_CONTEXT` from the account's `settings.json` `env` or Switch's own
-/// environment (which its launches inherit), and `autoCompactWindow` in that file. A per-session
-/// `/autocompact` or `--autocompact` is not visible to Switch.
-pub fn account_limits(cli_dir: &std::path::Path) -> Limits {
+/// environment (which its launches inherit), then per-model and top-level `autoCompactWindow`
+/// in that file. A per-session `/autocompact` or `--autocompact` is not visible to Switch.
+pub fn account_limits(cli_dir: &std::path::Path, model: Option<&str>) -> Limits {
     let settings = claude_switch_core::read_bounded(&cli_dir.join("settings.json"), 1 << 20)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -140,8 +219,8 @@ pub fn account_limits(cli_dir: &std::path::Path) -> Limits {
         window: var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
             .as_deref()
             .and_then(tokens)
-            .or_else(|| settings["autoCompactWindow"].as_u64()),
-        no_long: var("CLAUDE_CODE_DISABLE_1M_CONTEXT").is_some_and(|v| v.trim() == "1"),
+            .or_else(|| settings_window(&settings, model, &var)),
+        no_long: var("CLAUDE_CODE_DISABLE_1M_CONTEXT").as_deref().is_some_and(env_enabled),
     }
 }
 
@@ -236,7 +315,7 @@ impl AppState {
                 .account
                 .as_deref()
                 .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-                .map(|a| account_limits(&a.cli_dir))
+                .map(|a| account_limits(&a.cli_dir, sample.model.as_deref()))
                 .unwrap_or_default();
             if let Some(percent) = due(&sample, &self.config.compact, &limits) {
                 self.auto_handover_due(sample.tab, &sample.session, percent);
@@ -517,7 +596,125 @@ mod tests {
             "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
         }});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
-        assert_eq!(account_limits(&dir), Limits { percent: Some(70), window: Some(300_000), no_long: true });
+        assert_eq!(account_limits(&dir, None), Limits { percent: Some(70), window: Some(300_000), no_long: true });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn per_model_compaction_uses_canonical_keys_and_precedence() {
+        let scratch = crate::testing::Scratch::new("cs-auto-model-limits");
+        std::fs::create_dir_all(&*scratch).unwrap();
+        let path = scratch.join("settings.json");
+        let mut settings = serde_json::json!({
+            "env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "not a window"},
+            "autoCompactWindow": 700000,
+            "modelSettings": {
+                "claude-opus-5-5-20261120": {"autoCompactWindow": 510000},
+                "claude-opus-5-5[1m]": {"autoCompactWindow": 520000},
+                "claude-opus-5-5": {"autoCompactWindow": 400000},
+                "claude-sonnet-5": {"autoCompactWindow": "auto"},
+                "claude-opus-4-7": {"autoCompactWindow": 10}
+            }
+        });
+        let mut opus = sample(528_000, true);
+        opus.model = Some("claude-opus-5-5[1M]".into());
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let get = |model| account_limits(&scratch, Some(model));
+        let limits = get(opus.model.as_deref().unwrap());
+        assert_eq!(limits.window, Some(400_000));
+        assert_eq!(due(&opus, &compact::Preferences::default(), &limits), Some(100));
+        for model in ["us.anthropic.claude-opus-5-5-20261120-v1:0", "claude-opus-5.5@20261120"] {
+            assert_eq!(get(model).window, Some(400_000));
+        }
+        assert_eq!(get("claude-sonnet-5").window, None, "per-model auto masks the top level");
+        assert_eq!(get("claude-opus-4-7").window, Some(700_000), "invalid per-model value is ignored");
+        settings["modelSettings"].as_object_mut().unwrap().remove("claude-opus-5-5");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        assert_eq!(get("claude-opus-5-5").window, Some(510_000), "first noncanonical spelling");
+        settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "450k".into();
+        std::fs::write(&path, settings.to_string()).unwrap();
+        assert_eq!(get("claude-opus-5-5").window, Some(450_000), "env wins");
+        assert_eq!(get("claude-sonnet-5").window, Some(450_000), "even over model auto");
+    }
+
+    #[test]
+    fn a_configured_window_is_not_capped_by_the_short_context_guess() {
+        let mut opus = sample(190_000, true);
+        opus.model = Some("claude-opus-4-6".into());
+        let settings = serde_json::json!({"autoCompactWindow": 500000});
+        let limits =
+            Limits { window: settings_window(&settings, opus.model.as_deref(), &|_| None), ..Default::default() };
+        let prefs = compact::Preferences::default();
+        assert_eq!(due(&opus, &prefs, &limits), None);
+        opus.context = 475_000;
+        assert_eq!(due(&opus, &prefs, &limits), Some(95));
+        let oversized = Limits { window: Some(2_000_000), ..Default::default() };
+        assert_eq!(window(opus.model.as_deref(), 190_000, &oversized), LONG_WINDOW);
+    }
+
+    #[test]
+    fn disabling_long_context_caps_the_configured_window_at_200k() {
+        let dir = crate::testing::Scratch::created("cs-auto-short-window");
+        let settings = serde_json::json!({
+            "env": {
+                "CLAUDE_CODE_DISABLE_1M_CONTEXT": "true",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "",
+                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": ""
+            },
+            "autoCompactWindow": 500000
+        });
+        std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let mut opus = sample(189_999, true);
+        opus.model = Some("claude-opus-4-6[1m]".into());
+        let limits = account_limits(&dir, opus.model.as_deref());
+        let prefs = compact::Preferences::default();
+        assert_eq!(window(opus.model.as_deref(), opus.context, &limits), WINDOW);
+        assert_eq!(due(&opus, &prefs, &limits), None);
+        opus.context += 1;
+        assert_eq!(due(&opus, &prefs, &limits), Some(95));
+
+        // The opt-out is not enforced by every model. An observed 300K proves this session
+        // is long; it should not hand over until it approaches the configured 500K window.
+        opus.context = 300_000;
+        assert_eq!(window(opus.model.as_deref(), opus.context, &limits), 500_000);
+        assert_eq!(due(&opus, &prefs, &limits), None);
+        opus.context = 475_000;
+        assert_eq!(due(&opus, &prefs, &limits), Some(95));
+    }
+
+    #[test]
+    fn boolean_switches_use_claude_codes_exact_spellings() {
+        for yes in ["1", "TRUE", " Yes\t", "\u{feff}oN\r\n"] {
+            assert!(env_enabled(yes), "{yes:?}");
+        }
+        for no in ["", "0", "False", "no", "off", "2", "enabled", "\u{85}true"] {
+            assert!(!env_enabled(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn literal_model_keys_win_aliases_use_defaults_and_settings_do_not_clamp_small_windows() {
+        let mut settings = serde_json::json!({
+            "autoCompactWindow": 640000,
+            "modelSettings": {
+                "opus": {"autoCompactWindow": 350000},
+                "sonnet": {"autoCompactWindow": 550000},
+                "claude-opus-5-5": {"autoCompactWindow": 400000},
+                "claude-opus-5-5-20261120[1m]": {"autoCompactWindow": 450000},
+                "claude-sonnet-4-6": {"autoCompactWindow": 99999}
+            }
+        });
+        let get = |settings: &serde_json::Value, model| settings_window(settings, Some(model), &|_| None);
+        assert_eq!(get(&settings, "claude-opus-5-5-20261120[1m]"), Some(450_000));
+        assert_eq!(get(&settings, "claude-opus-5-5-20261120"), Some(400_000));
+        assert_eq!(get(&settings, "claude-sonnet-4-6"), Some(550_000), "invalid literal falls through");
+        let override_model = |name: &str| (name == "ANTHROPIC_DEFAULT_OPUS_MODEL").then(|| "claude-opus-4-6".into());
+        assert_eq!(settings_window(&settings, Some("claude-opus-4-6"), &override_model), Some(350_000));
+        assert_eq!(get(&settings, "claude-opus-4-6"), Some(640_000), "no family-wide alias match");
+        settings["autoCompactWindow"] = 99999.into();
+        assert_eq!(get(&settings, "claude-opus-4-6"), None);
+        assert_eq!(get(&settings, "claude-sonnet-4-6"), Some(550_000));
+        assert_eq!(settings_window(&settings, None, &|_| None), None);
+        assert_eq!(tokens("99999"), Some(MIN_COMPACT_WINDOW), "only the environment clamps");
     }
 }

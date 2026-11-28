@@ -1,37 +1,95 @@
-//! Claude Code's own session name after a tab rename or a handover: `/rename <name>`, handed only
-//! to the Chat view's slash gate (`chat_confirm_slash`), which refuses a running turn, a menu, a
-//! full-screen view or a prompt that is not idle and empty. The app never edits the transcript.
-//!
-//! A handover's rename goes once Chat has read the new session's own first prompt (after `/clear`
-//! the gate cannot tell that first turn from an idle input before that, and keys typed then were
-//! left on the input under a permission prompt), waited for at most `PROMPT_WAIT`; then the box
-//! says to rename in the terminal. Every rename is followed until Claude Code
-//! took it: a line that was not entered comes off the input again (`submission::follow_owned`)
-//! and is typed again, at most `TRIES` times; then the box says to rename in the terminal.
+//! A running process uses `/rename` through the slash gate, whether its tab is shown or not.
+//! A new handover process instead gets its name at launch (`compact_open`).
 use std::time::{Duration, Instant};
 
-use super::submission::{COMMAND_INTERRUPTED, COMMAND_LEFT, COMMAND_TIMEOUT, COMMAND_WITHDRAWN, CommandResult};
+use super::submission::{self, COMMAND_LEFT, CommandResult, Intent};
 use crate::state::AppState;
+use crate::tabs::{CliRename, Tab};
 
 /// Attempts before Chat leaves the rename to the user.
 const TRIES: u8 = 3;
+const TYPING_HOLD: Duration = Duration::from_secs(3);
+const NOTICE_WATCH: Duration = Duration::from_secs(30);
 pub(super) const GAVE_UP: &str =
     "Claude Code did not take the session's new name. Type /rename and the name in the terminal to set it.";
-/// How long a handover's rename waits for Chat to read the new session's first prompt (the
-/// transcript's tail Chat reads may hold none, after a first turn of many records).
-pub(crate) const PROMPT_WAIT: Duration = Duration::from_secs(120);
-pub(super) const NO_PROMPT: &str = "Chat could not read the new session's first message, so it did not set Claude \
-    Code's name for it. Type /rename and the name in the terminal to set it.";
+const FIRST_TURN: &str = "Waiting for the handover's first turn.";
+const TRANSCRIPT: &str = "Waiting for the session transcript.";
+const PAUSED: &str = "Waiting until the window is restored and dialogs are closed.";
+const CHECKING: &str = "Waiting to verify the running session.";
+const OTHER_KEYS: &str = "Waiting for another send or answer to finish.";
+const WAIT_INPUT: &str = "Waiting for the terminal input to be empty.";
+const TYPING: &str = "Waiting until you stop typing in the terminal.";
+const WITHDRAWING: &str = "Waiting to take back the rename that Claude Code did not enter.";
+const SENDING: &str = "Waiting for Claude Code to take the rename.";
 
 pub(super) fn line(name: &str) -> String {
     format!("/rename {}", name.trim())
 }
 
+impl Tab {
+    fn finish_cli_rename(&mut self, now: Instant, status: Option<&'static str>) {
+        self.cli_rename = None;
+        self.cli_rename_status = status;
+        self.cli_rename_notice_floor = status.and_then(|_| {
+            let pane = self.pane.as_ref()?;
+            let chat = &pane.model.chat;
+            let next = chat.latest.map_or(0, |(at, _)| at.saturating_add(1));
+            Some((chat.generation, pane.transcript_end().unwrap_or(0).max(next), now + NOTICE_WATCH))
+        });
+    }
+
+    pub(super) fn watches_rename_notice(&self, now: Instant) -> bool {
+        self.cli_rename.is_none()
+            && self.cli_rename_status.is_some()
+            && self.term.ended.is_none()
+            && self.cli_rename_notice_floor.is_some_and(|(_, _, until)| now < until)
+    }
+
+    pub(super) fn expire_rename_notice(&mut self) -> bool {
+        if self.cli_rename.is_some() {
+            return false;
+        }
+        let Some((generation, floor, _)) = self.cli_rename_notice_floor else { return false };
+        let Some(pane) = &self.pane else { return false };
+        let chat = &pane.model.chat;
+        if chat.generation != generation
+            || chat
+                .latest
+                .is_some_and(|(at, phase)| phase == super::ChatPhase::EndTurn && chat.pending.is_none() && at >= floor)
+        {
+            self.cli_rename_status = None;
+            self.cli_rename_notice_floor = None;
+            return true;
+        }
+        false
+    }
+}
+
 impl AppState {
-    /// One step for the shown tab's rename, if it waits for one. True when keys were written.
-    pub(super) fn send_cli_rename(&mut self, now: Instant) -> bool {
-        let Some(tab) = self.tabs.shown_mut() else { return false };
+    pub(super) fn cli_rename_tick(&mut self, now: Instant, may_write: bool) -> bool {
+        let ids: Vec<_> = self.tabs.list.iter().filter(|t| t.cli_rename.is_some()).map(|t| t.id).collect();
+        let mut changed = false;
+        for id in ids {
+            let before = self.tabs.get(id).and_then(|t| t.cli_rename_status);
+            changed |= self.step_rename(id, now, may_write);
+            changed |= self.tabs.get(id).and_then(|t| t.cli_rename_status) != before;
+        }
+        changed
+    }
+
+    /// One step for a tab's rename. True when the command started.
+    fn step_rename(&mut self, id: u64, now: Instant, may_write: bool) -> bool {
+        let terminal_has_keys = self.tabs.active == Some(id) && self.terminal_focused();
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
         let Some(rename) = tab.cli_rename.clone() else { return false };
+        tab.cli_rename_notice_floor = None;
+        if tab.term.ended.is_some() {
+            if let Some(pane) = &mut tab.pane {
+                pane.chat.clear_managed_rename();
+            }
+            tab.finish_cli_rename(now, Some("Claude Code ended before the new name was confirmed."));
+            return false;
+        }
         // A session followed after `/clear` has no transcript (so no verified ID) until its first
         // message is written: wait for it rather than drop the rename.
         let awaiting = tab.session.is_none()
@@ -40,81 +98,136 @@ impl AppState {
                     && pane.pinned_id().is_some_and(|pin| pin.eq_ignore_ascii_case(&rename.session))
             });
         if awaiting {
+            tab.cli_rename_status = Some(TRANSCRIPT);
             return false;
         }
         if tab.session.as_deref() != Some(rename.session.as_str()) {
-            tab.cli_rename = None; // Another session now runs here; never rename that one.
+            if let Some(pane) = &mut tab.pane {
+                pane.chat.clear_managed_rename();
+            }
+            tab.finish_cli_rename(now, None); // Another session now runs here; never rename that one.
             return false;
         }
-        let Some(pane) = tab.pane.as_mut() else { return false };
+        let Some(pane) = tab.pane.as_mut() else {
+            tab.cli_rename_status = Some(CHECKING);
+            return false;
+        };
         if rename.sent {
             let chat = &mut pane.chat;
-            let following = chat.command_in_flight();
-            let result = if following { None } else { chat.staging.result.take() };
-            let next = match result {
-                _ if following => return false,
-                Some(CommandResult::Taken) => None,
-                // Following stopped after its Enter (terminal input): most likely taken; nothing
-                // is claimed either way, and it is not typed again over what the user did.
-                Some(CommandResult::Unknown) => None,
-                // Refused before a key went (the gate's notice says why): it goes again.
-                None => Some(rename.clone()),
+            if chat.managed_rename_in_flight() {
+                tab.cli_rename_status = Some(if !may_write {
+                    PAUSED
+                } else if chat.rename_withdrawing() {
+                    if crate::attention::screen_permission_prompt(&tab.term.screen) {
+                        super::Reason::Permission.label()
+                    } else {
+                        WITHDRAWING
+                    }
+                } else {
+                    SENDING
+                });
+                return false;
+            }
+            let (next, status) = match chat.staging.result.take() {
+                Some(CommandResult::Taken) => (None, None),
+                Some(CommandResult::Unknown) => (None, Some("Could not confirm the new name after terminal input.")),
+                None => (Some(rename), Some(CHECKING)),
                 Some(CommandResult::Withdrawn) if rename.tries + 1 < TRIES => {
-                    // Its notice is about an attempt that goes again.
-                    if matches!(chat.error, Some(e) if e == COMMAND_WITHDRAWN || e == COMMAND_INTERRUPTED || e == COMMAND_TIMEOUT)
-                    {
-                        chat.error = None;
-                    }
-                    Some(crate::tabs::CliRename { tries: rename.tries + 1, ..rename.clone() })
+                    (Some(CliRename { tries: rename.tries + 1, ..rename }), Some(SENDING))
                 }
-                Some(CommandResult::Withdrawn | CommandResult::Left) => {
-                    if chat.error != Some(COMMAND_LEFT) {
-                        chat.error = Some(GAVE_UP);
-                        chat.retry = None;
-                    }
-                    None
+                Some(result) => {
+                    let notice = if result == CommandResult::Left { COMMAND_LEFT } else { GAVE_UP };
+                    (None, Some(notice))
                 }
             };
-            tab.cli_rename = next.map(|r| crate::tabs::CliRename { sent: false, ..r });
-            return false;
-        }
-        // After a handover's `/clear`, the session's own transcript is read: until its first
-        // prompt is, a first turn that runs reads as an idle input to the gate. Not for ever: the
-        // tail Chat reads may hold no prompt at all.
-        if let Some(by) = rename.prompt_by
-            && (!pane.model.loaded || pane.model.chat.prompt.is_none())
-        {
-            if now >= by {
-                tab.cli_rename = None;
-                pane.chat.error = Some(NO_PROMPT);
-                pane.chat.retry = None;
+            if let Some(next) = next {
+                tab.cli_rename = Some(CliRename { sent: false, ..next });
+                tab.cli_rename_status = status;
+            } else {
+                tab.finish_cli_rename(now, status);
             }
             return false;
         }
-        if !pane.model.loaded {
+        if let Some(reason) = wait_for(tab, &rename, now, may_write, terminal_has_keys) {
+            tab.cli_rename_status = Some(reason);
             return false;
         }
-        if !pane.chat.enabled || pane.chat.locked() || pane.chat.error.is_some() {
-            return false;
-        }
-        pane.chat.staging.result = None;
-        let id = tab.id;
-        self.chat_confirm_slash(now, id, Some(rename.session.clone()), &line(&rename.name), false);
+        // Use the same slash gate as the chips; it is a property of this terminal, not the view.
+        // Just as for a confirmed /clear, re-read the live records before any command text goes.
+        self.pump_terms();
+        let live = self.recheck_tab_identity(id);
+        let terminal_has_keys = self.tabs.active == Some(id) && self.terminal_focused();
         let Some(tab) = self.tabs.get_mut(id) else { return false };
-        let Some(pane) = tab.pane.as_ref() else { return false };
-        let staged = pane.chat.command_in_flight();
-        if let Some(rename) = tab.cli_rename.as_mut().filter(|_| staged) {
-            rename.sent = true;
+        if live.as_deref() != Some(rename.session.as_str()) || tab.session != live {
+            tab.cli_rename_status = Some(CHECKING);
+            return false;
         }
-        staged
+        if let Some(reason) = wait_for(tab, &rename, now, may_write, terminal_has_keys) {
+            tab.cli_rename_status = Some(reason);
+            return false;
+        }
+        let line = line(&rename.name);
+        if submission::slash_bytes(&line).is_none() {
+            tab.finish_cli_rename(now, Some(GAVE_UP));
+            return false;
+        }
+        tab.pane.as_mut().unwrap().chat.staging.result = None;
+        Self::submit_rename(tab, now, &line);
+        let following = tab.pane.as_ref().unwrap().chat.managed_rename_in_flight();
+        tab.cli_rename.as_mut().unwrap().sent = following;
+        tab.cli_rename_status = Some(if following { SENDING } else { CHECKING });
+        following
     }
 
-    /// Whether the shown tab still waits to send a `/rename` (the tick then polls).
+    /// Whether any tab still waits to send a `/rename` (the tick then polls).
     pub(super) fn cli_rename_waiting(&self) -> bool {
-        self.tabs
-            .shown()
-            .is_some_and(|tab| tab.cli_rename.is_some() && tab.pane.as_ref().is_some_and(|pane| pane.chat.enabled))
+        self.tabs.list.iter().any(|tab| tab.cli_rename.is_some())
     }
+
+    #[cfg(test)]
+    pub(super) fn send_cli_rename(&mut self, now: Instant) -> bool {
+        let ids: Vec<_> = self.tabs.list.iter().map(|t| t.id).collect();
+        ids.into_iter().fold(false, |wrote, id| self.step_rename(id, now, true) | wrote)
+    }
+}
+
+fn wait_for(
+    tab: &Tab,
+    rename: &CliRename,
+    now: Instant,
+    may_write: bool,
+    terminal_has_keys: bool,
+) -> Option<&'static str> {
+    let pane = tab.pane.as_ref()?;
+    let chat = &pane.chat;
+    if !pane.model.loaded {
+        return Some(TRANSCRIPT);
+    }
+    // Once a first turn has ended its prompt can already be outside the loaded tail.
+    if rename.after_handover
+        && pane.model.chat.prompt.is_none()
+        && !pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
+    {
+        return Some(FIRST_TURN);
+    }
+    if !may_write {
+        return Some(PAUSED);
+    }
+    if chat.locked() || chat.command_in_flight() {
+        return Some(OTHER_KEYS);
+    }
+    if terminal_has_keys
+        && tab.focused_pane() == crate::panes::MAIN
+        && chat.last_terminal_input.is_some_and(|at| now.saturating_duration_since(at) < TYPING_HOLD)
+    {
+        return Some(TYPING);
+    }
+    let screen = &tab.term.screen;
+    if !chat.demo && !submission::screen::clean_prompt(screen) && submission::screen::shows_some_input(screen) {
+        return Some(WAIT_INPUT);
+    }
+    submission::blocked(tab, now, Intent::Slash)
+        .or_else(|| (!chat.demo && !chat.screen_idle(&tab.term, now)).then_some(submission::NO_QUIET_PROMPT))
 }
 
 #[cfg(test)]
@@ -172,16 +285,14 @@ mod tests {
     }
 
     use super::super::submission::ready_tests::Live;
-    use crate::tabs::CliRename;
-    use std::time::Duration;
     const SECOND: Duration = Duration::from_secs(1);
 
     #[test]
     fn a_rename_waits_for_the_sessions_first_prompt_then_is_followed_until_taken() {
         let mut f = live();
-        f.tab().pane.as_mut().unwrap().model.chat.prompt = None;
-        let by = f.now + PROMPT_WAIT;
-        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes", by));
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest) = (None, None);
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
         assert!(!tick(&mut f, SECOND));
         assert!(f.writes().is_empty(), "not before Chat has read the session's first prompt");
         f.tab().pane.as_mut().unwrap().model.chat.prompt = Some(10);
@@ -192,23 +303,22 @@ mod tests {
         assert_eq!(f.writes(), [b"\r".to_vec()]);
         assert!(f.tab().cli_rename.as_ref().is_some_and(|r| r.sent), "followed");
         input_holds(&mut f, "");
-        tick(&mut f, SECOND / 10);
-        tick(&mut f, SECOND / 10);
+        tick(&mut f, SECOND);
         assert!(f.tab().cli_rename.is_none(), "taken");
         assert!(f.chat().error.is_none() && f.writes().is_empty());
     }
 
     #[test]
-    fn a_handovers_rename_gives_up_with_a_word_when_no_first_prompt_is_read_in_time() {
+    fn a_handovers_rename_keeps_waiting_and_can_use_a_completed_turn_without_a_prompt_in_the_tail() {
         let mut f = live();
-        f.tab().pane.as_mut().unwrap().model.chat.prompt = None;
-        let by = f.now + PROMPT_WAIT;
-        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes", by));
-        assert!(!tick(&mut f, PROMPT_WAIT / 2));
-        assert!(f.tab().cli_rename.is_some(), "still waiting");
-        assert!(!tick(&mut f, PROMPT_WAIT));
-        assert!(f.writes().is_empty() && f.tab().cli_rename.is_none(), "given up, nothing typed");
-        assert_eq!(f.chat().error, Some(NO_PROMPT), "the box says to rename in the terminal");
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest) = (None, None);
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+        assert!(!tick(&mut f, SECOND * 180));
+        assert!(f.writes().is_empty() && f.tab().cli_rename.is_some(), "no deadline while waiting");
+        assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
+        f.tab().pane.as_mut().unwrap().model.chat.latest = Some((200, super::super::ChatPhase::EndTurn));
+        assert!(tick(&mut f, SECOND));
     }
 
     #[test]
@@ -229,12 +339,90 @@ mod tests {
         input_holds(&mut f, "/rename Notes");
         tick(&mut f, SECOND / 10);
         assert_eq!(f.writes(), [vec![13u8]], "Enter");
-        // A wheel or a key in the terminal right after Enter.
+        // A key in the terminal right after Enter.
         f.chat().interrupt_staging();
         assert!(!tick(&mut f, SECOND / 10));
         assert!(f.tab().cli_rename.is_none(), "not typed again over what the user did");
         assert!(f.chat().error.is_none(), "no word that Claude Code did not take it");
         assert!(f.writes().is_empty());
+    }
+
+    #[test]
+    fn a_hidden_terminal_tab_renames_without_clearing_a_draft_or_waiting_on_a_notice() {
+        let mut f = live();
+        let id = f.tab().id;
+        // Live drives its own synthetic transcript snapshot; don't poll its placeholder path.
+        let next = f.now + SECOND * 60;
+        f.tab().pane.as_mut().unwrap().next = Some(next);
+        f.app.tabs.active = None;
+        f.chat().enabled = false;
+        f.chat().error = Some("An earlier notice");
+        f.chat().editor.set("My own draft".into());
+        f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+        input_holds(&mut f, "Something already on the input");
+        assert!(!tick(&mut f, SECOND));
+        assert_eq!(f.tab().cli_rename_status, Some(WAIT_INPUT));
+        assert!(f.writes().is_empty());
+        input_holds(&mut f, "");
+        f.pass(SECOND);
+        f.chat().retry = Some(Intent::Draft);
+        let now = f.now;
+        let sent = f.app.send_cli_rename(now);
+        assert!(sent, "{:?}", f.tab().cli_rename_status);
+        assert_eq!((f.chat().error, f.chat().retry), (Some("An earlier notice"), Some(Intent::Draft)));
+        assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
+        input_holds(&mut f, "/rename Notes");
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        assert_eq!((f.chat().error, f.chat().retry), (Some("An earlier notice"), Some(Intent::Draft)));
+        input_holds(&mut f, "");
+        tick(&mut f, SECOND);
+        assert_eq!(f.chat().editor.text, "My own draft");
+        assert_eq!((f.chat().error, f.chat().retry), (Some("An earlier notice"), Some(Intent::Draft)));
+        assert!(f.app.tabs.active != Some(id) && !f.chat().enabled);
+        assert!(f.tab().cli_rename_status.is_none() && !f.app.cli_rename_waiting());
+    }
+
+    #[test]
+    fn a_rename_hidden_by_a_permission_prompt_after_typing_is_withdrawn_even_after_the_old_deadline() {
+        use super::super::question::screens::recorded::PERM_READ_OUTSIDE;
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", "toolkit"));
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [b"/rename toolkit".to_vec()]);
+        f.show(PERM_READ_OUTSIDE);
+        tick(&mut f, SECOND / 10);
+        assert!(f.app.set_shown_tab_chat(false), "layout changes cannot abandon staged text");
+        tick(&mut f, SECOND * 61);
+        assert!(f.writes().is_empty(), "no Enter or Ctrl+U into the permission prompt");
+        assert!(f.tab().cli_rename.is_some() && f.chat().rename_withdrawing());
+        // A late transcript sample moves the prompt offset and still thinks the Read is pending.
+        // The screen is now back at a quiet, unmistakable input holding our exact line.
+        let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (info.prompt, info.pending) = (Some(35), Some(36));
+        input_holds(&mut f, "/rename toolkit");
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()]);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        input_holds(&mut f, "");
+        tick(&mut f, SECOND);
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [b"/rename toolkit".to_vec()], "retried after the old input was cleared");
+    }
+
+    #[test]
+    fn a_failed_rename_enter_is_taken_back_without_a_manual_enter_step() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+        assert!(tick(&mut f, SECOND));
+        f.writes();
+        input_holds(&mut f, "/rename Notes");
+        f.chat().fail_enter_once = true;
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        assert!(!f.chat().enter_only());
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()], "withdrawn even without newer output after the failed Enter");
     }
 
     #[test]
@@ -256,9 +444,170 @@ mod tests {
             assert!(!tick(&mut f, SECOND));
         }
         assert!(f.tab().cli_rename.is_none(), "given up after {TRIES} attempts");
-        assert_eq!(f.chat().error, Some(GAVE_UP), "the box says to rename in the terminal");
+        assert_eq!(f.tab().cli_rename_status, Some(GAVE_UP), "the tab offers the manual fallback");
+        assert!(f.chat().error.is_none());
         assert!(!f.chat().locked() && !f.chat().command_in_flight());
         assert!(!tick(&mut f, SECOND * 5));
         assert!(f.writes().is_empty(), "nothing more is typed");
+    }
+
+    #[test]
+    fn terminal_typing_has_priority_in_terminal_view_and_in_the_focused_drawer() {
+        for enabled in [false, true] {
+            let mut f = live();
+            f.app.window_focused = true;
+            f.chat().enabled = enabled;
+            f.chat().drawer = super::super::Drawer::Manual;
+            f.chat().drawer_focus = true;
+            f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+            let now = f.now;
+            f.chat().last_terminal_input = Some(now);
+            assert!(!tick(&mut f, SECOND));
+            assert_eq!(f.tab().cli_rename_status, Some(TYPING));
+            assert!(f.writes().is_empty());
+            assert!(tick(&mut f, TYPING_HOLD));
+            assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
+        }
+    }
+
+    fn withdrawing() -> Live {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+        assert!(tick(&mut f, SECOND));
+        f.writes();
+        input_holds(&mut f, "/rename Notes");
+        f.chat().fail_enter_once = true;
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        assert!(f.chat().rename_withdrawing());
+        f
+    }
+
+    #[test]
+    fn unchanged_input_caps_takeback_with_or_without_repaints() {
+        for repaint in [false, true] {
+            let mut f = withdrawing();
+            for _ in 0..10 {
+                if repaint {
+                    input_holds(&mut f, "/rename Notes");
+                }
+                tick(&mut f, SECOND);
+            }
+            let presses = f.writes();
+            if repaint {
+                assert!(presses.len() > 1 && presses.len() < 10, "{presses:?}");
+            } else {
+                assert_eq!(presses, [b"\x15".to_vec()], "no second key without fresh output");
+                assert!(f.chat().rename_withdrawing());
+                tick(&mut f, SECOND * 61);
+                assert!(f.writes().is_empty());
+            }
+            assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+            assert!(!f.chat().command_in_flight() && !AppState::has_chat_work(f.tab()));
+        }
+    }
+
+    #[test]
+    fn a_failed_clear_or_ended_or_dropped_rename_does_not_leave_owned_staging() {
+        for how in ["failed clear", "ended", "dropped"] {
+            let mut f = withdrawing();
+            match how {
+                "failed clear" => f.chat().fail_clear_once = true,
+                "ended" => {
+                    f.tab().term.ended = Some(mdshared_pty::Exit { code: Some(0), signal: None });
+                }
+                _ => f.tab().cli_rename = None,
+            }
+            tick(&mut f, SECOND);
+            assert!(f.tab().cli_rename.is_none(), "{how}");
+            assert!(!f.chat().command_in_flight() && !AppState::has_chat_work(f.tab()), "{how}");
+            if how == "failed clear" {
+                assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+                assert_eq!(f.writes(), [b"\x15".to_vec()]);
+            } else {
+                assert!(f.writes().is_empty(), "{how}");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_cancel_and_wheel_preserve_only_the_rename_stage() {
+        for action in ["layout", "cancel", "wheel"] {
+            let mut f = withdrawing();
+            let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+            f.chat().editor.set("Keep the draft".into());
+            assert!(!f.chat().cancellable_wait(), "rename alone has no Cancel button");
+            f.chat().queue_draft(generation);
+            assert!(f.chat().cancellable_wait(), "the queued draft can still be cancelled");
+            match action {
+                "layout" => assert!(f.app.set_shown_tab_chat(false)),
+                "cancel" => f.chat().stop_waiting(),
+                _ => f.tab().pane.as_mut().unwrap().note_terminal_wheel(),
+            }
+            assert!(f.chat().queue.is_none(), "{action}");
+            assert!(f.chat().rename_withdrawing(), "{action}");
+            assert_eq!(f.chat().editor.text, "Keep the draft");
+            tick(&mut f, SECOND);
+            assert_eq!(f.writes(), [b"\x15".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn drawer_focus_allows_rename_withdrawal_but_not_queue_release() {
+        let mut f = withdrawing();
+        f.chat().drawer = super::super::Drawer::Manual;
+        f.chat().drawer_focus = true;
+        let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+        f.chat().editor.set("Queued draft".into());
+        f.chat().queue_draft(generation);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()]);
+        input_holds(&mut f, "");
+        tick(&mut f, SECOND);
+        tick(&mut f, SECOND);
+        assert!(f.chat().queue.is_some());
+        assert!(f.writes().is_empty());
+    }
+
+    #[test]
+    fn a_final_notice_does_not_poll_for_submission_and_clears_only_after_a_new_turn_ends() {
+        let mut f = withdrawing();
+        f.chat().fail_clear_once = true;
+        tick(&mut f, SECOND);
+        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+        let now = f.now;
+        assert!(!AppState::has_chat_work(f.tab()) && f.tab().watches_rename_notice(now));
+        assert!(!f.tab().expire_rename_notice(), "old completion is not the next turn");
+        f.turn();
+        assert!(!f.tab().expire_rename_notice(), "the new turn is still running");
+        f.tab().pane.as_mut().unwrap().model.chat.latest = Some((500, super::super::ChatPhase::EndTurn));
+        assert!(f.tab().expire_rename_notice());
+        assert!(f.tab().cli_rename_status.is_none() && !f.tab().watches_rename_notice(now));
+    }
+
+    #[test]
+    fn an_idle_hidden_tab_stops_polling_for_its_rename_notice() {
+        let mut f = withdrawing();
+        f.chat().fail_clear_once = true;
+        tick(&mut f, SECOND);
+        let id = f.tab().id;
+        let now = f.now;
+        assert!(f.tab().watches_rename_notice(now));
+        f.app.tabs.active = None;
+        f.chat().enabled = false;
+        let next = Some(now + SECOND);
+        f.tab().pane.as_mut().unwrap().next = next;
+
+        f.pass(NOTICE_WATCH);
+        let now = f.now;
+        assert!(!f.tab().watches_rename_notice(now));
+        assert_eq!(f.tab().pane.as_ref().unwrap().next, next, "no hidden poll");
+        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT), "the notice itself has not expired");
+
+        // A later ordinary transcript sample on the shown tab still clears the notice.
+        f.app.tabs.active = Some(id);
+        f.tab().pane.as_mut().unwrap().model.chat.latest = Some((500, super::super::ChatPhase::EndTurn));
+        f.pass(SECOND);
+        assert!(f.tab().cli_rename_status.is_none() && f.tab().cli_rename_notice_floor.is_none());
     }
 }

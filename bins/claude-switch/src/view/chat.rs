@@ -33,7 +33,6 @@ pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
 pub(in crate::view) use queued::Shown as QueuedShown;
-pub(crate) use rename::PROMPT_WAIT as RENAME_PROMPT_WAIT;
 pub use shortcuts::MenuMode;
 
 use std::path::PathBuf;
@@ -213,6 +212,8 @@ pub struct Chat {
     pub(crate) awaiting_transcript: bool,
     /// A message went from Chat while awaiting; later sends wait for that transcript.
     pub(super) first_sent: bool,
+    /// The exact saved file an in-place handover just asked its new session to read.
+    handover_read: Option<in_place::FirstRead>,
     /// The tab was started with Claude Code's classic renderer (Settings).
     pub(crate) classic_renderer: bool,
     /// Settings › Chat › "Answer menus from the chat" is off: no card for the CLI's menus,
@@ -285,6 +286,7 @@ pub struct Chat {
     drawn: Option<u64>,
     /// When the terminal last got input from the user or from Chat.
     last_input: Option<Instant>,
+    last_terminal_input: Option<Instant>,
     /// When this tab last saved a screen report (`screen_report`).
     last_report: Option<Instant>,
     /// A message or command Chat submitted: the output it was written after, and when.
@@ -304,6 +306,8 @@ pub struct Chat {
     picture_lease_busy: bool,
     #[cfg(test)]
     handoff_tasks: std::collections::VecDeque<clipboard::worker::Task<clipboard::PreparedPicture>>,
+    #[cfg(test)]
+    fail_clear_once: bool,
     /// A test's tab: gated like a real one (not the demo), with its writes only recorded.
     #[cfg(test)]
     pub(super) scripted: bool,
@@ -363,6 +367,8 @@ impl Chat {
     }
 
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
+        self.last_terminal_input = Some(Instant::now());
+        self.handover_read = None;
         self.interrupt_submission();
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).
@@ -373,7 +379,7 @@ impl Chat {
     /// As [`Chat::invalidate_input`], for a mouse report that cannot type or pick anything by
     /// itself: card key sequences in flight go on, each re-checking the screen before its key.
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
-        self.interrupt_staging();
+        self.interrupt_staging_except_rename();
         self.watermark_input(info, end);
     }
 
@@ -577,6 +583,7 @@ impl Chat {
     /// The tab now follows another session of the same process: nothing staged carries over.
     /// `end` is the followed transcript's length then: only records after it count as new.
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
+        self.handover_read = None;
         self.interrupt_submission();
         self.forget_queued();
         self.first_sent = false;

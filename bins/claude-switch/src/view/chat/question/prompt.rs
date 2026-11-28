@@ -50,10 +50,122 @@ pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
 
 /// The screen still shows this prompt, row for row: its menu, for the highlight.
 pub(super) fn still_shown(want: &Prompt, screen: &Screen) -> Option<screens::Menu> {
+    if screen.modes().alt_screen {
+        return None;
+    }
     let prompt = screens::permission(screen)?;
     let rows = screens::permission_rows(screen, &prompt)?;
     (want.whole && rows == want.rows && prompt.question == want.question && prompt.menu.texts() == want.choices)
         .then_some(prompt.menu)
+}
+
+/// Normalize only spellings that still name the same absolute Windows path. No basename,
+/// substring, `~`, relative path, traversal or directory-grant matching.
+fn windows_read_path(path: &str) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    let path = slash.strip_prefix("//?/").unwrap_or(&slash);
+    let (root, rest) = path.split_once(":/")?;
+    (root.len() == 1
+        && root.as_bytes()[0].is_ascii_alphabetic()
+        && rest.split('/').all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
+        && !rest.contains([':', '*', '?', '"', '<', '>', '|', '\u{2026}'])
+        && !rest.chars().any(char::is_control))
+    .then(|| path.to_owned())
+}
+
+#[cfg(windows)]
+fn same_path_case(a: &str, b: &str) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let a: Vec<_> = a.encode_utf16().collect();
+    let b: Vec<_> = b.encode_utf16().collect();
+    let (Ok(na), Ok(nb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else { return false };
+    // SAFETY: both pointers are valid for the corresponding UTF-16 lengths for the whole call.
+    let order = unsafe { CompareStringOrdinal(a.as_ptr(), na, b.as_ptr(), nb, 1) };
+    order == CSTR_EQUAL
+}
+
+#[cfg(not(windows))]
+fn same_path_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
+    windows_read_path(actual)
+        .zip(saved.to_str().and_then(windows_read_path))
+        .is_some_and(|(a, b)| same_path_case(&a, &b))
+}
+
+/// Ink redraws each continuation with one margin cell. Ignore wrap flags, which can be stale
+/// after a redraw. Remove only the margin and end-of-row cell padding; never join with a space.
+fn read_path_end(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {
+    let first = rows.start;
+    let mut text = String::new();
+    for row in rows {
+        let cells = screen.row_text(row);
+        let cells = cells.trim_end_matches(' ');
+        let part = if row == first {
+            cells.strip_prefix(' ').unwrap_or(cells).strip_prefix("Read(")?
+        } else {
+            cells.strip_prefix(' ')?
+        };
+        if part.is_empty() {
+            return None;
+        }
+        text.push_str(part);
+        if text.strip_suffix(')').is_some_and(|path| same_read_path(path, saved)) {
+            return Some(row);
+        }
+    }
+    None
+}
+
+/// The screen half of the handover gate. The caller must independently prove the pending Read.
+pub(super) fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, usize)> {
+    use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
+
+    if screen.modes().alt_screen {
+        return None;
+    }
+    let permission = screens::permission(screen)?;
+    let body = screens::permission_body(screen, &permission)?;
+    let rows: Vec<_> = body.clone().filter_map(|row| Some((row, screens::permission_row(screen, row)?))).collect();
+    let mut visible = rows.iter().filter(|(_, text)| !screens::is_rule(text));
+    let (_, title) = visible.next()?;
+    let choices = permission.menu.texts();
+    let once = match (title.as_str(), permission.question.as_str()) {
+        ("Read file", "Do you want to proceed?")
+            if choices.first().is_some_and(|text| text == "Yes") && choices.last().is_some_and(|text| text == "No") =>
+        {
+            0
+        }
+        (OUTSIDE_READ_TITLE, OUTSIDE_READ_ASK) if choices == OUTSIDE_READ_CHOICES => 3,
+        _ => return None,
+    };
+    let (row, _) = visible.next()?;
+    let end = read_path_end(screen, *row..body.end, saved)?;
+    // The outside-read dialog adds fixed explanatory text after the call. In particular, don't
+    // accept a second target, a symlink warning, or some other information about the actual Read.
+    let rest = screens::collapse(
+        &visible.filter(|(row, _)| *row > end).map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" "),
+    );
+    if !rest.is_empty()
+        && !(once == 3
+            && rest.starts_with("Auto mode and the sandbox read outside the working directories without asking. ")
+            && rest.ends_with("To undo, remove permissions.blockReadsOutsideWorkingDirectories from your user settings; file tools follow next session, sandboxed commands at once.")
+            && !["Read(", "Symlink target:", "via a symlink"].iter().any(|text| rest.contains(text)))
+    {
+        return None;
+    }
+    Some((
+        Prompt {
+            rows: rows.into_iter().map(|(_, text)| text).collect(),
+            question: permission.question,
+            choices,
+            whole: true,
+        },
+        once,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

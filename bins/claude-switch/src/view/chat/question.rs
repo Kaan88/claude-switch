@@ -364,6 +364,13 @@ enum Subject {
     },
     /// A permission prompt read from the screen alone: its rows, question and choices.
     Prompt(prompt::Prompt),
+    /// Switch's exact handover Read, bound to its pending tool ID.
+    HandoverRead {
+        shown: prompt::Prompt,
+        path: std::path::PathBuf,
+        call: ItemId,
+        turn: (u64, Option<u64>),
+    },
     /// Claude Code's list of blocked calls: its rows with their marks.
     Blocked {
         entries: Vec<String>,
@@ -689,7 +696,9 @@ fn read(
             let empty = screens::Menu { entries: Vec::new(), lines: Vec::new(), footer: 0 };
             (panel.menu.is_none() && panel.rows == *rows).then_some((empty, None, None))
         }
-        Subject::Prompt(want) => prompt::still_shown(want, screen).map(|menu| (menu, None, None)),
+        Subject::Prompt(want) | Subject::HandoverRead { shown: want, .. } => {
+            prompt::still_shown(want, screen).map(|menu| (menu, None, None))
+        }
         Subject::Blocked { entries } => blocked::still_shown(entries, screen).map(|menu| (menu, None, None)),
     }
 }
@@ -1192,7 +1201,9 @@ impl Chat {
             }
             // A prompt read from the screen is not the transcript's call: its card and an answer
             // in flight go on (each key still needs the same prompt on the screen).
-            let step = step.filter(|step| matches!(step.subject, Subject::Prompt(_) | Subject::Blocked { .. }));
+            let step = step.filter(|step| {
+                matches!(step.subject, Subject::Prompt(_) | Subject::HandoverRead { .. } | Subject::Blocked { .. })
+            });
             let prompt = self.question.prompt.take();
             let prompt_view = std::mem::take(&mut self.question.prompt_view);
             let blocked = self.question.blocked.take();
@@ -1351,6 +1362,67 @@ fn ready(tab: &Tab) -> bool {
         && (pane.chat.demo || pane.chat.scripted() || tab.term.running())
 }
 
+/// The transcript must identify the lone pending call as a Read of the exact saved file.
+fn handover_call(model: &Model, saved: &Path) -> Option<ItemId> {
+    let call = pending(model)?;
+    let Kind::Tool(ItemKind::Tool { name, file_path: Some(path), .. }) = call.kind else { return None };
+    (call.alone && name == "Read" && prompt::same_read_path(path, saved)).then_some(call.item)
+}
+
+pub(super) fn handover_read_shown(model: &Model, screen: &Screen, saved: &Path) -> bool {
+    handover_call(model, saved).is_some() && prompt::handover_read(screen, saved).is_some()
+}
+
+/// The in-place handover authorizes only a one-time Read of its saved file. Use the same
+/// row-for-row subject and checked highlight/Enter as a permission card.
+pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &Path) -> bool {
+    let Some(pane) = tab.pane.as_ref() else { return false };
+    if !ready(tab) || pane.chat.waiting().is_some() || pane.chat.enter_only() || pane.chat.question.step.is_some() {
+        return false;
+    }
+    let Some(call) = handover_call(&pane.model, saved) else { return false };
+    let Some((shown, target)) = prompt::handover_read(&tab.term.screen, saved) else { return false };
+    let Some(from) = prompt::still_shown(&shown, &tab.term.screen).and_then(|menu| menu.highlight()) else {
+        return false;
+    };
+    let epoch = pane.chat.output_epoch;
+    let turn = (pane.model.chat.generation, pane.model.chat.prompt);
+    let subject = Subject::HandoverRead { shown, path: saved.to_owned(), call, turn };
+    let step = Step { item: None, subject, target, then: Then::Choose, stage: Stage::Moving, due: now + STEP, epoch };
+    start(tab, now, step, from)
+}
+
+/// User choices take priority, even if the screen has not yet moved or the card refuses the click.
+pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
+    if matches!(
+        hit,
+        Hit::Option(_)
+            | Hit::Answer
+            | Hit::ChatAbout
+            | Hit::Deny
+            | Hit::Escape
+            | Hit::Submit
+            | Hit::Background
+            | Hit::StopAgent(_)
+            | Hit::Approve
+            | Hit::Retry
+    ) {
+        disarm_handover_read(chat);
+    }
+}
+
+pub(super) fn disarm_handover_read(chat: &mut Chat) {
+    chat.handover_read = None;
+    if chat
+        .question
+        .step
+        .as_ref()
+        .is_some_and(|step| matches!(step.subject, Subject::HandoverRead { .. }) && step.stage != Stage::Sent)
+    {
+        chat.question.step = None;
+    }
+}
+
 /// The rewind's card is the one shown: while it runs or offers its choices, and once it stopped
 /// only while no question, permission prompt or CLI menu needs the card (they come first).
 fn rewind_shown(card: &Card, model: &Model) -> bool {
@@ -1365,6 +1437,7 @@ fn rewind_shown(card: &Card, model: &Model) -> bool {
 /// A click in the card. Writes nothing unless the screen shows the same prompt.
 pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     let pane = tab.pane.as_mut().expect("Chat pane");
+    note_user_answer(&mut pane.chat, hit);
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
     match hit {
@@ -1779,8 +1852,8 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         | background::advance_agent(tab, now, may_write)
         | agent_send::advance(tab, now, may_write)
         | rewind::advance(tab, now, may_write);
-    let pane = tab.pane.as_mut().expect("Chat pane");
-    let changed = changed | pane.chat.clear_busy();
+    let changed = changed | tab.pane.as_mut().expect("Chat pane").chat.clear_busy();
+    let pane = tab.pane.as_ref().expect("Chat pane");
     let Some(mut step) = pane.chat.question.step.clone() else { return changed };
     if step.item.is_some() && pending(&pane.model).map(|p| p.item) != step.item {
         // The transcript resolved or replaced the call; `sync_question` cleared the step.
@@ -1789,6 +1862,14 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let fresh = pane.chat.output_epoch != step.epoch;
     let action = match &step.subject {
         _ if !ready(tab) => Action::Fail(BLOCKED),
+        Subject::HandoverRead { path, call, turn, .. }
+            if step.stage != Stage::Sent
+                && (*turn != (pane.model.chat.generation, pane.model.chat.prompt)
+                    || handover_call(&pane.model, path) != Some(*call)
+                    || prompt::handover_read(&tab.term.screen, path).is_none()) =>
+        {
+            Action::Fail(CHANGED)
+        }
         Subject::Form(run) => look_form(&tab.term.screen, &step, run, now, may_write && fresh),
         _ => look(&tab.term.screen, &step, now, may_write && fresh),
     };
@@ -1874,7 +1955,11 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
             if may_act
                 && matches!(
                     step.subject,
-                    Subject::Menu { .. } | Subject::Panel { .. } | Subject::Prompt(_) | Subject::Blocked { .. }
+                    Subject::Menu { .. }
+                        | Subject::Panel { .. }
+                        | Subject::Prompt(_)
+                        | Subject::HandoverRead { .. }
+                        | Subject::Blocked { .. }
                 )
                 && read(&step.subject, screen, None).is_none() =>
         {
@@ -1957,7 +2042,10 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
             let hit = if chat.question.approval { Hit::Deny } else { Hit::Answer };
             press(tab, now, hit);
         }
-        KeyName::Escape => chat.question.focus = false,
+        KeyName::Escape => {
+            note_user_answer(chat, Hit::Escape);
+            chat.question.focus = false;
+        }
         _ => {
             if chat.question.field.handle_key(name, mods, text, true).is_some() {
                 chat.question.error = None;

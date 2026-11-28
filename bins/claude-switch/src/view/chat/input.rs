@@ -11,6 +11,7 @@ use crate::tabs::Tab;
 use crate::view::model::Model;
 
 const SUBMISSION_POLL: Duration = Duration::from_millis(250);
+const RENAME_NOTICE_POLL: Duration = Duration::from_secs(1);
 
 pub fn layout_shortcut(name: &KeyName, mods: Mods, palette: bool, session_tab: bool) -> bool {
     palette && session_tab && *name == KeyName::F(6) && mods.none()
@@ -39,7 +40,7 @@ pub enum Control {
     Mode,
     /// The Compact chip running Claude Code's `/compact`.
     Compact,
-    /// The Compact chip running Switch's handover, as "Compact and open…" does.
+    /// The Compact chip running the Switch handover plugin's skill in Claude Code.
     Handover,
     Clear,
     Commands,
@@ -72,6 +73,7 @@ pub(super) fn chip_slash(control: Control) -> Option<&'static str> {
     match control {
         Control::Context => Some("/context"),
         Control::Compact => Some("/compact"),
+        Control::Handover => Some("/switch-handover:switch-compact"),
         Control::Clear => Some("/clear"),
         _ => None,
     }
@@ -205,7 +207,7 @@ impl AppState {
             pane.chat.resizing = None;
             pane.chat.commands.open = false;
             pane.chat.recall.cancel_load();
-            pane.chat.interrupt_submission();
+            pane.chat.interrupt_layout();
             if enabled {
                 pane.ui.chat_conversation(&mut pane.model);
             } else {
@@ -226,11 +228,16 @@ impl AppState {
                 cx.request_redraw_all();
             }
         }
-        let window_allows_writes = self.chat_window_allows_writes(cx.window().is_minimized() == Some(true));
-        if self.progress_chat_tabs(now, window_allows_writes) {
+        let minimized = cx.window().is_minimized() == Some(true);
+        let window_allows_writes = self.chat_window_allows_writes(minimized);
+        let shown_reader = !minimized && self.session_visible(cx.size().0);
+        if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader) {
             cx.request_redraw_all();
         }
-        if window_allows_writes && self.send_cli_rename(now) {
+        if self.handover_reads_tick(now, window_allows_writes) {
+            cx.request_redraw_all();
+        }
+        if self.cli_rename_tick(now, window_allows_writes) {
             cx.request_redraw_all();
         }
         if window_allows_writes && self.in_place_tick(now) {
@@ -243,6 +250,8 @@ impl AppState {
             let Some(pane) = &tab.pane else { continue };
             if Self::has_chat_work(tab) || Some(tab.id) == active && pane.chat.enabled && pane.chat.commands.loading() {
                 cx.wake_at(now + SUBMISSION_POLL);
+            } else if tab.watches_rename_notice(now) && (Some(tab.id) != active || !shown_reader) {
+                cx.wake_at(pane.next.filter(|at| *at > now).unwrap_or(now + RENAME_NOTICE_POLL));
             }
             if let Some(deadline) = submission::stage_deadline(&pane.chat, now) {
                 cx.wake_at(deadline);
@@ -261,7 +270,12 @@ impl AppState {
         !minimized && self.nothing_over() && !self.picture_overlay()
     }
 
+    #[cfg(test)]
     pub(super) fn progress_chat_tabs(&mut self, now: Instant, window_allows_writes: bool) -> bool {
+        self.progress_chat_tabs_with_reader(now, window_allows_writes, true)
+    }
+
+    fn progress_chat_tabs_with_reader(&mut self, now: Instant, window_allows_writes: bool, shown_reader: bool) -> bool {
         let active = self.tabs.active;
         let menus_off = !self.config.chat.answer_menus;
         let mut redraw = false;
@@ -270,26 +284,38 @@ impl AppState {
             if let Some(pane) = &mut tab.pane {
                 pane.chat.menus_off = menus_off;
             }
-            if !shown && !Self::has_chat_work(tab) {
+            let work = Self::has_chat_work(tab);
+            let notice = tab.watches_rename_notice(now);
+            if !shown && !work && !notice {
                 continue;
             }
             let Some(pane) = &mut tab.pane else { continue };
-            let collected = if !shown {
+            let collected = if (!shown || !shown_reader) && (work || notice) {
                 if pane.next.is_none_or(|at| at <= now) {
                     pane.model.poll();
-                    pane.next = Some(now + SUBMISSION_POLL);
+                    pane.next = Some(now + if work { SUBMISSION_POLL } else { RENAME_NOTICE_POLL });
                 }
                 pane.model.collect()
             } else {
                 false
             };
+            redraw |= tab.expire_rename_notice();
+            if !shown && !work {
+                continue;
+            }
+            let pane = tab.pane.as_mut().unwrap();
             let chat = &mut pane.chat;
             if pane.model.error.is_some() {
                 chat.invalidate(&pane.model.chat);
             } else if pane.model.session_id().is_some() {
                 chat.observe(&pane.model.chat, now);
             }
-            if !chat.enabled {
+            if !chat.enabled
+                && tab.cli_rename.is_none()
+                && chat.handover_read.is_none()
+                && chat.question_notice().is_none()
+                && !chat.managed_rename_in_flight()
+            {
                 continue;
             }
             let reported = chat.observe_cli(&pane.model.chat, &tab.term.screen, now);
@@ -314,7 +340,7 @@ impl AppState {
             let may_write = window_allows_writes && (!shown || !chat.drawer_focus);
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);
-            let advanced = Self::advance_submission(tab, now, may_write);
+            let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes);
             if tool {
                 // Chat says Claude Code may be waiting and cannot show why: keep what it read.
                 super::screen_report::save(tab, now, super::Reason::Tool.label());
@@ -327,11 +353,15 @@ impl AppState {
 
     pub(super) fn has_chat_work(tab: &Tab) -> bool {
         tab.pane.as_ref().is_some_and(|pane| {
-            pane.chat.enabled
-                && (pane.chat.queue.is_some()
-                    || pane.chat.waiting().is_some()
-                    || pane.chat.command_in_flight()
-                    || !pane.chat.queued.is_empty())
+            tab.cli_rename.is_some()
+                || pane.chat.managed_rename_in_flight()
+                || pane.chat.handover_read.is_some()
+                || pane.chat.question_notice().is_some()
+                || pane.chat.enabled
+                    && (pane.chat.queue.is_some()
+                        || pane.chat.waiting().is_some()
+                        || pane.chat.command_in_flight()
+                        || !pane.chat.queued.is_empty())
         })
     }
 
@@ -507,6 +537,13 @@ impl AppState {
         }
     }
 
+    /// Cancel automatic approval even when a key stays in Switch instead of going to Claude.
+    pub(crate) fn disarm_shown_handover_read(&mut self) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            super::question::disarm_handover_read(&mut pane.chat);
+        }
+    }
+
     pub fn chat_press(&mut self, cx: &Cx<'_, Msg>, target: Option<Target>, x: f32, y: f32, clicks: u32) -> bool {
         if !self.chat_active() || self.picture_overlay() {
             return false;
@@ -620,13 +657,6 @@ impl AppState {
         true
     }
 
-    /// The Compact chip as Switch's handover (Settings › Chat): started as "Compact and open…" in
-    /// the menus and the palette starts it, the handover dialog for the shown tab with its checks
-    /// (it continues in place where it can).
-    pub(in crate::view) fn handover_chip(&mut self, now: Instant) {
-        self.command(now, crate::compact_dialog::COMMAND, None);
-    }
-
     pub fn chat_control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
         match control {
             Control::Stop => {
@@ -654,6 +684,9 @@ impl AppState {
                 return;
             }
             Control::Question(hit) => {
+                if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+                    super::question::note_user_answer(&mut pane.chat, hit);
+                }
                 // As Send: read the newest screen before matching the question on it.
                 self.term_woke(cx);
                 if let Some(tab) = self.tabs.shown_mut().filter(|tab| tab.pane.as_ref().is_some_and(|p| p.chat.enabled))
@@ -680,10 +713,7 @@ impl AppState {
                 }
                 return self.arm_chat_tick(cx);
             }
-            // The same path as the menu and palette entry: the handover dialog for this tab, with
-            // its checks, which continues in place where it can.
-            Control::Handover => return self.handover_chip(cx.now()),
-            Control::Context | Control::Compact | Control::Clear => {
+            Control::Context | Control::Compact | Control::Handover | Control::Clear => {
                 let line = chip_slash(control).unwrap_or_default();
                 return self.chat_run_slash(cx, line.into(), false);
             }

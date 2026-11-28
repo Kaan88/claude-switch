@@ -31,6 +31,7 @@ pub(super) struct EchoWait {
     pub due: Instant,
     pub line: String,
     pub from_editor: bool,
+    pub rename: bool,
 }
 
 /// A command Chat typed on its own (a button's, a handover's `/clear`, a `/rename`), followed
@@ -47,6 +48,10 @@ pub(super) struct Owned {
     pub last: Instant,
     /// When it was last looked at: time a turn runs meanwhile does not count against `last`.
     pub seen: Instant,
+    /// For a rename, only intervals between at-rest input samples count against `last`.
+    pub was_resting: bool,
+    /// Switch's queued session name pauses its deadline while an interaction hides its input.
+    pub rename: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +183,15 @@ pub(in crate::view::chat) struct Staging {
 
 impl Chat {
     pub(in crate::view::chat) fn waiting(&self) -> Option<&'static str> {
-        if self.staging.echo.is_some() {
+        self.waiting_kind(true)
+    }
+
+    pub(in crate::view::chat) fn user_waiting(&self) -> Option<&'static str> {
+        self.waiting_kind(false)
+    }
+
+    fn waiting_kind(&self, include_rename: bool) -> Option<&'static str> {
+        if self.staging.echo.as_ref().is_some_and(|echo| include_rename || !echo.rename) {
             Some("Waiting for Claude Code to show the command on its input line…")
         } else if self.staging.lines.is_some() {
             Some("Waiting for Claude Code to show the message on its input line…")

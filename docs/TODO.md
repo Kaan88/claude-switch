@@ -124,11 +124,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 - Insert and Shift+Insert cannot be typed (`keys::key_name` has no Insert); input-method composition
   does not work (the toolkit's host turns it off on Windows); F13 and above; Ctrl+Alt+letter on
   AltGr layouts.
-- **Compact chip: run the plugin's skill, not Switch's handover** (owner, 2026-11-28). The chip
-  in Chat starts Switch's own handover, which makes no sense from inside the chat it would replace,
-  and cannot delete that session while its tab is open. The chip should send
-  `/switch-handover:switch-compact` into Claude Code instead, as typed; the Settings choice
-  "Compact chip runs" (`dialogs/settings/chat_page.rs`) and `Control::Handover` change with it.
 - **One Copy for a message, and it gives Markdown** — done. Selection Copy stays plain text.
 - **Shift+Enter continues a list in Chat's input** — done. Fenced code and year-like numbers are left alone.
 - **Done: Chat shows incoming session messages, Monitor events and task notifications** as
@@ -137,50 +132,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   a prompt, but cannot hide a typed message with no linked child. Peer lines leave out artifact
   boilerplate.
   Checked against Claude Code 2.1.330 and 2.1.332 shapes and with synthetic replay; not tried live.
-- **Automatic handover ignores a per-model compaction window** (owner, 2026-11-29). With the
-  handover on and "When the context reaches" at Claude Code's point, an Opus 5.5 tab at 528k was not
-  handed over although `settings.json` has `modelSettings.claude-opus-5-5.autoCompactWindow: 400000`:
-  `auto_handover::account_limits` reads only the top-level `autoCompactWindow` and the env var, so the
-  window fell back to the model's 1M and the point to ~950k, while the tab ran with
-  `DISABLE_AUTO_COMPACT=1` and never compacted. Read `modelSettings.<model>.autoCompactWindow` for the
-  sample's model (strip `[1m]`; check how Claude Code matches the key and its order: env var, per
-  model, top level) and update DESIGN.md, "Automatic handover instead of compaction". Meanwhile the
-  owner uses a set 40 %.
 - **Chat takes only one pasted picture** — done, including clipboard preservation, background picture
   preparation, and draft memory limits. Queued sends keep their send mode through redraws and while
   the clipboard permit is busy; a failed worker reports errors for dropped jobs. Live verification
   still to run: paste and remove large screenshots, close a tab during handoff, check restoration
   after copying from Office, and record the two-picture `queued` script against Claude Code.
-- **"When the context reaches" offers 40 %** (owner, 2026-11-29). The menu has 50-90 % only; 40 %
-  (400k of a 1M window) is reachable only by editing `config.json` with Switch closed. Add 40 % to the
-  menu (the kept range is already 40-95).
-- **A handover continued in the same tab stops at a permission question** (owner, 2026-11-29,
-  blocking for the automatic handover). With "Continue in: this tab", a handover too long for one
-  message is sent as "Read the handover file at …" after `/clear`, and Claude Code asks before
-  reading it (the file is outside the project). A new tab gets `--allowedTools=Read(//c/…/file.md)`
-  (`compact_open::read_rule`), but a session continued in place keeps the process it had, started
-  without that rule (`handover_in_place.rs`); and Chat showed no card for it ("Answer the permission
-  question in the terminal", Mode —), so an unattended handover waits for the owner. Options: answer
-  Yes from Switch when the question is exactly Read of the file it just saved (from the screen, as
-  Chat's cards are read); or send the text itself in place (the reason it is not: a long paste may
-  show late after `/clear`); or start every Claude tab with the handover folder allowed for Read.
-- **The `/rename` after a handover sometimes never goes; it must always** (owner, 2026-11-29). After
-  `switch-compact` the new session's name sometimes just waits. Read from `view/chat/rename.rs`
-  (`send_cli_rename`), the ways it can wait without end, to be confirmed with a recording: it runs
-  only for the shown tab (`tabs.shown_mut()`), so an automatic handover in a tab not in view waits
-  until the tab is shown; only while Chat is on (`chat.enabled`), so a tab in the terminal view waits;
-  not while any Chat notice is up (`chat.error.is_some()`), e.g. "Answer the permission question in
-  the terminal" from the handover's own Read (item above) or one left over; and only at an idle,
-  empty input, so a long first turn (agents, tools, a draft typed meanwhile) puts it off with no
-  sign of it. Make it hold: run it for any tab, in either view; not blocked by an unrelated notice;
-  say on the tab that the name is waiting and why; and look for a way that needs no idle prompt (a
-  `--name`-style launch argument where a new process is started, or Claude Code's own record if it
-  can be set without editing the transcript).
-  Seen with 0.1.7 (screen report `screen-1795900378252`, 2026-11-29 00:12, tab "toolkit · continued",
-  auto mode, 4 shells running): `/rename toolkit` stood typed on Claude Code's input, not entered, for
-  23 s and more, and Chat stopped with "The CLI input line already contains text or an attachment";
-  so the line can also be typed and then left there: neither entered nor taken back and typed again
-  (`submission::follow_owned`), and the gate then refuses everything else in the tab.
 - **While a question waits, Chat shows neither the text before it nor the question** (owner,
   2026-11-29, screenshot; transcript `mdplay-fresh/d5025c07…`, lines 1337-1341). Claude Code 2.1.332
   wrote the turn's text (a review's findings) and its `AskUserQuestion` call, stamped 22:57:43 and
@@ -192,8 +148,19 @@ as the second account, Windows Terminal, the desktop hand-over.
   the screen as a card (the open part of "Question previews and tabbed forms" below); the notice
   says "question", not "permission question", for a question; and the text above a waiting
   question shown from the screen (marked as not yet in the transcript) until the transcript has it.
-  Also seen (screen report `screen-1795902032054`, 00:40, tab "mdplay"): `/rename mdplay` stood on
-  the input while a turn was working (item "The `/rename` after a handover…").
+- Try a long handover continued in the same tab in manual and auto mode. Check manual No before
+  repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
+  terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
+  flags, but there is no live long-path recording yet.
+- Try a handover rename in the running app, including the old `screen-1795900378252` case
+  (`/rename toolkit` left typed) and `screen-1795902032054` (`/rename mdplay` on the input while
+  a turn was working). Check a hidden tab, recent typing in both terminal layouts,
+  bounded take-back, composer notices, and the warning dot clearing after the next turn even
+  after the 30-second dedicated watch has stopped.
+- In a live account with a long-context opt-in, check that a 500K configured window on a model
+  whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
+  With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short
+  session but still waits for 475K if the session has already passed 200K.
 
 ## Later (the owner's list)
 

@@ -157,7 +157,7 @@ impl Chat {
             .or(error)
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
-            .or_else(|| self.waiting())
+            .or_else(|| self.user_waiting())
             .or_else(|| self.held_notice())
             .or_else(|| (self.queue.is_some() && self.pictures_loading()).then_some("Preparing pasted pictures…"))
             .or_else(|| self.recall.waiting().then_some("Loading earlier prompts…"))
@@ -460,7 +460,9 @@ impl Draw<'_> {
                 add("Press Enter", 94.0, Control::PressEnter);
             }
         } else if chat.locked() {
-            add("Cancel", 54.0, Control::CancelSend);
+            if chat.cancellable_wait() {
+                add("Cancel", 54.0, Control::CancelSend);
+            }
             if chat.queue.is_some() {
                 add("Send now", 76.0, Control::SendNow);
                 if chat.last_gate == Some(Gate::Running) && chat.can_stop(info) {
