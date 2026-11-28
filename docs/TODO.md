@@ -143,6 +143,10 @@ as the second account, Windows Terminal, the desktop hand-over.
   are lost; the menu has "Copy as Markdown" (`view/ui/select.rs`, `COPY_MARKDOWN`, `b.raw()`) beside
   it. Keep one: the button and the menu's Copy message give the Markdown source, and "Copy as
   Markdown" goes. A selection's Copy may stay plain text.
+- **Shift+Enter continues a list in Chat's input** (owner, 2026-11-28). After a line `1. yes`,
+  Shift+Enter gives an empty line; the Claude desktop app starts `2. ` there. Do the same for a
+  numbered line (next number) and a `- ` or `* ` bullet; Shift+Enter on an empty item ends the list
+  (removes the marker). Mind the send rule for messages starting with `1. ` (0.1.7).
 
 ## Later (the owner's list)
 
