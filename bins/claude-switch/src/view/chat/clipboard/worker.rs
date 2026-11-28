@@ -15,15 +15,26 @@ const OFFLINE: &str = "Chat couldn’t start its picture worker.";
 const FULL: &str = "Chat is preparing too many pictures. Try again in a moment.";
 
 struct Work {
+    // Drop the closure (and its result sender) before notifying the UI, including when the
+    // receiver drops jobs that never ran. Field drop order matters here.
     run: Box<dyn FnOnce() -> bool + Send>,
-    wake: Option<Wake>,
+    notify: Notify,
 }
 
 impl Work {
-    fn run(self) {
-        // A panic drops the job's result sender. Wake the UI so it can read the disconnect.
-        let ready = catch_unwind(AssertUnwindSafe(self.run)).unwrap_or(true);
-        if ready && let Some(wake) = self.wake {
+    fn run(mut self) {
+        if !catch_unwind(AssertUnwindSafe(self.run)).unwrap_or(true) {
+            // Only a cancelled job or a dropped result receiver doesn't need a wake.
+            self.notify.0 = None;
+        }
+    }
+}
+
+struct Notify(Option<Wake>);
+
+impl Drop for Notify {
+    fn drop(&mut self) {
+        if let Some(wake) = self.0.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| wake()));
         }
     }
@@ -53,20 +64,34 @@ impl Queue {
     }
 
     fn submit(&self, work: Work) -> Result<(), &'static str> {
+        self.try_submit(work).map_err(|(mut work, error)| {
+            // Rejected jobs report an error synchronously; only accepted ones need a wake.
+            work.notify.0 = None;
+            error
+        })
+    }
+
+    fn try_submit(&self, work: Work) -> Result<(), (Work, &'static str)> {
         // Only hold the lock while selecting/replacing the sender and enqueueing. Never wait for
         // space or run a job under it.
-        let mut sender = self.sender.lock().map_err(|_| OFFLINE)?;
+        let Ok(mut sender) = self.sender.lock() else { return Err((work, OFFLINE)) };
         let work = if let Some(old) = sender.as_ref() {
             match old.try_send(work) {
                 Ok(()) => return Ok(()),
-                Err(TrySendError::Full(_)) => return Err(FULL),
+                Err(TrySendError::Full(work)) => return Err((work, FULL)),
                 Err(TrySendError::Disconnected(work)) => work,
             }
         } else {
             work
         };
-        let fresh = self.spawn()?;
-        let result = fresh.try_send(work).map_err(|_| OFFLINE);
+        let fresh = match self.spawn() {
+            Ok(fresh) => fresh,
+            Err(error) => return Err((work, error)),
+        };
+        let result = fresh.try_send(work).map_err(|e| match e {
+            TrySendError::Full(work) => (work, FULL),
+            TrySendError::Disconnected(work) => (work, OFFLINE),
+        });
         *sender = Some(fresh);
         result
     }
@@ -109,8 +134,10 @@ impl<T: Send + 'static> Task<T> {
         let (tx, rx) = mpsc::sync_channel(1);
         let alive = Arc::new(AtomicBool::new(true));
         let wanted = alive.clone();
-        queue
-            .submit(Work { run: Box::new(move || wanted.load(Ordering::Acquire) && tx.send(work()).is_ok()), wake })?;
+        queue.submit(Work {
+            run: Box::new(move || wanted.load(Ordering::Acquire) && tx.send(work()).is_ok()),
+            notify: Notify(wake),
+        })?;
         Ok(Self { rx, alive })
     }
 }
@@ -191,6 +218,40 @@ mod tests {
         let task = Task::enqueue(&queue, Some(wake), || Ok(42)).unwrap();
         woke.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(task.take(), Some(Ok(42)));
+    }
+
+    #[test]
+    fn a_dropped_receiver_wakes_each_buffered_job_after_its_result_channel_closes() {
+        let queue = Queue::new("test-picture-buffered");
+        let (sender, receiver) = mpsc::sync_channel(2);
+        *queue.sender.lock().unwrap() = Some(sender);
+
+        let (signal, woke) = mpsc::channel();
+        for id in [1, 2] {
+            let signal = signal.clone();
+            let task = Arc::new(Mutex::new(None::<Task<i32>>));
+            let probe = task.clone();
+            let wake: Wake = Arc::new(move || {
+                let result = probe.lock().unwrap().as_ref().unwrap().take();
+                let _ = signal.send((id, result));
+            });
+            *task.lock().unwrap() = Some(Task::enqueue(&queue, Some(wake), || Ok(42)).unwrap());
+        }
+        let rejected = Task::enqueue(
+            &queue,
+            Some(Arc::new(move || {
+                let _ = signal.send((3, None));
+            })),
+            || Ok(3),
+        );
+        assert_eq!(rejected.unwrap_err(), FULL);
+        assert!(woke.try_recv().is_err());
+
+        // Simulate the lane exiting with jobs still buffered.
+        std::thread::spawn(move || drop(receiver)).join().unwrap();
+        let mut notices: Vec<_> = woke.try_iter().collect();
+        notices.sort_unstable_by_key(|&(id, _)| id);
+        assert_eq!(notices, [(1, Some(Err(OFFLINE))), (2, Some(Err(OFFLINE)))]);
     }
 
     #[test]
