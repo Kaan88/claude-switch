@@ -143,7 +143,7 @@ pub enum MenuKind {
     Chat(u64, crate::view::chat::MenuMode),
     /// Cut, Copy, Paste, Select all on a text field.
     Field(crate::fieldmouse::FieldId),
-    /// Copy, Select all, Copy message, Copy as Markdown on the conversation of a tab.
+    /// Copy, Select all, and Copy message on the conversation of a tab.
     Conversation(u64),
     /// Copy and Save as… from the Review handover dialog's “More ▾”.
     HandoverMore,

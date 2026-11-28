@@ -549,12 +549,12 @@ Shift+click can cross messages; dragging past the top or bottom scrolls. A doubl
 word, a triple click the message; a drag after either goes on by whole words or whole rows, from
 the first one in either direction (the message box's drag after a double click goes by words too). Ctrl+C copies the selection, the rows' parts joined by a blank
 line (in Chat, where keys go to the message box, when the box has no selection of its own); Ctrl+A selects the whole loaded conversation. The right-click menu has Copy and Select all,
-and over a message Copy message (its text as shown) and Copy as Markdown (its source). Each
+and over a message Copy message (its Markdown source). Selection Copy stays plain text. Each
 top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a row of buttons sits under each of your messages and under each turn's last answer,
 shown while the pointer is over the message (or the buttons) and always under the newest answer;
-its room is kept whether it shows or not, so pointing moves nothing. **Copy** copies the message
-as shown (as Copy message does). **Rewind** is "Rewind to here…" of the menu, through the same
+its room is kept whether it shows or not, so pointing moves nothing. **Copy** copies the message's
+Markdown source (as Copy message does). **Rewind** is "Rewind to here…" of the menu, through the same
 start and checks, under a prompt the CLI's rewind list shows. **Branch** starts a new session,
 as the tab's account, that continues from a copy of the conversation cut at the end of that
 message's turn, so that the copy ends where Claude Code can go on (`view::model::branch_cut`): a

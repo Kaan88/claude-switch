@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Chat and the Session view: Copy message gives the original Markdown, as does Chat's message
+  Copy button. Copying a selection still gives plain text.
+
 ## 0.1.7 (2026-11-28)
 
 - Plugin: `/switch-handover:switch-compact` reports Claude Switch's result again when Claude runs it
