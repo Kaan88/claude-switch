@@ -995,13 +995,11 @@ a longer paste could be slow to show and the wait would end after `/clear` alrea
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
-verbatim prefix and ordinal case differences aside). A pending transcript call, when present, must
-also be a Read whose `file_path` is that exact file. A wrapped path requires that corroboration
-and an exact join of terminal-cell wraps or Ink's full rows with a one-cell continuation margin.
-Switch does not infer spaces or fill short rows. If the whole path appears on one row before
-the transcript shows a pending call, Switch waits five seconds. It falls back to that row only
-if it has seen no pending call and every character of the saved path can occupy a terminal cell.
-The screen-only fallback cannot distinguish a different unrecorded path that looks identical.
+verbatim prefix and ordinal case differences aside). The transcript must show a lone pending Read
+whose `file_path` is that exact file, with no subagent that could be asking. If the transcript has
+not caught up yet, Switch waits; it never approves from the screen alone. For a path split over
+rows, Switch removes one margin cell from each continuation and ignores terminal padding. It does
+not infer spaces, require full rows, or use terminal wrap flags, which can survive a redraw.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request

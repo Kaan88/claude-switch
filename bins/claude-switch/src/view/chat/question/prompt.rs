@@ -96,45 +96,32 @@ pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
         .is_some_and(|(a, b)| same_path_case(&a, &b))
 }
 
-/// A screen-only match cannot account for any code point the terminal does not put in a cell.
-pub(super) fn screen_can_show_path(saved: &Path) -> bool {
-    saved.to_str().is_some_and(|path| path.chars().all(|ch| !ch.is_control() && mdshared_term::char_width(ch) > 0))
-}
-
-/// With transcript corroboration, join terminal-cell wraps or Ink's full rows with a one-cell
-/// margin. Do not pad short rows, trim continuation text, or infer spaces at seams.
-fn wrapped_read_matches(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {
+/// Ink redraws each continuation with one margin cell. Ignore wrap flags, which can be stale
+/// after a redraw. Remove only the margin and end-of-row cell padding; never join with a space.
+fn read_path_end(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {
     let first = rows.start;
-    let cell_wrap = screen.line(first)?.wrapped();
     let mut text = String::new();
     for row in rows {
-        let line = screen.line(row)?;
-        let mut chars = line.cells().iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch);
-        if !cell_wrap {
-            // Ink prints its margin again after each newline; a terminal-cell wrap does not.
-            if line.wrapped() || chars.next() != Some(' ') || chars.clone().next().is_none_or(char::is_whitespace) {
-                return None;
-            }
-        }
-        text.extend(chars.clone());
-        if !line.wrapped() && row > first {
-            let joined = text.trim_end();
-            let joined = if cell_wrap { joined.strip_prefix(' ').unwrap_or(joined) } else { joined };
-            let file = joined.strip_prefix("Read(")?.strip_suffix(')');
-            if file.is_some_and(|file| same_read_path(file, saved)) {
-                return Some(row);
-            }
-        }
-        // Every non-final row must show its last cell. A blank there could be terminal
-        // padding (e.g. before a wide glyph), not proof of a space in the file name.
-        if line.wrapped() != cell_wrap || chars.next_back().is_none_or(char::is_whitespace) {
+        let cells = screen.row_text(row);
+        let cells = cells.trim_end_matches(' ');
+        let part = if row == first {
+            cells.strip_prefix(' ').unwrap_or(cells).strip_prefix("Read(")?
+        } else {
+            cells.strip_prefix(' ')?
+        };
+        if part.is_empty() {
             return None;
+        }
+        text.push_str(part);
+        if text.strip_suffix(')').is_some_and(|path| same_read_path(path, saved)) {
+            return Some(row);
         }
     }
     None
 }
 
-pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -> Option<(Prompt, usize)> {
+/// The screen half of the handover gate. The caller must independently prove the pending Read.
+pub(super) fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, usize)> {
     use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
 
     if screen.modes().alt_screen {
@@ -155,16 +142,8 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -
         (OUTSIDE_READ_TITLE, OUTSIDE_READ_ASK) if choices == OUTSIDE_READ_CHOICES => 3,
         _ => return None,
     };
-    let (row, text) = visible.next()?;
-    let file = text.strip_prefix("Read(")?;
-    let end = if file.strip_suffix(')').is_some_and(|file| same_read_path(file, saved)) && !screen.line(*row)?.wrapped()
-    {
-        *row
-    } else if corroborated {
-        wrapped_read_matches(screen, *row..body.end, saved)?
-    } else {
-        return None;
-    };
+    let (row, _) = visible.next()?;
+    let end = read_path_end(screen, *row..body.end, saved)?;
     // The outside-read dialog adds fixed explanatory text after the call. In particular, don't
     // accept a second target, a symlink warning, or some other information about the actual Read.
     let rest = screens::collapse(

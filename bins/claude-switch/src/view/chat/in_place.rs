@@ -21,14 +21,6 @@ const FULLSCREEN: &str = "Claude Code draws its full-screen view in this tab, wh
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
-const READ_CALL_GRACE: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy)]
-enum ReadEvidence {
-    NoPrompt,
-    ScreenOnlyAfter(Instant),
-    TranscriptSeen,
-}
 
 /// Only a successfully submitted, file-based first message of Switch's own in-place handover
 /// creates one of these. Neither the same message typed by hand nor a later Read qualifies.
@@ -39,7 +31,6 @@ pub(super) struct FirstRead {
     prompt: String,
     epoch: u64,
     due: Instant,
-    evidence: ReadEvidence,
 }
 
 impl FirstRead {
@@ -60,7 +51,6 @@ impl FirstRead {
             prompt: text.to_owned(),
             epoch: pane.chat.output_epoch,
             due: Instant::now() + READ_WAIT,
-            evidence: ReadEvidence::NoPrompt,
         })
     }
 
@@ -70,10 +60,6 @@ impl FirstRead {
             _ => None,
         });
         prompts.next().is_some_and(|first| first == &self.prompt) && prompts.next().is_none()
-    }
-
-    fn allow_screen_only(&self, now: Instant) -> bool {
-        matches!(self.evidence, ReadEvidence::ScreenOnlyAfter(at) if now >= at)
     }
 }
 
@@ -99,25 +85,12 @@ impl AppState {
                 pane.chat.handover_read = None;
                 continue;
             }
-            let fresh = pane.chat.output_epoch != read.epoch;
-            let ready =
-                may_write && fresh && first_prompt && pane.chat.quiet(now) && pane.chat.question_notice().is_none();
-            let read = pane.chat.handover_read.as_mut().unwrap();
-            if pane.model.chat.pending.is_some() {
-                // If a call came and went, the unchanged screen cannot stand in for it.
-                read.evidence = ReadEvidence::TranscriptSeen;
-            } else if !matches!(read.evidence, ReadEvidence::TranscriptSeen) {
-                let shown =
-                    fresh && first_prompt && super::question::screen_only_read_shown(&tab.term.screen, &read.saved);
-                if !shown {
-                    read.evidence = ReadEvidence::NoPrompt;
-                } else if matches!(read.evidence, ReadEvidence::NoPrompt) {
-                    read.evidence = ReadEvidence::ScreenOnlyAfter(now + READ_CALL_GRACE);
-                }
-            }
-            let allow_screen_only = read.allow_screen_only(now);
-            if ready
-                && super::question::handover_read_shown(&pane.model, &tab.term.screen, &read.saved, allow_screen_only)
+            if may_write
+                && pane.chat.output_epoch != read.epoch
+                && first_prompt
+                && pane.chat.quiet(now)
+                && pane.chat.question_notice().is_none()
+                && super::question::handover_read_shown(&pane.model, &tab.term.screen, &read.saved)
             {
                 candidates.push((tab.id, read.session.clone()));
             }
@@ -133,8 +106,7 @@ impl AppState {
                 continue;
             };
             let saved = read.saved.clone();
-            let allow_screen_only = read.allow_screen_only(now);
-            if super::question::approve_handover_read(tab, now, &saved, allow_screen_only) {
+            if super::question::approve_handover_read(tab, now, &saved) {
                 tab.pane.as_mut().unwrap().chat.handover_read = None;
                 changed = true;
             }
@@ -513,45 +485,19 @@ mod tests {
     #[test]
     fn only_the_file_handover_first_turn_can_answer_its_read_and_only_once() {
         use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, recorded};
-        use claude_switch_core::transcript::{Item, ItemId};
 
-        let mut r = Real::new("first-read");
-        let now = Instant::now();
-        let mut handover = job(Stage::Prompt, now);
-        handover.from_session = OLD.into();
-        handover.saved = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md".into();
-        handover.file_prompt = true;
-        handover.prompt = crate::compact_open::first_prompt(&"long ".repeat(4000), &handover.saved).unwrap();
-        let text = handover.prompt.clone();
-        r.tab().apply_live_identity(Some(NEW));
-        r.tab().in_place = Some(handover);
-        r.chat().last_output = Some(now - super::super::QUIET);
-        assert!(r.st.in_place_tick(now));
-        assert!(r.chat().handover_read.is_some(), "armed only by the submitted first message");
-
-        Real::transcript_at(&r.root.clone(), NEW);
-        r.tab().apply_live_identity(Some(NEW));
-        let pane = r.tab().pane.as_mut().unwrap();
-        pane.model.items.insert(
-            ItemId { offset: 1, block: 0 },
-            Item {
-                kind: ItemKind::Prompt { text, synthetic: false, queued: false, pictures: vec![] },
-                timestamp: None,
-            },
-        );
-        pane.model.chat.prompt = Some(1);
-        r.chat().writes.clear();
+        let (mut r, settled) = prepared_read("first-read", HANDOVER_PATH);
+        set_pending_read(&mut r, HANDOVER_PATH);
+        let now = settled - super::super::QUIET;
         r.tab().term.screen = recorded(&PERM_READ_OUTSIDE.replace("Read(C:", "Read(E:"));
         r.chat().output(now, true, false);
-        let settled = now + super::super::QUIET;
         assert!(!r.st.handover_reads_tick(settled, true), "a different path never gets a key");
         r.tab().term.screen = recorded(PERM_READ_OUTSIDE);
         r.chat().output(now, true, false);
         assert!(!r.st.handover_reads_tick(settled, false), "window veto");
 
         // Put a card answer in flight, then re-arm as if the first-message state had survived.
-        let mut scope = r.chat().handover_read.take().unwrap();
-        scope.evidence = ReadEvidence::ScreenOnlyAfter(settled);
+        let scope = r.chat().handover_read.take().unwrap();
         assert!(super::super::question::press(r.tab(), settled, super::super::question::Hit::Escape));
         assert_eq!(r.chat().writes, [b"\x1b".to_vec()]);
         // Even if an earlier snapshot is still on screen, don't write over a card in flight.
@@ -581,6 +527,7 @@ mod tests {
         r.tab().in_place = Some(handover);
         r.chat().last_output = Some(now - super::super::QUIET);
         assert!(r.st.in_place_tick(now));
+        assert!(r.chat().handover_read.is_some(), "armed only by the submitted first message");
         Real::transcript_at(&r.root.clone(), NEW);
         r.tab().apply_live_identity(Some(NEW));
         let pane = r.tab().pane.as_mut().unwrap();
@@ -596,6 +543,31 @@ mod tests {
         r.chat().output(now, true, false);
         r.chat().writes.clear();
         (r, now + super::super::QUIET)
+    }
+
+    fn set_pending_read(r: &mut Real, path: &str) {
+        use claude_switch_core::transcript::{Item, ItemId, ToolState};
+
+        let model = &mut r.tab().pane.as_mut().unwrap().model;
+        model.chat.pending = Some(2);
+        model.items.insert(
+            ItemId { offset: 2, block: 0 },
+            Item {
+                kind: ItemKind::Tool {
+                    id: "read".into(),
+                    name: "Read".into(),
+                    summary: path.into(),
+                    file_path: Some(path.into()),
+                    state: ToolState::Running,
+                    duration_ms: None,
+                    pictures: vec![],
+                    subagent: None,
+                    denial: None,
+                    card: None,
+                },
+                timestamp: None,
+            },
+        );
     }
 
     #[test]
@@ -619,61 +591,35 @@ mod tests {
         assert!(r.chat().handover_read.is_none(), "a terminal key need not reach the PTY to disarm approval");
         r.chat().handover_read = Some(scope);
         assert!(!r.st.handover_reads_tick(settled, true), "wait for transcript evidence before sending anything");
-        assert!(!r.st.handover_reads_tick(settled + READ_CALL_GRACE - Duration::from_millis(1), true));
+        let later = settled + Duration::from_secs(10);
+        assert!(!r.st.handover_reads_tick(later, true), "waiting never authorizes approval from the screen alone");
         assert!(r.chat().writes.is_empty());
-        assert!(r.st.handover_reads_tick(settled + READ_CALL_GRACE, true));
+        set_pending_read(&mut r, HANDOVER_PATH);
+        assert!(r.st.handover_reads_tick(later, true));
         assert_eq!(r.chat().writes, [b"\r".to_vec()], "one-time Yes is already highlighted");
-        assert!(!r.st.handover_reads_tick(settled + READ_CALL_GRACE, true));
+        assert!(!r.st.handover_reads_tick(later, true));
         assert!(r.chat().handover_read.is_none(), "no future prompt is authorized");
     }
 
     #[test]
-    fn a_read_with_a_zero_width_saved_character_never_falls_back_to_the_screen() {
+    fn the_exact_transcript_read_still_needs_its_path_on_screen() {
         let saved = HANDOVER_PATH.replace("h.md", "h\u{200b}.md");
         let (mut r, now) = prepared_read("read-hidden-char", &saved);
+        set_pending_read(&mut r, &saved);
         assert!(!r.st.handover_reads_tick(now, true));
-        assert!(!r.st.handover_reads_tick(now + READ_CALL_GRACE, true));
         assert!(r.chat().writes.is_empty());
     }
 
     #[test]
-    fn a_pending_read_seen_during_the_grace_period_must_match_even_if_it_later_disappears() {
-        use claude_switch_core::transcript::{Item, ItemId, ToolState};
-
-        let invisible_difference = HANDOVER_PATH.replace("h.md", "h\u{200b}.md");
-        for (path, exact) in [(HANDOVER_PATH, true), (invisible_difference.as_str(), false)] {
+    fn visually_identical_paths_cannot_override_the_pending_read() {
+        for hidden in ['\u{0301}', '\u{200b}', '\u{fe0f}'] {
             let (mut r, now) = prepared_read("read-transcript-evidence", HANDOVER_PATH);
+            let other = HANDOVER_PATH.replace("h.md", &format!("h{hidden}.md"));
+            set_pending_read(&mut r, &other);
             assert!(!r.st.handover_reads_tick(now, true));
-            let model = &mut r.tab().pane.as_mut().unwrap().model;
-            model.chat.pending = Some(2);
-            model.items.insert(
-                ItemId { offset: 2, block: 0 },
-                Item {
-                    kind: ItemKind::Tool {
-                        id: "read".into(),
-                        name: "Read".into(),
-                        summary: path.into(),
-                        file_path: Some(path.into()),
-                        state: ToolState::Running,
-                        duration_ms: None,
-                        pictures: vec![],
-                        subagent: None,
-                        denial: None,
-                        card: None,
-                    },
-                    timestamp: None,
-                },
-            );
-            assert_eq!(r.st.handover_reads_tick(now + Duration::from_secs(1), true), exact);
-            if exact {
-                assert_eq!(r.chat().writes, [b"\r".to_vec()], "the exact pending call ends the wait");
-            } else {
-                let model = &mut r.tab().pane.as_mut().unwrap().model;
-                model.chat.pending = None;
-                model.items.remove(&ItemId { offset: 2, block: 0 });
-                assert!(!r.st.handover_reads_tick(now + READ_CALL_GRACE, true));
-                assert!(r.chat().writes.is_empty(), "a stale screen cannot override contradictory transcript evidence");
-            }
+            r.tab().pane.as_mut().unwrap().model.chat.pending = None;
+            assert!(!r.st.handover_reads_tick(now + Duration::from_secs(10), true));
+            assert!(r.chat().writes.is_empty(), "a stale screen cannot override contradictory transcript evidence");
         }
     }
 

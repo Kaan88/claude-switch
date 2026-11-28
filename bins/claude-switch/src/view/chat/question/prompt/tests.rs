@@ -3,26 +3,21 @@
 //! pending call then) and the two prompts of two calls made in one message.
 use super::*;
 
-fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, usize)> {
-    super::handover_read(screen, saved, false)
-}
+const RECORDED_READ: &str = r"Read(C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md)";
 
-/// The recorded permission box has a one-cell margin. In Ink, each full 99-cell text
-/// row is followed by a real newline and the margin again, not a terminal wrap.
-fn ink_read(path: &str) -> String {
-    format!("Read({path})")
-        .as_bytes()
-        .chunks(99)
-        .map(|row| std::str::from_utf8(row).unwrap())
-        .collect::<Vec<_>>()
-        .join("\r\n ")
+fn recorded_read_with_stale_flags(call: &str) -> Screen {
+    use screens::recorded::PERM_READ_OUTSIDE;
+
+    // The original marks row 12 (the title); also mark row 14 (the first path row).
+    recorded(&PERM_READ_OUTSIDE.replace(RECORDED_READ, call).replace("@wrapped 8 10 11 12", "@wrapped 8 10 11 12 14"))
 }
 
 #[test]
 fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
-    use screens::recorded::{PERM_READ_OUTSIDE, recorded};
+    use screens::recorded::PERM_READ_OUTSIDE;
     use std::path::Path;
-    let screen = recorded(PERM_READ_OUTSIDE);
+    let screen = recorded_read_with_stale_flags(RECORDED_READ);
+    assert!(screen.line(12).unwrap().wrapped() && screen.line(14).unwrap().wrapped());
     let saved = Path::new(r"\\?\c:/USERS/user1/AppData/Local/Temp/cs-hand/data/handover/one/h.md");
     let (prompt, choice) = handover_read(&screen, saved).expect("the real manual-mode Read");
     assert_eq!((choice, prompt.choices[choice].as_str()), (0, "Yes"));
@@ -43,38 +38,26 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
 }
 
 #[test]
-fn a_software_wrapped_read_requires_full_rows_and_the_exact_ink_margin() {
-    use screens::recorded::{PERM_READ_OUTSIDE, recorded};
+fn a_wrapped_read_joins_the_recorded_box_rows_without_using_flags_or_inventing_spaces() {
+    let prefix = format!(r"C:\data\{}", "first".repeat(12));
+    let middle = "middle".repeat(8);
+    let call = format!("Read({prefix}\n {middle}\n end.md)");
+    let screen = recorded_read_with_stale_flags(&call);
+    assert!(screen.line(12).unwrap().wrapped() && screen.line(14).unwrap().wrapped());
+    assert!(!screen.line(15).unwrap().wrapped());
+    assert!(screen.row_text(14).trim_end().len() < screen.cols(), "no assumption about Ink filling rows");
+    let path = format!("{prefix}{middle}end.md");
+    assert_eq!(handover_read(&screen, Path::new(&path)).unwrap().1, 0);
+    assert!(
+        handover_read(&screen, Path::new(&format!("{prefix} {middle}end.md"))).is_none(),
+        "margin is not a path space"
+    );
 
-    let original = r"Read(C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md)";
-    let path = format!(r"C:\data\{}\handover.md", "long".repeat(60));
-    let call = ink_read(&path);
-    // recorded() accepts newline-delimited rows, including the actual margin on each continuation.
-    let draw = |call: &str| recorded(&PERM_READ_OUTSIDE.replace(original, &call.replace("\r\n", "\n")));
-    let screen = draw(&call);
-    let row = (0..screen.rows()).find(|&i| screen.row_text(i).starts_with(" Read(")).unwrap();
-    assert!(!screen.line(row).unwrap().wrapped(), "Ink printed a newline, not a terminal wrap");
-    assert!(handover_read(&screen, Path::new(&path)).is_none(), "no wrap is approved without corroboration");
-    assert_eq!(super::handover_read(&screen, Path::new(&path), true).unwrap().1, 0);
-    for separator in ["\r\n", "\r\n  "] {
-        let malformed = draw(&call.replacen("\r\n ", separator, 1));
-        assert!(super::handover_read(&malformed, Path::new(&path), true).is_none());
-    }
-    let mut short = format!("Read({path})");
-    short.insert_str(98, "\r\n ");
-    assert!(super::handover_read(&draw(&short), Path::new(&path), true).is_none());
-}
-
-#[test]
-fn screen_only_reads_reject_characters_the_terminal_drops() {
-    assert!(screen_can_show_path(Path::new("C:/data/one file.md")));
-    for mark in ['\u{0301}', '\u{200b}', '\u{fe0f}'] {
-        let mut screen = Screen::new(40, 4, 0);
-        let path = format!("C:/data/one{mark}.md");
-        screen.feed(path.as_bytes());
-        assert_eq!(screen.row_text(0).trim_end(), "C:/data/one.md");
-        assert!(!screen_can_show_path(Path::new(&path)), "{mark:?}");
-    }
+    let no_margin = recorded_read_with_stale_flags(&call.replacen("\n ", "\n", 1));
+    assert!(handover_read(&no_margin, Path::new(&path)).is_none());
+    let real_space = recorded_read_with_stale_flags(&call.replacen("\n ", "\n  ", 1));
+    assert!(handover_read(&real_space, Path::new(&path)).is_none(), "the second space is not a margin");
+    assert!(handover_read(&real_space, Path::new(&format!("{prefix} {middle}end.md"))).is_some());
 }
 
 #[test]
@@ -113,30 +96,19 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
         assert!(handover_read(&screen, saved).is_none());
     }
 
-    let path = format!("C:/data/{}/handover.md", "long".repeat(30));
-    let wrap = make(OUTSIDE_READ_TITLE, &format!("Read({path})"), true);
-    assert!(handover_read(&wrap, Path::new(&path)).is_none(), "no wrapped path without the transcript");
-    assert!(super::handover_read(&wrap, Path::new(&path), true).is_some());
     let soft = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\n file.md)", true);
-    assert!(handover_read(&soft, saved).is_none());
-    assert!(super::handover_read(&soft, saved, true).is_none(), "a soft wrap cannot supply the missing space");
+    assert!(handover_read(&soft, saved).is_none(), "a soft wrap cannot supply the missing space");
     let soft_without_space = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\nfile.md)", true);
-    assert!(super::handover_read(&soft_without_space, Path::new("C:/data/onefile.md"), true).is_none());
-
-    // The first row is exactly 100 cells including the margin and `Read(`. A terminal wrap
-    // continues it, but cannot stand for a missing space in the saved path.
-    let prefix = format!("C:/data/{}", "x".repeat(86));
-    let no_space = make(OUTSIDE_READ_TITLE, &format!("Read({prefix}file.md)"), true);
-    assert!(no_space.line(2).unwrap().wrapped());
-    assert!(super::handover_read(&no_space, Path::new(&format!("{prefix} file.md")), true).is_none());
+    assert!(handover_read(&soft_without_space, Path::new("C:/data/onefile.md")).is_none());
     let clipped = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\n …file.md)", true);
-    assert!(super::handover_read(&clipped, saved, true).is_none());
+    assert!(handover_read(&clipped, saved).is_none());
 
     let mut f = Live::new();
     let now = f.now;
     f.tab().term.screen = screen;
-    assert!(!super::super::approve_handover_read(f.tab(), now, saved, false));
-    assert!(super::super::approve_handover_read(f.tab(), now, saved, true));
+    assert!(!super::super::approve_handover_read(f.tab(), now, saved));
+    pending_tool(&mut f, 90, "Read", right.strip_prefix("Read(").unwrap().strip_suffix(')').unwrap());
+    assert!(super::super::approve_handover_read(f.tab(), now, saved));
     assert_eq!(f.writes(), [downs(3)], "only move the highlight, never Enter on the broad grant");
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, "Read(C:/data/other.md)", true, 3);
     f.chat().output(now, true, false);
@@ -144,7 +116,7 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     assert!(f.writes().is_empty(), "a different request gets no Enter even on the one-time choice");
     super::super::advance(f.tab(), now + STEP, true);
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 0);
-    assert!(super::super::approve_handover_read(f.tab(), now + STEP, saved, true));
+    assert!(super::super::approve_handover_read(f.tab(), now + STEP, saved));
     assert_eq!(f.writes(), [downs(3)]);
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 3);
     f.chat().output(now + STEP, true, false);
@@ -153,10 +125,11 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
 
     let mut f = Live::new();
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 0);
+    pending_tool(&mut f, 90, "Read", saved.to_str().unwrap());
     f.pass(QUIET);
     assert!(f.read_card().contains(&Hit::Option(2)));
     let now = f.now;
-    assert!(super::super::approve_handover_read(f.tab(), now, saved, true));
+    assert!(super::super::approve_handover_read(f.tab(), now, saved));
     assert_eq!(f.writes(), [downs(3)]);
     assert!(f.click(Hit::Option(2)));
     assert_eq!(f.writes(), [downs(2)], "the user's choice replaces the automatic move");
@@ -166,20 +139,45 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     assert!(!f.writes().iter().any(|key| key == b"\r"), "a late automatic highlight cannot approve");
 }
 
-#[test]
-fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
-    use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
+fn pending_tool(f: &mut Live, offset: u64, name: &str, file: &str) {
     use claude_switch_core::transcript::{Item, ItemId};
 
-    let path = format!("C:/data/one file/{}.md", "long".repeat(30));
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.chat.pending = Some(offset);
+    model.items.insert(
+        ItemId { offset, block: 0 },
+        Item {
+            kind: ItemKind::Tool {
+                id: format!("tool-{offset}"),
+                name: name.into(),
+                summary: file.into(),
+                file_path: Some(file.into()),
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: None,
+            },
+            timestamp: None,
+        },
+    );
+}
+
+#[test]
+fn the_lone_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
+    use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
+    use claude_switch_core::transcript::ItemId;
+
+    let head = format!("C:/data/one file/{}", "long".repeat(18));
+    let path = format!("{head}ending.md");
     let path = Path::new(&path);
     let windows_path = format!("\\\\?\\{}", path.to_str().unwrap().to_ascii_uppercase().replace('/', "\\"));
     let set_screen = |f: &mut Live, highlighted| {
         let mut screen = Screen::new(100, 20, 0);
         let mut text = format!(
-            "{}\r\n {OUTSIDE_READ_TITLE}\r\n {}\r\n {OUTSIDE_READ_ASK}\r\n",
-            "─".repeat(100),
-            ink_read(path.to_str().unwrap()),
+            "{}\r\n {OUTSIDE_READ_TITLE}\r\n Read({head}\r\n ending.md)\r\n {OUTSIDE_READ_ASK}\r\n",
+            "─".repeat(100)
         );
         for (i, label) in OUTSIDE_READ_CHOICES.iter().enumerate() {
             text.push_str(&format!(" {}{}. {label}\r\n", if i == highlighted { "❯ " } else { "  " }, i + 1));
@@ -190,43 +188,37 @@ fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
         let now = f.now;
         f.chat().output(now, true, false);
     };
-    let pending = |f: &mut Live, name: &str, file: &str| {
-        let model = &mut f.tab().pane.as_mut().unwrap().model;
-        model.chat.pending = Some(90);
-        model.items.insert(
-            ItemId { offset: 90, block: 0 },
-            Item {
-                kind: ItemKind::Tool {
-                    id: "read".into(),
-                    name: name.into(),
-                    summary: file.into(),
-                    file_path: Some(file.into()),
-                    state: ToolState::Running,
-                    duration_ms: None,
-                    pictures: vec![],
-                    subagent: None,
-                    denial: None,
-                    card: None,
-                },
-                timestamp: None,
-            },
-        );
-    };
-    let mut f = Live::new();
-    let now = f.now;
-    set_screen(&mut f, 0);
-    assert!(!super::super::approve_handover_read(f.tab(), now, path, true), "no screen-only wrap");
-    pending(&mut f, "Read", "C:/data/wrong.md");
-    assert!(!super::super::approve_handover_read(f.tab(), now, path, true));
-    pending(&mut f, "Bash", &windows_path);
-    assert!(!super::super::approve_handover_read(f.tab(), now, path, true));
-    pending(&mut f, "Read", &windows_path);
-    assert!(super::super::approve_handover_read(f.tab(), now, path, false));
-    assert_eq!(f.writes(), [downs(3)]);
-    pending(&mut f, "Read", "C:/data/wrong.md");
-    set_screen(&mut f, 3);
-    super::super::advance(f.tab(), now + TICK, true);
-    assert!(f.writes().is_empty(), "the unchanged screen cannot override a changed call");
+    for change in ["different path", "different call", "no pending call", "second pending call"] {
+        let mut f = Live::new();
+        let now = f.now;
+        set_screen(&mut f, 0);
+        assert!(!super::super::approve_handover_read(f.tab(), now, path), "no screen-only wrap");
+        pending_tool(&mut f, 90, "Read", "C:/data/wrong.md");
+        assert!(!super::super::approve_handover_read(f.tab(), now, path));
+        pending_tool(&mut f, 90, "Bash", &windows_path);
+        assert!(!super::super::approve_handover_read(f.tab(), now, path));
+        pending_tool(&mut f, 89, "Bash", "other tool");
+        pending_tool(&mut f, 90, "Read", &windows_path);
+        assert!(!super::super::approve_handover_read(f.tab(), now, path), "two calls are not lone");
+        f.tab().pane.as_mut().unwrap().model.items.remove(&ItemId { offset: 89, block: 0 });
+        assert!(super::super::approve_handover_read(f.tab(), now, path));
+        assert_eq!(f.writes(), [downs(3)]);
+        match change {
+            "different path" => pending_tool(&mut f, 90, "Read", "C:/data/wrong.md"),
+            "different call" => {
+                f.tab().pane.as_mut().unwrap().model.items.remove(&ItemId { offset: 90, block: 0 });
+                pending_tool(&mut f, 91, "Read", &windows_path);
+            }
+            "no pending call" => f.tab().pane.as_mut().unwrap().model.chat.pending = None,
+            _ => {
+                pending_tool(&mut f, 89, "Bash", "other tool");
+                f.tab().pane.as_mut().unwrap().model.chat.pending = Some(90);
+            }
+        }
+        set_screen(&mut f, 3);
+        super::super::advance(f.tab(), now + TICK, true);
+        assert!(f.writes().is_empty(), "the unchanged screen cannot override {change}");
+    }
 }
 
 use crate::view::chat::question::screens::recorded::{

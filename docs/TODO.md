@@ -150,9 +150,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   (`view/chat.rs`) and how the draft holds its pictures; record a two-picture paste with
   `recorder compat` to see the markers Claude Code gives.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
-  repaint, the wait for a late transcript call, and an Ink-wrapped path in a narrow terminal.
-  Tests cover full Ink rows and terminal wraps with an exact pending Read, and reject short rows
-  and omitted spaces.
+  repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
+  terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
+  flags, but there is no live long-path recording yet.
 - Try a handover rename in the running app, including the old `screen-1795900378252` case
   (`/rename toolkit` left typed). Check a hidden tab, recent typing in both terminal layouts,
   bounded take-back, composer notices, and the warning dot clearing after the next turn even

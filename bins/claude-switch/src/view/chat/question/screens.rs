@@ -432,7 +432,7 @@ pub(super) fn permission_rows(screen: &Screen, prompt: &Permission) -> Option<Ve
     (!rows.is_empty()).then_some(rows)
 }
 
-/// Physical rows of the body, including blanks, for checks that need the terminal's wrap flags.
+/// Physical rows of the body, including blanks, for checks that need the original row boundaries.
 pub(super) fn permission_body(screen: &Screen, prompt: &Permission) -> Option<std::ops::Range<usize>> {
     let first = prompt.menu.entries.first()?.row;
     let top_rule = |row: usize| {
