@@ -189,6 +189,9 @@ impl ComposerEditor {
             return None;
         }
         let start = self.text[..self.caret].rfind('\n').map_or(0, |at| at + 1);
+        if in_fence(&self.text[..start]) {
+            return None;
+        }
         let line = &self.text[start..self.caret];
         let item = line.trim_start_matches([' ', '\t']);
         let indent = line.len() - item.len();
@@ -197,10 +200,11 @@ impl ComposerEditor {
             "-" | "*" => Some(marker.to_owned()),
             _ => {
                 let digits = marker.strip_suffix('.')?;
-                if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.is_empty() {
+                if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                digits.parse::<u64>().ok().and_then(|n| n.checked_add(1)).map(|n| format!("{n}."))
+                let next = digits.parse::<u16>().ok()? + 1;
+                (next < 1000).then(|| format!("{next}."))
             }
         };
         let before = self.snapshot();
@@ -465,6 +469,26 @@ fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f3
     rows
 }
 
+/// Only a matching fence of at least the opening length and with no info string closes a block.
+fn in_fence(before: &str) -> bool {
+    let mut open = None;
+    for line in before.lines() {
+        let line = line.trim_start_matches([' ', '\t']);
+        let Some(mark @ (b'`' | b'~')) = line.bytes().next() else { continue };
+        let count = line.bytes().take_while(|b| *b == mark).count();
+        if count < 3 {
+            continue;
+        }
+        let rest = &line[count..];
+        match open {
+            None if mark == b'~' || !rest.contains('`') => open = Some((mark, count)),
+            Some((kind, width)) if kind == mark && count >= width && rest.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
 /// Text as the editor keeps it: `\r\n` and a lone `\r` as `\n`, tabs kept, other control
 /// characters dropped.
 fn typed(text: &str) -> std::borrow::Cow<'_, str> {
@@ -517,6 +541,36 @@ mod tests {
         e.select_all();
         assert!(e.key(&KeyName::Enter, shift, None));
         assert_eq!(e.text, "\n");
+    }
+
+    #[test]
+    fn shift_enter_preserves_code_and_does_not_continue_years() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for text in [
+            "```yaml\n- name: x",
+            "```diff\n- old line",
+            "```\n- ",
+            "```\n1. ",
+            "  ````text\n```\n  * example",
+            "~~~\n``` \n9. example",
+            "```text\n``` not a closing fence\n- ",
+            "2024. was the year",
+            "999. last",
+        ] {
+            let mut e = ComposerEditor::default();
+            e.insert(text);
+            assert!(e.key(&KeyName::Enter, shift, None));
+            assert_eq!(e.text, format!("{text}\n"));
+        }
+        let mut e = ComposerEditor::default();
+        e.insert("````diff\n- old\n````\n123. new");
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert!(e.text.ends_with("123. new\n124. "));
+        // A closing fence below the caret does not affect the open fence above it.
+        e.set("```\n- \n```".into());
+        e.move_to("```\n- ".len(), false);
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "```\n- \n\n```");
     }
 
     #[test]

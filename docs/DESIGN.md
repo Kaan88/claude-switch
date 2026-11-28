@@ -2372,9 +2372,10 @@ the wrapped line's ends; with Ctrl, to the draft's ends. Ctrl+A selects all. Up 
 earlier prompts only without modifiers, so Shift+Up and Shift+Down always select. The word rules
 live in the editor the composer shares with the handover dialog (`compact_dialog/editor.rs`); the
 toolkit's `TextField` has its own word movement.
-Shift+Enter at the end of a list line continues it at the same indentation, incrementing a
-numbered marker (`1. `) or repeating a `- ` or `* ` bullet. On a marker-only line it removes
-the marker without adding a line. Elsewhere it inserts a normal newline. Enter still sends
+Shift+Enter at the end of a list line outside a fenced code block continues it at the same
+indentation, incrementing a numbered marker (`1. `) up to three digits or repeating a `- ` or
+`* ` bullet. On a marker-only line outside a fence it removes the marker without adding a line.
+Elsewhere it inserts a normal newline. Enter still sends
 a multiline numbered draft through the ordinary send gate.
 The composer toolbar separates session values, actions and panels by their surfaces. Fixed-width
 value controls keep their neighbours still as values change; effort is a five-dot scale and

@@ -5,7 +5,7 @@
 - Chat and the Session view: Copy message gives the original Markdown, as does Chat's message
   Copy button. Copying a selection still gives plain text.
 - Chat: Shift+Enter continues numbered and bulleted lists. Press it on an empty item to end
-  the list.
+  the list. Fenced code and lines that start with a year are left alone.
 - Chat: paste several pictures into one message. Each has its own removable thumbnail, and they
   reach Claude Code in the order you pasted them.
 

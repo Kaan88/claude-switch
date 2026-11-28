@@ -130,7 +130,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   `/switch-handover:switch-compact` into Claude Code instead, as typed; the Settings choice
   "Compact chip runs" (`dialogs/settings/chat_page.rs`) and `Control::Handover` change with it.
 - **One Copy for a message, and it gives Markdown** — done. Selection Copy stays plain text.
-- **Shift+Enter continues a list in Chat's input** — done. An empty item ends the list.
+- **Shift+Enter continues a list in Chat's input** — done. Fenced code and year-like numbers are left alone.
 - **Chat leaves out messages from other sessions and what Claude answers to them** (owner,
   2026-11-28, screenshot). The terminal showed `Message from @toolkit-continued: …`, then Claude's
   answer ("The toolkit session reports that TK-1 is merged…") while the next turn ran; Chat ended at
