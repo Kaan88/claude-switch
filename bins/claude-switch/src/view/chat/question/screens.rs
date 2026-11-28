@@ -133,6 +133,29 @@ fn solid_rule(text: &str) -> bool {
 /// How many rows with text under a menu's footer are passed over to find it.
 const UNDER_FOOTER: usize = 6;
 
+/// Find the start of a complete selection footer even if the last line ("Esc to cancel")
+/// also looks like a footer on its own. It is one contiguous block, at most three rows.
+fn select_footer(rows: &[String], at: usize) -> Option<usize> {
+    const MAX_ROWS: usize = 3;
+    let starts = |row: &str| row.to_ascii_lowercase().starts_with("enter to select");
+    for start in (at.saturating_sub(MAX_ROWS - 1)..=at).rev().filter(|&row| starts(&rows[row])) {
+        let mut compact = String::new();
+        for (i, text) in rows[start..].iter().take(MAX_ROWS).enumerate() {
+            if text.is_empty() || i > 0 && starts(text) {
+                break;
+            }
+            compact.extend(text.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_lowercase()));
+            if compact.ends_with("esctocancel") {
+                if start + i >= at {
+                    return Some(start);
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// The footer of whatever the CLI draws at the bottom: the last non-empty row, or the row right
 /// above it when the footer wrapped (it then ends with its `·` separator). `rows` are the screen's
 /// cleaned rows; the last row is found on the screen itself, where an empty input (`❯`) counts.
@@ -162,7 +185,7 @@ fn footer_row(screen: &Screen, rows: &[String]) -> Option<usize> {
             footer
         }
     };
-    Some(footer)
+    Some(select_footer(rows, footer).unwrap_or(footer))
 }
 
 /// The row of the footer of a menu, picker or dialog that has the screen, if one shows.
@@ -711,10 +734,7 @@ fn form_panel(screen: &Screen) -> Option<Panel> {
     let first = menu.entries.first()?.row;
     let (chat, choices) = menu.entries.split_last()?;
     (bar < first && chat.text == CHAT_ABOUT && choices.len() >= 2).then_some(())?;
-    let footer = menu.footer_text();
-    let esc = footer.contains("esc to cancel")
-        || screen.row_text(menu.footer + 1).to_ascii_lowercase().contains("esc to cancel");
-    esc.then_some(())?;
+    select_footer(&menu.lines, menu.footer)?;
     let text = &menu.lines[bar + 1..first];
     (!text.iter().any(|row| rule(row))).then_some(())?;
     let title = collapse(&text.join(" "));
@@ -734,7 +754,16 @@ fn form_panel(screen: &Screen) -> Option<Panel> {
         tabs.current = Some(at);
     }
     let header = tabs.current.and_then(|at| tabs.questions.get(at)).map(|q| q.0.clone()).unwrap_or_default();
-    Some(Panel { title, menu: Some(menu), rows: Vec::new(), esc, notes, question: true, header, form: Some(tabs) })
+    Some(Panel {
+        title,
+        menu: Some(menu),
+        rows: Vec::new(),
+        esc: true,
+        notes,
+        question: true,
+        header,
+        form: Some(tabs),
+    })
 }
 
 /// The rule separating terminal conversation from a waiting card. Prefer the rule above its

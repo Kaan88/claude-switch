@@ -7,6 +7,9 @@
 - Chat distinguishes a question from a permission request when it asks you to answer in the terminal.
 - If Claude's latest reply is still missing from the transcript while a card waits, Chat shows
   a plain-text excerpt above the card and removes it when the transcript catches up.
+- Chat keeps question forms usable when the terminal wraps their key hints. If a form cannot
+  be read, Chat shows the terminal card. Reply excerpts skip CLI status messages and don't
+  reappear after a redraw once their transcript text is present.
 
 ## 0.1.7 (2026-11-28)
 

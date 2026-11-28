@@ -132,7 +132,9 @@ fn unread(chat: &Chat) -> Option<Cause> {
         return None;
     }
     match chat.reason {
-        Some(reason @ (Reason::Tool | Reason::Bell | Reason::Permission)) => Some(Cause::Reason(reason)),
+        Some(reason @ (Reason::Tool | Reason::Bell | Reason::Permission | Reason::QuestionTerminal)) => {
+            Some(Cause::Reason(reason))
+        }
         Some(_) => None,
         None => chat
             .error

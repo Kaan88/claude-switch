@@ -1681,9 +1681,10 @@ the CLI may be waiting for an answer ("Claude Code may be waiting for your answe
 terminal."). Under the working line the same silence is a slow tool. A BEL counts only while the
 screen shows neither the working line nor an idle input (an idle input clears the bell). Neither
 that wait nor the bell opens the drawer by itself any more: the terminal card shows the screen
-instead (below). An unreadable question form or permission prompt and a process exit still open it.
-An unreadable form says "Answer Claude's question in the terminal"; "permission question" is
-reserved for permission prompts. When the drawer opens for one of these, or a card's answer could not go, or
+instead (below). An unreadable question form also gets the terminal card and says "Answer
+Claude's question in the terminal". An unreadable permission prompt still opens the drawer
+and says "permission question", and a process exit still opens it. When the drawer opens
+for a permission prompt, or a card's answer could not go, or
 "Open terminal" on a card or **Answer in terminal** on the terminal card is clicked, the terminal
 takes the keyboard, so the answer can be typed at once; an automatic opening, or a card's answer
 that could not go, leaves it with Chat while a key went to the message box within the last second,
@@ -1694,7 +1695,7 @@ Chat never answers a dialog by itself; the only dialog keys are a card's, after 
 Questions and Permission prompts).
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
-rang, a permission prompt Chat cannot read whole is shown with the drawer closed, or a send is
+rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
 refused because the screen cannot be read (the check, prompt, input, menu and full-screen
 refusals, while the gate is not Ready), and the drawer is closed and no question card shows the
 prompt, a card above the message box shows the part of the live screen that matters, with the
@@ -1718,7 +1719,8 @@ verified active turn.
 **Text before a waiting card** (`view/chat/screen_context.rs`). Claude Code can draw its reply
 and a waiting question before it writes either to the transcript. While a question or a
 screen-read card waits, Chat looks up from the card's top rule for the latest visible assistant
-prose block. It needs Claude's column-zero bullet and stops at a user prompt; it does not copy
+prose block. It needs Claude's column-zero bullet and stops at a user prompt or a CLI status
+bullet such as "Updated plan". A bullet followed by a `⎿` result isn't prose. It does not copy
 the user's echo, tool output, the working line, or the dialog itself. It looks back at most 48
 screen rows and shows at most 10 rows and 1,600 characters, further limited by the window.
 The excerpt is literal text, without control or bidi override characters, links, or Markdown
@@ -1726,12 +1728,13 @@ rendering. "From terminal · Not yet in transcript" marks it above the card. It 
 a conversation item, a prompt, or input to the CLI. If the terminal card has that same block,
 its grid starts below it instead.
 
-The excerpt is omitted if the current turn's transcript already has it, accounting for
-wrapping and formatting. An assistant item newly read for that turn supersedes the same
-screen excerpt; tool, queue or notice records alone do not. The transcript is drawn normally
-and the excerpt is removed, not appended or duplicated. Changing the screen to the next
-page of the same waiting form does not bring a superseded excerpt back. It goes when the
-card is gone.
+The excerpt is omitted when it matches assistant text in the current turn, including the
+transcript's parsed text (fences without their language, reference labels, wrapped table cells).
+Record arrival alone doesn't tell which text the excerpt is: older assistant prose, tool,
+queue and notice records do not replace it. A confirmed match is remembered for that turn and
+assistant item through redraws and changes in how much of that block fits. The transcript is
+drawn normally and the excerpt is removed, not appended or duplicated. The excerpt goes when
+the card is gone.
 
 **Command results and shell mode.** A `<local-command-stdout>` (or `-stderr`) record becomes a finished
 row named after the slash command before it, and `<bash-input>` with its `<bash-stdout>`/`<bash-stderr>`
@@ -1935,7 +1938,8 @@ keys, and waits for a fresh screen with the same form and choice under the highl
 Enter after a move. A click drawn for an old page does not answer a new one. At Submit the
 screen card lists the terminal review's question-and-answer pairs, one per tab; **Submit answers**
 confirms only that same review, and **Cancel** uses the terminal's own cancellation choice. A
-clipped or changed page or review is not answered by guessing. Tests replay the `preview_form_*`
+clipped or changed page or review is not answered by guessing. The footer is read as a block
+from "Enter to select" through "Esc to cancel", including wrapped hints. Tests replay the `preview_form_*`
 and `form_*` recordings without the transcript call and use a synthetic four-tab screen for the
 reported shape.
 

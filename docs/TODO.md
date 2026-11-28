@@ -209,6 +209,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   2.1.332 or later, have Claude write a short finding and then open a four-question form
   in one turn. While the transcript lags, check the finding and all tabs in Chat, answer
   through the review, and check the finding appears only once when the transcript catches up.
+  Review follow-up checked status bullets, transcript matches across partial redraws, footers
+  at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
   Also seen (screen report `screen-1795902032054`, 00:40, tab "mdplay"): `/rename mdplay` stood on
   the input while a turn was working (item "The `/rename` after a handover…").
 

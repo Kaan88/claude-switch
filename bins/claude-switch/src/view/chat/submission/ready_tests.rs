@@ -8,7 +8,8 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::QUIET;
 use crate::view::chat::question::screens::recorded::{
-    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
+    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, FORM_FOUR_SCREEN, FORM_MULTI, FORM_MULTI_NEXT,
+    FORM_MULTI_TYPE, FORM_MULTI_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
 };
 use crate::view::chat::question::screens::recorded::{
     PLAIN_EMPTIED, PLAIN_IDLE, PLAIN_INTERRUPTED, PLAIN_NAMED, PLAIN_QUESTION, PLAIN_RESTORED, PLAIN_TRUST,
@@ -864,6 +865,58 @@ fn a_forms_typed_answer_ticks_its_box_and_is_left_for_next_or_submit() {
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(4)));
     assert_eq!(f.writes(), [downs(1)]);
+}
+
+#[test]
+fn a_form_still_reads_and_verifies_a_typed_answer_with_wrapped_footers() {
+    let narrow = |fixture: &str, width| {
+        let body = fixture.lines().skip_while(|row| !row.starts_with("────")).collect::<Vec<_>>().join("\n");
+        let body = body.replace(&"─".repeat(100), &"─".repeat(width)).replace(" · Esc to cancel", " ·\nEsc to cancel");
+        format!("cursor 0 0\n@size {width} 40\n{body}")
+    };
+
+    let mut f = Live::new();
+    f.turn();
+    let page = narrow(FORM_MULTI, 56);
+    f.draw(&page);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    assert!(f.chat().question.menu.is_some());
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&narrow(FORM_MULTI_TYPE, 80));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    f.answer("Kiwi");
+    assert_eq!(f.writes(), [b"Kiwi".to_vec()]);
+    f.draw(&narrow(FORM_MULTI_TYPED, 80));
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty() && !f.chat().question.probe().0);
+    assert_eq!(f.chat().question.probe().1, None);
+    let now = f.now;
+    assert!(question::press(f.tab(), now, Hit::Option(4)));
+    assert_eq!(f.writes(), [downs(1)]);
+    // A hard wrap can split the hint itself instead of folding at the dot separator.
+    f.draw(&narrow(FORM_MULTI_NEXT, 80).replace(" ·\nEsc to cancel", " · Esc t\no cancel"));
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn an_unreadable_question_shows_the_terminal_card_with_its_excerpt_above() {
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&FORM_FOUR_SCREEN.replace("4. Chat about this", "4. Unknown action"));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::QuestionTerminal)));
+    let chat = f.chat();
+    assert_eq!(chat.drawer, Drawer::Closed);
+    assert!(chat.question.menu.is_none());
+    assert!(chat.screen_context.text().is_some_and(|text| text.starts_with("The meters currently read")));
+    let source = chat.terminal_card.source();
+    assert!(source.contains("Unknown action") && !source.contains("The meters currently read"));
+    f.send("later");
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(Reason::QuestionTerminal.label()));
 }
 
 /// The CLI's input at rest holding `text` (or nothing), as the screen shows it.

@@ -570,9 +570,7 @@ impl Chat {
     fn react_at(&mut self, reason: Option<Reason>, now: Instant) -> bool {
         let closed = self.drawer == Drawer::Closed;
         let changed = self.react(reason);
-        if closed
-            && matches!(self.drawer, Drawer::Auto(Reason::Tool | Reason::Permission | Reason::QuestionTerminal))
-            && !self.keeps_keyboard(now)
+        if closed && matches!(self.drawer, Drawer::Auto(Reason::Tool | Reason::Permission)) && !self.keeps_keyboard(now)
         {
             self.drawer_focus = true;
         }
@@ -600,26 +598,25 @@ impl Chat {
         self.reason = reason;
         // A question or request the card can answer does not open the drawer, and closes one it opened.
         // A command's results and menus now show in the conversation: a slash command alone does
-        // not open it either. Nor does a screen Chat cannot read (Claude Code may be waiting, the
-        // bell): `terminal_card` shows it in the conversation and opens the drawer on a click.
+        // not open it either. Nor does an unreadable question, unclear wait or bell: the
+        // terminal card shows those in the conversation and opens the drawer on a click.
         let reason = reason.filter(|r| {
             !matches!(
                 r,
-                Reason::Question | Reason::Approval | Reason::Menu | Reason::Slash | Reason::Tool | Reason::Bell
+                Reason::Question
+                    | Reason::QuestionTerminal
+                    | Reason::Approval
+                    | Reason::Menu
+                    | Reason::Slash
+                    | Reason::Tool
+                    | Reason::Bell
             )
         });
         match (self.drawer, reason) {
             (Drawer::Closed, Some(reason)) if Some(reason) != self.suppressed => self.drawer = Drawer::Auto(reason),
             (Drawer::Auto(_), Some(reason)) => self.drawer = Drawer::Auto(reason),
             (
-                Drawer::Auto(
-                    Reason::Tool
-                    | Reason::Bell
-                    | Reason::Slash
-                    | Reason::Permission
-                    | Reason::QuestionTerminal
-                    | Reason::Identity,
-                ),
+                Drawer::Auto(Reason::Tool | Reason::Bell | Reason::Slash | Reason::Permission | Reason::Identity),
                 None,
             ) => {
                 self.drawer = Drawer::Closed;
