@@ -333,6 +333,18 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             }
             (demo, st, later)
         }
+        "form-screen" | "form-screen-submit" => {
+            use super::question::screens::recorded::{FORM_FOUR_SCREEN, PREVIEW_FORM_REVIEW};
+            let prompt = "Review the signal path before making changes.";
+            let demo = Transcript::new_showcase(Some((prompt, "", ""))).unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            let screen = if state == "form-screen" { FORM_FOUR_SCREEN } else { PREVIEW_FORM_REVIEW };
+            let later = shots::show(&mut st, id, screen, now);
+            let chat = &pane(&mut st, id).chat;
+            assert_eq!(chat.menu_waiting(), Some("Waiting for your answer"));
+            assert_eq!(chat.screen_context.text().is_some(), state == "form-screen");
+            (demo, st, later)
+        }
         "permission" => {
             let demo = Transcript::new_showcase(Some(BENCH)).unwrap();
             let (mut st, id) = shots::chat_window(dark, &demo);
@@ -558,6 +570,8 @@ fn chat_shots() {
         "preview-screen",
         "form-tabs",
         "form-submit",
+        "form-screen",
+        "form-screen-submit",
         "permission",
         "running",
         "scrolled",

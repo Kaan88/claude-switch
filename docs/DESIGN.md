@@ -1714,6 +1714,25 @@ one a card in Chat answers: a question, a request, a menu, a slash command; for 
 screen readable again), unless the user resized, closed or reopened the drawer, or typed in Chat,
 since the click. The card goes once Chat can read the screen again or the terminal is in view. Stop sends Escape at most once per freshly
 verified active turn.
+
+**Text before a waiting card** (`view/chat/screen_context.rs`). Claude Code can draw its reply
+and a waiting question before it writes either to the transcript. While a question or a
+screen-read card waits, Chat looks up from the card's top rule for the latest visible assistant
+prose block. It needs Claude's column-zero bullet and stops at a user prompt; it does not copy
+the user's echo, tool output, the working line, or the dialog itself. It looks back at most 48
+screen rows and shows at most 10 rows and 1,600 characters, further limited by the window.
+The excerpt is literal text, without control or bidi override characters, links, or Markdown
+rendering. "From terminal · Not yet in transcript" marks it above the card. It never becomes
+a conversation item, a prompt, or input to the CLI. If the terminal card has that same block,
+its grid starts below it instead.
+
+The excerpt is omitted if the current turn's transcript already has it, accounting for
+wrapping and formatting. An assistant item newly read for that turn supersedes the same
+screen excerpt; tool, queue or notice records alone do not. The transcript is drawn normally
+and the excerpt is removed, not appended or duplicated. Changing the screen to the next
+page of the same waiting form does not bring a superseded excerpt back. It goes when the
+card is gone.
+
 **Command results and shell mode.** A `<local-command-stdout>` (or `-stderr`) record becomes a finished
 row named after the slash command before it, and `<bash-input>` with its `<bash-stdout>`/`<bash-stderr>`
 becomes a "Shell" row (`! command`). Both are quiet tool rows (see the conversation look above). A

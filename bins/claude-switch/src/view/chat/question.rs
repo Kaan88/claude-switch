@@ -656,6 +656,12 @@ impl Card {
             || matches!(pending(model).map(|p| p.kind), Some(Kind::Question(_)))
     }
 
+    /// These cards have a live screen boundary; the transcript's question still needs one for
+    /// the context strip, even when its call supplied the card's details.
+    pub(super) fn has_screen_context(&self, model: &Model) -> bool {
+        self.asks(model) || rewind_shown(self, model)
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let background = self.background_step.as_ref().map(|(_, due, _)| *due);
         let rewind = self.rewind.as_ref().and_then(|r| r.due);

@@ -737,6 +737,28 @@ fn form_panel(screen: &Screen) -> Option<Panel> {
     Some(Panel { title, menu: Some(menu), rows: Vec::new(), esc, notes, question: true, header, form: Some(tabs) })
 }
 
+/// The rule separating terminal conversation from a waiting card. Prefer the rule above its
+/// first choice, not the inner rule above "Chat about this". No guessed start for a clipped card.
+pub(in crate::view::chat) fn context_boundary(screen: &Screen) -> Option<usize> {
+    let full = |row| {
+        let raw = screen.row_text(row);
+        let text = raw.trim();
+        solid_rule(text) && text.chars().count() >= screen.cols()
+            || crate::view::chat::submission::screen::named_rule(text)
+    };
+    if review(screen).is_some() {
+        let anchor = (0..screen.rows()).rev().find(|&row| clean(&screen.row_text(row)).1 == REVIEW)?;
+        return Some(form_header(screen, anchor)?.0 - 1);
+    }
+    let footer = live_footer(screen)?;
+    if let Some((row, _)) = form_header(screen, footer) {
+        return Some(row - 1);
+    }
+    let view = question_view(screen);
+    let first = menu(&view).and_then(|m| m.entries.first().map(|e| e.row)).unwrap_or(footer);
+    (first.saturating_sub(MENU_ROWS)..first).rev().find(|&row| full(row))
+}
+
 /// Where a panel starts: under the nearest full-width solid rule above its footer. A panel
 /// taller than the terminal has none on screen; it then starts at the top of the screen, unless
 /// the rows above the footer show conversation (a `❯` prompt, `●` tool or `⎿` result row), in

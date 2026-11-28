@@ -15,6 +15,7 @@ mod queued;
 pub(crate) mod readme_shots;
 mod recall;
 mod rename;
+mod screen_context;
 mod screen_report;
 mod shell;
 mod shortcuts;
@@ -204,6 +205,7 @@ pub struct Chat {
     question: question::Card,
     /// The part of the terminal screen Chat cannot read, shown in the conversation.
     terminal_card: terminal_card::Card,
+    screen_context: screen_context::Context,
     mode_step: Option<submission::mode::ModeStep>,
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
@@ -553,6 +555,7 @@ impl Chat {
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
         self.interrupt_submission();
         self.forget_queued();
+        self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;
         self.pending = None;

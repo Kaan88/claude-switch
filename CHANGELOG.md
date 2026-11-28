@@ -5,6 +5,8 @@
 - Chat shows the tabs, current question and final answer review even when Claude Code hasn't
   written the form to the transcript. Answer from the card without opening the terminal.
 - Chat distinguishes a question from a permission request when it asks you to answer in the terminal.
+- If Claude's latest reply is still missing from the transcript while a card waits, Chat shows
+  a plain-text excerpt above the card and removes it when the transcript catches up.
 
 ## 0.1.7 (2026-11-28)
 
