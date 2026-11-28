@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Automatic handover now uses the account’s compaction window for the current model, unless a
+  window is set in the environment.
+
 - Chat: the Handover chip sends the Switch handover plugin command to Claude Code. You can still
   choose `/compact` in Settings.
 

@@ -143,15 +143,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   folded text), not a bubble of the user's; the same for Monitor events and task notifications that
   start a turn. Check first whether the answer was missing only while its turn ran (written to the
   transcript late) or is dropped because its turn did not start with a human prompt.
-- **Automatic handover ignores a per-model compaction window** (owner, 2026-11-29). With the
-  handover on and "When the context reaches" at Claude Code's point, an Opus 5.5 tab at 528k was not
-  handed over although `settings.json` has `modelSettings.claude-opus-5-5.autoCompactWindow: 400000`:
-  `auto_handover::account_limits` reads only the top-level `autoCompactWindow` and the env var, so the
-  window fell back to the model's 1M and the point to ~950k, while the tab ran with
-  `DISABLE_AUTO_COMPACT=1` and never compacted. Read `modelSettings.<model>.autoCompactWindow` for the
-  sample's model (strip `[1m]`; check how Claude Code matches the key and its order: env var, per
-  model, top level) and update DESIGN.md, "Automatic handover instead of compaction". Meanwhile the
-  owner uses a set 40 %.
 - **Chat takes only one pasted picture** (owner, 2026-11-29, "still"). Pasting a second picture
   into Chat's input either does nothing or replaces the first thumbnail. Each paste should add its
   own `[Image #n]` (Alt+V into Claude Code, one at a time, waiting for each marker) and its own
