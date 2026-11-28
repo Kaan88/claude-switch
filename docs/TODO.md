@@ -109,19 +109,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   closed session reopened. Check that Running shows only while the list shows it, and whether an
   agent stopped from the list gets `stoppedByUser` or no mark (Claude Code's own note says a stop
   "via the UI leaves no transcript marker"; that one then reads Unknown once the list drops it).
-- Record `agent-message` again (`pwsh tools\cli-compat.ps1 -Only agent-message`). Run
-  20261128-122040 recorded the walk up to Back (the `agent_message_*` fixtures); not yet
-  recorded: the Esc that gives the input its keys back after Back (`back_closed`, Chat's walk
-  sends it), the message typed as a bracketed paste while the list has the keys (the first run
-  typed it as plain keys), and the agent's end with the message in its own transcript
-  (`ended_transcript`; the first run's `wait completed` never matched 2.1.332's "Agent "Count
-  slowly" finished · 1m 3s"). Still open: whether a named agent's placeholder gives its name
-  rather than its type (Chat then holds the message, as the name does not match).
-- Record `agent-back-busy` once more for its end. Run 20261128-132937 recorded Back during the
-  running main turn: the Esc from the list on main left the turn running (`back_closed`,
-  `after_esc`: still working, no "Interrupted"). Its `done` and `done_transcript` were taken 13 s
-  in, mid-ping: `wait started` matched the prompt's own "…the word started.". The script now waits
-  for the answer row `● started`, and `done` expects the turn no longer working.
+- `agent-message` and `agent-back-busy` recorded in full on 2026-11-29 (run 20261128-213232,
+  Claude Code 2.1.332: 14 of 14 and 8 of 8, including `back_closed`, `ended_transcript` and `done`;
+  `agent-back-busy`'s first take timed out waiting for its `ping` and the automatic second take
+  passed). Still open: whether a named agent's placeholder gives its name rather than its type
+  (Chat then holds the message, as the name does not match).
 - Try in the running app (built 2026-11-28; Claude Code's side is recorded by `recorder compat`,
   script `queued`): Send while a turn runs goes into Claude Code's empty input and is handed in
   mid-turn, and the message shows where the transcript has it.
