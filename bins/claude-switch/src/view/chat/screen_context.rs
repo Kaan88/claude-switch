@@ -20,6 +20,7 @@ const SIZE: f32 = 13.0;
 #[derive(Default)]
 pub(super) struct Context {
     seen: Option<Seen>,
+    covered: Option<Covered>,
     rect: Rect,
     height: f32,
 }
@@ -30,9 +31,17 @@ struct Seen {
     generation: u64,
     prompt: Option<u64>,
     revision: u64,
-    assistant: Option<ItemId>,
     covered: bool,
     boundary: usize,
+}
+
+/// Evidence from the transcript, not from a particular reading of the terminal. A redraw can
+/// briefly lose the card, and a resize can expose more or fewer rows of the same block.
+struct Covered {
+    generation: u64,
+    prompt: Option<u64>,
+    assistant: ItemId,
+    key: String,
 }
 
 impl Context {
@@ -58,7 +67,14 @@ fn excerpt(screen: &Screen, boundary: usize) -> Option<String> {
         if terminal_card::BULLETS.contains(&ch) && screen.cell(row, 1).ch == ' ' {
             let raw = screen.row_text(row);
             let text = raw.trim_start_matches(ch).trim();
-            if !text.is_empty() && !terminal_card::call_shape(text) {
+            if status(text) {
+                break;
+            }
+            let result = (row + 1..boundary)
+                .map(|r| screen.row_text(r))
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(|line| line.trim_start().starts_with('⎿'));
+            if !text.is_empty() && !terminal_card::call_shape(text) && !result {
                 start = Some((row, text.to_owned()));
                 break;
             }
@@ -105,32 +121,68 @@ fn excerpt(screen: &Screen, boundary: usize) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn status(text: &str) -> bool {
+    matches!(text, "Updated plan" | "Answered Claude's questions:" | "Declined to answer Claude's questions:")
+        || text.strip_prefix("Agent \"").is_some_and(|agent| agent.rsplit_once("\" was ").is_some())
+}
+
 /// Whitespace, terminal wrapping, curly quotes and simple Markdown punctuation can differ.
 fn words(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-fn transcript_has(markdown: &str, key: &str) -> bool {
-    words(markdown).contains(key)
-        // Link destinations do not appear in the rendered terminal text. Only the transcript
-        // is parsed here, never the screen text.
-        || markdown.contains("](") && words(&mdview_core::parse(markdown).text).contains(key)
+/// The terminal draws a wrapped table row one *visual* line at a time; the transcript has the
+/// whole first cell before the next. Read between box-drawing separators in cell order too.
+fn table_words(text: &str) -> Option<String> {
+    if !text.contains('│') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut cells: Vec<String> = Vec::new();
+    let mut wrapped = false;
+    for line in text.lines() {
+        let parts = line.strip_prefix('│').and_then(|line| line.strip_suffix('│'));
+        if let Some(parts) = parts {
+            let parts: Vec<_> = parts.split('│').map(words).collect();
+            if cells.len() == parts.len() {
+                wrapped = true;
+                for (cell, part) in cells.iter_mut().zip(parts) {
+                    cell.push_str(&part);
+                }
+                continue;
+            }
+            out.extend(cells.drain(..));
+            cells = parts;
+        } else {
+            out.extend(cells.drain(..));
+            out.push_str(&words(line));
+        }
+    }
+    out.extend(cells);
+    wrapped.then_some(out)
+}
+
+fn transcript_has(markdown: &str, keys: &[&str]) -> bool {
+    let contains = |haystack: String| keys.iter().any(|key| !key.is_empty() && haystack.contains(key));
+    contains(words(markdown))
+        // Parsing discards fence info strings and link destinations, and reads table cells
+        // without markup. Only the transcript is parsed here, never the screen text.
+        || contains(words(&mdview_core::parse(markdown).text))
 }
 
 fn reconcile(context: &mut Context, model: &Model, boundary: usize, excerpt: String) {
-    let key = words(&excerpt);
+    let raw = words(&excerpt);
+    let key = table_words(&excerpt).unwrap_or_else(|| raw.clone());
     let (generation, prompt, revision) = (model.chat.generation, model.chat.prompt, model.revision);
-    let mut same = context.seen.as_mut().filter(|old| old.generation == generation && old.key == key);
-    if let Some(old) = same.as_mut()
-        && old.prompt == prompt
-        && (old.covered || old.revision == revision)
+    if let Some(old) = context.seen.as_mut()
+        && (old.generation, old.prompt, old.revision, &old.key) == (generation, prompt, revision, &key)
     {
         old.excerpt = excerpt;
         old.boundary = boundary;
         return;
     }
     let turn = prompt.map_or(0, |at| at.saturating_add(1));
-    let newer = model
+    let mut current = model
         .items
         .range(ItemId { offset: turn, block: 0 }..)
         .rev()
@@ -140,27 +192,32 @@ fn reconcile(context: &mut Context, model: &Model, boundary: usize, excerpt: Str
             _ => None,
         })
         .take(8);
-    let mut assistant = None;
-    let mut matched = false;
-    for (id, markdown) in newer {
-        assistant.get_or_insert(id);
-        // Bound the comparison as well as the terminal excerpt. Check both ends of a long
-        // transcript block; the excerpt starts at a visible bullet, not arbitrary scrollback.
-        let head = markdown.floor_char_boundary(TRANSCRIPT_BYTES.min(markdown.len()));
-        let tail = markdown.ceil_char_boundary(markdown.len().saturating_sub(TRANSCRIPT_BYTES));
-        if !key.is_empty()
-            && (transcript_has(&markdown[..head], &key) || tail > 0 && transcript_has(&markdown[tail..], &key))
-        {
-            matched = true;
-            break;
-        }
-    }
-    let same = context.seen.as_ref().filter(|old| old.generation == generation && old.key == key);
-    // The file can add text with different formatting, or several assistant blocks, alongside
-    // the call. Any newer assistant item of the current turn replaces this same screen excerpt;
-    // prompt, tool, queue and notice records alone don't. Don't resurrect it on a page change.
-    let covered = matched || same.is_some_and(|old| !old.covered && assistant > old.assistant);
-    context.seen = Some(Seen { excerpt, key, generation, prompt, revision, assistant, covered, boundary });
+    let remembered = context.covered.as_ref().is_some_and(|covered| {
+        (covered.generation, covered.prompt) == (generation, prompt)
+            && model.items.contains_key(&covered.assistant)
+            && !key.is_empty()
+            && (covered.key.starts_with(&key) || key.starts_with(&covered.key))
+    });
+    // Search by position within this turn. A record arriving after the excerpt appeared may
+    // describe earlier prose, even when it was appended at a larger byte offset.
+    let covered = if remembered {
+        true
+    } else if !key.is_empty()
+        && let Some((assistant, _)) = current.find(|(_, markdown)| {
+            // Bound the comparison as well as the terminal excerpt. Check both ends of a long
+            // transcript block; the excerpt starts at a visible bullet, not arbitrary scrollback.
+            let head = markdown.floor_char_boundary(TRANSCRIPT_BYTES.min(markdown.len()));
+            let tail = markdown.ceil_char_boundary(markdown.len().saturating_sub(TRANSCRIPT_BYTES));
+            let keys = [&*key, &*raw];
+            transcript_has(&markdown[..head], &keys) || tail > 0 && transcript_has(&markdown[tail..], &keys)
+        })
+    {
+        context.covered = Some(Covered { generation, prompt, assistant, key: key.clone() });
+        true
+    } else {
+        false
+    };
+    context.seen = Some(Seen { excerpt, key, generation, prompt, revision, covered, boundary });
 }
 
 pub(super) fn observe(chat: &mut Chat, model: &Model, screen: &Screen) -> bool {
@@ -171,6 +228,12 @@ pub(super) fn observe(chat: &mut Chat, model: &Model, screen: &Screen) -> bool {
         && !screen.modes().alt_screen
         && (chat.question.has_screen_context(model) || terminal_card::waiting(chat));
     let before = chat.screen_context.text().map(str::to_owned);
+    if chat.screen_context.covered.as_ref().is_some_and(|covered| {
+        (covered.generation, covered.prompt) != (model.chat.generation, model.chat.prompt)
+            || !model.items.contains_key(&covered.assistant)
+    }) {
+        chat.screen_context.covered = None;
+    }
     let found = waiting
         .then(|| screens::context_boundary(screen))
         .flatten()
@@ -241,6 +304,101 @@ mod tests {
     fn put(model: &mut Model, offset: u64, kind: ItemKind) {
         model.items.insert(ItemId { offset, block: 0 }, Item { timestamp: None, kind });
         model.revision += 1;
+    }
+
+    #[test]
+    fn recorded_status_bullets_stop_the_search_and_tool_results_are_not_prose() {
+        use super::screens::recorded::{AGENTS_CLOSED, ASK_MULTI, MULTI_REVIEW, PLAN};
+        for (fixture, status) in [
+            (PLAN, "Updated plan"),
+            (MULTI_REVIEW, "Answered Claude's questions:"),
+            (ASK_MULTI, "Declined to answer Claude's questions:"),
+            (AGENTS_CLOSED, "Agent \"Second pinger\" was stopped by user"),
+        ] {
+            let label = format!("● {status}");
+            // Use the recorded status row, with prose before it. End just after the bullet so
+            // rejecting its result row alone (or skipping it to older prose) cannot pass.
+            let prefix = format!("\n\n{label}");
+            let fixture = fixture.replacen(&prefix, &format!("\n● Earlier prose\n{label}"), 1);
+            let row = fixture.lines().skip(1).position(|row| row == label).unwrap();
+            let screen = recorded(&fixture);
+            assert!(excerpt(&screen, row + 1).is_none(), "{status}");
+        }
+        let plan = recorded(PLAN);
+        assert!(excerpt(&plan, screens::context_boundary(&plan).unwrap()).is_none());
+        let unknown = PLAN.replace("● Updated plan", "● Earlier prose\n\n● Tool status without a call shape\n");
+        let screen = recorded(&unknown);
+        assert_eq!(excerpt(&screen, screens::context_boundary(&screen).unwrap()).as_deref(), Some("Earlier prose"));
+    }
+
+    #[test]
+    fn compares_the_transcripts_rendered_fences_reference_links_and_wrapped_table_cells() {
+        for (markdown, text) in [
+            ("Run:\n```bash\nls\n```\nThen check the output.", "Run:\nls\nThen check the output."),
+            ("Read [the manual][ref] first.\n\n[ref]: https://example.invalid", "Read the manual first."),
+            (
+                "Results:\n\n| Name | Value |\n|---|---|\n| First cell | Second cell |",
+                "Results:\n┌───────┬────────┐\n│ Name  │ Value  │\n├───────┼────────┤\n\
+                 │ First │ Second │\n│ cell  │ cell   │\n└───────┴────────┘",
+            ),
+        ] {
+            let mut context = Context::default();
+            let mut model = model();
+            put(&mut model, 12, ItemKind::Assistant { markdown: markdown.into() });
+            reconcile(&mut context, &model, 10, text.into());
+            assert!(context.text().is_none(), "already recorded: {markdown}");
+        }
+    }
+
+    #[test]
+    fn a_late_record_for_earlier_prose_does_not_replace_the_visible_excerpt() {
+        let screen = recorded(FORM_FOUR_SCREEN);
+        let mut chat = Chat::default();
+        let mut model = model();
+        put(&mut model, 12, ItemKind::Assistant { markdown: "Some other prose.".into() });
+        chat.sync_question(&model, std::path::Path::new("."), &screen);
+        assert!(observe(&mut chat, &model, &screen));
+        let text = chat.screen_context.text().unwrap().to_owned();
+        for offset in [11, 30] {
+            // An earlier response loaded into the model or written late to the file.
+            put(&mut model, offset, ItemKind::Assistant { markdown: "An earlier part of the answer.".into() });
+            assert!(!observe(&mut chat, &model, &screen));
+            assert_eq!(chat.screen_context.text(), Some(text.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_confirmed_match_survives_a_half_drawn_screen_and_a_changed_excerpt_but_not_a_new_turn() {
+        let fixture = FORM_FOUR_SCREEN.replace("  A separate input meter would make comparisons easier.\n", "");
+        let screen = recorded(&fixture);
+        let mut chat = Chat::default();
+        let mut model = model();
+        chat.sync_question(&model, std::path::Path::new("."), &screen);
+        assert!(observe(&mut chat, &model, &screen));
+        put(
+            &mut model,
+            12,
+            ItemKind::Assistant { markdown: "**The meters currently read the signal after processing.**".into() },
+        );
+        assert!(observe(&mut chat, &model, &screen));
+        assert!(chat.screen_context.text().is_none());
+        let half_drawn = recorded(&fixture.replace("Enter to select · Tab/Arrow keys to navigate · Esc to cancel", ""));
+        observe(&mut chat, &model, &half_drawn);
+        assert!(chat.screen_context.seen.is_none());
+        assert_eq!(chat.screen_context.covered.as_ref().unwrap().assistant.offset, 12);
+        // The new screen exposes a further row. The known block doesn't reappear just because
+        // this reading's key is longer than the last one.
+        let resized = FORM_FOUR_SCREEN
+            .replace("cursor 19 80", "cursor 19 80\n@size 110 40")
+            .replace(&"─".repeat(100), &"─".repeat(110));
+        let taller = recorded(&resized);
+        assert_ne!(screen.cols(), taller.cols());
+        assert!(!observe(&mut chat, &model, &taller));
+        assert!(chat.screen_context.text().is_none());
+
+        model.chat.prompt = Some(40);
+        assert!(observe(&mut chat, &model, &taller));
+        assert!(chat.screen_context.text().is_some());
     }
 
     #[test]
