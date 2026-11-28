@@ -96,25 +96,34 @@ pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
         .is_some_and(|(a, b)| same_path_case(&a, &b))
 }
 
-/// With the transcript's corroboration, join only actual terminal wraps. No trimming continuation
-/// indentation or inferring a space at a seam: a software wrap is not an exact on-screen path.
+/// With transcript corroboration, join terminal-cell wraps or Ink's full rows with a one-cell
+/// margin. Do not pad short rows, trim continuation text, or infer spaces at seams.
 fn wrapped_read_matches(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {
-    if !screen.line(rows.start)?.wrapped() {
-        return None;
-    }
+    let first = rows.start;
+    let cell_wrap = screen.line(first)?.wrapped();
     let mut text = String::new();
     for row in rows {
         let line = screen.line(row)?;
         let mut chars = line.cells().iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch);
-        // A blank at the end of a wrapped row could be cell padding, e.g. before a wide glyph.
-        if line.wrapped() && chars.clone().next_back().is_none_or(char::is_whitespace) {
-            return None;
+        if !cell_wrap {
+            // Ink prints its margin again after each newline; a terminal-cell wrap does not.
+            if line.wrapped() || chars.next() != Some(' ') || chars.clone().next().is_none_or(char::is_whitespace) {
+                return None;
+            }
         }
-        text.extend(&mut chars);
-        if !line.wrapped() {
-            let text = text.trim_end();
-            let file = text.strip_prefix(' ').unwrap_or(text).strip_prefix("Read(")?.strip_suffix(')')?;
-            return same_read_path(file, saved).then_some(row);
+        text.extend(chars.clone());
+        if !line.wrapped() && row > first {
+            let joined = text.trim_end();
+            let joined = if cell_wrap { joined.strip_prefix(' ').unwrap_or(joined) } else { joined };
+            let file = joined.strip_prefix("Read(")?.strip_suffix(')');
+            if file.is_some_and(|file| same_read_path(file, saved)) {
+                return Some(row);
+            }
+        }
+        // Every non-final row must show its last cell. A blank there could be terminal
+        // padding (e.g. before a wide glyph), not proof of a space in the file name.
+        if line.wrapped() != cell_wrap || chars.next_back().is_none_or(char::is_whitespace) {
+            return None;
         }
     }
     None

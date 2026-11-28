@@ -4,8 +4,8 @@
 
 - Auto Handover recognizes Claude Code's long-context opt-out spellings and caps configured
   windows at 200K unless the session has already grown past that cap.
-- Automatic handover Read approval joins only actual terminal-cell wraps and never infers
-  missing spaces in the saved path.
+- Automatic handover Read approval recognizes exact terminal and Ink wraps when the transcript
+  confirms the saved path. It never infers missing spaces.
 - A final rename warning no longer keeps an idle hidden tab polling indefinitely.
 
 - Pending renames yield to terminal typing, stop bounded take-back attempts if the line won't

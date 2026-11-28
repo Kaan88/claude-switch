@@ -7,6 +7,12 @@ fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, usize)> {
     super::handover_read(screen, saved, false)
 }
 
+/// The recorded permission box has a one-cell margin. In Ink, each full 99-cell text
+/// row is followed by a real newline and the margin again, not a terminal wrap.
+fn ink_read(path: &str) -> String {
+    format!("Read({path})").as_bytes().chunks(99).map(|row| std::str::from_utf8(row).unwrap()).collect::<Vec<_>>().join("\r\n ")
+}
+
 #[test]
 fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     use screens::recorded::{PERM_READ_OUTSIDE, recorded};
@@ -29,6 +35,29 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     ] {
         assert!(handover_read(&screen, Path::new(bad)).is_none(), "{bad}");
     }
+}
+
+#[test]
+fn a_software_wrapped_read_requires_full_rows_and_the_exact_ink_margin() {
+    use screens::recorded::{PERM_READ_OUTSIDE, recorded};
+
+    let original = r"Read(C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md)";
+    let path = format!(r"C:\data\{}\handover.md", "long".repeat(60));
+    let call = ink_read(&path);
+    // recorded() accepts newline-delimited rows, including the actual margin on each continuation.
+    let draw = |call: &str| recorded(&PERM_READ_OUTSIDE.replace(original, &call.replace("\r\n", "\n")));
+    let screen = draw(&call);
+    let row = (0..screen.rows()).find(|&i| screen.row_text(i).starts_with(" Read(")).unwrap();
+    assert!(!screen.line(row).unwrap().wrapped(), "Ink printed a newline, not a terminal wrap");
+    assert!(handover_read(&screen, Path::new(&path)).is_none(), "no wrap is approved without corroboration");
+    assert_eq!(super::handover_read(&screen, Path::new(&path), true).unwrap().1, 0);
+    for separator in ["\r\n", "\r\n  "] {
+        let malformed = draw(&call.replacen("\r\n ", separator, 1));
+        assert!(super::handover_read(&malformed, Path::new(&path), true).is_none());
+    }
+    let mut short = format!("Read({path})");
+    short.insert_str(98, "\r\n ");
+    assert!(super::handover_read(&draw(&short), Path::new(&path), true).is_none());
 }
 
 #[test]
@@ -130,9 +159,9 @@ fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
     let set_screen = |f: &mut Live, highlighted| {
         let mut screen = Screen::new(100, 20, 0);
         let mut text = format!(
-            "{}\r\n {OUTSIDE_READ_TITLE}\r\n Read({})\r\n {OUTSIDE_READ_ASK}\r\n",
+            "{}\r\n {OUTSIDE_READ_TITLE}\r\n {}\r\n {OUTSIDE_READ_ASK}\r\n",
             "─".repeat(100),
-            path.display(),
+            ink_read(path.to_str().unwrap()),
         );
         for (i, label) in OUTSIDE_READ_CHOICES.iter().enumerate() {
             text.push_str(&format!(" {}{}. {label}\r\n", if i == highlighted { "❯ " } else { "  " }, i + 1));

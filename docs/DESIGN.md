@@ -997,8 +997,9 @@ asks during the verified first turn, Switch uses Chat's permission reader to app
 Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
 verbatim prefix and ordinal case differences aside). A pending transcript call, when present, must
 also be a Read whose `file_path` is that exact file. A wrapped path requires that corroboration
-and an exact join of terminal-cell wraps; a software wrap or a missing space is left for the user
-to answer. Without a pending call, the screen must show the whole path on one row.
+and an exact join of terminal-cell wraps or Ink's full rows with a one-cell continuation margin.
+Switch does not infer spaces or fill short rows. Without a pending call the screen must show
+the whole path on one row.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
