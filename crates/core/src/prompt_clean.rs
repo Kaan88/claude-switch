@@ -3,10 +3,15 @@ use serde_json::Value;
 
 pub(crate) fn main_user(record: &Value) -> bool {
     record["type"] == "user"
+        && !incoming_origin(record)
         && record["message"]["role"].as_str().is_none_or(|role| role == "user")
         && ["isMeta", "isSidechain", "isCompactSummary", "isApiErrorMessage"].iter().all(|key| record[*key] != true)
         && record["parent_tool_use_id"].is_null()
         && record["parentToolUseId"].is_null()
+}
+
+pub(crate) fn incoming_origin(record: &Value) -> bool {
+    matches!(record["origin"]["kind"].as_str(), Some("peer" | "task-notification"))
 }
 
 pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec<String> {

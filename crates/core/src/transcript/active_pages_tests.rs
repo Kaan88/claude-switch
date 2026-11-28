@@ -278,8 +278,16 @@ fn a_replaced_turns_writes_are_kept_apart_for_the_files_page() {
         + &answer("a2", "f2-r", "second");
     fs::write(&path, text).unwrap();
     let mut reader = Reader::open(&path, 1 << 20).unwrap();
-    assert!(reader.replaced_writes().is_empty(), "nothing is replaced before the next prompt");
-    append(&path, &prompt("u3", Some("a1"), "two again"));
+    assert!(reader.replaced_writes().is_empty(), "nothing is replaced before the next turn");
+    append(
+        &path,
+        &link(
+            json!({"type":"user","origin":{"kind":"task-notification"},"turnOrigin":"task_notification",
+                "message":{"content":"<task-notification><summary>Finished.</summary></task-notification>"}}),
+            "next",
+            Some("a1"),
+        ),
+    );
     reader.poll().unwrap();
     let replaced: Vec<_> = reader
         .replaced_writes()

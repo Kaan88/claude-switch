@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
+  task notifications as small expandable lines, not as messages you typed.
+- Chat keeps incoming replies visible and removes rewound turns even when the next turn starts
+  with a delivery rather than a message you typed. If an incoming delivery races a message you
+  typed that has no reply or other linked record, both stay visible.
+- Chat and the Session view show a finished background agent's report once, as a task
+  notification. Messages from other sessions no longer show Claude Code's boilerplate about
+  artifacts.
+- When an agent's message starts a turn, Chat and the Session view show it with the agent's name
+  if available. Finished reports can show more text and say when the rest was cut.
+
 ## 0.1.7 (2026-11-28)
 
 - Plugin: `/switch-handover:switch-compact` reports Claude Switch's result again when Claude runs it

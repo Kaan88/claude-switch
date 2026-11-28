@@ -1181,6 +1181,9 @@ fn notice_look(kind: NoticeKind) -> (&'static str, Tone, BodyKind) {
         NoticeKind::Recap => ("Recap", Tone::Muted, BodyKind::Markdown),
         NoticeKind::Info => ("Notice", Tone::Warning, BodyKind::Plain),
         NoticeKind::Interrupted => ("Interrupted", Tone::Muted, BodyKind::Plain),
+        NoticeKind::PeerMessage => ("Message from", Tone::Muted, BodyKind::Plain),
+        NoticeKind::MonitorEvent => ("Monitor event", Tone::Muted, BodyKind::Plain),
+        NoticeKind::TaskNotification => ("Task notification", Tone::Muted, BodyKind::Plain),
         NoticeKind::Compaction => ("Context compacted", Tone::Muted, BodyKind::Plain),
         NoticeKind::ApiError => ("API error", Tone::Warning, BodyKind::Plain),
     }

@@ -450,6 +450,38 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             );
             (demo, st, later)
         }
+        "incoming" => {
+            use serde_json::json;
+            let demo = Transcript::new_empty().unwrap();
+            let lines = [
+                json!({"type":"user","message":{"content":"Keep an eye on the greenhouse."}}),
+                json!({"type":"assistant","message":{"content":"I’ll watch the temperature.","stop_reason":"end_turn"}}),
+                json!({"type":"user","isMeta":true,"origin":{"kind":"peer","name":"garden",
+                    "body":"The seedlings are ready.\nRemember to water them on Friday."},
+                    "message":{"role":"user","content":"<cross-session-message from=\"garden\">The seedlings are ready.\nRemember to water them on Friday.</cross-session-message>"}}),
+                json!({"type":"assistant","message":{"content":"Thanks. I’ll make room on the shelf.","stop_reason":"end_turn"}}),
+                json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":
+                    "<task-notification><summary>Monitor event: \"Greenhouse\"</summary><event>Temperature rose.</event></task-notification>"}}),
+                json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
+                    "prompt":"<task-notification><summary>Soil report finished.</summary><result>Use less sand.</result></task-notification>"}}),
+                json!({"type":"user","version":"2.1.330","isMeta":true,"turnOrigin":"peer",
+                    "origin":{"kind":"peer","senderTaskId":"seedling-check","handback":true,
+                        "body":"[Subagent hand-back] The following is the report.\n\nThe seed trays are healthy.\nNo treatment needed."},
+                    "message":{"role":"user","content":"<agent-message from=\"seedling-check\">The seed trays are healthy.</agent-message>"}}),
+                json!({"type":"user","origin":{"kind":"task-notification"},"queueTranscriptOnly":true,
+                    "message":{"role":"user","content":"<task-notification><task-id>seedling-check</task-id><status>completed</status><summary>Agent finished.</summary></task-notification>"}}),
+                json!({"type":"user","version":"2.1.330","isMeta":true,"turnOrigin":"peer",
+                    "origin":{"kind":"peer","senderTaskId":"vent-check","name":"scout","body":"The vent is sticking."},
+                    "message":{"role":"user","content":"Another Claude session sent a message:\n<agent-message from=\"scout\">The vent is sticking.</agent-message>"}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"I’ll open the vent and adjust the potting mix."}],
+                    "stop_reason":"end_turn"}}),
+            ];
+            std::fs::write(demo.path(), lines.into_iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            assert_eq!(pane(&mut st, id).model.items.len(), 9);
+            let later = shots::show(&mut st, id, shots::IDLE, now);
+            (demo, st, later)
+        }
         "new-session-card" => {
             // A new session whose first answer is a question: the card stands at the window's
             // foot, not in the greeting's place.
@@ -580,6 +612,7 @@ fn chat_shots() {
         "scale-125",
         "scale-200",
         "custom-theme",
+        "incoming",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {

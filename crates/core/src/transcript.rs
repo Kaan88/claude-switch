@@ -18,6 +18,7 @@ pub use background::{BackgroundShell, McpStatus, McpTask, ResultDetails, ShellSt
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
+mod incoming;
 mod local;
 pub use local::escape_len;
 mod native_tasks;
@@ -74,6 +75,9 @@ pub enum NoticeKind {
     Info,
     /// Claude Code's own record of an Esc: "[Request interrupted by user]" (or "… for tool use").
     Interrupted,
+    PeerMessage,
+    MonitorEvent,
+    TaskNotification,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,15 +258,17 @@ impl Reader {
         let newest = self.view.active.newest();
         info.continued_in =
             self.view.continued.as_ref().filter(|(at, _)| newest.is_none_or(|n| n < *at)).map(|(_, id)| id.clone());
-        info.pending = self
-            .view
-            .items
-            .iter()
-            .rev()
-            .take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt))
-            .find_map(|(id, item)| {
-                matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset)
+        // A delivery can reveal a rewind before a new human prompt is recorded.
+        if info.prompt.is_some_and(|at| self.view.active.hides(at)) {
+            info.prompt = self.items().rev().find_map(|(id, item)| {
+                matches!(item.kind, ItemKind::Prompt { synthetic: false, queued: false, .. }).then_some(id.offset)
             });
+        }
+        info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
+        info.pending =
+            self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
+                |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
+            );
         info
     }
 
@@ -562,18 +568,32 @@ impl View {
             return;
         }
         let Some((kind, value)) = message_line_with_meta(line) else { return };
-        if !self.is_agent {
-            self.active.value(offset, &value);
-        }
         if flag(&value, "isSidechain") && !self.is_agent {
             return;
         }
+        let task_payload = incoming::task_payload(kind, &value);
+        let incoming_user =
+            kind == LineKind::User && (crate::prompt_clean::incoming_origin(&value) || task_payload.is_some());
+        let notice = if flag(&value, "queueTranscriptOnly") {
+            None
+        } else if let Some(payload) = task_payload {
+            incoming::task_notice(payload)
+        } else {
+            incoming::peer_notice(kind, &value)
+        };
+        if !self.is_agent {
+            self.active.value(offset, &value, incoming_user, notice.is_some());
+        }
         let timestamp = value["timestamp"].as_str();
         let id = |block| ItemId { offset, block };
-        if matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
-            && self.background.notification(id(0), &value)
-        {
-            changes.background_changed = true;
+        let background = matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
+            && self.background.notification(id(0), &value, task_payload);
+        changes.background_changed |= background;
+        if let Some((kind, text)) = notice {
+            self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
+            return;
+        }
+        if incoming_user || background {
             return;
         }
         if matches!(kind, LineKind::User | LineKind::System) {

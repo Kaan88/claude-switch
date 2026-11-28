@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::incoming::{field, result};
 use super::{AgentEnd, ItemId, ToolState, chat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,22 +284,10 @@ impl Background {
         self.status.insert(id.into(), (at, status, time));
     }
 
-    pub(super) fn notification(&mut self, at: ItemId, value: &Value) -> bool {
+    pub(super) fn notification(&mut self, at: ItemId, value: &Value, task_payload: Option<&str>) -> bool {
         let time = value["timestamp"].as_str();
-        let content = &value["message"]["content"];
-        // One that came while a turn ran is a `queued_command` attachment.
         let attachment = &value["attachment"];
-        let raw = if value["type"] == "attachment" {
-            (attachment["type"] == "queued_command" && attachment["commandMode"] == "task-notification")
-                .then(|| attachment["prompt"].as_str())
-                .flatten()
-        } else {
-            content.as_str().or_else(|| {
-                let [block] = content.as_array()?.as_slice() else { return None };
-                (block["type"] == "text").then(|| block["text"].as_str()).flatten()
-            })
-        };
-        if let Some(raw) = raw.map(str::trim).filter(|s| s.starts_with("<task-notification>")) {
+        if let Some(raw) = task_payload {
             if let Some((id, status)) = status_xml(raw) {
                 self.status(at, id, status, time);
             }
@@ -440,17 +429,9 @@ fn mcp_notification(at: ItemId, raw: &str, origin: &Value, time: Option<&str>) -
         _ => return None,
     };
     // The result is the notification's last part and may itself hold any text.
-    let result = raw.split_once("<result>").map(|(_, rest)| {
-        let rest = rest.rsplit_once("</result>").map_or(rest, |(inner, _)| inner).trim();
-        rest[..rest.floor_char_boundary(MCP_RESULT_MAX)].to_owned()
-    });
+    let result = result(raw).map(|rest| rest[..rest.floor_char_boundary(MCP_RESULT_MAX)].to_owned());
     let summary = summary.map(|s| s.chars().take(400).collect());
     Some((id.into(), McpEnd { at, status, time: time.and_then(chat::clock_ms), summary, result }))
-}
-
-fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let (_, rest) = text.split_once(&format!("<{key}>"))?;
-    Some(rest.split_once(&format!("</{key}>"))?.0.trim())
 }
 
 fn status_xml(text: &str) -> Option<(&str, ShellStatus)> {

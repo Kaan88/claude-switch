@@ -259,3 +259,147 @@ fn a_late_notice_parented_to_the_previous_turn_does_not_hide_the_prompt_just_typ
     assert!(!after.contains(&"> three".to_owned()) && !after.contains(&"third".to_owned()), "{after:?}");
     assert!(after.contains(&"> three again".to_owned()));
 }
+
+#[test]
+fn a_delivery_can_replace_a_typed_sibling_but_cannot_be_replaced_as_a_prompt() {
+    for (origin, turn_origin, content) in [
+        (json!({"kind":"peer","name":"garden","body":"Ready."}), "peer", "peer envelope"),
+        (
+            json!({"kind":"peer","senderTaskId":"a1","name":"scout","body":"Rain."}),
+            "peer",
+            "Another Claude session sent a message:\n<agent-message from=\"scout\">\nRain.\n</agent-message>",
+        ),
+        (
+            json!({"kind":"task-notification"}),
+            "task_notification",
+            "<task-notification><summary>Task finished.</summary></task-notification>",
+        ),
+        (
+            json!({"kind":"task-notification","producer":"session-task"}),
+            "task_notification",
+            "<task-notification><summary>Monitor event: \"Garden\"</summary><event>Rain.</event></task-notification>",
+        ),
+    ] {
+        let folder = Folder::new("incoming");
+        let path = folder.0.join("s.jsonl");
+        let initial = prompt("u1", None, "one") + &answer("a1", "u1", "first");
+        let delivery = line(json!({"type":"user","uuid":"incoming","parentUuid":"a1",
+            "origin":origin,"turnOrigin":turn_origin,"isMeta":origin["kind"] == "peer",
+            "message":{"role":"user","content":content}}));
+        let reply = answer("external", "incoming", "response to the delivery");
+        let human = prompt("u2", Some("a1"), "two") + &answer("a2", "u2", "second");
+
+        // A delivery and its reply are not a rewindable sibling of a later prompt.
+        fs::write(&path, initial.clone() + &delivery + &reply).unwrap();
+        {
+            let mut reader = Reader::open(&path, 8192).unwrap();
+            append(&path, &human);
+            assert!(!reader.poll().unwrap().branch_changed);
+            let shown = texts(&reader);
+            assert_eq!(shown.len(), 6);
+            assert_eq!(shown[3..], ["response to the delivery", "> two", "second"]);
+        }
+
+        // Rewind to a1, then the idle delivery (not a typed prompt) starts the next turn.
+        fs::write(&path, initial + &human).unwrap();
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        assert!(reader.chat().prompt.is_some_and(|at| at > 0));
+        append(&path, &delivery);
+        assert!(reader.poll().unwrap().branch_changed);
+        let shown = texts(&reader);
+        assert_eq!(shown.len(), 3);
+        assert_eq!(shown[..2], ["> one", "first"]);
+        assert_eq!(reader.chat().prompt, Some(0), "the newest visible human prompt, not the delivery");
+        assert_eq!(reader.chat().latest, None, "the rewound reply is no longer the latest completion");
+        append(&path, &reply);
+        reader.poll().unwrap();
+        assert_eq!(texts(&reader).last().unwrap(), "response to the delivery");
+        assert_eq!(reader.chat().prompt, Some(0));
+        append(&path, &prompt("u3", Some("external"), "three"));
+        reader.poll().unwrap();
+        let after = texts(&reader);
+        assert_eq!(after[3..], ["response to the delivery", "> three"]);
+        assert_eq!(texts(&Reader::open(&path, 8192).unwrap()), after, "a fresh read agrees");
+    }
+}
+
+#[test]
+fn a_delivery_racing_an_unanswered_prompt_keeps_the_prompt() {
+    let folder = Folder::new("delivery-race");
+    let path = folder.0.join("s.jsonl");
+    let head = prompt("u1", None, "one")
+        + &answer("a1", "u1", "first")
+        + &line(json!({"type":"system","subtype":"turn_duration","uuid":"end","parentUuid":"a1","durationMs":10}));
+    let typed = line(json!({"type":"user","version":"2.1.332","uuid":"typed","parentUuid":"end",
+        "turnOrigin":"human","origin":{"kind":"human"},"message":{"role":"user","content":"Check the labels."}}));
+    let delivery = line(json!({"type":"user","version":"2.1.332","uuid":"delivery","parentUuid":"end",
+        "turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+        "message":{"role":"user","content":"<task-notification><summary>The trays are ready.</summary></task-notification>"}}));
+    let reply = answer("reply", "delivery", "I'll move the trays.");
+    fs::write(&path, head + &typed).unwrap();
+    let mut reader = Reader::open(&path, 8192).unwrap();
+    let typed_at = reader.chat().prompt.unwrap();
+    append(&path, &delivery);
+    assert!(!reader.poll().unwrap().branch_changed);
+    let shown = ["> one", "first", "> Check the labels.", "! The trays are ready."];
+    assert_eq!(texts(&reader), shown);
+    append(&path, &reply);
+    assert!(!reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader)[..4], shown);
+    assert_eq!(texts(&reader)[4], "I'll move the trays.");
+    assert_eq!(reader.chat().prompt, Some(typed_at));
+    assert_eq!(texts(&Reader::open(&path, 8192).unwrap()), texts(&reader), "a fresh read agrees");
+
+    // A later typed sibling is still allowed to replace a typed prompt with no children.
+    append(&path, &prompt("u3", Some("end"), "Try again."));
+    assert!(reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader), ["> one", "first", "! The trays are ready.", "I'll move the trays.", "> Try again."]);
+}
+
+#[test]
+fn a_delivery_can_reveal_a_rewind_with_only_an_unshown_linked_child() {
+    let folder = Folder::new("delivery-after-linked-child");
+    let path = folder.0.join("s.jsonl");
+    let head = prompt("u1", None, "one")
+        + &answer("a1", "u1", "first")
+        + &prompt("u2", Some("a1"), "two")
+        + &line(json!({"type":"progress","uuid":"child","parentUuid":"u2","data":{}}));
+    fs::write(&path, head).unwrap();
+    let mut reader = Reader::open(&path, 8192).unwrap();
+    assert_eq!(texts(&reader), ["> one", "first", "> two"]);
+    append(
+        &path,
+        &line(json!({"type":"user","uuid":"delivery","parentUuid":"a1","turnOrigin":"peer","isMeta":true,
+            "origin":{"kind":"peer","name":"scout","body":"Ready."},"message":{"content":"Peer envelope"}})),
+    );
+    assert!(reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader), ["> one", "first", "! @scout: Ready."]);
+}
+
+#[test]
+fn only_a_visible_idle_turn_starting_delivery_can_reveal_a_rewind() {
+    let payload = "<task-notification><summary>Task finished.</summary></task-notification>";
+    for mut record in [
+        json!({"type":"user","turnOrigin":"task_notification","queueTranscriptOnly":true,
+            "origin":{"kind":"task-notification"},"message":{"content":payload}}),
+        json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":payload}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
+            "origin":{"kind":"task-notification"},"prompt":payload}}),
+        json!({"type":"user","isMeta":true,"turnOrigin":"peer","origin":{"kind":"peer","senderTaskId":"a1","body":" "},
+            "message":{"content":"Another Claude session sent a message:\n<agent-message from=\"scout\"></agent-message>"}}),
+        json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification><status>completed</status></task-notification>"}}),
+        json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification><status>completed</status><result>This agent's report was delivered to you as a message from \"a1\" (its SubagentHandback call).</result></task-notification>"}}),
+    ] {
+        let folder = Folder::new("non-starting-delivery");
+        let path = folder.0.join("s.jsonl");
+        fs::write(&path, two_turns()).unwrap();
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        record["uuid"] = json!("non-starting");
+        record["parentUuid"] = json!("a1");
+        append(&path, &line(record));
+        assert!(!reader.poll().unwrap().branch_changed);
+        assert_eq!(texts(&reader)[..4], ["> one", "first", "> two", "second"]);
+    }
+}
