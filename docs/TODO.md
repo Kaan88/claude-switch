@@ -129,16 +129,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   and cannot delete that session while its tab is open. The chip should send
   `/switch-handover:switch-compact` into Claude Code instead, as typed; the Settings choice
   "Compact chip runs" (`dialogs/settings/chat_page.rs`) and `Control::Handover` change with it.
-- **One Copy for a message, and it gives Markdown** (owner, 2026-11-28). The message's Copy button
-  and the right-click "Copy message" copy the text as Chat draws it (`view/ui/input.rs`,
-  `Action::CopyMessage`, `preview::copyable(body.text())`), so headings, lists, links and code fences
-  are lost; the menu has "Copy as Markdown" (`view/ui/select.rs`, `COPY_MARKDOWN`, `b.raw()`) beside
-  it. Keep one: the button and the menu's Copy message give the Markdown source, and "Copy as
-  Markdown" goes. A selection's Copy may stay plain text.
-- **Shift+Enter continues a list in Chat's input** (owner, 2026-11-28). After a line `1. yes`,
-  Shift+Enter gives an empty line; the Claude desktop app starts `2. ` there. Do the same for a
-  numbered line (next number) and a `- ` or `* ` bullet; Shift+Enter on an empty item ends the list
-  (removes the marker). Mind the send rule for messages starting with `1. ` (0.1.7).
+- **One Copy for a message, and it gives Markdown** — done. Selection Copy stays plain text.
+- **Shift+Enter continues a list in Chat's input** — done. Fenced code and year-like numbers are left alone.
 - **Done: Chat shows incoming session messages, Monitor events and task notifications** as
   expandable lines, including messages from idle agents and one report per hand-back. Long
   reports mark cuts. A visible turn-starting delivery can reveal a rewind without counting as
@@ -154,12 +146,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   sample's model (strip `[1m]`; check how Claude Code matches the key and its order: env var, per
   model, top level) and update DESIGN.md, "Automatic handover instead of compaction". Meanwhile the
   owner uses a set 40 %.
-- **Chat takes only one pasted picture** (owner, 2026-11-29, "still"). Pasting a second picture
-  into Chat's input either does nothing or replaces the first thumbnail. Each paste should add its
-  own `[Image #n]` (Alt+V into Claude Code, one at a time, waiting for each marker) and its own
-  thumbnail, each removable. Start from `view/chat/clipboard.rs` (`Picture`), `Chat::image_wait`
-  (`view/chat.rs`) and how the draft holds its pictures; record a two-picture paste with
-  `recorder compat` to see the markers Claude Code gives.
+- **Chat takes only one pasted picture** — done, including clipboard preservation, background picture
+  preparation, and draft memory limits. Queued sends keep their send mode through redraws and while
+  the clipboard permit is busy; a failed worker reports errors for dropped jobs. Live verification
+  still to run: paste and remove large screenshots, close a tab during handoff, check restoration
+  after copying from Office, and record the two-picture `queued` script against Claude Code.
 - **"When the context reaches" offers 40 %** (owner, 2026-11-29). The menu has 50-90 % only; 40 %
   (400k of a 1M window) is reachable only by editing `config.json` with Switch closed. Add 40 % to the
   menu (the kept range is already 40-95).

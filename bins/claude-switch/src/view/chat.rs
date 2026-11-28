@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::{ChatInfo, ChatPhase};
 
 use editor::ComposerEditor;
-use submission::{ImageWait, Intent, Queue};
+use submission::{ClipboardOffer, ImageWait, Intent, Queue};
 
 pub const QUIET: Duration = Duration::from_millis(750);
 const TOOL_WAIT: Duration = Duration::from_secs(4);
@@ -179,10 +179,30 @@ pub enum Side {
     Outputs,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Chip {
     Path(PathBuf),
     Clipboard(clipboard::Picture),
+    Loading(clipboard::LoadingPicture),
+    PictureFailed,
+}
+
+impl Chip {
+    fn picture(&self) -> Option<&clipboard::Picture> {
+        match self {
+            Self::Clipboard(picture) => Some(picture),
+            _ => None,
+        }
+    }
+
+    fn picture_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Clipboard(picture) => Some(picture.bytes()),
+            Self::Loading(picture) => Some(picture.bytes),
+            Self::PictureFailed => Some(0),
+            Self::Path(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -242,6 +262,9 @@ pub struct Chat {
     /// What the last refused Send now said, which its next success takes back.
     send_now_refused: Option<&'static str>,
     image_wait: Option<ImageWait>,
+    clipboard_offer: Option<ClipboardOffer>,
+    clipboard_restore: clipboard::RestoreReport,
+    clipboard_wake: Option<super::Wake>,
     staging: submission::Staging,
     commands: commands::Picker,
     popups: popups::Popups,
@@ -275,10 +298,22 @@ pub struct Chat {
     writes: Vec<Vec<u8>>,
     #[cfg(test)]
     fail_enter_once: bool,
+    #[cfg(test)]
+    fail_clipboard_backup: bool,
+    #[cfg(test)]
+    picture_lease_busy: bool,
+    #[cfg(test)]
+    handoff_tasks: std::collections::VecDeque<clipboard::worker::Task<clipboard::PreparedPicture>>,
     /// A test's tab: gated like a real one (not the demo), with its writes only recorded.
     #[cfg(test)]
     pub(super) scripted: bool,
     layout: Layout,
+}
+
+impl Chat {
+    pub(super) fn set_clipboard_wake(&mut self, wake: super::Wake) {
+        self.clipboard_wake = Some(wake);
+    }
 }
 
 impl Chat {

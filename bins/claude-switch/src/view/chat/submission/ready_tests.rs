@@ -253,6 +253,140 @@ fn text_on_the_cli_input_is_never_an_idle_prompt_and_a_draft_waits_until_it_is_g
     assert!(f.chat().queue.is_none());
 }
 
+#[test]
+fn a_picture_recheck_holds_for_a_redraw_or_typed_text_and_reuses_the_prepared_block() {
+    for (intent, screen, expected) in [
+        (Intent::Draft, PLAIN_IDLE, CHECK),
+        (Intent::Draft, PLAIN_TYPED, INPUT_HAS_TEXT),
+        (Intent::Now, PLAIN_TYPED, NOT_EMPTY),
+    ] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        assert_eq!(f.pass(QUIET), (Gate::Ready, None));
+        f.chat().editor.set("caption".into());
+        f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+        let (ready, task) = clipboard::worker::Task::controlled();
+        // If the queued send starts decoding again instead of reusing its result, it won't
+        // send Alt+V on the tick that releases the queue.
+        let (_unused, extra) = clipboard::worker::Task::controlled();
+        f.chat().handoff_tasks.extend([task, extra]);
+        let now = f.now;
+        AppState::send_with_intent(f.tab(), now, intent, false, None);
+        assert!(f.chat().image_wait.is_some() && f.writes().is_empty());
+
+        f.show(screen);
+        assert_eq!(blocked(f.tab(), now, intent), Some(expected));
+        assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+        assert!(AppState::advance_submission(f.tab(), now, true));
+        let chat = f.chat();
+        let queue = chat.queue.as_ref().unwrap();
+        assert!(queue.prepared.is_some());
+        assert_eq!(queue.sends_now(), intent == Intent::Now);
+        assert!(chat.image_wait.is_none() && chat.error.is_none() && chat.writes.is_empty());
+        assert_eq!(chat.editor.text, "caption");
+        assert_eq!(chat.chips.len(), 1);
+        assert!(!AppState::advance_submission(f.tab(), now, true));
+
+        f.show(PLAIN_IDLE);
+        f.pass(QUIET);
+        assert_eq!(f.writes(), [b"\x1bv"]);
+        assert!(f.chat().queue.is_none());
+        assert_eq!(f.chat().handoff_tasks.len(), 1);
+    }
+}
+
+#[test]
+fn a_picture_recheck_still_refuses_when_bracketed_paste_is_disabled() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    let (ready, task) = clipboard::worker::Task::controlled();
+    f.chat().handoff_tasks.push_back(task);
+    f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+    f.send("caption");
+    assert!(f.chat().image_wait.is_some());
+
+    let now = f.now;
+    f.tab().term.feed(b"\x1b[?2004l");
+    assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    let chat = f.chat();
+    assert_eq!(chat.error, Some(NO_PASTE));
+    assert!(chat.queue.is_none() && chat.image_wait.is_none() && chat.writes.is_empty());
+    assert_eq!(chat.chips.len(), 1);
+}
+
+#[test]
+fn a_busy_clipboard_permit_holds_picture_sends_with_or_without_a_prepared_block() {
+    for prepared in [false, true] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(QUIET);
+        f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+        f.chat().picture_lease_busy = !prepared;
+        if prepared {
+            let (ready, task) = clipboard::worker::Task::controlled();
+            f.chat().handoff_tasks.push_back(task);
+            f.send("caption");
+            f.show(PLAIN_IDLE);
+            assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+            let now = f.now;
+            assert!(AppState::advance_submission(f.tab(), now, true));
+            f.chat().picture_lease_busy = true;
+        } else {
+            f.send("caption");
+        }
+
+        let (_unused, extra) = clipboard::worker::Task::controlled();
+        if prepared {
+            f.chat().handoff_tasks.push_back(extra);
+        }
+        for _ in 0..2 {
+            f.pass(QUIET);
+            let chat = f.chat();
+            assert_eq!(chat.queue.as_ref().unwrap().prepared.is_some(), prepared);
+            assert!(chat.image_wait.is_none() && chat.error.is_none() && chat.writes.is_empty());
+            assert_eq!(chat.editor.text, "caption");
+        }
+
+        f.chat().picture_lease_busy = false;
+        f.pass(QUIET);
+        assert_eq!(f.writes(), [b"\x1bv"]);
+        assert!(f.chat().queue.is_none());
+        assert_eq!(f.chat().handoff_tasks.len(), usize::from(prepared));
+    }
+}
+
+#[test]
+fn a_requeued_picture_override_uses_the_override_gate_not_the_draft_gate() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    f.chat().editor.set("caption".into());
+    f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+    let (ready, task) = clipboard::worker::Task::controlled();
+    f.chat().handoff_tasks.push_back(task);
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.chat().image_wait.is_some() && f.writes().is_empty());
+
+    f.tab().term = Term::empty((100, 40));
+    f.tab().term.feed(b"\x1b[?2004h");
+    assert_eq!(blocked(f.tab(), now, Intent::Override), None);
+    assert!(!clean_prompt(&f.tab().term.screen));
+    assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    assert_eq!(f.chat().queue.as_ref().unwrap().intent, Intent::Override);
+    assert!(f.writes().is_empty());
+
+    f.show(PLAIN_IDLE);
+    assert_eq!(blocked(f.tab(), now, Intent::Draft), Some(CHECK));
+    assert_eq!(blocked(f.tab(), now, Intent::Override), None);
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    assert_eq!(f.writes(), [b"\x1bv"]);
+    assert!(f.chat().queue.is_none());
+}
+
 /// What `PLAIN_WORKING_TYPED` shows on the input while a turn runs.
 pub(in crate::view::chat) const TYPED_WHILE_BUSY: &str = "hello while busy";
 

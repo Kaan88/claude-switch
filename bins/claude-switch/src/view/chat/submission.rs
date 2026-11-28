@@ -1,4 +1,4 @@
-//! The only composer PTY writes. A clipboard send has a separate, fail-closed second step.
+//! The only composer PTY writes. Pictures are staged one at a time, with a screen check between keys.
 pub(super) mod mode;
 mod report;
 pub(in crate::view) mod screen;
@@ -12,7 +12,7 @@ use super::{Chat, ChatPhase, Chip, Drawer, Gate, Reason, clipboard};
 use crate::{state::AppState, tabs::Tab};
 pub(super) use report::CliReport;
 use report::local_reports;
-use screen::{clean_prompt, idle_slash_prompt, is_image_marker, prompt};
+use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
 pub(super) use stages::CommandResult;
 pub(super) use stages::Staging;
 use stages::{
@@ -23,6 +23,8 @@ use stages::{
 /// Claude Code reads the clipboard's picture through a helper process on Windows, which can take
 /// seconds; the wait ends at once when anything else changes.
 pub(super) const IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
+const PREPARE_TIMED_OUT: &str = "Chat timed out preparing a pasted picture. Draft kept.";
 pub(super) const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a slash command waits for the CLI's prompt to go quiet before it is refused.
 const COMMAND_WAIT: Duration = Duration::from_secs(3);
@@ -32,7 +34,7 @@ const TAKEBACK_KEYS: u8 = 40;
 const CLEAR_LINE: &[u8] = b"\x15";
 const TAKEN_BACK: &str = "Stopped before Claude answered. Your message is back in the box.";
 const TAKEN_BACK_PICTURE: &str =
-    "Stopped before Claude answered. Your message is back in the box; paste its picture again.";
+    "Stopped before Claude answered. Your message is back in the box; paste any pictures again.";
 const TAKEBACK_FAILED: &str =
     "Claude Code put your last message back on its input and Chat could not clear it. Clear it in the terminal.";
 const TAKEBACK_HELD: &str = "Claude Code put your last message back on its input. Chat left it there, as the message \
@@ -51,9 +53,8 @@ pub(super) const MENU_OPEN: &str = "Close the CLI menu in the terminal before se
 pub(super) const ANSWER_LIKE: &str =
     "A message this short could answer a prompt of the running call: it waits for the call to end.";
 pub(super) const BAD_TEXT: &str = "The draft has unsupported control characters.";
-pub(super) const CHANGED_CLIPBOARD: &str = "The clipboard changed. Paste the picture into Chat again.";
-const IMAGE_TIMEOUT_NOTICE: &str = "No image marker yet. The CLI may hold a picture; check the terminal. Draft kept.";
-const IMAGE_INTERRUPTED: &str = "Image send interrupted. The CLI may hold a picture; check the terminal.";
+const IMAGE_TIMEOUT_NOTICE: &str = "No image marker yet. The CLI may hold pictures; check the terminal. Draft kept.";
+const IMAGE_INTERRUPTED: &str = "Image send interrupted. The CLI may hold pictures; check the terminal. Draft kept.";
 /// After Enter, how long a command Chat typed on its own may stay on the input before Chat takes
 /// Enter for lost; and how long Chat follows it in all (the input may be under a prompt).
 const ENTER_CONFIRM: Duration = Duration::from_secs(3);
@@ -99,9 +100,9 @@ pub(super) struct Queue {
     /// Queued while a new chat's transcript was still to come: the reader starting on it is not
     /// another session.
     awaiting: bool,
-    /// Send now was asked for while the CLI's input did not read empty: the draft goes into the
-    /// running turn by itself once it does, instead of waiting for the turn's end.
-    now: bool,
+    /// Keep the requested gate when waiting for a clean input or for the clipboard permit.
+    intent: Intent,
+    prepared: Option<clipboard::QueuedPicture>,
 }
 
 struct Stop {
@@ -113,7 +114,7 @@ struct Stop {
 impl Queue {
     /// Send now was asked for and waits for an input that reads empty.
     pub(super) fn sends_now(&self) -> bool {
-        self.now
+        self.intent == Intent::Now
     }
 
     fn completed(&self, info: &ChatInfo) -> bool {
@@ -136,10 +137,39 @@ impl Queue {
 pub(super) struct ImageWait {
     due: Instant,
     stamp: Stamp,
-    seq: u32,
+    clipboard: Option<clipboard::Lease>,
+    markers: Vec<u32>,
     bytes: Vec<u8>,
     demo_text: String,
     into_turn: bool,
+    step: ImageStep,
+}
+
+type Handoff = clipboard::worker::Task<clipboard::PreparedPicture>;
+type Initial = (Intent, bool); // Original send gate and explicit permission to lose unsaved formats.
+
+enum ImageStep {
+    Prepare { task: Handoff, initial: Option<Initial> },
+    Marker { next: Option<Handoff> },
+}
+
+impl ImageWait {
+    fn preparing(&self) -> bool {
+        matches!(self.step, ImageStep::Prepare { .. })
+    }
+
+    fn already_wrote(&self) -> bool {
+        !matches!(self.step, ImageStep::Prepare { initial: Some(_), .. })
+    }
+}
+
+pub(super) struct ClipboardOffer {
+    intent: Intent,
+    stamp: Stamp,
+}
+
+fn marker_text(ids: &[u32]) -> String {
+    ids.iter().map(|id| format!("[Image #{id}]")).collect::<Vec<_>>().join(" ")
 }
 
 fn busy_title(title: &str) -> bool {
@@ -154,7 +184,14 @@ impl Chat {
     /// A draft queued behind the running turn, as Queue makes it.
     #[cfg(test)]
     pub(super) fn queue_draft(&mut self, generation: u64) {
-        self.queue = Some(Queue { generation, latest: None, stop: None, awaiting: false, now: false });
+        self.queue = Some(Queue {
+            generation,
+            latest: None,
+            stop: None,
+            awaiting: false,
+            intent: Intent::Draft,
+            prepared: None,
+        });
     }
 
     pub(super) fn interrupt_submission(&mut self) {
@@ -165,6 +202,7 @@ impl Chat {
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
+        self.clear_clipboard_offer();
         // Whatever the CLI's input holds now may be the user's own.
         (self.staging.takeback, self.staging.command) = (None, None);
         // A command Chat typed on its own is no longer followed (and never cleared): the input
@@ -180,18 +218,22 @@ impl Chat {
         self.staging.sent.clear();
         self.staging.stopped = false;
         if let Some(wait) = self.image_wait.take() {
-            self.staging.recovery = Some(Recovery::Picture(Stamp { epoch: self.output_epoch, ..wait.stamp }));
-            self.error = Some(IMAGE_INTERRUPTED);
+            if wait.already_wrote() {
+                self.staging.recovery = Some(Recovery::Picture(Stamp { epoch: self.output_epoch, ..wait.stamp }));
+                self.error = Some(IMAGE_INTERRUPTED);
+            } else {
+                self.error = Some("Picture send cancelled before it reached Claude Code. Draft kept.");
+            }
         } else if let Some(wait) = self.staging.echo.take() {
             self.staging.recovery = Some(Recovery::Command(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(COMMAND_INTERRUPTED);
         } else if let Some(wait) = self.staging.lines.take() {
             self.staging.recovery =
-                Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..wait.stamp }, wait.picture));
+                Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..wait.stamp }, !wait.images.is_empty()));
             self.error = Some(LINES_INTERRUPTED);
         } else if let Some(retry) = self.staging.retry.take() {
             self.staging.recovery =
-                Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..retry.stamp }, retry.picture));
+                Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..retry.stamp }, !retry.images.is_empty()));
             self.error = self.recovery_notice();
         } else if self.queue.take().is_some() {
             self.error = Some("Queue cancelled by terminal input or layout change. Draft kept.");
@@ -211,16 +253,16 @@ impl Chat {
         }
     }
 
-    pub(super) fn clipboard_sequence(&self) -> Option<u32> {
-        self.chips.iter().find_map(|c| match c {
-            Chip::Clipboard(p) => Some(p.seq),
-            Chip::Path(_) => None,
-        })
-    }
-
     fn refused(&mut self, error: &'static str, retry: Option<Intent>) {
         self.error = Some(error);
         self.retry = retry;
+    }
+
+    pub(super) fn clear_clipboard_offer(&mut self) {
+        self.clipboard_offer = None;
+        if self.error == Some(clipboard::UNSAVED) {
+            self.error = None;
+        }
     }
 
     fn submitted(&mut self) {
@@ -234,6 +276,29 @@ impl Chat {
         self.chips.clear();
         self.chip_page = 0;
         self.recall.end();
+    }
+
+    fn handoff_task(&mut self, index: usize) -> Result<Option<Handoff>, &'static str> {
+        let Some(picture) = self.chips.iter().filter_map(Chip::picture).nth(index) else { return Ok(None) };
+        #[cfg(test)]
+        if let Some(task) = self.handoff_tasks.pop_front() {
+            return Ok(Some(task));
+        }
+        if self.demo || self.scripted() {
+            return Ok(None);
+        }
+        clipboard::prepare(picture, self.clipboard_wake.clone()).map(Some)
+    }
+
+    fn picture_lease(&self) -> Result<Option<clipboard::Lease>, clipboard::StartError> {
+        #[cfg(test)]
+        if self.picture_lease_busy {
+            return Err(clipboard::StartError::Busy);
+        }
+        if self.demo || self.scripted() {
+            return Ok(None);
+        }
+        clipboard::Lease::start(self.clipboard_restore.clone(), self.clipboard_wake.clone()).map(Some)
     }
 }
 
@@ -341,6 +406,39 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
     }
 }
 
+/// A running turn, a prompt still being drawn, and text already on the CLI's input can
+/// clear without another click. Never clear someone else's terminal input to release a send.
+fn draft_waits(intent: Intent, error: Option<&'static str>) -> bool {
+    intent == Intent::Draft
+        && matches!(error, Some(e) if e == CHECK || e == NO_TRANSCRIPT || e == INPUT_HAS_TEXT
+            || e == Reason::Slash.label() || e == OWNED_PENDING || e == super::question::agent_send::SHOWS_AGENT
+            || e == super::question::agent_send::LIST_HAS_KEYS)
+}
+
+fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clipboard::QueuedPicture>) {
+    let pane = tab.pane.as_mut().unwrap();
+    let chat = &mut pane.chat;
+    // A just-started call may still ask for permission. If it settles into a running call,
+    // use Send now's checks rather than holding the draft until the whole turn ends.
+    let young_call = intent == Intent::Draft
+        && chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
+        && pane.model.chat.pending.is_some()
+        && !chat.call_running(&tab.term, now)
+        && !chat.shell_mode
+        && clean_prompt(&tab.term.screen);
+    let previous = chat.queue.take().and_then(|queue| queue.prepared);
+    chat.queue = Some(Queue {
+        generation: pane.model.chat.generation,
+        latest: pane.model.chat.latest.map(|x| x.0),
+        stop: None,
+        awaiting: chat.awaiting_transcript,
+        intent: if young_call { Intent::Now } else { intent },
+        prepared: prepared.or(previous),
+    });
+    chat.error = None;
+    chat.retry = None;
+}
+
 impl AppState {
     pub(super) fn chat_send(tab: &mut Tab, now: Instant, force: bool) {
         // Over a subagent's conversation the box sends to that agent.
@@ -370,10 +468,29 @@ impl AppState {
             // No readable prompt and no turn: the explicit override.
             Intent::Override
         };
-        Self::send_with_intent(tab, now, intent);
+        Self::send_with_intent(tab, now, intent, false, None);
     }
 
-    fn send_with_intent(tab: &mut Tab, now: Instant, intent: Intent) {
+    pub(super) fn send_without_clipboard_backup(tab: &mut Tab, now: Instant) {
+        let pane = tab.pane.as_mut().unwrap();
+        let chat = &mut pane.chat;
+        if chat.locked() || chat.error != Some(clipboard::UNSAVED) || pane.model.agent.is_some() {
+            return;
+        }
+        let Some(offer) = chat.clipboard_offer.take() else { return };
+        chat.clear_clipboard_offer();
+        if offer.stamp.matches(tab) {
+            Self::send_with_intent(tab, now, offer.intent, true, None);
+        }
+    }
+
+    fn send_with_intent(
+        tab: &mut Tab,
+        now: Instant,
+        intent: Intent,
+        allow_clipboard_loss: bool,
+        released: Option<Queue>,
+    ) {
         clear_recovery(tab, now);
         let error = blocked(tab, now, intent);
         let drafted =
@@ -388,24 +505,17 @@ impl AppState {
             let pane = tab.pane.as_ref().unwrap();
             pane.chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
         };
-        // Held only because the running turn's call has just started (a permission prompt may
-        // still be drawn for it): it goes into the turn by itself, under Send now's checks, once
-        // the call counts as running, instead of waiting for the turn's end.
-        let young_call = intent == Intent::Draft && {
-            let pane = tab.pane.as_ref().unwrap();
-            let chat = &pane.chat;
-            chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
-                && pane.model.chat.pending.is_some()
-                && !chat.call_running(&tab.term, now)
-                && !chat.shell_mode
-                && clean_prompt(&tab.term.screen)
-        };
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
         if chat.waiting().is_some() || chat.enter_only() || chat.queue.is_some() && intent == Intent::Draft {
             return;
         }
+        chat.clear_clipboard_offer();
         if chat.editor.text.trim().is_empty() && chat.chips.is_empty() {
+            return;
+        }
+        if chat.chips.contains(&Chip::PictureFailed) {
+            chat.refused("Remove or repaste the picture Chat couldn’t prepare.", None);
             return;
         }
         chat.recall.end();
@@ -434,26 +544,13 @@ impl AppState {
             chat.refused(BAD_TEXT, None);
             return;
         };
-        // Whatever passes by itself is waited for, not refused: a running turn, a prompt the CLI
-        // is still drawing, a command's output, a new chat's transcript. The draft is held and
-        // goes out once the CLI's input is ready. So does one the CLI's input still holds text
-        // for: never cleared by Chat, it goes once that text was sent or cleared in the terminal.
-        let waits = matches!(error, Some(e) if e == CHECK || e == NO_TRANSCRIPT || e == INPUT_HAS_TEXT
-            || e == Reason::Slash.label() || e == OWNED_PENDING || e == super::question::agent_send::SHOWS_AGENT
-            || e == super::question::agent_send::LIST_HAS_KEYS);
         // A picture needs the visibly empty input for its marker, whoever asked for the send.
-        let picture_waits =
-            chat.clipboard_sequence().is_some() && error.is_none() && !chat.demo && !clean_prompt(&tab.term.screen);
-        if intent == Intent::Draft && waits || picture_waits {
-            chat.queue = Some(Queue {
-                generation: pane.model.chat.generation,
-                latest: pane.model.chat.latest.map(|x| x.0),
-                stop: None,
-                awaiting: chat.awaiting_transcript,
-                now: young_call,
-            });
-            chat.error = None;
-            chat.retry = None;
+        let has_pictures = chat.chips.iter().any(|chip| chip.picture_bytes().is_some());
+        let picture_waits = has_pictures
+            && error.is_none()
+            && (chat.pictures_loading() || !chat.demo && !clean_prompt(&tab.term.screen));
+        if draft_waits(intent, error) || picture_waits {
+            queue_send(tab, now, intent, released.and_then(|queue| queue.prepared));
             return;
         }
         // Send now while the input does not read empty: it may be mid-redraw, or hold what was
@@ -462,7 +559,7 @@ impl AppState {
             && error == Some(NOT_EMPTY)
             && let Some(queue) = chat.queue.as_mut()
         {
-            queue.now = true;
+            queue.intent = Intent::Now;
             chat.error = None;
             chat.retry = None;
             return;
@@ -472,27 +569,57 @@ impl AppState {
             return;
         }
         let demo_text: String = chat.editor.text.chars().take(400).collect();
-        if let Some(seq) = chat.clipboard_sequence() {
-            if !chat.demo && clipboard::sequence() != Some(seq) {
-                chat.queue = None;
-                chat.refused(CHANGED_CLIPBOARD, None);
+        if has_pictures {
+            let clipboard = match chat.picture_lease() {
+                Ok(clipboard) => clipboard,
+                Err(clipboard::StartError::Busy) => {
+                    // A restored queue keeps its prepared block, original intent, and stop
+                    // stamp. No clipboard was changed; retry on a later Chat tick.
+                    if let Some(queue) = released {
+                        chat.queue = Some(queue);
+                    } else if let Some(queue) = chat.queue.as_mut() {
+                        queue.intent = intent;
+                        chat.error = None;
+                        chat.retry = None;
+                    } else {
+                        queue_send(tab, now, intent, None);
+                    }
+                    return;
+                }
+                Err(clipboard::StartError::Other(error)) => {
+                    chat.queue = None;
+                    return chat.refused(error, None);
+                }
+            };
+            let prepared = released.or_else(|| chat.queue.take()).and_then(|queue| queue.prepared);
+            let mut wait = ImageWait {
+                due: now + IMAGE_TIMEOUT,
+                stamp,
+                clipboard,
+                markers: Vec::new(),
+                bytes,
+                demo_text,
+                into_turn,
+                step: ImageStep::Marker { next: None },
+            };
+            let initial = Some((intent, allow_clipboard_loss));
+            if let Some(prepared) = prepared {
+                stage_picture(tab, now, wait, Some(prepared.picture), initial);
                 return;
             }
-            // The guard is armed before the first write but no Enter is present in that write.
-            let wait = ImageWait { due: now + IMAGE_TIMEOUT, stamp, seq, bytes, demo_text, into_turn };
-            chat.queue = None;
-            chat.error = None;
-            chat.retry = None;
-            chat.image_wait = Some(wait);
-            if let Err(error) = write(tab, IMAGE_KEY, "") {
-                let chat = &mut tab.pane.as_mut().unwrap().chat;
-                chat.image_wait = None;
-                chat.staging.recovery = Some(Recovery::Picture(stamp));
-                chat.refused(error, None);
+            match chat.handoff_task(0) {
+                Ok(Some(task)) => {
+                    wait.step = ImageStep::Prepare { task, initial };
+                    wait.due = now + PREPARE_TIMEOUT;
+                    chat.image_wait = Some(wait);
+                    chat.error = None;
+                    chat.retry = None;
+                }
+                Ok(None) => stage_picture(tab, now, wait, None, initial),
+                Err(error) => chat.refused(error, None),
             }
-            tab.pane.as_mut().unwrap().note_composer_input_into_turn(into_turn);
         } else {
-            finish(tab, now, &bytes, Completion::Message(demo_text), None, into_turn);
+            finish(tab, now, &bytes, Completion::Message(demo_text), Vec::new(), into_turn);
         }
     }
 
@@ -537,37 +664,11 @@ impl AppState {
     pub(super) fn advance_submission(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         let changed =
             super::question::advance(tab, now, may_write) | mode::advance(tab, now) | clear_recovery(tab, now);
+        if advance_image(tab, now, may_write) {
+            return true;
+        }
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
-        if let Some(wait) = &chat.image_wait {
-            let veto = !can_confirm(tab, now, wait.stamp, wait.into_turn)
-                || !chat.demo && clipboard::sequence() != Some(wait.seq);
-            let result = if veto {
-                Some(Err(IMAGE_INTERRUPTED))
-            } else if now >= wait.due {
-                Some(Err(IMAGE_TIMEOUT_NOTICE))
-            } else if may_write && chat.output_epoch != wait.stamp.epoch {
-                prompt(&tab.term.screen).filter(|row| is_image_marker(row)).map(Ok)
-            } else {
-                None
-            };
-            if let Some(result) = result {
-                let chat = &mut tab.pane.as_mut().unwrap().chat;
-                let wait = chat.image_wait.take().unwrap();
-                match result {
-                    Err(error) => {
-                        chat.staging.recovery =
-                            Some(Recovery::Picture(Stamp { epoch: chat.output_epoch, ..wait.stamp }));
-                        chat.refused(error, None);
-                    }
-                    Ok(marker) => {
-                        let text = if wait.demo_text.is_empty() { "[Picture]".into() } else { wait.demo_text };
-                        finish(tab, now, &wait.bytes, Completion::Message(text), Some(marker), wait.into_turn);
-                    }
-                }
-                return true;
-            }
-        }
         if let Some(wait) = &chat.staging.lines {
             let result = if !can_confirm(tab, now, wait.stamp, wait.into_turn) {
                 Some(Err(LINES_INTERRUPTED))
@@ -578,7 +679,7 @@ impl AppState {
                 && if wait.shell {
                     super::shell::shows(&tab.term.screen, &wait.expected)
                 } else {
-                    shows_sent(tab, &wait.expected, wait.into_turn)
+                    shows_sent(tab, &wait.expected, &wait.images, wait.into_turn)
                 }
             {
                 Some(Ok(()))
@@ -591,7 +692,7 @@ impl AppState {
                 match result {
                     Err(error) => {
                         let stamp = Stamp { epoch: chat.output_epoch, ..wait.stamp };
-                        chat.staging.recovery = Some(Recovery::Manual(stamp, wait.picture));
+                        chat.staging.recovery = Some(Recovery::Manual(stamp, !wait.images.is_empty()));
                         chat.refused(error, None);
                     }
                     Ok(()) => submit_enter(
@@ -600,7 +701,7 @@ impl AppState {
                             stamp: wait.stamp,
                             expected: wait.expected,
                             completion: Completion::Message(wait.text),
-                            picture: wait.picture,
+                            images: wait.images,
                             into_turn: wait.into_turn,
                         },
                     ),
@@ -659,7 +760,7 @@ impl AppState {
                                 stamp: wait.stamp,
                                 expected: wait.line.clone(),
                                 completion: Completion::Command { line: wait.line, from_editor },
-                                picture: false,
+                                images: Vec::new(),
                                 into_turn: false,
                             },
                         );
@@ -724,28 +825,25 @@ impl AppState {
                 chat.refused("The session changed or ended. The queue was cancelled; draft kept.", None);
                 return true;
             }
-            let intent = if queue.interrupted(tab, now) {
-                Intent::Interrupted
-            } else if queue.now {
-                Intent::Now
-            } else {
-                Intent::Draft
-            };
+            let intent = if queue.interrupted(tab, now) { Intent::Interrupted } else { queue.intent };
             // The screen's idle input releases it as a newer completion does: the transcript may
             // never show one (an interrupted turn, a command, a resumed session).
             let idle = chat.screen_idle(&tab.term, now);
             // Never past keys of a card, a mode change or Ctrl+B still on their way: the draft
             // stays queued until they have gone (the send itself would refuse and drop the queue).
             if may_write
+                && !chat.pictures_loading()
                 && chat.waiting().is_none()
                 && !chat.enter_only()
-                && (matches!(intent, Intent::Interrupted | Intent::Now) || idle || queue.completed(&pane.model.chat))
+                && (matches!(intent, Intent::Interrupted | Intent::Now | Intent::Override)
+                    || idle
+                    || queue.completed(&pane.model.chat))
                 && blocked(tab, now, intent).is_none()
                 && (chat.demo || clean_prompt(&tab.term.screen))
             {
-                tab.pane.as_mut().unwrap().chat.queue = None;
-                Self::send_with_intent(tab, now, intent);
-                return true;
+                let released = tab.pane.as_mut().unwrap().chat.queue.take();
+                Self::send_with_intent(tab, now, intent, false, released);
+                return changed || tab.pane.as_ref().unwrap().chat.queue.is_none();
             }
         }
         if chat.staging.retry.as_ref().is_some_and(|retry| !retry.stamp.matches(tab)) {
@@ -824,7 +922,9 @@ impl AppState {
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
         let chat = &tab.pane.as_ref().unwrap().chat;
         let Some(retry) = &chat.staging.retry else { return };
-        if !can_confirm(tab, now, retry.stamp, retry.into_turn) || !shown_exactly(tab, &retry.expected) {
+        if !can_confirm(tab, now, retry.stamp, retry.into_turn)
+            || !shows_sent(tab, &retry.expected, &retry.images, false)
+        {
             tab.pane.as_mut().unwrap().chat.refused(ENTER_WAIT, None);
             return;
         }
@@ -853,7 +953,13 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         if !settled {
             return false;
         }
-        let Some(index) = chat.staging.sent.iter().position(|sent| shown_exactly(tab, &sent.expected)) else {
+        let Some(index) = chat.staging.sent.iter().position(|sent| {
+            if sent.images.is_empty() {
+                shown_exactly(tab, &sent.expected)
+            } else {
+                screen::shows_picture_input(screen, &sent.images, &sent.expected, sent.expected.contains('\n'))
+            }
+        }) else {
             // Something else rests on the input after a stop: the next send would wait for it
             // without a word.
             if !chat.staging.stopped {
@@ -1080,7 +1186,7 @@ fn give_back(chat: &mut Chat, unsure: bool) {
         false => format!("{}\n\n{}", sent.text, chat.editor.text),
     };
     chat.editor.set(text);
-    chat.error = Some(match (unsure, sent.picture) {
+    chat.error = Some(match (unsure, !sent.images.is_empty()) {
         (true, _) => TAKEBACK_UNSURE,
         (false, true) => TAKEN_BACK_PICTURE,
         (false, false) => TAKEN_BACK,
@@ -1155,7 +1261,7 @@ pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
         .iter()
         .filter_map(|chip| match chip {
             Chip::Path(path) => Some(path.clone()),
-            Chip::Clipboard(_) => None,
+            _ => None,
         })
         .collect();
     let paths = super::super::attach::paths(&paths);
@@ -1164,16 +1270,181 @@ pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
         payload.push(' ');
     }
     payload.push_str(&text);
-    if payload.is_empty() && !chips.iter().any(|chip| matches!(chip, Chip::Clipboard(_))) {
+    if payload.is_empty() && !chips.iter().any(|chip| chip.picture_bytes().is_some()) {
         return None;
     }
     Some(if payload.is_empty() { Vec::new() } else { mdshared_term::input::encode_paste(&payload, true) })
 }
 
-fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, marker: Option<String>, into_turn: bool) {
+fn advance_image(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
+    enum Advance {
+        Failed(&'static str),
+        Ready(Result<clipboard::PreparedPicture, &'static str>, Option<Initial>),
+        Marker(u32),
+    }
+
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    let Some(wait) = &chat.image_wait else { return false };
+    let screen = &tab.term.screen;
+    let wrote = wait.already_wrote();
+    let veto = !wait.stamp.matches(tab)
+        || wrote
+            && (!can_confirm(tab, now, wait.stamp, wait.into_turn)
+                || wait.clipboard.as_ref().is_some_and(|clipboard| !clipboard.unchanged()));
+    let step = if veto {
+        Some(Advance::Failed(if wrote {
+            IMAGE_INTERRUPTED
+        } else {
+            "Picture send interrupted before Alt+V. Draft kept."
+        }))
+    } else if now >= wait.due {
+        Some(Advance::Failed(if wait.preparing() { PREPARE_TIMED_OUT } else { IMAGE_TIMEOUT_NOTICE }))
+    } else if !may_write {
+        None
+    } else {
+        match &wait.step {
+            ImageStep::Prepare { task, initial } => task.take().map(|result| Advance::Ready(result, *initial)),
+            ImageStep::Marker { .. } if chat.output_epoch != wait.stamp.epoch => {
+                new_image_marker(screen, &wait.markers).map(Advance::Marker)
+            }
+            ImageStep::Marker { .. } => None,
+        }
+    };
+    let Some(step) = step else { return false };
+    let mut wait = tab.pane.as_mut().unwrap().chat.image_wait.take().unwrap();
+    match step {
+        Advance::Failed(error) | Advance::Ready(Err(error), _) => {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            fail_image(chat, &wait, wrote, error);
+        }
+        Advance::Ready(Ok(picture), Some(initial)) => {
+            let (intent, _) = initial;
+            let error = blocked(tab, now, intent);
+            let picture_waits =
+                error.is_none() && !tab.pane.as_ref().unwrap().chat.demo && !clean_prompt(&tab.term.screen);
+            if draft_waits(intent, error) || picture_waits || intent == Intent::Now && error == Some(NOT_EMPTY) {
+                // Nothing was written. Release the clipboard permit and keep the first prepared
+                // picture if there is room. Like any queued send, it needs fresh clipboard consent.
+                drop(wait);
+                queue_send(tab, now, intent, clipboard::QueuedPicture::keep(picture));
+            } else if let Some(error) = error {
+                tab.pane.as_mut().unwrap().chat.refused(error, Some(intent));
+            } else if can_confirm(tab, now, wait.stamp, wait.into_turn) {
+                stage_picture(tab, now, wait, Some(picture), Some(initial));
+            } else {
+                tab.pane.as_mut().unwrap().chat.refused("Picture send interrupted before Alt+V. Draft kept.", None);
+            }
+        }
+        Advance::Ready(Ok(picture), None) => {
+            // After Alt+V, only the exact confirmed attachment prefix is safe to continue.
+            let error = (!screen::shows_image_markers(&tab.term.screen, &wait.markers)).then_some(IMAGE_INTERRUPTED);
+            if let Some(error) = error {
+                fail_image(&mut tab.pane.as_mut().unwrap().chat, &wait, true, error);
+            } else {
+                stage_picture(tab, now, wait, Some(picture), None);
+            }
+        }
+        Advance::Marker(marker) => {
+            wait.markers.push(marker);
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            if chat.chips.iter().filter_map(Chip::picture).nth(wait.markers.len()).is_none() {
+                drop(wait.clipboard.take());
+                let text = if wait.demo_text.is_empty() { "[Picture]".into() } else { wait.demo_text };
+                finish(tab, now, &wait.bytes, Completion::Message(text), wait.markers, wait.into_turn);
+            } else if let ImageStep::Marker { next: Some(task) } = wait.step {
+                match task.take() {
+                    Some(Ok(picture)) => {
+                        // This very reading confirmed the full prefix; no stale snapshot is used.
+                        wait.step = ImageStep::Marker { next: None };
+                        stage_picture(tab, now, wait, Some(picture), None);
+                    }
+                    Some(Err(error)) => {
+                        wait.step = ImageStep::Marker { next: None };
+                        fail_image(chat, &wait, true, error);
+                    }
+                    None => {
+                        wait.step = ImageStep::Prepare { task, initial: None };
+                        wait.due = now + PREPARE_TIMEOUT;
+                        chat.image_wait = Some(wait);
+                    }
+                }
+            } else {
+                // Demo and scripted tests without workers supply their own marker echoes.
+                stage_picture(tab, now, wait, None, None);
+            }
+        }
+    }
+    true
+}
+
+fn fail_image(chat: &mut Chat, wait: &ImageWait, wrote: bool, error: &'static str) {
+    if wrote {
+        chat.staging.recovery = Some(Recovery::Picture(Stamp { epoch: chat.output_epoch, ..wait.stamp }));
+    }
+    chat.refused(error, None);
+}
+
+fn stage_picture(
+    tab: &mut Tab,
+    now: Instant,
+    mut wait: ImageWait,
+    prepared: Option<clipboard::PreparedPicture>,
+    initial: Option<Initial>,
+) {
+    let pane = tab.pane.as_mut().unwrap();
+    let chat = &mut pane.chat;
+    let allow_loss = initial.is_some_and(|(_, allowed)| allowed);
+    let showing = if let Some(clipboard) = &mut wait.clipboard {
+        clipboard
+            .show(prepared.expect("native clipboard uses the handoff worker"), allow_loss)
+            .and_then(|()| clipboard.unchanged().then_some(()).ok_or(clipboard::ShowError::Other(IMAGE_INTERRUPTED)))
+    } else {
+        #[cfg(test)]
+        if chat.fail_clipboard_backup && initial.is_some() && !allow_loss {
+            return offer_clipboard_loss(chat, wait.stamp, initial);
+        }
+        Ok(())
+    };
+    match showing {
+        Ok(()) => {}
+        Err(clipboard::ShowError::Unsaved) => {
+            return offer_clipboard_loss(chat, wait.stamp, initial);
+        }
+        Err(clipboard::ShowError::Other(error)) => {
+            return fail_image(chat, &wait, !wait.markers.is_empty(), error);
+        }
+    }
+    // Only one picture is prepared ahead. Start its decode before giving Claude Code this key.
+    let next = match chat.handoff_task(wait.markers.len() + 1) {
+        Ok(next) => next,
+        Err(error) => return fail_image(chat, &wait, !wait.markers.is_empty(), error),
+    };
+    wait.step = ImageStep::Marker { next };
+    wait.stamp.epoch = chat.output_epoch;
+    wait.due = if wait.clipboard.is_some() { Instant::now() } else { now } + IMAGE_TIMEOUT;
+    let (stamp, into_turn) = (wait.stamp, wait.into_turn);
+    chat.error = None;
+    chat.retry = None;
+    chat.image_wait = Some(wait);
+    if let Err(error) = write(tab, IMAGE_KEY, "") {
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        chat.image_wait = None;
+        chat.staging.recovery = Some(Recovery::Picture(stamp));
+        chat.refused(error, None);
+    }
+    tab.pane.as_mut().unwrap().note_composer_input_into_turn(into_turn);
+}
+
+fn offer_clipboard_loss(chat: &mut Chat, stamp: Stamp, initial: Option<Initial>) {
+    let (intent, _) = initial.expect("only the first picture can need a backup");
+    chat.clipboard_offer = Some(ClipboardOffer { intent, stamp });
+    chat.refused(clipboard::UNSAVED, None);
+}
+
+fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, images: Vec<u32>, into_turn: bool) {
     let stamp = Stamp::at(tab);
-    let picture = marker.is_some();
-    let payload = std::str::from_utf8(paste)
+    let picture = !images.is_empty();
+    let expected = std::str::from_utf8(paste)
         .unwrap_or("")
         .strip_prefix("\x1b[200~")
         .and_then(|s| s.strip_suffix("\x1b[201~"))
@@ -1181,14 +1452,16 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, mar
         .trim()
         // The paste carries line breaks as CR, as a terminal pastes them.
         .replace('\r', "\n");
-    let expected = match marker {
-        Some(marker) if !payload.is_empty() => format!("{marker} {payload}"),
-        Some(marker) => marker,
-        None => payload,
+    let demo_echo;
+    let echo = if tab.pane.as_ref().unwrap().chat.demo && picture {
+        demo_echo = format!("{} {expected}", marker_text(&images));
+        &demo_echo
+    } else {
+        &expected
     };
     tab.pane.as_mut().unwrap().note_composer_input_into_turn(into_turn);
     if !paste.is_empty()
-        && let Err(error) = write(tab, paste, "")
+        && let Err(error) = write(tab, paste, echo)
     {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.queue = None;
@@ -1202,15 +1475,16 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, mar
     // several lines (or the CLI's paste marker). The demo has no CLI to show it.
     let into_turn = into_turn && !chat.demo;
     let shell = chat.shell_mode && !chat.demo && matches!(completion, Completion::Message(_));
-    if expected.contains('\n') || into_turn && matches!(completion, Completion::Message(_)) || shell {
+    let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn);
+    if expected.contains('\n') || needs_echo || shell {
         let Completion::Message(text) = completion else { unreachable!("commands are one line") };
         chat.error = None;
         chat.retry = None;
         let due = now + ECHO_TIMEOUT;
-        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, picture, into_turn, shell });
+        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, images, into_turn, shell });
         return;
     }
-    submit_enter(tab, EnterOnly { stamp, expected, completion, picture, into_turn });
+    submit_enter(tab, EnterOnly { stamp, expected, completion, images, into_turn });
 }
 
 fn submit_enter(tab: &mut Tab, input: EnterOnly) {
@@ -1238,17 +1512,17 @@ fn submit_enter(tab: &mut Tab, input: EnterOnly) {
     match input.completion {
         Completion::Message(_) => {
             chat.first_sent |= chat.awaiting_transcript;
-            let (expected, text, picture) = (input.expected, chat.editor.text.clone(), input.picture);
+            let (expected, text) = (input.expected, chat.editor.text.clone());
             if input.into_turn {
                 // Into a running turn Claude Code queues it: Chat shows it waiting until the
                 // transcript has it.
-                chat.note_queued(text.clone(), picture, generation, floor);
+                chat.note_queued(text.clone(), !input.images.is_empty(), generation, floor);
             }
             // One sent at an idle input starts a turn: those before it are done with.
             if !input.into_turn {
                 chat.staging.sent.clear();
             }
-            chat.staging.sent.push(Sent { expected, text, picture });
+            chat.staging.sent.push(Sent { expected, text, images: input.images });
             chat.staging.stopped = false;
             chat.submitted();
         }
@@ -1283,19 +1557,16 @@ pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), 
     }
     if chat.demo {
         if bytes == IMAGE_KEY {
-            tab.term.feed("\r\n❯ [Image #1]".as_bytes());
+            let mut ids = chat.image_wait.as_ref().unwrap().markers.clone();
+            ids.push(ids.last().copied().unwrap_or(0) + 1);
+            tab.term.feed(format!("\r\n❯ {}", marker_text(&ids)).as_bytes());
             chat.output_epoch = chat.output_epoch.wrapping_add(1);
         } else if bytes.starts_with(b"/") {
             tab.term.feed(format!("\r\n❯ {demo_text}").as_bytes());
             chat.output_epoch = chat.output_epoch.wrapping_add(1);
-        } else if let Some(text) = std::str::from_utf8(bytes)
-            .ok()
-            .and_then(|s| s.strip_prefix("\x1b[200~"))
-            .and_then(|s| s.strip_suffix("\x1b[201~"))
-            .filter(|s| s.contains('\r'))
-        {
+        } else if bytes.starts_with(b"\x1b[200~") && demo_text.contains('\n') {
             // The demo shows a pasted message of several lines as the CLI's input would.
-            tab.term.feed(format!("\r\n❯ {}", text.replace('\r', "\r\n  ")).as_bytes());
+            tab.term.feed(format!("\r\n❯ {}", demo_text.replace('\n', "\r\n  ")).as_bytes());
             chat.output_epoch = chat.output_epoch.wrapping_add(1);
         } else if !bytes.starts_with(b"\x1b[200~") {
             let demo_text: String = demo_text.chars().filter(|c| !c.is_control() || *c == '\n').collect();

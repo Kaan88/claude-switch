@@ -28,6 +28,8 @@ pub enum Control {
     Attach,
     Send,
     Override,
+    SendWithoutClipboardBackup,
+    DismissClipboardNotice,
     SendNow,
     PressEnter,
     CancelSend,
@@ -338,6 +340,46 @@ impl AppState {
         if listing || self.tabs.list.iter().any(Self::has_chat_work) {
             cx.wake_at(cx.now() + SUBMISSION_POLL);
         }
+    }
+
+    pub fn chat_clipboard_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now = Instant::now();
+        let (poll, report) = clipboard::restore_tick(now);
+        match poll {
+            clipboard::RestorePoll::Wait(at) => cx.wake_at(at),
+            clipboard::RestorePoll::Done { .. } => cx.request_redraw_all(),
+            clipboard::RestorePoll::Idle => {}
+        }
+        if let Some(report) = report {
+            self.report_clipboard_failure(&report, now);
+        }
+        for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
+            if pane.chat.collect_pictures() {
+                cx.request_redraw_all();
+            }
+        }
+    }
+
+    pub(super) fn report_clipboard_failure(&mut self, report: &clipboard::RestoreReport, now: Instant) {
+        let tab_exists = self
+            .tabs
+            .list
+            .iter()
+            .filter_map(|tab| tab.pane.as_ref())
+            .any(|pane| pane.chat.clipboard_restore.same_tab(report));
+        if !tab_exists {
+            self.toast(clipboard::RESTORE_FAILED.into(), now);
+        }
+    }
+
+    /// End an active Alt+V wait first, then give the clipboard its bounded restore window.
+    pub fn finish_chat_clipboard(&mut self) -> bool {
+        for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
+            if pane.chat.image_wait.is_some() {
+                pane.chat.interrupt_staging();
+            }
+        }
+        clipboard::shutdown()
     }
 
     /// A key over Chat is either for the editor or for the explicitly focused drawer.
@@ -673,7 +715,14 @@ impl AppState {
             }
             _ => {}
         }
-        if matches!(control, Control::Send | Control::Override | Control::SendNow | Control::PressEnter) {
+        if matches!(
+            control,
+            Control::Send
+                | Control::Override
+                | Control::SendNow
+                | Control::PressEnter
+                | Control::SendWithoutClipboardBackup
+        ) {
             self.end_chat_recall();
             // Don't let a pre-click tick submit the queue before processing an explicit Send now.
             // Stop returned above through `stop_conversation`, which wakes the terminals itself.
@@ -704,15 +753,7 @@ impl AppState {
                 chat.side_hidden = !chat.side_hidden;
             }
             Control::Remove(i) if i < chat.chips.len() && !chat.locked() => {
-                chat.recall.end();
-                let clipboard = matches!(chat.chips.remove(i), Chip::Clipboard(_));
-                chat.chip_page = chat.chip_page.min(chat.attachment_pages() - 1);
-                if clipboard && chat.error == Some(submission::CHANGED_CLIPBOARD) {
-                    chat.error = None;
-                }
-                if chat.chips.is_empty() && chat.error == Some(submission::REMOVE_ATTACHMENTS) {
-                    chat.error = None;
-                }
+                chat.remove_chip(i);
             }
             Control::MoreChips => chat.chip_page = (chat.chip_page + 1) % chat.attachment_pages(),
             Control::ShellMode => {
@@ -720,6 +761,8 @@ impl AppState {
             }
             Control::Attach if !chat.locked() => self.chat_attach_menu(),
             Control::CancelSend => chat.stop_waiting(),
+            Control::SendWithoutClipboardBackup => Self::send_without_clipboard_backup(tab, cx.now()),
+            Control::DismissClipboardNotice => chat.clipboard_restore.set_failed(false),
             Control::Send | Control::Override | Control::SendNow
                 if control == Control::Send
                     || (control == Control::SendNow && chat.queue.is_some())
@@ -781,6 +824,7 @@ impl AppState {
                 let chip = Chip::Path(path.clone());
                 if !chat.chips.contains(&chip) {
                     chat.recall.end();
+                    chat.clear_clipboard_offer();
                     chat.chips.push(chip);
                 }
             }
@@ -893,30 +937,81 @@ impl Chat {
     }
 
     pub(super) fn paste_clipboard(&mut self, picture_only: bool) {
-        self.paste_from(picture_only, platform::clipboard_text, clipboard::picture);
+        let wake = self.clipboard_wake.clone();
+        self.paste_from(picture_only, platform::clipboard_text, |room| {
+            clipboard::picture(room, wake).map(|picture| picture.map(Chip::Loading))
+        });
     }
 
     pub(super) fn paste_from(
         &mut self,
         picture_only: bool,
         text: impl FnOnce() -> Option<String>,
-        picture: impl FnOnce() -> Option<clipboard::Picture>,
+        picture: impl FnOnce(usize) -> Result<Option<Chip>, &'static str>,
     ) {
         if !picture_only && let Some(text) = text().filter(|s| !s.is_empty()) {
             self.recall.end();
             self.editor.paste(&text);
-        } else if let Some(picture) = picture() {
-            self.recall.end();
-            self.chips.retain(|c| !matches!(c, Chip::Clipboard(_)));
-            self.chips.push(Chip::Clipboard(picture));
-            if self.error == Some(submission::CHANGED_CLIPBOARD) {
-                self.error = None;
+        } else {
+            let room = clipboard::draft_room(self.chips.iter().filter_map(Chip::picture_bytes));
+            let result = room.and_then(|room| match picture(room)? {
+                Some(picture) => self.add_picture(picture, room),
+                None if picture_only => Err("The clipboard doesn’t contain an available picture."),
+                None => Ok(()),
+            });
+            if let Err(error) = result {
+                self.error = Some(error);
+                self.retry = None;
             }
-        } else if picture_only {
-            self.error = Some("The clipboard doesn’t contain an available picture.");
-            self.retry = None;
         }
         self.recall.cancel_load();
+    }
+
+    fn add_picture(&mut self, picture: Chip, room: usize) -> Result<(), &'static str> {
+        if picture.picture_bytes().unwrap() > room {
+            return Err(clipboard::DRAFT_SIZE);
+        }
+        self.recall.end();
+        self.clear_clipboard_offer();
+        self.chips.push(picture);
+        self.chip_page = self.attachment_pages() - 1;
+        self.error = None;
+        self.retry = None;
+        Ok(())
+    }
+
+    pub(super) fn collect_pictures(&mut self) -> bool {
+        let mut changed = false;
+        for chip in &mut self.chips {
+            let Chip::Loading(picture) = chip else { continue };
+            let Some(result) = picture.task.take() else { continue };
+            changed = true;
+            *chip = match result {
+                Ok(picture) => Chip::Clipboard(picture),
+                Err(error) => {
+                    self.error = Some(error);
+                    self.retry = None;
+                    // Never submit just the remaining pictures and caption.
+                    self.queue = None;
+                    Chip::PictureFailed
+                }
+            };
+        }
+        changed
+    }
+
+    pub(super) fn pictures_loading(&self) -> bool {
+        self.chips.iter().any(|chip| matches!(chip, Chip::Loading(_)))
+    }
+
+    pub(super) fn remove_chip(&mut self, i: usize) {
+        self.recall.end();
+        self.clear_clipboard_offer();
+        self.chips.remove(i);
+        self.chip_page = self.chip_page.min(self.attachment_pages() - 1);
+        if self.chips.is_empty() && self.error == Some(submission::REMOVE_ATTACHMENTS) {
+            self.error = None;
+        }
     }
 
     /// Ctrl+Z, or redo. The restored draft is the one to send, so prompt browsing ends.

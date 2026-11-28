@@ -183,6 +183,44 @@ impl ComposerEditor {
         self.inner.move_to(byte, select);
     }
 
+    /// Continues a list at the end of a hard line, not at a visual wrap or across a selection.
+    fn continue_list(&mut self) -> Option<()> {
+        if !self.selection().is_empty() || !matches!(self.text.as_bytes().get(self.caret), None | Some(b'\n')) {
+            return None;
+        }
+        let start = self.text[..self.caret].rfind('\n').map_or(0, |at| at + 1);
+        if in_fence(&self.text[..start]) {
+            return None;
+        }
+        let line = &self.text[start..self.caret];
+        let item = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - item.len();
+        let (marker, content) = item.split_once([' ', '\t'])?;
+        let next = match marker {
+            "-" | "*" => Some(marker.to_owned()),
+            _ => {
+                let digits = marker.strip_suffix('.')?;
+                if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let next = digits.parse::<u16>().ok()? + 1;
+                (next < 1000).then(|| format!("{next}."))
+            }
+        };
+        let before = self.snapshot();
+        if content.trim().is_empty() {
+            self.inner.move_to(start + indent, true);
+            self.inner.insert("");
+        } else {
+            let text = format!("\n{}{next} ", &line[..indent], next = next?);
+            self.inner.insert(&text);
+        }
+        self.row_hint = None;
+        self.metrics = None;
+        self.record(before, Kind::Other, "");
+        Some(())
+    }
+
     /// Returns whether the key edited text, not whether it moved the caret or invalidated layout.
     pub fn key(&mut self, k: &KeyName, mods: Mods, text: Option<&str>) -> bool {
         match k {
@@ -201,6 +239,7 @@ impl ComposerEditor {
                 self.row_hint = None;
                 self.inner.key(k, mods, None);
             }
+            KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt && self.continue_list().is_some() => return true,
             KeyName::Backspace | KeyName::Delete | KeyName::Enter => {
                 let before = self.snapshot();
                 self.row_hint = None;
@@ -430,6 +469,26 @@ fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f3
     rows
 }
 
+/// Only a matching fence of at least the opening length and with no info string closes a block.
+fn in_fence(before: &str) -> bool {
+    let mut open = None;
+    for line in before.lines() {
+        let line = line.trim_start_matches([' ', '\t']);
+        let Some(mark @ (b'`' | b'~')) = line.bytes().next() else { continue };
+        let count = line.bytes().take_while(|b| *b == mark).count();
+        if count < 3 {
+            continue;
+        }
+        let rest = &line[count..];
+        match open {
+            None if mark == b'~' || !rest.contains('`') => open = Some((mark, count)),
+            Some((kind, width)) if kind == mark && count >= width && rest.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
 /// Text as the editor keeps it: `\r\n` and a lone `\r` as `\n`, tabs kept, other control
 /// characters dropped.
 fn typed(text: &str) -> std::borrow::Cow<'_, str> {
@@ -443,6 +502,76 @@ fn typed(text: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_enter_continues_or_ends_lists_in_one_undo_step() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for (before, continued, ended) in [
+            ("1. yes", "1. yes\n2. ", "1. yes\n"),
+            ("intro\n  9. café", "intro\n  9. café\n  10. ", "intro\n  9. café\n  "),
+            (" \t- yes", " \t- yes\n \t- ", " \t- yes\n \t"),
+            ("* yes", "* yes\n* ", "* yes\n"),
+        ] {
+            let mut e = ComposerEditor::default();
+            e.insert(before);
+            assert!(e.key(&KeyName::Enter, shift, None));
+            assert_eq!(e.text, continued);
+            assert_eq!(e.caret, continued.len());
+            assert!(e.undo());
+            assert_eq!((e.text.as_str(), e.caret), (before, before.len()));
+            assert!(e.redo());
+            assert!(e.key(&KeyName::Enter, shift, None));
+            assert_eq!(e.text, ended);
+            assert!(e.undo());
+            assert_eq!(e.text, continued);
+        }
+    }
+
+    #[test]
+    fn shift_enter_keeps_normal_newlines_in_prose_and_when_editing_inside_a_line() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        let mut e = ComposerEditor::default();
+        e.insert("plain - text");
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "plain - text\n");
+        e.insert("1. yes");
+        e.move_to(e.caret - 3, false);
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "plain - text\n1. \nyes");
+        e.select_all();
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "\n");
+    }
+
+    #[test]
+    fn shift_enter_preserves_code_and_does_not_continue_years() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for text in [
+            "```yaml\n- name: x",
+            "```diff\n- old line",
+            "```\n- ",
+            "```\n1. ",
+            "  ````text\n```\n  * example",
+            "~~~\n``` \n9. example",
+            "```text\n``` not a closing fence\n- ",
+            "2024. was the year",
+            "999. last",
+        ] {
+            let mut e = ComposerEditor::default();
+            e.insert(text);
+            assert!(e.key(&KeyName::Enter, shift, None));
+            assert_eq!(e.text, format!("{text}\n"));
+        }
+        let mut e = ComposerEditor::default();
+        e.insert("````diff\n- old\n````\n123. new");
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert!(e.text.ends_with("123. new\n124. "));
+        // A closing fence below the caret does not affect the open fence above it.
+        e.set("```\n- \n```".into());
+        e.move_to("```\n- ".len(), false);
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "```\n- \n\n```");
+    }
 
     #[test]
     fn escape_and_other_control_characters_never_reach_the_text() {

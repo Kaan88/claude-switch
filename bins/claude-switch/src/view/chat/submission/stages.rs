@@ -71,13 +71,13 @@ pub(in crate::view::chat) enum CommandResult {
     Unknown,
 }
 
-/// A message of several lines, pasted and waiting to show on the input line before Enter.
+/// A pasted message waiting to show on the input before Enter.
 pub(super) struct LinesWait {
     pub stamp: Stamp,
     pub due: Instant,
     pub expected: String,
     pub text: String,
-    pub picture: bool,
+    pub images: Vec<u32>,
     pub into_turn: bool,
     /// A command for Claude Code's shell mode: the input shows it as `! command`.
     pub shell: bool,
@@ -87,7 +87,7 @@ pub(super) struct EnterOnly {
     pub stamp: Stamp,
     pub expected: String,
     pub completion: Completion,
-    pub picture: bool,
+    pub images: Vec<u32>,
     pub into_turn: bool,
 }
 
@@ -118,7 +118,7 @@ impl Recovery {
         match self {
             Self::Picture(_) => IMAGE_INTERRUPTED,
             Self::Command(_) => COMMAND_INTERRUPTED,
-            Self::Manual(_, true) => "The CLI may hold a picture and pasted text. Check the terminal before sending.",
+            Self::Manual(_, true) => "The CLI may hold pictures or pasted text. Check the terminal before sending.",
             Self::Manual(_, false) => "Text may still be on the CLI input line. Check the terminal before sending.",
         }
     }
@@ -127,11 +127,11 @@ impl Recovery {
 /// The message Chat last submitted, kept until the CLI's input shows idle again or the terminal
 /// gets other input: interrupted before any answer, Claude Code puts it back on its input.
 pub(super) struct Sent {
-    /// What the CLI's input showed for it.
+    /// The expected text, separate from any image markers.
     pub expected: String,
     /// The draft's text.
     pub text: String,
-    pub picture: bool,
+    pub images: Vec<u32>,
 }
 
 /// The CLI's input being emptied of a message it put back: one Ctrl+U at a time, each after
@@ -182,8 +182,12 @@ impl Chat {
             Some("Waiting for Claude Code to show the command on its input line…")
         } else if self.staging.lines.is_some() {
             Some("Waiting for Claude Code to show the message on its input line…")
-        } else if self.image_wait.is_some() {
-            Some("Waiting for Claude Code to confirm the picture…")
+        } else if let Some(wait) = &self.image_wait {
+            Some(if wait.preparing() {
+                "Preparing pasted pictures…"
+            } else {
+                "Waiting for Claude Code to confirm the pasted pictures…"
+            })
         } else if self.staging.takeback.is_some() {
             Some("Taking your message back from Claude Code's input…")
         } else if self.staging.command.is_some() {
@@ -265,11 +269,14 @@ fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool)
         && (into_turn || !(busy_title(&tab.program_title) || screen::working(&tab.term.screen)))
 }
 
-/// The input shows a message Chat pasted, before its Enter: as typed, or (into a running turn,
-/// where the input was empty) collapsed to Claude Code's paste marker, as `shows_lines` reads it
-/// for several lines. A long single line is collapsed too.
-pub(super) fn shows_sent(tab: &Tab, expected: &str, into_turn: bool) -> bool {
-    shown_exactly(tab, expected) || into_turn && screen::shows_lines(&tab.term.screen, expected)
+/// Before Enter, the input must show both the confirmed pictures and the text. Claude Code may
+/// collapse the text to a paste marker, including a long single line going into a running turn.
+pub(super) fn shows_sent(tab: &Tab, expected: &str, images: &[u32], allow_single_line_marker: bool) -> bool {
+    if images.is_empty() {
+        shown_exactly(tab, expected) || allow_single_line_marker && screen::shows_lines(&tab.term.screen, expected)
+    } else {
+        screen::shows_picture_input(&tab.term.screen, images, expected, true)
+    }
 }
 
 pub(super) fn shown_exactly(tab: &Tab, expected: &str) -> bool {
@@ -277,26 +284,5 @@ pub(super) fn shown_exactly(tab: &Tab, expected: &str) -> bool {
         return screen::shows_lines(&tab.term.screen, expected);
     }
     // A command line longer than the terminal is wide wraps onto more rows.
-    let shows = |expected: &str| {
-        prompt(&tab.term.screen).as_deref() == Some(expected) || screen::shows_wrapped(&tab.term.screen, expected)
-    };
-    // Text pasted after a picture's marker follows it without a space (recorded from Claude Code
-    // 2.1.332, `recorder compat`'s `queued` script); a space there is taken too.
-    shows(expected) || without_marker_space(expected).is_some_and(|joined| shows(&joined))
-}
-
-/// `[Image #1] text` as `[Image #1]text`; `None` when it does not start with a picture's marker.
-fn without_marker_space(text: &str) -> Option<String> {
-    let (marker, rest) = text.split_once("] ")?;
-    let marker = format!("{marker}]");
-    screen::is_image_marker(&marker).then(|| format!("{marker}{rest}"))
-}
-
-#[cfg(test)]
-#[test]
-fn a_pictures_marker_may_be_followed_by_its_text_without_a_space() {
-    assert_eq!(without_marker_space("[Image #1] look at this").as_deref(), Some("[Image #1]look at this"));
-    assert_eq!(without_marker_space("[Image #12] a] b").as_deref(), Some("[Image #12]a] b"));
-    assert_eq!(without_marker_space("[Pasted text #1] a"), None);
-    assert_eq!(without_marker_space("no marker"), None);
+    prompt(&tab.term.screen).as_deref() == Some(expected) || screen::shows_wrapped(&tab.term.screen, expected)
 }

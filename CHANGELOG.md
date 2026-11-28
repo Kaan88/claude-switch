@@ -12,6 +12,22 @@
   artifacts.
 - When an agent's message starts a turn, Chat and the Session view show it with the agent's name
   if available. Finished reports can show more text and say when the rest was cut.
+- Chat and the Session view: Copy message gives the original Markdown, as does Chat's message
+  Copy button. Copying a selection still gives plain text.
+- Chat: Shift+Enter continues numbered and bulleted lists. Press it on an empty item to end
+  the list. Fenced code and lines that start with a year are left alone.
+- Chat: paste several pictures into one message. Each has its own removable thumbnail, and they
+  reach Claude Code in the order you pasted them. Large screenshots, including dual-4K captures,
+  take less draft space.
+- Chat preserves clipboard contents such as Office metafiles when sending pictures. If only part
+  can be saved, Chat asks before replacing it and puts back what it could save.
+- Chat restores the clipboard even if you close the sending tab while a picture is on its way.
+- Chat prepares large pasted pictures in the background and limits how much picture data drafts
+  can keep across all tabs.
+- Chat keeps a picture send queued if Claude Code redraws its input while the picture is being
+  prepared. A failed picture job no longer disables later pastes or sends.
+- Queued picture sends keep their send mode while waiting for the clipboard. If a picture worker
+  exits, attachments it couldn’t process report an error instead of staying on Loading.
 
 ## 0.1.7 (2026-11-28)
 

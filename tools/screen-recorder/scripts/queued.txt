@@ -1,12 +1,12 @@
-# A message sent while a turn runs, as Chat's Send does it then: a picture from the clipboard
-# (Alt+V), the text pasted after its marker, then Enter. Before Enter the input holds it; after it the input
-# reads empty again while the turn goes on (Chat's box is free for the next one). The transcript
-# copy shows how Claude Code recorded it (a queued_command with the picture in its prompt), and
+# A message sent while a turn runs, as Chat's Send does it then: two different pictures from the
+# clipboard (Alt+V), one marker at a time, then the caption and Enter. After Enter the input reads
+# empty again while the turn goes on (Chat's box is free for the next one). The transcript copy
+# shows how Claude Code recorded it (a queued_command with both pictures in its prompt), and
 # the rewind list after the turn shows whether that list offers it. Two or three model requests.
 #: args --permission-mode default --settings {scripts}/allow-ping.json
-#: seconds 60
+#: seconds 75
 start
-send Run exactly this with the Bash tool and nothing else: ping -n 16 127.0.0.1
+send Run exactly this with the Bash tool and nothing else: ping -n 31 127.0.0.1
 sleep 800
 send \r
 wait ctrl+b to run in background 60000
@@ -14,9 +14,15 @@ sleep 1500
 snap running
 clipimage dot.png
 send \ev
-wait [Image #1] 20000
+need [Image #1] 20000
+snap first_picture
+clipimage second-dot.png
+send \ev
+need [Image #2] 20000
+snap second_picture
 sleep 500
 send \e[200~Also reply with the word delta.\e[201~
+need Also reply with the word delta. 5000
 sleep 1500
 snap typed
 send \r

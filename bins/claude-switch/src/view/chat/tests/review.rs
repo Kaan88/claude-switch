@@ -50,7 +50,7 @@ fn timed_out_image_blocks_plain_overrides_and_slashes_until_a_fresh_clean_input_
     }
     AppState::submit_slash(tab, later, "/context", false);
     assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [b"\x1bv"]);
-    assert!(tab.pane.as_ref().unwrap().chat.notice(&Default::default()).unwrap().contains("may hold a picture"));
+    assert!(tab.pane.as_ref().unwrap().chat.notice(&Default::default()).unwrap().contains("may hold pictures"));
     tab.term.feed("\r\n❯ ".as_bytes());
     assert!(!AppState::advance_submission(tab, later, true), "a cached empty row cannot remove the guard");
     tab.pane.as_mut().unwrap().chat.output(later, true, false);
@@ -73,7 +73,7 @@ fn direct_terminal_input_cancels_image_wait_but_cannot_clear_the_staged_picture_
     let chat = &tab.pane.as_ref().unwrap().chat;
     assert_eq!(chat.writes, [b"\x1bv"]);
     assert_eq!(chat.editor.text, "caption");
-    assert!(chat.error.unwrap().contains("may hold a picture"));
+    assert!(chat.error.unwrap().contains("may hold pictures"));
 }
 
 #[test]
@@ -214,13 +214,190 @@ fn background_queue_and_image_respect_window_vetoes_but_still_progress_or_expire
 #[test]
 fn clipboard_text_wins_without_consulting_the_bitmap_and_picture_can_be_requested() {
     let mut chat = Chat::default();
-    let photo = || Some(clipboard::Picture { seq: 1, thumbnail: None });
-    chat.paste_from(false, || Some("Excel cell".into()), || panic!("must not open the bitmap"));
+    let photo = |n| Ok(Some(Chip::Clipboard(clipboard::Picture::sample(n))));
+    chat.paste_from(false, || Some("Excel cell".into()), |_| panic!("must not open the bitmap"));
     assert_eq!(chat.editor.text, "Excel cell");
     assert!(chat.chips.is_empty());
-    chat.paste_from(true, || panic!("explicit image must not read text"), photo);
-    assert_eq!(chat.clipboard_sequence(), Some(1));
-    chat.chips.clear();
-    chat.paste_from(false, || None, photo);
-    assert_eq!(chat.clipboard_sequence(), Some(1));
+    chat.paste_from(true, || panic!("explicit image must not read text"), |_| photo(1));
+    chat.paste_from(false, || None, |_| photo(2));
+    let one = || Chip::Clipboard(clipboard::Picture::sample(1));
+    let two = || Chip::Clipboard(clipboard::Picture::sample(2));
+    assert_eq!(chat.chips, [one(), two()]);
+    chat.remove_chip(0);
+    assert_eq!(chat.chips, [two()]);
+}
+
+#[test]
+fn an_unsaved_clipboard_needs_an_explicit_fresh_choice_and_never_overrides_the_gate() {
+    for permitted in [false, true] {
+        let mut app = demo();
+        let tab = app.tabs.shown_mut().unwrap();
+        let now = Instant::now();
+        image_draft(tab, "caption");
+        tab.pane.as_mut().unwrap().chat.fail_clipboard_backup = true;
+        AppState::send_without_clipboard_backup(tab, now);
+        assert!(tab.pane.as_ref().unwrap().chat.writes.is_empty(), "no consent action before an offer");
+        for _ in 0..2 {
+            AppState::chat_send(tab, now, true);
+            let chat = &tab.pane.as_ref().unwrap().chat;
+            assert_eq!(chat.error, Some(clipboard::UNSAVED));
+            assert!(chat.clipboard_offer.is_some() && chat.writes.is_empty() && !chat.locked());
+        }
+        if !permitted {
+            tab.term.feed(b"\r\nDo you want to proceed?\r\n1. Yes\r\n2. No\r\nEsc to cancel");
+        }
+        AppState::send_without_clipboard_backup(tab, now);
+        let chat = &tab.pane.as_ref().unwrap().chat;
+        assert!(chat.clipboard_offer.is_none());
+        if permitted {
+            assert_eq!(chat.writes, [b"\x1bv"]);
+        } else {
+            assert!(chat.writes.is_empty());
+        }
+        assert_eq!(chat.editor.text, "caption");
+    }
+}
+
+#[test]
+fn a_restore_failure_is_reported_only_in_the_originating_chat_even_after_send() {
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    image_draft(tab, "");
+    let report = tab.pane.as_ref().unwrap().chat.clipboard_restore.clone();
+    AppState::chat_send(tab, now, true);
+    assert!(AppState::advance_submission(tab, now, true));
+    report.set_failed(true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.chips.is_empty());
+    assert_eq!(chat.notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
+    assert_ne!(Chat::default().notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
+    report.set_failed(false);
+    assert_ne!(chat.notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
+}
+
+#[test]
+fn a_closed_picture_tabs_restore_failure_gets_a_window_toast() {
+    let mut app = demo();
+    let id = app.tabs.active.unwrap();
+    let report = app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.clipboard_restore.clone();
+    report.set_failed(true);
+    app.report_clipboard_failure(&report, Instant::now());
+    assert!(app.toasts.is_empty());
+    app.tabs.close(id);
+    assert!(app.tabs.shown().is_none());
+    app.report_clipboard_failure(&report, Instant::now());
+    assert!(app.toasts.find(|text| text == clipboard::RESTORE_FAILED).is_some());
+}
+
+#[test]
+fn send_waits_for_placeholders_and_does_not_send_past_a_failed_picture() {
+    for succeeds in [false, true] {
+        let mut app = demo();
+        let tab = app.tabs.shown_mut().unwrap();
+        let now = Instant::now();
+        image_draft(tab, "caption");
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        chat.demo = false;
+        chat.scripted = true;
+        chat.last_output = Some(now - QUIET);
+        let (ready, task) = clipboard::worker::Task::controlled();
+        chat.paste_from(true, || None, |_| Ok(Some(Chip::Loading(clipboard::LoadingPicture { bytes: 12, task }))));
+        assert!(matches!(chat.chips[1], Chip::Loading(_)));
+        AppState::chat_send(tab, now, true);
+        assert!(!AppState::advance_submission(tab, now, true));
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        assert!(chat.queue.is_some() && chat.writes.is_empty());
+        ready.send(if succeeds { Ok(clipboard::Picture::sample(8)) } else { Err("cannot decode") }).unwrap();
+        assert!(chat.collect_pictures());
+        AppState::advance_submission(tab, now, true);
+        let chat = &tab.pane.as_ref().unwrap().chat;
+        if succeeds {
+            assert_eq!(chat.writes, [b"\x1bv"]);
+            assert_eq!(chat.chips[1], Chip::Clipboard(clipboard::Picture::sample(8)));
+        } else {
+            assert!(chat.writes.is_empty());
+            assert_eq!(chat.chips[1], Chip::PictureFailed);
+            assert_eq!(chat.error, Some("cannot decode"));
+        }
+    }
+}
+
+#[test]
+fn placeholders_keep_paste_order_count_toward_draft_space_and_can_be_removed() {
+    let mut chat = Chat::default();
+    let (first, one) = clipboard::worker::Task::controlled();
+    let (removed, two) = clipboard::worker::Task::controlled();
+    let (last, three) = clipboard::worker::Task::controlled();
+    let limit = clipboard::draft_room(std::iter::empty()).unwrap();
+    for (i, task) in [one, two, three].into_iter().enumerate() {
+        chat.paste_from(
+            true,
+            || None,
+            |room| {
+                assert_eq!(room, limit - 12 * i);
+                Ok(Some(Chip::Loading(clipboard::LoadingPicture { bytes: 12, task })))
+            },
+        );
+    }
+
+    last.send(Ok(clipboard::Picture::sample(3))).unwrap();
+    assert!(chat.collect_pictures());
+    assert!(matches!(chat.chips[0], Chip::Loading(_)));
+    assert_eq!(chat.chips[2], Chip::Clipboard(clipboard::Picture::sample(3)));
+    chat.remove_chip(1);
+    assert!(removed.send(Ok(clipboard::Picture::sample(2))).is_err());
+    first.send(Ok(clipboard::Picture::sample(1))).unwrap();
+    assert!(chat.collect_pictures());
+    assert_eq!(chat.chips, [1, 3].map(|n| Chip::Clipboard(clipboard::Picture::sample(n))));
+    assert_eq!(clipboard::draft_room(chat.chips.iter().filter_map(Chip::picture_bytes)), Ok(limit - 2));
+}
+
+#[test]
+fn prefetch_and_marker_must_both_be_ready_and_a_changed_cli_line_vetoes_the_next_picture() {
+    for change_line in [false, true] {
+        let mut app = demo();
+        let tab = app.tabs.shown_mut().unwrap();
+        let now = Instant::now();
+        image_draft(tab, "caption");
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        chat.demo = false;
+        chat.scripted = true;
+        chat.last_output = Some(now - QUIET);
+        chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(7)));
+        let (first, task) = clipboard::worker::Task::controlled();
+        let (next, prefetch) = clipboard::worker::Task::controlled();
+        chat.handoff_tasks.extend([task, prefetch]);
+        let echo = |tab: &mut crate::tabs::Tab, line: &str| {
+            tab.term.feed(format!("\r\x1b[K❯ {line}").as_bytes());
+            tab.pane.as_mut().unwrap().chat.output(now, true, false);
+        };
+        AppState::chat_send(tab, now, true);
+        assert!(!AppState::advance_submission(tab, now, true));
+        assert!(tab.pane.as_ref().unwrap().chat.writes.is_empty());
+
+        assert!(first.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+        assert!(AppState::advance_submission(tab, now, true));
+        let chat = &tab.pane.as_ref().unwrap().chat;
+        assert_eq!(chat.writes, [b"\x1bv"]);
+        assert!(chat.handoff_tasks.is_empty(), "second decode was requested before any marker");
+        if !change_line {
+            assert!(next.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+            assert!(!AppState::advance_submission(tab, now, true), "ready bytes alone do not authorize Alt+V");
+        }
+        echo(tab, "[Image #3]");
+        assert!(AppState::advance_submission(tab, now, true));
+        if change_line {
+            let chat = &tab.pane.as_ref().unwrap().chat;
+            assert_eq!(chat.writes, [b"\x1bv"], "marker alone does not authorize Alt+V");
+            echo(tab, "[Image #3] unexpected");
+            assert!(next.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+            assert!(AppState::advance_submission(tab, now, true));
+            let chat = &tab.pane.as_ref().unwrap().chat;
+            assert_eq!(chat.writes, [b"\x1bv"]);
+            assert!(chat.recovery_notice().is_some());
+        } else {
+            assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [b"\x1bv", b"\x1bv"]);
+        }
+    }
 }

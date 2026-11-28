@@ -549,12 +549,12 @@ Shift+click can cross messages; dragging past the top or bottom scrolls. A doubl
 word, a triple click the message; a drag after either goes on by whole words or whole rows, from
 the first one in either direction (the message box's drag after a double click goes by words too). Ctrl+C copies the selection, the rows' parts joined by a blank
 line (in Chat, where keys go to the message box, when the box has no selection of its own); Ctrl+A selects the whole loaded conversation. The right-click menu has Copy and Select all,
-and over a message Copy message (its text as shown) and Copy as Markdown (its source). Each
+and over a message Copy message (its Markdown source). Selection Copy stays plain text. Each
 top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a row of buttons sits under each of your messages and under each turn's last answer,
 shown while the pointer is over the message (or the buttons) and always under the newest answer;
-its room is kept whether it shows or not, so pointing moves nothing. **Copy** copies the message
-as shown (as Copy message does). **Rewind** is "Rewind to here…" of the menu, through the same
+its room is kept whether it shows or not, so pointing moves nothing. **Copy** copies the message's
+Markdown source (as Copy message does). **Rewind** is "Rewind to here…" of the menu, through the same
 start and checks, under a prompt the CLI's rewind list shows. **Branch** starts a new session,
 as the tab's account, that continues from a copy of the conversation cut at the end of that
 message's turn, so that the copy ends where Claude Code can go on (`view::model::branch_cut`): a
@@ -1642,7 +1642,7 @@ turn"), or sends it as the next prompt when the turn ends or is stopped. Until t
 shows it, Chat shows each such message as a quiet bubble at the end of the conversation, in the
 order it was sent, with "Queued — waiting for its turn" under it (`chat/queued.rs`). A bubble goes
 with the first prompt after its Enter (the transcript's length then) that reads the same,
-spacing aside (or the same after attached paths or a picture's marker), each prompt taken by one
+spacing aside (or the same after attached paths or picture markers), each prompt taken by one
 bubble in order; at an idle input Claude Code's queue is empty and what is left goes; another
 session's transcript or an ended program forgets them. Under the bubbles,
 **Send now** (Send all now for several: Claude Code hands its whole queue in at once) writes
@@ -1670,7 +1670,7 @@ Interrupted before any answer, Claude Code 2.1.332 takes the turn out of the con
 the prompt back on its input, where it would block the next send. While that input shows exactly
 the message Chat last submitted, with no working line and no terminal input since, Chat empties it
 with Ctrl+U (one line a key, each after the screen showed the one before, two seconds a key, forty
-keys at most) and puts the text back in the message box; a picture has to be pasted again. Once
+keys at most) and puts the text back in the message box; pictures have to be pasted again. Once
 the input reads empty the text comes back when the screen goes quiet. While output keeps coming
 (a turn starting by itself, a redraw) one empty reading may be a screen caught half way, so it
 takes two in a row, each of newer output than the last Ctrl+U's; without them by the key's
@@ -2235,8 +2235,9 @@ calls made in one message), a call blocked by auto mode and the /permissions lis
 in each of its states, plan approval, the
 rewind list and the panels of `/model`, `/effort`, `/config` (which takes two Esc to close),
 `/status`, `/help`, `/mcp`, `/permissions`, `/resume` and `/theme`. A pasted picture's marker
-is recorded only by `recorder compat` (script `queued`, which puts a picture on the clipboard): the
-text pasted after it follows without a space.
+was recorded by `recorder compat` (script `queued`): the text pasted after it follows without
+a space. That script now waits for two different pictures' markers in order, then the caption;
+the two-picture version still needs a live recording.
 
 The fixtures prove the readers against the version they were recorded from. For each new Claude
 Code version `recorder compat` records these states again from the installed CLI and the readers
@@ -2278,21 +2279,54 @@ variable it names the setting and `/tui default`. Recognizing the fullscreen ren
 needs a capture from a real session and is not attempted.
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text. Use
-Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Supported picture
-formats get an in-memory thumbnail. A send checks the clipboard sequence, writes Alt+V alone,
-and waits up to twenty seconds for a newly displayed `[Image #n]` on the CLI input row (Claude Code
-reads the clipboard through a helper process on Windows; the wait ends at once on any other
-change). A picture sent while the input is not visibly empty is held like any draft. Only then does
-Chat paste the text and write one Enter. Timeout or an intervening input, permission, clipboard or
-session change retains the draft. Failed picture or command staging blocks new sends until newer
+Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps
+its own picture data and thumbnail in memory, in paste order. Each attachment has its own remove
+button, with paging for more than three at a time. A draft can hold up to 20 pasted pictures and
+256 MiB of picture data, up to 96 MiB per picture. All tabs together have a 512 MiB draft-picture
+budget, including snapshots still being prepared. The app reserves space before copying and gives
+it back when the data is no longer held, or when compression makes it smaller.
+Each picture stores only one format: PNG if available, then DIBV5, then DIB. A bounded worker makes
+the thumbnail and packs compatible DIBs as PNG when smaller. A removable Loading chip occupies
+the picture's spot meanwhile. Send waits for it; if preparation fails, remove or repaste that
+picture before sending. The worker samples PNG rows for ordinary thumbnails without retaining a
+full decoded image.
+A picture send starts only from a visibly empty input. Switch backs up the current Windows
+clipboard before replacing it (including classic and enhanced metafiles and palettes; up to 64
+formats and 192 MiB, copied directly into owned Windows blocks under the clipboard lock).
+If something cannot be backed up, no key goes until the user explicitly
+chooses **Send anyway (some of your clipboard cannot be put back)**. This does not override the send
+gate and never carries over to a queued or later send. Switch restores every format it could save,
+including empty global-memory formats; if none could be saved, it clears its temporary image.
+Another bounded worker prepares the first picture for the handoff, then prepares just the next
+one while Claude Code reads the current picture. PNGs decode into the final Windows DIB block
+with room left for its header from the start (up to 8192 pixels on either side and 96 MiB of
+decoded pixels). The UI publishes those blocks without copying the decoded image again.
+If a redraw or existing terminal text temporarily blocks the first Alt+V, the send returns to
+the normal queue without holding the clipboard. The first prepared bitmap stays cached when
+there is room in the process-wide budget; otherwise it is rebuilt when the input is ready.
+The queue keeps the requested send gate and the prepared bitmap while another handoff or restore
+holds the clipboard permit. A picture job that panics fails that job, not the worker lane. If a
+lane exits, its buffered jobs wake the app with errors and the next request restarts the lane.
+Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
+to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
+confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during
+this handoff pastes Switch’s temporary picture.** Windows clipboard history and sync exclude it.
+The clipboard owner and a private format identify it; Windows synthesizing a bitmap is not a new
+copy. Switch puts the backup back unless another app copied something meanwhile, even after the
+sending tab closes or the Sessions list is shown. The originating Chat says if restoration fails;
+if the tab closed, the window shows a toast instead. A busy clipboard is retried for up to two
+seconds from the first restore attempt; normal app shutdown waits within that limit and reports a
+failure before exiting. Only after all markers
+show does Chat paste any text, confirm its echo, and write one Enter. Timeout or an intervening input, permission,
+clipboard or session change retains the draft. Failed picture or command staging blocks new sends until newer
 terminal output shows a quiet, clean prompt. If paste succeeded but Enter did not, **Press Enter**
 rechecks the staged input and retries only the Enter key. The composer keeps line breaks (the
 bracketed paste carries them as CR, as a terminal pastes), replaces tabs with spaces, refuses other
 control characters, and writes the text as bracketed paste followed by one app-generated Enter. A
 message of several lines gets its Enter only once newer output shows it on the input line: the rows
 from the `❯` row to the cursor equal the text (whitespace and wrapping aside), or the input is the
-CLI's `[Pasted text #n +m lines]` marker (after a picture's marker when there is one). Five seconds
-without that keep the draft, press no Enter and ask to check the terminal. A slash command's line
+CLI's `[Pasted text #n +m lines]` marker (after all the pictures' markers when there are any).
+Five seconds without that keep the draft, press no Enter and ask to check the terminal. A slash command's line
 may wrap onto more rows; one refused only because the prompt is not quiet yet waits up to three
 seconds for it and then runs by itself. Ordinary
 terminal paste refuses multiline clipboard text when bracketed paste is off. Composer Up on the
@@ -2382,6 +2416,11 @@ the wrapped line's ends; with Ctrl, to the draft's ends. Ctrl+A selects all. Up 
 earlier prompts only without modifiers, so Shift+Up and Shift+Down always select. The word rules
 live in the editor the composer shares with the handover dialog (`compact_dialog/editor.rs`); the
 toolkit's `TextField` has its own word movement.
+Shift+Enter at the end of a list line outside a fenced code block continues it at the same
+indentation, incrementing a numbered marker (`1. `) up to three digits or repeating a `- ` or
+`* ` bullet. On a marker-only line outside a fence it removes the marker without adding a line.
+Elsewhere it inserts a normal newline. Enter still sends
+a multiline numbered draft through the ordinary send gate.
 The composer toolbar separates session values, actions and panels by their surfaces. Fixed-width
 value controls keep their neighbours still as values change; effort is a five-dot scale and
 context remains a token count, not a filled bar, because the transcript supplies no verified limit.

@@ -19,12 +19,31 @@ fn image_confirmation_requires_the_cursor_prompt_and_a_whole_numeric_marker() {
     let mut screen = Screen::new(80, 12, 0);
     screen.feed("❯ [Image #7]\r\nAssistant says [Image #9]\r\n❯ ".as_bytes());
     assert!(clean_prompt(&screen));
+    assert_eq!(new_image_marker(&screen, &[]), None);
     screen.feed(b"[Image #0]");
-    assert!(!is_image_marker(&prompt(&screen).unwrap()));
+    assert_eq!(new_image_marker(&screen, &[]), None);
     screen.feed("\r\n❯ [Image #12]".as_bytes());
-    assert!(is_image_marker(&prompt(&screen).unwrap()));
+    assert_eq!(new_image_marker(&screen, &[]), Some(12));
     screen.feed(b" draft");
-    assert!(!is_image_marker(&prompt(&screen).unwrap()));
+    assert_eq!(new_image_marker(&screen, &[]), None);
+}
+
+#[test]
+fn a_picture_can_only_confirm_an_appended_distinct_marker() {
+    for (input, expected) in [
+        ("[Image #3]", None),
+        ("[Image #4]", None),
+        ("[Image #3][Image #3]", None),
+        ("[Image #4][Image #3]", None),
+        ("[Image #3][Image #4][Image #5]", None),
+        ("[Image #3] [Image #4] caption", None),
+        ("[Image #3][Image #4]", Some(4)),
+        ("[Image #3] [Image\r\n  #11]", Some(11)),
+    ] {
+        let mut screen = Screen::new(80, 12, 0);
+        screen.feed(format!("❯ {input}").as_bytes());
+        assert_eq!(new_image_marker(&screen, &[3]), expected, "{input}");
+    }
 }
 
 #[test]
@@ -191,12 +210,18 @@ fn several_lines_show_as_typed_or_as_the_paste_marker() {
     marker.feed("❯ [Pasted text #2 +41 lines]".as_bytes());
     assert!(screen::shows_lines(&marker, "a\nb"));
     let mut picture = Screen::new(60, 10, 0);
-    picture.feed("❯ [Image #1] [Pasted text #1 +4 lines]".as_bytes());
+    picture.feed("❯ [Image #1][Image #2] [Pasted text #1 +4 lines]".as_bytes());
     // A long single line (2.1.332): no line count.
     let mut single = Screen::new(60, 6, 0);
     single.feed("❯ [Pasted text #1]".as_bytes());
     assert!(screen::shows_lines(&single, "a long line that Claude Code collapsed"));
-    assert!(screen::shows_lines(&picture, "[Image #1] a\nb"));
+    assert!(screen::shows_picture_input(&picture, &[1, 2], "a\nb", true));
+    assert!(screen::shows_picture_input(&picture, &[1, 2], "[Image #20] as literal text\nb", true));
+    assert!(!screen::shows_picture_input(&picture, &[2, 1], "a\nb", true));
+    assert!(!screen::shows_picture_input(&picture, &[1], "a\nb", true));
+    assert!(!screen::shows_picture_input(&picture, &[1, 2], "", true));
+    assert!(!screen::shows_lines(&picture, "a\nb"));
+    assert!(screen::shows_lines(&marker, "[Image #1] as literal text\nb"));
     let mut other = Screen::new(60, 10, 0);
     other.feed("❯ [Pasted text #x +4 lines]".as_bytes());
     assert!(!screen::shows_lines(&other, "a\nb"));
