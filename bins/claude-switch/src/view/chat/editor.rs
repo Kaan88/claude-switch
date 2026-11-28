@@ -183,6 +183,40 @@ impl ComposerEditor {
         self.inner.move_to(byte, select);
     }
 
+    /// Continues a list at the end of a hard line, not at a visual wrap or across a selection.
+    fn continue_list(&mut self) -> Option<()> {
+        if !self.selection().is_empty() || !matches!(self.text.as_bytes().get(self.caret), None | Some(b'\n')) {
+            return None;
+        }
+        let start = self.text[..self.caret].rfind('\n').map_or(0, |at| at + 1);
+        let line = &self.text[start..self.caret];
+        let item = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - item.len();
+        let (marker, content) = item.split_once([' ', '\t'])?;
+        let next = match marker {
+            "-" | "*" => Some(marker.to_owned()),
+            _ => {
+                let digits = marker.strip_suffix('.')?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.is_empty() {
+                    return None;
+                }
+                digits.parse::<u64>().ok().and_then(|n| n.checked_add(1)).map(|n| format!("{n}."))
+            }
+        };
+        let before = self.snapshot();
+        if content.trim().is_empty() {
+            self.inner.move_to(start + indent, true);
+            self.inner.insert("");
+        } else {
+            let text = format!("\n{}{next} ", &line[..indent], next = next?);
+            self.inner.insert(&text);
+        }
+        self.row_hint = None;
+        self.metrics = None;
+        self.record(before, Kind::Other, "");
+        Some(())
+    }
+
     /// Returns whether the key edited text, not whether it moved the caret or invalidated layout.
     pub fn key(&mut self, k: &KeyName, mods: Mods, text: Option<&str>) -> bool {
         match k {
@@ -201,6 +235,7 @@ impl ComposerEditor {
                 self.row_hint = None;
                 self.inner.key(k, mods, None);
             }
+            KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt && self.continue_list().is_some() => return true,
             KeyName::Backspace | KeyName::Delete | KeyName::Enter => {
                 let before = self.snapshot();
                 self.row_hint = None;
@@ -443,6 +478,46 @@ fn typed(text: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_enter_continues_or_ends_lists_in_one_undo_step() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for (before, continued, ended) in [
+            ("1. yes", "1. yes\n2. ", "1. yes\n"),
+            ("intro\n  9. café", "intro\n  9. café\n  10. ", "intro\n  9. café\n  "),
+            (" \t- yes", " \t- yes\n \t- ", " \t- yes\n \t"),
+            ("* yes", "* yes\n* ", "* yes\n"),
+        ] {
+            let mut e = ComposerEditor::default();
+            e.insert(before);
+            assert!(e.key(&KeyName::Enter, shift, None));
+            assert_eq!(e.text, continued);
+            assert_eq!(e.caret, continued.len());
+            assert!(e.undo());
+            assert_eq!((e.text.as_str(), e.caret), (before, before.len()));
+            assert!(e.redo());
+            assert!(e.key(&KeyName::Enter, shift, None));
+            assert_eq!(e.text, ended);
+            assert!(e.undo());
+            assert_eq!(e.text, continued);
+        }
+    }
+
+    #[test]
+    fn shift_enter_keeps_normal_newlines_in_prose_and_when_editing_inside_a_line() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        let mut e = ComposerEditor::default();
+        e.insert("plain - text");
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "plain - text\n");
+        e.insert("1. yes");
+        e.move_to(e.caret - 3, false);
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "plain - text\n1. \nyes");
+        e.select_all();
+        assert!(e.key(&KeyName::Enter, shift, None));
+        assert_eq!(e.text, "\n");
+    }
 
     #[test]
     fn escape_and_other_control_characters_never_reach_the_text() {

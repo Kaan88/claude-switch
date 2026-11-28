@@ -4,6 +4,8 @@
 
 - Chat and the Session view: Copy message gives the original Markdown, as does Chat's message
   Copy button. Copying a selection still gives plain text.
+- Chat: Shift+Enter continues numbered and bulleted lists. Press it on an empty item to end
+  the list.
 
 ## 0.1.7 (2026-11-28)
 
