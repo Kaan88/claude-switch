@@ -1,9 +1,36 @@
-//! Read-only clipboard previews; Claude Code, not Switch, pastes the original image.
+//! Each draft picture owns a snapshot, not a reference to a changing clipboard.
+
+use std::sync::Arc;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::{Lease, picture};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Picture {
-    pub seq: u32,
+    formats: Vec<Format>,
     pub thumbnail: Option<Thumbnail>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Format {
+    id: u32,
+    bytes: Arc<[u8]>,
+}
+
+impl Picture {
+    pub fn bytes(&self) -> usize {
+        self.formats.iter().map(|f| f.bytes.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub fn sample(red: u8) -> Self {
+        Self {
+            formats: vec![Format { id: 8, bytes: Arc::from([red]) }],
+            thumbnail: Some(Thumbnail { rgba: vec![red, 0, 0, 255], w: 1, h: 1 }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +42,8 @@ pub(super) struct Thumbnail {
 
 const MAX_DIM: u32 = 8192;
 const MAX_BYTES: usize = 48 * 1024 * 1024;
+pub(super) const MAX_DRAFT_BYTES: usize = 2 * MAX_BYTES;
+pub(super) const MAX_PICTURES: usize = 20;
 
 fn thumbnail(w: u32, h: u32, pixel: impl Fn(usize, usize) -> [u8; 4]) -> Option<Thumbnail> {
     if w == 0 || h == 0 || w.max(h) > MAX_DIM {
@@ -83,82 +112,27 @@ fn png(data: &[u8]) -> Option<Thumbnail> {
     })
 }
 
-#[cfg(windows)]
-pub(super) fn sequence() -> Option<u32> {
-    // SAFETY: No pointers; zero is the documented unavailable result.
-    let seq = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
-    (seq != 0).then_some(seq)
-}
+#[cfg(not(windows))]
+pub(super) struct Lease;
 
-#[cfg(windows)]
-pub(super) fn picture() -> Option<Picture> {
-    use windows_sys::Win32::System::DataExchange::*;
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-
-    struct Open;
-    impl Drop for Open {
-        fn drop(&mut self) {
-            // SAFETY: This guard is only made after a successful OpenClipboard on this thread.
-            unsafe { CloseClipboard() };
-        }
+#[cfg(not(windows))]
+impl Lease {
+    pub fn start() -> Result<Self, &'static str> {
+        Err("Picture input is unavailable on this platform.")
     }
 
-    // SAFETY: Null owner is permitted for read-only use; format name is static and terminated.
-    let png_format = unsafe { RegisterClipboardFormatW(windows_sys::w!("PNG")) };
-    let formats = [png_format, 17, 8, 2]; // Registered PNG, CF_DIBV5, CF_DIB, CF_BITMAP.
-    if !formats.into_iter().any(|f| f != 0 && unsafe { IsClipboardFormatAvailable(f) } != 0) {
-        return None;
+    pub fn show(&mut self, _: &Picture) -> Result<(), &'static str> {
+        unreachable!()
     }
-    // SAFETY: No window ownership is needed to read the clipboard.
-    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
-        return None;
+
+    pub fn unchanged(&self) -> bool {
+        false
     }
-    let open = Open;
-    // Keep the clipboard locked only while copying PNG bytes or sampling a DIB. CF_BITMAP is not
-    // an HGLOBAL; Windows normally synthesizes CF_DIB for it, otherwise show a fallback label.
-    let mut encoded = None;
-    let mut preview = None;
-    for format in [17, 8, png_format].into_iter().filter(|f| *f != 0) {
-        // SAFETY: Clipboard is open, and these three clipboard formats contain movable memory.
-        unsafe {
-            let handle = GetClipboardData(format);
-            if handle.is_null() {
-                continue;
-            }
-            let size = GlobalSize(handle);
-            if size == 0 || size > MAX_BYTES {
-                continue;
-            }
-            let ptr = GlobalLock(handle);
-            if ptr.is_null() {
-                continue;
-            }
-            let data = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
-            if format == png_format {
-                encoded = Some(data.to_vec());
-            } else {
-                preview = dib(data);
-            }
-            GlobalUnlock(handle);
-        }
-        if preview.is_some() {
-            break;
-        }
-    }
-    // Delayed rendering can advance the sequence when GetClipboardData first materializes it.
-    let seq = sequence()?;
-    drop(open);
-    (sequence() == Some(seq)).then(|| Picture { seq, thumbnail: preview.or_else(|| png(encoded.as_deref()?)) })
 }
 
 #[cfg(not(windows))]
-pub(super) fn sequence() -> Option<u32> {
-    None
-}
-
-#[cfg(not(windows))]
-pub(super) fn picture() -> Option<Picture> {
-    None
+pub(super) fn picture() -> Result<Option<Picture>, &'static str> {
+    Ok(None)
 }
 
 #[cfg(test)]

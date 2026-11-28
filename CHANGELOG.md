@@ -6,6 +6,8 @@
   Copy button. Copying a selection still gives plain text.
 - Chat: Shift+Enter continues numbered and bulleted lists. Press it on an empty item to end
   the list.
+- Chat: paste several pictures into one message. Each has its own removable thumbnail, and they
+  reach Claude Code in the order you pasted them.
 
 ## 0.1.7 (2026-11-28)
 

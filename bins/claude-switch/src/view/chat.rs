@@ -185,6 +185,15 @@ enum Chip {
     Clipboard(clipboard::Picture),
 }
 
+impl Chip {
+    fn picture(&self) -> Option<&clipboard::Picture> {
+        match self {
+            Self::Clipboard(picture) => Some(picture),
+            Self::Path(_) => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub enabled: bool,

@@ -90,6 +90,7 @@ const SEND: f32 = 32.0;
 const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
+const CHIPS_PER_PAGE: usize = 3;
 
 pub(super) struct Suggestions {
     bounds: Rect,
@@ -173,7 +174,7 @@ impl Chat {
     }
 
     pub(super) fn attachment_pages(&self) -> usize {
-        self.chips.iter().filter(|c| matches!(c, Chip::Path(_))).count().div_ceil(3).max(1)
+        self.chips.len().div_ceil(CHIPS_PER_PAGE).max(1)
     }
 }
 
@@ -311,38 +312,43 @@ impl Draw<'_> {
         }
         let r = chat.layout.attachments;
         let mut x = r.x + 4.0;
-        if let Some((i, Chip::Clipboard(pic))) =
-            chat.chips.iter().enumerate().find(|(_, c)| matches!(c, Chip::Clipboard(_)))
-        {
-            let card = Rect::new(x, r.y + 1.0, if pic.thumbnail.is_some() { 65.0 } else { 138.0 }, 42.0);
-            p.rbox(card, 5.0, self.pal.bar);
-            if let Some(im) = &pic.thumbnail {
-                let s = (62.0 / im.w as f32).min(40.0 / im.h as f32);
-                let (w, h) = (im.w as f32 * s, im.h as f32 * s);
-                p.image(&im.rgba, im.w, im.h, Rect::new(card.cx() - w / 2.0, card.cy() - h / 2.0, w, h), 4.0, 1.0);
-            } else {
-                p.text(Face::Ui, 11.5, card.x + 7.0, card.cy(), "Clipboard picture", self.pal.text, 111.0);
-            }
-            if !chat.locked() {
-                self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::Remove(i), false);
-            }
-            x = card.right() + 6.0;
-        }
         let pages = chat.attachment_pages();
         let more = if pages > 1 { 62.0 } else { 0.0 };
-        let w = ((r.right() - x - more) / 3.0 - 6.0).clamp(45.0, 150.0);
-        for (i, chip) in
-            chat.chips.iter().enumerate().filter(|(_, c)| matches!(c, Chip::Path(_))).skip(chat.chip_page * 3).take(3)
-        {
+        let slot = ((r.right() - x - more) / CHIPS_PER_PAGE as f32 - 6.0).clamp(0.0, 150.0);
+        for (i, chip) in chat.chips.iter().enumerate().skip(chat.chip_page * CHIPS_PER_PAGE).take(CHIPS_PER_PAGE) {
+            if let Chip::Clipboard(pic) = chip {
+                let card = Rect::new(x, r.y + 1.0, slot.min(65.0), 42.0);
+                p.rbox(card, 5.0, self.pal.bar);
+                if let Some(im) = &pic.thumbnail {
+                    let s = ((card.w - 3.0).max(0.0) / im.w as f32).min(40.0 / im.h as f32);
+                    let (w, h) = (im.w as f32 * s, im.h as f32 * s);
+                    p.image(&im.rgba, im.w, im.h, Rect::new(card.cx() - w / 2.0, card.cy() - h / 2.0, w, h), 4.0, 1.0);
+                } else {
+                    p.text(
+                        Face::Ui,
+                        11.5,
+                        card.x + 6.0,
+                        card.cy() + 4.0,
+                        "Picture",
+                        self.pal.text,
+                        (card.w - 12.0).max(0.0),
+                    );
+                }
+                if !chat.locked() {
+                    self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::Remove(i), false);
+                }
+                x = card.right() + 6.0;
+                continue;
+            }
             let Chip::Path(path) = chip else { continue };
-            let chip = Rect::new(x, r.y + 8.0, w, 26.0);
+            let chip = Rect::new(x, r.y + 8.0, slot, 26.0);
             p.rbox(chip, 6.0, self.pal.bar);
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
             p.text(Face::Ui, 11.5, chip.x + 7.0, chip.cy(), name, self.pal.text, (chip.w - 26.0).max(0.0));
             if !chat.locked() {
                 self.hit(p, Rect::new(chip.right() - 19.0, chip.y, 19.0, chip.h), "×", Control::Remove(i), false);
             }
-            x += w + 6.0;
+            x += slot + 6.0;
         }
         if pages > 1 {
             let label = format!("{}/{} ›", chat.chip_page + 1, pages);
@@ -1082,10 +1088,8 @@ mod tests {
             let layout = Layout::new(area, true, false, None, true, true);
             let mut chat =
                 Chat { layout, last_gate: Some(Gate::Check), error: Some(submission::CHECK), ..Default::default() };
-            chat.chips.push(Chip::Clipboard(clipboard::Picture {
-                seq: 42,
-                thumbnail: Some(clipboard::Thumbnail { rgba: vec![161, 75, 32, 255], w: 1, h: 1 }),
-            }));
+            chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(161)));
+            chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(84)));
             chat.chips.push(Chip::Path("fixture.txt".into()));
             chat.editor.set("/model".into());
             chat.commands.open = true;
@@ -1127,11 +1131,14 @@ mod tests {
             }
             assert!(hits.iter().any(|(r, t)| *t == Target::Chat(Control::Remove(0))
                 && layout.attachments.contains(r.cx(), r.cy())));
+            assert!(hits.iter().any(|(r, t)| *t == Target::Chat(Control::Remove(1))
+                && layout.attachments.contains(r.cx(), r.cy())));
             assert!(hits.iter().any(|(_, t)| *t == Target::Chat(Control::Override)));
             assert_eq!(hits.iter().filter(|(_, t)| matches!(t, Target::Chat(Control::Argument(_, _)))).count(), 6);
             let pixel =
                 ((layout.attachments.y + 21.0) as usize * width as usize + (layout.attachments.x + 36.0) as usize) * 4;
-            assert_eq!(&bitmap.pixels[pixel..pixel + 4], &[32, 75, 161, 255]);
+            assert_eq!(&bitmap.pixels[pixel..pixel + 4], &[0, 0, 161, 255]);
+            assert_eq!(&bitmap.pixels[pixel + 71 * 4..pixel + 72 * 4], &[0, 0, 84, 255]);
             if width == 1100
                 && let Some(root) = std::env::var_os("CS_COMPOSER_SHOTS")
             {

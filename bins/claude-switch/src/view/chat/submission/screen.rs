@@ -240,10 +240,34 @@ pub(in crate::view::chat) fn idle_slash_prompt(screen: &Screen, quiet: bool) -> 
     quiet && clean_prompt(screen) && !working(screen)
 }
 
-pub(super) fn is_image_marker(text: &str) -> bool {
-    text.strip_prefix("[Image #").and_then(|s| s.strip_suffix(']')).is_some_and(|n| {
-        !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok_and(|n| n > 0)
-    })
+/// The leading image marker and what follows. Markers may touch one another or the text;
+/// a wrapped terminal row can put the number after a line break.
+fn image_prefix(text: &str) -> Option<(u32, &str)> {
+    let after = text.trim_start().strip_prefix("[Image")?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (number, rest) = after.trim_start().strip_prefix('#')?.split_once(']')?;
+    let id = number.parse::<u32>().ok()?;
+    (id > 0 && number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit())).then_some((id, rest))
+}
+
+fn after_markers<'a>(mut shown: &'a str, ids: &[u32]) -> Option<&'a str> {
+    for &expected in ids {
+        let (id, rest) = image_prefix(shown)?;
+        if id != expected {
+            return None;
+        }
+        shown = rest;
+    }
+    Some(shown.trim())
+}
+
+/// One newly displayed marker, appended to exactly the markers confirmed on previous keys.
+pub(super) fn new_image_marker(screen: &Screen, previous: &[u32]) -> Option<u32> {
+    let shown = input_rows(screen)?.join("\n");
+    let (id, rest) = image_prefix(after_markers(&shown, previous)?)?;
+    (rest.trim().is_empty() && !previous.contains(&id)).then_some(id)
 }
 
 /// How many rows a multi-line input may take on the screen.
@@ -304,17 +328,21 @@ fn paste_marker(text: &str) -> bool {
 /// The input shows `expected`, a text of several lines: as typed (wrapping and indents aside) or
 /// as the CLI's paste marker.
 pub(in crate::view::chat) fn shows_lines(screen: &Screen, expected: &str) -> bool {
+    if expected.trim().is_empty() {
+        return false;
+    }
     let Some(rows) = input_rows(screen) else { return false };
-    let shown = rows.join("\n");
+    shows_text(&rows.join("\n"), expected, true)
+}
+
+/// The known attachments must all be there, in order, before comparing the actual caption.
+/// In particular a caption that begins with the literal text `[Image #n]` is not an attachment.
+pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, allow_paste_marker: bool) -> bool {
+    let Some(rows) = input_rows(screen) else { return false };
+    after_markers(&rows.join("\n"), ids).is_some_and(|text| shows_text(text, caption, allow_paste_marker))
+}
+
+fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<String>();
-    // A picture's marker may come first: `[Image #1] [Pasted text #1 +4 lines]`.
-    let shown_text = shown.trim();
-    let after_picture = shown_text
-        .find(']')
-        .map(|end| shown_text.split_at(end + 1))
-        .filter(|(head, _)| is_image_marker(head))
-        .map(|(_, rest)| rest.trim());
-    paste_marker(shown_text)
-        || after_picture.is_some_and(paste_marker)
-        || !squash(expected).is_empty() && squash(&shown) == squash(expected)
+    allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || squash(shown) == squash(expected)
 }

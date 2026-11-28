@@ -243,10 +243,7 @@ fn a_send_or_manual_input_cannot_reuse_the_previous_completion() {
 
 #[test]
 fn paste_bytes_put_paths_before_control_free_prompt_without_an_image_key() {
-    let chips = [
-        Chip::Path(PathBuf::from(r"C:\my photo.png")),
-        Chip::Clipboard(clipboard::Picture { seq: 1, thumbnail: None }),
-    ];
+    let chips = [Chip::Path(PathBuf::from(r"C:\my photo.png")), Chip::Clipboard(clipboard::Picture::sample(1))];
     assert_eq!(
         send_bytes(&chips[..1], "line 1\nline 2\tword").unwrap(),
         b"\x1b[200~\"C:\\my photo.png\" line 1\rline 2 word\x1b[201~"
@@ -391,7 +388,7 @@ fn image_draft(tab: &mut crate::tabs::Tab, text: &str) {
     tab.term = crate::term::Term::empty((80, 20));
     tab.term.feed("\x1b[?2004h❯ ".as_bytes());
     let chat = &mut tab.pane.as_mut().unwrap().chat;
-    chat.chips.push(Chip::Clipboard(clipboard::Picture { seq: 42, thumbnail: None }));
+    chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
     chat.editor.insert(text);
 }
 
@@ -417,6 +414,71 @@ fn picture_pastes_only_after_a_new_cursor_row_marker_then_enters_exactly_once() 
 }
 
 #[test]
+fn two_pictures_wait_for_fresh_ordered_markers_then_the_caption_before_enter() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    image_draft(tab, "caption");
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.demo = false;
+    chat.scripted = true;
+    chat.last_output = Some(now - QUIET);
+    chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(99)));
+
+    let writes = |tab: &crate::tabs::Tab| tab.pane.as_ref().unwrap().chat.writes.clone();
+    let echo = |tab: &mut crate::tabs::Tab, line: &str| {
+        tab.term.feed(format!("\r\x1b[K❯ {line}").as_bytes());
+        tab.pane.as_mut().unwrap().chat.output(now, true, false);
+    };
+    AppState::chat_send(tab, now, true);
+    assert_eq!(writes(tab), [b"\x1bv"]);
+    tab.term.feed(b"[Image #8]");
+    assert!(!AppState::advance_submission(tab, now, true), "cannot act on a cached screen");
+    echo(tab, "[Image #8]");
+    assert!(!AppState::advance_submission(tab, now, false), "cannot act while writes are paused");
+    assert!(AppState::advance_submission(tab, now, true));
+    assert_eq!(writes(tab), [b"\x1bv", b"\x1bv"]);
+
+    for not_yet in ["[Image #8]", "[Image #8][Image #8]", "[Image #9]", "[Image #9][Image #8]"] {
+        echo(tab, not_yet);
+        assert!(!AppState::advance_submission(tab, now, true));
+        assert_eq!(writes(tab), [b"\x1bv", b"\x1bv"]);
+    }
+    echo(tab, "[Image #8][Image #9]");
+    assert!(AppState::advance_submission(tab, now, true));
+    let expected: [&[u8]; 4] = [b"\x1bv", b"\x1bv", b"\x1b[200~caption\x1b[201~", b"\r"];
+    assert_eq!(writes(tab), &expected[..3]);
+    echo(tab, "[Image #9]caption");
+    assert!(!AppState::advance_submission(tab, now, true));
+    echo(tab, "[Image #8][Image #9]caption");
+    assert!(AppState::advance_submission(tab, now, true));
+    assert_eq!(writes(tab), expected);
+    assert!(tab.pane.as_ref().unwrap().chat.chips.is_empty());
+}
+
+#[test]
+fn losing_the_second_picture_marker_does_not_submit_the_first_picture() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    image_draft(tab, "keep both");
+    tab.pane.as_mut().unwrap().chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(99)));
+    AppState::chat_send(tab, now, true);
+    let second = now + submission::IMAGE_TIMEOUT - Duration::from_secs(1);
+    assert!(AppState::advance_submission(tab, second, true), "first image confirmed near its deadline");
+    tab.term.feed("\r\x1b[K❯ [Image #1]".as_bytes());
+    assert!(!AppState::advance_submission(tab, now + submission::IMAGE_TIMEOUT, true), "second gets its own deadline");
+    assert!(AppState::advance_submission(tab, second + submission::IMAGE_TIMEOUT, true));
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.writes, [b"\x1bv", b"\x1bv"]);
+    assert_eq!(chat.editor.text, "keep both");
+    assert_eq!(chat.chips.len(), 2);
+    assert!(chat.recovery_notice().is_some());
+}
+
+#[test]
 fn picture_timeout_and_permission_never_press_enter_and_keep_the_draft() {
     use crate::state::AppState;
     for permission in [false, true] {
@@ -438,7 +500,7 @@ fn picture_timeout_and_permission_never_press_enter_and_keep_the_draft() {
         assert!(err.contains(if permission { "interrupted" } else { "No image marker" }));
         assert_eq!(chat.writes, [b"\x1bv".to_vec()]);
         assert_eq!(chat.editor.text, "keep this");
-        assert_eq!(chat.clipboard_sequence(), Some(42));
+        assert_eq!(chat.chips, [Chip::Clipboard(clipboard::Picture::sample(42))]);
         app.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat.editor.insert(" typed later");
         app.chat_editor_changed();
         assert_eq!(app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.error, Some(err));
@@ -665,7 +727,7 @@ fn undo_and_redo_walk_every_kind_of_draft_edit_with_its_caret_and_selection() {
         assert!(chat.edit_key(&KeyName::Char(c), none, Some(&c.to_string())));
     }
     // A paste, then a cut of "world".
-    chat.paste_from(false, || Some(" PASTE".into()), || None);
+    chat.paste_from(false, || Some(" PASTE".into()), || Ok(None));
     assert_eq!(chat.editor.text, "hello world PASTE");
     chat.editor.move_to(6, false);
     chat.editor.move_to(11, true);

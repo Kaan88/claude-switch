@@ -704,15 +704,7 @@ impl AppState {
                 chat.side_hidden = !chat.side_hidden;
             }
             Control::Remove(i) if i < chat.chips.len() && !chat.locked() => {
-                chat.recall.end();
-                let clipboard = matches!(chat.chips.remove(i), Chip::Clipboard(_));
-                chat.chip_page = chat.chip_page.min(chat.attachment_pages() - 1);
-                if clipboard && chat.error == Some(submission::CHANGED_CLIPBOARD) {
-                    chat.error = None;
-                }
-                if chat.chips.is_empty() && chat.error == Some(submission::REMOVE_ATTACHMENTS) {
-                    chat.error = None;
-                }
+                chat.remove_chip(i);
             }
             Control::MoreChips => chat.chip_page = (chat.chip_page + 1) % chat.attachment_pages(),
             Control::ShellMode => {
@@ -900,23 +892,48 @@ impl Chat {
         &mut self,
         picture_only: bool,
         text: impl FnOnce() -> Option<String>,
-        picture: impl FnOnce() -> Option<clipboard::Picture>,
+        picture: impl FnOnce() -> Result<Option<clipboard::Picture>, &'static str>,
     ) {
         if !picture_only && let Some(text) = text().filter(|s| !s.is_empty()) {
             self.recall.end();
             self.editor.paste(&text);
-        } else if let Some(picture) = picture() {
-            self.recall.end();
-            self.chips.retain(|c| !matches!(c, Chip::Clipboard(_)));
-            self.chips.push(Chip::Clipboard(picture));
-            if self.error == Some(submission::CHANGED_CLIPBOARD) {
-                self.error = None;
+        } else {
+            let result = match picture() {
+                Ok(Some(picture)) => self.add_picture(picture),
+                Ok(None) if picture_only => Err("The clipboard doesn’t contain an available picture."),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.error = Some(error);
+                self.retry = None;
             }
-        } else if picture_only {
-            self.error = Some("The clipboard doesn’t contain an available picture.");
-            self.retry = None;
         }
         self.recall.cancel_load();
+    }
+
+    fn add_picture(&mut self, picture: clipboard::Picture) -> Result<(), &'static str> {
+        let attached = || self.chips.iter().filter_map(Chip::picture);
+        if attached().count() >= clipboard::MAX_PICTURES
+            || attached().map(clipboard::Picture::bytes).sum::<usize>() + picture.bytes() > clipboard::MAX_DRAFT_BYTES
+        {
+            return Err("Too many pasted pictures or the pictures are too large. Remove an attachment and try again.");
+        }
+        self.recall.end();
+        self.chips.push(Chip::Clipboard(picture));
+        self.chip_page = self.attachment_pages() - 1;
+        self.error = None;
+        self.retry = None;
+        Ok(())
+    }
+
+    pub(super) fn remove_chip(&mut self, i: usize) {
+        self.recall.end();
+        self.chips.remove(i);
+        self.chip_page = self.chip_page.min(self.attachment_pages() - 1);
+        if self.chips.is_empty() && self.error == Some(submission::REMOVE_ATTACHMENTS) {
+            self.error = None;
+        }
     }
 
     /// Ctrl+Z, or redo. The restored draft is the one to send, so prompt browsing ends.

@@ -50,7 +50,7 @@ fn timed_out_image_blocks_plain_overrides_and_slashes_until_a_fresh_clean_input_
     }
     AppState::submit_slash(tab, later, "/context", false);
     assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [b"\x1bv"]);
-    assert!(tab.pane.as_ref().unwrap().chat.notice(&Default::default()).unwrap().contains("may hold a picture"));
+    assert!(tab.pane.as_ref().unwrap().chat.notice(&Default::default()).unwrap().contains("may hold pictures"));
     tab.term.feed("\r\n❯ ".as_bytes());
     assert!(!AppState::advance_submission(tab, later, true), "a cached empty row cannot remove the guard");
     tab.pane.as_mut().unwrap().chat.output(later, true, false);
@@ -73,7 +73,7 @@ fn direct_terminal_input_cancels_image_wait_but_cannot_clear_the_staged_picture_
     let chat = &tab.pane.as_ref().unwrap().chat;
     assert_eq!(chat.writes, [b"\x1bv"]);
     assert_eq!(chat.editor.text, "caption");
-    assert!(chat.error.unwrap().contains("may hold a picture"));
+    assert!(chat.error.unwrap().contains("may hold pictures"));
 }
 
 #[test]
@@ -214,13 +214,14 @@ fn background_queue_and_image_respect_window_vetoes_but_still_progress_or_expire
 #[test]
 fn clipboard_text_wins_without_consulting_the_bitmap_and_picture_can_be_requested() {
     let mut chat = Chat::default();
-    let photo = || Some(clipboard::Picture { seq: 1, thumbnail: None });
+    let photo = |n| Ok(Some(clipboard::Picture::sample(n)));
     chat.paste_from(false, || Some("Excel cell".into()), || panic!("must not open the bitmap"));
     assert_eq!(chat.editor.text, "Excel cell");
     assert!(chat.chips.is_empty());
-    chat.paste_from(true, || panic!("explicit image must not read text"), photo);
-    assert_eq!(chat.clipboard_sequence(), Some(1));
-    chat.chips.clear();
-    chat.paste_from(false, || None, photo);
-    assert_eq!(chat.clipboard_sequence(), Some(1));
+    chat.paste_from(true, || panic!("explicit image must not read text"), || photo(1));
+    chat.paste_from(false, || None, || photo(2));
+    let (one, two) = (Chip::Clipboard(clipboard::Picture::sample(1)), Chip::Clipboard(clipboard::Picture::sample(2)));
+    assert_eq!(chat.chips, [one, two.clone()]);
+    chat.remove_chip(0);
+    assert_eq!(chat.chips, [two]);
 }
