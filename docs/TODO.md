@@ -174,6 +174,16 @@ as the second account, Windows Terminal, the desktop hand-over.
 - **"When the context reaches" offers 40 %** (owner, 2026-11-29). The menu has 50-90 % only; 40 %
   (400k of a 1M window) is reachable only by editing `config.json` with Switch closed. Add 40 % to the
   menu (the kept range is already 40-95).
+- **A handover continued in the same tab stops at a permission question** (owner, 2026-11-29,
+  blocking for the automatic handover). With "Continue in: this tab", a handover too long for one
+  message is sent as "Read the handover file at …" after `/clear`, and Claude Code asks before
+  reading it (the file is outside the project). A new tab gets `--allowedTools=Read(//c/…/file.md)`
+  (`compact_open::read_rule`), but a session continued in place keeps the process it had, started
+  without that rule (`handover_in_place.rs`); and Chat showed no card for it ("Answer the permission
+  question in the terminal", Mode —), so an unattended handover waits for the owner. Options: answer
+  Yes from Switch when the question is exactly Read of the file it just saved (from the screen, as
+  Chat's cards are read); or send the text itself in place (the reason it is not: a long paste may
+  show late after `/clear`); or start every Claude tab with the handover folder allowed for Read.
 
 ## Later (the owner's list)
 
