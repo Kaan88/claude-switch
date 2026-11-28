@@ -18,6 +18,7 @@ pub use background::{BackgroundShell, McpStatus, McpTask, ResultDetails, ShellSt
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
+mod incoming;
 mod local;
 pub use local::escape_len;
 mod native_tasks;
@@ -74,6 +75,9 @@ pub enum NoticeKind {
     Info,
     /// Claude Code's own record of an Esc: "[Request interrupted by user]" (or "… for tool use").
     Interrupted,
+    PeerMessage,
+    MonitorEvent,
+    TaskNotification,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,8 +566,11 @@ impl View {
             return;
         }
         let Some((kind, value)) = message_line_with_meta(line) else { return };
+        let task_payload = incoming::task_payload(kind, &value);
+        let incoming_user =
+            kind == LineKind::User && (crate::prompt_clean::incoming_origin(&value) || task_payload.is_some());
         if !self.is_agent {
-            self.active.value(offset, &value);
+            self.active.value(offset, &value, incoming_user);
         }
         if flag(&value, "isSidechain") && !self.is_agent {
             return;
@@ -571,9 +578,21 @@ impl View {
         let timestamp = value["timestamp"].as_str();
         let id = |block| ItemId { offset, block };
         if matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
-            && self.background.notification(id(0), &value)
+            && self.background.notification(id(0), &value, task_payload)
         {
             changes.background_changed = true;
+            if !flag(&value, "queueTranscriptOnly")
+                && let Some((kind, text)) = task_payload.and_then(incoming::task_notice)
+            {
+                self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
+            }
+            return;
+        }
+        if let Some((kind, text)) = incoming::peer_notice(kind, &value) {
+            self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
+            return;
+        }
+        if incoming_user {
             return;
         }
         if matches!(kind, LineKind::User | LineKind::System) {

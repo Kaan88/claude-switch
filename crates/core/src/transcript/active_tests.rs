@@ -259,3 +259,33 @@ fn a_late_notice_parented_to_the_previous_turn_does_not_hide_the_prompt_just_typ
     assert!(!after.contains(&"> three".to_owned()) && !after.contains(&"third".to_owned()), "{after:?}");
     assert!(after.contains(&"> three again".to_owned()));
 }
+
+#[test]
+fn a_nonhuman_user_record_and_its_reply_are_not_a_rewind_sibling() {
+    for (origin, content) in [
+        (json!({"kind":"peer","name":"garden","body":"Ready."}), "peer envelope"),
+        (
+            json!({"kind":"task-notification"}),
+            "<task-notification><summary>Task finished.</summary></task-notification>",
+        ),
+    ] {
+        let folder = Folder::new("incoming");
+        let path = folder.0.join("s.jsonl");
+        let initial = prompt("u1", None, "one") + &answer("a1", "u1", "first");
+        let delivery = line(json!({"type":"user","uuid":"incoming","parentUuid":"a1",
+            "origin":origin,"isMeta":origin["kind"] == "peer","message":{"role":"user","content":content}}));
+        let external = delivery + &answer("external", "incoming", "response to the delivery");
+        let human = prompt("u2", Some("a1"), "another question") + &answer("a2", "u2", "human response");
+        // The transcript can contain siblings. Only a newer *typed* prompt can prove that an
+        // older typed prompt was replaced; neither direction here is a rewind.
+        for (before, after) in [(&external, &human), (&human, &external)] {
+            fs::write(&path, initial.clone() + before).unwrap();
+            let mut reader = Reader::open(&path, 8192).unwrap();
+            append(&path, after);
+            assert!(!reader.poll().unwrap().branch_changed);
+            let shown = texts(&reader);
+            assert!(shown.contains(&"response to the delivery".into()), "{shown:?}");
+            assert!(shown.contains(&"human response".into()), "{shown:?}");
+        }
+    }
+}

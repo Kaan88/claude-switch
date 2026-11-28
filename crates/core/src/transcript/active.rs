@@ -97,10 +97,11 @@ impl Active {
     }
 
     /// Notes the record at `offset` from the tree the reader already parsed.
-    pub(super) fn value(&mut self, offset: u64, value: &serde_json::Value) {
+    pub(super) fn value(&mut self, offset: u64, value: &serde_json::Value, incoming: bool) {
         let text = |key: &str| value[key].as_str();
         let content = &value["message"]["content"];
         let prompt = value["type"] == "user"
+            && !incoming
             && (content.is_string()
                 || content.as_array().is_some_and(|blocks| {
                     blocks.iter().any(|b| b["type"].as_str().is_some_and(|k| k != "tool_result"))

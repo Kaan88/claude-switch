@@ -722,6 +722,132 @@ fn a_message_sent_while_a_turn_ran_is_a_prompt_and_other_queued_records_are_not(
 }
 
 #[test]
+fn incoming_deliveries_and_their_answers_are_read_without_a_new_human_prompt() {
+    let peer = json!({"kind":"peer","from":"session-8","msg_id":"msg-1","name":"garden",
+        "fromMode":"local","body":"Beds are ready.\nWater on Friday.","verifiedLocal":true});
+    let peer_content = "<cross-session-message from=\"session-8\" from-name=\"garden\" from-mode=\"local\">\n\
+        Beds are ready.\nWater on Friday.\n</cross-session-message>";
+    let monitor = "<task-notification>\n<task-id>watch-8</task-id>\n\
+        <summary>Monitor event: \"Greenhouse\"</summary>\n\
+        <event>Temperature rose.\nCheck the vent.</event>\n</task-notification>";
+    let task = "<task-notification>\n<task-id>task-8</task-id>\n<status>completed</status>\n\
+        <summary>Soil report finished.</summary>\n<result>Use less sand.</result>\n</task-notification>";
+    let task_origin = json!({"kind":"task-notification","producer":"session-task","runId":"run-1"});
+    let cases = [
+        (
+            json!({"type":"user","isMeta":true,"origin":peer,"turnOrigin":"peer","queueSkipAttachments":true,
+                "message":{"role":"user","content":format!("Delivery context.\n\n{peer_content}")}}),
+            NoticeKind::PeerMessage,
+            "@garden: Beds are ready.\nWater on Friday.",
+        ),
+        (
+            json!({"type":"attachment","renderedRole":"system","attachment":{"type":"queued_command",
+                "commandMode":"prompt","origin":peer,"isMeta":true,"prompt":peer_content}}),
+            NoticeKind::PeerMessage,
+            "@garden: Beds are ready.\nWater on Friday.",
+        ),
+        (
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt",
+                "origin":{"kind":"peer"},"prompt":peer_content}}),
+            NoticeKind::PeerMessage,
+            "@garden: Beds are ready.\nWater on Friday.",
+        ),
+        (
+            json!({"type":"user","isMeta":true,"origin":{"kind":"peer","body":"Beds are ready."},
+                "message":{"role":"user","content":"<cross-session-message from=\"session-8\">Beds are ready.</cross-session-message>"}}),
+            NoticeKind::PeerMessage,
+            "another session: Beds are ready.",
+        ),
+        (
+            json!({"type":"user","origin":task_origin,"turnOrigin":"task_notification",
+                "message":{"role":"user","content":monitor}}),
+            NoticeKind::MonitorEvent,
+            "Greenhouse: Temperature rose.\nCheck the vent.",
+        ),
+        (
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
+                "origin":task_origin,"prompt":monitor},"renderedRole":"system",
+                "renderedInHumanTurn":[{"content":format!("<system-reminder>\n{monitor}\n</system-reminder>")}]}),
+            NoticeKind::MonitorEvent,
+            "Greenhouse: Temperature rose.\nCheck the vent.",
+        ),
+        (
+            json!({"type":"user","origin":task_origin,"turnOrigin":"task_notification",
+                "message":{"role":"user","content":task}}),
+            NoticeKind::TaskNotification,
+            "Soil report finished.\nUse less sand.",
+        ),
+        (
+            json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":task}]}}),
+            NoticeKind::TaskNotification,
+            "Soil report finished.\nUse less sand.",
+        ),
+        (
+            json!({"type":"attachment","renderedRole":"system","attachment":{"type":"queued_command",
+                "commandMode":"task-notification","prompt":task}}),
+            NoticeKind::TaskNotification,
+            "Soil report finished.\nUse less sand.",
+        ),
+        (
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
+                "origin":task_origin,"prompt":format!("<system-reminder>\nBackground context.\n{task}\n</system-reminder>")}}),
+            NoticeKind::TaskNotification,
+            "Soil report finished.\nUse less sand.",
+        ),
+    ];
+    for (mut delivery, kind, text) in cases {
+        let folder = Folder::new();
+        let path = folder.session();
+        fs::write(&path, prompt("Tend the garden.")).unwrap();
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        let before = reader.chat();
+        delivery["uuid"] = json!("delivery");
+        delivery["isSidechain"] = json!(false);
+        delivery["version"] = json!("2.1.332");
+        append(&path, record(delivery.clone()));
+        let changes = reader.poll().unwrap();
+        let id = *changes.added.first().expect("delivery has its own row");
+        assert_eq!(reader.item(id).unwrap().kind, ItemKind::Notice { kind, text: text.into() }, "{delivery}");
+        assert_eq!(reader.chat(), before, "not a prompt or a gate signal");
+        let answer = record(json!({"type":"assistant","isSidechain":false,"uuid":"answer","parentUuid":"delivery",
+            "version":"2.1.332","message":{"role":"assistant","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"I'll check the garden."}]}}));
+        append(&path, &answer[..answer.len() - 1]);
+        assert!(reader.poll().unwrap().added.is_empty(), "a partial line is not read prematurely");
+        append(&path, "\n");
+        let changes = reader.poll().unwrap();
+        let id = *changes.added.first().expect("the reply appears on the next poll, no human prompt needed");
+        assert_eq!(reader.item(id).unwrap().kind, ItemKind::Assistant { markdown: "I'll check the garden.".into() });
+        assert_eq!(reader.chat().latest, Some((id.offset, ChatPhase::EndTurn)));
+        assert_eq!(reader.chat().prompt, before.prompt);
+    }
+}
+
+#[test]
+fn status_only_task_reports_and_subagent_handbacks_do_not_make_incoming_rows() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let notification = "<task-notification><task-id>task-8</task-id><status>completed</status>\
+                        <summary>Soil report finished.</summary></task-notification>";
+    let lines = [
+        record(json!({"type":"user","origin":{"kind":"task-notification"},"queueTranscriptOnly":true,
+            "message":{"content":notification}})),
+        record(json!({"type":"system","subtype":"task_notification","task_id":"task-9","status":"completed",
+            "summary":"Bash finished."})),
+        record(json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt",
+            "origin":{"kind":"peer","senderTaskId":"a1","name":"agent","body":"Agent report.","handback":true},
+            "prompt":"<agent-message from=\"agent\">Agent report.</agent-message>"}})),
+        record(
+            json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":"Unrecognised payload."}}),
+        ),
+    ];
+    fs::write(&path, lines.concat()).unwrap();
+    let reader = Reader::open(&path, 8192).unwrap();
+    assert_eq!(reader.items().count(), 0);
+    assert_eq!(reader.chat().prompt, None);
+}
+
+#[test]
 fn thinking_shown_as_updates_is_an_answer_and_other_thinking_stays_a_thought() {
     let folder = Folder::new();
     let path = folder.session();

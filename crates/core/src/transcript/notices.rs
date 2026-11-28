@@ -20,7 +20,7 @@
 use super::*;
 
 /// The most of a notice's text kept.
-const MAX_TEXT: usize = 8 * 1024;
+pub(super) const MAX_TEXT: usize = 8 * 1024;
 
 /// A notice for a `system` record, if it is one Switch shows.
 pub(super) fn system(value: &Value) -> Option<(NoticeKind, String)> {
