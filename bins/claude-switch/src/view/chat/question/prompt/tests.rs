@@ -10,7 +10,12 @@ fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, usize)> {
 /// The recorded permission box has a one-cell margin. In Ink, each full 99-cell text
 /// row is followed by a real newline and the margin again, not a terminal wrap.
 fn ink_read(path: &str) -> String {
-    format!("Read({path})").as_bytes().chunks(99).map(|row| std::str::from_utf8(row).unwrap()).collect::<Vec<_>>().join("\r\n ")
+    format!("Read({path})")
+        .as_bytes()
+        .chunks(99)
+        .map(|row| std::str::from_utf8(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\r\n ")
 }
 
 #[test]
@@ -58,6 +63,18 @@ fn a_software_wrapped_read_requires_full_rows_and_the_exact_ink_margin() {
     let mut short = format!("Read({path})");
     short.insert_str(98, "\r\n ");
     assert!(super::handover_read(&draw(&short), Path::new(&path), true).is_none());
+}
+
+#[test]
+fn screen_only_reads_reject_characters_the_terminal_drops() {
+    assert!(screen_can_show_path(Path::new("C:/data/one file.md")));
+    for mark in ['\u{0301}', '\u{200b}', '\u{fe0f}'] {
+        let mut screen = Screen::new(40, 4, 0);
+        let path = format!("C:/data/one{mark}.md");
+        screen.feed(path.as_bytes());
+        assert_eq!(screen.row_text(0).trim_end(), "C:/data/one.md");
+        assert!(!screen_can_show_path(Path::new(&path)), "{mark:?}");
+    }
 }
 
 #[test]
@@ -118,7 +135,8 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     let mut f = Live::new();
     let now = f.now;
     f.tab().term.screen = screen;
-    assert!(super::super::approve_handover_read(f.tab(), now, saved));
+    assert!(!super::super::approve_handover_read(f.tab(), now, saved, false));
+    assert!(super::super::approve_handover_read(f.tab(), now, saved, true));
     assert_eq!(f.writes(), [downs(3)], "only move the highlight, never Enter on the broad grant");
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, "Read(C:/data/other.md)", true, 3);
     f.chat().output(now, true, false);
@@ -126,7 +144,7 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     assert!(f.writes().is_empty(), "a different request gets no Enter even on the one-time choice");
     super::super::advance(f.tab(), now + STEP, true);
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 0);
-    assert!(super::super::approve_handover_read(f.tab(), now + STEP, saved));
+    assert!(super::super::approve_handover_read(f.tab(), now + STEP, saved, true));
     assert_eq!(f.writes(), [downs(3)]);
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 3);
     f.chat().output(now + STEP, true, false);
@@ -138,7 +156,7 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     f.pass(QUIET);
     assert!(f.read_card().contains(&Hit::Option(2)));
     let now = f.now;
-    assert!(super::super::approve_handover_read(f.tab(), now, saved));
+    assert!(super::super::approve_handover_read(f.tab(), now, saved, true));
     assert_eq!(f.writes(), [downs(3)]);
     assert!(f.click(Hit::Option(2)));
     assert_eq!(f.writes(), [downs(2)], "the user's choice replaces the automatic move");
@@ -197,13 +215,13 @@ fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
     let mut f = Live::new();
     let now = f.now;
     set_screen(&mut f, 0);
-    assert!(!super::super::approve_handover_read(f.tab(), now, path));
+    assert!(!super::super::approve_handover_read(f.tab(), now, path, true), "no screen-only wrap");
     pending(&mut f, "Read", "C:/data/wrong.md");
-    assert!(!super::super::approve_handover_read(f.tab(), now, path));
+    assert!(!super::super::approve_handover_read(f.tab(), now, path, true));
     pending(&mut f, "Bash", &windows_path);
-    assert!(!super::super::approve_handover_read(f.tab(), now, path));
+    assert!(!super::super::approve_handover_read(f.tab(), now, path, true));
     pending(&mut f, "Read", &windows_path);
-    assert!(super::super::approve_handover_read(f.tab(), now, path));
+    assert!(super::super::approve_handover_read(f.tab(), now, path, false));
     assert_eq!(f.writes(), [downs(3)]);
     pending(&mut f, "Read", "C:/data/wrong.md");
     set_screen(&mut f, 3);

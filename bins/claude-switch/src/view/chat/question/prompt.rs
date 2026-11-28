@@ -96,6 +96,11 @@ pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
         .is_some_and(|(a, b)| same_path_case(&a, &b))
 }
 
+/// A screen-only match cannot account for any code point the terminal does not put in a cell.
+pub(super) fn screen_can_show_path(saved: &Path) -> bool {
+    saved.to_str().is_some_and(|path| path.chars().all(|ch| !ch.is_control() && mdshared_term::char_width(ch) > 0))
+}
+
 /// With transcript corroboration, join terminal-cell wraps or Ink's full rows with a one-cell
 /// margin. Do not pad short rows, trim continuation text, or infer spaces at seams.
 fn wrapped_read_matches(screen: &Screen, rows: std::ops::Range<usize>, saved: &Path) -> Option<usize> {

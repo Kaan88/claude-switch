@@ -998,8 +998,10 @@ Read, once. It requires the full prompt and the exact absolute drive path (Windo
 verbatim prefix and ordinal case differences aside). A pending transcript call, when present, must
 also be a Read whose `file_path` is that exact file. A wrapped path requires that corroboration
 and an exact join of terminal-cell wraps or Ink's full rows with a one-cell continuation margin.
-Switch does not infer spaces or fill short rows. Without a pending call the screen must show
-the whole path on one row.
+Switch does not infer spaces or fill short rows. If the whole path appears on one row before
+the transcript shows a pending call, Switch waits five seconds. It falls back to that row only
+if it has seen no pending call and every character of the saved path can occupy a terminal cell.
+The screen-only fallback cannot distinguish a different unrecorded path that looks identical.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request

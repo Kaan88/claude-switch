@@ -1363,31 +1363,35 @@ fn ready(tab: &Tab) -> bool {
 }
 
 /// No transcript call yet is distinct from a known call that is not this exact Read.
-fn handover_call(model: &Model, saved: &Path) -> Option<Option<(ItemId, bool)>> {
+fn handover_call(model: &Model, saved: &Path, allow_screen_only: bool) -> Option<Option<(ItemId, bool)>> {
     if model.agent.is_some() {
         return None;
     }
     if model.chat.pending.is_none() {
-        return Some(None);
+        return (allow_screen_only && prompt::screen_can_show_path(saved)).then_some(None);
     }
     let call = pending(model)?;
     let Kind::Tool(ItemKind::Tool { name, file_path: Some(path), .. }) = call.kind else { return None };
     (name == "Read" && prompt::same_read_path(path, saved)).then_some(Some((call.item, call.alone)))
 }
 
-pub(super) fn handover_read_shown(model: &Model, screen: &Screen, saved: &Path) -> bool {
-    handover_call(model, saved)
+pub(super) fn screen_only_read_shown(screen: &Screen, saved: &Path) -> bool {
+    prompt::screen_can_show_path(saved) && prompt::handover_read(screen, saved, false).is_some()
+}
+
+pub(super) fn handover_read_shown(model: &Model, screen: &Screen, saved: &Path, allow_screen_only: bool) -> bool {
+    handover_call(model, saved, allow_screen_only)
         .is_some_and(|call| prompt::handover_read(screen, saved, call.is_some_and(|(_, alone)| alone)).is_some())
 }
 
 /// The in-place handover authorizes only a one-time Read of its saved file. Use the same
 /// row-for-row subject and checked highlight/Enter as a permission card.
-pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &std::path::Path) -> bool {
+pub(super) fn approve_handover_read(tab: &mut Tab, now: Instant, saved: &Path, allow_screen_only: bool) -> bool {
     let Some(pane) = tab.pane.as_ref() else { return false };
     if !ready(tab) || pane.chat.waiting().is_some() || pane.chat.enter_only() || pane.chat.question.step.is_some() {
         return false;
     }
-    let Some(call) = handover_call(&pane.model, saved) else { return false };
+    let Some(call) = handover_call(&pane.model, saved, allow_screen_only) else { return false };
     let Some((shown, target)) = prompt::handover_read(&tab.term.screen, saved, call.is_some_and(|(_, alone)| alone))
     else {
         return false;
@@ -1875,7 +1879,7 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         Subject::HandoverRead { path, call, turn, .. }
             if step.stage != Stage::Sent
                 && (*turn != (pane.model.chat.generation, pane.model.chat.prompt)
-                    || !handover_call(&pane.model, path).is_some_and(|pending| {
+                    || !handover_call(&pane.model, path, call.is_none()).is_some_and(|pending| {
                         call.is_none_or(|id| pending.is_some_and(|(found, _)| found == id))
                             && prompt::handover_read(&tab.term.screen, path, pending.is_some_and(|(_, alone)| alone))
                                 .is_some()
