@@ -9,7 +9,10 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use windows_sys::w;
 
-use super::{Format, MAX_BYTES, MAX_DRAFT_BYTES, Picture, dib, png};
+use super::{
+    Format, MAX_DRAFT_BYTES, MAX_PICTURE_BYTES, PICTURE_SIZE, Picture, decode_png, dib, png_as_dib, png_thumbnail,
+    smaller_png,
+};
 
 const BITMAP: u32 = 2;
 const DIB: u32 = 8;
@@ -56,6 +59,11 @@ impl Drop for Owner {
 
 struct Open;
 
+enum ReadError {
+    Unavailable,
+    TooLarge,
+}
+
 impl Open {
     fn new(owner: Option<&Owner>) -> Result<Self, &'static str> {
         let hwnd = owner.map_or(null_mut(), |o| o.0);
@@ -68,22 +76,25 @@ impl Open {
         id != 0 && unsafe { IsClipboardFormatAvailable(id) } != 0
     }
 
-    fn read(&self, id: u32, limit: usize) -> Option<Format> {
+    fn read(&self, id: u32, limit: usize) -> Result<Format, ReadError> {
         // SAFETY: Only HGLOBAL formats reach this method. This guard keeps the clipboard open;
         // the OS owns the handle, so lock it only long enough to copy its bounded contents.
         unsafe {
             let handle = GetClipboardData(id);
             let size = if handle.is_null() { 0 } else { GlobalSize(handle) };
-            if size == 0 || size > limit {
-                return None;
+            if size > limit {
+                return Err(ReadError::TooLarge);
+            }
+            if size == 0 {
+                return Err(ReadError::Unavailable);
             }
             let ptr = GlobalLock(handle);
             if ptr.is_null() {
-                return None;
+                return Err(ReadError::Unavailable);
             }
             let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).into();
             GlobalUnlock(handle);
-            Some(Format { id, bytes })
+            Ok(Format { id, bytes })
         }
     }
 
@@ -112,12 +123,12 @@ impl Open {
             if !matches!(id, 1 | 4..=8 | 10..=13 | 15..=17 | 0xc000..=0xffff) || saved.len() == 64 {
                 return Err(UNSAVED);
             }
-            let format = self.read(id, left).ok_or(UNSAVED)?;
+            let format = self.read(id, left).map_err(|_| UNSAVED)?;
             left -= format.bytes.len();
             saved.push(format);
         }
         if bitmap && !saved.iter().any(|f| matches!(f.id, DIB | DIB_V5)) {
-            saved.push(self.read(DIB, left).ok_or(UNSAVED)?);
+            saved.push(self.read(DIB, left).map_err(|_| UNSAVED)?);
         }
         Ok(saved)
     }
@@ -191,26 +202,47 @@ pub(in crate::view::chat) fn picture() -> Result<Option<Picture>, &'static str> 
     // SAFETY: The registered name is static and NUL terminated.
     let png_id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     let open = Open::new(None)?;
-    let mut formats = Vec::new();
-    let mut left = MAX_BYTES;
-    for id in [DIB_V5, DIB, png_id] {
-        if open.available(id)
-            && let Some(format) = open.read(id, left)
-        {
-            left -= format.bytes.len();
-            formats.push(format);
+    let mut too_large = false;
+    let mut has_picture = open.available(BITMAP);
+    let mut selected = None;
+    for id in [png_id, DIB_V5, DIB] {
+        if !open.available(id) {
+            continue;
+        }
+        has_picture = true;
+        match open.read(id, MAX_PICTURE_BYTES) {
+            Ok(format) => {
+                selected = Some(format);
+                break;
+            }
+            Err(ReadError::TooLarge) => too_large = true,
+            Err(ReadError::Unavailable) => {}
         }
     }
-    if formats.is_empty() {
-        return if [BITMAP, DIB_V5, DIB, png_id].into_iter().any(|id| open.available(id)) {
-            Err("Chat couldn’t keep this picture. Try copying a smaller picture.")
+    drop(open);
+    let Some(mut format) = selected else {
+        return if too_large {
+            Err(PICTURE_SIZE)
+        } else if has_picture {
+            Err("Chat couldn’t read the clipboard picture.")
         } else {
             Ok(None)
         };
-    }
-    drop(open);
-    let thumbnail = formats.iter().find_map(|f| if f.id == png_id { png(&f.bytes) } else { dib(&f.bytes) });
-    Ok(Some(Picture { formats, thumbnail }))
+    };
+    let thumbnail = if format.id == png_id {
+        decode_png(&format.bytes).and_then(png_thumbnail)
+    } else if let Some(dib) = dib(&format.bytes) {
+        let thumbnail = dib.thumbnail();
+        if png_id != 0
+            && let Some(bytes) = smaller_png(&dib, format.bytes.len())
+        {
+            format = Format { id: png_id, bytes: bytes.into() };
+        }
+        thumbnail
+    } else {
+        None
+    };
+    Ok(Some(Picture { format, thumbnail }))
 }
 
 struct Saved {
@@ -247,9 +279,6 @@ impl Lease {
     }
 
     pub fn show(&mut self, picture: &Picture) -> Result<(), &'static str> {
-        if picture.formats.is_empty() {
-            return Err(WRITE);
-        }
         // SAFETY: The registered name is static and NUL terminated. The temporary image
         // is for Claude Code, not Windows clipboard history or sync.
         let excluded = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
@@ -267,7 +296,15 @@ impl Lease {
             self.saved = Some(Saved { _permit: self.permit.take().unwrap(), formats, seq: 0 });
         }
         let mut formats = vec![Format { id: excluded, bytes: [0; 4].into() }];
-        formats.extend_from_slice(&picture.formats);
+        let source = &picture.format;
+        if matches!(source.id, DIB | DIB_V5) {
+            formats.push(source.clone());
+        } else {
+            if let Some(dib) = png_as_dib(&source.bytes) {
+                formats.push(Format { id: DIB_V5, bytes: dib.into() });
+            }
+            formats.push(source.clone());
+        }
         let result = open.replace(&formats);
         drop(open);
         self.saved.as_mut().unwrap().seq = self.owner.published_sequence().unwrap_or(0);

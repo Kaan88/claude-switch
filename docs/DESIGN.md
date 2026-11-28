@@ -2265,7 +2265,9 @@ needs a capture from a real session and is not attempted.
 Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps
 its own picture data and thumbnail in memory, in paste order. Each attachment has its own remove
 button, with paging for more than three at a time. A draft can hold up to 20 pasted pictures and
-96 MiB of picture data, up to 48 MiB per picture.
+256 MiB of picture data, up to 96 MiB per picture. Each picture stores only one format: PNG if
+available, then DIBV5, then DIB. A compatible DIB is packed as PNG when smaller, using the
+existing PNG encoder. PNGs become DIBs temporarily for Windows to supply a bitmap to Claude Code.
 A picture send starts only from a visibly empty input. Switch saves the current Windows clipboard
 before replacing it, stages the first picture there and sends Alt+V alone. It gives Claude Code up
 to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already

@@ -913,12 +913,10 @@ impl Chat {
     }
 
     fn add_picture(&mut self, picture: clipboard::Picture) -> Result<(), &'static str> {
-        let attached = || self.chips.iter().filter_map(Chip::picture);
-        if attached().count() >= clipboard::MAX_PICTURES
-            || attached().map(clipboard::Picture::bytes).sum::<usize>() + picture.bytes() > clipboard::MAX_DRAFT_BYTES
-        {
-            return Err("Too many pasted pictures or the pictures are too large. Remove an attachment and try again.");
-        }
+        clipboard::check_draft(
+            self.chips.iter().filter_map(Chip::picture).map(clipboard::Picture::bytes),
+            picture.bytes(),
+        )?;
         self.recall.end();
         self.chips.push(Chip::Clipboard(picture));
         self.chip_page = self.attachment_pages() - 1;
