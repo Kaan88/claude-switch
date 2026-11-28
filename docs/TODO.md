@@ -165,6 +165,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   sample's model (strip `[1m]`; check how Claude Code matches the key and its order: env var, per
   model, top level) and update DESIGN.md, "Automatic handover instead of compaction". Meanwhile the
   owner uses a set 40 %.
+- **Chat takes only one pasted picture** (owner, 2026-11-29, "still"). Pasting a second picture
+  into Chat's input either does nothing or replaces the first thumbnail. Each paste should add its
+  own `[Image #n]` (Alt+V into Claude Code, one at a time, waiting for each marker) and its own
+  thumbnail, each removable. Start from `view/chat/clipboard.rs` (`Picture`), `Chat::image_wait`
+  (`view/chat.rs`) and how the draft holds its pictures; record a two-picture paste with
+  `recorder compat` to see the markers Claude Code gives.
 
 ## Later (the owner's list)
 
