@@ -196,6 +196,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   say on the tab that the name is waiting and why; and look for a way that needs no idle prompt (a
   `--name`-style launch argument where a new process is started, or Claude Code's own record if it
   can be set without editing the transcript).
+  Seen with 0.1.7 (screen report `screen-1795900378252`, 2026-11-29 00:12, tab "toolkit · continued",
+  auto mode, 4 shells running): `/rename toolkit` stood typed on Claude Code's input, not entered, for
+  23 s and more, and Chat stopped with "The CLI input line already contains text or an attachment";
+  so the line can also be typed and then left there: neither entered nor taken back and typed again
+  (`submission::follow_owned`), and the gate then refuses everything else in the tab.
 
 ## Later (the owner's list)
 
