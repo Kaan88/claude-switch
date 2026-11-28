@@ -143,7 +143,7 @@ jobs:
       - name: Check the /config keys Settings writes
         if: steps.decide.outputs.record == 'true'
         run: |
-          $lines = & pwsh -NoProfile -File tools/cli-compat.ps1 -KeysOnly 2>&1
+          $lines = & pwsh -NoProfile -File tools/cli-compat.ps1 -KeysOnly -Version installed 2>&1
           $code = $LASTEXITCODE
           $lines
           if ($code -ne 0) {

@@ -27,12 +27,59 @@ param(
     # Plain lines instead of the screen.
     [switch] $Plain,
     # Only the check of /config's keys and labels (no account, no recording).
-    [switch] $KeysOnly
+    [switch] $KeysOnly,
+    # Which Claude Code to check: 'latest' (default) downloads the newest release into
+    # %LOCALAPPDATA%\claude-switch-cli-compat\claude\<version> when it is not the installed one,
+    # and puts it first on PATH for this run only; 'stable' the same for the stable channel;
+    # 'installed' the claude on PATH; or a version such as 2.1.332.
+    [ValidatePattern('^(latest|stable|installed|\d+\.\d+\.\d+(-[^\s]+)?)$')]
+    [string] $Version = 'latest'
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $crate = Join-Path $repo 'tools\screen-recorder'
+
+# Claude Code's own download address (the one https://claude.ai/install.ps1 uses). Only the
+# version number, the manifest with each platform's SHA-256 and claude.exe are fetched; nothing is
+# installed and the claude on PATH is left as it is, so its auto-update can stay off.
+function Use-ClaudeVersion([string] $Want) {
+    if ($Want -eq 'installed') { return }
+    $base = 'https://downloads.claude.ai/claude-code-releases'
+    $wanted = if ($Want -in 'latest', 'stable') { (Invoke-RestMethod -Uri "$base/$Want").ToString().Trim() } else { $Want }
+    if ($wanted -notmatch '^\d+\.\d+\.\d+(-[^\s]+)?$') { throw "Claude Code's $Want version could not be read." }
+    $installed = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($installed -and ((& $installed.Source --version) -join ' ') -match "^$([regex]::Escape($wanted))\b") {
+        Write-Host "ok        Claude Code $wanted is the installed one"
+        return
+    }
+    $platform = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'win32-arm64' } else { 'win32-x64' }
+    $root = Join-Path $env:LOCALAPPDATA 'claude-switch-cli-compat\claude'
+    $folder = Join-Path $root $wanted
+    $exe = Join-Path $folder 'claude.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        $checksum = (Invoke-RestMethod -Uri "$base/$wanted/manifest.json").platforms.$platform.checksum
+        if (-not $checksum) { throw "Claude Code $wanted has no $platform build." }
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        $part = "$exe.part"
+        Write-Host "Downloading Claude Code $wanted ($platform)..."
+        Invoke-WebRequest -Uri "$base/$wanted/$platform/claude.exe" -OutFile $part
+        if ((Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLower() -ne $checksum.ToLower()) {
+            Remove-Item -LiteralPath $part -Force
+            throw "Claude Code $wanted did not match its checksum; nothing was kept."
+        }
+        Move-Item -LiteralPath $part -Destination $exe
+        # Keep the newest three downloads.
+        Get-ChildItem -LiteralPath $root -Directory | Sort-Object LastWriteTime -Descending |
+            Select-Object -Skip 3 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    # For this run only: the recorder and every claude it starts find this one first.
+    $env:PATH = "$folder;$env:PATH"
+    $env:DISABLE_AUTOUPDATER = '1'
+    Write-Host "ok        checking Claude Code $wanted from $folder (the installed one is not changed)"
+}
+
+Use-ClaudeVersion $Version
 
 # Settings > Claude Code > Advanced writes the /config entries of crates\core\src\cc_config.rs
 # into Claude Code's own files. A Claude Code update that renames one of their keys or labels

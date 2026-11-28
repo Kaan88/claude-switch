@@ -184,6 +184,14 @@ check those too:
 
     pwsh tools\cli-compat.ps1 -ConfigDir $env:USERPROFILE\.claude-accounts\<name>\cli
 
+It checks the newest Claude Code release, not only the installed one: when the installed `claude` is
+older, the script downloads the newest `claude.exe` from Claude Code's own download address (as
+`https://claude.ai/install.ps1` does, SHA-256 checked) into
+`%LOCALAPPDATA%\claude-switch-cli-compat\claude\<version>` (the newest three are kept) and puts it first
+on `PATH` for that run only, with `DISABLE_AUTOUPDATER=1`. Nothing is installed, so a version can be
+checked before updating and Claude Code's auto-update can stay off. `-Version installed` checks the
+`claude` on `PATH`, `-Version stable` the stable channel, `-Version 2.1.332` that version.
+
 It builds the recorder and starts `recorder compat` with that account (`CLAUDE_CONFIG_DIR`; without
 `-ConfigDir`, the signed-in account whose `projects` folder was written least recently). Before
 that, and without an account, it checks that the installed `claude.exe` still contains every key
