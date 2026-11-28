@@ -258,15 +258,17 @@ impl Reader {
         let newest = self.view.active.newest();
         info.continued_in =
             self.view.continued.as_ref().filter(|(at, _)| newest.is_none_or(|n| n < *at)).map(|(_, id)| id.clone());
-        info.pending = self
-            .view
-            .items
-            .iter()
-            .rev()
-            .take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt))
-            .find_map(|(id, item)| {
-                matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset)
+        // A delivery can reveal a rewind before a new human prompt is recorded.
+        if info.prompt.is_some_and(|at| self.view.active.hides(at)) {
+            info.prompt = self.items().rev().find_map(|(id, item)| {
+                matches!(item.kind, ItemKind::Prompt { synthetic: false, queued: false, .. }).then_some(id.offset)
             });
+        }
+        info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
+        info.pending =
+            self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
+                |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
+            );
         info
     }
 
