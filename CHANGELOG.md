@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Chat: the Handover chip sends the Switch handover plugin command to Claude Code. You can still
+  choose `/compact` in Settings.
+
 - Handovers: “When the context reaches” now offers 40% without editing the config file.
 
 ## 0.1.7 (2026-11-28)

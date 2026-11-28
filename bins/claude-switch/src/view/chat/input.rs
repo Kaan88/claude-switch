@@ -37,7 +37,7 @@ pub enum Control {
     Mode,
     /// The Compact chip running Claude Code's `/compact`.
     Compact,
-    /// The Compact chip running Switch's handover, as "Compact and open…" does.
+    /// The Compact chip running the Switch handover plugin's skill in Claude Code.
     Handover,
     Clear,
     Commands,
@@ -70,6 +70,7 @@ pub(super) fn chip_slash(control: Control) -> Option<&'static str> {
     match control {
         Control::Context => Some("/context"),
         Control::Compact => Some("/compact"),
+        Control::Handover => Some("/switch-handover:switch-compact"),
         Control::Clear => Some("/clear"),
         _ => None,
     }
@@ -578,13 +579,6 @@ impl AppState {
         true
     }
 
-    /// The Compact chip as Switch's handover (Settings › Chat): started as "Compact and open…" in
-    /// the menus and the palette starts it, the handover dialog for the shown tab with its checks
-    /// (it continues in place where it can).
-    pub(in crate::view) fn handover_chip(&mut self, now: Instant) {
-        self.command(now, crate::compact_dialog::COMMAND, None);
-    }
-
     pub fn chat_control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
         match control {
             Control::Stop => {
@@ -638,10 +632,7 @@ impl AppState {
                 }
                 return self.arm_chat_tick(cx);
             }
-            // The same path as the menu and palette entry: the handover dialog for this tab, with
-            // its checks, which continues in place where it can.
-            Control::Handover => return self.handover_chip(cx.now()),
-            Control::Context | Control::Compact | Control::Clear => {
+            Control::Context | Control::Compact | Control::Handover | Control::Clear => {
                 let line = chip_slash(control).unwrap_or_default();
                 return self.chat_run_slash(cx, line.into(), false);
             }

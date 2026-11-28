@@ -124,11 +124,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 - Insert and Shift+Insert cannot be typed (`keys::key_name` has no Insert); input-method composition
   does not work (the toolkit's host turns it off on Windows); F13 and above; Ctrl+Alt+letter on
   AltGr layouts.
-- **Compact chip: run the plugin's skill, not Switch's handover** (owner, 2026-11-28). The chip
-  in Chat starts Switch's own handover, which makes no sense from inside the chat it would replace,
-  and cannot delete that session while its tab is open. The chip should send
-  `/switch-handover:switch-compact` into Claude Code instead, as typed; the Settings choice
-  "Compact chip runs" (`dialogs/settings/chat_page.rs`) and `Control::Handover` change with it.
 - **One Copy for a message, and it gives Markdown** (owner, 2026-11-28). The message's Copy button
   and the right-click "Copy message" copy the text as Chat draws it (`view/ui/input.rs`,
   `Action::CopyMessage`, `preview::copyable(body.text())`), so headings, lists, links and code fences
