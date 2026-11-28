@@ -91,7 +91,7 @@ const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
 const CHIPS_PER_PAGE: usize = 3;
-const SEND_WITHOUT_BACKUP: &str = "Send anyway (your clipboard will not be put back)";
+const SEND_WITHOUT_BACKUP: &str = "Send anyway (some of your clipboard cannot be put back)";
 
 pub(super) struct Suggestions {
     bounds: Rect,

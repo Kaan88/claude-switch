@@ -10,7 +10,7 @@ mod windows;
 #[cfg(windows)]
 pub(super) use windows::{Lease, picture, restore_tick, shutdown};
 
-pub(super) const UNSAVED: &str = "This clipboard can’t be put back.";
+pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
 
 #[derive(Clone, Default)]
@@ -36,11 +36,26 @@ pub(super) enum ShowError {
     Other(&'static str),
 }
 
-fn backup<T>(saved: Option<Vec<T>>, allow_loss: bool) -> Result<Vec<T>, ShowError> {
-    match saved {
-        Some(saved) => Ok(saved),
-        None if allow_loss => Ok(Vec::new()),
-        None => Err(ShowError::Unsaved),
+struct Backup<T> {
+    entries: Vec<T>,
+    incomplete: bool,
+}
+
+impl<T> Backup<T> {
+    fn new() -> Self {
+        Self { entries: Vec::new(), incomplete: false }
+    }
+
+    fn keep(&mut self, copy: Option<T>) {
+        if let Some(copy) = copy {
+            self.entries.push(copy);
+        } else {
+            self.incomplete = true;
+        }
+    }
+
+    fn for_send(self, allow_loss: bool) -> Result<Vec<T>, ShowError> {
+        if self.incomplete && !allow_loss { Err(ShowError::Unsaved) } else { Ok(self.entries) }
     }
 }
 
@@ -363,10 +378,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unrestorable_clipboard_requires_consent_but_consent_keeps_any_available_backup() {
-        assert_eq!(backup::<u8>(None, false), Err(ShowError::Unsaved));
-        assert_eq!(backup::<u8>(None, true), Ok(vec![]));
-        assert_eq!(backup(Some(vec![42]), true), Ok(vec![42]));
-        assert_eq!(backup(Some(vec![42]), false), Ok(vec![42]));
+    fn a_partial_backup_needs_consent_and_restores_the_formats_on_both_sides_of_a_failure() {
+        let partial = || {
+            let mut backup = Backup::new();
+            backup.keep(Some(42));
+            backup.keep(None);
+            backup.keep(Some(71));
+            backup
+        };
+        assert_eq!(partial().for_send(false), Err(ShowError::Unsaved));
+        assert_eq!(partial().for_send(true), Ok(vec![42, 71]));
+        assert_eq!(Backup::<u8>::new().for_send(false), Ok(vec![]));
     }
 }

@@ -14,8 +14,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow
 use windows_sys::w;
 
 use super::{
-    Format, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture, RestorePoll, RestoreReport, ShowError,
-    backup, decode_png, dib, png_as_dib, png_dimensions, png_thumbnail, smaller_png, valid_dimensions,
+    Backup, Format, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture, RestorePoll, RestoreReport,
+    ShowError, decode_png, dib, png_as_dib, png_dimensions, png_thumbnail, smaller_png, valid_dimensions,
 };
 use formats::Entry;
 
@@ -117,8 +117,8 @@ impl Open {
         }
     }
 
-    fn save(&self) -> Option<Vec<Entry>> {
-        let mut saved = Vec::new();
+    fn save(&self) -> Backup<Entry> {
+        let mut saved = Backup::new();
         let mut left = MAX_BACKUP_BYTES;
         let mut id = 0;
         let mut bitmap = false;
@@ -127,7 +127,7 @@ impl Open {
             id = unsafe { EnumClipboardFormats(id) };
             if id == 0 {
                 if unsafe { GetLastError() } != 0 {
-                    return None;
+                    saved.incomplete = true;
                 }
                 break;
             }
@@ -137,21 +137,25 @@ impl Open {
                 bitmap = true;
                 continue;
             }
-            if saved.len() == 64 {
-                return None;
+            if saved.entries.len() == 64 {
+                saved.incomplete = true;
+                break;
             }
             // SAFETY: The clipboard is open and the handle is borrowed until it closes.
-            let (format, size) = Entry::duplicate(id, unsafe { GetClipboardData(id) }, left)?;
-            left -= size;
-            saved.push(format);
+            saved.keep(Entry::duplicate(id, unsafe { GetClipboardData(id) }, left).map(|(entry, size)| {
+                left -= size;
+                entry
+            }));
         }
-        if bitmap && !saved.iter().any(|f| matches!(f.id, DIB | DIB_V5)) {
-            if saved.len() == 64 {
-                return None;
-            }
-            saved.push(Entry::duplicate(DIB, unsafe { GetClipboardData(DIB) }, left)?.0);
+        if bitmap && !saved.entries.iter().any(|f| matches!(f.id, DIB | DIB_V5)) {
+            let copy = if saved.entries.len() < 64 {
+                Entry::duplicate(DIB, unsafe { GetClipboardData(DIB) }, left).map(|(entry, _)| entry)
+            } else {
+                None
+            };
+            saved.keep(copy);
         }
-        Some(saved)
+        saved
     }
 
     fn empty(&self) -> bool {
@@ -297,7 +301,7 @@ impl Lease {
             if open.available(session.marker) && !unsafe { GetClipboardOwner() }.is_null() {
                 return Err(ShowError::Other(BUSY));
             }
-            self.saved = Some(backup(open.save(), allow_loss)?);
+            self.saved = Some(open.save().for_send(allow_loss)?);
         }
         if !open.empty() {
             return Err(write_failed);

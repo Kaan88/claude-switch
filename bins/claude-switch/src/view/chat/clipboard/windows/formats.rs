@@ -9,11 +9,13 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetEnhMetaFileBits, GetMetaFileBitsEx, GetPaletteEntries, HMETAFILE, PALETTEENTRY,
 };
 use windows_sys::Win32::System::DataExchange::{METAFILEPICT, SetClipboardData};
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalFlags, GlobalLock, GlobalSize, GlobalUnlock};
 
 const METAFILE: u32 = 3;
 const PALETTE: u32 = 9;
 const ENHMETAFILE: u32 = 14;
+// winbase.h: GlobalFlags returns this for a handle that is not global memory.
+const GMEM_INVALID_HANDLE: u32 = 0x8000;
 
 pub(super) struct Entry {
     pub id: u32,
@@ -32,6 +34,9 @@ enum Kind {
 impl Entry {
     pub fn bytes(id: u32, bytes: &[u8]) -> Option<Self> {
         let block = Self::allocate(id, bytes.len())?;
+        if bytes.is_empty() {
+            return Some(block);
+        }
         block.with_block(|p| {
             // SAFETY: The block was allocated for exactly `bytes.len()` bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), bytes.len()) };
@@ -63,10 +68,16 @@ impl Entry {
                 let handle = unsafe { CopyEnhMetaFileW(source, null()) };
                 (!handle.is_null()).then_some((Self { id, handle, kind: Kind::Enhanced }, size))
             }
-            // Standard HGLOBAL data and registered formats backed by global memory. The size
-            // check fails for opaque handles or zero-size formats rather than dropping them.
+            // Standard HGLOBAL data and registered formats backed by global memory.
             1 | 4..=8 | 10..=13 | 15..=17 | 0xc000..=0xffff => {
-                let size = bounded(unsafe { GlobalSize(source) }, left)?;
+                let size = unsafe { GlobalSize(source) };
+                if size == 0 {
+                    // A movable zero-byte allocation is valid but not lockable. GlobalSize
+                    // also returns zero on an opaque handle; verify the handle before copying.
+                    return (unsafe { GlobalFlags(source) } != GMEM_INVALID_HANDLE)
+                        .then(|| Self::bytes(id, &[]).map(|entry| (entry, 0)))?;
+                }
+                bounded(size, left)?;
                 let entry = with_global(source, |p| {
                     // SAFETY: The original HGLOBAL is locked and its allocated size is known.
                     Self::bytes(id, unsafe { std::slice::from_raw_parts(p.cast::<u8>(), size) })
@@ -177,6 +188,18 @@ mod tests {
     use windows_sys::Win32::Graphics::Gdi::{
         CloseEnhMetaFile, CloseMetaFile, CreateEnhMetaFileW, CreateMetaFileW, LOGPALETTE, Rectangle,
     };
+
+    #[test]
+    fn an_empty_global_format_is_copied_without_trying_to_lock_it() {
+        let original = Entry::bytes(0xc001, &[]).unwrap();
+        let (copy, charged) = Entry::duplicate(original.id, original.handle, 0).unwrap();
+        assert_eq!(charged, 0);
+        assert_ne!(copy.handle, original.handle);
+        drop(original);
+        assert_eq!(unsafe { GlobalSize(copy.handle) }, 0);
+        assert_ne!(unsafe { GlobalFlags(copy.handle) }, GMEM_INVALID_HANDLE);
+        assert!(Entry::duplicate(0xc001, null_mut(), 0).is_none());
+    }
 
     #[test]
     fn gdi_formats_copy_real_in_memory_objects_without_a_clipboard() {

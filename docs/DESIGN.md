@@ -2272,9 +2272,9 @@ the conversion is limited to 8192 pixels on either side and 96 MiB of decoded pi
 A picture send starts only from a visibly empty input. Switch backs up the current Windows
 clipboard before replacing it (including classic and enhanced metafiles and palettes; up to 64
 formats and 192 MiB). If something cannot be backed up, no key goes until the user explicitly
-chooses **Send anyway (your clipboard will not be put back)**. This does not override the send gate
-and never carries over to a queued or later send. If no backup can be taken even on that attempt,
-Switch clears its temporary image at the end instead of restoring the original.
+chooses **Send anyway (some of your clipboard cannot be put back)**. This does not override the send
+gate and never carries over to a queued or later send. Switch restores every format it could save,
+including empty global-memory formats; if none could be saved, it clears its temporary image.
 Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
 to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
 confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during

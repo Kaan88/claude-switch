@@ -9,8 +9,8 @@
 - Chat: paste several pictures into one message. Each has its own removable thumbnail, and they
   reach Claude Code in the order you pasted them. Large screenshots, including dual-4K captures,
   take less draft space.
-- Chat preserves clipboard contents such as Office metafiles when sending pictures. If they can’t
-  be saved, Chat asks before replacing them and tells you if putting them back failed.
+- Chat preserves clipboard contents such as Office metafiles when sending pictures. If only part
+  can be saved, Chat asks before replacing it and puts back what it could save.
 - Chat restores the clipboard even if you close the sending tab while a picture is on its way.
 
 ## 0.1.7 (2026-11-28)
