@@ -159,6 +159,7 @@ impl Chat {
             .or_else(|| self.reason.map(reason))
             .or_else(|| self.waiting())
             .or_else(|| self.held_notice())
+            .or_else(|| (self.queue.is_some() && self.pictures_loading()).then_some("Preparing pasted pictures…"))
             .or_else(|| self.recall.waiting().then_some("Loading earlier prompts…"))
             .or_else(|| {
                 self.queue.as_ref().map(|queue| {
@@ -318,10 +319,10 @@ impl Draw<'_> {
         let more = if pages > 1 { 62.0 } else { 0.0 };
         let slot = ((r.right() - x - more) / CHIPS_PER_PAGE as f32 - 6.0).clamp(0.0, 150.0);
         for (i, chip) in chat.chips.iter().enumerate().skip(chat.chip_page * CHIPS_PER_PAGE).take(CHIPS_PER_PAGE) {
-            if let Chip::Clipboard(pic) = chip {
+            if chip.picture_bytes().is_some() {
                 let card = Rect::new(x, r.y + 1.0, slot.min(65.0), 42.0);
                 p.rbox(card, 5.0, self.pal.bar);
-                if let Some(im) = &pic.thumbnail {
+                if let Some(im) = chip.picture().and_then(|pic| pic.thumbnail.as_ref()) {
                     let s = ((card.w - 3.0).max(0.0) / im.w as f32).min(40.0 / im.h as f32);
                     let (w, h) = (im.w as f32 * s, im.h as f32 * s);
                     p.image(&im.rgba, im.w, im.h, Rect::new(card.cx() - w / 2.0, card.cy() - h / 2.0, w, h), 4.0, 1.0);
@@ -331,7 +332,11 @@ impl Draw<'_> {
                         11.5,
                         card.x + 6.0,
                         card.cy() + 4.0,
-                        "Picture",
+                        match chip {
+                            Chip::Loading(_) => "Loading…",
+                            Chip::PictureFailed => "Failed",
+                            _ => "Picture",
+                        },
                         self.pal.text,
                         (card.w - 12.0).max(0.0),
                     );

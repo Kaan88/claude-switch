@@ -2265,16 +2265,25 @@ needs a capture from a real session and is not attempted.
 Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps
 its own picture data and thumbnail in memory, in paste order. Each attachment has its own remove
 button, with paging for more than three at a time. A draft can hold up to 20 pasted pictures and
-256 MiB of picture data, up to 96 MiB per picture. Each picture stores only one format: PNG if
-available, then DIBV5, then DIB. A compatible DIB is packed as PNG when smaller, using the
-existing PNG encoder. PNGs become DIBs temporarily for Windows to supply a bitmap to Claude Code;
-the conversion is limited to 8192 pixels on either side and 96 MiB of decoded pixels.
+256 MiB of picture data, up to 96 MiB per picture. All tabs together have a 512 MiB draft-picture
+budget, including snapshots still being prepared. The app reserves space before copying and gives
+it back when the data is no longer held, or when compression makes it smaller.
+Each picture stores only one format: PNG if available, then DIBV5, then DIB. A bounded worker makes
+the thumbnail and packs compatible DIBs as PNG when smaller. A removable Loading chip occupies
+the picture's spot meanwhile. Send waits for it; if preparation fails, remove or repaste that
+picture before sending. The worker samples PNG rows for ordinary thumbnails without retaining a
+full decoded image.
 A picture send starts only from a visibly empty input. Switch backs up the current Windows
 clipboard before replacing it (including classic and enhanced metafiles and palettes; up to 64
-formats and 192 MiB). If something cannot be backed up, no key goes until the user explicitly
+formats and 192 MiB, copied directly into owned Windows blocks under the clipboard lock).
+If something cannot be backed up, no key goes until the user explicitly
 chooses **Send anyway (some of your clipboard cannot be put back)**. This does not override the send
 gate and never carries over to a queued or later send. Switch restores every format it could save,
 including empty global-memory formats; if none could be saved, it clears its temporary image.
+Another bounded worker prepares the first picture for the handoff, then prepares just the next
+one while Claude Code reads the current picture. PNGs decode into the final Windows DIB block
+with room left for its header from the start (up to 8192 pixels on either side and 96 MiB of
+decoded pixels). The UI publishes those blocks without copying the decoded image again.
 Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
 to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
 confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during

@@ -270,6 +270,10 @@ pub(super) fn new_image_marker(screen: &Screen, previous: &[u32]) -> Option<u32>
     (rest.trim().is_empty() && !previous.contains(&id)).then_some(id)
 }
 
+pub(super) fn shows_image_markers(screen: &Screen, expected: &[u32]) -> bool {
+    input_rows(screen).is_some_and(|rows| after_markers(&rows.join("\n"), expected) == Some(""))
+}
+
 /// How many rows a multi-line input may take on the screen.
 const INPUT_ROWS: usize = 40;
 /// How Claude Code shows a long paste on its input line (to confirm in a live session).

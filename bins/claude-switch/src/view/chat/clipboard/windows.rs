@@ -14,10 +14,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow
 use windows_sys::w;
 
 use super::{
-    Backup, Format, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture, RestorePoll, RestoreReport,
-    ShowError, decode_png, dib, png_as_dib, png_dimensions, png_thumbnail, smaller_png, valid_dimensions,
+    Backup, DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture,
+    RestorePoll, RestoreReport, ShowError, budget, dib, dib_size, png_dimensions, png_into_dib, png_thumbnail,
+    smaller_png, valid_dimensions,
+    worker::{Lane, Task},
 };
-use formats::Entry;
+use formats::{Entry, PreparedBlock};
 
 const BITMAP: u32 = 2;
 const DIB: u32 = 8;
@@ -81,6 +83,8 @@ enum ReadError {
     Unavailable,
     TooLarge,
     PngDimensions,
+    DraftFull,
+    AppFull,
 }
 
 impl Open {
@@ -95,25 +99,29 @@ impl Open {
         id != 0 && unsafe { IsClipboardFormatAvailable(id) } != 0
     }
 
-    fn read(&self, id: u32, limit: usize) -> Result<Format, ReadError> {
+    fn read(&self, id: u32, room: usize) -> Result<Format, ReadError> {
         // SAFETY: Only HGLOBAL formats reach this method. This guard keeps the clipboard open;
         // the OS owns the handle, so lock it only long enough to copy its bounded contents.
         unsafe {
             let handle = GetClipboardData(id);
             let size = if handle.is_null() { 0 } else { GlobalSize(handle) };
-            if size > limit {
+            if size > MAX_PICTURE_BYTES {
                 return Err(ReadError::TooLarge);
+            }
+            if size > room {
+                return Err(ReadError::DraftFull);
             }
             if size == 0 {
                 return Err(ReadError::Unavailable);
             }
+            let charge = budget::DRAFT_PICTURES.reserve(size).ok_or(ReadError::AppFull)?;
             let ptr = GlobalLock(handle);
             if ptr.is_null() {
                 return Err(ReadError::Unavailable);
             }
             let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).into();
             GlobalUnlock(handle);
-            Ok(Format { id, bytes })
+            Ok(Format { id, bytes, charge: Some(charge) })
         }
     }
 
@@ -176,33 +184,50 @@ impl Drop for Open {
     }
 }
 
-pub(in crate::view::chat) fn picture() -> Result<Option<Picture>, &'static str> {
+pub(in crate::view::chat) fn picture(
+    room: usize,
+    wake: Option<crate::view::Wake>,
+) -> Result<Option<LoadingPicture>, &'static str> {
     if STAGING.load(Ordering::Acquire) {
         return Err(BUSY);
     }
     // SAFETY: The registered name is static and NUL terminated.
     let png_id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     let open = Open::new(None)?;
-    let selected = preferred_picture(png_id, open.available(BITMAP), |id| {
-        open.available(id).then(|| open.read(id, MAX_PICTURE_BYTES))
-    })?;
+    let selected =
+        preferred_picture(png_id, open.available(BITMAP), |id| open.available(id).then(|| open.read(id, room)))?;
     drop(open);
-    let Some(mut format) = selected else { return Ok(None) };
-    let thumbnail = if format.id == png_id {
-        let decoded = decode_png(&format.bytes).ok_or("Chat couldn’t decode the clipboard PNG.")?;
-        png_thumbnail(decoded)
-    } else if let Some(dib) = dib(&format.bytes) {
-        let thumbnail = dib.thumbnail();
-        if png_id != 0
-            && let Some(bytes) = smaller_png(&dib, format.bytes.len())
-        {
-            format = Format { id: png_id, bytes: bytes.into() };
-        }
-        thumbnail
-    } else {
-        None
-    };
-    Ok(Some(Picture { format, thumbnail }))
+    let Some(format) = selected else { return Ok(None) };
+    Ok(Some(start_preview(format, png_id, wake)?))
+}
+
+fn start_preview(
+    mut format: Format,
+    png_id: u32,
+    wake: Option<crate::view::Wake>,
+) -> Result<LoadingPicture, &'static str> {
+    let bytes = format.bytes.len();
+    let task = Task::start(Lane::Preview, wake, move || {
+        let thumbnail = if format.id == png_id {
+            Some(png_thumbnail(&format.bytes).ok_or("Chat couldn’t decode the clipboard PNG.")?)
+        } else if let Some(dib) = dib(&format.bytes) {
+            let thumbnail = dib.thumbnail();
+            if png_id != 0
+                && let Some(bytes) = smaller_png(&dib, format.bytes.len())
+            {
+                format.id = png_id;
+                format.bytes = bytes.into_boxed_slice();
+                if let Some(charge) = &mut format.charge {
+                    charge.shrink(format.bytes.len());
+                }
+            }
+            thumbnail
+        } else {
+            None
+        };
+        Ok(Picture { format: std::sync::Arc::new(format), thumbnail })
+    })?;
+    Ok(LoadingPicture { bytes, task })
 }
 
 fn preferred_picture(
@@ -212,6 +237,8 @@ fn preferred_picture(
 ) -> Result<Option<Format>, &'static str> {
     let mut too_large = false;
     let mut too_wide = false;
+    let mut draft_full = false;
+    let mut app_full = false;
     for id in [png_id, DIB_V5, DIB].into_iter().filter(|id| *id != 0) {
         let Some(read) = read(id) else { continue };
         has_picture = true;
@@ -231,10 +258,16 @@ fn preferred_picture(
             Ok(format) => return Ok(Some(format)),
             Err(ReadError::TooLarge) => too_large = true,
             Err(ReadError::PngDimensions) => too_wide = true,
+            Err(ReadError::DraftFull) => draft_full = true,
+            Err(ReadError::AppFull) => app_full = true,
             Err(ReadError::Unavailable) => {}
         }
     }
-    if too_large {
+    if app_full {
+        Err(budget::APP_SIZE)
+    } else if draft_full {
+        Err(DRAFT_SIZE)
+    } else if too_large {
         Err(PICTURE_SIZE)
     } else if too_wide {
         Err(PNG_DIMENSIONS)
@@ -243,6 +276,32 @@ fn preferred_picture(
     } else {
         Ok(None)
     }
+}
+
+pub(in crate::view::chat) struct PreparedPicture(Vec<(u32, PreparedBlock)>);
+
+impl PreparedPicture {
+    #[cfg(test)]
+    pub fn sample() -> Self {
+        Self(Vec::new())
+    }
+}
+
+pub(in crate::view::chat) fn prepare(
+    picture: &Picture,
+    wake: Option<crate::view::Wake>,
+) -> Result<Task<PreparedPicture>, &'static str> {
+    let source = picture.format.clone();
+    Task::start(Lane::Handoff, wake, move || {
+        let mut entries = Vec::new();
+        if !matches!(source.id, DIB | DIB_V5) {
+            let size = dib_size(&source.bytes).ok_or(WRITE)?;
+            let block = PreparedBlock::fill(DIB_V5, size, |out| png_into_dib(&source.bytes, out)).ok_or(WRITE)?;
+            entries.push((DIB_V5, block));
+        }
+        entries.push((source.id, PreparedBlock::copy(source.id, &source.bytes).ok_or(WRITE)?));
+        Ok(PreparedPicture(entries))
+    })
 }
 
 struct Session {
@@ -278,19 +337,14 @@ impl Lease {
         Ok(Self { session: Some(session), saved: None, failed: false })
     }
 
-    pub fn show(&mut self, picture: &Picture, allow_loss: bool) -> Result<(), ShowError> {
+    pub fn show(&mut self, picture: PreparedPicture, allow_loss: bool) -> Result<(), ShowError> {
         let session = self.session.as_ref().unwrap();
         let write_failed = ShowError::Other(WRITE);
-        // Allocate everything before opening/emptying the clipboard. PNG conversion can take
-        // time and must not hold the system clipboard open.
+        // The worker already prepared the large global blocks. Only the two tiny tags need
+        // allocation here. Back up the clipboard under the same lock used for the replacement.
         let mut marker = Entry::bytes(session.marker, &[1]).ok_or(write_failed)?;
         let mut entries = vec![Entry::bytes(session.excluded, &[0; 4]).ok_or(write_failed)?];
-        let source = &picture.format;
-        if !matches!(source.id, DIB | DIB_V5) {
-            let dib = png_as_dib(&source.bytes).ok_or(write_failed)?;
-            entries.push(Entry::bytes(DIB_V5, &dib).ok_or(write_failed)?);
-        }
-        entries.push(Entry::bytes(source.id, &source.bytes).ok_or(write_failed)?);
+        entries.extend(picture.0.into_iter().map(|(id, block)| block.into_entry(id)));
         let open = Open::new(Some(&session.owner)).map_err(ShowError::Other)?;
         if self.saved.is_some() {
             if !session.owner.owns(session.marker) {
@@ -453,7 +507,7 @@ mod tests {
         let mut reads = Vec::new();
         let result = preferred_picture(png, true, |id| {
             reads.push(id);
-            Some(Ok(Format { id, bytes: header.clone().into() }))
+            Some(Ok(Format { id, bytes: header.clone().into(), charge: None }))
         });
         assert_eq!(result.unwrap().unwrap().id, png);
         assert_eq!(reads, [png]);
@@ -461,11 +515,17 @@ mod tests {
         reads.clear();
         let result = preferred_picture(png, true, |id| {
             reads.push(id);
-            Some(if id == png { Err(ReadError::TooLarge) } else { Ok(Format { id, bytes: [1].into() }) })
+            Some(if id == png {
+                Err(ReadError::TooLarge)
+            } else {
+                Ok(Format { id, bytes: Box::new([1]), charge: None })
+            })
         });
         assert_eq!(result.unwrap().unwrap().id, DIB_V5);
         assert_eq!(reads, [png, DIB_V5]);
         assert_eq!(preferred_picture(png, true, |_| Some(Err(ReadError::TooLarge))), Err(PICTURE_SIZE));
+        assert_eq!(preferred_picture(png, true, |_| Some(Err(ReadError::DraftFull))), Err(DRAFT_SIZE));
+        assert_eq!(preferred_picture(png, true, |_| Some(Err(ReadError::AppFull))), Err(budget::APP_SIZE));
     }
 
     #[test]

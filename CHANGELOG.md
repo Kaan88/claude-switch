@@ -12,6 +12,8 @@
 - Chat preserves clipboard contents such as Office metafiles when sending pictures. If only part
   can be saved, Chat asks before replacing it and puts back what it could save.
 - Chat restores the clipboard even if you close the sending tab while a picture is on its way.
+- Chat prepares large pasted pictures in the background and limits how much picture data drafts
+  can keep across all tabs.
 
 ## 0.1.7 (2026-11-28)
 

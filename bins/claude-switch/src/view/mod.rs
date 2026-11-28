@@ -476,8 +476,10 @@ impl AppState {
             self.chat_input_tick(cx);
             return;
         }
-        let Some(tab) = self.tabs.shown_mut() else { return };
-        let Some(pane) = &mut tab.pane else { return };
+        let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) else {
+            self.chat_input_tick(cx);
+            return;
+        };
         if output || pane.next.is_none_or(|at| at <= now) {
             pane.model.poll();
             // Chat's panel lists the shells among its sections; the Session view on their page.
@@ -512,8 +514,14 @@ impl AppState {
             return;
         }
         let area = self.session_view.pane_area;
-        let Some(tab) = self.tabs.shown_mut() else { return };
-        let Some(pane) = &mut tab.pane else { return };
+        let Some(tab) = self.tabs.shown_mut() else {
+            self.chat_input_tick(cx);
+            return;
+        };
+        let Some(pane) = &mut tab.pane else {
+            self.chat_input_tick(cx);
+            return;
+        };
         if pane.model.collect() {
             if pane.chat.enabled || pane.ui.overlay_open() || area.w <= 0.0 {
                 cx.request_redraw_all();

@@ -727,7 +727,7 @@ fn undo_and_redo_walk_every_kind_of_draft_edit_with_its_caret_and_selection() {
         assert!(chat.edit_key(&KeyName::Char(c), none, Some(&c.to_string())));
     }
     // A paste, then a cut of "world".
-    chat.paste_from(false, || Some(" PASTE".into()), || Ok(None));
+    chat.paste_from(false, || Some(" PASTE".into()), |_| Ok(None));
     assert_eq!(chat.editor.text, "hello world PASTE");
     chat.editor.move_to(6, false);
     chat.editor.move_to(11, true);

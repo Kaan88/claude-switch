@@ -353,6 +353,11 @@ impl AppState {
         if let Some(report) = report {
             self.report_clipboard_failure(&report, now);
         }
+        for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
+            if pane.chat.collect_pictures() {
+                cx.request_redraw_all();
+            }
+        }
     }
 
     pub(super) fn report_clipboard_failure(&mut self, report: &clipboard::RestoreReport, now: Instant) {
@@ -932,25 +937,28 @@ impl Chat {
     }
 
     pub(super) fn paste_clipboard(&mut self, picture_only: bool) {
-        self.paste_from(picture_only, platform::clipboard_text, clipboard::picture);
+        let wake = self.clipboard_wake.clone();
+        self.paste_from(picture_only, platform::clipboard_text, |room| {
+            clipboard::picture(room, wake).map(|picture| picture.map(Chip::Loading))
+        });
     }
 
     pub(super) fn paste_from(
         &mut self,
         picture_only: bool,
         text: impl FnOnce() -> Option<String>,
-        picture: impl FnOnce() -> Result<Option<clipboard::Picture>, &'static str>,
+        picture: impl FnOnce(usize) -> Result<Option<Chip>, &'static str>,
     ) {
         if !picture_only && let Some(text) = text().filter(|s| !s.is_empty()) {
             self.recall.end();
             self.editor.paste(&text);
         } else {
-            let result = match picture() {
-                Ok(Some(picture)) => self.add_picture(picture),
-                Ok(None) if picture_only => Err("The clipboard doesn’t contain an available picture."),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
+            let room = clipboard::draft_room(self.chips.iter().filter_map(Chip::picture_bytes));
+            let result = room.and_then(|room| match picture(room)? {
+                Some(picture) => self.add_picture(picture, room),
+                None if picture_only => Err("The clipboard doesn’t contain an available picture."),
+                None => Ok(()),
+            });
             if let Err(error) = result {
                 self.error = Some(error);
                 self.retry = None;
@@ -959,18 +967,41 @@ impl Chat {
         self.recall.cancel_load();
     }
 
-    fn add_picture(&mut self, picture: clipboard::Picture) -> Result<(), &'static str> {
-        clipboard::check_draft(
-            self.chips.iter().filter_map(Chip::picture).map(clipboard::Picture::bytes),
-            picture.bytes(),
-        )?;
+    fn add_picture(&mut self, picture: Chip, room: usize) -> Result<(), &'static str> {
+        if picture.picture_bytes().unwrap() > room {
+            return Err(clipboard::DRAFT_SIZE);
+        }
         self.recall.end();
         self.clear_clipboard_offer();
-        self.chips.push(Chip::Clipboard(picture));
+        self.chips.push(picture);
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
         self.retry = None;
         Ok(())
+    }
+
+    pub(super) fn collect_pictures(&mut self) -> bool {
+        let mut changed = false;
+        for chip in &mut self.chips {
+            let Chip::Loading(picture) = chip else { continue };
+            let Some(result) = picture.task.take() else { continue };
+            changed = true;
+            *chip = match result {
+                Ok(picture) => Chip::Clipboard(picture),
+                Err(error) => {
+                    self.error = Some(error);
+                    self.retry = None;
+                    // Never submit just the remaining pictures and caption.
+                    self.queue = None;
+                    Chip::PictureFailed
+                }
+            };
+        }
+        changed
+    }
+
+    pub(super) fn pictures_loading(&self) -> bool {
+        self.chips.iter().any(|chip| matches!(chip, Chip::Loading(_)))
     }
 
     pub(super) fn remove_chip(&mut self, i: usize) {

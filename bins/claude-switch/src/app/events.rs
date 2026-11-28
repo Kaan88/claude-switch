@@ -318,7 +318,10 @@ impl App for AppState {
                 }
             }
             Msg::SessionView => self.session_ready(cx),
-            Msg::ChatClipboard => self.chat_clipboard_tick(cx),
+            Msg::ChatClipboard => {
+                self.chat_clipboard_tick(cx);
+                self.chat_input_tick(cx);
+            }
             Msg::ThemeFile(result) => {
                 self.theme_file(result);
                 cx.request_redraw_all();

@@ -182,8 +182,12 @@ impl Chat {
             Some("Waiting for Claude Code to show the command on its input line…")
         } else if self.staging.lines.is_some() {
             Some("Waiting for Claude Code to show the message on its input line…")
-        } else if self.image_wait.is_some() {
-            Some("Waiting for Claude Code to confirm the pasted pictures…")
+        } else if let Some(wait) = &self.image_wait {
+            Some(if wait.preparing() {
+                "Preparing pasted pictures…"
+            } else {
+                "Waiting for Claude Code to confirm the pasted pictures…"
+            })
         } else if self.staging.takeback.is_some() {
             Some("Taking your message back from Claude Code's input…")
         } else if self.staging.command.is_some() {

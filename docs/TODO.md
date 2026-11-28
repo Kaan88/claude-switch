@@ -149,9 +149,10 @@ as the second account, Windows Terminal, the desktop hand-over.
   sample's model (strip `[1m]`; check how Claude Code matches the key and its order: env var, per
   model, top level) and update DESIGN.md, "Automatic handover instead of compaction". Meanwhile the
   owner uses a set 40 %.
-- **Chat takes only one pasted picture** — done, including clipboard preservation and large
-  screenshots. Live verification still to run: paste and remove thumbnails in the app, check
-  restoration after copying from Office, and record the two-picture `queued` script against Claude Code.
+- **Chat takes only one pasted picture** — done, including clipboard preservation, background picture
+  preparation, and draft memory limits. Live verification still to run: paste and remove large
+  screenshots, close a tab during handoff, check restoration after copying from Office, and record
+  the two-picture `queued` script against Claude Code.
 - **"When the context reaches" offers 40 %** (owner, 2026-11-29). The menu has 50-90 % only; 40 %
   (400k of a 1M window) is reachable only by editing `config.json` with Switch closed. Add 40 % to the
   menu (the kept range is already 40-95).

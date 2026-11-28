@@ -9,7 +9,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetEnhMetaFileBits, GetMetaFileBitsEx, GetPaletteEntries, HMETAFILE, PALETTEENTRY,
 };
 use windows_sys::Win32::System::DataExchange::{METAFILEPICT, SetClipboardData};
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalFlags, GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFlags, GlobalLock, GlobalSize, GlobalUnlock,
+};
 
 const METAFILE: u32 = 3;
 const PALETTE: u32 = 9;
@@ -28,6 +30,46 @@ enum Kind {
     Classic(HMETAFILE),
     Enhanced,
     Palette,
+}
+
+/// A movable global block made by a worker, unlocked before transfer to the window thread.
+/// The integer is just the global handle, not a borrowed pointer or a thread-affine GDI object.
+pub(super) struct PreparedBlock(usize);
+
+impl PreparedBlock {
+    pub fn copy(id: u32, bytes: &[u8]) -> Option<Self> {
+        Some(Self::take(Entry::bytes(id, bytes)?))
+    }
+
+    pub fn fill(id: u32, size: usize, fill: impl FnOnce(&mut [u8]) -> Option<()>) -> Option<Self> {
+        // SAFETY: The whole slice is initialized before passing it to Rust code.
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) };
+        if handle.is_null() {
+            return None;
+        }
+        let entry = Entry { id, handle, kind: Kind::Global };
+        entry.with_block(|ptr| fill(unsafe { std::slice::from_raw_parts_mut(ptr.cast(), size) }))??;
+        Some(Self::take(entry))
+    }
+
+    fn take(mut entry: Entry) -> Self {
+        let handle = std::mem::replace(&mut entry.handle, null_mut());
+        Self(handle as usize)
+    }
+
+    pub fn into_entry(mut self, id: u32) -> Entry {
+        let handle = std::mem::take(&mut self.0) as HGLOBAL;
+        Entry { id, handle, kind: Kind::Global }
+    }
+}
+
+impl Drop for PreparedBlock {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: An unpublished block is still ours, on either thread.
+            unsafe { GlobalFree(self.0 as HGLOBAL) };
+        }
+    }
 }
 
 /// The caller holds the clipboard open for handles read from it.

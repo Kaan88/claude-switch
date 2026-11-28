@@ -5,10 +5,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod budget;
 #[cfg(windows)]
 mod windows;
+pub(super) mod worker;
 #[cfg(windows)]
-pub(super) use windows::{Lease, picture, restore_tick, shutdown};
+pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
 
 pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
@@ -68,14 +70,29 @@ pub(super) enum RestorePoll {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Picture {
-    format: Format,
+    format: Arc<Format>,
     pub thumbnail: Option<Thumbnail>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Format {
     id: u32,
-    bytes: Arc<[u8]>,
+    bytes: Box<[u8]>,
+    charge: Option<budget::Charge<'static>>,
+}
+
+impl PartialEq for Format {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Format {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LoadingPicture {
+    pub(super) bytes: usize,
+    pub(super) task: worker::Task<Picture>,
 }
 
 impl Picture {
@@ -86,7 +103,7 @@ impl Picture {
     #[cfg(test)]
     pub fn sample(red: u8) -> Self {
         Self {
-            format: Format { id: 8, bytes: Arc::from([red]) },
+            format: Arc::new(Format { id: 8, bytes: Box::new([red]), charge: None }),
             thumbnail: Some(Thumbnail { rgba: vec![red, 0, 0, 255], w: 1, h: 1 }),
         }
     }
@@ -109,28 +126,26 @@ pub(super) const DRAFT_SIZE: &str =
     "This draft can hold at most 256 MiB of pasted pictures. Remove a picture and try again.";
 pub(super) const DRAFT_COUNT: &str = "This draft can hold at most 20 pasted pictures. Remove a picture and try again.";
 
-pub(super) fn check_draft(pictures: impl Iterator<Item = usize>, added: usize) -> Result<(), &'static str> {
+pub(super) fn draft_room(pictures: impl Iterator<Item = usize>) -> Result<usize, &'static str> {
     let (count, bytes) = pictures.fold((0, 0), |(count, bytes), size| (count + 1, bytes + size));
-    if count >= MAX_PICTURES {
-        Err(DRAFT_COUNT)
-    } else if bytes + added > MAX_DRAFT_BYTES {
-        Err(DRAFT_SIZE)
-    } else {
-        Ok(())
-    }
+    if count >= MAX_PICTURES { Err(DRAFT_COUNT) } else { Ok(MAX_DRAFT_BYTES.saturating_sub(bytes)) }
 }
 
 fn valid_dimensions(w: u32, h: u32) -> bool {
     w != 0 && h != 0 && w.max(h) <= MAX_DIM && u64::from(w) * u64::from(h) * 4 <= MAX_PICTURE_BYTES as u64
 }
 
-fn thumbnail(w: u32, h: u32, pixel: impl Fn(usize, usize) -> [u8; 4]) -> Option<Thumbnail> {
+fn thumb_size(w: u32, h: u32) -> Option<(u32, u32)> {
     if w == 0 || h == 0 || w.max(h) > MAX_DIM {
         return None;
     }
     let longest = w.max(h);
     let scale = 96.min(longest);
-    let (tw, th) = ((w * scale / longest).max(1), (h * scale / longest).max(1));
+    Some(((w * scale / longest).max(1), (h * scale / longest).max(1)))
+}
+
+fn thumbnail(w: u32, h: u32, pixel: impl Fn(usize, usize) -> [u8; 4]) -> Option<Thumbnail> {
+    let (tw, th) = thumb_size(w, h)?;
     let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
     for y in 0..th {
         for x in 0..tw {
@@ -204,7 +219,7 @@ fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     ))
 }
 
-fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+fn png_reader(data: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
     let (w, h) = png_dimensions(data)?;
     if !valid_dimensions(w, h) {
         return None;
@@ -213,32 +228,53 @@ fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     // dual-screen pictures: enforce its own pixel budget both before and after decoding.
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let size = reader.output_buffer_size()?;
-    if size > MAX_PICTURE_BYTES {
-        return None;
-    }
-    let mut pixels = vec![0; size];
-    let frame = reader.next_frame(&mut pixels).ok()?;
-    if !valid_dimensions(frame.width, frame.height) || frame.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    pixels.truncate(frame.buffer_size());
-    let rgba = match frame.color_type {
-        png::ColorType::Rgba => pixels,
-        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
-        png::ColorType::Grayscale => pixels.into_iter().flat_map(|g| [g, g, g, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => pixels.as_chunks::<2>().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect(),
-        png::ColorType::Indexed => return None,
-    };
-    Some((rgba, frame.width, frame.height))
+    decoder.read_info().ok()
 }
 
-fn png_thumbnail((pixels, w, h): (Vec<u8>, u32, u32)) -> Option<Thumbnail> {
-    thumbnail(w, h, |x, y| {
-        let at = (y * w as usize + x) * 4;
-        pixels[at..at + 4].try_into().unwrap()
-    })
+fn rgba(pixel: &[u8]) -> [u8; 4] {
+    match pixel {
+        &[r, g, b, a] => [r, g, b, a],
+        &[r, g, b] => [r, g, b, 255],
+        &[g, a] => [g, g, g, a],
+        &[g] => [g, g, g, 255],
+        _ => unreachable!("PNG was normalized to one to four byte channels"),
+    }
+}
+
+fn png_thumbnail(data: &[u8]) -> Option<Thumbnail> {
+    let mut reader = png_reader(data)?;
+    let (w, h) = reader.info().size();
+    // Adam7 passes and animated first frames need reconstruction. This uncommon case still
+    // uses only one full-size allocation, on the preview worker.
+    if reader.info().interlaced || reader.info().animation_control.is_some() {
+        drop(reader);
+        let mut bitmap = vec![0; dib_size(data)?];
+        png_into_dib(data, &mut bitmap)?;
+        return dib(&bitmap)?.thumbnail();
+    }
+    let (color, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight || color == png::ColorType::Indexed {
+        return None;
+    }
+    let channels = color.samples();
+    let (tw, th) = thumb_size(w, h)?;
+    let mut thumbnail = Thumbnail { w: tw, h: th, rgba: Vec::with_capacity((tw * th * 4) as usize) };
+    let mut ty = 0;
+    for y in 0..h {
+        let row = reader.next_row().ok()??;
+        if row.data().len() != w as usize * channels {
+            return None;
+        }
+        if ty < th && ty * h / th == y {
+            for x in 0..tw {
+                let at = (x * w / tw) as usize * channels;
+                thumbnail.rgba.extend(rgba(&row.data()[at..at + channels]));
+            }
+            ty += 1;
+        }
+    }
+    reader.finish().ok()?;
+    Some(thumbnail)
 }
 
 /// Encode rows rather than allocating a second full-size pixel buffer. Keep the DIB if the
@@ -270,19 +306,45 @@ fn smaller_png(dib: &Dib<'_>, original: usize) -> Option<Vec<u8>> {
 
 /// Windows synthesizes CF_BITMAP from a DIB, but not from a registered PNG format.
 /// Materialize a DIB only for the handoff, without retaining it in the draft.
-fn png_as_dib(data: &[u8]) -> Option<Vec<u8>> {
-    let (mut pixels, w, h) = decode_png(data)?;
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+const DIB_HEADER: usize = 124;
+
+fn dib_size(data: &[u8]) -> Option<usize> {
+    let (w, h) = png_dimensions(data)?;
+    valid_dimensions(w, h).then(|| DIB_HEADER + w as usize * h as usize * 4)
+}
+
+/// Decode at the final address, reserving the DIB header up front. For RGB and grayscale,
+/// expand backwards into the rest of the same pixel block so no second image buffer is needed.
+fn png_into_dib(data: &[u8], block: &mut [u8]) -> Option<()> {
+    let mut reader = png_reader(data)?;
+    if block.len() != dib_size(data)? {
+        return None;
     }
-    let mut header = [0; 124];
+    let (header, pixels) = block.split_at_mut(DIB_HEADER);
+    let frame = reader.next_frame(pixels).ok()?;
+    let (w, h) = (frame.width, frame.height);
+    if frame.bit_depth != png::BitDepth::Eight || frame.color_type == png::ColorType::Indexed || !valid_dimensions(w, h)
+    {
+        return None;
+    }
+    let pixels_len = w as usize * h as usize * 4;
+    if pixels_len > pixels.len() || pixels_len / 4 * frame.color_type.samples() > frame.buffer_size() {
+        return None;
+    }
+    let channels = frame.color_type.samples();
+    for index in (0..pixels_len / 4).rev() {
+        let from = index * channels;
+        let [r, g, b, a] = rgba(&pixels[from..from + channels]);
+        pixels[index * 4..index * 4 + 4].copy_from_slice(&[b, g, r, a]);
+    }
+    header.fill(0);
     for (at, value) in [
         (0, 124),
         (4, w),
         (8, (-(h as i32)) as u32),
         (12, 0x0020_0001),
         (16, 3),
-        (20, pixels.len() as u32),
+        (20, pixels_len as u32),
         (40, 0xff_0000),
         (44, 0xff00),
         (48, 0xff),
@@ -292,12 +354,21 @@ fn png_as_dib(data: &[u8]) -> Option<Vec<u8>> {
     ] {
         header[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
-    pixels.splice(..0, header);
-    Some(pixels)
+    Some(())
 }
 
 #[cfg(not(windows))]
 pub(super) struct Lease;
+
+#[cfg(not(windows))]
+pub(super) struct PreparedPicture;
+
+#[cfg(all(not(windows), test))]
+impl PreparedPicture {
+    pub fn sample() -> Self {
+        Self
+    }
+}
 
 #[cfg(not(windows))]
 impl Lease {
@@ -305,7 +376,7 @@ impl Lease {
         Err("Picture input is unavailable on this platform.")
     }
 
-    pub fn show(&mut self, _: &Picture, _: bool) -> Result<(), ShowError> {
+    pub fn show(&mut self, _: PreparedPicture, _: bool) -> Result<(), ShowError> {
         unreachable!()
     }
 
@@ -315,8 +386,16 @@ impl Lease {
 }
 
 #[cfg(not(windows))]
-pub(super) fn picture() -> Result<Option<Picture>, &'static str> {
+pub(super) fn picture(_: usize, _: Option<crate::view::Wake>) -> Result<Option<LoadingPicture>, &'static str> {
     Ok(None)
+}
+
+#[cfg(not(windows))]
+pub(super) fn prepare(
+    _: &Picture,
+    _: Option<crate::view::Wake>,
+) -> Result<worker::Task<PreparedPicture>, &'static str> {
+    unreachable!()
 }
 
 #[cfg(not(windows))]
@@ -344,7 +423,7 @@ mod tests {
         assert_eq!((t.w, t.h), (1, 2));
         assert_eq!(t.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
         assert!(dib(&bytes[..bytes.len() - 1]).is_none());
-        assert!(decode_png(&[]).is_none());
+        assert!(png_reader(&[]).is_none());
     }
 
     #[test]
@@ -354,9 +433,9 @@ mod tests {
         assert!(valid_dimensions(w, h));
         assert!(size + 124 < MAX_PICTURE_BYTES);
         assert!(!valid_dimensions(8192, 8192));
-        assert_eq!(check_draft([size; 2].into_iter(), size), Ok(()));
-        assert_eq!(check_draft([MAX_DRAFT_BYTES].into_iter(), 1), Err(DRAFT_SIZE));
-        assert_eq!(check_draft([1; 20].into_iter(), 1), Err(DRAFT_COUNT));
+        assert!(draft_room([size; 2].into_iter()).unwrap() >= size);
+        assert_eq!(draft_room([MAX_DRAFT_BYTES].into_iter()), Ok(0));
+        assert_eq!(draft_room([1; 20].into_iter()), Err(DRAFT_COUNT));
 
         // Exercise the same encoder/decoder on pixels wider than the toolkit's preview limit.
         // The height is small to keep this test quick; the check above covers the full byte budget.
@@ -372,9 +451,26 @@ mod tests {
             srgb: true,
         };
         let encoded = smaller_png(&src, pixels.len()).unwrap();
-        let roundtrip = png_as_dib(&encoded).unwrap();
+        let mut roundtrip = vec![0; dib_size(&encoded).unwrap()];
+        png_into_dib(&encoded, &mut roundtrip).unwrap();
         assert_eq!(&roundtrip[124..], &pixels);
         assert_eq!(dib(&roundtrip).unwrap().pixel(7679, 7), [40; 4]);
+        assert_eq!(png_thumbnail(&encoded).unwrap().rgba, vec![40; 96 * 4]);
+    }
+
+    #[test]
+    fn a_png_expands_rgb_backwards_into_the_final_dib() {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 2, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[1, 2, 3, 4, 5, 6]).unwrap();
+        }
+        let mut bitmap = vec![0; dib_size(&png).unwrap()];
+        png_into_dib(&png, &mut bitmap).unwrap();
+        assert_eq!(&bitmap[DIB_HEADER..], &[3, 2, 1, 255, 6, 5, 4, 255]);
+        assert_eq!(png_thumbnail(&png).unwrap().rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
     #[test]

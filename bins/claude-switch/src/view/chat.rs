@@ -179,16 +179,27 @@ pub enum Side {
     Outputs,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Chip {
     Path(PathBuf),
     Clipboard(clipboard::Picture),
+    Loading(clipboard::LoadingPicture),
+    PictureFailed,
 }
 
 impl Chip {
     fn picture(&self) -> Option<&clipboard::Picture> {
         match self {
             Self::Clipboard(picture) => Some(picture),
+            _ => None,
+        }
+    }
+
+    fn picture_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Clipboard(picture) => Some(picture.bytes()),
+            Self::Loading(picture) => Some(picture.bytes),
+            Self::PictureFailed => Some(0),
             Self::Path(_) => None,
         }
     }
@@ -289,6 +300,8 @@ pub struct Chat {
     fail_enter_once: bool,
     #[cfg(test)]
     fail_clipboard_backup: bool,
+    #[cfg(test)]
+    handoff_tasks: std::collections::VecDeque<clipboard::worker::Task<clipboard::PreparedPicture>>,
     /// A test's tab: gated like a real one (not the demo), with its writes only recorded.
     #[cfg(test)]
     pub(super) scripted: bool,
