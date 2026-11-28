@@ -140,8 +140,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   numbered line (next number) and a `- ` or `* ` bullet; Shift+Enter on an empty item ends the list
   (removes the marker). Mind the send rule for messages starting with `1. ` (0.1.7).
 - **Done: Chat shows incoming session messages, Monitor events and task notifications** as
-  expandable lines, without treating them as typed prompts or mistaking them for a rewind.
-  Checked against Claude Code 2.1.332 transcript shapes and with synthetic replay; not tried live.
+  expandable lines, including one report when a background agent hands back. A delivery can
+  reveal a rewind without counting as a prompt; peer lines leave out artifact boilerplate.
+  Checked against Claude Code 2.1.330 and 2.1.332 shapes and with synthetic replay; not tried live.
 - **Automatic handover ignores a per-model compaction window** (owner, 2026-11-29). With the
   handover on and "When the context reaches" at Claude Code's point, an Opus 5.5 tab at 528k was not
   handed over although `settings.json` has `modelSettings.claude-opus-5-5.autoCompactWindow: 400000`:

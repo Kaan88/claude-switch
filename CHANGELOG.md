@@ -4,7 +4,11 @@
 
 - Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
   task notifications as small expandable lines, not as messages you typed.
-- Chat no longer mistakes an incoming message for a rewind and hides Claude's reply.
+- Chat keeps incoming replies visible and removes rewound turns even when the next turn starts
+  with a delivery rather than a message you typed.
+- Chat and the Session view show a finished background agent's report once, as a task
+  notification. Messages from other sessions no longer show Claude Code's boilerplate about
+  artifacts.
 
 ## 0.1.7 (2026-11-28)
 

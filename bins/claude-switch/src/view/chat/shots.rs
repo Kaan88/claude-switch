@@ -464,12 +464,18 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                     "<task-notification><summary>Monitor event: \"Greenhouse\"</summary><event>Temperature rose.</event></task-notification>"}}),
                 json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
                     "prompt":"<task-notification><summary>Soil report finished.</summary><result>Use less sand.</result></task-notification>"}}),
+                json!({"type":"user","version":"2.1.330","isMeta":true,"turnOrigin":"peer",
+                    "origin":{"kind":"peer","senderTaskId":"seedling-check","handback":true,
+                        "body":"[Subagent hand-back] The following is the report.\n\nThe seed trays are healthy.\nNo treatment needed."},
+                    "message":{"role":"user","content":"<agent-message from=\"seedling-check\">The seed trays are healthy.</agent-message>"}}),
+                json!({"type":"user","origin":{"kind":"task-notification"},"queueTranscriptOnly":true,
+                    "message":{"role":"user","content":"<task-notification><task-id>seedling-check</task-id><status>completed</status><summary>Agent finished.</summary></task-notification>"}}),
                 json!({"type":"assistant","message":{"content":[{"type":"text","text":"I’ll open the vent and adjust the potting mix."}],
                     "stop_reason":"end_turn"}}),
             ];
             std::fs::write(demo.path(), lines.into_iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
             let (mut st, id) = shots::chat_window(dark, &demo);
-            assert_eq!(pane(&mut st, id).model.items.len(), 7);
+            assert_eq!(pane(&mut st, id).model.items.len(), 8);
             let later = shots::show(&mut st, id, shots::IDLE, now);
             (demo, st, later)
         }

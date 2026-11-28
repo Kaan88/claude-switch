@@ -1,4 +1,4 @@
-//! Non-human deliveries in Claude Code 2.1.332. A turn started from idle has a `user` record;
+//! Non-human deliveries in Claude Code 2.1.330–2.1.332. A turn started from idle has a `user` record;
 //! deliveries to a running turn have a `queued_command` attachment. Neither is a typed prompt.
 
 use super::{LineKind, NoticeKind, Value, blocks, notices};
@@ -32,6 +32,12 @@ pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
 
 pub(super) fn task_notice(payload: &str) -> Option<(NoticeKind, String)> {
     let inner = payload.strip_prefix("<task-notification>")?.rsplit_once("</task-notification>")?.0;
+    let result = result(inner);
+    if field(inner, "status") == Some("completed") && result.is_some_and(handback_reference) {
+        // Claude Code also writes this pointer alongside some hand-backs during a turn. The report
+        // is a conversation row; this pointer only supplies status, regardless of record order.
+        return None;
+    }
     let summary = field(inner, "summary").unwrap_or("");
     let event = field(inner, "event");
     let (kind, summary, separator) = if let Some(name) = summary.strip_prefix("Monitor event:")
@@ -42,7 +48,7 @@ pub(super) fn task_notice(payload: &str) -> Option<(NoticeKind, String)> {
         (NoticeKind::TaskNotification, summary, "\n")
     };
     let mut text = String::new();
-    for (sep, part) in [("", Some(summary)), (separator, event), ("\n", result(inner)), ("\n", field(inner, "note"))] {
+    for (sep, part) in [("", Some(summary)), (separator, event), ("\n", result), ("\n", field(inner, "note"))] {
         let Some(part) = part.filter(|s| !s.is_empty()) else { continue };
         // The summary is first for the folded line. Skip IDs, output paths and usage metadata.
         let sep = if text.is_empty() { "" } else { sep };
@@ -68,12 +74,18 @@ pub(super) fn peer_notice(kind: LineKind, value: &Value) -> Option<(NoticeKind, 
         }
         _ => return None,
     };
-    // Agent handbacks share the peer origin, but are not from another session.
-    if origin["kind"] != "peer" || !origin["senderTaskId"].is_null() || origin["handback"] == true {
+    if origin["kind"] != "peer" || value["queueTranscriptOnly"] == true {
         return None;
     }
+    if !origin["senderTaskId"].is_null() || origin["handback"] == true {
+        // Ordinary subagent messages are not completion reports. The generated preamble is one
+        // line; begin the folded preview with the agent's own first line instead.
+        let body = nonempty(&origin["body"])?.strip_prefix("[Subagent hand-back]")?.split_once('\n')?.1.trim();
+        return (!body.is_empty())
+            .then(|| (NoticeKind::TaskNotification, body[..body.floor_char_boundary(notices::MAX_TEXT)].to_owned()));
+    }
     let envelope = || texts(content).find_map(peer_envelope);
-    let body = nonempty(&origin["body"]).or_else(|| envelope().map(|(_, body)| body).filter(|s| !s.is_empty()))?;
+    let body = peer_text(origin["body"].as_str()).or_else(|| peer_text(envelope().map(|(_, body)| body)))?;
     let name = nonempty(&origin["name"]).or_else(|| {
         let (attrs, _) = envelope()?;
         let (_, attr) = attrs.split_once(" from-name=\"")?;
@@ -98,7 +110,21 @@ fn peer_envelope(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (attrs, rest) = envelope.split_once('>')?;
-    Some((attrs, rest.rsplit_once("</cross-session-message>")?.0.trim()))
+    Some((attrs, rest.rsplit_once("</cross-session-message>")?.0))
+}
+
+fn peer_text(text: Option<&str>) -> Option<&str> {
+    const TRAILER: &str = "\n\n<artifact-content-authored-by-others/>";
+    let text = text?;
+    let text = text.split_once(TRAILER).map_or(text, |(body, _)| body).trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn handback_reference(result: &str) -> bool {
+    result.strip_prefix("This agent's report was delivered to you as a message from \"").is_some_and(|rest| {
+        rest.split_once('"')
+            .is_some_and(|(sender, tail)| !sender.is_empty() && tail.starts_with(" (its SubagentHandback call)"))
+    })
 }
 
 fn queued(value: &Value, mode: &str) -> bool {

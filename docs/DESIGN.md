@@ -587,9 +587,10 @@ hidden rather than shown wrongly:
 | --- | --- |
 | Thought | an assistant `thinking` block `{thinking, signature}` with text; about half have none (omitted thinking) and are not shown; thoughts sit inside a tool group without counting as calls. With `"thinkingDisplay":"updates"` on the record, the terminal shows the block's text as an answer line ("· …"), so Chat shows it as answer text |
 | Prompt | a long paste is recorded inside `<pasted_content id="N">` tags, which are taken out (2.1.332); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
-| Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Subagent handbacks are not cross-session messages |
+| Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Both body sources drop the trailing advisory starting at the blank line before `<artifact-content-authored-by-others/>` |
 | Monitor event | 2.1.332: a task notification (next row) with `<summary>Monitor event: "…"</summary>` naming the monitor and an `<event>` holding its text |
 | Task notification | 2.1.332: a `user` record with `origin.kind: "task-notification"` and `turnOrigin: "task_notification"` for a turn started by a task, or a `queued_command` attachment with `commandMode: "task-notification"` (with or without `attachment.origin`) for a delivery during a turn. The `<task-notification>` in `message.content` or `attachment.prompt` supplies the summary and any event, result or note. Stand-alone older user records with the same payload also work without `origin`. `queueTranscriptOnly` task reports and `system` `task_notification` records still update background status without adding a row |
+| Task notification (finished agent's report) | 2.1.330 and 2.1.332: a peer delivery with `origin.senderTaskId` and an `origin.body` starting with `[Subagent hand-back]`. An idle agent report is a `user` record, and a mid-turn report is a `queued_command` attachment with `commandMode: "prompt"`. The line after the preamble is the folded preview. A companion `<task-notification>` that only points to the `SubagentHandback` report still updates agent status, but adds no second row whether it is `queueTranscriptOnly` or delivered during a turn. Ordinary subagent messages without this preamble are not shown here |
 | Answer to an incoming delivery | ordinary `assistant` records with `message.content` text blocks, including text before tool calls (`stop_reason: "tool_use"`) and the reply ending the turn (`"end_turn"`); their `parentUuid` links through the delivery or intervening conversation records. The reader shows complete records as they reach the file; the terminal can show text before the transcript has it |
 | Hook error | `system` `stop_hook_summary` with `hookErrors` (strings); an `attachment` `hook_non_blocking_error` (`hookName`, `stderr`) except for Stop hooks, whose summary already lists it |
 | Hook | an `attachment` `hook_system_message` (`hookName`, `content`), the hook's `systemMessage` |
@@ -611,9 +612,9 @@ selected kinds above. Compaction and API errors keep their cards.
 
 Incoming deliveries use the quiet, expandable notice row, not a prompt bubble. They do not
 become the newest human prompt, confirm a send, appear in recall or Rewind, or split a Branch cut
-or a set of changed files. Their links stay in the active conversation, but a linked `user` record
-from a delivery is not evidence of a rewind. Only a newer typed prompt replacing an older typed
-prompt at the same parent can hide the older prompt and its replies.
+or a set of changed files. An idle delivery that starts a turn can reveal a rewind: it can replace
+an older typed sibling at the same parent, but cannot itself be replaced as a prompt. Queued
+deliveries and transcript-only notices never replace a prompt.
 
 The embedded Markdown viewer renders assistant answers and named Markdown files. Conversation row
 heights are cached and only visible slices are rasterized. Bare or inline-code Markdown paths and
@@ -2172,14 +2173,16 @@ after Cancel, whose own Esc may still be on its way); when
 its choices are on screen or no key can go, the card says the rewind screen is still open, keeps its
 place over the panel card while that screen shows, and goes once it is gone. The rewind writes
 nothing to the transcript, so the Chat view still shows the turns after the chosen prompt until
-the next prompt is written; that prompt names an earlier message as its parent, and from then on
+the next turn is recorded; that turn names an earlier message as its parent, and from then on
 the reader shows the active branch only (`transcript/active.rs`): the chain from the newest record
 back through `parentUuid` (through a compaction boundary by its `logicalParentUuid`). A record is
 left out only when its own parents reach the chain through a typed prompt written before the
-chain's next record there, and that next record is a typed prompt too (the prompt the rewind
-replaced and the one typed after it, or two first prompts when the chain is whole back to its
-start): a recap or notice parented to the previous turn and written after a new prompt becomes the
-newest record without hiding that prompt. Records whose parents lead out of the loaded slice stay until history pages in,
+chain's next record there, and that next record is a typed prompt or an idle delivery
+(`turnOrigin: "peer"` or `"task_notification"`, not `queueTranscriptOnly`). This also applies at
+the start when the chain is whole. The replaced sibling must still be a typed prompt; a delivery
+and its reply are not themselves replaced as siblings. A recap or notice parented to the previous
+turn and written after a new prompt becomes the newest record without hiding that prompt. Records
+whose parents lead out of the loaded slice stay until history pages in,
 and records without a `uuid`, sidechains, a subagent's transcript, and records hanging off the chain
 that do not start with a prompt (tool results recorded against their call, progress, notices) are
 never left out. The Details pages follow the same branch, with two exceptions for what a rewind

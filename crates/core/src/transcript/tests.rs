@@ -824,7 +824,47 @@ fn incoming_deliveries_and_their_answers_are_read_without_a_new_human_prompt() {
 }
 
 #[test]
-fn status_only_task_reports_and_subagent_handbacks_do_not_make_incoming_rows() {
+fn an_agents_handback_supplies_one_report_row_and_its_mirror_only_sets_status() {
+    let handback = json!({"kind":"peer","senderTaskId":"a1","name":"garden-agent","handback":true,
+        "body":"[Subagent hand-back] The following is the report.\n\nSeedlings are ready.\nWater tomorrow."});
+    let envelope = "<agent-message from=\"a1\">[Subagent hand-back] The following is the report.\n\n\
+                    Seedlings are ready.\nWater tomorrow.</agent-message>";
+    let notification = "<task-notification><task-id>a1</task-id><status>completed</status>\
+        <summary>Agent finished.</summary><result>This agent's report was delivered to you as a message from \
+        \"a1\" (its SubagentHandback call). Read it there; it is not repeated here.</result></task-notification>";
+    let idle = json!({"type":"user","version":"2.1.330","uuid":"idle","isMeta":true,"turnOrigin":"peer",
+        "origin":handback,"message":{"role":"user","content":envelope}});
+    let queued = json!({"type":"attachment","version":"2.1.332","uuid":"queued","attachment":{
+        "type":"queued_command","commandMode":"prompt","origin":handback,"prompt":envelope}});
+    let transcript_only = json!({"type":"user","version":"2.1.330","origin":{"kind":"task-notification"},
+        "queueTranscriptOnly":true,"message":{"role":"user","content":notification}});
+    let mirror = json!({"type":"attachment","version":"2.1.332","attachment":{"type":"queued_command",
+        "commandMode":"task-notification","origin":{"kind":"task-notification"},"prompt":notification}});
+    for (delivery, status) in [(idle.clone(), transcript_only), (idle, mirror.clone()), (queued, mirror)] {
+        let folder = Folder::new();
+        let path = folder.session();
+        let reply = json!({"type":"assistant","parentUuid":delivery["uuid"],"uuid":"reply",
+            "message":{"content":[{"type":"text","text":"Thanks for the report."}],"stop_reason":"end_turn"}});
+        fs::write(&path, record(delivery) + &record(status) + &record(reply)).unwrap();
+        let reader = Reader::open(&path, 8192).unwrap();
+        let items: Vec<_> = reader.items().map(|(_, item)| item.kind.clone()).collect();
+        assert_eq!(
+            items,
+            [
+                ItemKind::Notice {
+                    kind: NoticeKind::TaskNotification,
+                    text: "Seedlings are ready.\nWater tomorrow.".into(),
+                },
+                ItemKind::Assistant { markdown: "Thanks for the report.".into() },
+            ]
+        );
+        assert_eq!(reader.view.background.agent_end("a1"), Some(AgentEnd::Finished));
+        assert_eq!(reader.chat().prompt, None);
+    }
+}
+
+#[test]
+fn status_only_task_reports_and_ordinary_agent_messages_stay_hidden() {
     let folder = Folder::new();
     let path = folder.session();
     let notification = "<task-notification><task-id>task-8</task-id><status>completed</status>\
@@ -835,8 +875,8 @@ fn status_only_task_reports_and_subagent_handbacks_do_not_make_incoming_rows() {
         record(json!({"type":"system","subtype":"task_notification","task_id":"task-9","status":"completed",
             "summary":"Bash finished."})),
         record(json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt",
-            "origin":{"kind":"peer","senderTaskId":"a1","name":"agent","body":"Agent report.","handback":true},
-            "prompt":"<agent-message from=\"agent\">Agent report.</agent-message>"}})),
+            "origin":{"kind":"peer","senderTaskId":"a1","name":"agent","body":"Still working."},
+            "prompt":"<agent-message from=\"agent\">Still working.</agent-message>"}})),
         record(
             json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":"Unrecognised payload."}}),
         ),
@@ -845,6 +885,29 @@ fn status_only_task_reports_and_subagent_handbacks_do_not_make_incoming_rows() {
     let reader = Reader::open(&path, 8192).unwrap();
     assert_eq!(reader.items().count(), 0);
     assert_eq!(reader.chat().prompt, None);
+}
+
+#[test]
+fn peer_notices_drop_the_artifact_trailer_from_both_body_sources() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let text = "Read this line.\nAnd this one.";
+    let annotated = format!("{text}\n\n<artifact-content-authored-by-others/>\nArtifact advisory.");
+    let envelope = format!(
+        "<cross-session-message from=\"garden\" from-name=\"garden\">\n{annotated}\n\
+        </cross-session-message>"
+    );
+    let rows = [
+        record(json!({"type":"user","version":"2.1.332","turnOrigin":"peer","isMeta":true,
+            "origin":{"kind":"peer","name":"garden","body":annotated},
+            "message":{"content":envelope}})),
+        record(json!({"type":"attachment","version":"2.1.332","attachment":{"type":"queued_command",
+            "commandMode":"prompt","origin":{"kind":"peer"},"prompt":envelope}})),
+    ];
+    fs::write(&path, rows.concat()).unwrap();
+    let reader = Reader::open(&path, 8192).unwrap();
+    let items: Vec<_> = reader.items().map(|(_, item)| item.kind.clone()).collect();
+    assert_eq!(items, vec![ItemKind::Notice { kind: NoticeKind::PeerMessage, text: format!("@garden: {text}") }; 2]);
 }
 
 #[test]
