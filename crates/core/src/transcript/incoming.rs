@@ -3,6 +3,10 @@
 
 use super::{LineKind, NoticeKind, Value, blocks, notices};
 
+const HAND_BACK: &str = "[Subagent hand-back]";
+const MAX_REPORT: usize = 64 * 1024;
+const REPORT_CUT: &str = "\n… (cut; the full report is in the agent's transcript)";
+
 /// The task payload also supplies background shell, MCP task and agent status. When a delivery
 /// accompanies a human prompt, Claude Code can wrap it in a system reminder or keep it in
 /// `renderedInHumanTurn`; neither wrapper is part of the notice.
@@ -74,15 +78,22 @@ pub(super) fn peer_notice(kind: LineKind, value: &Value) -> Option<(NoticeKind, 
         }
         _ => return None,
     };
-    if origin["kind"] != "peer" || value["queueTranscriptOnly"] == true {
+    if origin["kind"] != "peer" {
         return None;
     }
     if !origin["senderTaskId"].is_null() || origin["handback"] == true {
-        // Ordinary subagent messages are not completion reports. The generated preamble is one
-        // line; begin the folded preview with the agent's own first line instead.
-        let body = nonempty(&origin["body"])?.strip_prefix("[Subagent hand-back]")?.split_once('\n')?.1.trim();
-        return (!body.is_empty())
-            .then(|| (NoticeKind::TaskNotification, body[..body.floor_char_boundary(notices::MAX_TEXT)].to_owned()));
+        let body = nonempty(&origin["body"])?;
+        if let Some(report) = body.strip_prefix(HAND_BACK) {
+            // The generated preamble is one line. Begin the preview with the report itself.
+            let report = report.split_once('\n').map_or("", |(_, report)| report.trim());
+            let report = if report.is_empty() { "Agent finished." } else { report };
+            return Some((NoticeKind::TaskNotification, bounded_report(report)));
+        }
+        // Only the agent messages that start a turn are shown, not mid-turn chatter.
+        return (kind == LineKind::User
+            && value["turnOrigin"] == "peer"
+            && nonempty(&origin["senderTaskId"]).is_some())
+        .then(|| message_from(nonempty(&origin["name"]), "an agent", body));
     }
     let envelope = || texts(content).find_map(peer_envelope);
     let body = peer_text(origin["body"].as_str()).or_else(|| peer_text(envelope().map(|(_, body)| body)))?;
@@ -91,17 +102,30 @@ pub(super) fn peer_notice(kind: LineKind, value: &Value) -> Option<(NoticeKind, 
         let (_, attr) = attrs.split_once(" from-name=\"")?;
         Some(attr.split_once('"')?.0)
     });
+    Some(message_from(name, "another session", body))
+}
+
+fn message_from(name: Option<&str>, fallback: &str, body: &str) -> (NoticeKind, String) {
     let name = name.map(|name| {
         let name: String = name.trim_start_matches('@').chars().take(100).filter(|c| !c.is_control()).collect();
         name.trim().to_owned()
     });
     let sender = match name.filter(|s| !s.is_empty()) {
         Some(name) => format!("@{name}"),
-        None => "another session".into(),
+        None => fallback.into(),
     };
     let prefix = format!("{sender}: ");
     let body = &body[..body.floor_char_boundary(notices::MAX_TEXT - prefix.len())];
-    Some((NoticeKind::PeerMessage, prefix + body))
+    (NoticeKind::PeerMessage, prefix + body)
+}
+
+fn bounded_report(report: &str) -> String {
+    if report.len() <= MAX_REPORT {
+        report.into()
+    } else {
+        let end = report.floor_char_boundary(MAX_REPORT - REPORT_CUT.len());
+        report[..end].to_owned() + REPORT_CUT
+    }
 }
 
 fn peer_envelope(text: &str) -> Option<(&str, &str)> {

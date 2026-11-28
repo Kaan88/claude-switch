@@ -470,12 +470,15 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                     "message":{"role":"user","content":"<agent-message from=\"seedling-check\">The seed trays are healthy.</agent-message>"}}),
                 json!({"type":"user","origin":{"kind":"task-notification"},"queueTranscriptOnly":true,
                     "message":{"role":"user","content":"<task-notification><task-id>seedling-check</task-id><status>completed</status><summary>Agent finished.</summary></task-notification>"}}),
+                json!({"type":"user","version":"2.1.330","isMeta":true,"turnOrigin":"peer",
+                    "origin":{"kind":"peer","senderTaskId":"vent-check","name":"scout","body":"The vent is sticking."},
+                    "message":{"role":"user","content":"Another Claude session sent a message:\n<agent-message from=\"scout\">The vent is sticking.</agent-message>"}}),
                 json!({"type":"assistant","message":{"content":[{"type":"text","text":"I’ll open the vent and adjust the potting mix."}],
                     "stop_reason":"end_turn"}}),
             ];
             std::fs::write(demo.path(), lines.into_iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
             let (mut st, id) = shots::chat_window(dark, &demo);
-            assert_eq!(pane(&mut st, id).model.items.len(), 8);
+            assert_eq!(pane(&mut st, id).model.items.len(), 9);
             let later = shots::show(&mut st, id, shots::IDLE, now);
             (demo, st, later)
         }

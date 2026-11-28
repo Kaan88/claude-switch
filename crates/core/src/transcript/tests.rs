@@ -864,7 +864,7 @@ fn an_agents_handback_supplies_one_report_row_and_its_mirror_only_sets_status() 
 }
 
 #[test]
-fn status_only_task_reports_and_ordinary_agent_messages_stay_hidden() {
+fn status_only_task_reports_and_mid_turn_agent_chatter_stay_hidden() {
     let folder = Folder::new();
     let path = folder.session();
     let notification = "<task-notification><task-id>task-8</task-id><status>completed</status>\
@@ -885,6 +885,63 @@ fn status_only_task_reports_and_ordinary_agent_messages_stay_hidden() {
     let reader = Reader::open(&path, 8192).unwrap();
     assert_eq!(reader.items().count(), 0);
     assert_eq!(reader.chat().prompt, None);
+}
+
+#[test]
+fn an_ordinary_idle_agent_message_has_a_named_row_before_the_reply() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let body = "I found some new seedlings.\nThe trays are marked.";
+    let envelope =
+        format!("Another Claude session sent a message:\n<agent-message from=\"a1\">\n{body}\n</agent-message>");
+    for (name, sender) in [(json!("scout"), "@scout"), (Value::Null, "an agent")] {
+        let delivery =
+            record(json!({"type":"user","version":"2.1.330","isMeta":true,"turnOrigin":"peer","uuid":"peer",
+            "origin":{"kind":"peer","senderTaskId":"a1","name":name,"body":body},
+            "message":{"role":"user","content":envelope}}));
+        let reply = record(json!({"type":"assistant","uuid":"reply","parentUuid":"peer",
+            "message":{"content":[{"type":"text","text":"Thanks for the update."}],"stop_reason":"end_turn"}}));
+        fs::write(&path, delivery + &reply).unwrap();
+        let reader = Reader::open(&path, 8192).unwrap();
+        let items: Vec<_> = reader.items().map(|(_, item)| item.kind.clone()).collect();
+        assert_eq!(
+            items,
+            [
+                ItemKind::Notice { kind: NoticeKind::PeerMessage, text: format!("{sender}: {body}") },
+                ItemKind::Assistant { markdown: "Thanks for the update.".into() },
+            ]
+        );
+        assert_eq!(reader.chat().prompt, None);
+    }
+}
+
+#[test]
+fn a_handback_keeps_a_long_report_and_marks_a_cut_at_a_utf8_boundary() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let limit = 64 * 1024;
+    let cut = "\n… (cut; the full report is in the agent's transcript)";
+    for (report, truncated) in [("é".repeat(8 * 1024), false), ("🪴".repeat(17 * 1024), true)] {
+        let delivery =
+            record(json!({"type":"user","version":"2.1.330","isMeta":true,"turnOrigin":"peer","uuid":"peer",
+            "origin":{"kind":"peer","senderTaskId":"a1","handback":true,
+                "body":format!("[Subagent hand-back] The following is the report.\n\n{report}")},
+            "message":{"role":"user","content":"<agent-message from=\"a1\">Report.</agent-message>"}}));
+        fs::write(&path, delivery).unwrap();
+        let reader = Reader::open(&path, 128 * 1024).unwrap();
+        let item = reader.items().next().unwrap().1;
+        let ItemKind::Notice { kind: NoticeKind::TaskNotification, text } = &item.kind else {
+            panic!("expected a hand-back notice");
+        };
+        if truncated {
+            let shown = text.strip_suffix(cut).unwrap();
+            let end = report.floor_char_boundary(limit - cut.len());
+            assert_eq!(shown, &report[..end]);
+            assert!(text.len() <= limit);
+        } else {
+            assert_eq!(text, &report);
+        }
+    }
 }
 
 #[test]

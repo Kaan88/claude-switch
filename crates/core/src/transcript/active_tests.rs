@@ -265,6 +265,11 @@ fn a_delivery_can_replace_a_typed_sibling_but_cannot_be_replaced_as_a_prompt() {
     for (origin, turn_origin, content) in [
         (json!({"kind":"peer","name":"garden","body":"Ready."}), "peer", "peer envelope"),
         (
+            json!({"kind":"peer","senderTaskId":"a1","name":"scout","body":"Rain."}),
+            "peer",
+            "Another Claude session sent a message:\n<agent-message from=\"scout\">\nRain.\n</agent-message>",
+        ),
+        (
             json!({"kind":"task-notification"}),
             "task_notification",
             "<task-notification><summary>Task finished.</summary></task-notification>",
@@ -319,7 +324,7 @@ fn a_delivery_can_replace_a_typed_sibling_but_cannot_be_replaced_as_a_prompt() {
 }
 
 #[test]
-fn only_an_idle_turn_starting_delivery_can_reveal_a_rewind() {
+fn only_a_visible_idle_turn_starting_delivery_can_reveal_a_rewind() {
     let payload = "<task-notification><summary>Task finished.</summary></task-notification>";
     for mut record in [
         json!({"type":"user","turnOrigin":"task_notification","queueTranscriptOnly":true,
@@ -327,6 +332,12 @@ fn only_an_idle_turn_starting_delivery_can_reveal_a_rewind() {
         json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":payload}}),
         json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
             "origin":{"kind":"task-notification"},"prompt":payload}}),
+        json!({"type":"user","isMeta":true,"turnOrigin":"peer","origin":{"kind":"peer","senderTaskId":"a1","body":" "},
+            "message":{"content":"Another Claude session sent a message:\n<agent-message from=\"scout\"></agent-message>"}}),
+        json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification><status>completed</status></task-notification>"}}),
+        json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification><status>completed</status><result>This agent's report was delivered to you as a message from \"a1\" (its SubagentHandback call).</result></task-notification>"}}),
     ] {
         let folder = Folder::new("non-starting-delivery");
         let path = folder.0.join("s.jsonl");

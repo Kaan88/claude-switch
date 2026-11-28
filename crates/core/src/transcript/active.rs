@@ -106,14 +106,14 @@ impl Active {
     }
 
     /// Notes the record at `offset` from the tree the reader already parsed.
-    pub(super) fn value(&mut self, offset: u64, value: &serde_json::Value, incoming: bool) {
+    pub(super) fn value(&mut self, offset: u64, value: &serde_json::Value, incoming: bool, shown: bool) {
         let text = |key: &str| value[key].as_str();
         let content = &value["message"]["content"];
         let start = if value["type"] != "user" {
             TurnStart::None
         } else if incoming {
-            if value["queueTranscriptOnly"] != true && matches!(text("turnOrigin"), Some("peer" | "task_notification"))
-            {
+            // Only a delivery the conversation will actually show can reveal a rewind.
+            if shown && matches!(text("turnOrigin"), Some("peer" | "task_notification")) {
                 TurnStart::Delivery
             } else {
                 TurnStart::None

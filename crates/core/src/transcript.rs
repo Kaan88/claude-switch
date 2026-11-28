@@ -568,33 +568,32 @@ impl View {
             return;
         }
         let Some((kind, value)) = message_line_with_meta(line) else { return };
-        let task_payload = incoming::task_payload(kind, &value);
-        let incoming_user =
-            kind == LineKind::User && (crate::prompt_clean::incoming_origin(&value) || task_payload.is_some());
-        if !self.is_agent {
-            self.active.value(offset, &value, incoming_user);
-        }
         if flag(&value, "isSidechain") && !self.is_agent {
             return;
         }
+        let task_payload = incoming::task_payload(kind, &value);
+        let incoming_user =
+            kind == LineKind::User && (crate::prompt_clean::incoming_origin(&value) || task_payload.is_some());
+        let notice = if flag(&value, "queueTranscriptOnly") {
+            None
+        } else if let Some(payload) = task_payload {
+            incoming::task_notice(payload)
+        } else {
+            incoming::peer_notice(kind, &value)
+        };
+        if !self.is_agent {
+            self.active.value(offset, &value, incoming_user, notice.is_some());
+        }
         let timestamp = value["timestamp"].as_str();
         let id = |block| ItemId { offset, block };
-        if matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
-            && self.background.notification(id(0), &value, task_payload)
-        {
-            changes.background_changed = true;
-            if !flag(&value, "queueTranscriptOnly")
-                && let Some((kind, text)) = task_payload.and_then(incoming::task_notice)
-            {
-                self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
-            }
-            return;
-        }
-        if let Some((kind, text)) = incoming::peer_notice(kind, &value) {
+        let background = matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
+            && self.background.notification(id(0), &value, task_payload);
+        changes.background_changed |= background;
+        if let Some((kind, text)) = notice {
             self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
             return;
         }
-        if incoming_user {
+        if incoming_user || background {
             return;
         }
         if matches!(kind, LineKind::User | LineKind::System) {
