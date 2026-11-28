@@ -50,7 +50,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     rows.push(Row::action(RESET_CHIPS, "Chips and own commands", "Restore defaults"));
     rows.push(
         Row::choice(SET_COMPACT_CHIP, "Compact chip runs", &COMPACT_CHOICES, usize::from(!prefs.compact_handover))
-            .help("Handover sends the plugin's /switch-handover:switch-compact command."),
+            .help("Handover needs the plugin."),
     );
     rows.push(Row::header("Claude Code's menus"));
     rows.push(

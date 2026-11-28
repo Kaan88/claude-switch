@@ -591,6 +591,8 @@ fn the_compact_chip_types_the_plugin_skill_or_claude_codes_compact() {
     assert_eq!(line, "/switch-handover:switch-compact");
     let tab = app.tabs.shown_mut().unwrap();
     assert!(AppState::prepare_slash(tab, Instant::now(), line, false).is_none(), "no Switch handover dialog");
+    assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [line.as_bytes().to_vec()]);
+    AppState::advance_submission(tab, Instant::now(), true);
     assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [line.as_bytes().to_vec(), b"\r".to_vec()]);
 
     app.config.chat.compact_handover = false;
