@@ -149,7 +149,7 @@ impl Chat {
             _ => r.label(),
         };
         self.reason
-            .filter(|r| *r == super::Reason::Permission)
+            .filter(|r| matches!(r, super::Reason::Permission | super::Reason::QuestionTerminal))
             .map(super::Reason::label)
             .or(error)
             .or_else(|| self.recovery_notice())

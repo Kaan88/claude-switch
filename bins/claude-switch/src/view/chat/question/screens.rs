@@ -477,6 +477,79 @@ pub(super) struct Panel {
     /// A question's own header (" ☐ Colour" reads "Colour"); empty for a form's row of tabs and
     /// for any other menu.
     pub header: String,
+    pub form: Option<FormTabs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FormTabs {
+    /// The question headers and whether the CLI marks them answered.
+    pub questions: Vec<(String, bool)>,
+    /// The highlighted tab, when it can be read (Submit is after the questions).
+    pub current: Option<usize>,
+    /// The terminal's review, not a reconstruction of answers on unseen pages.
+    pub answers: Vec<(String, String)>,
+}
+
+/// Read the tab labels from raw cells: `clean` would lose the tab separators and the selected
+/// tab's background. The outer arrows and the final Submit marker are part of the shape.
+fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
+    let raw = screen.row_text(row);
+    let raw = raw.trim_end();
+    let inside = raw.strip_prefix("←  ")?.strip_suffix("  →")?;
+    let tabs: Vec<_> = inside.split("  ").collect();
+    let (submit, questions) = tabs.split_last()?;
+    if !matches!(*submit, "✔ Submit" | "√ Submit") || !(1..=4).contains(&questions.len()) {
+        return None;
+    }
+    let questions: Vec<(String, bool)> = questions
+        .iter()
+        .map(|tab| {
+            let (label, answered) = [("☐ ", false), ("☒ ", true), ("[ ] ", false), ("[×] ", true), ("[x] ", true)]
+                .into_iter()
+                .find_map(|(marker, answered)| tab.strip_prefix(marker).map(|label| (label.trim(), answered)))?;
+            (!label.is_empty()).then(|| (label.to_owned(), answered))
+        })
+        .collect::<Option<_>>()?;
+    let line = screen.line(row)?;
+    let normal = screen.cell(row, 0);
+    let mut cells = line.cells().iter().filter(|c| !c.is_spacer()).skip(3);
+    let selected: Vec<_> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tab)| {
+            let c = cells.next()?;
+            let _ = cells.nth(tab.chars().count());
+            (c.bg != normal.bg || c.attrs.contains(mdshared_term::Attrs::INVERSE)).then_some(i)
+        })
+        .collect();
+    let current = if let [at] = selected.as_slice() { Some(*at) } else { None };
+    Some(FormTabs { questions, current, answers: Vec::new() })
+}
+
+/// The form header immediately under a rule, above this menu's entries. Search up to the
+/// footer so a cut-off choice list still gets a question notice rather than a permission notice.
+fn form_header(screen: &Screen, footer: usize) -> Option<(usize, FormTabs)> {
+    (1.max(footer.saturating_sub(MENU_ROWS))..footer).rev().find_map(|row| {
+        let raw = screen.row_text(row - 1);
+        let rule = raw.trim();
+        let named = crate::view::chat::submission::screen::named_rule(rule);
+        ((solid_rule(rule) && rule.chars().count() >= screen.cols()) || named)
+            .then(|| form_tabs(screen, row))
+            .flatten()
+            .map(|tabs| (row, tabs))
+    })
+}
+
+fn form_page_waits(screen: &Screen) -> bool {
+    live_footer(screen).is_some_and(|footer| {
+        let hint = screen.row_text(footer).to_ascii_lowercase();
+        hint.contains("enter to select") && form_header(screen, footer).is_some()
+    })
+}
+
+/// A recognisable question form even if the options or the review aren't readable in full.
+pub(in crate::view::chat) fn form_waits(screen: &Screen) -> bool {
+    !screen.modes().alt_screen && (form_page_waits(screen) || review(screen).is_some())
 }
 
 /// A question's header without its box.
@@ -517,6 +590,12 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
     let entries = (last - 1..=last)
         .map(|row| Entry { row, highlighted: rows[row].0, text: numbered(&rows[row].1).map_or("", |n| n.1).to_owned() })
         .collect();
+    let anchor = (0..last).rev().find(|&row| rows[row].1 == REVIEW)?;
+    let bar = (0..anchor).rev().find(|&row| !rows[row].1.is_empty())?;
+    let mut form = form_tabs(screen, bar)?;
+    (form.questions.len() == review.answers.len()).then_some(())?;
+    form.current = Some(form.questions.len());
+    form.answers = review.answers.clone();
     let answers: Vec<String> = review.answers.iter().map(|(q, a)| format!("{q} → {a}")).collect();
     let menu = Menu { entries, lines: rows.into_iter().map(|(_, text)| text).collect(), footer: last + 1 };
     Some(Panel {
@@ -527,6 +606,7 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
         notes: Vec::new(),
         question: true,
         header: String::new(),
+        form: Some(form),
     })
 }
 
@@ -535,6 +615,9 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
 pub(in crate::view::chat) fn permission_like(screen: &Screen) -> bool {
     if crate::attention::screen_permission_prompt(screen) {
         return true;
+    }
+    if form_page_waits(screen) {
+        return false;
     }
     let lines: Vec<String> =
         (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1.to_lowercase().replace('’', "'")).collect();
@@ -559,11 +642,18 @@ pub(in crate::view::chat) fn permission_like(screen: &Screen) -> bool {
 }
 
 pub(super) fn panel(screen: &Screen) -> Option<Panel> {
-    if permission_like(screen) || screen.modes().alt_screen {
+    if screen.modes().alt_screen || crate::attention::screen_permission_prompt(screen) {
         return None;
     }
     if let Some(review) = review_panel(screen) {
         return Some(review);
+    }
+    if form_page_waits(screen) {
+        // Don't fall through to a generic numbered menu if the page can't be read in full.
+        return form_panel(screen);
+    }
+    if permission_like(screen) {
+        return None;
     }
     let lines: Vec<String> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
     // Only a footer at the bottom of what the CLI draws: an old menu left in the output above has
@@ -612,7 +702,39 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
         rows.remove(0);
     }
     let rows = rows.into_iter().map(|(_, text)| text.clone()).collect();
-    Some(Panel { title, menu, rows, esc, notes, question, header })
+    Some(Panel { title, menu, rows, esc, notes, question, header, form: None })
+}
+
+fn form_panel(screen: &Screen) -> Option<Panel> {
+    let menu = walk_menu(screen)?;
+    let (bar, mut tabs) = form_header(screen, menu.footer)?;
+    let first = menu.entries.first()?.row;
+    let (chat, choices) = menu.entries.split_last()?;
+    (bar < first && chat.text == CHAT_ABOUT && choices.len() >= 2).then_some(())?;
+    let footer = menu.footer_text();
+    let esc = footer.contains("esc to cancel")
+        || screen.row_text(menu.footer + 1).to_ascii_lowercase().contains("esc to cancel");
+    esc.then_some(())?;
+    let text = &menu.lines[bar + 1..first];
+    (!text.iter().any(|row| rule(row))).then_some(())?;
+    let title = collapse(&text.join(" "));
+    (!title.is_empty()).then_some(())?;
+    let notes = menu
+        .entries
+        .iter()
+        .zip(menu.entries.iter().skip(1))
+        .map(|(entry, next)| rows_between(&menu, entry.row + 1, next.row))
+        .collect();
+    // Text-only recordings have no selected-tab colours. Sequentially answered forms can still
+    // show the next unanswered tab when all the ticks precede it.
+    if tabs.current.is_none()
+        && let Some(at) = tabs.questions.iter().position(|(_, answered)| !answered)
+        && tabs.questions[at..].iter().all(|(_, answered)| !answered)
+    {
+        tabs.current = Some(at);
+    }
+    let header = tabs.current.and_then(|at| tabs.questions.get(at)).map(|q| q.0.clone()).unwrap_or_default();
+    Some(Panel { title, menu: Some(menu), rows: Vec::new(), esc, notes, question: true, header, form: Some(tabs) })
 }
 
 /// Where a panel starts: under the nearest full-width solid rule above its footer. A panel

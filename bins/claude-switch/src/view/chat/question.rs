@@ -291,6 +291,9 @@ pub enum Hit {
     Page(usize),
     /// Send the form's answers.
     Submit,
+    /// Confirm or cancel the displayed terminal review, not the transcript form's local review.
+    ScreenSubmit,
+    ScreenCancel,
     /// Scroll a long permission prompt on (nothing is sent).
     More,
     /// In Claude Code's list of blocked calls: Enter on the highlighted call (approve, or unmark).
@@ -358,6 +361,8 @@ enum Subject {
         title: String,
         choices: Vec<String>,
     },
+    /// A form page or review read from the terminal, including its tabs and displayed answers.
+    ScreenForm(Box<MenuShown>),
     /// A menu Chat cannot read: its rows as shown.
     Panel {
         rows: Vec<String>,
@@ -396,11 +401,12 @@ pub(super) struct MenuShown {
     /// A question of Claude's: the description under each choice (empty for other menus).
     notes: Vec<String>,
     /// It is a question Claude asks, read from the screen.
-    question: bool,
+    pub(super) question: bool,
     /// A question's "Type something" row, and whether it has a box (a multi-select question).
     other: Option<(usize, bool)>,
     /// A question's own header ("Colour"), for the card's chip; empty when the screen has none.
     header: String,
+    form: Option<screens::FormTabs>,
 }
 
 impl MenuShown {
@@ -422,15 +428,27 @@ fn menu_panel(screen: &Screen) -> Option<screens::Panel> {
     }
 }
 
-fn menu_shown(screen: &Screen) -> Option<MenuShown> {
-    let panel = menu_panel(screen)?;
+fn shown_menu(panel: &screens::Panel) -> MenuShown {
     let choices = panel.menu.as_ref().map(screens::Menu::texts).unwrap_or_default();
-    let (notes, question) = (panel.notes, panel.question);
+    let question = panel.question;
     // Only the row as the CLI first draws it: once it holds text it is an answer, not the field.
     let other = choices.iter().position(|c| pristine(false, c) || pristine(true, c)).filter(|_| question);
     let other = other.map(|at| (at, screens::checkbox(&choices[at]).is_some()));
-    let (title, rows, esc, header) = (panel.title, panel.rows, panel.esc, panel.header);
-    Some(MenuShown { title, choices, rows, esc, notes, question, other, header })
+    MenuShown {
+        title: panel.title.clone(),
+        choices,
+        rows: panel.rows.clone(),
+        esc: panel.esc,
+        notes: panel.notes.clone(),
+        question,
+        other,
+        header: panel.header.clone(),
+        form: panel.form.clone(),
+    }
+}
+
+fn menu_shown(screen: &Screen) -> Option<MenuShown> {
+    menu_panel(screen).as_ref().map(shown_menu)
 }
 
 /// A permission prompt as last read from the screen, for the card.
@@ -469,6 +487,8 @@ pub(super) struct Card {
     denials_only: bool,
     /// A CLI menu with no question or permission card for it.
     pub(super) menu: Option<MenuShown>,
+    /// The screen form the last frame's hits were drawn for, not the latest terminal reading.
+    painted_form: Option<MenuShown>,
     /// The running shell call the CLI offers to move to the background.
     background: Option<background::Shell>,
     /// A key went nowhere while the card stood in the composer's place: the card says so once.
@@ -683,6 +703,27 @@ fn read(
             let same = texts.len() == choices.len()
                 && texts.iter().zip(choices).enumerate().all(|(i, (a, b))| a == b || typing == Some(i));
             (panel.title == *title && same).then_some((menu, None, None))
+        }
+        Subject::ScreenForm(want) => {
+            let panel = menu_panel(screen)?;
+            let mut shown = shown_menu(&panel);
+            if let Some((at, boxed)) = want.other.filter(|(other, _)| typing == Some(*other)) {
+                *shown.choices.get_mut(at)? = want.choices.get(at)?.clone();
+                *shown.notes.get_mut(at)? = want.notes.get(at)?.clone();
+                shown.other = want.other;
+                // Typing into the multi-select's own row can also mark its current tab answered.
+                // No other tab or choice may change, and the typed row still needs its own tick.
+                if boxed
+                    && let (Some(before), Some(after)) = (&want.form, &mut shown.form)
+                    && let Some(current) = before.current.filter(|&i| after.current == Some(i))
+                    && let (Some((_, was_answered)), Some((_, answered))) =
+                        (before.questions.get(current), after.questions.get_mut(current))
+                    && *answered
+                {
+                    *answered = *was_answered;
+                }
+            }
+            (shown == **want).then_some((panel.menu?, None, None))
         }
         Subject::Panel { rows } => {
             let panel = menu_panel(screen)?;
@@ -1192,7 +1233,9 @@ impl Chat {
             }
             // A prompt read from the screen is not the transcript's call: its card and an answer
             // in flight go on (each key still needs the same prompt on the screen).
-            let step = step.filter(|step| matches!(step.subject, Subject::Prompt(_) | Subject::Blocked { .. }));
+            let step = step.filter(|step| {
+                matches!(step.subject, Subject::Prompt(_) | Subject::Blocked { .. } | Subject::ScreenForm(_))
+            });
             let prompt = self.question.prompt.take();
             let prompt_view = std::mem::take(&mut self.question.prompt_view);
             let blocked = self.question.blocked.take();
@@ -1205,6 +1248,7 @@ impl Chat {
             let agent_send = self.question.agent_send.take();
             let cli_agent = self.question.cli_agent.take();
             let rewind = self.question.rewind.take();
+            let painted_form = self.question.painted_form.take();
             let error = self.question.error.filter(|_| agent_step.is_some() || step.is_some());
             self.question = Card {
                 item,
@@ -1214,6 +1258,7 @@ impl Chat {
                 agent_send,
                 cli_agent,
                 rewind,
+                painted_form,
                 error,
                 step,
                 prompt,
@@ -1304,7 +1349,7 @@ impl Chat {
             changed = true;
         }
         // Only a question or permission card has a field: no hidden card keeps the keyboard.
-        let typed = self.question.menu.as_ref().is_some_and(|menu| menu.question);
+        let typed = self.question.menu.as_ref().is_some_and(|menu| menu.other.is_some());
         let field = matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_))) || shown.is_some() || typed;
         let field = field && self.question.prompt.is_none();
         if !field && std::mem::take(&mut self.question.focus) {
@@ -1365,8 +1410,21 @@ fn rewind_shown(card: &Card, model: &Model) -> bool {
 /// A click in the card. Writes nothing unless the screen shows the same prompt.
 pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     let pane = tab.pane.as_mut().expect("Chat pane");
+    let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
+    if !matches!(hit, Hit::Open | Hit::Denials(_))
+        && chat
+            .question
+            .painted_form
+            .as_ref()
+            .or(before.as_ref())
+            .is_some_and(|old| Some(old) != chat.question.menu.as_ref())
+    {
+        // Old coordinates or a keyboard action for the last painted page must not answer the
+        // page now in the terminal (or the transcript's form if its call just arrived).
+        return true;
+    }
     match hit {
         Hit::Field => {
             chat.question.focus = true;
@@ -1689,21 +1747,28 @@ fn escape(tab: &mut Tab, now: Instant, item: Option<ItemId>, subject: Subject) -
 
 /// A click in a CLI menu's card: the same checks, against the menu's title and choices.
 fn press_menu(tab: &mut Tab, now: Instant, hit: Hit, shown: MenuShown) -> bool {
+    let subject = || {
+        if shown.form.is_some() {
+            Subject::ScreenForm(Box::new(shown.clone()))
+        } else if shown.choices.is_empty() {
+            Subject::Panel { rows: shown.rows.clone() }
+        } else {
+            Subject::Menu { title: shown.title.clone(), choices: shown.choices.clone() }
+        }
+    };
     if hit == Hit::Escape {
         if !shown.esc {
             tab.pane.as_mut().unwrap().chat.question_failed(NO_ESC);
             return true;
         }
-        let subject = if shown.choices.is_empty() {
-            Subject::Panel { rows: shown.rows }
-        } else {
-            Subject::Menu { title: shown.title, choices: shown.choices }
-        };
-        return escape(tab, now, None, subject);
+        return escape(tab, now, None, subject());
     }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
+    let review = shown.form.as_ref().is_some_and(|form| !form.answers.is_empty());
     let (target, then) = match (hit, shown.other) {
-        (Hit::Option(target), _) if target < shown.choices.len() => (target, Then::Choose),
+        (Hit::ScreenSubmit, _) if review => (0, Then::Choose),
+        (Hit::ScreenCancel, _) if review => (1, Then::Choose),
+        (Hit::Option(target), _) if !review && target < shown.choices.len() => (target, Then::Choose),
         // The user's own answer, typed on the question's "Type something" row.
         (Hit::Answer, Some((other, boxed))) => match answer_text(&chat.question.field) {
             // The row shows no field of its own: a leading digit could pick a choice instead.
@@ -1727,7 +1792,7 @@ fn press_menu(tab: &mut Tab, now: Instant, hit: Hit, shown: MenuShown) -> bool {
         tab.pane.as_mut().unwrap().chat.question_failed(BLOCKED);
         return true;
     }
-    let subject = Subject::Menu { title: shown.title, choices: shown.choices };
+    let subject = subject();
     let from = read(&subject, &tab.term.screen, None).and_then(|(menu, ..)| menu.highlight());
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let Some(from) = from else {
@@ -1874,7 +1939,11 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
             if may_act
                 && matches!(
                     step.subject,
-                    Subject::Menu { .. } | Subject::Panel { .. } | Subject::Prompt(_) | Subject::Blocked { .. }
+                    Subject::Menu { .. }
+                        | Subject::ScreenForm(_)
+                        | Subject::Panel { .. }
+                        | Subject::Prompt(_)
+                        | Subject::Blocked { .. }
                 )
                 && read(&step.subject, screen, None).is_none() =>
         {
@@ -1899,7 +1968,7 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
             let text = typed_text.unwrap_or_default();
             let typed = if matches!(step.then, Then::Amend(_)) {
                 comment(&step.subject, screen, step.target).is_some_and(|typed| typed.contains(text))
-            } else if matches!(step.subject, Subject::Menu { .. }) {
+            } else if matches!(step.subject, Subject::Menu { .. } | Subject::ScreenForm(_)) {
                 // A question read from the screen: the row must read exactly the text, the rows
                 // it wraps onto included, with the highlight still on it.
                 read(&step.subject, screen, Some(step.target)).is_some_and(|(menu, ..)| {
@@ -1940,13 +2009,18 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
     }
     // On a form's Submit step (no field) Enter is Submit answers, with the button's checks.
     let form = &chat.question.form;
+    let screen_review = chat
+        .question
+        .painted_form
+        .as_ref()
+        .and_then(|menu| menu.form.as_ref())
+        .is_some_and(|form| !form.answers.is_empty());
     if mods.none()
         && *name == KeyName::Enter
         && chat.question.visible()
-        && !form.texts.is_empty()
-        && form.page >= form.texts.len()
+        && (screen_review || !form.texts.is_empty() && form.page >= form.texts.len())
     {
-        press(tab, now, Hit::Submit);
+        press(tab, now, if screen_review { Hit::ScreenSubmit } else { Hit::Submit });
         return true;
     }
     if !chat.question.focus {
@@ -2138,6 +2212,7 @@ impl Draw<'_> {
     /// The card: in the composer's place while it waits for an answer, else over the composer.
     /// Called by the Chat painter.
     pub(super) fn card(&self, p: &mut Painter, chat: &mut Chat, model: &Model, hits: &mut Vec<(Rect, Target)>) {
+        chat.question.painted_form = None;
         let r = chat.question.rect;
         if r.h <= 0.0 {
             return;
@@ -2185,6 +2260,7 @@ impl Draw<'_> {
         } else if chat.question.blocked.is_some() {
             self.blocked(p, chat, inner, hits);
         } else if let Some(parts) = chat.question.laid.take() {
+            chat.question.painted_form = chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
             self.parts(p, chat, r, &parts, hits);
             chat.question.laid = Some(parts);
         } else if background::height(&chat.question).is_some() {

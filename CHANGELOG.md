@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Chat shows the tabs, current question and final answer review even when Claude Code hasn't
+  written the form to the transcript. Answer from the card without opening the terminal.
+- Chat distinguishes a question from a permission request when it asks you to answer in the terminal.
+
 ## 0.1.7 (2026-11-28)
 
 - Plugin: `/switch-handover:switch-compact` reports Claude Switch's result again when Claude runs it

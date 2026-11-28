@@ -429,14 +429,14 @@ fn a_question_the_transcript_does_not_hold_yet_shows_as_a_card_and_as_waiting() 
     // only once it is answered).
     f.turn();
     f.show(PLAIN_QUESTION);
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     let chat = f.chat();
     assert!(chat.question.menu.is_some() && chat.drawer == Drawer::Closed);
     assert_eq!(chat.menu_waiting(), Some("Waiting for your answer"));
     // A send says to answer first; nothing is typed into the question.
     f.send("later");
     assert!(f.writes().is_empty() && f.chat().queue.is_none());
-    assert_eq!(f.chat().error, Some(Reason::Menu.label()));
+    assert_eq!(f.chat().error, Some(Reason::Question.label()));
     // A click on the second choice moves the highlight there first.
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(1)));
@@ -783,7 +783,7 @@ fn a_typed_answer_goes_on_the_type_something_row_and_enter_only_once_it_reads_ex
     let mut f = Live::new();
     f.turn();
     f.show(ASK_OTHER_FIRST);
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     // The highlight first: three rows down, and no text before the screen shows it there.
     f.answer("my own answer");
     assert_eq!(f.writes(), [downs(3)]);
@@ -1309,7 +1309,7 @@ fn a_review_step_over_blank_rows_and_a_named_rule_shows_as_a_card() {
     f.turn();
     f.draw(&review);
     // The transcript holds no call while the question waits: a card for the screen's menu.
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     let shown = f.chat().question.menu.clone().expect("a card");
     assert!(format!("{shown:?}").contains(r#"["Submit answers", "Cancel"]"#), "{shown:?}");
     assert_eq!(f.chat().drawer, Drawer::Closed, "no terminal needed");
