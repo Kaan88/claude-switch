@@ -97,7 +97,8 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
 
     let mut f = Live::new();
     f.tab().term.screen = draw(OUTSIDE_READ_TITLE, right, true, 0);
-    f.read_card();
+    f.pass(QUIET);
+    assert!(f.read_card().contains(&Hit::Option(2)));
     let now = f.now;
     assert!(super::super::approve_handover_read(f.tab(), now, saved));
     assert_eq!(f.writes(), [downs(3)]);

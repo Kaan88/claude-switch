@@ -389,9 +389,6 @@ impl AppState {
         self.clear_session_text_focus();
         if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) {
             pane.chat.typed_at = Some(cx.now());
-            if k.name == Some(KeyName::Escape) {
-                super::question::note_user_answer(&mut pane.chat, super::question::Hit::Escape);
-            }
         }
         if let Some(name) = k.name.as_ref()
             && let Some(tab) = self.tabs.shown_mut()
@@ -495,6 +492,13 @@ impl AppState {
         let shown = self.tabs.shown_mut().filter(|t| t.focused_pane() == crate::panes::MAIN);
         if let Some(pane) = shown.and_then(|t| t.pane.as_mut()) {
             pane.note_terminal_input();
+        }
+    }
+
+    /// Cancel automatic approval even when a key stays in Switch instead of going to Claude.
+    pub(crate) fn disarm_shown_handover_read(&mut self) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            super::question::disarm_handover_read(&mut pane.chat);
         }
     }
 

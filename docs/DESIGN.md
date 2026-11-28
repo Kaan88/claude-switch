@@ -993,11 +993,11 @@ running session has no rule for that file, which lies outside the project folder
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
 verbatim prefix and ordinal case differences aside). A pending transcript call, when present, must
-also be a Read of that exact file. A wrapped path is read only when the transcript corroborates it
-and the screen shows every part; without the call the screen must show the whole path on one row.
+also be a Read whose `file_path` is that exact file. A wrapped path is read only when the transcript
+corroborates it and the screen shows every part; without the call the screen must show the whole path on one row.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
-the screen and the pending call. A card answer, Escape or terminal input cancels automatic
-approval, and Switch never writes over a card answer in flight. A different or unreadable request
+the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
+automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
 is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation

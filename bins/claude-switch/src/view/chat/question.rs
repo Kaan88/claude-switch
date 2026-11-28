@@ -1417,15 +1417,19 @@ pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
             | Hit::Approve
             | Hit::Retry
     ) {
-        chat.handover_read = None;
-        if chat
-            .question
-            .step
-            .as_ref()
-            .is_some_and(|step| matches!(step.subject, Subject::HandoverRead { .. }) && step.stage != Stage::Sent)
-        {
-            chat.question.step = None;
-        }
+        disarm_handover_read(chat);
+    }
+}
+
+pub(super) fn disarm_handover_read(chat: &mut Chat) {
+    chat.handover_read = None;
+    if chat
+        .question
+        .step
+        .as_ref()
+        .is_some_and(|step| matches!(step.subject, Subject::HandoverRead { .. }) && step.stage != Stage::Sent)
+    {
+        chat.question.step = None;
     }
 }
 

@@ -24,6 +24,7 @@ const READ_WAIT: Duration = Duration::from_secs(120);
 
 /// Only a successfully submitted, file-based first message of Switch's own in-place handover
 /// creates one of these. Neither the same message typed by hand nor a later Read qualifies.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct FirstRead {
     session: String,
     saved: PathBuf,
@@ -564,8 +565,20 @@ mod tests {
         r.chat().output(now, true, false);
         // A raw terminal key disarms the scope even if its bytes have not changed the screen.
         let scope = r.chat().handover_read.take().unwrap();
+        r.chat().handover_read = Some(scope.clone());
         r.tab().pane.as_mut().unwrap().note_terminal_input();
         assert!(r.chat().handover_read.is_none());
+        r.chat().handover_read = Some(scope.clone());
+        r.st.term_key(
+            now,
+            &mdshared_ui::host::KeyPress {
+                name: Some(mdshared_ui::keys::KeyName::PageUp),
+                mods: mdshared_ui::keys::Mods { shift: true, ..Default::default() },
+                text: None,
+                repeat: false,
+            },
+        );
+        assert!(r.chat().handover_read.is_none(), "a terminal key need not reach the PTY to disarm approval");
         r.chat().handover_read = Some(scope);
         r.chat().writes.clear();
         let settled = now + super::super::QUIET;
