@@ -171,6 +171,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   thumbnail, each removable. Start from `view/chat/clipboard.rs` (`Picture`), `Chat::image_wait`
   (`view/chat.rs`) and how the draft holds its pictures; record a two-picture paste with
   `recorder compat` to see the markers Claude Code gives.
+- **"When the context reaches" offers 40 %** (owner, 2026-11-29). The menu has 50-90 % only; 40 %
+  (400k of a 1M window) is reachable only by editing `config.json` with Switch closed. Add 40 % to the
+  menu (the kept range is already 40-95).
 
 ## Later (the owner's list)
 
