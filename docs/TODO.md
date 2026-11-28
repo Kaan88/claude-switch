@@ -147,6 +147,15 @@ as the second account, Windows Terminal, the desktop hand-over.
   Shift+Enter gives an empty line; the Claude desktop app starts `2. ` there. Do the same for a
   numbered line (next number) and a `- ` or `* ` bullet; Shift+Enter on an empty item ends the list
   (removes the marker). Mind the send rule for messages starting with `1. ` (0.1.7).
+- **Chat leaves out messages from other sessions and what Claude answers to them** (owner,
+  2026-11-28, screenshot). The terminal showed `Message from @toolkit-continued: …`, then Claude's
+  answer ("The toolkit session reports that TK-1 is merged…") while the next turn ran; Chat ended at
+  the answer before ("Two runs to go…"). By design such a message is not shown (DESIGN.md, the
+  transcript table's Prompt row: a `queued_command` from a task notification or another session),
+  but the answer must be, and the message should be too, as a small line of its own (who sent it,
+  folded text), not a bubble of the user's; the same for Monitor events and task notifications that
+  start a turn. Check first whether the answer was missing only while its turn ran (written to the
+  transcript late) or is dropped because its turn did not start with a human prompt.
 
 ## Later (the owner's list)
 
