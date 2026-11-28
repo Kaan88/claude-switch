@@ -184,6 +184,18 @@ as the second account, Windows Terminal, the desktop hand-over.
   Yes from Switch when the question is exactly Read of the file it just saved (from the screen, as
   Chat's cards are read); or send the text itself in place (the reason it is not: a long paste may
   show late after `/clear`); or start every Claude tab with the handover folder allowed for Read.
+- **The `/rename` after a handover sometimes never goes; it must always** (owner, 2026-11-29). After
+  `switch-compact` the new session's name sometimes just waits. Read from `view/chat/rename.rs`
+  (`send_cli_rename`), the ways it can wait without end, to be confirmed with a recording: it runs
+  only for the shown tab (`tabs.shown_mut()`), so an automatic handover in a tab not in view waits
+  until the tab is shown; only while Chat is on (`chat.enabled`), so a tab in the terminal view waits;
+  not while any Chat notice is up (`chat.error.is_some()`), e.g. "Answer the permission question in
+  the terminal" from the handover's own Read (item above) or one left over; and only at an idle,
+  empty input, so a long first turn (agents, tools, a draft typed meanwhile) puts it off with no
+  sign of it. Make it hold: run it for any tab, in either view; not blocked by an unrelated notice;
+  say on the tab that the name is waiting and why; and look for a way that needs no idle prompt (a
+  `--name`-style launch argument where a new process is started, or Claude Code's own record if it
+  can be set without editing the transcript).
 
 ## Later (the owner's list)
 
