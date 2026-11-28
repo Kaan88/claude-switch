@@ -152,23 +152,9 @@ as the second account, Windows Terminal, the desktop hand-over.
 - Try a long handover continued in the same tab in manual and auto mode. Switch now approves the
   exact saved file for that first turn only, and Chat recognizes auto mode's outside-read card.
   Tested with the recorded manual prompt and a fixture based on the 2.1.332 auto-mode renderer.
-- **The `/rename` after a handover sometimes never goes; it must always** (owner, 2026-11-29). After
-  `switch-compact` the new session's name sometimes just waits. Read from `view/chat/rename.rs`
-  (`send_cli_rename`), the ways it can wait without end, to be confirmed with a recording: it runs
-  only for the shown tab (`tabs.shown_mut()`), so an automatic handover in a tab not in view waits
-  until the tab is shown; only while Chat is on (`chat.enabled`), so a tab in the terminal view waits;
-  not while any Chat notice is up (`chat.error.is_some()`), e.g. "Answer the permission question in
-  the terminal" from the handover's own Read (item above) or one left over; and only at an idle,
-  empty input, so a long first turn (agents, tools, a draft typed meanwhile) puts it off with no
-  sign of it. Make it hold: run it for any tab, in either view; not blocked by an unrelated notice;
-  say on the tab that the name is waiting and why; and look for a way that needs no idle prompt (a
-  `--name`-style launch argument where a new process is started, or Claude Code's own record if it
-  can be set without editing the transcript).
-  Seen with 0.1.7 (screen report `screen-1795900378252`, 2026-11-29 00:12, tab "toolkit · continued",
-  auto mode, 4 shells running): `/rename toolkit` stood typed on Claude Code's input, not entered, for
-  23 s and more, and Chat stopped with "The CLI input line already contains text or an attachment";
-  so the line can also be typed and then left there: neither entered nor taken back and typed again
-  (`submission::follow_owned`), and the gate then refuses everything else in the tab.
+- Try a handover rename in the running app, including the old `screen-1795900378252` case
+  (`/rename toolkit` left typed). Switch now follows renames in any tab and either view, reclaims
+  its own unentered line after the prompt returns, and shows what it is waiting for on the tab.
 
 ## Later (the owner's list)
 

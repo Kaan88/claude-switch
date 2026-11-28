@@ -147,7 +147,18 @@ impl AppState {
         let over = hover
             .and_then(|key| {
                 let text = match layer {
-                    Layer::Base => topbar::tip_of(key).map(Into::into).or_else(|| self.session_tip(key))?,
+                    Layer::Base => {
+                        topbar::tip_of(key).map(Into::into).or_else(|| self.session_tip(key)).or_else(|| {
+                            let Target::Tab(id) = key else { return None };
+                            let tab = self.tabs.get(id)?;
+                            let status = tab.cli_rename_status?;
+                            Some(if tab.cli_rename.is_some() {
+                                format!("Claude Code name waiting · {status}")
+                            } else {
+                                status.to_owned()
+                            })
+                        })?
+                    }
                     Layer::Dialog => self.dialog_tip(key)?,
                     _ => return None,
                 };

@@ -201,8 +201,9 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         tab.rename = None;
         tab.cli_rename = live.then(|| crate::tabs::CliRename::new(session, name));
+        tab.cli_rename_status = live.then_some("Waiting for an idle Claude Code prompt.");
         if live {
-            self.toast("Renamed. Claude Code gets /rename from the Chat view when its prompt is idle.".into(), now);
+            self.toast("Renamed in Switch. Claude Code gets the name when its prompt is idle.".into(), now);
         }
     }
 

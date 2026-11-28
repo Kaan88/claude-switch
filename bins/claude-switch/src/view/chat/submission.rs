@@ -162,6 +162,21 @@ impl Chat {
         self.interrupt_staging();
     }
 
+    pub(super) fn interrupt_layout(&mut self) {
+        self.interrupt_card();
+        if !self.managed_rename_in_flight() {
+            self.interrupt_staging();
+        }
+    }
+
+    pub(super) fn managed_rename_in_flight(&self) -> bool {
+        self.staging.echo.as_ref().is_some_and(|s| s.rename) || self.staging.owned.as_ref().is_some_and(|s| s.rename)
+    }
+
+    pub(super) fn rename_withdrawing(&self) -> bool {
+        self.staging.owned.as_ref().is_some_and(|s| s.rename && matches!(s.step, OwnedStep::Withdraw { .. }))
+    }
+
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
@@ -183,6 +198,9 @@ impl Chat {
             self.staging.recovery = Some(Recovery::Picture(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(IMAGE_INTERRUPTED);
         } else if let Some(wait) = self.staging.echo.take() {
+            if wait.rename {
+                self.staging.result = Some(CommandResult::Left);
+            }
             self.staging.recovery = Some(Recovery::Command(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(COMMAND_INTERRUPTED);
         } else if let Some(wait) = self.staging.lines.take() {
@@ -205,7 +223,7 @@ impl Chat {
     }
 
     pub(super) fn stop_waiting(&mut self) {
-        self.interrupt_submission();
+        self.interrupt_layout();
         if self.staging.recovery.is_none() {
             self.error = None;
         }
@@ -630,13 +648,15 @@ impl AppState {
                     // the input again, once the input can be read (a permission prompt drawn over
                     // it hides it; its card answers it meanwhile).
                     // (The demo has no CLI to take a command, nor anything to take off.)
-                    Err(_) if !wait.from_editor && (shows || hidden) && !chat.demo => {
-                        let epoch = chat.output_epoch.wrapping_sub(1);
+                    Err(_) if wait.rename || !wait.from_editor && (shows || hidden) && !chat.demo => {
+                        let epoch =
+                            if wait.rename && !shows { wait.stamp.epoch } else { chat.output_epoch.wrapping_sub(1) };
                         let step = OwnedStep::Withdraw { presses: 0 };
                         let (due, last) = (now, now + OWNED_LIMIT);
                         let stamp = wait.stamp;
                         let seen = now;
-                        chat.staging.owned = Some(Owned { line: wait.line, stamp, step, epoch, due, last, seen });
+                        chat.staging.owned =
+                            Some(Owned { line: wait.line, stamp, step, epoch, due, last, seen, rename: wait.rename });
                         chat.error = None;
                         chat.retry = None;
                     }
@@ -653,7 +673,8 @@ impl AppState {
                         chat.refused(error, None);
                     }
                     Ok(()) => {
-                        let (line, from_editor, stamp) = (wait.line.clone(), wait.from_editor, wait.stamp);
+                        let (line, from_editor, stamp, rename) =
+                            (wait.line.clone(), wait.from_editor, wait.stamp, wait.rename);
                         submit_enter(
                             tab,
                             EnterOnly {
@@ -668,12 +689,18 @@ impl AppState {
                         if !from_editor && chat.staging.retry.is_none() && chat.demo {
                             // No CLI behind the demo to let go of it.
                             chat.staging.result = Some(CommandResult::Taken);
-                        } else if !from_editor && chat.staging.retry.is_none() {
-                            // Enter went: the input must let go of the line.
-                            let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
-                            let step = OwnedStep::Entered;
+                        } else if !from_editor && (rename || chat.staging.retry.is_none()) {
+                            // A failed managed Enter is withdrawn and retried, never left in the
+                            // composer's manual Press Enter state.
+                            let retry = rename && chat.staging.retry.take().is_some();
+                            let (step, epoch, due) = if retry {
+                                (OwnedStep::Withdraw { presses: 0 }, chat.output_epoch.wrapping_sub(1), now)
+                            } else {
+                                (OwnedStep::Entered, chat.output_epoch, now + ENTER_CONFIRM)
+                            };
+                            let last = now + OWNED_LIMIT;
                             let seen = now;
-                            chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen });
+                            chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, rename });
                         }
                     }
                 }
@@ -767,6 +794,14 @@ impl AppState {
     }
 
     pub(super) fn submit_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
+        Self::submit_slash_kind(tab, now, line, from_editor, false);
+    }
+
+    pub(super) fn submit_rename(tab: &mut Tab, now: Instant, line: &str) {
+        Self::submit_slash_kind(tab, now, line, false, true);
+    }
+
+    fn submit_slash_kind(tab: &mut Tab, now: Instant, line: &str, from_editor: bool, rename: bool) {
         clear_recovery(tab, now);
         let error = blocked(tab, now, Intent::Slash);
         // A command refused for a running turn while the screen reads idle, or for a screen Chat
@@ -794,7 +829,7 @@ impl AppState {
             chat.refused(BAD_COMMAND, None);
             return;
         };
-        if error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() {
+        if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() {
             // The prompt may only be settling (a turn just ended, a key just went): the command
             // waits a moment for it and runs by itself.
             chat.staging.command = Some(CommandWait { due: now + COMMAND_WAIT, line: line.to_owned(), from_editor });
@@ -810,7 +845,21 @@ impl AppState {
         pane.note_composer_input();
         if let Err(error) = write(tab, &bytes, line) {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
-            chat.staging.recovery = Some(Recovery::Command(stamp));
+            if rename {
+                // Even a write that reports failure may have put the line on the input.
+                chat.staging.owned = Some(Owned {
+                    line: line.to_owned(),
+                    stamp,
+                    step: OwnedStep::Withdraw { presses: 0 },
+                    epoch: stamp.epoch,
+                    due: now,
+                    last: now + OWNED_LIMIT,
+                    seen: now,
+                    rename,
+                });
+            } else {
+                chat.staging.recovery = Some(Recovery::Command(stamp));
+            }
             chat.refused(error, None);
             return;
         }
@@ -819,7 +868,8 @@ impl AppState {
         chat.error = None;
         chat.retry = None;
         chat.staging.unseen = None;
-        chat.staging.echo = Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor });
+        chat.staging.echo =
+            Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
@@ -977,10 +1027,10 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         OwnedStep::Entered => {
             // One reading caught half way through a redraw is not enough: the input at rest, or
             // read empty.
-            if fresh && readable && !exactly && (resting || clean_prompt(screen)) {
+            if fresh && readable && !exactly && (resting || !owned.rename && clean_prompt(screen)) {
                 return end(tab, CommandResult::Taken, None);
             }
-            if now >= owned.last {
+            if !owned.rename && now >= owned.last {
                 if exactly {
                     return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
                 }
@@ -1006,8 +1056,9 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         OwnedStep::Withdraw { presses } => {
             // A turn that runs holds the Ctrl+U back (`can_withdraw`): its time does not count
             // against the limit, so the line still comes off once the turn is over.
-            let running =
-                screen::working(screen) || busy_title(&tab.program_title) || pane.model.chat.pending.is_some();
+            let running = screen::working(screen)
+                || busy_title(&tab.program_title)
+                || !owned.rename && pane.model.chat.pending.is_some();
             if running {
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let owned = chat.staging.owned.as_mut().unwrap();
@@ -1016,19 +1067,40 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 return false;
             }
             tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap().seen = now;
-            let chat = &tab.pane.as_ref().unwrap().chat;
+            let pane = tab.pane.as_ref().unwrap();
+            let chat = &pane.chat;
             let Some(owned) = &chat.staging.owned else { return false };
-            if clean_prompt(screen) && (presses == 0 || fresh) {
+            if clean_prompt(screen) && (fresh && (!owned.rename || resting) || !owned.rename && presses == 0) {
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
-            if now >= owned.last || presses >= OWNED_PRESSES {
+            if !owned.rename && (now >= owned.last || presses >= OWNED_PRESSES) {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if readable && !exactly && !clean_prompt(screen) && fresh {
+            if readable && !exactly && !clean_prompt(screen) && fresh && (!owned.rename || resting) {
                 // Someone else's text: never cleared.
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if !may_write || !fresh || !exactly || !resting || !can_withdraw(tab, now, owned.stamp) {
+            // For this one local command, a stale pending call or prompt offset can lag behind
+            // a visible live input. It may not permit Enter, but it needn't prevent taking back
+            // our exact line in the same verified session with no interaction on screen.
+            let safe = if owned.rename {
+                pane.model.chat.generation == owned.stamp.generation
+                    && pane.model.error.is_none()
+                    && !chat.identity_unverified
+                    && tab.resume_id.is_some()
+                    && tab.session == tab.resume_id
+                    && tab.term.ended.is_none()
+                    && (chat.scripted() || tab.term.running())
+                    && screen.modes().bracketed_paste
+                    && chat.question_notice().is_none()
+                    && !super::question::screens::list_has_keys(screen)
+                    && !super::question::screens::agent_shown(screen)
+                    && chat.question.cli_agent.is_none()
+            } else {
+                can_withdraw(tab, now, owned.stamp)
+            };
+            let ready = if owned.rename { now >= owned.due } else { fresh };
+            if !may_write || !ready || !exactly || !resting || !safe {
                 return false;
             }
             tab.pane.as_mut().unwrap().note_composer_input();
@@ -1037,8 +1109,13 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             match written {
                 Ok(()) => {
                     let owned = chat.staging.owned.as_mut().unwrap();
-                    owned.step = OwnedStep::Withdraw { presses: presses + 1 };
+                    owned.step = OwnedStep::Withdraw { presses: presses.saturating_add(1) };
                     owned.epoch = chat.output_epoch;
+                    owned.due = now + TAKEBACK_STEP;
+                    true
+                }
+                Err(_) if chat.managed_rename_in_flight() => {
+                    chat.staging.owned.as_mut().unwrap().due = now + TAKEBACK_STEP;
                     true
                 }
                 Err(_) => end(tab, CommandResult::Left, Some(COMMAND_LEFT)),
@@ -1348,7 +1425,7 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
-    chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen });
+    chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, rename: false });
 }
 
 #[cfg(test)]

@@ -37,6 +37,7 @@ pub struct Tab {
     /// A `/rename` for Claude Code's own session name: (session, name), sent through the Chat
     /// view's slash gate when its prompt is idle; dropped if the tab's session changes.
     pub cli_rename: Option<CliRename>,
+    pub cli_rename_status: Option<&'static str>,
     /// Automatic handover instead of Claude Code's compaction (`auto_handover`).
     pub auto: crate::auto_handover::TabAuto,
     /// A handover continuing in this tab (`handover_in_place`).
@@ -128,19 +129,17 @@ pub struct CliRename {
     pub tries: u8,
     /// Its keys went; what became of them is still to be seen.
     pub sent: bool,
-    /// After a handover: it waits for Chat to read the new session's first prompt, until then.
-    pub prompt_by: Option<std::time::Instant>,
+    /// An in-place handover must not mistake the gap before the first turn for an idle session.
+    pub after_handover: bool,
 }
 
 impl CliRename {
     pub fn new(session: impl Into<String>, name: impl Into<String>) -> Self {
-        Self { session: session.into(), name: name.into(), tries: 0, sent: false, prompt_by: None }
+        Self { session: session.into(), name: name.into(), tries: 0, sent: false, after_handover: false }
     }
 
-    /// The rename a handover queues: it goes once Chat has read the new session's first prompt,
-    /// which it waits for until `by`.
-    pub fn after_handover(session: impl Into<String>, name: impl Into<String>, by: std::time::Instant) -> Self {
-        Self { prompt_by: Some(by), ..Self::new(session, name) }
+    pub fn after_handover(session: impl Into<String>, name: impl Into<String>) -> Self {
+        Self { after_handover: true, ..Self::new(session, name) }
     }
 }
 
@@ -213,6 +212,7 @@ impl Tabs {
             program_title: String::new(),
             rename: None,
             cli_rename: None,
+            cli_rename_status: None,
             auto: Default::default(),
             in_place: None,
             color,
@@ -455,6 +455,10 @@ pub fn draw(
         if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.attention.marked) {
             let warn = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 8.0, 7.0, 7.0, 7.0), 3.5, warn);
+        }
+        if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.cli_rename_status.is_some()) {
+            let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
+            p.rbox(Rect::new(x + 19.0, 7.0, 6.0, 6.0), 3.0, ink);
         }
         let tab = Rect::new(drawn.tab.x, drawn.tab.y + top, drawn.tab.w, drawn.tab.h);
         hits.push((tab, Target::Tab(*id)));

@@ -1414,31 +1414,24 @@ account-copy path uses the same fork and cache warning as the Sessions list, and
 opens the handover dialog. Renaming a tab that runs a Claude session the list knows renames
 the session: its Switch mark (so the list, search, the tab label and a restored tab use it;
 `terminal-tabs.json` still holds identifiers only) and, when the tab's live identity is verified,
-Claude Code's own name through `/rename <name>`. That command is never typed directly: it waits
-on the tab until the tab is shown in the Chat view and is handed to the Chat view's slash gate,
-which refuses a running turn, a pending tool, a menu, a full-screen view or a prompt that is not
-idle and empty, and shows why; its own retry clears the refusal once the prompt is idle, and
-the next tick sends. A handover's rename goes only once Chat has read the new session's first prompt: after a
-handover's `/clear` the gate cannot tell the new session's first turn from an idle input before
-that, and a `/rename` typed then was left on the input when a permission prompt took the screen
-before its Enter. It is followed until Claude Code took it, like every command Chat types on its
-own (a button's, a handover's `/clear`): after Enter the input must let go of the line within
-three seconds (other text read at rest, or an empty input; one reading of a redraw caught half
-way is not enough); a line that was not entered (its echo never came, a prompt was drawn over it,
-or Enter did not take) comes off again with Ctrl+U, one press at a time and only while the input
-shows exactly that line at rest and the gate would let a key go (no running turn, menu, pending
-call or other session; once the input can be read again: a prompt over it is answered from its
-card meanwhile; time a turn runs, which holds the Ctrl+U back, does not count against the
-minute); text of anyone else's is never cleared, and terminal input or another session ends the
-following without a key (after Enter, a rename so ended is dropped without a word: most likely
-Claude Code took it). An input Chat cannot read for a minute after Enter (a panel the command
-opened, as `/config` or a bare `/model` do) means the command ran: following ends without a word,
-unless the input, once readable at rest again, shows exactly the line, which the box then says. A
-`/rename` that was not entered is then typed again, at most three times, after which the box says to rename
-in the terminal. A command that did not run ends its tracking with it, so no line left on the
-input holds every later message without a word. A handover's `/rename` waits for the new
-session's first prompt at most two minutes; then the box says to rename in the terminal. The demo has no CLI to follow. A tab that starts running another session drops the waiting rename. A blank
-name clears the mark and sends nothing (a bare `/rename` would make Claude Code generate a name).
+Claude Code's own name through `/rename <name>`. The slash gate runs this for every tab in either
+layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
+running turn, pending tool, menu or full-screen view. The tab marks a waiting name and its tooltip
+says what it is waiting for. An in-place handover's rename also waits for evidence of the new
+session's first turn (its prompt or completion), without a deadline while waiting. A handover
+that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
+
+Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
+line at rest. A hidden input, a layout change or a stale transcript prompt offset no longer
+makes Switch forget what it typed. If the rename was not entered, Switch waits for the same
+verified session's live input to show its exact line at rest, with no turn, menu or other
+interaction on screen, and takes it off with Ctrl+U. It waits for the input to clear, then tries
+the rename again (at most three attempts). If the user takes over with terminal input, or the
+session changes, Switch stops following and never clears anyone else's text. If it could not
+confirm or complete the rename, the tab says so. Other commands typed by Chat still follow their
+ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
+a minute, after which a line still found there is reported. A blank name clears the mark and
+sends nothing (a bare `/rename` would make Claude Code generate a name).
 Claude Code's docs say a session answers to the name set with `/rename` or `--name` in
 cross-session messaging; its per-process record (`~/.claude/sessions/<pid>.json`, `name`,
 `nameSource: "user"`) is not documented. The transcript is never edited. A plain terminal tab,

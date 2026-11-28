@@ -204,7 +204,7 @@ impl AppState {
             pane.chat.resizing = None;
             pane.chat.commands.open = false;
             pane.chat.recall.cancel_load();
-            pane.chat.interrupt_submission();
+            pane.chat.interrupt_layout();
             if enabled {
                 pane.ui.chat_conversation(&mut pane.model);
             } else {
@@ -232,7 +232,7 @@ impl AppState {
         if self.handover_reads_tick(now, window_allows_writes) {
             cx.request_redraw_all();
         }
-        if window_allows_writes && self.send_cli_rename(now) {
+        if self.cli_rename_tick(now, window_allows_writes) {
             cx.request_redraw_all();
         }
         if window_allows_writes && self.in_place_tick(now) {
@@ -291,7 +291,12 @@ impl AppState {
             } else if pane.model.session_id().is_some() {
                 chat.observe(&pane.model.chat, now);
             }
-            if !chat.enabled && chat.handover_read.is_none() && chat.question_notice().is_none() {
+            if !chat.enabled
+                && tab.cli_rename.is_none()
+                && chat.handover_read.is_none()
+                && chat.question_notice().is_none()
+                && !chat.managed_rename_in_flight()
+            {
                 continue;
             }
             let reported = chat.observe_cli(&pane.model.chat, &tab.term.screen, now);
@@ -313,7 +318,7 @@ impl AppState {
             let changed =
                 card | chat.react_at(decision.1, now) | (chat.last_gate.replace(decision.0) != Some(decision.0));
             let changed = changed | super::terminal_card::observe(chat, &tab.term.screen);
-            let may_write = window_allows_writes && (!shown || !chat.drawer_focus);
+            let may_write = window_allows_writes && (!shown || !chat.drawer_focus || chat.managed_rename_in_flight());
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);
             let advanced = Self::advance_submission(tab, now, may_write);
@@ -329,7 +334,9 @@ impl AppState {
 
     pub(super) fn has_chat_work(tab: &Tab) -> bool {
         tab.pane.as_ref().is_some_and(|pane| {
-            pane.chat.handover_read.is_some()
+            tab.cli_rename.is_some()
+                || pane.chat.managed_rename_in_flight()
+                || pane.chat.handover_read.is_some()
                 || pane.chat.question_notice().is_some()
                 || pane.chat.enabled
                     && (pane.chat.queue.is_some()

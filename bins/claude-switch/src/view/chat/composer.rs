@@ -440,7 +440,9 @@ impl Draw<'_> {
                 add("Press Enter", 94.0, Control::PressEnter);
             }
         } else if chat.locked() {
-            add("Cancel", 54.0, Control::CancelSend);
+            if !chat.managed_rename_in_flight() {
+                add("Cancel", 54.0, Control::CancelSend);
+            }
             if chat.queue.is_some() {
                 add("Send now", 76.0, Control::SendNow);
                 if chat.last_gate == Some(Gate::Running) && chat.can_stop(info) {

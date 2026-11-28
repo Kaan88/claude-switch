@@ -33,7 +33,6 @@ pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
 pub(in crate::view) use queued::Shown as QueuedShown;
-pub(crate) use rename::PROMPT_WAIT as RENAME_PROMPT_WAIT;
 pub use shortcuts::MenuMode;
 
 use std::path::PathBuf;
@@ -341,7 +340,9 @@ impl Chat {
     /// As [`Chat::invalidate_input`], for a mouse report that cannot type or pick anything by
     /// itself: card key sequences in flight go on, each re-checking the screen before its key.
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
-        self.interrupt_staging();
+        if !self.managed_rename_in_flight() {
+            self.interrupt_staging();
+        }
         self.watermark_input(info, end);
     }
 

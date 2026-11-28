@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Session names reach Claude Code after an in-place handover even in a background tab or in
+  terminal view. A tab waiting to rename says why, and Switch takes back and retries a rename
+  that Claude Code left on the input.
+
 - Long handovers in the same tab can approve the one-time Read of their own saved file. Chat
   also shows Claude Code’s outside-read question in auto mode as a permission card.
 

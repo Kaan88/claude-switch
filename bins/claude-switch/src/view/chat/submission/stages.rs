@@ -31,6 +31,7 @@ pub(super) struct EchoWait {
     pub due: Instant,
     pub line: String,
     pub from_editor: bool,
+    pub rename: bool,
 }
 
 /// A command Chat typed on its own (a button's, a handover's `/clear`, a `/rename`), followed
@@ -47,6 +48,8 @@ pub(super) struct Owned {
     pub last: Instant,
     /// When it was last looked at: time a turn runs meanwhile does not count against `last`.
     pub seen: Instant,
+    /// Switch's queued session name has no deadline while another interaction hides its input.
+    pub rename: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
