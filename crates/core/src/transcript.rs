@@ -1155,7 +1155,10 @@ fn tool_summary(name: &str, input: &Value) -> String {
 
 fn tool_path<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
     match name {
-        "Read" | "Write" | "Edit" => input["file_path"].as_str().or_else(|| input["path"].as_str()),
+        // Handover permission checks use this field as evidence for the Claude Code Read.
+        // An informal `path` can be summarized for display but cannot stand for `file_path`.
+        "Read" => input["file_path"].as_str(),
+        "Write" | "Edit" => input["file_path"].as_str().or_else(|| input["path"].as_str()),
         "NotebookEdit" => input["notebook_path"].as_str(),
         _ => None,
     }
