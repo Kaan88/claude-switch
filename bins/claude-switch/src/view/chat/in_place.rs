@@ -86,8 +86,9 @@ impl AppState {
             if may_write
                 && pane.chat.output_epoch != read.epoch
                 && pane.chat.quiet(now)
+                && pane.chat.question_notice().is_none()
                 && read.is_first_prompt(&pane.model)
-                && super::question::handover_read_shown(&tab.term.screen, &read.saved)
+                && super::question::handover_read_shown(&pane.model, &tab.term.screen, &read.saved)
             {
                 candidates.push((tab.id, read.session.clone()));
             }
@@ -514,6 +515,57 @@ mod tests {
         r.tab().term.screen = recorded(PERM_READ_OUTSIDE);
         r.chat().output(now, true, false);
         assert!(!r.st.handover_reads_tick(settled, false), "window veto");
+
+        // Put a card answer in flight, then re-arm as if the first-message state had survived.
+        let scope = r.chat().handover_read.take().unwrap();
+        assert!(super::super::question::press(r.tab(), settled, super::super::question::Hit::Escape));
+        assert_eq!(r.chat().writes, [b"\x1b".to_vec()]);
+        // Even if an earlier snapshot is still on screen, don't write over a card in flight.
+        r.chat().handover_read = Some(scope);
+        assert!(!r.st.handover_reads_tick(settled, true));
+        r.chat().interrupt_card();
+        super::super::question::press(r.tab(), settled, super::super::question::Hit::Option(2));
+        assert!(r.chat().handover_read.is_none(), "a user's No revokes authorization before any repaint");
+        assert!(!r.st.handover_reads_tick(settled, true));
+    }
+
+    #[test]
+    fn a_handover_read_scope_is_consumed_by_the_automatic_yes_or_terminal_input() {
+        use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, recorded};
+        use claude_switch_core::transcript::{Item, ItemId};
+
+        let mut r = Real::new("read-once");
+        let now = Instant::now();
+        let mut handover = job(Stage::Prompt, now);
+        handover.from_session = OLD.into();
+        handover.saved = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md".into();
+        handover.file_prompt = true;
+        handover.prompt = crate::compact_open::first_prompt(&"long ".repeat(4000), &handover.saved).unwrap();
+        let text = handover.prompt.clone();
+        r.tab().apply_live_identity(Some(NEW));
+        r.tab().in_place = Some(handover);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        assert!(r.st.in_place_tick(now));
+        Real::transcript_at(&r.root.clone(), NEW);
+        r.tab().apply_live_identity(Some(NEW));
+        let pane = r.tab().pane.as_mut().unwrap();
+        pane.model.items.insert(
+            ItemId { offset: 1, block: 0 },
+            Item {
+                kind: ItemKind::Prompt { text, synthetic: false, queued: false, pictures: vec![] },
+                timestamp: None,
+            },
+        );
+        pane.model.chat.prompt = Some(1);
+        r.tab().term.screen = recorded(PERM_READ_OUTSIDE);
+        r.chat().output(now, true, false);
+        // A raw terminal key disarms the scope even if its bytes have not changed the screen.
+        let scope = r.chat().handover_read.take().unwrap();
+        r.tab().pane.as_mut().unwrap().note_terminal_input();
+        assert!(r.chat().handover_read.is_none());
+        r.chat().handover_read = Some(scope);
+        r.chat().writes.clear();
+        let settled = now + super::super::QUIET;
         assert!(r.st.handover_reads_tick(settled, true));
         assert_eq!(r.chat().writes, [b"\r".to_vec()], "one-time Yes is already highlighted");
         assert!(!r.st.handover_reads_tick(settled, true));

@@ -992,10 +992,13 @@ a longer paste could be slow to show and the wait would end after `/clear` alrea
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
-verbatim prefix and ordinal case differences aside). A path that wraps at a terminal cell is read
-across those cells, but a clipped or ambiguous path is not guessed. Switch never adds an allow
-rule or agrees to keep allowing outside reads. The permission keys check the same on-screen
-request again before Enter. A different or unreadable request is left to the user. When the message is taken, the
+verbatim prefix and ordinal case differences aside). A pending transcript call, when present, must
+also be a Read of that exact file. A wrapped path is read only when the transcript corroborates it
+and the screen shows every part; without the call the screen must show the whole path on one row.
+Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
+the screen and the pending call. A card answer, Escape or terminal input cancels automatic
+approval, and Switch never writes over a card answer in flight. A different or unreadable request
+is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,

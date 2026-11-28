@@ -3,6 +3,10 @@
 //! pending call then) and the two prompts of two calls made in one message.
 use super::*;
 
+fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, usize)> {
+    super::handover_read(screen, saved, false)
+}
+
 #[test]
 fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     use screens::recorded::{PERM_READ_OUTSIDE, recorded};
@@ -65,7 +69,13 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
 
     let path = format!("C:/data/{}/handover.md", "long".repeat(30));
     let wrap = make(OUTSIDE_READ_TITLE, &format!("Read({path})"), true);
-    assert!(handover_read(&wrap, Path::new(&path)).is_some(), "an exact terminal-cell wrap can be read");
+    assert!(handover_read(&wrap, Path::new(&path)).is_none(), "no wrapped path without the transcript");
+    assert!(super::handover_read(&wrap, Path::new(&path), true).is_some());
+    let soft = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\n file.md)", true);
+    assert!(handover_read(&soft, saved).is_none());
+    assert!(super::handover_read(&soft, saved, true).is_some(), "a corroborated renderer wrap");
+    let clipped = make(OUTSIDE_READ_TITLE, "Read(C:/data/one\r\n …file.md)", true);
+    assert!(super::handover_read(&clipped, saved, true).is_none());
 
     let mut f = Live::new();
     let now = f.now;
@@ -84,6 +94,66 @@ fn outside_read_in_auto_mode_is_a_card_and_only_its_fourth_choice_is_one_time() 
     f.chat().output(now + STEP, true, false);
     super::super::advance(f.tab(), now + STEP + TICK, true);
     assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn a_known_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
+    use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
+    use claude_switch_core::transcript::{Item, ItemId};
+
+    let path = Path::new("C:/data/one file.md");
+    let set_screen = |f: &mut Live, highlighted| {
+        let mut screen = Screen::new(100, 20, 0);
+        let mut text = format!(
+            "{}\r\n {OUTSIDE_READ_TITLE}\r\n Read(C:/data/one\r\n file.md)\r\n {OUTSIDE_READ_ASK}\r\n",
+            "─".repeat(100)
+        );
+        for (i, label) in OUTSIDE_READ_CHOICES.iter().enumerate() {
+            text.push_str(&format!(" {}{}. {label}\r\n", if i == highlighted { "❯ " } else { "  " }, i + 1));
+        }
+        text.push_str(" Esc to cancel");
+        screen.feed(text.as_bytes());
+        f.tab().term.screen = screen;
+        let now = f.now;
+        f.chat().output(now, true, false);
+    };
+    let pending = |f: &mut Live, name: &str, file: &str| {
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        model.chat.pending = Some(90);
+        model.items.insert(
+            ItemId { offset: 90, block: 0 },
+            Item {
+                kind: ItemKind::Tool {
+                    id: "read".into(),
+                    name: name.into(),
+                    summary: file.into(),
+                    file_path: Some(file.into()),
+                    state: ToolState::Running,
+                    duration_ms: None,
+                    pictures: vec![],
+                    subagent: None,
+                    denial: None,
+                    card: None,
+                },
+                timestamp: None,
+            },
+        );
+    };
+    let mut f = Live::new();
+    let now = f.now;
+    set_screen(&mut f, 0);
+    assert!(!super::super::approve_handover_read(f.tab(), now, path));
+    pending(&mut f, "Read", "C:/data/wrong.md");
+    assert!(!super::super::approve_handover_read(f.tab(), now, path));
+    pending(&mut f, "Bash", "C:/data/one file.md");
+    assert!(!super::super::approve_handover_read(f.tab(), now, path));
+    pending(&mut f, "Read", r"\\?\c:\DATA\one file.md");
+    assert!(super::super::approve_handover_read(f.tab(), now, path));
+    assert_eq!(f.writes(), [downs(3)]);
+    pending(&mut f, "Read", "C:/data/wrong.md");
+    set_screen(&mut f, 3);
+    super::super::advance(f.tab(), now + TICK, true);
+    assert!(f.writes().is_empty(), "the unchanged screen cannot override a changed call");
 }
 
 use crate::view::chat::question::screens::recorded::{

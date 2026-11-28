@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A handover’s file approval now yields to a user answer and can read wrapped paths when the
+  transcript confirms the same Read.
+
 - Automatic handover keeps configured windows above 200K even when the transcript omits the
   long-context suffix, and recognizes per-model settings named by a model alias.
 

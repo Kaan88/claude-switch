@@ -435,31 +435,14 @@ pub(super) fn permission_rows(screen: &Screen, prompt: &Permission) -> Option<Ve
         text.chars().count() >= screen.cols() && solid_rule(text)
     };
     let top = (0..first).rev().find(|&row| top_rule(row))?;
-    let mut rows = Vec::new();
-    let mut row = top + 1;
-    while row < first {
-        let raw = screen.row_text(row);
-        let text = raw.trim_end();
-        let mut text = text.strip_prefix(' ').unwrap_or(text).to_owned();
-        // Recover a long Read path only across actual terminal-cell wraps, with a visible
-        // character at the seam. A software word wrap or truncation can hide path characters
-        // (including a space) and is not proof of what file was named.
-        if text.starts_with("Read(") {
-            while row + 1 < first
-                && !text.ends_with(')')
-                && screen.line(row).is_some_and(|line| {
-                    line.wrapped() && line.cells().last().is_some_and(|cell| !cell.ch.is_whitespace())
-                })
-            {
-                row += 1;
-                text.push_str(screen.row_text(row).trim_end());
-            }
-        }
-        if !text.trim().is_empty() {
-            rows.push(text);
-        }
-        row += 1;
-    }
+    let mut rows: Vec<String> = (top + 1..first)
+        .map(|row| {
+            let text = screen.row_text(row);
+            let text = text.trim_end();
+            text.strip_prefix(' ').unwrap_or(text).to_owned()
+        })
+        .filter(|text| !text.trim().is_empty())
+        .collect();
     let question = rows.pop()?;
     (collapse(&question) == prompt.question && !rows.is_empty()).then_some(rows)
 }

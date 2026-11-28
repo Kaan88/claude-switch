@@ -618,6 +618,9 @@ impl AppState {
                 return;
             }
             Control::Question(hit) => {
+                if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+                    super::question::note_user_answer(&mut pane.chat, hit);
+                }
                 // As Send: read the newest screen before matching the question on it.
                 self.term_woke(cx);
                 if let Some(tab) = self.tabs.shown_mut().filter(|tab| tab.pane.as_ref().is_some_and(|p| p.chat.enabled))

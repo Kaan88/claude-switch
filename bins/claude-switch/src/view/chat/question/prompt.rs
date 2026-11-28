@@ -90,7 +90,53 @@ fn same_path_case(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<(Prompt, usize)> {
+pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
+    windows_read_path(actual)
+        .zip(saved.to_str().and_then(windows_read_path))
+        .is_some_and(|(a, b)| same_path_case(&a, &b))
+}
+
+/// Only with an exact pending Read in the transcript can the renderer's line breaks stand for
+/// a wrap (and, at a word boundary, a missing space). Every other character must still be shown.
+fn wrapped_read_matches(first: &str, rows: &mut std::vec::IntoIter<&str>, saved: &Path) -> Option<()> {
+    let expected = windows_read_path(saved.to_str()?)?;
+    let first = first.replace('\\', "/");
+    let first = first.strip_prefix("//?/").unwrap_or(&first);
+    let mut remaining = expected.as_str();
+    let mut consume = |piece: &str, seam: bool| {
+        let prefix = |s: &str| {
+            let end = s.char_indices().nth(piece.chars().count()).map_or(s.len(), |(i, _)| i);
+            same_path_case(&s[..end], piece).then_some(end)
+        };
+        if let Some(n) = prefix(remaining) {
+            remaining = &remaining[n..];
+            true
+        } else if seam
+            && let Some(after) = remaining.strip_prefix(' ')
+            && let Some(n) = prefix(after)
+        {
+            remaining = &after[n..];
+            true
+        } else {
+            false
+        }
+    };
+    if !consume(first, false) {
+        return None;
+    }
+    for row in rows {
+        let row = row.trim_start_matches(' ').replace('\\', "/");
+        if let Some(last) = row.strip_suffix(')') {
+            return (consume(last, true) && remaining.is_empty()).then_some(());
+        }
+        if !consume(&row, true) {
+            return None;
+        }
+    }
+    None
+}
+
+pub(super) fn handover_read(screen: &Screen, saved: &Path, corroborated: bool) -> Option<(Prompt, usize)> {
     use crate::attention::{OUTSIDE_READ_ASK, OUTSIDE_READ_CHOICES, OUTSIDE_READ_TITLE};
 
     if screen.modes().alt_screen {
@@ -100,7 +146,8 @@ pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<
     if !prompt.whole {
         return None;
     }
-    let mut rows = prompt.rows.iter().filter(|row| !screens::is_rule(row)).map(String::as_str);
+    let mut rows =
+        prompt.rows.iter().filter(|row| !screens::is_rule(row)).map(String::as_str).collect::<Vec<_>>().into_iter();
     let title = rows.next()?;
     let once = match (title, prompt.question.as_str()) {
         ("Read file", "Do you want to proceed?")
@@ -112,9 +159,11 @@ pub(super) fn handover_read(screen: &Screen, saved: &std::path::Path) -> Option<
         (OUTSIDE_READ_TITLE, OUTSIDE_READ_ASK) if prompt.choices == OUTSIDE_READ_CHOICES => 3,
         _ => return None,
     };
-    let file = rows.next()?.strip_prefix("Read(")?.strip_suffix(')')?;
-    if !same_path_case(&windows_read_path(file)?, &windows_read_path(saved.to_str()?)?) {
-        return None;
+    let first = rows.next()?.strip_prefix("Read(")?;
+    match first.strip_suffix(')') {
+        Some(file) if same_read_path(file, saved) => {}
+        None if corroborated => wrapped_read_matches(first, &mut rows, saved)?,
+        _ => return None,
     }
     // The outside-read dialog adds fixed explanatory text after the call. In particular, don't
     // accept a second target, a symlink warning, or some other information about the actual Read.
