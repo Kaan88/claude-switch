@@ -2280,9 +2280,11 @@ to twenty seconds per picture to show exactly one new `[Image #n]` after the mar
 confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during
 this handoff pastes Switch’s temporary picture.** Windows clipboard history and sync exclude it.
 The clipboard owner and a private format identify it; Windows synthesizing a bitmap is not a new
-copy. Switch puts the backup back unless another app copied something meanwhile. The originating
-Chat says if restoration fails. A busy clipboard is retried for up to two seconds; normal app
-shutdown waits within that same limit and reports a failure before exiting. Only after all markers
+copy. Switch puts the backup back unless another app copied something meanwhile, even after the
+sending tab closes or the Sessions list is shown. The originating Chat says if restoration fails;
+if the tab closed, the window shows a toast instead. A busy clipboard is retried for up to two
+seconds from the first restore attempt; normal app shutdown waits within that limit and reports a
+failure before exiting. Only after all markers
 show does Chat paste any text, confirm its echo, and write one Enter. Timeout or an intervening input, permission,
 clipboard or session change retains the draft. Failed picture or command staging blocks new sends until newer
 terminal output shows a quiet, clean prompt. If paste succeeded but Enter did not, **Press Enter**

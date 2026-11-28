@@ -8,7 +8,7 @@ use std::time::Instant;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::{Lease, picture, restore_pending, restore_tick, shutdown};
+pub(super) use windows::{Lease, picture, restore_tick, shutdown};
 
 pub(super) const UNSAVED: &str = "This clipboard can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
@@ -17,6 +17,10 @@ pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.
 pub(super) struct RestoreReport(Rc<Cell<bool>>);
 
 impl RestoreReport {
+    pub fn same_tab(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn failed(&self) -> bool {
         self.0.get()
     }
@@ -282,7 +286,7 @@ pub(super) struct Lease;
 
 #[cfg(not(windows))]
 impl Lease {
-    pub fn start(_: RestoreReport) -> Result<Self, &'static str> {
+    pub fn start(_: RestoreReport, _: Option<super::super::Wake>) -> Result<Self, &'static str> {
         Err("Picture input is unavailable on this platform.")
     }
 
@@ -301,13 +305,8 @@ pub(super) fn picture() -> Result<Option<Picture>, &'static str> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn restore_pending() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-pub(super) fn restore_tick(_: Instant) -> RestorePoll {
-    RestorePoll::Idle
+pub(super) fn restore_tick(_: Instant) -> (RestorePoll, Option<RestoreReport>) {
+    (RestorePoll::Idle, None)
 }
 
 #[cfg(not(windows))]

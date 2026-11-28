@@ -247,15 +247,17 @@ struct Session {
     marker: u32,
     excluded: u32,
     report: RestoreReport,
+    wake: Option<crate::view::Wake>,
 }
 
 pub(in crate::view::chat) struct Lease {
     session: Option<Session>,
     saved: Option<Vec<Entry>>,
+    failed: bool,
 }
 
 impl Lease {
-    pub fn start(report: RestoreReport) -> Result<Self, &'static str> {
+    pub fn start(report: RestoreReport, wake: Option<crate::view::Wake>) -> Result<Self, &'static str> {
         if STAGING.swap(true, Ordering::AcqRel) {
             return Err(BUSY);
         }
@@ -268,8 +270,8 @@ impl Lease {
         if marker == 0 || excluded == 0 {
             return Err(WRITE);
         }
-        let session = Session { _permit, owner, marker, excluded, report };
-        Ok(Self { session: Some(session), saved: None })
+        let session = Session { _permit, owner, marker, excluded, report, wake };
+        Ok(Self { session: Some(session), saved: None, failed: false })
     }
 
     pub fn show(&mut self, picture: &Picture, allow_loss: bool) -> Result<(), ShowError> {
@@ -305,7 +307,7 @@ impl Lease {
             // holding the very same open clipboard; nothing could have replaced it meanwhile.
             let mut saved = self.saved.take().unwrap();
             if !open.publish(&mut saved) {
-                session.report.set_failed(true);
+                self.failed = true;
             }
             return Err(write_failed);
         }
@@ -319,16 +321,30 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some(saved) = self.saved.take() else { return };
+        if self.saved.is_none() && !self.failed {
+            return;
+        }
+        let saved = self.saved.take().unwrap_or_default();
         let session = self.session.take().unwrap();
-        let now = Instant::now();
-        let retry = Retry { next: now, deadline: now + RESTORE_LIMIT };
+        let failed = self.failed;
+        let wake = session.wake.clone();
         // The permit makes this slot exclusive. Move the HWND itself, not its number, so the
         // owner stays alive until the final attempt. Every clipboard call stays on the UI thread.
-        PENDING.with_borrow_mut(|pending| {
-            debug_assert!(pending.is_none());
-            *pending = Some(Pending { session, saved, retry });
-        });
+        schedule_restore(&PENDING, Pending { session, saved, retry: Retry::default(), failed }, wake.as_deref());
+    }
+}
+
+fn schedule_restore<T>(
+    slot: &'static std::thread::LocalKey<RefCell<Option<T>>>,
+    work: T,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+) {
+    slot.with_borrow_mut(|pending| {
+        debug_assert!(pending.is_none());
+        *pending = Some(work);
+    });
+    if let Some(wake) = wake {
+        wake();
     }
 }
 
@@ -336,12 +352,13 @@ struct Pending {
     session: Session,
     saved: Vec<Entry>,
     retry: Retry,
+    failed: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Retry {
-    next: Instant,
-    deadline: Instant,
+    next: Option<Instant>,
+    deadline: Option<Instant>,
 }
 
 enum Attempt {
@@ -351,21 +368,29 @@ enum Attempt {
 }
 
 impl Retry {
-    fn poll(self, now: Instant, attempt: impl FnOnce() -> Attempt) -> RestorePoll {
-        if now < self.next {
-            return RestorePoll::Wait(self.next);
+    fn poll(&mut self, now: Instant, attempt: impl FnOnce() -> Attempt) -> RestorePoll {
+        if let Some(next) = self.next.filter(|next| now < *next) {
+            return RestorePoll::Wait(next);
         }
-        match attempt() {
+        let deadline = *self.deadline.get_or_insert(now + RESTORE_LIMIT);
+        let poll = match attempt() {
             Attempt::Kept => RestorePoll::Done { failed: false },
             Attempt::Failed => RestorePoll::Done { failed: true },
-            Attempt::Busy if now < self.deadline => RestorePoll::Wait((now + RETRY_INTERVAL).min(self.deadline)),
+            Attempt::Busy if now < deadline => RestorePoll::Wait((now + RETRY_INTERVAL).min(deadline)),
             Attempt::Busy => RestorePoll::Done { failed: true },
+        };
+        if let RestorePoll::Wait(at) = poll {
+            self.next = Some(at);
         }
+        poll
     }
 }
 
 impl Pending {
     fn restore(&mut self) -> Attempt {
+        if self.failed {
+            return Attempt::Failed;
+        }
         let Session { owner, marker, .. } = &self.session;
         if !owner.owns(*marker) {
             return Attempt::Kept;
@@ -379,30 +404,27 @@ impl Pending {
     }
 }
 
-pub(in crate::view::chat) fn restore_pending() -> bool {
-    PENDING.with_borrow(Option::is_some)
-}
-
-pub(in crate::view::chat) fn restore_tick(now: Instant) -> RestorePoll {
+pub(in crate::view::chat) fn restore_tick(now: Instant) -> (RestorePoll, Option<RestoreReport>) {
     PENDING.with_borrow_mut(|slot| {
-        let Some(pending) = slot else { return RestorePoll::Idle };
-        let result = pending.retry.poll(now, || pending.restore());
-        match result {
-            RestorePoll::Wait(at) => pending.retry.next = at,
-            RestorePoll::Done { failed } => {
-                if failed {
-                    pending.session.report.set_failed(true);
-                }
-                *slot = None;
-            }
-            RestorePoll::Idle => unreachable!(),
-        }
-        result
+        let Some(pending) = slot else { return (RestorePoll::Idle, None) };
+        let mut retry = pending.retry;
+        let result = retry.poll(now, || pending.restore());
+        pending.retry = retry;
+        let report = if let RestorePoll::Done { failed } = result {
+            let pending = slot.take().unwrap();
+            failed.then(|| {
+                pending.session.report.set_failed(true);
+                pending.session.report
+            })
+        } else {
+            None
+        };
+        (result, report)
     })
 }
 
 pub(in crate::view::chat) fn shutdown() -> bool {
-    drain(|| restore_tick(Instant::now()), |at| std::thread::sleep(at.saturating_duration_since(Instant::now())))
+    drain(|| restore_tick(Instant::now()).0, |at| std::thread::sleep(at.saturating_duration_since(Instant::now())))
 }
 
 fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -> bool {
@@ -460,15 +482,18 @@ mod tests {
     #[test]
     fn restoring_retries_only_busy_and_expires_even_during_shutdown() {
         let now = Instant::now();
-        let retry = Retry { next: now, deadline: now + RESTORE_LIMIT };
-        assert_eq!(retry.poll(now, || Attempt::Busy), RestorePoll::Wait(now + RETRY_INTERVAL));
-        assert_eq!(retry.poll(now + RESTORE_LIMIT, || Attempt::Busy), RestorePoll::Done { failed: true });
-        assert_eq!(retry.poll(now, || Attempt::Failed), RestorePoll::Done { failed: true });
-        assert_eq!(retry.poll(now, || Attempt::Kept), RestorePoll::Done { failed: false });
-        let later = Retry { next: now + RETRY_INTERVAL, ..retry };
-        assert_eq!(later.poll(now, || panic!("too early")), RestorePoll::Wait(later.next));
+        assert_eq!(Retry::default().poll(now, || Attempt::Failed), RestorePoll::Done { failed: true });
+        assert_eq!(Retry::default().poll(now, || Attempt::Kept), RestorePoll::Done { failed: false });
 
-        let clock = std::cell::Cell::new(now);
+        let mut retry = Retry::default();
+        assert_eq!(retry.poll(now, || Attempt::Busy), RestorePoll::Wait(now + RETRY_INTERVAL));
+        assert_eq!(retry.poll(now, || panic!("too early")), RestorePoll::Wait(now + RETRY_INTERVAL));
+        assert_eq!(retry.poll(now + RESTORE_LIMIT, || Attempt::Busy), RestorePoll::Done { failed: true });
+
+        // A first wake long after scheduling still gets the entire retry window.
+        let mut retry = Retry::default();
+        let late = now + Duration::from_secs(30);
+        let clock = std::cell::Cell::new(late);
         let attempts = std::cell::Cell::new(0);
         let kept = drain(
             || {
@@ -480,7 +505,25 @@ mod tests {
             |at| clock.set(at),
         );
         assert!(!kept);
-        assert_eq!(clock.get(), retry.deadline);
+        assert_eq!(clock.get(), late + RESTORE_LIMIT);
         assert_eq!(attempts.get(), 41);
+    }
+
+    #[test]
+    fn parking_a_restore_posts_a_wake_without_a_tab_or_a_clipboard() {
+        thread_local! {
+            static MOCK: RefCell<Option<u32>> = const { RefCell::new(None) };
+        }
+        let woke = AtomicBool::new(false);
+        schedule_restore(
+            &MOCK,
+            12,
+            Some(&|| {
+                assert_eq!(MOCK.with_borrow(|work| *work), Some(12));
+                woke.store(true, Ordering::Relaxed);
+            }),
+        );
+        assert!(woke.load(Ordering::Relaxed));
+        assert_eq!(MOCK.with_borrow_mut(Option::take), Some(12));
     }
 }

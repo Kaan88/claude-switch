@@ -274,3 +274,17 @@ fn a_restore_failure_is_reported_only_in_the_originating_chat_even_after_send() 
     report.set_failed(false);
     assert_ne!(chat.notice(&Default::default()), Some(clipboard::RESTORE_FAILED));
 }
+
+#[test]
+fn a_closed_picture_tabs_restore_failure_gets_a_window_toast() {
+    let mut app = demo();
+    let id = app.tabs.active.unwrap();
+    let report = app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.clipboard_restore.clone();
+    report.set_failed(true);
+    app.report_clipboard_failure(&report, Instant::now());
+    assert!(app.toasts.is_empty());
+    app.tabs.close(id);
+    assert!(app.tabs.shown().is_none());
+    app.report_clipboard_failure(&report, Instant::now());
+    assert!(app.toasts.find(|text| text == clipboard::RESTORE_FAILED).is_some());
+}

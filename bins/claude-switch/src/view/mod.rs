@@ -419,6 +419,14 @@ impl AppState {
             move || wake()
         });
         let mut chat = chat::Chat::default();
+        let proxy = self.proxy.clone();
+        chat.set_clipboard_wake(std::sync::Arc::new(move || {
+            if let Some(proxy) = &proxy
+                && let Ok(proxy) = proxy.lock()
+            {
+                proxy.send(Msg::ChatClipboard);
+            }
+        }));
         chat.identity_unverified = true;
         chat.enabled = self.win_file.chat_default;
         let mut ui = ui::Ui::default();

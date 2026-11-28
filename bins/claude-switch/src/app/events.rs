@@ -31,6 +31,9 @@ impl App for AppState {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(event, Event::Wake(_)) {
+            self.chat_clipboard_tick(cx);
+        }
         if matches!(event, Event::Key(_) | Event::Text(_)) {
             self.compact.jobs.typed = Some(cx.now());
         }
@@ -315,6 +318,7 @@ impl App for AppState {
                 }
             }
             Msg::SessionView => self.session_ready(cx),
+            Msg::ChatClipboard => self.chat_clipboard_tick(cx),
             Msg::ThemeFile(result) => {
                 self.theme_file(result);
                 cx.request_redraw_all();

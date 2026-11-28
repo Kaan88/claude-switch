@@ -253,6 +253,7 @@ pub struct Chat {
     image_wait: Option<ImageWait>,
     clipboard_offer: Option<ClipboardOffer>,
     clipboard_restore: clipboard::RestoreReport,
+    clipboard_wake: Option<super::Wake>,
     staging: submission::Staging,
     commands: commands::Picker,
     popups: popups::Popups,
@@ -292,6 +293,12 @@ pub struct Chat {
     #[cfg(test)]
     pub(super) scripted: bool,
     layout: Layout,
+}
+
+impl Chat {
+    pub(super) fn set_clipboard_wake(&mut self, wake: super::Wake) {
+        self.clipboard_wake = Some(wake);
+    }
 }
 
 impl Chat {

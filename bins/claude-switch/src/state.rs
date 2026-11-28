@@ -36,6 +36,7 @@ pub enum Msg {
     Woke,
     Term,
     SessionView,
+    ChatClipboard,
     AttachPictures(u64, Vec<std::path::PathBuf>, bool),
     /// The folder chosen in the New session dialog's folder picker.
     FolderPicked(std::path::PathBuf),

@@ -499,7 +499,7 @@ impl AppState {
         if has_pictures {
             chat.queue = None;
             let clipboard = match (!chat.demo && !chat.scripted())
-                .then(|| clipboard::Lease::start(chat.clipboard_restore.clone()))
+                .then(|| clipboard::Lease::start(chat.clipboard_restore.clone(), chat.clipboard_wake.clone()))
                 .transpose()
             {
                 Ok(clipboard) => clipboard,

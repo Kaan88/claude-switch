@@ -230,11 +230,6 @@ impl AppState {
         if self.progress_chat_tabs(now, window_allows_writes) {
             cx.request_redraw_all();
         }
-        match clipboard::restore_tick(Instant::now()) {
-            clipboard::RestorePoll::Wait(at) => cx.wake_at(at),
-            clipboard::RestorePoll::Done { .. } => cx.request_redraw_all(),
-            clipboard::RestorePoll::Idle => {}
-        }
         if window_allows_writes && self.send_cli_rename(now) {
             cx.request_redraw_all();
         }
@@ -345,8 +340,30 @@ impl AppState {
         if listing || self.tabs.list.iter().any(Self::has_chat_work) {
             cx.wake_at(cx.now() + SUBMISSION_POLL);
         }
-        if clipboard::restore_pending() {
-            cx.wake_at(cx.now());
+    }
+
+    pub fn chat_clipboard_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now = Instant::now();
+        let (poll, report) = clipboard::restore_tick(now);
+        match poll {
+            clipboard::RestorePoll::Wait(at) => cx.wake_at(at),
+            clipboard::RestorePoll::Done { .. } => cx.request_redraw_all(),
+            clipboard::RestorePoll::Idle => {}
+        }
+        if let Some(report) = report {
+            self.report_clipboard_failure(&report, now);
+        }
+    }
+
+    pub(super) fn report_clipboard_failure(&mut self, report: &clipboard::RestoreReport, now: Instant) {
+        let tab_exists = self
+            .tabs
+            .list
+            .iter()
+            .filter_map(|tab| tab.pane.as_ref())
+            .any(|pane| pane.chat.clipboard_restore.same_tab(report));
+        if !tab_exists {
+            self.toast(clipboard::RESTORE_FAILED.into(), now);
         }
     }
 
