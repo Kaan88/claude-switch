@@ -96,7 +96,8 @@ pub fn window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
     let long = model.is_some_and(|m| m.to_ascii_lowercase().contains("[1m]") || long_by_default(m));
     let model_window = if long && !limits.no_long || context > WINDOW { LONG_WINDOW } else { WINDOW };
     // A transcript can omit the [1m] opt-in. The guess is only for unconfigured windows.
-    limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).map_or(model_window, |w| w.min(LONG_WINDOW).max(context))
+    let cap = if limits.no_long { WINDOW } else { LONG_WINDOW };
+    limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).map_or(model_window, |w| w.max(context).min(cap))
 }
 
 /// The context size that triggers a handover: the owner's percentage, else Claude Code's own
@@ -643,6 +644,24 @@ mod tests {
         assert_eq!(due(&opus, &prefs, &limits), Some(95));
         let oversized = Limits { window: Some(2_000_000), ..Default::default() };
         assert_eq!(window(opus.model.as_deref(), 190_000, &oversized), LONG_WINDOW);
+    }
+
+    #[test]
+    fn disabling_long_context_caps_the_configured_window_at_200k() {
+        let dir = crate::testing::Scratch::created("cs-auto-short-window");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"1"},"autoCompactWindow":500000}"#,
+        )
+        .unwrap();
+        let mut opus = sample(189_999, true);
+        opus.model = Some("claude-opus-4-6[1m]".into());
+        let limits = account_limits(&dir, opus.model.as_deref());
+        let prefs = compact::Preferences::default();
+        assert_eq!(window(opus.model.as_deref(), opus.context, &limits), WINDOW);
+        assert_eq!(due(&opus, &prefs, &limits), None);
+        opus.context += 1;
+        assert_eq!(due(&opus, &prefs, &limits), Some(95));
     }
 
     #[test]

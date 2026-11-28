@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Auto Handover caps configured windows at 200K when long context is explicitly disabled.
+
 - Pending renames yield to terminal typing, stop bounded take-back attempts if the line won't
   clear, and leave unrelated Chat drafts and notices alone. Rename warnings clear after the next turn.
 

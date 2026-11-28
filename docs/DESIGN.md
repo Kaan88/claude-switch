@@ -927,7 +927,8 @@ alias keys against its active model defaults. Switch resolves `opus`, `sonnet`, 
 2.1.332 built-in defaults. It does not resolve live provider/account routes or `best`, or read other
 settings scopes. Per-model `"auto"` skips the top-level setting. A positive environment window
 below 100K is raised to 100K; settings values below 100K are ignored. A configured window is capped
-at 1M, not at a 200K guess from a transcript model ID that might omit the `[1m]` opt-in.
+at 1M unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` caps it at 200K. A transcript model ID that
+omits the `[1m]` opt-in does not lower that cap.
 Without a configured window Switch uses the model's context window (1M for
 `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
 and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`; 200K otherwise, and 1M once the context
