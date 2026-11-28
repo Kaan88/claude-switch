@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Auto Handover caps configured windows at 200K when long context is explicitly disabled.
+- Auto Handover recognizes Claude Code's long-context opt-out spellings and caps configured
+  windows at 200K unless the session has already grown past that cap.
 - Automatic handover Read approval joins only actual terminal-cell wraps and never infers
   missing spaces in the saved path.
 - A final rename warning no longer keeps an idle hidden tab polling indefinitely.

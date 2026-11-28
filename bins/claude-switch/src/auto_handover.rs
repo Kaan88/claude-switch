@@ -94,9 +94,9 @@ fn long_by_default(model: &str) -> bool {
 /// the ordinary window, which it otherwise cannot be).
 pub fn window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
     let long = model.is_some_and(|m| m.to_ascii_lowercase().contains("[1m]") || long_by_default(m));
-    let model_window = if long && !limits.no_long || context > WINDOW { LONG_WINDOW } else { WINDOW };
     // A transcript can omit the [1m] opt-in. The guess is only for unconfigured windows.
-    let cap = if limits.no_long { WINDOW } else { LONG_WINDOW };
+    let cap = if limits.no_long && context <= WINDOW { WINDOW } else { LONG_WINDOW };
+    let model_window = if long || context > WINDOW { cap } else { WINDOW };
     limits.window.filter(|&w| w >= MIN_COMPACT_WINDOW).map_or(model_window, |w| w.max(context).min(cap))
 }
 
@@ -123,6 +123,12 @@ fn tokens(text: &str) -> Option<u64> {
     };
     let n = digits.trim().parse::<f64>().ok()? * f64::from(scale);
     (n >= 1.0 && n.round() <= 9_007_199_254_740_991.0).then(|| (n.round() as u64).max(MIN_COMPACT_WINDOW))
+}
+
+/// Claude Code 2.1.332's boolean env parser: lowercase and JavaScript `trim()`, then an allowlist.
+fn env_enabled(text: &str) -> bool {
+    let text = text.trim_matches(|c: char| c == '\u{feff}' || c != '\u{85}' && c.is_whitespace());
+    ["1", "true", "yes", "on"].iter().any(|value| text.eq_ignore_ascii_case(value))
 }
 
 /// Claude Code compares canonical identities, not a substring of the settings key. Normalize
@@ -214,7 +220,7 @@ pub fn account_limits(cli_dir: &std::path::Path, model: Option<&str>) -> Limits 
             .as_deref()
             .and_then(tokens)
             .or_else(|| settings_window(&settings, model, &var)),
-        no_long: var("CLAUDE_CODE_DISABLE_1M_CONTEXT").is_some_and(|v| v.trim() == "1"),
+        no_long: var("CLAUDE_CODE_DISABLE_1M_CONTEXT").as_deref().is_some_and(env_enabled),
     }
 }
 
@@ -651,7 +657,7 @@ mod tests {
         let dir = crate::testing::Scratch::created("cs-auto-short-window");
         let settings = serde_json::json!({
             "env": {
-                "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
+                "CLAUDE_CODE_DISABLE_1M_CONTEXT": "true",
                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "",
                 "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": ""
             },
@@ -666,6 +672,24 @@ mod tests {
         assert_eq!(due(&opus, &prefs, &limits), None);
         opus.context += 1;
         assert_eq!(due(&opus, &prefs, &limits), Some(95));
+
+        // The opt-out is not enforced by every model. An observed 300K proves this session
+        // is long; it should not hand over until it approaches the configured 500K window.
+        opus.context = 300_000;
+        assert_eq!(window(opus.model.as_deref(), opus.context, &limits), 500_000);
+        assert_eq!(due(&opus, &prefs, &limits), None);
+        opus.context = 475_000;
+        assert_eq!(due(&opus, &prefs, &limits), Some(95));
+    }
+
+    #[test]
+    fn boolean_switches_use_claude_codes_exact_spellings() {
+        for yes in ["1", "TRUE", " Yes\t", "\u{feff}oN\r\n"] {
+            assert!(env_enabled(yes), "{yes:?}");
+        }
+        for no in ["", "0", "False", "no", "off", "2", "enabled", "\u{85}true"] {
+            assert!(!env_enabled(no), "{no:?}");
+        }
     }
 
     #[test]
