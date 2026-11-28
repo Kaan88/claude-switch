@@ -38,6 +38,8 @@ pub struct Tab {
     /// view's slash gate when its prompt is idle; dropped if the tab's session changes.
     pub cli_rename: Option<CliRename>,
     pub cli_rename_status: Option<&'static str>,
+    /// Transcript generation and byte floor when a final rename notice was set.
+    pub(crate) cli_rename_notice_floor: Option<(u64, u64)>,
     /// Automatic handover instead of Claude Code's compaction (`auto_handover`).
     pub auto: crate::auto_handover::TabAuto,
     /// A handover continuing in this tab (`handover_in_place`).
@@ -213,6 +215,7 @@ impl Tabs {
             rename: None,
             cli_rename: None,
             cli_rename_status: None,
+            cli_rename_notice_floor: None,
             auto: Default::default(),
             in_place: None,
             color,

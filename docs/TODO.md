@@ -151,10 +151,13 @@ as the second account, Windows Terminal, the desktop hand-over.
   `recorder compat` to see the markers Claude Code gives.
 - Try a long handover continued in the same tab in manual and auto mode. Switch now approves the
   exact saved file for that first turn only, and Chat recognizes auto mode's outside-read card.
-  Tested with the recorded manual prompt and a fixture based on the 2.1.332 auto-mode renderer.
+  Verify manual No still wins if the screen has not redrawn, and a wrapped path is only accepted
+  with the exact pending Read. Tested with the recorded manual prompt and synthetic renderer wraps.
 - Try a handover rename in the running app, including the old `screen-1795900378252` case
-  (`/rename toolkit` left typed). Switch now follows renames in any tab and either view, reclaims
-  its own unentered line after the prompt returns, and shows what it is waiting for on the tab.
+  (`/rename toolkit` left typed). Check a hidden tab, recent typing in both terminal layouts,
+  bounded take-back, composer notices, and the warning dot clearing after the next turn.
+- In a live account with a long-context opt-in, check that a 500K configured window on a model
+  whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
 
 ## Later (the owner's list)
 

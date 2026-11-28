@@ -263,6 +263,7 @@ pub struct Chat {
     drawn: Option<u64>,
     /// When the terminal last got input from the user or from Chat.
     last_input: Option<Instant>,
+    last_terminal_input: Option<Instant>,
     /// When this tab last saved a screen report (`screen_report`).
     last_report: Option<Instant>,
     /// A message or command Chat submitted: the output it was written after, and when.
@@ -276,6 +277,8 @@ pub struct Chat {
     writes: Vec<Vec<u8>>,
     #[cfg(test)]
     fail_enter_once: bool,
+    #[cfg(test)]
+    fail_clear_once: bool,
     /// A test's tab: gated like a real one (not the demo), with its writes only recorded.
     #[cfg(test)]
     pub(super) scripted: bool,
@@ -329,6 +332,7 @@ impl Chat {
     }
 
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
+        self.last_terminal_input = Some(Instant::now());
         self.handover_read = None;
         self.interrupt_submission();
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
@@ -340,9 +344,7 @@ impl Chat {
     /// As [`Chat::invalidate_input`], for a mouse report that cannot type or pick anything by
     /// itself: card key sequences in flight go on, each re-checking the screen before its key.
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
-        if !self.managed_rename_in_flight() {
-            self.interrupt_staging();
-        }
+        self.interrupt_staging_except_rename();
         self.watermark_input(info, end);
     }
 

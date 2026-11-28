@@ -11,6 +11,7 @@ use crate::tabs::Tab;
 use crate::view::model::Model;
 
 const SUBMISSION_POLL: Duration = Duration::from_millis(250);
+const RENAME_NOTICE_POLL: Duration = Duration::from_secs(1);
 
 pub fn layout_shortcut(name: &KeyName, mods: Mods, palette: bool, session_tab: bool) -> bool {
     palette && session_tab && *name == KeyName::F(6) && mods.none()
@@ -225,8 +226,10 @@ impl AppState {
                 cx.request_redraw_all();
             }
         }
-        let window_allows_writes = self.chat_window_allows_writes(cx.window().is_minimized() == Some(true));
-        if self.progress_chat_tabs(now, window_allows_writes) {
+        let minimized = cx.window().is_minimized() == Some(true);
+        let window_allows_writes = self.chat_window_allows_writes(minimized);
+        let shown_reader = !minimized && self.session_visible(cx.size().0);
+        if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader) {
             cx.request_redraw_all();
         }
         if self.handover_reads_tick(now, window_allows_writes) {
@@ -245,6 +248,8 @@ impl AppState {
             let Some(pane) = &tab.pane else { continue };
             if Self::has_chat_work(tab) || Some(tab.id) == active && pane.chat.enabled && pane.chat.commands.loading() {
                 cx.wake_at(now + SUBMISSION_POLL);
+            } else if tab.watches_rename_notice() && (Some(tab.id) != active || !shown_reader) {
+                cx.wake_at(pane.next.filter(|at| *at > now).unwrap_or(now + RENAME_NOTICE_POLL));
             }
             if let Some(deadline) = submission::stage_deadline(&pane.chat, now) {
                 cx.wake_at(deadline);
@@ -263,7 +268,12 @@ impl AppState {
         !minimized && self.nothing_over() && !self.picture_overlay()
     }
 
+    #[cfg(test)]
     pub(super) fn progress_chat_tabs(&mut self, now: Instant, window_allows_writes: bool) -> bool {
+        self.progress_chat_tabs_with_reader(now, window_allows_writes, true)
+    }
+
+    fn progress_chat_tabs_with_reader(&mut self, now: Instant, window_allows_writes: bool, shown_reader: bool) -> bool {
         let active = self.tabs.active;
         let menus_off = !self.config.chat.answer_menus;
         let mut redraw = false;
@@ -272,19 +282,26 @@ impl AppState {
             if let Some(pane) = &mut tab.pane {
                 pane.chat.menus_off = menus_off;
             }
-            if !shown && !Self::has_chat_work(tab) {
+            let work = Self::has_chat_work(tab);
+            let notice = tab.watches_rename_notice();
+            if !shown && !work && !notice {
                 continue;
             }
             let Some(pane) = &mut tab.pane else { continue };
-            let collected = if !shown {
+            let collected = if (!shown || !shown_reader) && (work || notice) {
                 if pane.next.is_none_or(|at| at <= now) {
                     pane.model.poll();
-                    pane.next = Some(now + SUBMISSION_POLL);
+                    pane.next = Some(now + if work { SUBMISSION_POLL } else { RENAME_NOTICE_POLL });
                 }
                 pane.model.collect()
             } else {
                 false
             };
+            redraw |= tab.expire_rename_notice();
+            if !shown && !work {
+                continue;
+            }
+            let pane = tab.pane.as_mut().unwrap();
             let chat = &mut pane.chat;
             if pane.model.error.is_some() {
                 chat.invalidate(&pane.model.chat);
@@ -318,10 +335,10 @@ impl AppState {
             let changed =
                 card | chat.react_at(decision.1, now) | (chat.last_gate.replace(decision.0) != Some(decision.0));
             let changed = changed | super::terminal_card::observe(chat, &tab.term.screen);
-            let may_write = window_allows_writes && (!shown || !chat.drawer_focus || chat.managed_rename_in_flight());
+            let may_write = window_allows_writes && (!shown || !chat.drawer_focus);
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);
-            let advanced = Self::advance_submission(tab, now, may_write);
+            let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes);
             if tool {
                 // Chat says Claude Code may be waiting and cannot show why: keep what it read.
                 super::screen_report::save(tab, now, super::Reason::Tool.label());
@@ -372,6 +389,9 @@ impl AppState {
         self.clear_session_text_focus();
         if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) {
             pane.chat.typed_at = Some(cx.now());
+            if k.name == Some(KeyName::Escape) {
+                super::question::note_user_answer(&mut pane.chat, super::question::Hit::Escape);
+            }
         }
         if let Some(name) = k.name.as_ref()
             && let Some(tab) = self.tabs.shown_mut()

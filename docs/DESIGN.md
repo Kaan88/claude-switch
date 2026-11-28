@@ -1424,19 +1424,23 @@ the session: its Switch mark (so the list, search, the tab label and a restored 
 `terminal-tabs.json` still holds identifiers only) and, when the tab's live identity is verified,
 Claude Code's own name through `/rename <name>`. The slash gate runs this for every tab in either
 layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
-running turn, pending tool, menu or full-screen view. The tab marks a waiting name and its tooltip
+running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
+terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
 says what it is waiting for. An in-place handover's rename also waits for evidence of the new
 session's first turn (its prompt or completion), without a deadline while waiting. A handover
 that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
 
 Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
-line at rest. A hidden input, a layout change or a stale transcript prompt offset no longer
-makes Switch forget what it typed. If the rename was not entered, Switch waits for the same
-verified session's live input to show its exact line at rest, with no turn, menu or other
-interaction on screen, and takes it off with Ctrl+U. It waits for the input to clear, then tries
-the rename again (at most three attempts). If the user takes over with terminal input, or the
-session changes, Switch stops following and never clears anyone else's text. If it could not
-confirm or complete the rename, the tab says so. Other commands typed by Chat still follow their
+line at rest. Changing layouts, scrolling or cancelling a draft preserves only that rename's
+own stage. Drawer focus still holds other sends and card actions. If the rename was not entered,
+Switch waits for the same verified session's live input to show its exact line at rest, with no
+turn, menu or other interaction on screen, and takes it off with Ctrl+U. Take-back has a press
+limit, requires fresh output before repeating a key, and counts time only while the input can
+be read at rest. If the line clears, Switch tries the rename again (at most three attempts).
+If terminal input takes over, the process ends, or the session changes, Switch releases the
+stage and never clears anyone else's text. If it could not confirm or complete the rename, the
+tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
+Other commands typed by Chat still follow their
 ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
 a minute, after which a line still found there is reported. A blank name clears the mark and
 sends nothing (a bare `/rename` would make Claude Code generate a name).

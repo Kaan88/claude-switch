@@ -164,9 +164,16 @@ impl Chat {
 
     pub(super) fn interrupt_layout(&mut self) {
         self.interrupt_card();
-        if !self.managed_rename_in_flight() {
-            self.interrupt_staging();
-        }
+        self.interrupt_staging_except_rename();
+    }
+
+    pub(super) fn interrupt_staging_except_rename(&mut self) {
+        self.interrupt_staging_kind(true);
+    }
+
+    /// Cancel is for a user operation, not for a rename that happens to be underway.
+    pub(super) fn cancellable_wait(&self) -> bool {
+        self.queue.is_some() || self.enter_only() || self.user_waiting().is_some()
     }
 
     pub(super) fn managed_rename_in_flight(&self) -> bool {
@@ -180,16 +187,27 @@ impl Chat {
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
+        self.interrupt_staging_kind(false);
+    }
+
+    fn interrupt_staging_kind(&mut self, keep_rename: bool) {
         // Whatever the CLI's input holds now may be the user's own.
         (self.staging.takeback, self.staging.command) = (None, None);
+        let queued = self.queue.take().is_some();
         // A command Chat typed on its own is no longer followed (and never cleared): the input
         // may hold the user's own text now, or belong to another session.
         // After its Enter it most likely went; before (being withdrawn), it did not.
-        if let Some(owned) = self.staging.owned.take() {
+        if let Some(owned) = self.staging.owned.take_if(|owned| !keep_rename || !owned.rename) {
             self.staging.result = Some(match owned.step {
                 OwnedStep::Entered => CommandResult::Unknown,
                 OwnedStep::Withdraw { .. } => CommandResult::Left,
             });
+        }
+        let echo = self.staging.echo.take_if(|wait| !keep_rename || !wait.rename);
+        let lines = self.staging.lines.take();
+        let retry = self.staging.retry.take();
+        if echo.as_ref().is_some_and(|wait| wait.rename) {
+            self.staging.result = Some(CommandResult::Left);
         }
         self.staging.unseen = None;
         self.staging.sent.clear();
@@ -197,21 +215,18 @@ impl Chat {
         if let Some(wait) = self.image_wait.take() {
             self.staging.recovery = Some(Recovery::Picture(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(IMAGE_INTERRUPTED);
-        } else if let Some(wait) = self.staging.echo.take() {
-            if wait.rename {
-                self.staging.result = Some(CommandResult::Left);
-            }
+        } else if let Some(wait) = echo.filter(|wait| !wait.rename) {
             self.staging.recovery = Some(Recovery::Command(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(COMMAND_INTERRUPTED);
-        } else if let Some(wait) = self.staging.lines.take() {
+        } else if let Some(wait) = lines {
             self.staging.recovery =
                 Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..wait.stamp }, wait.picture));
             self.error = Some(LINES_INTERRUPTED);
-        } else if let Some(retry) = self.staging.retry.take() {
+        } else if let Some(retry) = retry {
             self.staging.recovery =
                 Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..retry.stamp }, retry.picture));
             self.error = self.recovery_notice();
-        } else if self.queue.take().is_some() {
+        } else if queued {
             self.error = Some("Queue cancelled by terminal input or layout change. Draft kept.");
         } else if let Some(recovery) = self.staging.recovery {
             self.staging.recovery = Some(recovery.after_input(self.output_epoch));
@@ -222,7 +237,20 @@ impl Chat {
         }
     }
 
+    /// An ended process or a dropped rename must not leave an owned command blocking Chat.
+    pub(super) fn clear_managed_rename(&mut self) -> bool {
+        let echo = self.staging.echo.take_if(|wait| wait.rename).is_some();
+        let owned = self.staging.owned.take_if(|owned| owned.rename).is_some();
+        if echo || owned {
+            self.staging.result = None;
+        }
+        echo || owned
+    }
+
     pub(super) fn stop_waiting(&mut self) {
+        if self.managed_rename_in_flight() && !self.cancellable_wait() {
+            return;
+        }
         self.interrupt_layout();
         if self.staging.recovery.is_none() {
             self.error = None;
@@ -553,9 +581,19 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn advance_submission(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
-        let changed =
-            super::question::advance(tab, now, may_write) | mode::advance(tab, now) | clear_recovery(tab, now);
+        Self::advance_submission_in_tab(tab, now, may_write, may_write)
+    }
+
+    pub(super) fn advance_submission_in_tab(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
+        let drop_rename = tab.term.ended.is_some()
+            || tab.cli_rename.as_ref().is_none_or(|job| tab.session.as_deref() != Some(job.session.as_str()));
+        let dropped = drop_rename && tab.pane.as_mut().unwrap().chat.clear_managed_rename();
+        let changed = super::question::advance(tab, now, may_write)
+            | mode::advance(tab, now)
+            | clear_recovery(tab, now)
+            | dropped;
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
         if let Some(wait) = &chat.image_wait {
@@ -632,7 +670,10 @@ impl AppState {
                 Some(Err(COMMAND_INTERRUPTED))
             } else if now >= wait.due {
                 Some(Err(COMMAND_TIMEOUT))
-            } else if may_write && chat.output_epoch != wait.stamp.epoch && shown_exactly(tab, &wait.line) {
+            } else if (if wait.rename { may_rename } else { may_write })
+                && chat.output_epoch != wait.stamp.epoch
+                && shown_exactly(tab, &wait.line)
+            {
                 Some(Ok(()))
             } else {
                 None
@@ -655,10 +696,21 @@ impl AppState {
                         let (due, last) = (now, now + OWNED_LIMIT);
                         let stamp = wait.stamp;
                         let seen = now;
-                        chat.staging.owned =
-                            Some(Owned { line: wait.line, stamp, step, epoch, due, last, seen, rename: wait.rename });
-                        chat.error = None;
-                        chat.retry = None;
+                        chat.staging.owned = Some(Owned {
+                            line: wait.line,
+                            stamp,
+                            step,
+                            epoch,
+                            due,
+                            last,
+                            seen,
+                            was_resting: false,
+                            rename: wait.rename,
+                        });
+                        if !wait.rename {
+                            chat.error = None;
+                            chat.retry = None;
+                        }
                     }
                     Err(error) if !wait.from_editor && clean => {
                         chat.staging.result = Some(CommandResult::Withdrawn);
@@ -675,7 +727,7 @@ impl AppState {
                     Ok(()) => {
                         let (line, from_editor, stamp, rename) =
                             (wait.line.clone(), wait.from_editor, wait.stamp, wait.rename);
-                        submit_enter(
+                        let entered = submit_enter_kind(
                             tab,
                             EnterOnly {
                                 stamp: wait.stamp,
@@ -684,15 +736,16 @@ impl AppState {
                                 picture: false,
                                 into_turn: false,
                             },
+                            rename,
                         );
                         let chat = &mut tab.pane.as_mut().unwrap().chat;
-                        if !from_editor && chat.staging.retry.is_none() && chat.demo {
+                        if !from_editor && entered && chat.demo {
                             // No CLI behind the demo to let go of it.
                             chat.staging.result = Some(CommandResult::Taken);
-                        } else if !from_editor && (rename || chat.staging.retry.is_none()) {
+                        } else if !from_editor && (rename || entered) {
                             // A failed managed Enter is withdrawn and retried, never left in the
                             // composer's manual Press Enter state.
-                            let retry = rename && chat.staging.retry.take().is_some();
+                            let retry = rename && !entered;
                             let (step, epoch, due) = if retry {
                                 (OwnedStep::Withdraw { presses: 0 }, chat.output_epoch.wrapping_sub(1), now)
                             } else {
@@ -700,7 +753,8 @@ impl AppState {
                             };
                             let last = now + OWNED_LIMIT;
                             let seen = now;
-                            chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, rename });
+                            chat.staging.owned =
+                                Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename });
                         }
                     }
                 }
@@ -733,7 +787,12 @@ impl AppState {
                 return true;
             }
         }
-        if follow_owned(tab, now, may_write) || watch_unseen(tab, now) {
+        let write_owned = if tab.pane.as_ref().unwrap().chat.staging.owned.as_ref().is_some_and(|owned| owned.rename) {
+            may_rename
+        } else {
+            may_write
+        };
+        if follow_owned(tab, now, write_owned) || watch_unseen(tab, now) {
             return true;
         }
         if take_back(tab, now, may_write) {
@@ -780,7 +839,7 @@ impl AppState {
             tab.pane.as_mut().unwrap().chat.interrupt_submission();
             return true;
         }
-        if let Some(intent) = chat.retry {
+        if let Some(intent) = chat.retry.filter(|_| !chat.managed_rename_in_flight()) {
             let error = blocked(tab, now, intent);
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             let updated = chat.error != error;
@@ -802,7 +861,9 @@ impl AppState {
     }
 
     fn submit_slash_kind(tab: &mut Tab, now: Instant, line: &str, from_editor: bool, rename: bool) {
-        clear_recovery(tab, now);
+        if !rename {
+            clear_recovery(tab, now);
+        }
         let error = blocked(tab, now, Intent::Slash);
         // A command refused for a running turn while the screen reads idle, or for a screen Chat
         // could not read: worth a report (a prompt still settling is waited for first).
@@ -810,23 +871,29 @@ impl AppState {
         let report = error
             .filter(|e| super::screen_report::worth(e) && *e != NO_QUIET_PROMPT)
             .or(at_rest.then_some("A turn is running (the screen reads idle)"));
-        if let Some(why) = report {
+        if let Some(why) = report.filter(|_| !rename) {
             super::screen_report::save(tab, now, why);
         }
         let stamp = Stamp::at(tab);
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
         if chat.locked() {
-            chat.refused("Cancel the queued or pending send before running a command.", None);
+            if !rename {
+                chat.refused("Cancel the queued or pending send before running a command.", None);
+            }
             return;
         }
-        chat.recall.end();
+        if !rename {
+            chat.recall.end();
+        }
         if from_editor && !chat.chips.is_empty() {
             chat.refused(REMOVE_ATTACHMENTS, None);
             return;
         }
         let Some(bytes) = slash_bytes(line) else {
-            chat.refused(BAD_COMMAND, None);
+            if !rename {
+                chat.refused(BAD_COMMAND, None);
+            }
             return;
         };
         if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() {
@@ -839,7 +906,9 @@ impl AppState {
             return;
         }
         if let Some(error) = error {
-            chat.refused(error, Some(Intent::Slash));
+            if !rename {
+                chat.refused(error, Some(Intent::Slash));
+            }
             return;
         }
         pane.note_composer_input();
@@ -855,19 +924,22 @@ impl AppState {
                     due: now,
                     last: now + OWNED_LIMIT,
                     seen: now,
+                    was_resting: false,
                     rename,
                 });
             } else {
                 chat.staging.recovery = Some(Recovery::Command(stamp));
+                chat.refused(error, None);
             }
-            chat.refused(error, None);
             return;
         }
         let chat = &mut tab.pane.as_mut().unwrap().chat;
-        chat.commands.open = false;
-        chat.error = None;
-        chat.retry = None;
-        chat.staging.unseen = None;
+        if !rename {
+            chat.commands.open = false;
+            chat.error = None;
+            chat.retry = None;
+            chat.staging.unseen = None;
+        }
         chat.staging.echo =
             Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
     }
@@ -1008,17 +1080,28 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let readable = prompt(screen).is_some();
     let exactly = shown_exactly(tab, &owned.line);
     let resting = chat.screen_resting(&tab.term, now);
+    let rename = owned.rename;
+    let at_rest = resting && (readable || exactly) && !busy_title(&tab.program_title);
+    if rename {
+        let owned = tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap();
+        if !at_rest || !owned.was_resting {
+            owned.last += now.saturating_duration_since(owned.seen);
+        }
+        (owned.seen, owned.was_resting) = (now, at_rest);
+    }
+    let pane = tab.pane.as_ref().unwrap();
+    let owned = pane.chat.staging.owned.as_ref().unwrap();
     let end = |tab: &mut Tab, result: CommandResult, notice: Option<&'static str>| {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.staging.owned = None;
         chat.staging.result = Some(result);
-        if result != CommandResult::Taken {
+        if !rename && result != CommandResult::Taken {
             // Nothing of it runs: the command's tracking would wait for an input that never
             // empties by itself.
             chat.slash = false;
             chat.cli_report.tracking = false;
         }
-        if let Some(notice) = notice {
+        if let Some(notice) = notice.filter(|_| !rename) {
             chat.refused(notice, None);
         }
         true
@@ -1029,6 +1112,9 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             // read empty.
             if fresh && readable && !exactly && (resting || !owned.rename && clean_prompt(screen)) {
                 return end(tab, CommandResult::Taken, None);
+            }
+            if rename && at_rest && now >= owned.last {
+                return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
             if !owned.rename && now >= owned.last {
                 if exactly {
@@ -1060,10 +1146,12 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 || busy_title(&tab.program_title)
                 || !owned.rename && pane.model.chat.pending.is_some();
             if running {
-                let chat = &mut tab.pane.as_mut().unwrap().chat;
-                let owned = chat.staging.owned.as_mut().unwrap();
-                owned.last += now.saturating_duration_since(owned.seen);
-                owned.seen = owned.seen.max(now);
+                if !rename {
+                    let chat = &mut tab.pane.as_mut().unwrap().chat;
+                    let owned = chat.staging.owned.as_mut().unwrap();
+                    owned.last += now.saturating_duration_since(owned.seen);
+                    owned.seen = owned.seen.max(now);
+                }
                 return false;
             }
             tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap().seen = now;
@@ -1074,6 +1162,9 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
             if !owned.rename && (now >= owned.last || presses >= OWNED_PRESSES) {
+                return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
+            }
+            if rename && at_rest && (now >= owned.last || presses >= OWNED_PRESSES && now >= owned.due) {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
             if readable && !exactly && !clean_prompt(screen) && fresh && (!owned.rename || resting) {
@@ -1099,7 +1190,8 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             } else {
                 can_withdraw(tab, now, owned.stamp)
             };
-            let ready = if owned.rename { now >= owned.due } else { fresh };
+            let ready =
+                if rename { presses < OWNED_PRESSES && now >= owned.due && (presses == 0 || fresh) } else { fresh };
             if !may_write || !ready || !exactly || !resting || !safe {
                 return false;
             }
@@ -1112,10 +1204,6 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                     owned.step = OwnedStep::Withdraw { presses: presses.saturating_add(1) };
                     owned.epoch = chat.output_epoch;
                     owned.due = now + TAKEBACK_STEP;
-                    true
-                }
-                Err(_) if chat.managed_rename_in_flight() => {
-                    chat.staging.owned.as_mut().unwrap().due = now + TAKEBACK_STEP;
                     true
                 }
                 Err(_) => end(tab, CommandResult::Left, Some(COMMAND_LEFT)),
@@ -1292,18 +1380,24 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, mar
 }
 
 fn submit_enter(tab: &mut Tab, input: EnterOnly) {
+    submit_enter_kind(tab, input, false);
+}
+
+fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
     let (demo_text, command) = match &input.completion {
         Completion::Message(text) => (text.as_str(), None),
         Completion::Command { line, .. } => (line.as_str(), Some(line.as_str())),
     };
-    let baseline = command.map(|_| local_reports(&tab.term.screen));
+    let baseline = command.filter(|_| !rename).map(|_| local_reports(&tab.term.screen));
     tab.pane.as_mut().unwrap().note_composer_input_into_turn(input.into_turn);
     if write(tab, b"\r", demo_text).is_err() {
-        let chat = &mut tab.pane.as_mut().unwrap().chat;
-        chat.queue = None;
-        chat.staging.retry = Some(input);
-        chat.refused(ENTER_ONLY, None);
-        return;
+        if !rename {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            chat.queue = None;
+            chat.staging.retry = Some(input);
+            chat.refused(ENTER_ONLY, None);
+        }
+        return false;
     }
     let first_read = match &input.completion {
         Completion::Message(text) if !input.into_turn => super::in_place::FirstRead::submitted(tab, text),
@@ -1338,6 +1432,10 @@ fn submit_enter(tab: &mut Tab, input: EnterOnly) {
         Completion::Command { line, from_editor } => {
             // A command that may start a model turn counts as the new chat's first send.
             chat.first_sent |= chat.awaiting_transcript && !local_command(&line);
+            if rename {
+                // Managed renames report only on the tab. Their owned stage guards other sends.
+                return true;
+            }
             chat.cli_report.begin(baseline.unwrap_or_default(), chat.output_epoch, chat.demo, chat.input_floor, &line);
             if from_editor {
                 chat.submitted();
@@ -1353,6 +1451,7 @@ fn submit_enter(tab: &mut Tab, input: EnterOnly) {
             }
         }
     }
+    true
 }
 
 pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), &'static str> {
@@ -1362,6 +1461,9 @@ pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), 
         chat.writes.push(bytes.to_vec());
         if bytes == b"\r" && std::mem::take(&mut chat.fail_enter_once) {
             return Err("Simulated Enter write failure");
+        }
+        if bytes == CLEAR_LINE && std::mem::take(&mut chat.fail_clear_once) {
+            return Err("Simulated Ctrl+U write failure");
         }
     }
     if chat.demo {
@@ -1425,7 +1527,7 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
-    chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, rename: false });
+    chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false });
 }
 
 #[cfg(test)]

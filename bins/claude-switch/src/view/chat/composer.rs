@@ -154,7 +154,7 @@ impl Chat {
             .or(error)
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
-            .or_else(|| self.waiting())
+            .or_else(|| self.user_waiting())
             .or_else(|| self.held_notice())
             .or_else(|| self.recall.waiting().then_some("Loading earlier prompts…"))
             .or_else(|| {
@@ -440,7 +440,7 @@ impl Draw<'_> {
                 add("Press Enter", 94.0, Control::PressEnter);
             }
         } else if chat.locked() {
-            if !chat.managed_rename_in_flight() {
+            if chat.cancellable_wait() {
                 add("Cancel", 54.0, Control::CancelSend);
             }
             if chat.queue.is_some() {

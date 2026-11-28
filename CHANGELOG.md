@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pending renames yield to terminal typing, stop bounded take-back attempts if the line won't
+  clear, and leave unrelated Chat drafts and notices alone. Rename warnings clear after the next turn.
+
 - A handover’s file approval now yields to a user answer and can read wrapped paths when the
   transcript confirms the same Read.
 
