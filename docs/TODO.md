@@ -193,6 +193,19 @@ as the second account, Windows Terminal, the desktop hand-over.
   23 s and more, and Chat stopped with "The CLI input line already contains text or an attachment";
   so the line can also be typed and then left there: neither entered nor taken back and typed again
   (`submission::follow_owned`), and the gate then refuses everything else in the tab.
+- **While a question waits, Chat shows neither the text before it nor the question** (owner,
+  2026-11-29, screenshot; transcript `mdplay-fresh/d5025c07…`, lines 1337-1341). Claude Code 2.1.332
+  wrote the turn's text (a review's findings) and its `AskUserQuestion` call, stamped 22:57:43 and
+  22:57:50, to the transcript only when the question was answered at 22:58:55 (after queue lines of
+  22:58:39). So while it waited, Chat had no text and no call: the findings stayed in the terminal
+  only, and the screen's question, a form with four tabs (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum
+  ☐ Frame rate ✔ Submit`), was shown as "Answer the permission question in the terminal" (wrong
+  word, no card). It popped up as a card only when asked again. Needed: the tabbed form read from
+  the screen as a card (the open part of "Question previews and tabbed forms" below); the notice
+  says "question", not "permission question", for a question; and the text above a waiting
+  question shown from the screen (marked as not yet in the transcript) until the transcript has it.
+  Also seen (screen report `screen-1795902032054`, 00:40, tab "mdplay"): `/rename mdplay` stood on
+  the input while a turn was working (item "The `/rename` after a handover…").
 
 ## Later (the owner's list)
 
