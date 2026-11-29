@@ -16,7 +16,8 @@
   tab whose identity is being rechecked waits instead of retrying.
 - An automatic handover that cannot go on keeps its summary as a saved handover (and names it)
   while the session is unchanged, and a refused `/clear` after saving waits for the gate's retry
-  instead of failing, but stops if the session changes meanwhile. A tab whose session is being
+  instead of failing, but stops if the session changes meanwhile; the gate rechecks that in the
+  same tick as typing `/clear` and as its Enter, and never runs it from its own deferred wait. A tab whose session is being
   rechecked waits before `/clear`, and a summary that finishes then is held for it.
 - A handover summary followed by a quoted partial object (such as a config's
   `{"instructions": …}`) keeps the fuller answer.

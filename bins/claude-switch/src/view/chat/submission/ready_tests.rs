@@ -1574,3 +1574,93 @@ fn stop_sends_no_esc_while_an_agent_shows_or_the_agent_list_has_the_keys() {
     assert_eq!(stop(AGENT_MESSAGE_LIST, false), (vec![], Some(STOP_LIST_KEYS)), "the list has the keys");
     assert_eq!(stop(WORKING_TOOL, false).0, [b"\x1b".to_vec()], "the main turn alone: Stop goes");
 }
+
+fn guard_on(f: &mut Live, file: &std::path::Path) {
+    let stamp = crate::auto_handover::stamp(file).unwrap();
+    f.chat().clear_guard = Some(crate::view::chat::ClearGuard { file: file.to_owned(), stamp, tripped: false });
+}
+
+fn change(file: &std::path::Path) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    writeln!(file, r#"{{"type":"system","subtype":"task_notification","status":"completed","task_id":"t"}}"#).unwrap();
+}
+
+fn tripped(f: &mut Live) -> bool {
+    f.chat().clear_guard.as_ref().is_some_and(|guard| guard.tripped)
+}
+
+#[test]
+fn a_guarded_clear_is_never_run_by_the_gates_deferred_paths_once_its_session_changed() {
+    let scratch = crate::testing::Scratch::created("cs-clear-guard");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    let ran = |writes: &[Vec<u8>]| writes.iter().any(|w| w == b"/clear" || w == b"\r");
+
+    // The gate's own wait for a quiet prompt: a /clear held there (typed before the guard was
+    // set) comes back through the check when the wait fires, and the session changed meanwhile.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert!(f.chat().staging.command.is_some() && f.writes().is_empty(), "held by the command's wait");
+    guard_on(&mut f, &file);
+    change(&file);
+    f.pass(SECOND);
+    assert!(f.writes().is_empty(), "no /clear from the deferred path");
+    assert!(f.chat().staging.command.is_none() && tripped(&mut f));
+    assert_eq!(f.chat().error, Some(CLEAR_CHANGED));
+    f.pass(COMMAND_WAIT);
+    assert!(f.writes().is_empty());
+
+    // A guarded /clear is not deferred at all: refused, so the handover's step tries again.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    guard_on(&mut f, &file);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert!(f.chat().staging.command.is_none() && f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(NO_QUIET_PROMPT));
+    f.pass(COMMAND_WAIT);
+    assert!(f.writes().is_empty() && !tripped(&mut f));
+
+    // Typed, then the session changes before the Enter: no Enter, and the line comes off again.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    guard_on(&mut f, &file);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert_eq!(f.writes(), [b"/clear".to_vec()], "the check passed in the tick of this write");
+    change(&file);
+    input_holds(&mut f, "/clear");
+    let mut writes = Vec::new();
+    for _ in 0..4 {
+        f.pass(SECOND);
+        writes.extend(f.writes());
+        input_holds(&mut f, if writes.iter().any(|w| w == b"\x15") { "" } else { "/clear" });
+    }
+    assert!(!ran(&writes) && tripped(&mut f), "never the Enter: {writes:?}");
+    assert!(writes.iter().any(|w| w == b"\x15"), "Chat's own line taken back off: {writes:?}");
+
+    // Unchanged, the same path enters it.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    guard_on(&mut f, &file);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(!tripped(&mut f));
+    // A /clear the user types without a guard is never held by one.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    change(&file);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+}

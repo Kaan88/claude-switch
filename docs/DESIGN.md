@@ -1035,7 +1035,10 @@ the revision for recovery but does not send `/clear`. If the gate refuses `/clea
 save (new output since its check, say), the automatic handover waits for the gate's own retry
 up to the step's deadline, as a manual one does, but checks before every try that the session's
 transcript is still as the saved summary saw it; if not (the model answered a task result, say),
-it stops, naming the saved file, without `/clear`. When an automatic in-place handover stops for
+it stops, naming the saved file, without `/clear`. The gate itself checks the same in the tick of
+each write that could run that `/clear`: typing the line, and its Enter after the echo. It never
+holds a guarded `/clear` for its own quiet-prompt wait (the handover's step tries again instead),
+and a failed check before the Enter takes the typed line back off and stops the handover. When an automatic in-place handover stops for
 any other reason while its summary is still in memory (a deadline, an ended program, the
 full-screen view, the tab not in front), Switch saves it if the session's transcript is still
 as the summary saw it and names the file; otherwise the notice says the session changed and

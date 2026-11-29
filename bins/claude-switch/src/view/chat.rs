@@ -208,9 +208,28 @@ impl Chip {
     }
 }
 
+/// An automatic in-place handover's precondition for its `/clear`: the old session's transcript
+/// is still as the saved summary saw it. The gate checks it in the same tick as each write that
+/// could run the command (typing the line, and its Enter), and never defers a guarded `/clear`
+/// to its own later tick. A failed check writes nothing more, takes a typed line back off, and
+/// marks the guard tripped for the handover's step.
+pub(crate) struct ClearGuard {
+    pub file: std::path::PathBuf,
+    pub stamp: crate::auto_handover::Stamp,
+    pub tripped: bool,
+}
+
+impl ClearGuard {
+    fn holds(&self) -> bool {
+        crate::auto_handover::stamp(&self.file) == Some(self.stamp)
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub enabled: bool,
+    /// Set by an automatic in-place handover while it sends `/clear` (`ClearGuard`).
+    pub(crate) clear_guard: Option<ClearGuard>,
     pub(crate) identity_unverified: bool,
     /// The live record pinned a session whose transcript Claude Code has not written yet.
     pub(crate) awaiting_transcript: bool,

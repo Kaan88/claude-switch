@@ -18,6 +18,9 @@ const STALE: &str = "a message was sent in this session after the handover was m
 const FULLSCREEN: &str = "Claude Code draws its full-screen view in this tab, where Chat cannot send \
     (type /tui default there, or set Where it continues to A new tab)";
 
+/// A saved automatic handover whose session changed before `/clear` ran: clearing would lose it.
+const SAVED_CHANGED: &str = "the old session changed after the handover was saved";
+
 /// The tab's session could not be verified until the deadline: `/clear` was never sent.
 const UNVERIFIED: &str = "the tab's session could not be verified before /clear";
 
@@ -196,10 +199,22 @@ impl AppState {
 
     /// One step for every tab with an in-place handover. True when something changed.
     pub(super) fn in_place_tick(&mut self, now: Instant) -> bool {
+        // A guard outlives no job (a closed job, a /clear typed by hand later is the user's).
+        for tab in self.tabs.list.iter_mut().filter(|t| t.in_place.is_none()) {
+            if let Some(pane) = tab.pane.as_mut() {
+                pane.chat.clear_guard = None;
+            }
+        }
         let ids: Vec<u64> = self.tabs.list.iter().filter(|t| t.in_place.is_some()).map(|t| t.id).collect();
         let mut changed = false;
         for id in ids {
-            match self.in_place_step(id, now) {
+            let step = self.in_place_step(id, now);
+            let stage = self.tabs.get(id).and_then(|t| t.in_place.as_ref()).map(|job| job.stage);
+            let ends = !matches!(step, Step::Wait) || !matches!(stage, Some(Stage::Clear | Stage::Follow));
+            if ends && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
+                pane.chat.clear_guard = None;
+            }
+            match step {
                 Step::Wait => {}
                 Step::Fail(reason) => {
                     self.in_place_failed(id, reason);
@@ -275,7 +290,7 @@ impl AppState {
                 {
                     // Saved, but /clear was refused and the session has moved on since (a task
                     // result the model answered, say): clearing now would lose that.
-                    return Step::Fail("the old session changed after the handover was saved");
+                    return Step::Fail(SAVED_CHANGED);
                 }
                 if pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
                     return Step::Fail(STALE);
@@ -307,8 +322,17 @@ impl AppState {
                         return Step::Fail("the old session changed while saving the handover");
                     }
                 }
+                // The gate checks it again in the tick that types /clear and in the one of its Enter.
+                let guard = tab.in_place.as_ref().and_then(|job| job.auto_basis.clone());
+                if let Some(pane) = tab.pane.as_mut() {
+                    pane.chat.clear_guard =
+                        guard.map(|(file, stamp)| super::ClearGuard { file, stamp, tripped: false });
+                }
                 self.chat_confirm_slash(now, id, Some(from), "/clear", false);
                 let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
+                if tab.pane.as_ref().is_some_and(|p| p.chat.clear_guard.as_ref().is_some_and(|g| g.tripped)) {
+                    return Step::Fail(SAVED_CHANGED);
+                }
                 if tab.pane.as_ref().is_some_and(|p| p.chat.error.is_none())
                     && let Some(job) = &mut tab.in_place
                 {
@@ -320,6 +344,10 @@ impl AppState {
                 Step::Wait
             }
             Stage::Follow => {
+                if pane.chat.clear_guard.as_ref().is_some_and(|guard| guard.tripped) {
+                    // The gate's last check before the Enter of /clear found the session changed.
+                    return Step::Fail(SAVED_CHANGED);
+                }
                 if pane.chat.error.is_some() {
                     // The gate refused or interrupted /clear (its notice says why).
                     return Step::Fail("Claude Code did not take /clear");
@@ -1121,6 +1149,28 @@ mod tests {
         assert_eq!(r.st.take_auto_handover(now), None);
         assert_eq!(r.saved().len(), 2, "a stale summary is not kept");
         assert_eq!(r.st.auto_retries(id), 1);
+    }
+
+    #[test]
+    fn a_clear_the_gate_withheld_before_its_enter_stops_the_handover_naming_the_saved_file() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-guard-tripped", now);
+        let crate::source::Source::Real(roots) = &r.st.source else { unreachable!() };
+        let roots = roots.clone();
+        let job = r.tab().in_place.as_mut().unwrap();
+        job.save_auto(&roots).unwrap();
+        job.stage = Stage::Follow;
+        let saved = job.saved.clone();
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        r.chat().clear_guard = Some(super::super::ClearGuard { file: file.clone(), stamp, tripped: false });
+        assert!(!r.st.in_place_tick(now), "waits to follow while the guard holds");
+        assert!(r.chat().clear_guard.is_some(), "kept until the new session is followed");
+        r.chat().clear_guard.as_mut().unwrap().tripped = true;
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none() && r.chat().clear_guard.is_none());
+        let notice = r.notice();
+        assert!(notice.contains("changed after the handover was saved"), "{notice}");
+        assert!(notice.contains(&saved.display().to_string()));
     }
 
     #[test]

@@ -45,6 +45,8 @@ const TAKEBACK_UNSURE: &str = "Stopped before Claude answered. Your message is b
      drawing: check that its input is empty before you send.";
 const IMAGE_KEY: &[u8] = b"\x1bv";
 pub(super) const CHECK: &str = "Open the terminal to check";
+/// A guarded `/clear` whose session changed since the handover was saved (`ClearGuard`).
+pub(super) const CLEAR_CHANGED: &str = "The session changed after the handover was saved, so /clear was not sent.";
 pub(super) const NO_QUIET_PROMPT: &str = "No quiet, empty Claude Code prompt is visible. Check the terminal.";
 pub(super) const NOT_EMPTY: &str = "The CLI input line is not visibly empty. Wait or use the terminal.";
 pub(super) const INPUT_HAS_TEXT: &str =
@@ -785,6 +787,11 @@ impl AppState {
                     (shown_exactly(tab, &wait.line), clean_prompt(screen), prompt(screen).is_none());
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.echo.take().unwrap();
+                // The last check before the Enter that runs a guarded /clear, in this same tick.
+                let result = match result {
+                    Ok(()) if !wait.rename && !clear_allowed(chat, &wait.line) => Err(CLEAR_CHANGED),
+                    result => result,
+                };
                 match result {
                     // A command Chat typed on its own and did not enter: exactly its text comes off
                     // the input again, once the input can be read (a permission prompt drawn over
@@ -999,7 +1006,10 @@ impl AppState {
             }
             return;
         };
-        if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() {
+        // A guarded /clear is never deferred to the gate's own later tick: the handover's step
+        // tries again, with its checks, once the prompt is quiet.
+        let guarded = guarded(chat, line);
+        if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() && !guarded {
             // The prompt may only be settling (a turn just ended, a key just went): the command
             // waits a moment for it and runs by itself.
             chat.staging.command = Some(CommandWait { due: now + COMMAND_WAIT, line: line.to_owned(), from_editor });
@@ -1012,6 +1022,10 @@ impl AppState {
             if !rename {
                 chat.refused(error, Some(Intent::Slash));
             }
+            return;
+        }
+        if !rename && !clear_allowed(chat, line) {
+            chat.refused(CLEAR_CHANGED, None);
             return;
         }
         pane.note_composer_input();
@@ -1068,6 +1082,24 @@ impl AppState {
 /// showed the one before) and gives the text back to the message box. Only an empty box with no
 /// attachments and no held draft takes it back: otherwise the message stays on the CLI input,
 /// with a notice, so that no text is ever cleared without a place to go.
+fn guarded(chat: &Chat, line: &str) -> bool {
+    chat.clear_guard.is_some() && line.trim() == "/clear"
+}
+
+/// Whether a write that could run `line` may go now: always, unless it is a guarded `/clear`
+/// whose session changed (the guard is then marked tripped).
+fn clear_allowed(chat: &mut Chat, line: &str) -> bool {
+    if !guarded(chat, line) {
+        return true;
+    }
+    let guard = chat.clear_guard.as_mut().unwrap();
+    if !guard.tripped && guard.holds() {
+        return true;
+    }
+    guard.tripped = true;
+    false
+}
+
 fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let pane = tab.pane.as_ref().unwrap();
     let chat = &pane.chat;
