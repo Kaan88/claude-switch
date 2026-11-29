@@ -276,8 +276,11 @@ fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool)
         && !modes.alt_screen
         && (pane.chat.demo || modes.bracketed_paste)
         // A call the running turn records meanwhile is the turn's: it does not stop a message
-        // going into it (a permission prompt, a menu or the alternate screen still do).
-        && (into_turn || pane.chat.pending_call(&pane.model.chat, &tab.term.screen).is_none())
+        // going into it (a permission prompt, a menu or the alternate screen still do). Nor
+        // does a call the idle input showed to be over, also in a frame whose input cannot be
+        // read (caught half drawn): every key that follows waits for the input to show what
+        // Chat wrote, and a prompt, question or menu drops that note (`Chat::settle`).
+        && (into_turn || pane.model.chat.pending.is_none() || pane.chat.noted_over(&pane.model.chat))
         && !screen::menu(&tab.term.screen)
         && (into_turn || !(busy_title(&tab.program_title) || screen::working(&tab.term.screen)))
 }

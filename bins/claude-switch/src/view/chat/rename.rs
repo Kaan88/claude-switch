@@ -52,10 +52,11 @@ impl Tab {
         let Some((generation, floor, _)) = self.cli_rename_notice_floor else { return false };
         let Some(pane) = &self.pane else { return false };
         let chat = &pane.model.chat;
+        // A call the idle input showed to be over (cut off, its result never written) does not
+        // keep the turn open: this only takes a notice away, and writes nothing.
+        let pending = pane.chat.pending_call(chat, &self.term.screen).is_some();
         if chat.generation != generation
-            || chat
-                .latest
-                .is_some_and(|(at, phase)| phase == super::ChatPhase::EndTurn && chat.pending.is_none() && at >= floor)
+            || chat.latest.is_some_and(|(at, phase)| phase == super::ChatPhase::EndTurn && !pending && at >= floor)
         {
             self.cli_rename_status = None;
             self.cli_rename_notice_floor = None;

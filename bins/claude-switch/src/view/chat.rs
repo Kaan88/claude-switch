@@ -446,16 +446,18 @@ impl Chat {
     /// is still there, the last message was not put back on the input, and a call the transcript
     /// has shown pending for a moment is over (a call that runs shows the working line, and one
     /// that asks for permission has no input box). A working line (`working`) starts anew: what
-    /// pends then is the running turn's.
-    pub(super) fn settle(&mut self, idle: bool, working: bool, now: Instant) {
-        if working {
+    /// pends then is the running turn's. So does anything that wants an answer (`asks`,
+    /// [`Chat::screen_asks`]): the call has to be seen over again at the idle input after it.
+    pub(super) fn settle(&mut self, idle: bool, working: bool, asks: bool, now: Instant) {
+        if working || asks {
             self.call_over = None;
         }
         if idle {
             self.bell = false;
             self.sent = None;
             self.forget_sent();
-            if let Some((call, since)) = self.pending
+            if !asks
+                && let Some((call, since)) = self.pending
                 && now.saturating_duration_since(since) >= QUIET
             {
                 self.call_over = Some(call);
@@ -463,12 +465,30 @@ impl Chat {
         }
     }
 
+    /// The screen shows something that wants an answer: a permission prompt, a question, a menu
+    /// or the "Recently blocked" list, as the screen has it or as Chat's card shows it.
+    pub(super) fn screen_asks(&self, screen: &mdshared_term::Screen) -> bool {
+        crate::attention::screen_permission_prompt(screen)
+            || question::screens::permission_like(screen)
+            || question::screens::form_waits(screen)
+            || submission::screen::menu(screen)
+            || self.question.menu.is_some()
+            || self.question.blocked_shown()
+    }
+
     /// The call the transcript shows pending, unless the screen showed it to be over
-    /// ([`Chat::settle`]) and still shows the CLI's input with no working line: a permission
+    /// ([`Chat::settle`]) and still shows the CLI's input box with no working line: a permission
     /// prompt, a menu, a question or the alternate screen in its place, or a turn working, and
     /// the transcript's word counts again.
     pub(super) fn pending_call(&self, info: &ChatInfo, screen: &mdshared_term::Screen) -> Option<u64> {
         info.pending.filter(|call| !(self.call_over == Some(*call) && submission::screen::at_input(screen)))
+    }
+
+    /// The transcript's pending call is the one the idle input showed to be over, whatever the
+    /// screen shows this instant. For the steps between a paste and its Enter, which have their
+    /// own checks of the screen: one frame caught half drawn must not end them.
+    pub(super) fn noted_over(&self, info: &ChatInfo) -> bool {
+        info.pending.is_some() && self.call_over == info.pending
     }
 
     /// The transcript's pending call is over, as the screen showed ([`Chat::pending_call`]).

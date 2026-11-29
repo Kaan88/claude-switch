@@ -1755,12 +1755,27 @@ its Enter, leaving its text on the input.
 So Chat notes the call the screen showed to be over (`Chat::call_over`): the pending call, known
 for at least 750 ms, while the input read idle (quiet, visibly empty, no working line, no menu or
 prompt). That call then counts as not pending (`Chat::pending_call`) for the gate, for the
-checks before a send, a command, the override and a take-back, and for the staged steps between
-a paste and its Enter, but only while the screen still shows the CLI's input (empty or with
-text) and no working line. A permission prompt, a question, a menu, the "Recently blocked" list,
-the alternate screen or anything else in the input's place makes the transcript's word count
-again, so Chat stops as before; a working line, another pending call or another transcript drops
-the note. A call first seen less than 750 ms ago is not noted (it may still draw its prompt).
+checks before a send, a command, the override and a take-back, but only while the screen still
+shows the CLI's input box (`screen::at_input`: its rule, the mark under it and the rule that
+closes it, the cursor in it, empty or with text) and no working line. The box itself has to
+show: the cursor readers alone take an earlier prompt echoed in the conversation for the input,
+as above a permission prompt too tall for the terminal to show its footer, which no card reads
+(a boxed input of an older renderer has no such rules and is not taken for it either). A
+permission prompt, a question, a menu, the "Recently blocked" list or the alternate screen makes
+the transcript's word count again, so Chat stops as before, and so does any screen without that
+input box. A working line, a permission prompt, a question, a menu or the "Recently blocked"
+list (on the screen or as a card), another pending call, another transcript or a followed
+session drops the note: the call has to be seen over again at the idle input. The steps between
+a paste and its Enter (several lines, a picture, a command's echo) go by the note alone, since
+one frame caught half drawn must not end them with the text left on the input: each has its own
+checks (no prompt, question or menu, no working line, and the input showing exactly what Chat
+wrote before the next key), and a screen that stays unreadable for 750 ms reads as "may be
+waiting" and ends them as before. A call first seen less than 750 ms ago is not noted (it may
+still draw its prompt): at an idle input a draft is held and a command waits for that moment,
+rather than pasting ahead of an Enter that would be refused, and goes by itself once the call
+is noted; the override and a take-back are refused meanwhile. The shell manager's one key and
+the end of a rename notice read the call the same way; the automatic handover does not (its
+sample is read from the file by a worker, with no screen to go by, and it starts unattended).
 The conversation still shows the call as running until Claude Code writes its result.
 `screen::interrupted` (the "Interrupted ·" row above the input, used to release a draft held
 across a Stop) never matched Claude Code's row, which has a no-break space before the word; it

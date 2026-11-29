@@ -5,8 +5,11 @@
 - Chat no longer stops with "Claude Code may be waiting for your answer in the terminal" at an
   idle prompt whose last tool call was cut off, as in a tab restored after the app closed while a
   command was running. A command, a message of several lines or one with a picture now goes
-  there too. A permission prompt, a question, a menu or the "Recently blocked" list still stops
-  Chat.
+  there too, also when the screen is caught half drawn between the paste and Enter. A permission
+  prompt, a question, a menu or the "Recently blocked" list still stops Chat, as does any screen
+  that does not show Claude Code's input box (a prompt too tall for the terminal among them).
+  In the first moment after Chat first sees such a call, a message or command waits instead of
+  going at once.
 
 ## 0.1.8 (2026-11-29)
 
