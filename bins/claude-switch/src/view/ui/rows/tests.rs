@@ -358,6 +358,63 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
 }
 
 #[test]
+fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() {
+    let demo = crate::demo::Transcript::new().unwrap();
+    let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
+    let name = "field-notes.md";
+    let file = crate::view::links::resolve(name, demo.cwd(), &Default::default()).unwrap();
+    let write = tool(
+        "Write",
+        ToolState::Ok,
+        Some(ToolCard::Edit { path: name.into(), added: 1, removed: 0, lines: vec![], patch: None }),
+    );
+    let text = "@garden: Ready.\nA second line.";
+    model.items = BTreeMap::from([
+        (id(0), item(ItemKind::Prompt { text: "Go.".into(), pictures: vec![], synthetic: false, queued: false })),
+        (id(1), write.clone()),
+        (id(2), item(ItemKind::Notice { kind: NoticeKind::PeerMessage, text: text.into() })),
+        (id(3), write),
+        (id(4), item(ItemKind::Assistant { markdown: "Done.".into() })),
+    ]);
+    for i in [1, 3] {
+        model.files.insert(id(i), Files::from([(name.into(), file.clone())]));
+    }
+    model.groups = super::super::super::model::group(&model.items);
+    model.chat.latest = Some((4, claude_switch_core::transcript::ChatPhase::EndTurn));
+    assert_eq!(model.branch_cut(id(2)), None);
+    assert_eq!(model.branch_cut(id(0)), Some(claude_switch_core::branch::Cut::After(4)));
+    for chat in [false, true] {
+        for open in [false, true] {
+            let mut rows = Rows {
+                list: vec![],
+                previous: BTreeMap::new(),
+                end: 0.0,
+                width: 330.0,
+                scale: 1.0,
+                pal: &mdshared_ui::theme::DARK,
+                chat,
+                offer: None,
+                awaiting: None,
+                actions: MessageActions::of(&model, chat),
+                cells: cells(),
+            };
+            let expanded = if open { [id(2)].into() } else { BTreeSet::new() };
+            rows.conversation(&model, &BTreeSet::new(), &expanded);
+            let notice = rows.list.iter().find(|r| r.id == Id::Tool(id(2))).unwrap();
+            assert_eq!(
+                (notice.style, notice.title.as_str(), notice.target.as_str()),
+                (Style::Tool, "Message from", "@garden: Ready.")
+            );
+            assert!(notice.actions.is_none());
+            assert_eq!(notice.body.as_ref().map(Body::raw), open.then_some(text));
+            let files: Vec<_> = rows.list.iter().filter(|r| matches!(r.id, Id::Files(_))).collect();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].files.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
     let demo = crate::demo::Transcript::new().unwrap();
     let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});

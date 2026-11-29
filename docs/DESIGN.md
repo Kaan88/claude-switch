@@ -504,10 +504,15 @@ opens on the newest messages and follows appends until the user scrolls back; Ju
 following. In Chat that is a round button at the foot of the conversation while it is scrolled back,
 in a strip of its own: no text is drawn (or taken by the pointer) under it, and the rows below the
 strip come into view as the conversation reaches its end, where it follows again and the strip goes. Both Chat and Session view support wheel scrolling, thumb drag, and track clicks that page
-by a viewport. Earlier history is loaded on request. Agent transcripts are reachable from expanded
-tool details and the Agents page. A cursor checkpoint detects a replacement or truncate-and-regrow near the
-read position. Transcript lines over 48 MiB are skipped, picture reads respect the same containing-line
-limit, and sidecar metadata over 1 MiB is ignored.
+by a viewport. Conversation opens from a 256 KiB tail slice. Each **Load earlier** press reads
+backward on the worker in slices of up to 256 KiB, until it adds 20 visible conversation items
+(before folding tool groups), three earlier prompts, or reaches the start of the file. A press
+reads at most 8 MiB, including boundary scans; at the cap, the button stays available and the next
+press can continue, even inside a long record. The prepend keeps the scroll anchor. Agent
+transcripts, reachable from expanded tool details and the Agents page, use the same paging rule.
+A cursor checkpoint detects a replacement or truncate-and-regrow near the read position.
+Transcript lines over 48 MiB are skipped, picture reads respect the same containing-line limit,
+and sidecar metadata over 1 MiB is ignored.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
 conversation, the Agents page) says one of running, finished or stopped (the word "Interrupted"
@@ -549,12 +554,12 @@ Shift+click can cross messages; dragging past the top or bottom scrolls. A doubl
 word, a triple click the message; a drag after either goes on by whole words or whole rows, from
 the first one in either direction (the message box's drag after a double click goes by words too). Ctrl+C copies the selection, the rows' parts joined by a blank
 line (in Chat, where keys go to the message box, when the box has no selection of its own); Ctrl+A selects the whole loaded conversation. The right-click menu has Copy and Select all,
-and over a message Copy message (its text as shown) and Copy as Markdown (its source). Each
+and over a message Copy message (its Markdown source). Selection Copy stays plain text. Each
 top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a row of buttons sits under each of your messages and under each turn's last answer,
 shown while the pointer is over the message (or the buttons) and always under the newest answer;
-its room is kept whether it shows or not, so pointing moves nothing. **Copy** copies the message
-as shown (as Copy message does). **Rewind** is "Rewind to here…" of the menu, through the same
+its room is kept whether it shows or not, so pointing moves nothing. **Copy** copies the message's
+Markdown source (as Copy message does). **Rewind** is "Rewind to here…" of the menu, through the same
 start and checks, under a prompt the CLI's rewind list shows. **Branch** starts a new session,
 as the tab's account, that continues from a copy of the conversation cut at the end of that
 message's turn, so that the copy ends where Claude Code can go on (`view::model::branch_cut`): a
@@ -579,14 +584,20 @@ terminal show the turns before the cut only. The toolkit's
 `richtext` manages no selection, so this is the app's (`view/ui/select.rs`) over the renderer's
 selection rectangles and block boxes.
 Notices are rows like a tool row (their kind and the first line) that expand to the whole text,
-at most 8 KiB. Claude Code's docs call the transcript format internal; the shapes below were
-confirmed read-only against real transcripts (tests use synthetic records). Anything else stays
-hidden rather than shown wrongly:
+at most 8 KiB, or 64 KiB for a finished agent's report. Claude Code's docs call the transcript
+format internal; the shapes below were confirmed read-only against real transcripts (tests use
+synthetic records). Anything else stays hidden rather than shown wrongly:
 
 | Shown as | Record |
 | --- | --- |
 | Thought | an assistant `thinking` block `{thinking, signature}` with text; about half have none (omitted thinking) and are not shown; thoughts sit inside a tool group without counting as calls. With `"thinkingDisplay":"updates"` on the record, the terminal shows the block's text as an answer line ("· …"), so Chat shows it as answer text |
-| Prompt | a long paste is recorded inside `<pasted_content id="N">` tags, which are taken out (2.1.332); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`); the same record from a task notification or another session is not shown |
+| Prompt | a long paste is recorded inside `<pasted_content id="N">` tags, which are taken out (2.1.332); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
+| Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Both body sources drop the trailing advisory starting at the blank line before `<artifact-content-authored-by-others/>` |
+| Message from an agent | 2.1.330: a `user` record with `isMeta: true`, `turnOrigin: "peer"`, `origin.kind: "peer"`, and `origin.senderTaskId`, with an `<agent-message>` envelope in `message.content`. Show the nonempty `origin.body` and use `origin.name` if recorded. Ordinary mid-turn agent messages in attachments stay hidden |
+| Monitor event | 2.1.332: a task notification (next row) with `<summary>Monitor event: "…"</summary>` naming the monitor and an `<event>` holding its text |
+| Task notification | 2.1.332: a `user` record with `origin.kind: "task-notification"` and `turnOrigin: "task_notification"` for a turn started by a task, or a `queued_command` attachment with `commandMode: "task-notification"` (with or without `attachment.origin`) for a delivery during a turn. The `<task-notification>` in `message.content` or `attachment.prompt` supplies the summary and any event, result or note. Stand-alone older user records with the same payload also work without `origin`. `queueTranscriptOnly` task reports and `system` `task_notification` records still update background status without adding a row |
+| Task notification (finished agent's report) | 2.1.330 and 2.1.332: a peer delivery with `origin.senderTaskId` and an `origin.body` starting with `[Subagent hand-back]`. An idle agent report is a `user` record, and a mid-turn report is a `queued_command` attachment with `commandMode: "prompt"`. The first nonempty line after the preamble is the folded preview. An expanded report over 64 KiB is cut with a visible note pointing to the agent's transcript. A companion `<task-notification>` that only points to the `SubagentHandback` report still updates agent status, but adds no second row whether it is `queueTranscriptOnly` or delivered during a turn |
+| Answer to an incoming delivery | ordinary `assistant` records with `message.content` text blocks, including text before tool calls (`stop_reason: "tool_use"`) and the reply ending the turn (`"end_turn"`); their `parentUuid` links through the delivery or intervening conversation records. The reader shows complete records as they reach the file; the terminal can show text before the transcript has it |
 | Hook error | `system` `stop_hook_summary` with `hookErrors` (strings); an `attachment` `hook_non_blocking_error` (`hookName`, `stderr`) except for Stop hooks, whose summary already lists it |
 | Hook | an `attachment` `hook_system_message` (`hookName`, `content`), the hook's `systemMessage` |
 | Stop hook feedback | Claude Code's own user record starting "Stop hook feedback:"; a summary with `preventedContinuation` |
@@ -603,7 +614,14 @@ retries, `permission_retry`, `bridge_status`, and the other attachments: context
 `hook_success`, and `file` / `compact_file_reference` (files read into the context, most of them
 again after a compaction; an @-mentioned file is already in the prompt's text). "Saved N memories"
 lines are not records of their own and are not shown. Attachment records are parsed only for the
-three kinds shown. Compaction and API errors keep their cards.
+selected kinds above. Compaction and API errors keep their cards.
+
+Incoming deliveries use the quiet, expandable notice row, not a prompt bubble. They do not
+become the newest human prompt, confirm a send, appear in recall or Rewind, or split a Branch cut
+or a set of changed files. An idle delivery that starts a turn can reveal a rewind only if it
+produces a visible row and the older typed sibling at the same parent has a linked child. If
+the typed prompt has no child, it may have raced the delivery, so it stays visible. A delivery
+cannot itself be replaced as a prompt. Queued deliveries and hidden records never replace one.
 
 The embedded Markdown viewer renders assistant answers and named Markdown files. Conversation row
 heights are cached and only visible slices are rasterized. Bare or inline-code Markdown paths and
@@ -915,12 +933,25 @@ it ask first, since nothing else keeps its context in bounds. Sign-in tabs never
 A worker reads each watched tab's verified transcript tail (512 KiB, at most every 5 seconds and
 only when the file changed) for the last request's context size (input plus cache tokens, as the
 Chat view's context chip), the model and whether the turn has ended with no tool pending. The
-threshold is **When the context reaches**: either a set percentage (50–90 %; a hand-edited value
+threshold is **When the context reaches**: either a set percentage (40–90 %; a hand-edited value
 from 40 to 95 is kept) or, by default, where Claude Code would have compacted, as far as Switch
-can read it: the window is `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` from the
-account's `settings.json` (its `env` first, then Switch's own environment), otherwise the
-model's context window (1M for `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
-and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`; 200K otherwise, and 1M once the context
+can read it. Claude Code 2.1.332 resolves `CLAUDE_CODE_AUTO_COMPACT_WINDOW` first (the account's
+`settings.json` `env` first, then Switch's inherited environment), then that file's
+`modelSettings.<model>.autoCompactWindow`, then its top-level `autoCompactWindow`. The transcript
+model's literal key wins when it has a valid value, then the canonical key, then the first
+matching spelling (including dated, `[1m]`, Bedrock and Vertex spellings). Claude Code resolves
+alias keys against its active model defaults. Switch resolves `opus`, `sonnet`, `opusplan` (Sonnet),
+`haiku` and `fable` from the account's `ANTHROPIC_DEFAULT_*_MODEL` environment overrides or the
+2.1.332 built-in defaults. It does not resolve live provider/account routes or `best`, or read other
+settings scopes. Per-model `"auto"` skips the top-level setting. A positive environment window
+below 100K is raised to 100K; settings values below 100K are ignored. A configured window is capped
+at 1M unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled and the context has not passed 200K.
+The switch uses Claude Code's trimmed, case-insensitive `1`, `true`, `yes`, or `on`. A context
+already above 200K proves the session is long; a transcript model ID that omits `[1m]` does not
+lower the configured cap either.
+Without a configured window Switch uses the model's context window (1M for
+`[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku 5.5+
+and Opus 4.7+, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled; 200K otherwise, and 1M once the context
 is past 200K), and the point is 95 % of it, lowered by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (which,
 as in Claude Code, cannot raise it). Claude Code's docs give no exact default percentage (a
 native 1M window compacts at about 967K); 95 % is a little earlier, so the next turn cannot
@@ -979,8 +1010,18 @@ tab's first message the handover goes whole, pasted on the input (script `long-p
 `recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
 wait); above it the first message asks the session to read the saved file, as for a new tab, since
 a longer paste could be slow to show and the wait would end after `/clear` already ran. The
-running session has no rule for that file, which lies outside the project folder: in manual mode
-Claude Code asks first, and Chat's card answers. When the message is taken, the
+running session has no rule for that file, which lies outside the project folder. If Claude Code
+asks during the verified first turn, Switch uses Chat's permission reader to approve just that
+Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
+verbatim prefix and ordinal case differences aside). The transcript must show a lone pending Read
+whose `file_path` is that exact file, with no subagent that could be asking. If the transcript has
+not caught up yet, Switch waits; it never approves from the screen alone. For a path split over
+rows, Switch removes one margin cell from each continuation and ignores terminal padding. It does
+not infer spaces, require full rows, or use terminal wrap flags, which can survive a redraw.
+Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
+the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
+automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
+is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
@@ -1404,31 +1445,29 @@ account-copy path uses the same fork and cache warning as the Sessions list, and
 opens the handover dialog. Renaming a tab that runs a Claude session the list knows renames
 the session: its Switch mark (so the list, search, the tab label and a restored tab use it;
 `terminal-tabs.json` still holds identifiers only) and, when the tab's live identity is verified,
-Claude Code's own name through `/rename <name>`. That command is never typed directly: it waits
-on the tab until the tab is shown in the Chat view and is handed to the Chat view's slash gate,
-which refuses a running turn, a pending tool, a menu, a full-screen view or a prompt that is not
-idle and empty, and shows why; its own retry clears the refusal once the prompt is idle, and
-the next tick sends. A handover's rename goes only once Chat has read the new session's first prompt: after a
-handover's `/clear` the gate cannot tell the new session's first turn from an idle input before
-that, and a `/rename` typed then was left on the input when a permission prompt took the screen
-before its Enter. It is followed until Claude Code took it, like every command Chat types on its
-own (a button's, a handover's `/clear`): after Enter the input must let go of the line within
-three seconds (other text read at rest, or an empty input; one reading of a redraw caught half
-way is not enough); a line that was not entered (its echo never came, a prompt was drawn over it,
-or Enter did not take) comes off again with Ctrl+U, one press at a time and only while the input
-shows exactly that line at rest and the gate would let a key go (no running turn, menu, pending
-call or other session; once the input can be read again: a prompt over it is answered from its
-card meanwhile; time a turn runs, which holds the Ctrl+U back, does not count against the
-minute); text of anyone else's is never cleared, and terminal input or another session ends the
-following without a key (after Enter, a rename so ended is dropped without a word: most likely
-Claude Code took it). An input Chat cannot read for a minute after Enter (a panel the command
-opened, as `/config` or a bare `/model` do) means the command ran: following ends without a word,
-unless the input, once readable at rest again, shows exactly the line, which the box then says. A
-`/rename` that was not entered is then typed again, at most three times, after which the box says to rename
-in the terminal. A command that did not run ends its tracking with it, so no line left on the
-input holds every later message without a word. A handover's `/rename` waits for the new
-session's first prompt at most two minutes; then the box says to rename in the terminal. The demo has no CLI to follow. A tab that starts running another session drops the waiting rename. A blank
-name clears the mark and sends nothing (a bare `/rename` would make Claude Code generate a name).
+Claude Code's own name through `/rename <name>`. The slash gate runs this for every tab in either
+layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
+running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
+terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
+says what it is waiting for. An in-place handover's rename also waits for evidence of the new
+session's first turn (its prompt or completion), without a deadline while waiting. A handover
+that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
+
+Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
+line at rest. Changing layouts, scrolling or cancelling a draft preserves only that rename's
+own stage. Drawer focus still holds other sends and card actions. If the rename was not entered,
+Switch waits for the same verified session's live input to show its exact line at rest, with no
+turn, menu or other interaction on screen, and takes it off with Ctrl+U. Take-back has a press
+limit, requires fresh output before repeating a key, and counts time only while the input can
+be read at rest. If the line clears, Switch tries the rename again (at most three attempts).
+If terminal input takes over, the process ends, or the session changes, Switch releases the
+stage and never clears anyone else's text. If it could not confirm or complete the rename, the
+tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
+Dedicated polling for that notice stops after 30 seconds; ordinary transcript updates still clear it.
+Other commands typed by Chat still follow their
+ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
+a minute, after which a line still found there is reported. A blank name clears the mark and
+sends nothing (a bare `/rename` would make Claude Code generate a name).
 Claude Code's docs say a session answers to the name set with `/rename` or `--name` in
 cross-session messaging; its per-process record (`~/.claude/sessions/<pid>.json`, `name`,
 `nameSource: "user"`) is not documented. The transcript is never edited. A plain terminal tab,
@@ -1592,7 +1631,7 @@ the terminal"). Ready is the CLI's input shown idle: the live cursor's input row
 under the input box's rule where Claude Code draws without Unicode; boxed rows too) visibly empty,
 SGR-faint placeholder and suggestion characters aside; no working line (the interrupt hint in the
 rows under the input, or the CLI's own spinner line right above it: never those words in an answer);
-no recognized menu, permission question or alternate screen; bracketed-paste mode; and at least
+no recognized menu, question, permission prompt or alternate screen; bracketed-paste mode; and at least
 750 ms without terminal output or input. A message Chat just submitted must have shown first (newer
 output, or five seconds). The transcript only hints: it shows no completion for a resumed session,
 its last record after an Esc reads as a running turn, and a command or a key in the terminal leaves
@@ -1629,7 +1668,7 @@ turn"), or sends it as the next prompt when the turn ends or is stopped. Until t
 shows it, Chat shows each such message as a quiet bubble at the end of the conversation, in the
 order it was sent, with "Queued — waiting for its turn" under it (`chat/queued.rs`). A bubble goes
 with the first prompt after its Enter (the transcript's length then) that reads the same,
-spacing aside (or the same after attached paths or a picture's marker), each prompt taken by one
+spacing aside (or the same after attached paths or picture markers), each prompt taken by one
 bubble in order; at an idle input Claude Code's queue is empty and what is left goes; another
 session's transcript or an ended program forgets them. Under the bubbles,
 **Send now** (Send all now for several: Claude Code hands its whole queue in at once) writes
@@ -1657,7 +1696,7 @@ Interrupted before any answer, Claude Code 2.1.332 takes the turn out of the con
 the prompt back on its input, where it would block the next send. While that input shows exactly
 the message Chat last submitted, with no working line and no terminal input since, Chat empties it
 with Ctrl+U (one line a key, each after the screen showed the one before, two seconds a key, forty
-keys at most) and puts the text back in the message box; a picture has to be pasted again. Once
+keys at most) and puts the text back in the message box; pictures have to be pasted again. Once
 the input reads empty the text comes back when the screen goes quiet. While output keeps coming
 (a turn starting by itself, a redraw) one empty reading may be a screen caught half way, so it
 takes two in a row, each of newer output than the last Ctrl+U's; without them by the key's
@@ -1681,19 +1720,21 @@ the CLI may be waiting for an answer ("Claude Code may be waiting for your answe
 terminal."). Under the working line the same silence is a slow tool. A BEL counts only while the
 screen shows neither the working line nor an idle input (an idle input clears the bell). Neither
 that wait nor the bell opens the drawer by itself any more: the terminal card shows the screen
-instead (below). A permission prompt Chat cannot read whole and a process exit still open it.
-When it opens for a permission prompt Chat cannot read whole, or a card's answer could not go, or
+instead (below). An unreadable question form also gets the terminal card and says "Answer
+Claude's question in the terminal". An unreadable permission prompt still opens the drawer
+and says "permission question", and a process exit still opens it. When the drawer opens
+for a permission prompt, or a card's answer could not go, or
 "Open terminal" on a card or **Answer in terminal** on the terminal card is clicked, the terminal
 takes the keyboard, so the answer can be typed at once; an automatic opening, or a card's answer
 that could not go, leaves it with Chat while a key went to the message box within the last second,
 the box or a card's field holds text, or the conversation has a selection (Ctrl+C is meant for it
 and never reaches the CLI that way). An automatically opened drawer closes on observable turn
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
-Chat never answers a dialog by itself; the only dialog keys are a card's, after a click (see
-Questions and Permission prompts).
+Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
+exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
-rang, a permission prompt Chat cannot read whole is shown with the drawer closed, or a send is
+rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
 refused because the screen cannot be read (the check, prompt, input, menu and full-screen
 refusals, while the gate is not Ready), and the drawer is closed and no question card shows the
 prompt, a card above the message box shows the part of the live screen that matters, with the
@@ -1713,6 +1754,28 @@ one a card in Chat answers: a question, a request, a menu, a slash command; for 
 screen readable again), unless the user resized, closed or reopened the drawer, or typed in Chat,
 since the click. The card goes once Chat can read the screen again or the terminal is in view. Stop sends Escape at most once per freshly
 verified active turn.
+
+**Text before a waiting card** (`view/chat/screen_context.rs`). Claude Code can draw its reply
+and a waiting question before it writes either to the transcript. While a question or a
+screen-read card waits, Chat looks up from the card's top rule for the latest visible assistant
+prose block. It needs Claude's column-zero bullet and stops at a user prompt or a CLI status
+bullet such as "Updated plan". A bullet followed by a `⎿` result isn't prose. It does not copy
+the user's echo, tool output, the working line, or the dialog itself. It looks back at most 48
+screen rows and shows at most 10 rows and 1,600 characters, further limited by the window.
+The excerpt is literal text, without control or bidi override characters, links, or Markdown
+rendering. "From terminal · Not yet in transcript" marks it above the card. It never becomes
+a conversation item, a prompt, or input to the CLI. If the terminal card has that same block,
+its grid starts below it instead.
+
+The excerpt is omitted when it matches assistant text in the current turn, including the
+transcript's parsed text (fences without their language, reference labels, wrapped table cells).
+Record arrival alone doesn't tell which text the excerpt is: older assistant prose, tool,
+queue and notice records do not replace it. A confirmed match is remembered for that turn and
+assistant item through redraws; changed text is checked against that item again, not matched
+just by a shared prefix. The transcript is
+drawn normally and the excerpt is removed, not appended or duplicated. The excerpt goes when
+the card is gone.
+
 **Command results and shell mode.** A `<local-command-stdout>` (or `-stderr`) record becomes a finished
 row named after the slash command before it, and `<bash-input>` with its `<bash-stdout>`/`<bash-stderr>`
 becomes a "Shell" row (`! command`). Both are quiet tool rows (see the conversation look above). A
@@ -1772,7 +1835,8 @@ Any menu whose footer (an "Esc to …"/"Enter to …" hint, or arrows with navig
 last row by the input shows as a card when no question or permission card covers it: its title row
 and its numbered choices as buttons, answered like a question (arrows, then Enter once the screen
 shows the highlight on that row with the same title and choices); the step ends as soon as that
-menu is gone. A menu without numbered rows is a "Claude Code panel", read from its own top: under the
+menu is gone. Esc is offered when the selection footer ends in "Esc to cancel", even when the
+hint wraps onto a separate row. A menu without numbered rows is a "Claude Code panel", read from its own top: under the
 nearest full-width solid rule above its footer, without the settings dialog's tab row ("Settings
 Status Config Usage Stats"), whose selected (inverse) tab becomes the card's title. A panel taller
 than the terminal has no rule on screen; it is then read from the top of the screen, unless the rows
@@ -1788,7 +1852,9 @@ prompt never shows as a menu card: within 24 rows of its footer a "Do you want t
 to" row, "Tab to amend", "don't ask again" or "tell Claude what to do", or Yes and No choices over
 "Esc to cancel". Only the menu's own rows are read for these: those below the nearest rule above
 the footer (the CLI draws its prompts and menus under one), so the same words in the conversation
-above do not count; with no rule in those 24 rows, all of them do. Unless a question card answers that menu, the gate treats it as a permission
+above do not count; with no rule in those 24 rows, all of them do. A question form has its own
+positive screen shape (see Forms), so words in its question do not make it a permission prompt.
+Otherwise, unless a transcript question card answers the menu, the gate treats it as a permission
 prompt: one Chat recognises gets a permission card (see Permission prompts), one that only looks
 like a prompt is left to the terminal (drawer, notice). The list of calls auto mode blocked
 (/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu either: Enter
@@ -1797,11 +1863,10 @@ on a row approves that call, so it has a card of its own (see Denied permissions
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it
 is answered or declined (checked with copies of the transcript while a question waited 30 s; a
 `Write`, `Bash` or `ExitPlanMode` call is written at once). So while a question waits the screen is
-all there is, and it shows through the menu card (see CLI menus): "Claude asks", the question's
-text (every row between its tab row, " ☐ Header" or a form's "←  ☐ A  ☐ B  ✔ Submit  →", and its
-choices), each choice with the description the screen shows under it, a form page's unnumbered
-Next or Submit row where the arrow keys reach it, and the review ("Review your answers", which has
-no footer) as its two entries with the answers in the title. A click moves the highlight and
+all there is, and it shows through the question card read from the screen: "Claude asks", the
+question's text (every row between its header and its choices), and each choice with the
+description the screen shows under it. Forms also show the tabs and the terminal's final review
+(see Forms). A click moves the highlight and
 presses Enter under the menu card's checks; a box is ticked the same way. The working line reads
 "Waiting for your answer" while that card shows, whatever the transcript says. The user's own answer goes
 through the card's field while the question's "Type something" row is as the CLI first draws it
@@ -1866,11 +1931,11 @@ only while current, so its mark wins (recorded, fixture `preview_chat`). So a ca
 key. Notes (`n`) are left to the terminal. Whether the transcript holds the call while the
 question waits differs from run to run (two tries of the same recording: once it did, once not):
 Chat shows the card built from the call, with its previews, whenever the call is there, and the
-menu card read from the screen (choices, "Chat about this", no preview) otherwise; the check's
+question card read from the screen (choices, "Chat about this", no preview) otherwise; the check's
 `asked` key accepts either.
 
 **Forms.** Several questions, or a multi-select one, are a form (decided 2026-11-27: it was the main
-reason to open the terminal). The card shows one question at a time under a row of tabs, as the
+reason to open the terminal). With the call in the transcript, the card shows one question at a time under a row of tabs, as the
 terminal's form has them (2026-11-28): each question's header (or "Question n" without one), then
 Submit. A tab turns the card's page; an answered question's tab has a tick, the shown one is
 filled, and the one the terminal's form shows now has a dot (the same reading as before every key:
@@ -1905,6 +1970,19 @@ the run before the next key, says why and leaves the rest to the terminal. "Chat
 Esc act on the form question the screen shows. Recorded from Claude Code 2.1.332 (the `ask_*`,
 `form_*` and `multi_*` fixtures): a lone single-choice question has no tab row and no review; a lone
 multi-select question has both. A call whose input cannot be read stays terminal-only.
+
+Without the call, Chat reads the form's tab bar and options from the terminal. It shows the tab
+labels, ticks and current page, but the tabs do not navigate: other pages' questions aren't on
+screen yet. Choosing a single answer advances the terminal's form; multi-select choices tick
+on that page, and **Next** or **Review answers** advances. Chat uses the same arrow and Enter
+keys, and waits for a fresh screen with the same form and choice under the highlight before
+Enter after a move. A click drawn for an old page does not answer a new one. At Submit the
+screen card lists the terminal review's question-and-answer pairs, one per tab; **Submit answers**
+confirms only that same review, and **Cancel** uses the terminal's own cancellation choice. A
+clipped or changed page or review is not answered by guessing. The footer is read as a block
+from "Enter to select" through "Esc to cancel", including wrapped hints. Tests replay the `preview_form_*`
+and `form_*` recordings without the transcript call and use a synthetic four-tab screen for the
+reported shape.
 
 **Permission prompts.** These used to be answered only in the terminal. The owner gave that rule up
 (2026-11-27): "give that up, otherwise all I see is that chat has stopped. convenience trumps". The
@@ -1961,7 +2039,9 @@ to the terminal: a prompt whose top rule is not on the screen (taller than the t
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a
 decline with text (how the comment field draws was never recorded, and the transcript cannot
 confirm it for a call it does not hold). The pending call's own card stays as it was where it
-applies, and the plan approval is no such prompt (its menu has no "No" choice). Two identical
+applies, and the plan approval is no such prompt (its menu has no "No" choice). Auto mode's first
+read outside the working directories is also a permission card: its question says “Allow this read
+outside the working directories?” and the one-time Yes is after both No choices. Two identical
 prompts in a row cannot be told apart: the first answer then stops after eight seconds with "the
 prompt is still open", and the card answers the second on the next click.
 
@@ -2061,10 +2141,10 @@ by slot) are text rows, saved as typed whenever the text is a command line (a CL
 after the others, labelled with its line (or only "/name" when the line is wider than 150 px), drawn
 only when it fits whole before the right group; a click runs it as a direct slash command, with the
 same checks and the Compact/Clear confirmation. Typing "/" still opens the list with every chip
-hidden. "Compact chip runs" (`chat.compactChip`): "Switch handover" (`"handover"`, the default)
-labels the chip "Handover" and a click starts the handover exactly as "Compact and open…" in the
-menus and the palette does (the dialog for the shown tab, with its identity and one-at-a-time
-checks, continuing in place where it can); "Claude Code /compact" (`"cli"`) labels it "/compact"
+hidden. "Compact chip runs" (`chat.compactChip`): "Switch handover plugin" (`"handover"`, the default)
+labels the chip "Handover" and sends `/switch-handover:switch-compact` to Claude Code as typed, through
+the same gate as the other command chips. It requires the plugin in that Claude Code session and
+does not open Switch's handover dialog. "Claude Code /compact" (`"cli"`) labels it "/compact"
 and sends the CLI's `/compact` as before, with its confirmation. Both labels fit the chip's one
 width, so the choice never moves the toolbar. Restore defaults resets chips and commands, not this
 choice or the switch below. "Answer menus from the
@@ -2162,14 +2242,18 @@ after Cancel, whose own Esc may still be on its way); when
 its choices are on screen or no key can go, the card says the rewind screen is still open, keeps its
 place over the panel card while that screen shows, and goes once it is gone. The rewind writes
 nothing to the transcript, so the Chat view still shows the turns after the chosen prompt until
-the next prompt is written; that prompt names an earlier message as its parent, and from then on
+the next turn is recorded; that turn names an earlier message as its parent, and from then on
 the reader shows the active branch only (`transcript/active.rs`): the chain from the newest record
 back through `parentUuid` (through a compaction boundary by its `logicalParentUuid`). A record is
 left out only when its own parents reach the chain through a typed prompt written before the
-chain's next record there, and that next record is a typed prompt too (the prompt the rewind
-replaced and the one typed after it, or two first prompts when the chain is whole back to its
-start): a recap or notice parented to the previous turn and written after a new prompt becomes the
-newest record without hiding that prompt. Records whose parents lead out of the loaded slice stay until history pages in,
+chain's next record there. A newer typed prompt is enough. A visible idle delivery
+(`turnOrigin: "peer"` or `"task_notification"` and a notice to show) can replace the older prompt
+only if that prompt has a linked child in the loaded records. An answer, progress or another
+linked record counts as a child; without one, a delivery leaves the older prompt visible. This
+also applies at the start when the chain is whole. A delivery and its reply are not themselves
+replaced as siblings. A recap or notice parented to the previous turn and written after a new
+prompt becomes the newest record without hiding that prompt. Records whose parents lead out of
+the loaded slice stay until history pages in,
 and records without a `uuid`, sidechains, a subagent's transcript, and records hanging off the chain
 that do not start with a prompt (tool results recorded against their call, progress, notices) are
 never left out. The Details pages follow the same branch, with two exceptions for what a rewind
@@ -2218,8 +2302,9 @@ calls made in one message), a call blocked by auto mode and the /permissions lis
 in each of its states, plan approval, the
 rewind list and the panels of `/model`, `/effort`, `/config` (which takes two Esc to close),
 `/status`, `/help`, `/mcp`, `/permissions`, `/resume` and `/theme`. A pasted picture's marker
-is recorded only by `recorder compat` (script `queued`, which puts a picture on the clipboard): the
-text pasted after it follows without a space.
+was recorded by `recorder compat` (script `queued`): the text pasted after it follows without
+a space. That script now waits for two different pictures' markers in order, then the caption;
+the two-picture version still needs a live recording.
 
 The fixtures prove the readers against the version they were recorded from. For each new Claude
 Code version `recorder compat` records these states again from the installed CLI and the readers
@@ -2261,21 +2346,54 @@ variable it names the setting and `/tui default`. Recognizing the fullscreen ren
 needs a capture from a real session and is not attempted.
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text. Use
-Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Supported picture
-formats get an in-memory thumbnail. A send checks the clipboard sequence, writes Alt+V alone,
-and waits up to twenty seconds for a newly displayed `[Image #n]` on the CLI input row (Claude Code
-reads the clipboard through a helper process on Windows; the wait ends at once on any other
-change). A picture sent while the input is not visibly empty is held like any draft. Only then does
-Chat paste the text and write one Enter. Timeout or an intervening input, permission, clipboard or
-session change retains the draft. Failed picture or command staging blocks new sends until newer
+Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps
+its own picture data and thumbnail in memory, in paste order. Each attachment has its own remove
+button, with paging for more than three at a time. A draft can hold up to 20 pasted pictures and
+256 MiB of picture data, up to 96 MiB per picture. All tabs together have a 512 MiB draft-picture
+budget, including snapshots still being prepared. The app reserves space before copying and gives
+it back when the data is no longer held, or when compression makes it smaller.
+Each picture stores only one format: PNG if available, then DIBV5, then DIB. A bounded worker makes
+the thumbnail and packs compatible DIBs as PNG when smaller. A removable Loading chip occupies
+the picture's spot meanwhile. Send waits for it; if preparation fails, remove or repaste that
+picture before sending. The worker samples PNG rows for ordinary thumbnails without retaining a
+full decoded image.
+A picture send starts only from a visibly empty input. Switch backs up the current Windows
+clipboard before replacing it (including classic and enhanced metafiles and palettes; up to 64
+formats and 192 MiB, copied directly into owned Windows blocks under the clipboard lock).
+If something cannot be backed up, no key goes until the user explicitly
+chooses **Send anyway (some of your clipboard cannot be put back)**. This does not override the send
+gate and never carries over to a queued or later send. Switch restores every format it could save,
+including empty global-memory formats; if none could be saved, it clears its temporary image.
+Another bounded worker prepares the first picture for the handoff, then prepares just the next
+one while Claude Code reads the current picture. PNGs decode into the final Windows DIB block
+with room left for its header from the start (up to 8192 pixels on either side and 96 MiB of
+decoded pixels). The UI publishes those blocks without copying the decoded image again.
+If a redraw or existing terminal text temporarily blocks the first Alt+V, the send returns to
+the normal queue without holding the clipboard. The first prepared bitmap stays cached when
+there is room in the process-wide budget; otherwise it is rebuilt when the input is ready.
+The queue keeps the requested send gate and the prepared bitmap while another handoff or restore
+holds the clipboard permit. A picture job that panics fails that job, not the worker lane. If a
+lane exits, its buffered jobs wake the app with errors and the next request restarts the lane.
+Switch stages the first picture on the clipboard and sends Alt+V alone. It gives Claude Code up
+to twenty seconds per picture to show exactly one new `[Image #n]` after the markers already
+confirmed, before setting the next picture and sending its Alt+V. **Ctrl+V in another app during
+this handoff pastes Switch’s temporary picture.** Windows clipboard history and sync exclude it.
+The clipboard owner and a private format identify it; Windows synthesizing a bitmap is not a new
+copy. Switch puts the backup back unless another app copied something meanwhile, even after the
+sending tab closes or the Sessions list is shown. The originating Chat says if restoration fails;
+if the tab closed, the window shows a toast instead. A busy clipboard is retried for up to two
+seconds from the first restore attempt; normal app shutdown waits within that limit and reports a
+failure before exiting. Only after all markers
+show does Chat paste any text, confirm its echo, and write one Enter. Timeout or an intervening input, permission,
+clipboard or session change retains the draft. Failed picture or command staging blocks new sends until newer
 terminal output shows a quiet, clean prompt. If paste succeeded but Enter did not, **Press Enter**
 rechecks the staged input and retries only the Enter key. The composer keeps line breaks (the
 bracketed paste carries them as CR, as a terminal pastes), replaces tabs with spaces, refuses other
 control characters, and writes the text as bracketed paste followed by one app-generated Enter. A
 message of several lines gets its Enter only once newer output shows it on the input line: the rows
 from the `❯` row to the cursor equal the text (whitespace and wrapping aside), or the input is the
-CLI's `[Pasted text #n +m lines]` marker (after a picture's marker when there is one). Five seconds
-without that keep the draft, press no Enter and ask to check the terminal. A slash command's line
+CLI's `[Pasted text #n +m lines]` marker (after all the pictures' markers when there are any).
+Five seconds without that keep the draft, press no Enter and ask to check the terminal. A slash command's line
 may wrap onto more rows; one refused only because the prompt is not quiet yet waits up to three
 seconds for it and then runs by itself. Ordinary
 terminal paste refuses multiline clipboard text when bracketed paste is off. Composer Up on the
@@ -2365,6 +2483,11 @@ the wrapped line's ends; with Ctrl, to the draft's ends. Ctrl+A selects all. Up 
 earlier prompts only without modifiers, so Shift+Up and Shift+Down always select. The word rules
 live in the editor the composer shares with the handover dialog (`compact_dialog/editor.rs`); the
 toolkit's `TextField` has its own word movement.
+Shift+Enter at the end of a list line outside a fenced code block continues it at the same
+indentation, incrementing a numbered marker (`1. `) up to three digits or repeating a `- ` or
+`* ` bullet. On a marker-only line outside a fence it removes the marker without adding a line.
+Elsewhere it inserts a normal newline. Enter still sends
+a multiline numbered draft through the ordinary send gate.
 The composer toolbar separates session values, actions and panels by their surfaces. Fixed-width
 value controls keep their neighbours still as values change; effort is a five-dot scale and
 context remains a token count, not a filled bar, because the transcript supplies no verified limit.

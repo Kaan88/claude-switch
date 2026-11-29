@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+## 0.1.8 (2026-11-29)
+
+- **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible
+  history instead of a single file chunk.
+- Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
+  task notifications as small expandable lines, not as messages you typed.
+- Chat keeps incoming replies visible and removes rewound turns even when the next turn starts
+  with a delivery rather than a message you typed. If an incoming delivery races a message you
+  typed that has no reply or other linked record, both stay visible.
+- Chat and the Session view show a finished background agent's report once, as a task
+  notification. Messages from other sessions no longer show Claude Code's boilerplate about
+  artifacts.
+- When an agent's message starts a turn, Chat and the Session view show it with the agent's name
+  if available. Finished reports can show more text and say when the rest was cut.
+- Chat and the Session view: Copy message gives the original Markdown, as does Chat's message
+  Copy button. Copying a selection still gives plain text.
+- Chat: Shift+Enter continues numbered and bulleted lists. Press it on an empty item to end
+  the list. Fenced code and lines that start with a year are left alone.
+- Chat: paste several pictures into one message. Each has its own removable thumbnail, and they
+  reach Claude Code in the order you pasted them. Large screenshots, including dual-4K captures,
+  take less draft space.
+- Chat preserves clipboard contents such as Office metafiles when sending pictures. If only part
+  can be saved, Chat asks before replacing it and puts back what it could save.
+- Chat restores the clipboard even if you close the sending tab while a picture is on its way.
+- Chat prepares large pasted pictures in the background and limits how much picture data drafts
+  can keep across all tabs.
+- Chat keeps a picture send queued if Claude Code redraws its input while the picture is being
+  prepared. A failed picture job no longer disables later pastes or sends.
+- Queued picture sends keep their send mode while waiting for the clipboard. If a picture worker
+  exits, attachments it couldn’t process report an error instead of staying on Loading.
+- Auto Handover uses the account’s compaction window for the current model, including settings
+  named by a model alias, unless a window is set in the environment. A missing long-context suffix
+  does not shorten a configured window. Claude Code’s long-context opt-out caps the window at
+  200K unless the session has already grown past that cap.
+- Long handovers in the same tab can approve a one-time Read of their saved file only when it
+  matches the transcript’s lone pending call. Wrapped permission-card paths are matched without
+  trusting stale wrap flags or inferring spaces. A user answer takes priority, and Chat shows
+  Claude Code’s outside-read question as a permission card in auto mode too.
+- Session names reach Claude Code after an in-place handover even in a background tab or in
+  terminal view. The tab says why a rename is waiting. Switch yields to terminal typing and can
+  take back and retry a rename without touching unrelated Chat drafts or notices. Take-back stops
+  after a bounded number of attempts; a warning clears after the next turn without keeping an idle
+  hidden tab polling indefinitely.
+- Chat: the Compact chip sends `/switch-handover:switch-compact` to Claude Code. You can still
+  choose `/compact` in Settings.
+- Handovers: “When the context reaches” now offers 40% without editing the config file.
+- Chat shows the tabs, current question and final answer review even when Claude Code hasn't
+  written the form to the transcript. Answer from the card without opening the terminal.
+- Chat distinguishes a question from a permission request when it asks you to answer in the terminal.
+- If Claude's latest reply is still missing from the transcript while a card waits, Chat shows
+  a plain-text excerpt above the card and removes it when the transcript catches up.
+- Chat keeps question forms usable when the terminal wraps their key hints. If a form cannot
+  be read, Chat shows the terminal card. Reply excerpts skip CLI status messages and don't
+  reappear after a redraw once their transcript text is present.
+- Esc still cancels a single question when its key hints wrap. New screen text is not hidden
+  just because it starts like an earlier reply.
+
 ## 0.1.7 (2026-11-28)
 
 - Plugin: `/switch-handover:switch-compact` reports Claude Switch's result again when Claude runs it

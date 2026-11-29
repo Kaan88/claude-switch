@@ -64,7 +64,7 @@ does not read (an unknown op, a number that is not one) ends the script before a
 | `agentcopy NAME` | As `tscopy`, and its agents' transcripts and sidecars (`agent-*.jsonl`, `agent-*.meta.json`) into `NAME/subagents/`, where the app's reader finds them beside `NAME.jsonl`. For `agent-message`: whether a message sent while an agent is shown lands in the agent's transcript. |
 | `live NAME` | What the recorded Claude Code's live record (`sessions/<pid>.json` in its config folder) names, into `NAME.live.json` (the pid and the record, `null` when there is none), and a copy of every transcript of the work folder in `NAME.transcripts/`, as they are now. For `fork`: whether `/fork` moves the record and when the new session's transcript is written. |
 | `taskfiles NAME` | What Claude Code keeps for the newest session's tasks: every entry of the account's `tasks` and `todos` folders named after the session, copied into `NAME.tasks/tasks/` and `NAME.tasks/todos/` as they are now (an empty folder when there is none). For `rewind-task`. |
-| `clipimage FILE` | Writes a small PNG as `FILE` in the work folder and puts it on the clipboard, for `send \ev` (Alt+V, as Chat sends a pasted picture). It refuses, and ends the script, when the clipboard holds anything but plain text (a picture, files, formatted text): that could not be put back. The text is put back when the script ends (the clipboard is emptied when it held none), unless something was copied meanwhile (the clipboard's sequence number changed): then it is left as it is. Uses Windows PowerShell. |
+| `clipimage FILE` | Writes a small PNG as `FILE` in the work folder and puts it on the clipboard, for `send \ev` (Alt+V, as Chat sends a pasted picture). The first call needs an empty clipboard or plain text; a second uses a different colour and checks the first is still on the clipboard. The original text (or empty clipboard) is restored at the end unless something else was copied meanwhile. Uses Windows PowerShell. |
 | `help NAME` | `claude --help`, with the same account, into `NAME.help.txt`. |
 | `handover NAME TEXT` | Only in `recorder compat`: ends the recorded Claude Code and starts it again as the app starts a new handover session, with the app's own arguments (`compact_open::first_args`, through the check's test program `cli_handover_args`) for a handover that starts with TEXT and is long enough to be read from its file, written to a `handover` folder beside the work folder (outside it, as the app's is). `NAME.args.json` holds the arguments. |
 | `reopen NAME` | Ends the recorded Claude Code and starts it again with `--resume` and the id of the branch `NAME` wrote (as the app's Branch opens it), then waits for its input as `start` does. |
@@ -136,11 +136,13 @@ plan or flags hide and that is not in `WHEN` shows as not shown; `docs/DESIGN.md
 Some of what Chat relies on is in Claude Code's files, not on its screen, and these scripts
 check those too:
 
-- `queued`: a message sent while a turn runs, as Chat's Send does it then (a picture from the
-  clipboard with Alt+V, the text pasted after its marker, Enter). The input holds it, then reads
+- `queued`: a message sent while a turn runs, as Chat's Send does it then (two distinct pictures from the
+  clipboard with Alt+V, waiting for each marker, then the caption and Enter). `first_picture` should
+  show `[Image #1]`, `second_picture` should show both `[Image #1]` and `[Image #2]` in that order,
+  and `typed` should show the caption after both. The input holds it, then reads
   empty again while the turn goes on; the transcript records it as a `queued_command`
-  (`commandMode: "prompt"`, `origin.kind: "human"`) with the picture under `attachment.prompt`,
-  read as a prompt during the turn that starts none and whose picture loads; the records carry
+  (`commandMode: "prompt"`, `origin.kind: "human"`) with both pictures under `attachment.prompt`,
+  read as a prompt during the turn that starts none and whose pictures load; the records carry
   `thinkingDisplay: "updates"`; and the rewind list after the turn shows the message (Chat offers
   Rewind to it). Thinking shown as updates cannot be asked for from a script (Claude Code chooses
   it; `--thinking-display` takes only `summarized`, `omitted` and `highlights`), and Haiku leaves
@@ -218,8 +220,8 @@ does not match (Up, Down, PgUp, PgDn scroll; Enter or Esc go back), `r` records 
 again, `q` or Ctrl+C stops. The screen also ends when the worker stopped unexpectedly (a panic),
 and gives the terminal back. However it ends, the scratch folder (`%TEMP%\cs-compat`) is removed,
 and from the account's folder the scratch transcripts (`projects\…-cs-compat-work`, only that
-folder) and the files named after those sessions (`plans`, `session-env`, `file-history`). `queued` puts a
-small picture on the clipboard and puts its text back at the end; it refuses to start when the
+folder) and the files named after those sessions (`plans`, `session-env`, `file-history`). `queued` puts two
+small pictures on the clipboard in turn and puts its text back at the end; it refuses to start when the
 clipboard holds anything but plain text. What
 stays in the account is Claude Code's own bookkeeping: the scratch folder's entry in `.claude.json`,
 its lines in the prompt history, and a small file in `shell-snapshots` per session that used Bash

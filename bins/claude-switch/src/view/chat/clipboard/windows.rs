@@ -1,0 +1,602 @@
+//! A temporary Windows clipboard lease for Alt+V. Do not overwrite another application's copy.
+
+mod formats;
+
+use std::cell::RefCell;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{GetLastError, HWND};
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use windows_sys::w;
+
+use super::{
+    Backup, DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture,
+    RestorePoll, RestoreReport, ShowError, StartError, budget, dib, dib_size, png_dimensions, png_into_dib,
+    png_thumbnail, smaller_png, valid_dimensions,
+    worker::{Lane, Task},
+};
+use formats::{Entry, PreparedBlock};
+
+const BITMAP: u32 = 2;
+const DIB: u32 = 8;
+const DIB_V5: u32 = 17;
+const BUSY: &str = "The clipboard is busy. Try again in a moment.";
+const WRITE: &str = "Chat couldn’t put the picture on the clipboard.";
+const CHANGED: &str = "The clipboard changed while staging pictures. Check the terminal. Draft kept.";
+const MAX_BACKUP_BYTES: usize = 192 * 1024 * 1024;
+const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const RESTORE_LIMIT: Duration = Duration::from_secs(2);
+static STAGING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+}
+
+struct Permit;
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        STAGING.store(false, Ordering::Release);
+    }
+}
+
+struct Owner(HWND);
+
+impl Owner {
+    fn new() -> Result<Self, &'static str> {
+        // SAFETY: STATIC is a system class. Use a message-only window as the clipboard owner;
+        // OpenClipboard(NULL) cannot be followed by both EmptyClipboard and SetClipboardData.
+        let hwnd = unsafe {
+            CreateWindowExW(0, w!("STATIC"), w!(""), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null_mut())
+        };
+        if hwnd.is_null() { Err(WRITE) } else { Ok(Self(hwnd)) }
+    }
+
+    fn owns(&self, marker: u32) -> bool {
+        // SAFETY: These queries take no pointer and need no open clipboard. Check ownership
+        // again after the format lookup, or hold `Open` for the authoritative check before writing.
+        // Windows may materialize a requested synthesized format and bump the clipboard sequence
+        // without changing the owner or the private marker. Do not compare sequences.
+        unsafe {
+            is_ours(self.0, GetClipboardOwner(), || IsClipboardFormatAvailable(marker) != 0, || GetClipboardOwner())
+        }
+    }
+}
+
+fn is_ours<T: Copy + Eq>(ours: T, first: T, marker: impl FnOnce() -> bool, current: impl FnOnce() -> T) -> bool {
+    first == ours && marker() && current() == ours
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: Our window belongs to this thread and no formats use delayed rendering.
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Open;
+
+enum ReadError {
+    Unavailable,
+    TooLarge,
+    PngDimensions,
+    DraftFull,
+    AppFull,
+}
+
+impl Open {
+    fn new(owner: Option<&Owner>) -> Result<Self, &'static str> {
+        let hwnd = owner.map_or(null_mut(), |o| o.0);
+        // SAFETY: `hwnd` is either null for reading or our live, thread-local window.
+        if unsafe { OpenClipboard(hwnd) } == 0 { Err(BUSY) } else { Ok(Self) }
+    }
+
+    fn available(&self, id: u32) -> bool {
+        // SAFETY: No pointers; the caller holds the open clipboard.
+        id != 0 && unsafe { IsClipboardFormatAvailable(id) } != 0
+    }
+
+    fn read(&self, id: u32, room: usize) -> Result<Format, ReadError> {
+        // SAFETY: Only HGLOBAL formats reach this method. This guard keeps the clipboard open;
+        // the OS owns the handle, so lock it only long enough to copy its bounded contents.
+        unsafe {
+            let handle = GetClipboardData(id);
+            let size = if handle.is_null() { 0 } else { GlobalSize(handle) };
+            if size > MAX_PICTURE_BYTES {
+                return Err(ReadError::TooLarge);
+            }
+            if size > room {
+                return Err(ReadError::DraftFull);
+            }
+            if size == 0 {
+                return Err(ReadError::Unavailable);
+            }
+            let charge = budget::DRAFT_PICTURES.reserve(size).ok_or(ReadError::AppFull)?;
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                return Err(ReadError::Unavailable);
+            }
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).into();
+            GlobalUnlock(handle);
+            Ok(Format { id, bytes, charge: Some(charge) })
+        }
+    }
+
+    fn save(&self) -> Backup<Entry> {
+        let mut saved = Backup::new();
+        let mut left = MAX_BACKUP_BYTES;
+        let mut id = 0;
+        let mut bitmap = false;
+        loop {
+            // SAFETY: Enumeration and its error check are on the same thread with the clipboard open.
+            id = unsafe { EnumClipboardFormats(id) };
+            if id == 0 {
+                if unsafe { GetLastError() } != 0 {
+                    saved.incomplete = true;
+                }
+                break;
+            }
+            if id == BITMAP {
+                // Windows also exposes this non-HGLOBAL format as a DIB. Restoring that DIB
+                // lets Windows synthesize the bitmap handle again.
+                bitmap = true;
+                continue;
+            }
+            if saved.entries.len() == 64 {
+                saved.incomplete = true;
+                break;
+            }
+            // SAFETY: The clipboard is open and the handle is borrowed until it closes.
+            saved.keep(Entry::duplicate(id, unsafe { GetClipboardData(id) }, left).map(|(entry, size)| {
+                left -= size;
+                entry
+            }));
+        }
+        if bitmap && !saved.entries.iter().any(|f| matches!(f.id, DIB | DIB_V5)) {
+            let copy = if saved.entries.len() < 64 {
+                Entry::duplicate(DIB, unsafe { GetClipboardData(DIB) }, left).map(|(entry, _)| entry)
+            } else {
+                None
+            };
+            saved.keep(copy);
+        }
+        saved
+    }
+
+    fn empty(&self) -> bool {
+        // SAFETY: The clipboard is open on this thread with our live owner window.
+        unsafe { EmptyClipboard() != 0 }
+    }
+
+    fn publish(&self, entries: &mut [Entry]) -> bool {
+        // Try every format even if one fails, so formats that can be put back are not lost.
+        entries.iter_mut().fold(true, |all, entry| entry.publish() & all)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: Guard for a successful OpenClipboard on this thread.
+        unsafe { CloseClipboard() };
+    }
+}
+
+pub(in crate::view::chat) fn picture(
+    room: usize,
+    wake: Option<crate::view::Wake>,
+) -> Result<Option<LoadingPicture>, &'static str> {
+    if STAGING.load(Ordering::Acquire) {
+        return Err(BUSY);
+    }
+    // SAFETY: The registered name is static and NUL terminated.
+    let png_id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    let open = Open::new(None)?;
+    let selected =
+        preferred_picture(png_id, open.available(BITMAP), |id| open.available(id).then(|| open.read(id, room)))?;
+    drop(open);
+    let Some(format) = selected else { return Ok(None) };
+    Ok(Some(start_preview(format, png_id, wake)?))
+}
+
+fn start_preview(
+    mut format: Format,
+    png_id: u32,
+    wake: Option<crate::view::Wake>,
+) -> Result<LoadingPicture, &'static str> {
+    let bytes = format.bytes.len();
+    let task = Task::start(Lane::Preview, wake, move || {
+        let thumbnail = if format.id == png_id {
+            Some(png_thumbnail(&format.bytes).ok_or("Chat couldn’t decode the clipboard PNG.")?)
+        } else if let Some(dib) = dib(&format.bytes) {
+            let thumbnail = dib.thumbnail();
+            if png_id != 0
+                && let Some(bytes) = smaller_png(&dib, format.bytes.len())
+            {
+                format.id = png_id;
+                format.bytes = bytes.into_boxed_slice();
+                if let Some(charge) = &mut format.charge {
+                    charge.shrink(format.bytes.len());
+                }
+            }
+            thumbnail
+        } else {
+            None
+        };
+        Ok(Picture { format: std::sync::Arc::new(format), thumbnail })
+    })?;
+    Ok(LoadingPicture { bytes, task })
+}
+
+fn preferred_picture(
+    png_id: u32,
+    mut has_picture: bool,
+    mut read: impl FnMut(u32) -> Option<Result<Format, ReadError>>,
+) -> Result<Option<Format>, &'static str> {
+    let mut too_large = false;
+    let mut too_wide = false;
+    let mut draft_full = false;
+    let mut app_full = false;
+    for id in [png_id, DIB_V5, DIB].into_iter().filter(|id| *id != 0) {
+        let Some(read) = read(id) else { continue };
+        has_picture = true;
+        let read = read.and_then(|format| {
+            if id == png_id {
+                let (w, h) = png_dimensions(&format.bytes).ok_or(ReadError::Unavailable)?;
+                if w.max(h) > MAX_DIM {
+                    return Err(ReadError::PngDimensions);
+                }
+                if !valid_dimensions(w, h) {
+                    return Err(if w == 0 || h == 0 { ReadError::Unavailable } else { ReadError::TooLarge });
+                }
+            }
+            Ok(format)
+        });
+        match read {
+            Ok(format) => return Ok(Some(format)),
+            Err(ReadError::TooLarge) => too_large = true,
+            Err(ReadError::PngDimensions) => too_wide = true,
+            Err(ReadError::DraftFull) => draft_full = true,
+            Err(ReadError::AppFull) => app_full = true,
+            Err(ReadError::Unavailable) => {}
+        }
+    }
+    if app_full {
+        Err(budget::APP_SIZE)
+    } else if draft_full {
+        Err(DRAFT_SIZE)
+    } else if too_large {
+        Err(PICTURE_SIZE)
+    } else if too_wide {
+        Err(PNG_DIMENSIONS)
+    } else if has_picture {
+        Err("Chat couldn’t read the clipboard picture.")
+    } else {
+        Ok(None)
+    }
+}
+
+pub(in crate::view::chat) struct PreparedPicture {
+    formats: Vec<(u32, PreparedBlock)>,
+    bytes: usize,
+}
+
+impl PreparedPicture {
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub fn sample() -> Self {
+        Self { formats: Vec::new(), bytes: 0 }
+    }
+}
+
+pub(in crate::view::chat) fn prepare(
+    picture: &Picture,
+    wake: Option<crate::view::Wake>,
+) -> Result<Task<PreparedPicture>, &'static str> {
+    let source = picture.format.clone();
+    Task::start(Lane::Handoff, wake, move || {
+        let mut formats = Vec::new();
+        let mut bytes = source.bytes.len();
+        if !matches!(source.id, DIB | DIB_V5) {
+            let size = dib_size(&source.bytes).ok_or(WRITE)?;
+            let block = PreparedBlock::fill(DIB_V5, size, |out| png_into_dib(&source.bytes, out)).ok_or(WRITE)?;
+            formats.push((DIB_V5, block));
+            bytes += size;
+        }
+        formats.push((source.id, PreparedBlock::copy(source.id, &source.bytes).ok_or(WRITE)?));
+        Ok(PreparedPicture { formats, bytes })
+    })
+}
+
+struct Session {
+    _permit: Permit,
+    owner: Owner,
+    marker: u32,
+    excluded: u32,
+    report: RestoreReport,
+    wake: Option<crate::view::Wake>,
+}
+
+pub(in crate::view::chat) struct Lease {
+    session: Option<Session>,
+    saved: Option<Vec<Entry>>,
+    failed: bool,
+}
+
+impl Lease {
+    pub fn start(report: RestoreReport, wake: Option<crate::view::Wake>) -> Result<Self, StartError> {
+        if STAGING.swap(true, Ordering::AcqRel) {
+            return Err(StartError::Busy);
+        }
+        let _permit = Permit;
+        let owner = Owner::new().map_err(StartError::Other)?;
+        // SAFETY: Registered names are static and NUL terminated. The second format opts
+        // temporary pictures out of Windows clipboard history and sync.
+        let marker = unsafe { RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.1")) };
+        let excluded = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+        if marker == 0 || excluded == 0 {
+            return Err(StartError::Other(WRITE));
+        }
+        let session = Session { _permit, owner, marker, excluded, report, wake };
+        Ok(Self { session: Some(session), saved: None, failed: false })
+    }
+
+    pub fn show(&mut self, picture: PreparedPicture, allow_loss: bool) -> Result<(), ShowError> {
+        let session = self.session.as_ref().unwrap();
+        let write_failed = ShowError::Other(WRITE);
+        // The worker already prepared the large global blocks. Only the two tiny tags need
+        // allocation here. Back up the clipboard under the same lock used for the replacement.
+        let mut marker = Entry::bytes(session.marker, &[1]).ok_or(write_failed)?;
+        let mut entries = vec![Entry::bytes(session.excluded, &[0; 4]).ok_or(write_failed)?];
+        entries.extend(picture.formats.into_iter().map(|(id, block)| block.into_entry(id)));
+        let open = Open::new(Some(&session.owner)).map_err(ShowError::Other)?;
+        if self.saved.is_some() {
+            if !session.owner.owns(session.marker) {
+                return Err(ShowError::Other(CHANGED));
+            }
+        } else {
+            // A second Switch window must not take our staged image as its backup.
+            if open.available(session.marker) && !unsafe { GetClipboardOwner() }.is_null() {
+                return Err(ShowError::Other(BUSY));
+            }
+            self.saved = Some(open.save().for_send(allow_loss)?);
+        }
+        if !open.empty() {
+            return Err(write_failed);
+        }
+        if !marker.publish() {
+            // Cannot prove ownership later without the marker. Restore immediately while still
+            // holding the very same open clipboard; nothing could have replaced it meanwhile.
+            let mut saved = self.saved.take().unwrap();
+            if !open.publish(&mut saved) {
+                self.failed = true;
+            }
+            return Err(write_failed);
+        }
+        open.publish(&mut entries).then_some(()).ok_or(write_failed)
+    }
+
+    pub fn unchanged(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.owner.owns(session.marker))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.saved.is_none() && !self.failed {
+            return;
+        }
+        let saved = self.saved.take().unwrap_or_default();
+        let session = self.session.take().unwrap();
+        let failed = self.failed;
+        let wake = session.wake.clone();
+        // The permit makes this slot exclusive. Move the HWND itself, not its number, so the
+        // owner stays alive until the final attempt. Every clipboard call stays on the UI thread.
+        schedule_restore(&PENDING, Pending { session, saved, retry: Retry::default(), failed }, wake.as_deref());
+    }
+}
+
+fn schedule_restore<T>(
+    slot: &'static std::thread::LocalKey<RefCell<Option<T>>>,
+    work: T,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+) {
+    slot.with_borrow_mut(|pending| {
+        debug_assert!(pending.is_none());
+        *pending = Some(work);
+    });
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+struct Pending {
+    session: Session,
+    saved: Vec<Entry>,
+    retry: Retry,
+    failed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Retry {
+    next: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+enum Attempt {
+    Kept, // Restored, or somebody else copied something and it stays.
+    Busy,
+    Failed,
+}
+
+impl Retry {
+    fn poll(&mut self, now: Instant, attempt: impl FnOnce() -> Attempt) -> RestorePoll {
+        if let Some(next) = self.next.filter(|next| now < *next) {
+            return RestorePoll::Wait(next);
+        }
+        let deadline = *self.deadline.get_or_insert(now + RESTORE_LIMIT);
+        let poll = match attempt() {
+            Attempt::Kept => RestorePoll::Done { failed: false },
+            Attempt::Failed => RestorePoll::Done { failed: true },
+            Attempt::Busy if now < deadline => RestorePoll::Wait((now + RETRY_INTERVAL).min(deadline)),
+            Attempt::Busy => RestorePoll::Done { failed: true },
+        };
+        if let RestorePoll::Wait(at) = poll {
+            self.next = Some(at);
+        }
+        poll
+    }
+}
+
+impl Pending {
+    fn restore(&mut self) -> Attempt {
+        if self.failed {
+            return Attempt::Failed;
+        }
+        let Session { owner, marker, .. } = &self.session;
+        if !owner.owns(*marker) {
+            return Attempt::Kept;
+        }
+        let Ok(open) = Open::new(Some(owner)) else { return Attempt::Busy };
+        // Recheck under OpenClipboard, so we do not override a copy that raced the open.
+        if !owner.owns(*marker) {
+            return Attempt::Kept;
+        }
+        if open.empty() && open.publish(&mut self.saved) { Attempt::Kept } else { Attempt::Failed }
+    }
+}
+
+pub(in crate::view::chat) fn restore_tick(now: Instant) -> (RestorePoll, Option<RestoreReport>) {
+    PENDING.with_borrow_mut(|slot| {
+        let Some(pending) = slot else { return (RestorePoll::Idle, None) };
+        let mut retry = pending.retry;
+        let result = retry.poll(now, || pending.restore());
+        pending.retry = retry;
+        let report = if let RestorePoll::Done { failed } = result {
+            let pending = slot.take().unwrap();
+            failed.then(|| {
+                pending.session.report.set_failed(true);
+                pending.session.report
+            })
+        } else {
+            None
+        };
+        (result, report)
+    })
+}
+
+pub(in crate::view::chat) fn shutdown() -> bool {
+    drain(|| restore_tick(Instant::now()).0, |at| std::thread::sleep(at.saturating_duration_since(Instant::now())))
+}
+
+fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -> bool {
+    loop {
+        match tick() {
+            RestorePoll::Idle => return true,
+            RestorePoll::Wait(at) => wait(at),
+            RestorePoll::Done { failed } => return !failed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_snapshot_stops_at_the_first_supported_flavour() {
+        let png = 0xc000;
+        let mut header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        header.extend_from_slice(&[0, 0, 0x1e, 0, 0, 0, 8, 0x70]); // 7680 × 2160
+        let mut reads = Vec::new();
+        let result = preferred_picture(png, true, |id| {
+            reads.push(id);
+            Some(Ok(Format { id, bytes: header.clone().into(), charge: None }))
+        });
+        assert_eq!(result.unwrap().unwrap().id, png);
+        assert_eq!(reads, [png]);
+
+        reads.clear();
+        let result = preferred_picture(png, true, |id| {
+            reads.push(id);
+            Some(if id == png {
+                Err(ReadError::TooLarge)
+            } else {
+                Ok(Format { id, bytes: Box::new([1]), charge: None })
+            })
+        });
+        assert_eq!(result.unwrap().unwrap().id, DIB_V5);
+        assert_eq!(reads, [png, DIB_V5]);
+        assert_eq!(preferred_picture(png, true, |_| Some(Err(ReadError::TooLarge))), Err(PICTURE_SIZE));
+        assert_eq!(preferred_picture(png, true, |_| Some(Err(ReadError::DraftFull))), Err(DRAFT_SIZE));
+        assert_eq!(preferred_picture(png, true, |_| Some(Err(ReadError::AppFull))), Err(budget::APP_SIZE));
+    }
+
+    #[test]
+    fn synthesized_formats_do_not_matter_but_outside_copies_win() {
+        // A renderer can change the sequence while the same owner and marker remain.
+        let seq = std::cell::Cell::new(8);
+        let own_marker = || {
+            seq.set(9);
+            true
+        };
+        assert!(is_ours(1, 1, own_marker, || 1));
+        assert_eq!(seq.get(), 9);
+        assert!(!is_ours(1, 1, || false, || 1));
+        assert!(!is_ours(1, 2, || true, || 2));
+        assert!(!is_ours(1, 1, || true, || 2), "outside copy during the probe");
+    }
+
+    #[test]
+    fn restoring_retries_only_busy_and_expires_even_during_shutdown() {
+        let now = Instant::now();
+        assert_eq!(Retry::default().poll(now, || Attempt::Failed), RestorePoll::Done { failed: true });
+        assert_eq!(Retry::default().poll(now, || Attempt::Kept), RestorePoll::Done { failed: false });
+
+        let mut retry = Retry::default();
+        assert_eq!(retry.poll(now, || Attempt::Busy), RestorePoll::Wait(now + RETRY_INTERVAL));
+        assert_eq!(retry.poll(now, || panic!("too early")), RestorePoll::Wait(now + RETRY_INTERVAL));
+        assert_eq!(retry.poll(now + RESTORE_LIMIT, || Attempt::Busy), RestorePoll::Done { failed: true });
+
+        // A first wake long after scheduling still gets the entire retry window.
+        let mut retry = Retry::default();
+        let late = now + Duration::from_secs(30);
+        let clock = std::cell::Cell::new(late);
+        let attempts = std::cell::Cell::new(0);
+        let kept = drain(
+            || {
+                retry.poll(clock.get(), || {
+                    attempts.set(attempts.get() + 1);
+                    Attempt::Busy
+                })
+            },
+            |at| clock.set(at),
+        );
+        assert!(!kept);
+        assert_eq!(clock.get(), late + RESTORE_LIMIT);
+        assert_eq!(attempts.get(), 41);
+    }
+
+    #[test]
+    fn parking_a_restore_posts_a_wake_without_a_tab_or_a_clipboard() {
+        thread_local! {
+            static MOCK: RefCell<Option<u32>> = const { RefCell::new(None) };
+        }
+        let woke = AtomicBool::new(false);
+        schedule_restore(
+            &MOCK,
+            12,
+            Some(&|| {
+                assert_eq!(MOCK.with_borrow(|work| *work), Some(12));
+                woke.store(true, Ordering::Relaxed);
+            }),
+        );
+        assert!(woke.load(Ordering::Relaxed));
+        assert_eq!(MOCK.with_borrow_mut(Option::take), Some(12));
+    }
+}

@@ -8,7 +8,8 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::QUIET;
 use crate::view::chat::question::screens::recorded::{
-    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
+    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, ASK_SINGLE, FORM_FOUR_SCREEN, FORM_MULTI,
+    FORM_MULTI_NEXT, FORM_MULTI_TYPE, FORM_MULTI_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
 };
 use crate::view::chat::question::screens::recorded::{
     PLAIN_EMPTIED, PLAIN_IDLE, PLAIN_INTERRUPTED, PLAIN_NAMED, PLAIN_QUESTION, PLAIN_RESTORED, PLAIN_TRUST,
@@ -253,6 +254,140 @@ fn text_on_the_cli_input_is_never_an_idle_prompt_and_a_draft_waits_until_it_is_g
     assert!(f.chat().queue.is_none());
 }
 
+#[test]
+fn a_picture_recheck_holds_for_a_redraw_or_typed_text_and_reuses_the_prepared_block() {
+    for (intent, screen, expected) in [
+        (Intent::Draft, PLAIN_IDLE, CHECK),
+        (Intent::Draft, PLAIN_TYPED, INPUT_HAS_TEXT),
+        (Intent::Now, PLAIN_TYPED, NOT_EMPTY),
+    ] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        assert_eq!(f.pass(QUIET), (Gate::Ready, None));
+        f.chat().editor.set("caption".into());
+        f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+        let (ready, task) = clipboard::worker::Task::controlled();
+        // If the queued send starts decoding again instead of reusing its result, it won't
+        // send Alt+V on the tick that releases the queue.
+        let (_unused, extra) = clipboard::worker::Task::controlled();
+        f.chat().handoff_tasks.extend([task, extra]);
+        let now = f.now;
+        AppState::send_with_intent(f.tab(), now, intent, false, None);
+        assert!(f.chat().image_wait.is_some() && f.writes().is_empty());
+
+        f.show(screen);
+        assert_eq!(blocked(f.tab(), now, intent), Some(expected));
+        assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+        assert!(AppState::advance_submission(f.tab(), now, true));
+        let chat = f.chat();
+        let queue = chat.queue.as_ref().unwrap();
+        assert!(queue.prepared.is_some());
+        assert_eq!(queue.sends_now(), intent == Intent::Now);
+        assert!(chat.image_wait.is_none() && chat.error.is_none() && chat.writes.is_empty());
+        assert_eq!(chat.editor.text, "caption");
+        assert_eq!(chat.chips.len(), 1);
+        assert!(!AppState::advance_submission(f.tab(), now, true));
+
+        f.show(PLAIN_IDLE);
+        f.pass(QUIET);
+        assert_eq!(f.writes(), [b"\x1bv"]);
+        assert!(f.chat().queue.is_none());
+        assert_eq!(f.chat().handoff_tasks.len(), 1);
+    }
+}
+
+#[test]
+fn a_picture_recheck_still_refuses_when_bracketed_paste_is_disabled() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    let (ready, task) = clipboard::worker::Task::controlled();
+    f.chat().handoff_tasks.push_back(task);
+    f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+    f.send("caption");
+    assert!(f.chat().image_wait.is_some());
+
+    let now = f.now;
+    f.tab().term.feed(b"\x1b[?2004l");
+    assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    let chat = f.chat();
+    assert_eq!(chat.error, Some(NO_PASTE));
+    assert!(chat.queue.is_none() && chat.image_wait.is_none() && chat.writes.is_empty());
+    assert_eq!(chat.chips.len(), 1);
+}
+
+#[test]
+fn a_busy_clipboard_permit_holds_picture_sends_with_or_without_a_prepared_block() {
+    for prepared in [false, true] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(QUIET);
+        f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+        f.chat().picture_lease_busy = !prepared;
+        if prepared {
+            let (ready, task) = clipboard::worker::Task::controlled();
+            f.chat().handoff_tasks.push_back(task);
+            f.send("caption");
+            f.show(PLAIN_IDLE);
+            assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+            let now = f.now;
+            assert!(AppState::advance_submission(f.tab(), now, true));
+            f.chat().picture_lease_busy = true;
+        } else {
+            f.send("caption");
+        }
+
+        let (_unused, extra) = clipboard::worker::Task::controlled();
+        if prepared {
+            f.chat().handoff_tasks.push_back(extra);
+        }
+        for _ in 0..2 {
+            f.pass(QUIET);
+            let chat = f.chat();
+            assert_eq!(chat.queue.as_ref().unwrap().prepared.is_some(), prepared);
+            assert!(chat.image_wait.is_none() && chat.error.is_none() && chat.writes.is_empty());
+            assert_eq!(chat.editor.text, "caption");
+        }
+
+        f.chat().picture_lease_busy = false;
+        f.pass(QUIET);
+        assert_eq!(f.writes(), [b"\x1bv"]);
+        assert!(f.chat().queue.is_none());
+        assert_eq!(f.chat().handoff_tasks.len(), usize::from(prepared));
+    }
+}
+
+#[test]
+fn a_requeued_picture_override_uses_the_override_gate_not_the_draft_gate() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    f.chat().editor.set("caption".into());
+    f.chat().chips.push(Chip::Clipboard(clipboard::Picture::sample(42)));
+    let (ready, task) = clipboard::worker::Task::controlled();
+    f.chat().handoff_tasks.push_back(task);
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.chat().image_wait.is_some() && f.writes().is_empty());
+
+    f.tab().term = Term::empty((100, 40));
+    f.tab().term.feed(b"\x1b[?2004h");
+    assert_eq!(blocked(f.tab(), now, Intent::Override), None);
+    assert!(!clean_prompt(&f.tab().term.screen));
+    assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    assert_eq!(f.chat().queue.as_ref().unwrap().intent, Intent::Override);
+    assert!(f.writes().is_empty());
+
+    f.show(PLAIN_IDLE);
+    assert_eq!(blocked(f.tab(), now, Intent::Draft), Some(CHECK));
+    assert_eq!(blocked(f.tab(), now, Intent::Override), None);
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    assert_eq!(f.writes(), [b"\x1bv"]);
+    assert!(f.chat().queue.is_none());
+}
+
 /// What `PLAIN_WORKING_TYPED` shows on the input while a turn runs.
 pub(in crate::view::chat) const TYPED_WHILE_BUSY: &str = "hello while busy";
 
@@ -429,14 +564,14 @@ fn a_question_the_transcript_does_not_hold_yet_shows_as_a_card_and_as_waiting() 
     // only once it is answered).
     f.turn();
     f.show(PLAIN_QUESTION);
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     let chat = f.chat();
     assert!(chat.question.menu.is_some() && chat.drawer == Drawer::Closed);
     assert_eq!(chat.menu_waiting(), Some("Waiting for your answer"));
     // A send says to answer first; nothing is typed into the question.
     f.send("later");
     assert!(f.writes().is_empty() && f.chat().queue.is_none());
-    assert_eq!(f.chat().error, Some(Reason::Menu.label()));
+    assert_eq!(f.chat().error, Some(Reason::Question.label()));
     // A click on the second choice moves the highlight there first.
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(1)));
@@ -783,7 +918,7 @@ fn a_typed_answer_goes_on_the_type_something_row_and_enter_only_once_it_reads_ex
     let mut f = Live::new();
     f.turn();
     f.show(ASK_OTHER_FIRST);
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     // The highlight first: three rows down, and no text before the screen shows it there.
     f.answer("my own answer");
     assert_eq!(f.writes(), [downs(3)]);
@@ -864,6 +999,73 @@ fn a_forms_typed_answer_ticks_its_box_and_is_left_for_next_or_submit() {
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(4)));
     assert_eq!(f.writes(), [downs(1)]);
+}
+
+#[test]
+fn a_single_question_can_be_cancelled_from_the_card_with_a_wrapped_footer() {
+    let body = ASK_SINGLE.lines().skip_while(|row| !row.starts_with("────")).collect::<Vec<_>>().join("\n");
+    let body = body.replace(&"─".repeat(100), &"─".repeat(42)).replace(" · Esc to cancel", " ·\nEsc to cancel");
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&format!("cursor 0 0\n@size 42 40\n{body}"));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    let now = f.now;
+    assert!(question::press(f.tab(), now, Hit::Escape));
+    assert_eq!(f.writes(), [b"\x1b".to_vec()]);
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    assert_eq!(f.chat().question.probe().1, None);
+}
+
+#[test]
+fn a_form_still_reads_and_verifies_a_typed_answer_with_wrapped_footers() {
+    let narrow = |fixture: &str, width| {
+        let body = fixture.lines().skip_while(|row| !row.starts_with("────")).collect::<Vec<_>>().join("\n");
+        let body = body.replace(&"─".repeat(100), &"─".repeat(width)).replace(" · Esc to cancel", " ·\nEsc to cancel");
+        format!("cursor 0 0\n@size {width} 40\n{body}")
+    };
+
+    let mut f = Live::new();
+    f.turn();
+    let page = narrow(FORM_MULTI, 56);
+    f.draw(&page);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    assert!(f.chat().question.menu.is_some());
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&narrow(FORM_MULTI_TYPE, 80));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    f.answer("Kiwi");
+    assert_eq!(f.writes(), [b"Kiwi".to_vec()]);
+    f.draw(&narrow(FORM_MULTI_TYPED, 80));
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty() && !f.chat().question.probe().0);
+    assert_eq!(f.chat().question.probe().1, None);
+    let now = f.now;
+    assert!(question::press(f.tab(), now, Hit::Option(4)));
+    assert_eq!(f.writes(), [downs(1)]);
+    // A hard wrap can split the hint itself instead of folding at the dot separator.
+    f.draw(&narrow(FORM_MULTI_NEXT, 80).replace(" ·\nEsc to cancel", " · Esc t\no cancel"));
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn an_unreadable_question_shows_the_terminal_card_with_its_excerpt_above() {
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&FORM_FOUR_SCREEN.replace("4. Chat about this", "4. Unknown action"));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::QuestionTerminal)));
+    let chat = f.chat();
+    assert_eq!(chat.drawer, Drawer::Closed);
+    assert!(chat.question.menu.is_none());
+    assert!(chat.screen_context.text().is_some_and(|text| text.starts_with("The meters currently read")));
+    let source = chat.terminal_card.source();
+    assert!(source.contains("Unknown action") && !source.contains("The meters currently read"));
+    f.send("later");
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(Reason::QuestionTerminal.label()));
 }
 
 /// The CLI's input at rest holding `text` (or nothing), as the screen shows it.
@@ -1309,7 +1511,7 @@ fn a_review_step_over_blank_rows_and_a_named_rule_shows_as_a_card() {
     f.turn();
     f.draw(&review);
     // The transcript holds no call while the question waits: a card for the screen's menu.
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     let shown = f.chat().question.menu.clone().expect("a card");
     assert!(format!("{shown:?}").contains(r#"["Submit answers", "Cancel"]"#), "{shown:?}");
     assert_eq!(f.chat().drawer, Drawer::Closed, "no terminal needed");

@@ -31,6 +31,9 @@ impl App for AppState {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(event, Event::Wake(_)) {
+            self.chat_clipboard_tick(cx);
+        }
         if matches!(event, Event::Key(_) | Event::Text(_)) {
             self.compact.jobs.typed = Some(cx.now());
         }
@@ -315,6 +318,10 @@ impl App for AppState {
                 }
             }
             Msg::SessionView => self.session_ready(cx),
+            Msg::ChatClipboard => {
+                self.chat_clipboard_tick(cx);
+                self.chat_input_tick(cx);
+            }
             Msg::ThemeFile(result) => {
                 self.theme_file(result);
                 cx.request_redraw_all();
@@ -445,6 +452,16 @@ impl AppState {
             self.error(
                 "Could not save terminal tabs",
                 format!("{error} Close again to leave the saved snapshot unchanged."),
+            );
+            cx.request_redraw_all();
+            return;
+        }
+        if !self.finish_chat_clipboard() {
+            self.quit = false;
+            self.error(
+                "Chat could not put your clipboard back",
+                "Close again to exit. The clipboard may still contain a staged picture or only part of its earlier contents."
+                    .into(),
             );
             cx.request_redraw_all();
             return;

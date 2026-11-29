@@ -35,6 +35,7 @@ pub struct InPlace {
     pub name: String,
     pub prompt: String,
     pub saved: PathBuf,
+    pub file_prompt: bool,
     pub cwd: PathBuf,
     /// The transcript's length when the handover was made: a prompt recorded at or past it means
     /// the user sent something since, and the handover no longer covers the session.
@@ -107,7 +108,7 @@ impl AppState {
         // (`recorder compat`'s `long-paste` checks that Claude Code shows such a paste within the
         // gate's echo wait); a longer one would be slow to show, so that the wait could end after
         // `/clear` already ran: the new session reads it from its file instead (in manual mode
-        // Claude Code asks first, as the file is outside the project folder; Chat's card answers).
+        // Claude Code may ask first; the Chat gate can approve exactly that Read once).
         let prompt = crate::compact_open::first_prompt(text, &saved)?;
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
@@ -122,6 +123,7 @@ impl AppState {
             name,
             prompt,
             saved,
+            file_prompt: crate::compact_open::uses_file(text),
             cwd: session.cwd.clone(),
             basis,
             stage: Stage::Clear,
@@ -166,8 +168,8 @@ impl AppState {
         // Claude Code's own name follows (item 39): `/rename` at the next idle prompt, through the
         // Chat view's slash gate, once the first message has gone.
         if let Some(t) = self.tabs.get_mut(tab) {
-            let by = Instant::now() + crate::view::chat::RENAME_PROMPT_WAIT;
-            t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, job.name.clone(), by));
+            t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, job.name.clone()));
+            t.cli_rename_status = Some("Waiting for the handover's first turn.");
         }
         self.rebuild_view();
         self.toast("Handed over: this tab continues from the summary.".into(), Instant::now());
@@ -205,6 +207,7 @@ mod tests {
             name: "A · continued".into(),
             prompt: "## Goal".into(),
             saved: PathBuf::from("h.md"),
+            file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
             stage: Stage::Clear,
@@ -270,6 +273,7 @@ mod tests {
             name: "Old · continued".into(),
             prompt: "## Goal".into(),
             saved: PathBuf::from("h.md"),
+            file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
             stage: Stage::Sending,

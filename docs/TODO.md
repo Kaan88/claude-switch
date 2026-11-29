@@ -124,88 +124,53 @@ as the second account, Windows Terminal, the desktop hand-over.
 - Insert and Shift+Insert cannot be typed (`keys::key_name` has no Insert); input-method composition
   does not work (the toolkit's host turns it off on Windows); F13 and above; Ctrl+Alt+letter on
   AltGr layouts.
-- **Compact chip: run the plugin's skill, not Switch's handover** (owner, 2026-11-28). The chip
-  in Chat starts Switch's own handover, which makes no sense from inside the chat it would replace,
-  and cannot delete that session while its tab is open. The chip should send
-  `/switch-handover:switch-compact` into Claude Code instead, as typed; the Settings choice
-  "Compact chip runs" (`dialogs/settings/chat_page.rs`) and `Control::Handover` change with it.
-- **One Copy for a message, and it gives Markdown** (owner, 2026-11-28). The message's Copy button
-  and the right-click "Copy message" copy the text as Chat draws it (`view/ui/input.rs`,
-  `Action::CopyMessage`, `preview::copyable(body.text())`), so headings, lists, links and code fences
-  are lost; the menu has "Copy as Markdown" (`view/ui/select.rs`, `COPY_MARKDOWN`, `b.raw()`) beside
-  it. Keep one: the button and the menu's Copy message give the Markdown source, and "Copy as
-  Markdown" goes. A selection's Copy may stay plain text.
-- **Shift+Enter continues a list in Chat's input** (owner, 2026-11-28). After a line `1. yes`,
-  Shift+Enter gives an empty line; the Claude desktop app starts `2. ` there. Do the same for a
-  numbered line (next number) and a `- ` or `* ` bullet; Shift+Enter on an empty item ends the list
-  (removes the marker). Mind the send rule for messages starting with `1. ` (0.1.7).
-- **Chat leaves out messages from other sessions and what Claude answers to them** (owner,
-  2026-11-28, screenshot). The terminal showed `Message from @toolkit-continued: …`, then Claude's
-  answer ("The toolkit session reports that TK-1 is merged…") while the next turn ran; Chat ended at
-  the answer before ("Two runs to go…"). By design such a message is not shown (DESIGN.md, the
-  transcript table's Prompt row: a `queued_command` from a task notification or another session),
-  but the answer must be, and the message should be too, as a small line of its own (who sent it,
-  folded text), not a bubble of the user's; the same for Monitor events and task notifications that
-  start a turn. Check first whether the answer was missing only while its turn ran (written to the
-  transcript late) or is dropped because its turn did not start with a human prompt.
-- **Automatic handover ignores a per-model compaction window** (owner, 2026-11-29). With the
-  handover on and "When the context reaches" at Claude Code's point, an Opus 5.5 tab at 528k was not
-  handed over although `settings.json` has `modelSettings.claude-opus-5-5.autoCompactWindow: 400000`:
-  `auto_handover::account_limits` reads only the top-level `autoCompactWindow` and the env var, so the
-  window fell back to the model's 1M and the point to ~950k, while the tab ran with
-  `DISABLE_AUTO_COMPACT=1` and never compacted. Read `modelSettings.<model>.autoCompactWindow` for the
-  sample's model (strip `[1m]`; check how Claude Code matches the key and its order: env var, per
-  model, top level) and update DESIGN.md, "Automatic handover instead of compaction". Meanwhile the
-  owner uses a set 40 %.
-- **Chat takes only one pasted picture** (owner, 2026-11-29, "still"). Pasting a second picture
-  into Chat's input either does nothing or replaces the first thumbnail. Each paste should add its
-  own `[Image #n]` (Alt+V into Claude Code, one at a time, waiting for each marker) and its own
-  thumbnail, each removable. Start from `view/chat/clipboard.rs` (`Picture`), `Chat::image_wait`
-  (`view/chat.rs`) and how the draft holds its pictures; record a two-picture paste with
-  `recorder compat` to see the markers Claude Code gives.
-- **"When the context reaches" offers 40 %** (owner, 2026-11-29). The menu has 50-90 % only; 40 %
-  (400k of a 1M window) is reachable only by editing `config.json` with Switch closed. Add 40 % to the
-  menu (the kept range is already 40-95).
-- **A handover continued in the same tab stops at a permission question** (owner, 2026-11-29,
-  blocking for the automatic handover). With "Continue in: this tab", a handover too long for one
-  message is sent as "Read the handover file at …" after `/clear`, and Claude Code asks before
-  reading it (the file is outside the project). A new tab gets `--allowedTools=Read(//c/…/file.md)`
-  (`compact_open::read_rule`), but a session continued in place keeps the process it had, started
-  without that rule (`handover_in_place.rs`); and Chat showed no card for it ("Answer the permission
-  question in the terminal", Mode —), so an unattended handover waits for the owner. Options: answer
-  Yes from Switch when the question is exactly Read of the file it just saved (from the screen, as
-  Chat's cards are read); or send the text itself in place (the reason it is not: a long paste may
-  show late after `/clear`); or start every Claude tab with the handover folder allowed for Read.
-- **The `/rename` after a handover sometimes never goes; it must always** (owner, 2026-11-29). After
-  `switch-compact` the new session's name sometimes just waits. Read from `view/chat/rename.rs`
-  (`send_cli_rename`), the ways it can wait without end, to be confirmed with a recording: it runs
-  only for the shown tab (`tabs.shown_mut()`), so an automatic handover in a tab not in view waits
-  until the tab is shown; only while Chat is on (`chat.enabled`), so a tab in the terminal view waits;
-  not while any Chat notice is up (`chat.error.is_some()`), e.g. "Answer the permission question in
-  the terminal" from the handover's own Read (item above) or one left over; and only at an idle,
-  empty input, so a long first turn (agents, tools, a draft typed meanwhile) puts it off with no
-  sign of it. Make it hold: run it for any tab, in either view; not blocked by an unrelated notice;
-  say on the tab that the name is waiting and why; and look for a way that needs no idle prompt (a
-  `--name`-style launch argument where a new process is started, or Claude Code's own record if it
-  can be set without editing the transcript).
-  Seen with 0.1.7 (screen report `screen-1795900378252`, 2026-11-29 00:12, tab "toolkit · continued",
-  auto mode, 4 shells running): `/rename toolkit` stood typed on Claude Code's input, not entered, for
-  23 s and more, and Chat stopped with "The CLI input line already contains text or an attachment";
-  so the line can also be typed and then left there: neither entered nor taken back and typed again
-  (`submission::follow_owned`), and the gate then refuses everything else in the tab.
+- **One Copy for a message, and it gives Markdown** — done. Selection Copy stays plain text.
+- **Shift+Enter continues a list in Chat's input** — done. Fenced code and year-like numbers are left alone.
+- **Done: Chat shows incoming session messages, Monitor events and task notifications** as
+  expandable lines, including messages from idle agents and one report per hand-back. Long
+  reports mark cuts. A visible turn-starting delivery can reveal a rewind without counting as
+  a prompt, but cannot hide a typed message with no linked child. Peer lines leave out artifact
+  boilerplate.
+  Checked against Claude Code 2.1.330 and 2.1.332 shapes and with synthetic replay; not tried live.
+- **Chat takes only one pasted picture** — done, including clipboard preservation, background picture
+  preparation, and draft memory limits. Queued sends keep their send mode through redraws and while
+  the clipboard permit is busy; a failed worker reports errors for dropped jobs. Live verification
+  still to run: paste and remove large screenshots, close a tab during handoff, check restoration
+  after copying from Office, and record the two-picture `queued` script against Claude Code.
 - **While a question waits, Chat shows neither the text before it nor the question** (owner,
   2026-11-29, screenshot; transcript `mdplay-fresh/d5025c07…`, lines 1337-1341). Claude Code 2.1.332
   wrote the turn's text (a review's findings) and its `AskUserQuestion` call, stamped 22:57:43 and
   22:57:50, to the transcript only when the question was answered at 22:58:55 (after queue lines of
   22:58:39). So while it waited, Chat had no text and no call: the findings stayed in the terminal
-  only, and the screen's question, a form with four tabs (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum
-  ☐ Frame rate ✔ Submit`), was shown as "Answer the permission question in the terminal" (wrong
-  word, no card). It popped up as a card only when asked again. Needed: the tabbed form read from
-  the screen as a card (the open part of "Question previews and tabbed forms" below); the notice
-  says "question", not "permission question", for a question; and the text above a waiting
-  question shown from the screen (marked as not yet in the transcript) until the transcript has it.
-  Also seen (screen report `screen-1795902032054`, 00:40, tab "mdplay"): `/rename mdplay` stood on
-  the input while a turn was working (item "The `/rename` after a handover…").
+  only, and the screen's four-tab form (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum ☐ Frame rate ✔ Submit`)
+  was shown as "Answer the permission question in the terminal" (wrong word, no card). It popped up
+  as a card only when asked again.
+  **Done offline on `fix/question-018`:** the screen form shows its tabs and review and can be
+  answered page by page from Chat; an unreadable question form is called a question, not a
+  permission question. A bounded, literal excerpt of Claude's text sits above the waiting
+  card with "Not yet in transcript", and goes when the transcript shows the text. Covered by
+  recorded form pages, a synthetic four-tab screen, screen-context unit tests and the
+  `form-screen` / `form-screen-submit` picture test states. Live check still needed: on
+  2.1.332 or later, have Claude write a short finding and then open a four-question form
+  in one turn. While the transcript lags, check the finding and all tabs in Chat, answer
+  through the review, and check the finding appears only once when the transcript catches up.
+  Review follow-up checked status bullets, transcript matches across partial redraws, footers
+  at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
+  The second review also checked Esc on a wrapped single-question footer at 42 columns and
+  that a remembered reply doesn't hide new text with the same opening words.
+- Try a long handover continued in the same tab in manual and auto mode. Check manual No before
+  repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
+  terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
+  flags, but there is no live long-path recording yet.
+- Try a handover rename in the running app, including the old `screen-1795900378252` case
+  (`/rename toolkit` left typed) and `screen-1795902032054` (`/rename mdplay` on the input while
+  a turn was working). Check a hidden tab, recent typing in both terminal layouts,
+  bounded take-back, composer notices, and the warning dot clearing after the next turn even
+  after the 30-second dedicated watch has stopped.
+- In a live account with a long-context opt-in, check that a 500K configured window on a model
+  whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
+  With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short
+  session but still waits for 475K if the session has already passed 200K.
 
 ## Later (the owner's list)
 
@@ -261,9 +226,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   - Form tabs and the Submit step built 2026-11-28 on the same branch (DESIGN.md, "Forms"), for
     the card built from the transcript's call. Seen in `chat_shots` states `form-tabs` and
     `form-submit` (same sizes and themes) and unit tests; the keys to Claude Code's form are the
-    ones already tested over recorded screens. Not done: tabs on the menu card read from the
-    screen, which is what shows while Claude Code (as 2.1.332 did) keeps the call out of the
-    transcript until it is answered: that card still answers one page at a time.
+    ones already tested over recorded screens. **Screen tabs and Submit also done** on
+    `fix/question-018`: while the call is missing, tabs reflect what the terminal shows and the
+    screen card follows the active page to the review. Other tabs are indicators, not shortcuts
+    to unseen pages. Tested over the existing `preview_form_*` / `form_*` recordings (no recorder
+    run needed for the offline coverage); see the live check above.
 - **Workers tab**: built 2026-11-28 on branch `feature/workers-tab` (DESIGN.md, "The Workers tab").
   Seen only in the picture test `workers_tab_shots` (made-up jobs, both themes, wide and 760×480)
   and unit tests; never in the running app against the real folder. To try: the first scan of a

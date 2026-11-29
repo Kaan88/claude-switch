@@ -34,6 +34,13 @@ const DOT_PNG: [u8; 74] = [
     0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xb8, 0x59, 0x1e, 0x8e, 0x15, 0x31, 0x0c, 0x2d, 0x09, 0x00, 0x72, 0xaf, 0x69,
     0xc1, 0xf8, 0x50, 0x95, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
+/// A different solid colour for a second Alt+V in the same script.
+const SECOND_DOT_PNG: [u8; 74] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x02, 0x00, 0x00, 0x00, 0x4b, 0x6d, 0x29, 0xdc, 0x00, 0x00, 0x00, 0x11, 0x49,
+    0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xe0, 0xd2, 0xf8, 0x80, 0x15, 0x31, 0x0c, 0x2d, 0x09, 0x00, 0x1a, 0xec, 0x48,
+    0x81, 0x28, 0x72, 0xef, 0xe9, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 /// The question a `branch` asks the resumed copy: which of the words the script's turns asked for
 /// it remembers.
 const BRANCH_QUESTION: &str = "Which of the words alpha, bravo and charlie have you replied with so far in this \
@@ -775,19 +782,22 @@ impl Recorder {
             // clipboard held is kept and put back when the script ends.
             Step::ClipImage(file) => {
                 let path = self.cwd.join(&file);
-                std::fs::write(&path, DOT_PNG).map_err(|e| Abort::Io(format!("{}: {e}", path.display())))?;
-                let text = match self.clipboard.take() {
-                    Some(saved) => saved.text,
-                    None => clipboard_text()?,
+                let (text, previous, png) = match &self.clipboard {
+                    Some(saved) => (saved.text.clone(), saved.sequence.to_string(), SECOND_DOT_PNG),
+                    None => (clipboard_text()?, String::new(), DOT_PNG),
                 };
+                std::fs::write(&path, png).map_err(|e| Abort::Io(format!("{}: {e}", path.display())))?;
                 let sequence = powershell(
                     &format!(
                         "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; {SEQUENCE} \
                         $image = [System.Drawing.Image]::FromFile($env:CS_CLIP_FILE); \
+                        if ($env:CS_CLIP_SEQ -and [CsRecorder.Clip]::GetClipboardSequenceNumber() -ne [uint32]$env:CS_CLIP_SEQ) {{ \
+                            throw 'The clipboard changed since the first clipimage; it was left alone.' \
+                        }}; \
                         [System.Windows.Forms.Clipboard]::SetImage($image); $image.Dispose(); \
                         [Console]::Out.Write([CsRecorder.Clip]::GetClipboardSequenceNumber())"
                     ),
-                    &[("CS_CLIP_FILE", &path)],
+                    &[("CS_CLIP_FILE", &path), ("CS_CLIP_SEQ", Path::new(&previous))],
                     None,
                 )?;
                 let sequence = sequence.trim().parse().map_err(|_| Abort::Io(format!("clipboard: {sequence:?}")))?;

@@ -78,7 +78,7 @@ pub(super) struct Tab {
     pub current: bool,
     /// The terminal's form shows it now (read from the screen as before every key).
     pub terminal: bool,
-    pub hit: Hit,
+    pub hit: Option<Hit>,
 }
 
 /// A choice of a card's list.
@@ -483,7 +483,7 @@ fn tabs(chat: &Chat, questions: &[Question], page: usize) -> Part {
             answered: !summary[i].is_empty(),
             current: i == page,
             terminal: card.form_shown == Some(i),
-            hit: Hit::Page(i),
+            hit: Some(Hit::Page(i)),
         })
         .collect();
     tabs.push(Tab {
@@ -491,7 +491,7 @@ fn tabs(chat: &Chat, questions: &[Question], page: usize) -> Part {
         answered: false,
         current: page >= questions.len(),
         terminal: card.form_shown == Some(questions.len()),
-        hit: Hit::Page(questions.len()),
+        hit: Some(Hit::Page(questions.len())),
     });
     Part::Tabs(tabs)
 }
@@ -616,16 +616,52 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
         _ => menu.header.as_str(),
     };
     let title = if menu.title.is_empty() { "Choose in the terminal's menu" } else { menu.title.as_str() };
-    let mut parts = vec![head(chip, close), ask(title, width, 15.5, scale)];
+    let mut parts = vec![head(chip, close)];
+    if let Some(form) = &menu.form {
+        // Only the current page is on screen. These tabs show progress without sending
+        // speculative navigation keys or promising that Chat knows the other questions.
+        let tabs = form
+            .questions
+            .iter()
+            .map(|(label, answered)| (label.as_str(), *answered))
+            .chain(std::iter::once(("Submit", false)))
+            .enumerate()
+            .map(|(i, (label, answered))| Tab {
+                label: label.to_owned(),
+                answered,
+                current: form.current == Some(i),
+                terminal: form.current == Some(i),
+                hit: None,
+            })
+            .collect();
+        parts.push(Part::Tabs(tabs));
+        if !form.answers.is_empty() {
+            parts.push(ask("Review your answers", width, 15.5, scale));
+            parts.push(Part::Answers(form.answers.iter().map(|(q, a)| (q.clone(), a.clone(), true)).collect()));
+            parts.extend(status(chat));
+            parts.push(Part::Buttons(vec![
+                ("Cancel", Hit::ScreenCancel, false),
+                ("Submit answers", Hit::ScreenSubmit, true),
+            ]));
+            parts.push(Part::Foot { left: Vec::new(), text: "", right: vec![("Open terminal", Hit::Open)] });
+            return parts;
+        }
+    }
+    parts.push(ask(title, width, 15.5, scale));
     // The row for the user's own answer is the field, and "Chat about this" a button of the
     // foot: neither is listed again as a choice.
     let other = menu.other.map(|(at, _)| at);
     let about = menu.choices.iter().position(|choice| menu.question && chat_about(choice));
+    let advance = about.and_then(|i| i.checked_sub(1)).filter(|&i| {
+        menu.form.is_some()
+            && matches!(menu.choices[i].as_str(), "Next" | "Submit")
+            && i.checked_sub(1).is_some_and(|before| screens::checkbox(&menu.choices[before]).is_some())
+    });
     let rows = menu
         .choices
         .iter()
         .enumerate()
-        .filter(|(i, _)| Some(*i) != other && Some(*i) != about)
+        .filter(|(i, _)| Some(*i) != other && Some(*i) != about && Some(*i) != advance)
         .map(|(i, choice)| {
             let (ticked, label) = tick_box(choice);
             let note = menu.notes.get(i).cloned().unwrap_or_default();
@@ -647,6 +683,10 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
         // A multi-select question adds the text to its answers; any other answers with it.
         let send = if boxed { Send::Buttons(vec![("Add answer", Hit::Answer)]) } else { Send::Arrow(Hit::Answer) };
         parts.push(Part::Field { placeholder: "Something else…", send });
+    }
+    if let Some(at) = advance {
+        let label = if menu.choices[at] == "Next" { "Next" } else { "Review answers" };
+        parts.push(Part::Buttons(vec![(label, Hit::Option(at), true)]));
     }
     parts.extend(status(chat));
     let mut right = vec![("Open terminal", Hit::Open)];
@@ -825,8 +865,8 @@ impl Draw<'_> {
         for (tab, w) in tabs.iter().zip(natural) {
             let w = (w * shrink).floor();
             let b = Rect::new(x, r.y, w, r.h);
-            let target = Self::target(tab.hit);
-            let hot = self.hover == Some(target);
+            let target = tab.hit.map(Self::target);
+            let hot = target.is_some() && self.hover == target;
             let fill = match (tab.current, hot) {
                 (true, _) => pal.selection,
                 (false, true) => pal.hover,
@@ -846,7 +886,9 @@ impl Draw<'_> {
             }
             let ink = if tab.current { pal.text } else { pal.muted };
             p.text(Face::Semibold, 12.5, tx, b.cy(), &tab.label, ink, room);
-            hits.push((b, target));
+            if let Some(target) = target {
+                hits.push((b, target));
+            }
             x += w + GAP;
         }
     }

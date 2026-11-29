@@ -100,6 +100,15 @@ const PROMPT_ROWS: usize = 24;
 /// How many rows one long choice may wrap onto.
 const CHOICE_WRAP: usize = 4;
 
+pub(crate) const OUTSIDE_READ_TITLE: &str = "Read outside the working directories";
+pub(crate) const OUTSIDE_READ_ASK: &str = "Allow this read outside the working directories?";
+pub(crate) const OUTSIDE_READ_CHOICES: [&str; 4] = [
+    "Yes, and keep allowing any reads outside the working directories",
+    "No, and block reads outside the working directories from now on",
+    "No, and ask again next time",
+    "Yes, but ask again next time",
+];
+
 pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
     // The footer is the last row with text on the screen; a rule or two under it (left by a
     // redraw) are passed over. A prompt takes the input box's place, so nothing is under its
@@ -151,6 +160,17 @@ pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
         None
     };
     let Some(deny) = choice() else { return false };
+    // Claude Code's first outside-directory Read in auto mode has a fourth, one-time Yes
+    // below both No choices, and uses its own question rather than "Do you want to …".
+    if deny.strip_prefix("4. ") == Some(OUTSIDE_READ_CHOICES[3]) {
+        let mut matches = |prefix, full: &str| {
+            choice().and_then(|row| row.strip_prefix(prefix)).is_some_and(|row| full.starts_with(row))
+        };
+        return matches("3. ", OUTSIDE_READ_CHOICES[2])
+            && matches("2. ", OUTSIDE_READ_CHOICES[1])
+            && matches("1. ", OUTSIDE_READ_CHOICES[0])
+            && rows.next() == Some(OUTSIDE_READ_ASK);
+    }
     // The last choice declines ("N. No…"); the choices above it count down to "1. Yes" or
     // "1. Allow" (two to five choices, such as "Yes, and switch to auto mode").
     let Some(count) = (2..=5).find(|n| option(deny, &[&format!("{n}. No"), &format!("{n}. Deny")])) else {

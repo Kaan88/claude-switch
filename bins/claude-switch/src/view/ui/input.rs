@@ -364,12 +364,10 @@ impl Ui {
                 }
             }
             Action::CopyMessage(id) => {
-                // As the right-click menu's Copy message: the text as shown.
-                let text = self.rows.iter().find(|r| r.id == Id::Message(id)).and_then(|r| r.body.as_ref());
-                if let Some(text) = text.map(|b| crate::view::preview::copyable(b.text()).into_owned())
-                    && platform::set_clipboard_text(&text)
+                if let Some(source) = self.message_source(&Id::Message(id))
+                    && platform::set_clipboard_text(source)
                 {
-                    self.copied = Some(text);
+                    self.copied = Some(source.to_owned());
                 }
             }
             Action::Rewind(id) => return Release::Rewind(id),

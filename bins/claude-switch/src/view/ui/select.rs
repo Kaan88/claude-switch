@@ -3,8 +3,8 @@
 //! A selection runs from an anchor to a focus, each a row and a byte in that row's shown text,
 //! so it can cross messages. Rows are named by their stable [`Id`], so a selection survives the
 //! relayout that appends a message. Copy joins the selected part of each row with a blank line.
-//! The right-click menu offers Copy and Select all and, over a message, Copy message (its text as
-//! shown) and Copy as Markdown (its source); over a typed prompt in a Chat tab, Rewind to here…
+//! The right-click menu offers Copy and Select all and, over a message, Copy message (its Markdown
+//! source); over a typed prompt in a Chat tab, Rewind to here…
 //! (`chat::question::rewind`). Code blocks carry their own Copy button (`paint`).
 
 use std::ops::Range;
@@ -31,7 +31,6 @@ pub(super) struct Selection {
 pub(super) const COPY: u32 = 0;
 pub(super) const SELECT_ALL: u32 = 1;
 pub(super) const COPY_MESSAGE: u32 = 2;
-pub(super) const COPY_MARKDOWN: u32 = 3;
 /// Over a prompt in a Chat tab: rewind the session to before it, through the CLI.
 pub(super) const REWIND: u32 = 4;
 
@@ -198,7 +197,6 @@ impl Ui {
         ];
         if self.menu_row.is_some() {
             items.push(Item::new(COPY_MESSAGE, "Copy message").sep());
-            items.push(Item::new(COPY_MARKDOWN, "Copy as Markdown"));
         }
         Some(items)
     }
@@ -211,16 +209,16 @@ impl Ui {
         }
     }
 
+    /// The source used by both the message action and the conversation menu.
+    pub(super) fn message_source(&self, id: &Id) -> Option<&str> {
+        Some(self.rows.iter().find(|r| r.id == *id)?.body.as_ref()?.raw())
+    }
+
     /// The text an item of the menu copies, or `None` for Select all.
     pub(super) fn menu_text(&mut self, id: u32) -> Option<String> {
-        let message = || {
-            let id = self.menu_row.as_ref()?;
-            self.rows.iter().find(|r| r.id == *id)?.body.as_ref()
-        };
         match id {
             COPY => self.selected_text(),
-            COPY_MESSAGE => message().map(|b| crate::view::preview::copyable(b.text()).into_owned()),
-            COPY_MARKDOWN => message().map(|b| b.raw().to_owned()),
+            COPY_MESSAGE => self.message_source(self.menu_row.as_ref()?).map(str::to_owned),
             _ => {
                 self.select_all();
                 None
@@ -331,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_selects_across_messages_and_the_menu_copies_a_message_or_its_markdown() {
+    fn a_drag_copies_plain_text_and_the_message_action_copies_markdown() {
         use crate::view::model::{Model, Source};
         use mdshared_text::bitmap::Bitmap;
         use mdshared_ui::gfx::{Gfx, Painter};
@@ -375,7 +373,7 @@ mod tests {
         assert!(all.len() > copied.len());
         assert!(all.matches("\n\n").count() + 1 >= texts.len());
 
-        // Over a message: Copy, Select all, Copy message, Copy as Markdown.
+        // Over a message: Copy and Select all for the selection, one action for the message.
         let answer = ui
             .rows
             .iter()
@@ -384,12 +382,15 @@ mod tests {
         let (x, y) = at(&ui, answer, 4.0);
         let items = ui.context_menu(x, y).unwrap();
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["Copy", "Select all", "Copy message", "Copy as Markdown"]);
+        assert_eq!(labels, ["Copy", "Select all", "Copy message"]);
         let body = ui.rows[answer].body.as_ref().unwrap();
         let (text, raw) = (body.text().to_owned(), body.raw().to_owned());
-        assert_eq!(ui.menu_text(COPY_MESSAGE), Some(text));
-        assert_eq!(ui.menu_text(COPY_MARKDOWN), Some(raw));
+        assert_eq!(ui.menu_text(COPY_MESSAGE).as_deref(), Some(raw.as_str()));
+        let id = ui.rows[answer].id.clone();
+        assert_eq!(ui.message_source(&id), Some(raw.as_str()));
         assert_eq!(ui.menu_text(COPY), Some(all));
+        ui.selection = Some(Selection::within(id, 0, text.len()));
+        assert_eq!(ui.menu_text(COPY), Some(text));
         assert!(ui.context_menu(view.right() + 10.0, 5.0).is_none());
 
         // Code blocks carry their own Copy button with the code alone.

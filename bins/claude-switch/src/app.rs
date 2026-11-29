@@ -312,6 +312,9 @@ impl AppState {
             }
             return;
         }
+        if name == KeyName::Escape {
+            self.disarm_shown_handover_read();
+        }
         if self.find_focused() && self.find_key(&name, mods, text) {
             return;
         }

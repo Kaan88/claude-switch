@@ -18,8 +18,8 @@ pub(super) const RESET_CHIPS: u32 = 230;
 pub(super) const SET_ANSWER_MENUS: u32 = 231;
 pub(super) const SET_COMPACT_CHIP: u32 = 232;
 const NONE: &str = "None";
-/// What the Compact chip runs, in the order of the choice: Switch's handover first (the default).
-const COMPACT_CHOICES: [&str; 2] = ["Switch handover", "Claude Code /compact"];
+/// What the Compact chip runs, in the order of the choice: the plugin first (the default).
+const COMPACT_CHOICES: [&str; 2] = ["Switch handover plugin", "Claude Code /compact"];
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let prefs = &st.config.chat;
@@ -50,7 +50,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     rows.push(Row::action(RESET_CHIPS, "Chips and own commands", "Restore defaults"));
     rows.push(
         Row::choice(SET_COMPACT_CHIP, "Compact chip runs", &COMPACT_CHOICES, usize::from(!prefs.compact_handover))
-            .help("Handover: summary, then fresh context."),
+            .help("Handover needs the plugin."),
     );
     rows.push(Row::header("Claude Code's menus"));
     rows.push(
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(slots(&st), [0, 1, 2, 3, 4, 5, 6]);
     }
 
-    /// What the Compact chip runs: Switch's handover by default, saved when changed, and kept by
+    /// What the Compact chip runs: the plugin by default, saved when changed, and kept by
     /// Restore defaults (which is for the chips and own commands).
     #[test]
     fn the_compact_chip_choice_defaults_to_the_handover_and_is_saved() {
@@ -170,7 +170,7 @@ mod tests {
             s.form.value(SET_COMPACT_CHIP)
         };
         assert!(st.config.chat.compact_handover);
-        assert_eq!(choice(&st), Some(Value::Choice(0)), "Switch handover is the default");
+        assert_eq!(choice(&st), Some(Value::Choice(0)), "the handover plugin is the default");
         change(&mut st, SET_COMPACT_CHIP, Value::Choice(1));
         assert!(!st.config.chat.compact_handover, "Claude Code /compact");
         change(&mut st, SET_COMPACT_CHIP, Value::Choice(7));
@@ -189,7 +189,9 @@ mod tests {
         let form = page_form(&st, index);
         for row in form.rows() {
             match row {
-                Row::Choice { id, options, .. } if *id == SET_COMPACT_CHIP => assert_eq!(options.len(), 2),
+                Row::Choice { id, options, .. } if *id == SET_COMPACT_CHIP => {
+                    assert_eq!(options, &["Switch handover plugin", "Claude Code /compact"]);
+                }
                 Row::Choice { id, options, .. } => {
                     assert!(owns(*id) && *id < OWN_COMMAND && options.len() == QUICK_CHIPS.len() + 1)
                 }

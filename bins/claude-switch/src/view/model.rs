@@ -858,6 +858,50 @@ mod tests {
     }
 
     #[test]
+    fn one_earlier_command_pages_the_selected_subagent_without_moving_the_parent() {
+        let dir = crate::testing::Scratch::new("claude-switch-agent-history");
+        let path = dir.join("s.jsonl");
+        let agents = dir.join("s/subagents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"Parent\"}}\n").unwrap();
+        let hidden = format!("{{\"type\":\"api-request-blob\",\"payload\":\"{}\"}}\n", "x".repeat(96 * 1024));
+        let answer = "{\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"content\":\"Step\"}}\n";
+        let history = (hidden + answer).repeat(36);
+        fs::write(agents.join("agent-scout.jsonl"), history).unwrap();
+
+        let (wake, events) = mpsc::channel();
+        let mut model = Model::new(Source::File(path), dir.to_path_buf(), move || {
+            let _ = wake.send(());
+        });
+        let collect = |model: &mut Model| {
+            events.recv_timeout(Duration::from_secs(5)).unwrap();
+            model.collect();
+            assert_eq!(model.error, None);
+        };
+        model.poll();
+        collect(&mut model);
+        let parent = model.items.clone();
+        assert_eq!(parent.len(), 1);
+        model.select_agent(Some("scout"));
+        collect(&mut model);
+        assert_eq!(model.agent.as_deref(), Some("scout"));
+        assert!(model.has_earlier);
+        let generation = model.generation;
+        let previous = model.items.clone();
+        let version = model.earlier_version;
+
+        model.earlier();
+        collect(&mut model);
+        assert_eq!(model.earlier_version, version + 1);
+        assert_eq!(model.generation, generation);
+        assert!(model.has_earlier && model.items.len() >= previous.len() + 20);
+        assert!(previous.iter().all(|(id, item)| model.items.get(id) == Some(item)));
+        model.select_agent(None);
+        collect(&mut model);
+        assert_eq!(model.items, parent);
+    }
+
+    #[test]
     fn discovery_uses_only_new_top_level_transcripts_in_the_encoded_folder() {
         let scratch = crate::testing::Scratch::new("claude-switch-discovery");
         let config = scratch.to_path_buf();

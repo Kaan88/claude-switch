@@ -366,6 +366,9 @@ impl AppState {
         let selected = term.selected_text().is_some();
         let keyboard = termkeys::keyboard_now(term.keyboard, &term.screen);
         let action = termkeys::key(k.name.as_ref(), k.mods, k.text.as_deref(), &modes, selected, keyboard);
+        if pane == crate::panes::MAIN {
+            self.disarm_shown_handover_read();
+        }
         match action {
             KeyAction::Command(c) => self.command(now, c, None),
             KeyAction::Find => self.open_find(),

@@ -99,7 +99,7 @@ fn focus_kind_of(id: u32) -> Option<(FocusKind, bool)> {
 }
 const SET_CLASSIC_VIEW: u32 = 99;
 const SET_CHAT_READING: u32 = 130;
-const AUTO_STEPS: [u8; 5] = [50, 60, 70, 80, 90];
+const AUTO_STEPS: [u8; 6] = [40, 50, 60, 70, 80, 90];
 
 /// The threshold choice: Claude Code's own point first, then percentages (a saved one included).
 fn auto_percents(st: &AppState) -> Vec<Option<u8>> {
@@ -637,6 +637,15 @@ mod tests {
     use super::*;
     use crate::{source::Source, term::Term, winfile::WindowFile};
 
+    #[test]
+    fn context_threshold_offers_and_saves_forty_percent() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        let options = auto_percents(&st);
+        assert_eq!(options, [None, Some(40), Some(50), Some(60), Some(70), Some(80), Some(90)]);
+        settings_outcome(&mut st, Outcome::Changed { id: SET_AUTO_PERCENT, value: Value::Choice(1) });
+        assert_eq!(st.config.compact.auto_percent, Some(40));
+        assert_eq!(auto_percents(&st), options, "40% is not duplicated when selected");
+    }
     fn current(st: &AppState) -> &Settings {
         let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("Settings must be open") };
         settings

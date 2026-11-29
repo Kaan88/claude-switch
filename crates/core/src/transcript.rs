@@ -11,6 +11,10 @@ pub(crate) mod handover;
 const MAX_PICTURE: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_LINE: usize = 48 * 1024 * 1024;
 const MAX_SIDECAR: u64 = 1024 * 1024;
+const EARLIER_CHUNK: u64 = 256 * 1024;
+const EARLIER_BYTES: u64 = 8 * 1024 * 1024;
+const EARLIER_ITEMS: usize = 20;
+const EARLIER_PROMPTS: usize = 3;
 mod active;
 mod background;
 mod chat;
@@ -18,6 +22,7 @@ pub use background::{BackgroundShell, McpStatus, McpTask, ResultDetails, ShellSt
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
+mod incoming;
 mod local;
 pub use local::escape_len;
 mod native_tasks;
@@ -74,6 +79,9 @@ pub enum NoticeKind {
     Info,
     /// Claude Code's own record of an Esc: "[Request interrupted by user]" (or "… for tool use").
     Interrupted,
+    PeerMessage,
+    MonitorEvent,
+    TaskNotification,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +214,7 @@ pub struct Reader {
 
 impl Reader {
     /// Open a session (or an agent transcript). The initial transcript read is bounded by `chunk_bytes`.
-    /// A zero bound is allowed; historical loads still make progress one line at a time.
+    /// A zero bound is allowed; historical loads have their own budget.
     pub fn open(path: impl AsRef<Path>, chunk_bytes: usize) -> io::Result<Self> {
         let path = path.as_ref();
         let is_agent = path.parent().and_then(Path::file_name).is_some_and(|name| name == "subagents");
@@ -254,15 +262,17 @@ impl Reader {
         let newest = self.view.active.newest();
         info.continued_in =
             self.view.continued.as_ref().filter(|(at, _)| newest.is_none_or(|n| n < *at)).map(|(_, id)| id.clone());
-        info.pending = self
-            .view
-            .items
-            .iter()
-            .rev()
-            .take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt))
-            .find_map(|(id, item)| {
-                matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset)
+        // A delivery can reveal a rewind before a new human prompt is recorded.
+        if info.prompt.is_some_and(|at| self.view.active.hides(at)) {
+            info.prompt = self.items().rev().find_map(|(id, item)| {
+                matches!(item.kind, ItemKind::Prompt { synthetic: false, queued: false, .. }).then_some(id.offset)
             });
+        }
+        info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
+        info.pending =
+            self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
+                |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
+            );
         info
     }
 
@@ -310,18 +320,31 @@ impl Reader {
     }
 
     pub fn has_earlier(&self) -> bool {
-        self.tail.head != Some(0)
+        self.tail.has_earlier()
     }
 
-    /// Prepend one historical chunk, extending backward if needed to fit at least one whole line.
+    /// Prepend a page of visible conversation, or as much as fits in the history read budget.
     pub fn earlier(&mut self) -> io::Result<Changes> {
         let mut changes = Changes::default();
         if self.tail.replaced()? {
+            // The next poll refreshes agent statistics; they are not part of this bounded read.
             return self.reset();
         }
-        let view = &mut self.view;
-        self.tail.earlier(|offset, line| view.line(offset, line, &mut changes))?;
-        view.finish(&mut changes);
+        let mut remaining = EARLIER_BYTES - tail::CHECKPOINT_BYTES;
+        while remaining > 0 && self.tail.has_earlier() {
+            let view = &mut self.view;
+            remaining -= self
+                .tail
+                .earlier(remaining.min(EARLIER_CHUNK), |offset, line| view.line(offset, line, &mut changes))?;
+            // Don't recompute the active branch until the unfiltered additions could fill a page.
+            if view.history_page_ready(&changes, false) {
+                view.finish_branch(&mut changes);
+                if view.history_page_ready(&changes, true) {
+                    break;
+                }
+            }
+        }
+        self.view.finish(&mut changes);
         self.settle_agents(&mut changes);
         Ok(changes)
     }
@@ -330,13 +353,15 @@ impl Reader {
     /// byte window started inside that line, it belongs to `earlier()` once complete, unless a
     /// history load already recovered its prefix.
     pub fn poll(&mut self) -> io::Result<Changes> {
-        if self.tail.replaced()? {
-            return self.reset();
-        }
-        let mut changes = Changes::default();
-        let view = &mut self.view;
-        self.tail.append(|offset, line| view.line(offset, line, &mut changes))?;
-        view.finish(&mut changes);
+        let mut changes = if self.tail.replaced()? {
+            self.reset()?
+        } else {
+            let mut changes = Changes::default();
+            let view = &mut self.view;
+            self.tail.append(|offset, line| view.line(offset, line, &mut changes))?;
+            view.finish(&mut changes);
+            changes
+        };
         self.refresh_agents(&mut changes)?;
         Ok(changes)
     }
@@ -381,7 +406,6 @@ impl Reader {
         self.agents.clear();
         let mut changes = Changes { reset: true, ..Changes::default() };
         self.initial(&mut changes)?;
-        self.refresh_agents(&mut changes)?;
         Ok(changes)
     }
 
@@ -562,18 +586,32 @@ impl View {
             return;
         }
         let Some((kind, value)) = message_line_with_meta(line) else { return };
-        if !self.is_agent {
-            self.active.value(offset, &value);
-        }
         if flag(&value, "isSidechain") && !self.is_agent {
             return;
         }
+        let task_payload = incoming::task_payload(kind, &value);
+        let incoming_user =
+            kind == LineKind::User && (crate::prompt_clean::incoming_origin(&value) || task_payload.is_some());
+        let notice = if flag(&value, "queueTranscriptOnly") {
+            None
+        } else if let Some(payload) = task_payload {
+            incoming::task_notice(payload)
+        } else {
+            incoming::peer_notice(kind, &value)
+        };
+        if !self.is_agent {
+            self.active.value(offset, &value, incoming_user, notice.is_some());
+        }
         let timestamp = value["timestamp"].as_str();
         let id = |block| ItemId { offset, block };
-        if matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
-            && self.background.notification(id(0), &value)
-        {
-            changes.background_changed = true;
+        let background = matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
+            && self.background.notification(id(0), &value, task_payload);
+        changes.background_changed |= background;
+        if let Some((kind, text)) = notice {
+            self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
+            return;
+        }
+        if incoming_user || background {
             return;
         }
         if matches!(kind, LineKind::User | LineKind::System) {
@@ -966,15 +1004,36 @@ impl View {
         }
     }
 
-    fn finish(&mut self, changes: &mut Changes) {
+    fn history_page_ready(&self, changes: &Changes, active_only: bool) -> bool {
+        let (mut items, mut prompts) = (0, 0);
+        for id in &changes.added {
+            if active_only && self.active.hides(id.offset) {
+                continue;
+            }
+            items += 1;
+            prompts += usize::from(matches!(self.items[id].kind, ItemKind::Prompt { synthetic: false, .. }));
+            if items >= EARLIER_ITEMS || prompts >= EARLIER_PROMPTS {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_branch(&mut self, changes: &mut Changes) {
         if self.active.finish() {
             changes.branch_changed = true;
-            changes.added.retain(|id| !self.active.hides(id.offset));
-            changes.updated.retain(|id| !self.active.hides(id.offset));
             // The pages read the branch too: the plan again, the agents and shells afresh.
             self.plans_dirty = true;
             changes.subagents_changed = true;
             changes.background_changed = true;
+        }
+    }
+
+    fn finish(&mut self, changes: &mut Changes) {
+        self.finish_branch(changes);
+        if changes.branch_changed {
+            changes.added.retain(|id| !self.active.hides(id.offset));
+            changes.updated.retain(|id| !self.active.hides(id.offset));
         }
         if !std::mem::take(&mut self.plans_dirty) {
             return;
@@ -1155,7 +1214,10 @@ fn tool_summary(name: &str, input: &Value) -> String {
 
 fn tool_path<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
     match name {
-        "Read" | "Write" | "Edit" => input["file_path"].as_str().or_else(|| input["path"].as_str()),
+        // Handover permission checks use this field as evidence for the Claude Code Read.
+        // An informal `path` can be summarized for display but cannot stand for `file_path`.
+        "Read" => input["file_path"].as_str(),
+        "Write" | "Edit" => input["file_path"].as_str().or_else(|| input["path"].as_str()),
         "NotebookEdit" => input["notebook_path"].as_str(),
         _ => None,
     }
