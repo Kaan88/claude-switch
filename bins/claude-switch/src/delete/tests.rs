@@ -337,8 +337,13 @@ fn a_window_test_without_its_own_bin_cannot_reach_the_recycle_bin() {
 /// A handover of the pinned session `ID` into `NEW`: the in-place case, finished (`in_place_done`)
 /// or stopped (`in_place_failed`), with the tab already following the new session.
 fn in_place(r: &mut Real, delete: bool, done: bool) {
+    in_place_to(r, NEW, delete, done);
+}
+
+/// As `in_place`, into the session `new`.
+fn in_place_to(r: &mut Real, new: &str, delete: bool, done: bool) {
     use crate::handover_in_place::{InPlace, Seen, Stage};
-    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(NEW.into()), account: None };
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(new.into()), account: None };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
         from_session: ID.into(),
@@ -357,7 +362,35 @@ fn in_place(r: &mut Real, delete: bool, done: bool) {
         token: crate::handover_in_place::token(),
         seen: Seen::default(),
     });
-    if done { r.st.in_place_done(tab, NEW) } else { r.st.in_place_failed(tab, "stopped") }
+    if done { r.st.in_place_done(tab, new) } else { r.st.in_place_failed(tab, "stopped") }
+}
+
+fn marks_file(r: &Real) -> PathBuf {
+    r.roots.config_file().with_file_name("marks.json")
+}
+
+/// marks.json as saved, entry by entry.
+fn saved_entries(r: &Real) -> serde_json::Value {
+    let mut all: serde_json::Value = serde_json::from_slice(&std::fs::read(marks_file(r)).unwrap()).unwrap();
+    all["sessions"].take()
+}
+
+/// Another window in the middle of writing marks.json: it can be read, and every save here is
+/// refused until this is dropped.
+fn another_window_writing(r: &Real) -> std::fs::File {
+    let mut name = marks_file(r).into_os_string();
+    name.push(".lock");
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(name).unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+/// Another window that pins or unpins `ID` and saves, unseen by this one.
+fn another_window_pins(r: &Real, pinned: bool) {
+    let mut other = Marks::load(&r.roots).unwrap();
+    assert!(other.pin(ID, &r.transcript, pinned));
+    other.save(&r.roots).unwrap();
+    assert_ne!(r.st.marks.pinned(ID), pinned, "this window has not seen it");
 }
 
 fn pinned_old(tag: &str, pinned: bool) -> Real {
@@ -431,6 +464,7 @@ fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
     assert!(r.st.open_handover_tab(request).is_err());
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.pinned(ID) && !disk.pinned(NEW) && disk.handed_over_to(ID).is_none());
+    assert!(saved_entries(&r).get(NEW).is_none(), "nothing is left of the session that never started");
     r.kept();
 
     let request = new_tab_request(&r, true);
@@ -442,4 +476,92 @@ fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
     assert_eq!(r.st.delete_session(ID), Deleted::Done);
     r.deleted();
     assert!(r.st.marks.pinned(NEW));
+}
+
+#[test]
+fn a_new_session_the_user_pinned_meanwhile_keeps_its_pin_and_the_original_loses_its_own() {
+    let mut r = pinned_old("pin-both", true);
+    assert!(r.st.marks.pin(NEW, &r.root.join("new.jsonl"), true));
+    assert!(r.st.save_marks());
+    in_place(&mut r, false, true);
+    r.kept();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW));
+}
+
+#[test]
+fn a_handover_that_ends_in_the_session_it_left_moves_no_pin_and_deletes_nothing() {
+    let mut r = pinned_old("pin-same", true);
+    in_place_to(&mut r, ID, true, true);
+    r.kept();
+    assert!(r.st.marks.pinned(ID) && Marks::load(&r.roots).unwrap().pinned(ID), "the only pin stays");
+}
+
+#[test]
+fn a_second_handover_of_the_same_original_leaves_the_pin_where_the_first_put_it() {
+    const THIRD: &str = "dddddddd-0000-4000-8000-000000000004";
+    let mut r = pinned_old("pin-twice", true);
+    in_place(&mut r, false, true);
+    in_place_to(&mut r, THIRD, false, true);
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(THIRD) && !disk.pinned(ID));
+    assert_eq!((disk.handed_over_to(ID), disk.parent(NEW), disk.parent(THIRD)), (Some(THIRD), Some(ID), Some(ID)));
+}
+
+#[test]
+fn a_pin_set_in_another_window_moves_too_and_the_original_can_be_deleted() {
+    let mut r = pinned_old("pin-other-window", false);
+    another_window_pins(&r, true);
+    in_place(&mut r, true, true);
+    r.deleted();
+    assert!(r.st.info.is_none(), "{:?}", r.info());
+    assert!(Marks::load(&r.roots).unwrap().pinned(NEW) && r.st.marks.pinned(NEW));
+}
+
+#[test]
+fn a_pin_removed_in_another_window_is_not_given_to_the_new_session() {
+    let mut r = pinned_old("pin-other-unpin", true);
+    another_window_pins(&r, false);
+    let request = new_tab_request(&r, true);
+    r.st.open_handover_tab(request).unwrap();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(!disk.pinned(NEW) && !disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW));
+    assert!(!r.st.marks.pinned(NEW) && !r.st.marks.pinned(ID));
+}
+
+#[test]
+fn the_original_is_not_deleted_before_the_moved_pin_is_saved() {
+    let mut r = pinned_old("pin-unsaved", true);
+    let writing = another_window_writing(&r);
+    in_place(&mut r, true, true);
+    r.kept();
+    assert!(r.info().1.contains("pinned"), "{:?}", r.info());
+    assert!(r.st.marks.pinned(NEW) && !r.st.marks.pinned(ID), "moved in this window");
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(ID) && !disk.pinned(NEW), "as saved, the original still holds the pin");
+    assert!(r.st.marks_flush_at.is_some(), "the save is tried again");
+    drop(writing);
+    assert!(r.st.save_marks());
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW));
+    r.kept();
+}
+
+#[test]
+fn an_undo_that_cannot_be_saved_keeps_the_pin_on_the_original_and_is_saved_later() {
+    let mut r = pinned_old("pin-undo-unsaved", true);
+    let before = r.st.marks.clone();
+    // Linked and saved, as it is when the tab is about to start.
+    r.st.open_handover_tab(new_tab_request(&r, true)).unwrap();
+    assert!(Marks::load(&r.roots).unwrap().pinned(NEW));
+    let writing = another_window_writing(&r);
+    let request = new_tab_request(&r, true);
+    r.st.undo_handover_tab(&request, &before, None, true);
+    assert!(r.st.marks.pinned(ID) && !r.st.marks.pinned(NEW), "back in this window");
+    assert!(r.st.marks_flush_at.is_some(), "the save is tried again, and the exit saves it");
+    drop(writing);
+    assert!(r.st.save_marks());
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(ID) && !disk.pinned(NEW) && disk.handed_over_to(ID).is_none());
+    assert!(saved_entries(&r).get(NEW).is_none());
 }

@@ -114,39 +114,52 @@ impl Marks {
     pub fn save(&mut self, roots: &Roots) -> Result<(), Refusal> {
         let path = path(roots);
         let _lock = lock_beside(&path)?;
-        let disk = read(&path)?;
-        if disk != self.original {
-            let theirs = match &disk {
-                Some(bytes) => decode(&path, bytes).map_err(|_| {
-                    Refusal::Io(format!(
-                        "Another window left {} damaged or unrecognized; nothing was saved.",
-                        path.display()
-                    ))
-                })?,
-                None => json!({}),
-            };
-            let merged = crate::merge::three_way(Some(&self.base), Some(&self.data), Some(&theirs), DEPTH);
-            let mut value = merged.value.unwrap_or_else(|| json!({}));
-            let conflicts: Vec<_> =
-                merged.conflicts.into_iter().filter(|p| !bookkeeping(&mut value, &self.data, p)).collect();
-            if let Some(first) = conflicts.first() {
-                let more = conflicts.len() - 1;
-                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                self.data = value;
-                self.base = theirs;
-                self.original = disk;
-                return Err(Refusal::Io(format!(
-                    "Another Claude Switch window changed {}{more} at the same time. That window's change is kept; nothing else was saved, so try again.",
-                    describe(first)
-                )));
-            }
-            self.data = value;
-        }
+        self.take_disk(&path)?;
         let written = json_bytes(&path, &self.data)?;
         write_atomic(&path, &written)?;
         self.original = Some(written);
         self.base = self.data.clone();
         Ok(())
+    }
+
+    /// Takes in what another window wrote since this one last read or wrote the file, without
+    /// writing: a decision made on a mark (is this session pinned?) is then made on the mark as
+    /// saved, not as this window last saw it. This window's own unsaved changes stay, by the
+    /// rules of `save` (a field both changed differently takes the other window's value and is
+    /// an error).
+    pub fn refresh(&mut self, roots: &Roots) -> Result<(), Refusal> {
+        self.take_disk(&path(roots))
+    }
+
+    /// The file as it is now, with this window's own changes applied onto it.
+    fn take_disk(&mut self, path: &Path) -> Result<(), Refusal> {
+        let disk = read(path)?;
+        if disk == self.original {
+            return Ok(());
+        }
+        let theirs = match &disk {
+            Some(bytes) => decode(path, bytes).map_err(|_| {
+                Refusal::Io(format!(
+                    "Another window left {} damaged or unrecognized; nothing was saved.",
+                    path.display()
+                ))
+            })?,
+            None => json!({}),
+        };
+        let merged = crate::merge::three_way(Some(&self.base), Some(&self.data), Some(&theirs), DEPTH);
+        let mut value = merged.value.unwrap_or_else(|| json!({}));
+        let conflicts: Vec<_> =
+            merged.conflicts.into_iter().filter(|p| !bookkeeping(&mut value, &self.data, p)).collect();
+        self.data = value;
+        self.base = theirs;
+        self.original = disk;
+        let Some(first) = conflicts.first() else { return Ok(()) };
+        let more = conflicts.len() - 1;
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        Err(Refusal::Io(format!(
+            "Another Claude Switch window changed {}{more} at the same time. That window's change is kept; nothing else was saved, so try again.",
+            describe(first)
+        )))
     }
 
     pub fn name(&self, id: &str) -> Option<&str> {
@@ -341,9 +354,14 @@ impl Marks {
         self.session(id, file, "pinned", json!(pinned))
     }
 
-    /// Drops the pin mark itself (not `pinned: false`): a pin that was never there.
-    pub fn clear_pinned(&mut self, id: &str) {
-        self.clear_session_key(id, "pinned");
+    /// Puts session `id`'s own entry back as it is in `before`, gone when it has none there: the
+    /// undo for marks set on a session that then never started. Other entries are not touched.
+    pub fn restore_entry(&mut self, id: &str, before: &Marks) {
+        let Some(sessions) = self.data.get_mut("sessions").and_then(Value::as_object_mut) else { return };
+        match before.data["sessions"].get(id) {
+            Some(entry) => _ = sessions.insert(id.to_owned(), entry.clone()),
+            None => _ = sessions.remove(id),
+        }
     }
 
     pub fn hide(&mut self, id: &str, file: &Path, hidden: bool) -> bool {
@@ -526,6 +544,55 @@ mod tests {
         two.hide("a", &file, true);
         two.save(&roots).expect("after a conflict the next change saves");
         assert!(Marks::load(&roots).unwrap().hidden("a"));
+    }
+
+    #[test]
+    fn refresh_takes_in_another_windows_marks_without_writing_and_keeps_unsaved_changes() {
+        let t = TempDir::new("marks-refresh");
+        let roots = t.roots();
+        let file = t.0.join("a.jsonl");
+        let mut one = Marks::load(&roots).unwrap();
+        let mut two = Marks::load(&roots).unwrap();
+        one.pin("a", &file, true);
+        one.save(&roots).unwrap();
+        let written = std::fs::read(path(&roots)).unwrap();
+        two.rename("b", &file, "Unsaved");
+        assert!(!two.pinned("a"));
+        // Read only: another window in the middle of a write does not stop it.
+        let lock = lock_beside(&path(&roots)).unwrap();
+        two.refresh(&roots).unwrap();
+        drop(lock);
+        assert!(two.pinned("a"), "the other window's pin is seen");
+        assert_eq!(two.name("b"), Some("Unsaved"), "this window's own change stays");
+        assert_eq!(std::fs::read(path(&roots)).unwrap(), written, "nothing was written");
+        two.refresh(&roots).unwrap();
+        two.save(&roots).unwrap();
+        let disk = Marks::load(&roots).unwrap();
+        assert_eq!((disk.pinned("a"), disk.name("b")), (true, Some("Unsaved")));
+        // The same field changed in both: the other window's value, and an error, as for a save.
+        one.pin("a", &file, false);
+        two.rename("a", &file, "Mine");
+        one.rename("a", &file, "Theirs");
+        one.save(&roots).unwrap();
+        assert!(two.refresh(&roots).is_err());
+        assert_eq!((two.name("a"), two.pinned("a")), (Some("Theirs"), false));
+    }
+
+    #[test]
+    fn restoring_an_entry_takes_back_all_that_was_set_on_it_and_nothing_else() {
+        let file = Path::new(r"C:\p\a.jsonl");
+        let mut m = Marks::default();
+        m.rename("kept", file, "Kept");
+        let before = m.clone();
+        m.set_handover_from("new", "Old");
+        m.pin("new", file, true);
+        m.rename("kept", file, "Renamed");
+        m.restore_entry("new", &before);
+        assert!(m.data["sessions"].get("new").is_none(), "{}", m.data);
+        assert_eq!(m.name("kept"), Some("Renamed"), "another entry is not touched");
+        m.restore_entry("kept", &before);
+        assert_eq!(m.name("kept"), Some("Kept"));
+        Marks::default().restore_entry("new", &before);
     }
 
     #[test]

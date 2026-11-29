@@ -201,6 +201,9 @@ impl AppState {
         if request.expected_marks.as_ref().is_some_and(|marks| !marks.unchanged(roots)) {
             return Err("Session names changed while opening the handover. Refresh and try again.".into());
         }
+        // The pin is judged as saved, not as this window last saw it: another window may have
+        // pinned or unpinned the session since.
+        self.refresh_marks()?;
         // Persist under the exact UUID, never infer it from file creation time.
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&request.parent).map(str::to_owned);
@@ -214,6 +217,7 @@ impl AppState {
             self.marks = old;
             return Err("Could not record the new session's provenance.".into());
         }
+        // One save for the links and the pin: the file never has the pin on neither session.
         if let Err(e) = self.marks.save(roots) {
             self.marks = old;
             return Err(e.to_string());
@@ -225,48 +229,69 @@ impl AppState {
             self.tabs.place_after(tab, source);
         }
         if result.is_err() {
-            // Roll back only the mark we added. The original session was never touched.
-            self.marks.clear_handover_from(&request.id);
-            self.marks.clear_parent(&request.id);
-            self.marks.clear_handover_launch_name(&request.id);
-            // An earlier handover of the same session keeps its mark.
-            match &earlier {
-                Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
-                None => self.marks.clear_handed_over_to(&request.parent),
-            }
-            // The pin goes back to the session it came from.
-            if pinned {
-                self.undo_pin_move(&request.parent, &request.id);
-            }
-            self.save_marks();
+            self.undo_handover_tab(&request, &old, earlier.as_deref(), pinned);
         } else if pinned {
             self.rebuild_view();
         }
         result.map(drop).map_err(|_| "Could not start Claude Code in a terminal tab.".into())
     }
+
+    /// The new tab did not start: only what `open_handover_tab` added is taken back, each mark by
+    /// itself (the save may have brought in another window's changes, which stay). `before` is
+    /// the marks before the links were set, `earlier` the session `parent` was handed over to
+    /// then, `pinned` whether its pin was moved.
+    pub(crate) fn undo_handover_tab(
+        &mut self,
+        request: &NewHandover,
+        before: &Marks,
+        earlier: Option<&str>,
+        pinned: bool,
+    ) {
+        // The new session never started: its entry (links, reserved name, the pin and the file
+        // noted with it) is as it was, which is none for a new id.
+        self.marks.restore_entry(&request.id, before);
+        // An earlier handover of the same session keeps its mark.
+        match earlier {
+            Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
+            None => self.marks.clear_handed_over_to(&request.parent),
+        }
+        // The pin goes back to the session it came from.
+        if pinned {
+            let file = self.by_id.get(&request.parent).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
+            self.marks.pin(&request.parent, &file, true);
+        }
+        // Until this is saved the file has the pin on a session that does not exist: a save that
+        // fails is tried again, and the exit saves it.
+        self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
+        self.save_marks();
+    }
 }
 
 impl AppState {
+    /// Takes in what another window saved to marks.json since this window last read or wrote it
+    /// (`Marks::refresh`). Nothing in the demo or while the file is read-only here.
+    pub(crate) fn refresh_marks(&mut self) -> Result<(), String> {
+        match &self.source {
+            Source::Real(roots) if !self.marks_read_only => self.marks.refresh(roots).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     /// A handover of a pinned session: the pin moves to the new session (the old one is unpinned,
-    /// so it may be deleted). Nothing when `old` is not pinned. True when the pin moved. Only
-    /// the marks in memory change; the caller saves them with the handover's links.
+    /// so it may be deleted). Nothing when `old` is not pinned, or is `new` itself. True when
+    /// `new` now holds the pin. Only the marks in memory change; the caller saves them with the
+    /// handover's links, in one save.
     pub(crate) fn move_pin(&mut self, old: &str, new: &str, new_file: &Path) -> bool {
-        if !self.marks.pinned(old) {
+        if old.eq_ignore_ascii_case(new) || !self.marks.pinned(old) {
+            return false;
+        }
+        // Pinned already (by the user, while the handover ran): that pin stays as it is.
+        if !self.marks.pinned(new) && !self.marks.pin(new, new_file, true) {
             return false;
         }
         let old_file = self.by_id.get(old).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
-        if self.marks.pin(new, new_file, true) && self.marks.pin(old, &old_file, false) {
-            return true;
-        }
-        self.marks.clear_pinned(new);
-        false
-    }
-
-    /// Puts a pin moved by `move_pin` back on `old`.
-    pub(crate) fn undo_pin_move(&mut self, old: &str, new: &str) {
-        let old_file = self.by_id.get(old).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
-        self.marks.pin(old, &old_file, true);
-        self.marks.clear_pinned(new);
+        self.marks.pin(old, &old_file, false);
+        true
     }
 
     /// Lets a later `claude-switch compact --open` of this user open its tab here.
