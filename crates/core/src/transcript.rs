@@ -269,6 +269,8 @@ impl Reader {
             });
         }
         info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
+        info.delivery = info.delivery.filter(|at| !self.view.active.hides(*at));
+        info.boundaries.retain(|at, _| !self.view.active.hides(*at));
         info.pending =
             self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
                 |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
@@ -607,6 +609,15 @@ impl View {
         let background = matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
             && self.background.notification(id(0), &value, task_payload);
         changes.background_changed |= background;
+        if incoming_user
+            && !flag(&value, "queueTranscriptOnly")
+            && matches!(value["turnOrigin"].as_str(), Some("peer" | "task_notification"))
+        {
+            // Unlike a queued attachment or a transcript-only copy, this delivery starts a
+            // turn. Track its boundary without making it a composer prompt or gate signal.
+            self.chat.delivery = self.chat.delivery.max(Some(offset));
+            self.chat.boundary(offset, chat::TurnBoundary::Delivery);
+        }
         if let Some((kind, text)) = notice {
             self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
             return;
@@ -779,6 +790,9 @@ impl View {
                     _ => ChatPhase::Unknown,
                 };
                 self.chat.observe(offset, phase);
+                if phase == ChatPhase::EndTurn {
+                    self.chat.boundary(offset, chat::TurnBoundary::AssistantEnd);
+                }
                 if let Some(markdown) = content.as_str().filter(|s| !s.is_empty()) {
                     self.add(id(0), timestamp, ItemKind::Assistant { markdown: markdown.into() }, changes);
                 }

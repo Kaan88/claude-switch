@@ -1,5 +1,16 @@
 //! Bounded Chat metadata taken from decoded transcript records, not the terminal screen.
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Keep enough recent boundaries to distinguish a reminder's answer from a delivery that races
+/// the next Chat poll. No extra transcript read is needed.
+const TURN_BOUNDARIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnBoundary {
+    Delivery,
+    AssistantEnd,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -13,6 +24,9 @@ pub struct ChatInfo {
     pub generation: u64,
     pub latest: Option<(u64, Phase)>,
     pub prompt: Option<u64>,
+    /// The newest incoming delivery that starts its own turn, not a prompt the user typed.
+    pub delivery: Option<u64>,
+    pub(super) boundaries: BTreeMap<u64, TurnBoundary>,
     pub pending: Option<u64>,
     pub model: Option<String>,
     pub context: Option<u64>,
@@ -36,6 +50,26 @@ pub struct ChatInfo {
 }
 
 impl ChatInfo {
+    /// The last end record after a prompt but before the next delivery or the given turn start.
+    /// Claude Code can put `end_turn` on both the thinking and the text of one response.
+    pub fn turn_end_before(&self, prompt: u64, next: u64) -> Option<u64> {
+        if next <= prompt {
+            return None;
+        }
+        self.boundaries
+            .range((std::ops::Bound::Excluded(prompt), std::ops::Bound::Excluded(next)))
+            .take_while(|(_, kind)| **kind == TurnBoundary::AssistantEnd)
+            .map(|(&at, _)| at)
+            .last()
+    }
+
+    pub(super) fn boundary(&mut self, at: u64, kind: TurnBoundary) {
+        self.boundaries.insert(at, kind);
+        if self.boundaries.len() > TURN_BOUNDARIES {
+            self.boundaries.pop_first();
+        }
+    }
+
     pub fn usage_offset(&self) -> Option<u64> {
         self.usage_at
     }

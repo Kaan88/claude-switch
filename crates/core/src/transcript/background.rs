@@ -37,6 +37,8 @@ pub enum McpStatus {
     Completed,
     Failed,
     Stopped,
+    /// A notification arrived without a recognized outcome.
+    Reported,
 }
 
 /// A background MCP task as the transcript records it.
@@ -91,14 +93,25 @@ pub(super) struct Background {
     /// MCP tool calls by tool use id: their row and start time.
     mcp_calls: BTreeMap<String, (ItemId, Option<i64>)>,
     /// MCP tasks started, by task id: the call's row, start time, server task id and name.
-    mcp_starts: BTreeMap<String, (ItemId, Option<i64>, String, String)>,
+    mcp_starts: BTreeMap<String, McpStart>,
     /// How each MCP task ended, by task id.
     mcp_ends: BTreeMap<String, McpEnd>,
+    /// Even an unlabeled notification closes a matching MCP task. Retain just its status and
+    /// position so it can match a start loaded later from an earlier page.
+    notifications: BTreeMap<String, McpEnd>,
     /// Agent (or Task) calls by tool use id: whether they asked to run in the background.
     agent_calls: BTreeMap<String, bool>,
     /// The newest `<task-notification>` status by task id. A background agent's task id is its
     /// agent id (the `agent-<id>.jsonl` file's).
     agent_ends: BTreeMap<String, (ItemId, AgentEnd)>,
+}
+
+struct McpStart {
+    tool: ItemId,
+    at: ItemId,
+    time: Option<i64>,
+    job: String,
+    name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,7 +194,10 @@ impl Background {
                 .get(tool)
                 .copied()
                 .unwrap_or((at, details.timestamp.as_deref().and_then(chat::clock_ms)));
-            self.mcp_starts.insert(id.into(), (item, start, job.into(), name.into()));
+            if self.mcp_starts.get(id).is_none_or(|old| old.at < at) {
+                self.mcp_starts
+                    .insert(id.into(), McpStart { tool: item, at, time: start, job: job.into(), name: name.into() });
+            }
         }
         // A stop of an MCP task: the structured result says so, or a stop named a known task.
         let stopped = if structured["task_type"] == "mcp_task" {
@@ -297,6 +313,11 @@ impl Background {
             let origin = if value["type"] == "attachment" { &attachment["origin"] } else { &value["origin"] };
             if let Some((id, end)) = mcp_notification(at, raw, origin, time) {
                 self.mcp_end(id, end);
+            } else if let Some(header) = raw.strip_prefix("<task-notification>") {
+                let header = header.split_once("<result>").map_or(header, |(before, _)| before);
+                if let Some(id) = field(header, "task-id").filter(|id| valid_id(id)) {
+                    self.note_notification(at, id, field(header, "status"), time);
+                }
             }
             return true;
         }
@@ -312,9 +333,20 @@ impl Background {
             if let Some((id, status)) = task.zip(value["status"].as_str()) {
                 self.note_agent(at, id, status);
             }
+            if let Some(id) = task.filter(|id| valid_id(id)) {
+                self.note_notification(at, id, value["status"].as_str(), time);
+            }
             return true;
         }
         false
+    }
+
+    fn note_notification(&mut self, at: ItemId, id: &str, status: Option<&str>, time: Option<&str>) {
+        if self.notifications.get(id).is_none_or(|old| old.at < at) {
+            let status = mcp_status(status);
+            let time = time.and_then(chat::clock_ms);
+            self.notifications.insert(id.into(), McpEnd { at, status, time, summary: None, result: None });
+        }
     }
 
     fn mcp_end(&mut self, id: String, end: McpEnd) {
@@ -333,15 +365,19 @@ impl Background {
         let mut tasks: Vec<McpTask> = self
             .mcp_starts
             .iter()
-            .map(|(id, (tool, start_ms, job, name))| {
-                let end = self.mcp_ends.get(id).filter(|end| end.at > *tool);
+            .map(|(id, start)| {
+                let end = self
+                    .mcp_ends
+                    .get(id)
+                    .filter(|end| end.at > start.at)
+                    .or_else(|| self.notifications.get(id).filter(|end| end.at > start.at));
                 McpTask {
-                    tool: *tool,
+                    tool: start.tool,
                     id: id.clone(),
-                    job: job.clone(),
-                    name: name.clone(),
+                    job: start.job.clone(),
+                    name: start.name.clone(),
                     status: end.map_or(McpStatus::Running, |e| e.status),
-                    start_ms: *start_ms,
+                    start_ms: start.time,
                     end_ms: end.and_then(|e| e.time),
                     summary: end.and_then(|e| e.summary.clone()),
                     result: end.and_then(|e| e.result.clone()),
@@ -417,21 +453,26 @@ fn mcp_start(text: &str) -> Option<(&str, &str, &str)> {
 /// A `<task-notification>` of an MCP task: by its origin (`taskKind: mcp-task`) or its summary
 /// ("MCP task JOB (server/tool) completed.").
 fn mcp_notification(at: ItemId, raw: &str, origin: &Value, time: Option<&str>) -> Option<(String, McpEnd)> {
-    let id = field(raw, "task-id").filter(|id| valid_id(id))?;
-    let summary = field(raw, "summary");
+    let header = raw.split_once("<result>").map_or(raw, |(before, _)| before);
+    let id = field(header, "task-id").filter(|id| valid_id(id))?;
+    let summary = field(header, "summary");
     if origin["taskKind"] != "mcp-task" && !summary.is_some_and(|s| s.starts_with("MCP task ")) {
         return None;
     }
-    let status = match field(raw, "status")? {
-        "completed" | "finished" => McpStatus::Completed,
-        "failed" | "error" => McpStatus::Failed,
-        "stopped" | "killed" | "cancelled" | "canceled" => McpStatus::Stopped,
-        _ => return None,
-    };
+    let status = mcp_status(field(header, "status"));
     // The result is the notification's last part and may itself hold any text.
     let result = result(raw).map(|rest| rest[..rest.floor_char_boundary(MCP_RESULT_MAX)].to_owned());
     let summary = summary.map(|s| s.chars().take(400).collect());
     Some((id.into(), McpEnd { at, status, time: time.and_then(chat::clock_ms), summary, result }))
+}
+
+fn mcp_status(status: Option<&str>) -> McpStatus {
+    match status {
+        Some("completed" | "finished") => McpStatus::Completed,
+        Some("failed" | "error") => McpStatus::Failed,
+        Some("stopped" | "killed" | "cancelled" | "canceled") => McpStatus::Stopped,
+        _ => McpStatus::Reported,
+    }
 }
 
 fn status_xml(text: &str) -> Option<(&str, ShellStatus)> {
@@ -603,5 +644,37 @@ mod tests {
         reader.poll().unwrap();
         let failed = reader.mcp_tasks().into_iter().find(|t| t.id == "kfixture2").unwrap();
         assert_eq!((failed.status, failed.result.as_deref()), (McpStatus::Failed, Some("boom")));
+    }
+
+    #[test]
+    fn an_unlabeled_or_unknown_status_notification_closes_only_its_matching_mcp_start() {
+        let dir = TempDir::new("background-mcp-notifications");
+        let path = dir.0.join("session.jsonl");
+        let start = |tool: &str, id| {
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":[
+                {"type":"text","text":format!("MCP tool \"opencode/opencode_run\" started server-side task job_demo. It was moved to the background as task {id} and keeps running on the server.")}
+            ]}]}})
+        };
+        let notice = |id, status| {
+            json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+                "message":{"content":format!("<task-notification><task-id>{id}</task-id><status>{status}</status></task-notification>")}})
+        };
+        let rows = |values: Vec<Value>| values.into_iter().map(|row| row.to_string() + "\n").collect::<String>();
+        put(&path, &rows(vec![notice("kone", "completed"), start("one", "kone"), start("two", "ktwo")]));
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        assert!(
+            reader.mcp_tasks().iter().all(|task| task.status == McpStatus::Running),
+            "old report, before the start"
+        );
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        let before = reader.chat().latest;
+        write!(file, "{}", rows(vec![notice("other", "failed"), notice("kone", "unexpected")])).unwrap();
+        assert!(reader.poll().unwrap().background_changed);
+        let [running, done] = reader.mcp_tasks().try_into().unwrap();
+        assert_eq!((running.id.as_str(), running.status), ("ktwo", McpStatus::Running));
+        assert_eq!((done.id.as_str(), done.status), ("kone", McpStatus::Reported));
+        assert_eq!(reader.chat().latest, before, "a delivery leaves the composer's gate signal alone");
+        assert!(reader.chat().delivery.is_some(), "no summary needed to start a delivery turn");
+        assert_eq!(reader.chat().prompt, None, "the new turn is not a human prompt");
     }
 }

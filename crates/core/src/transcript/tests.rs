@@ -913,7 +913,10 @@ fn incoming_deliveries_and_their_answers_are_read_without_a_new_human_prompt() {
         let changes = reader.poll().unwrap();
         let id = *changes.added.first().expect("delivery has its own row");
         assert_eq!(reader.item(id).unwrap().kind, ItemKind::Notice { kind, text: text.into() }, "{delivery}");
-        assert_eq!(reader.chat(), before, "not a prompt or a gate signal");
+        let info = reader.chat();
+        assert_eq!((info.latest, info.prompt, info.pending), (before.latest, before.prompt, before.pending));
+        let starts_turn = matches!(delivery["turnOrigin"].as_str(), Some("peer" | "task_notification"));
+        assert_eq!(info.delivery, starts_turn.then_some(id.offset), "only an idle delivery starts a turn");
         let answer = record(json!({"type":"assistant","isSidechain":false,"uuid":"answer","parentUuid":"delivery",
             "version":"2.1.332","message":{"role":"assistant","stop_reason":"end_turn",
             "content":[{"type":"text","text":"I'll check the garden."}]}}));

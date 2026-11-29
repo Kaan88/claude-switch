@@ -7,12 +7,20 @@ pub(super) struct Stamp {
     pub epoch: u64,
     pub(super) generation: u64,
     pub(super) prompt: Option<u64>,
+    pub(super) latest: Option<(u64, super::ChatPhase)>,
+    pub(super) delivery: Option<u64>,
 }
 
 impl Stamp {
     pub fn at(tab: &Tab) -> Self {
         let pane = tab.pane.as_ref().unwrap();
-        Self { epoch: pane.chat.output_epoch, generation: pane.model.chat.generation, prompt: pane.model.chat.prompt }
+        Self {
+            epoch: pane.chat.output_epoch,
+            generation: pane.model.chat.generation,
+            prompt: pane.model.chat.prompt,
+            latest: pane.model.chat.latest,
+            delivery: pane.model.chat.delivery,
+        }
     }
 
     pub fn matches(self, tab: &Tab) -> bool {
@@ -52,6 +60,8 @@ pub(super) struct Owned {
     pub was_resting: bool,
     /// Switch's queued session name pauses its deadline while an interaction hides its input.
     pub rename: bool,
+    /// The verified session an unattended reminder was pasted into.
+    pub goal_session: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +94,8 @@ pub(super) struct LinesWait {
     pub text: String,
     pub images: Vec<u32>,
     pub into_turn: bool,
+    /// Unattended goal reminder pasted from a verified empty idle prompt.
+    pub goal_session: Option<String>,
     /// A command for Claude Code's shell mode: the input shows it as `! command`.
     pub shell: bool,
 }
@@ -137,6 +149,9 @@ pub(super) struct Sent {
     /// The draft's text.
     pub text: String,
     pub images: Vec<u32>,
+    /// A goal reminder is never returned to the user as a draft.
+    pub goal: bool,
+    pub paste_marker: Option<String>,
 }
 
 /// The CLI's input being emptied of a message it put back: one Ctrl+U at a time, each after

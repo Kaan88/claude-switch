@@ -7,7 +7,7 @@ use claude_switch_core::goal::{self, Goal, Paused, Status};
 use claude_switch_core::transcript::{ChatPhase, Item, ItemId, ItemKind};
 
 use super::*;
-use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, PLAIN_IDLE, WORKING_TOOL};
+use crate::view::chat::question::screens::recorded::{FORM_FOUR_SCREEN, PERM_READ_OUTSIDE, PLAIN_IDLE, WORKING_TOOL};
 use crate::view::chat::submission::ready_tests::Live;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -559,4 +559,328 @@ fn with_read_only_marks_a_cleared_or_carried_goal_does_not_come_back_and_a_newer
     let other = "cccccccc-0000-4000-8000-000000000003";
     f.app.carry_goal(other, NEW, id);
     assert_eq!((goal(&mut f).session.as_str(), goal(&mut f).text.as_str()), (NEW, GOAL));
+    assert!(f.app.marks.set_goal(other, "A different goal from the old session"));
+    f.app.carry_goal(other, NEW, id);
+    assert_eq!(goal(&mut f).text, GOAL, "the destination's goal also wins over a carried goal");
+    assert_eq!((f.app.marks.goal(other), f.app.marks.goal(NEW)), (None, Some(GOAL)));
+}
+
+#[test]
+fn an_unreadable_question_is_a_wait_for_the_users_answer() {
+    let mut f = live();
+    set(&mut f);
+    f.show(FORM_FOUR_SCREEN);
+    assert!(reads_as_answer(Some(Reason::QuestionTerminal)));
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).hold, Some(WAIT_ANSWER));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_long_running_first_turn_only_times_out_when_the_input_actually_rests() {
+    let mut f = live();
+    prompt(&mut f, 40, "Look at the cache");
+    set(&mut f);
+    f.tab().pane.as_mut().unwrap().model.chat.pending = Some(50);
+    f.show(WORKING_TOOL);
+    tick(&mut f, goal::RECORD_WAIT * 3);
+    assert!(goal(&mut f).active() && f.writes().is_empty());
+    idle(&mut f); // Esc left a stale pending tool on record, but the terminal is idle.
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).hold, Some("waiting for a turn end on record"));
+    assert!(tick(&mut f, goal::RECORD_WAIT));
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_goal_accepts_only_its_fresh_echo_or_a_single_line_marker_alone() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    input_holds(&mut f, "[Pasted text #1 +2 lines]");
+    tick(&mut f, SECOND / 10);
+    assert!(f.writes().is_empty());
+    input_holds(&mut f, "[Pasted text #1] unrelated text");
+    tick(&mut f, SECOND / 10);
+    assert!(f.writes().is_empty());
+    input_holds(&mut f, "[Pasted text #1]");
+    tick(&mut f, SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(!f.chat().locked() && f.chat().editor.text.is_empty());
+    assert_eq!(goal(&mut f).total, 1);
+}
+
+#[test]
+fn a_failed_echo_withdraws_after_the_window_can_write_again() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    input_holds(&mut f, "[Pasted text #3]");
+    f.now += submission::ECHO_TIMEOUT;
+    let now = f.now;
+    f.app.progress_chat_tabs(now, false); // dialog over Switch or a minimized window
+    f.app.goal_tick(now, false);
+    assert!(f.writes().is_empty(), "no Enter or Ctrl+U with the window blocked");
+    assert!(!f.chat().locked() && f.chat().editor.text.is_empty());
+    assert!(f.chat().goal_withdrawing());
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Failed));
+    let now = now + goal::RECORD_WAIT * 2;
+    f.app.progress_chat_tabs(now, false);
+    assert!(f.writes().is_empty() && f.chat().goal_withdrawing());
+    f.now = now;
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\x15".to_vec()]);
+    idle(&mut f);
+    assert!(!f.chat().goal_withdrawing());
+    assert_eq!(goal(&mut f).total, 0);
+}
+
+#[test]
+fn a_prompt_or_an_unsolicited_turn_can_interrupt_the_echo_but_cannot_receive_its_enter() {
+    for unsolicited in [false, true] {
+        let mut f = live();
+        set(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), paste());
+        if unsolicited {
+            let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
+            info.delivery = Some(50);
+            input_holds(&mut f, &goal::nudge(GOAL)); // The delivery is on record before the screen starts working.
+        } else {
+            f.show(PERM_READ_OUTSIDE);
+        }
+        tick(&mut f, SECOND);
+        assert!(f.writes().is_empty());
+        assert_eq!(goal(&mut f).status, Status::Paused(Paused::Failed));
+        assert!(!f.chat().locked() && f.chat().editor.text.is_empty());
+        if unsolicited {
+            f.show(WORKING_TOOL);
+        }
+        tick(&mut f, goal::RECORD_WAIT * 2);
+        assert!(f.writes().is_empty());
+        if unsolicited {
+            answer(&mut f, 80, "Done with the delivery.");
+        }
+        input_holds(&mut f, &goal::nudge(GOAL));
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()]);
+        idle(&mut f);
+        assert!(!f.chat().goal_withdrawing());
+    }
+}
+
+#[test]
+fn a_failed_enter_never_leaves_a_goal_draft_or_a_press_enter_retry() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "[Pasted text #1]");
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(!f.chat().enter_only() && !f.chat().locked() && f.chat().editor.text.is_empty());
+    assert_eq!((goal(&mut f).status, goal(&mut f).total), (Status::Paused(Paused::Failed), 0));
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\x15".to_vec()]);
+}
+
+#[test]
+fn an_echo_mismatch_or_terminal_takeover_never_erases_the_users_input() {
+    for terminal_input in [false, true] {
+        let mut f = live();
+        set(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), paste());
+        if terminal_input {
+            f.tab().pane.as_mut().unwrap().note_terminal_input();
+        }
+        input_holds(&mut f, if terminal_input { "[Pasted text #2]" } else { "the user's draft" });
+        tick(&mut f, submission::ECHO_TIMEOUT);
+        tick(&mut f, SECOND);
+        assert!(f.writes().is_empty(), "no Enter and no Ctrl+U on unowned input");
+        assert!(!f.chat().locked() && f.chat().editor.text.is_empty());
+        assert_eq!(goal(&mut f).status, Status::Paused(Paused::Failed));
+    }
+}
+
+#[test]
+fn pausing_and_resuming_before_echo_does_not_send_the_old_reminder() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    f.app.toggle_goal(id);
+    input_holds(&mut f, "[Pasted text #2]");
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\x15".to_vec()]);
+    assert_eq!(goal(&mut f).total, 0);
+    f.show(PLAIN_IDLE);
+    reminded(&mut f);
+}
+
+#[test]
+fn an_echo_after_a_session_change_gets_neither_enter_nor_ctrl_u() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    f.tab().session = Some(NEW.into());
+    f.tab().resume_id = Some(NEW.into());
+    input_holds(&mut f, "[Pasted text #1]");
+    tick(&mut f, SECOND);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty() && !f.chat().goal_withdrawing());
+    assert!(f.tab().goal.is_none());
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+#[test]
+fn a_swallowed_enter_with_a_paste_marker_never_puts_the_reminder_back_in_the_box() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    input_holds(&mut f, "[Pasted text #1]");
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    tick(&mut f, SECOND * 10);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\x15".to_vec()]);
+    idle(&mut f);
+    assert!(!f.chat().locked() && f.chat().editor.text.is_empty());
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::RECORD_WAIT);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
+}
+
+#[test]
+fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
+    let mut f = live();
+    f.app.config.chat.goal_nudges = 1;
+    set(&mut f);
+    ends_with(&mut f, "**GOAL WAITING** — the worker has not reported");
+    assert_eq!(line(&goal(&mut f), 1).label, "Goal · waiting");
+    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 0));
+    assert!(f.tab().goal_watches(), "a hidden waiting tab observes its deliveries");
+    prompt(&mut f, 160, "/model");
+    f.tab().pane.as_mut().unwrap().model.chat.latest = Some((170, ChatPhase::EndTurn));
+    tick(&mut f, goal::BACKGROUND_WAIT * 3);
+    assert!(matches!(goal(&mut f).status, Status::Waiting(_)) && f.writes().is_empty());
+    let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
+    info.delivery = Some(200);
+    f.show(WORKING_TOOL);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert!(f.writes().is_empty(), "waking is not permission to send into a turn");
+    answer(&mut f, 250, "The worker reported. I integrated the patch.");
+    idle(&mut f);
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).total, 1);
+}
+
+#[test]
+fn a_waiting_signal_respects_the_floor_and_the_last_text_and_yields_to_user_input() {
+    let mut f = live();
+    answer(&mut f, 40, "GOAL WAITING");
+    set(&mut f);
+    reminded(&mut f); // Previous answer was before the floor.
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL WAITING for a check; I'll see if it's done.".into() });
+    answer(&mut f, 150, "I found the check and fixed two tests.");
+    idle(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 200, "GOAL WAITING for the worker");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).total, 1);
+    prompt(&mut f, 300, "Please check something else");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn every_open_mcp_task_holds_the_goal_until_it_reports() {
+    use claude_switch_core::transcript::McpTask;
+    let mut f = live();
+    set(&mut f);
+    let task = |offset, id: &str| McpTask {
+        tool: ItemId { offset, block: 0 },
+        id: id.into(),
+        job: "fixture".into(),
+        name: "opencode/opencode_run".into(),
+        status: McpStatus::Running,
+        start_ms: None,
+        end_ms: None,
+        summary: None,
+        result: None,
+    };
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![task(5, "k-one"), task(7, "k-two")];
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks[0].status = McpStatus::Failed;
+    answer(&mut f, 100, "The other MCP task still runs.");
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.mcp_tasks[1].status = McpStatus::Reported;
+    model.chat.latest = Some((120, ChatPhase::Active));
+    f.show(WORKING_TOOL);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "its notification turn goes first");
+    answer(&mut f, 150, "I read the results.");
+    idle(&mut f);
+    reminded(&mut f);
+}
+
+#[test]
+fn a_waiting_answer_refunds_its_reminder_when_the_answer_and_a_peer_turn_arrive_together() {
+    use claude_switch_core::transcript::Reader;
+    use serde_json::json;
+
+    let mut f = live();
+    f.app.config.chat.goal_nudges = 1;
+    set(&mut f);
+    reminded(&mut f);
+    let root = crate::testing::Scratch::created("goal-delivery");
+    let path = root.join("session.jsonl");
+    let reminder = json!({"type":"user","message":{"content":goal::nudge(GOAL)}});
+    let thought = json!({"type":"assistant","message":{"id":"response","stop_reason":"end_turn",
+        "content":[{"type":"thinking","thinking":"I'll wait."}]}});
+    let waiting = json!({"type":"assistant","message":{"id":"response","stop_reason":"end_turn",
+        "content":[{"type":"text","text":"GOAL WAITING for the worker"}]}});
+    let peer = json!({"type":"user","isMeta":true,"turnOrigin":"peer",
+        "origin":{"kind":"peer","name":"worker","body":"The tests are done."},"message":{"content":"Peer envelope"}});
+    let answer = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"I saw the report."}});
+    std::fs::write(&path, [reminder, thought, waiting, peer, answer].map(|row| row.to_string() + "\n").concat())
+        .unwrap();
+    let reader = Reader::open(&path, 8192).unwrap();
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.chat = reader.chat();
+    model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+    idle(&mut f);
+    reminded(&mut f); // At the limit without the refund; now only this new reminder counts.
+    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (1, 1));
+}
+
+#[test]
+fn the_end_of_a_task_notification_turn_is_not_the_end_of_an_interrupted_reminder() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    record(&mut f, 120, ItemKind::Assistant { markdown: "I'll take a look.".into() });
+    f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(150);
+    answer(&mut f, 200, "I saw the task notification.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).hold, Some("waiting for a turn end on record"));
+    tick(&mut f, goal::RECORD_WAIT);
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
 }

@@ -1,5 +1,5 @@
 //! A goal Claude Switch keeps for a session: its text, the reminder Switch sends after a turn has
-//! ended, the two phrases Claude ends it with, and the rules for when a reminder may go.
+//! ended, Claude's status phrases, and the rules for when a reminder may go.
 //!
 //! Nothing here reads a file or writes to a terminal. The window gathers the [`Facts`] from the
 //! transcript and its send gate, [`Goal::step`] decides, and the window sends. Claude Code's own
@@ -12,12 +12,10 @@ pub const MAX_CHARS: usize = 400;
 /// Reminders in a row before the goal pauses by itself (Settings › Chat).
 pub const DEFAULT_NUDGES: u8 = 5;
 pub const MAX_NUDGES: u8 = 50;
-/// How long background work (subagents, background shells) holds a reminder back after a turn
-/// ended. Claude Code starts a turn by itself when such work reports; work that never ends (a
-/// server left running) must not hold the goal for good.
+/// How long background work holds a reminder back after a turn ends. A shell then releases the
+/// hold; a subagent or MCP task still running pauses the goal.
 pub const BACKGROUND_WAIT: Duration = Duration::from_secs(600);
-/// How long the CLI's input may rest idle after a reminder with no turn end on record for it
-/// (the Enter was swallowed, or the turn was cut off) before the goal says so and pauses.
+/// How long the CLI's input may rest idle with no turn end on record before the goal pauses.
 pub const RECORD_WAIT: Duration = Duration::from_secs(60);
 /// Reminders in all since the goal was set or resumed, as a multiple of the limit in a row: a
 /// handover starts the count in a row again, so without this a goal that is never met would be
@@ -25,10 +23,13 @@ pub const RECORD_WAIT: Duration = Duration::from_secs(60);
 pub const TOTAL_FACTOR: u16 = 3;
 
 const NUDGE_HEAD: &str = "Continue toward the goal: ";
-const NUDGE_TAIL: &str = "When it is met, start a line with GOAL MET. If you are blocked or need me, start a line \
+const OLD_TAIL: &str = "When it is met, start a line with GOAL MET. If you are blocked or need me, start a line \
      with GOAL BLOCKED and say why.";
+const WAITING_INSTRUCTION: &str =
+    "If you are only waiting for background work or someone else, start a line with GOAL WAITING.";
 const MET: &str = "GOAL MET";
 const BLOCKED: &str = "GOAL BLOCKED";
+const WAITING: &str = "GOAL WAITING";
 /// The longest reason kept from a GOAL BLOCKED line.
 const REASON_CHARS: usize = 200;
 
@@ -43,11 +44,11 @@ pub fn clean(text: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// The reminder sent after a turn: one short line naming the goal and the two ways to end it.
+/// The reminder sent after a turn: one line naming the goal and the status phrases.
 pub fn nudge(goal: &str) -> String {
     let goal = goal.trim();
     let stop = if goal.ends_with(['.', '!', '?', ':', ';']) { "" } else { "." };
-    format!("{NUDGE_HEAD}{goal}{stop} {NUDGE_TAIL}")
+    format!("{NUDGE_HEAD}{goal}{stop} {OLD_TAIL} {WAITING_INSTRUCTION}")
 }
 
 fn squash(text: &str) -> String {
@@ -58,7 +59,8 @@ fn squash(text: &str) -> String {
 /// user's prompts).
 pub fn is_nudge(prompt: &str) -> bool {
     let text = squash(prompt);
-    text.starts_with(NUDGE_HEAD) && text.ends_with(&squash(NUDGE_TAIL))
+    let text = text.strip_suffix(WAITING_INSTRUCTION).unwrap_or(&text).trim_end();
+    text.starts_with(NUDGE_HEAD) && text.ends_with(OLD_TAIL)
 }
 
 /// Whether `prompt` is the reminder for exactly `goal`, spacing aside.
@@ -72,9 +74,10 @@ pub enum Signal {
     Met,
     /// With the reason given, when there is one.
     Blocked(String),
+    Waiting,
 }
 
-/// The last GOAL MET or GOAL BLOCKED of an answer. The phrase counts only in capitals at the
+/// The last goal signal of an answer. The phrase counts only in capitals at the
 /// start of a line, Markdown marks aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`, `✅ GOAL
 /// MET`): never inside a sentence, a quotation, a block quote or a code block, so repeating the
 /// instruction back ("I will say GOAL MET when…") ends nothing. What may follow the phrase is in
@@ -113,7 +116,6 @@ pub fn signal(markdown: &str) -> Option<Signal> {
         }
         let Some((signal, rest)) = line_signal(trimmed) else { continue };
         found = Some(match signal {
-            Signal::Met => Signal::Met,
             Signal::Blocked(_) => {
                 let mut reason = reason(rest);
                 if reason.is_empty()
@@ -125,6 +127,7 @@ pub fn signal(markdown: &str) -> Option<Signal> {
                 }
                 Signal::Blocked(reason)
             }
+            signal => signal,
         });
     }
     found
@@ -151,17 +154,12 @@ fn list_item(line: &str) -> bool {
 }
 
 /// Words that make the line a sentence about the phrase ("GOAL MET when the tests pass").
-const ABOUT: [&str; 8] = ["if", "when", "once", "and", "or", "is", "not", "unless"];
-/// Words a reason for GOAL BLOCKED may start with, with no punctuation before it.
-const REASON: [&str; 3] = ["because", "by", "on"];
+const ABOUT: [&str; 14] =
+    ["if", "when", "once", "and", "or", "is", "not", "unless", "would", "means", "will", "to", "at", "as"];
 
 /// The phrase at the start of `line`, and what follows it on the line. After the phrase:
-/// nothing; closing Markdown marks and then any text that is not a sentence about the phrase
-/// (`**GOAL MET** All tests pass.`); for GOAL MET anything that is not a letter, a digit or a
-/// question mark (`GOAL MET ✔`, `GOAL MET — done`); for GOAL BLOCKED only `:`, a dash, a full
-/// stop, a comma, `!`, or a reason starting with "because", "by" or "on". So "GOAL MET is not
-/// reached yet", "GOAL BLOCKED if I need you", "GOAL BLOCKED and say why" and either with a
-/// question mark are not it.
+/// nothing, or a reason (with a separator for unmarked GOAL MET). Skip punctuation when checking
+/// for a question or a sentence about the phrase, e.g. `**GOAL MET** — when the tests pass`.
 fn line_signal(line: &str) -> Option<(Signal, &str)> {
     // A list number, then any marks that are neither letters nor quotation marks.
     let digits = line.chars().take_while(char::is_ascii_digit).count();
@@ -177,36 +175,33 @@ fn line_signal(line: &str) -> Option<(Signal, &str)> {
         let rest = rest.strip_prefix(|c: char| c.is_whitespace())?.trim_start();
         rest.strip_prefix(words.next()?)
     };
-    let (blocked, rest) = match after(BLOCKED) {
-        Some(rest) => (true, rest),
-        None => (false, after(MET)?),
+    let (signal, rest) = if let Some(rest) = after(BLOCKED) {
+        (Signal::Blocked(String::new()), rest)
+    } else if let Some(rest) = after(WAITING) {
+        (Signal::Waiting, rest)
+    } else {
+        (Signal::Met, after(MET)?)
     };
     // A longer word (METRICS, BLOCKEDX) is something else.
-    if rest.starts_with(char::is_alphanumeric) {
+    if rest.starts_with(|c: char| c.is_alphanumeric() || quote(c)) {
         return None;
     }
     let unmarked = rest.trim_start_matches(['*', '_', '`', '~']);
     let marks = unmarked.len() != rest.len();
     let tail = unmarked.trim_start();
-    let word = tail.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase();
-    let wordy = tail.starts_with(char::is_alphanumeric);
-    let about = tail.starts_with('?') || ABOUT.contains(&word.as_str());
-    let stands = tail.is_empty()
-        || marks && !about
-        || if blocked {
-            tail.starts_with([':', '—', '–', '-', '.', ',', '!']) || REASON.contains(&word.as_str())
-        } else {
-            !wordy && !about
-        };
-    stands.then(|| (if blocked { Signal::Blocked(String::new()) } else { Signal::Met }, rest))
+    let lead = tail.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '?');
+    let word = lead.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    let about = lead.starts_with('?') || ABOUT.iter().any(|about| word.eq_ignore_ascii_case(about));
+    let stands = !about && (signal != Signal::Met || marks || !tail.starts_with(char::is_alphanumeric));
+    stands.then_some((signal, rest))
 }
 
 /// The section a handover gets for a session with a goal: the new chat learns the goal and the
-/// two phrases before the first reminder.
+/// status phrases before the first reminder.
 pub fn handover_section(goal: &str) -> String {
     format!(
         "## Goal kept by Claude Switch\n\n> {}\n\nClaude Switch carries this goal into the new chat and, after a \
-         turn has ended, asks to continue toward it. {NUDGE_TAIL}\n",
+         turn has ended, asks to continue toward it. {OLD_TAIL} {WAITING_INSTRUCTION}\n",
         goal.trim()
     )
 }
@@ -223,14 +218,15 @@ pub enum Paused {
     /// Claude Switch was restarted, or the session was opened again: nothing is sent into a
     /// session by a window that was not told to in this run.
     Restored,
-    /// A reminder was typed but could not be entered; the composer says what to do.
+    /// A reminder was typed but could not be entered.
     Failed,
-    /// A reminder went, but no turn end was recorded for it while the input rested idle: the
-    /// Enter was swallowed, or the turn was cut off.
+    /// No eligible turn end was recorded while the input rested idle.
     Lost,
     /// A subagent still ran when the wait for background work was over: nothing is typed while
     /// an agent may ask for permission.
     Agents,
+    /// An MCP background task did not report within the wait.
+    Mcp,
     /// The limit of reminders in all, across handovers, was reached.
     Total,
 }
@@ -238,6 +234,8 @@ pub enum Paused {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Active,
+    /// Claude said GOAL WAITING at this turn end.
+    Waiting(u64),
     Paused(Paused),
     /// Claude said GOAL MET.
     Met,
@@ -263,9 +261,10 @@ pub struct Goal {
     /// Where the transcript ended when the last reminder went: the next one needs that reminder
     /// recorded at or past it, and a turn end after it.
     sent: Option<u64>,
-    /// The turn end background work was first seen to hold a reminder for, and when.
+    /// Which turn end built-in background work is holding a reminder for, and since when.
     background: Option<(u64, Instant)>,
-    /// Since when the input has rested idle with no turn end on record for the last reminder.
+    mcp_wait: Option<Instant>,
+    /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
 }
 
@@ -289,10 +288,18 @@ pub struct Facts<'a> {
     pub empty: bool,
     /// What Claude's answers of the turn that ended say about the goal.
     pub signal: Option<Signal>,
-    /// Subagents or background shells of the session still run.
+    /// A delivery or new assistant text that can wake a waiting goal.
+    pub wake: Option<u64>,
+    /// The last reminder is the prompt of the turn that gave `signal`, not an earlier turn.
+    pub reminder_answer: bool,
+    /// The reminder's final signal, if a newer delivery arrived in the same transcript read.
+    pub earlier_signal: Option<(u64, Signal)>,
+    /// A background shell of the session is still running.
     pub background: bool,
     /// The terminal's agent list shows a subagent running.
     pub agents: bool,
+    /// An MCP background task still owes a notification.
+    pub mcp: bool,
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a
@@ -316,6 +323,8 @@ pub enum Step {
 }
 
 const WAIT_BACKGROUND: &str = "waiting for background work to report";
+const WAIT_MCP: &str = "waiting for MCP background tasks to report";
+const WAIT_RECORD: &str = "waiting for a turn end on record";
 
 impl Goal {
     /// A goal set now, where the transcript ends at `end`.
@@ -330,6 +339,7 @@ impl Goal {
             floor: Some(end),
             sent: None,
             background: None,
+            mcp_wait: None,
             lost: None,
         })
     }
@@ -347,19 +357,21 @@ impl Goal {
         (self.status != Status::Met).then(|| Self {
             text: self.text.clone(),
             session: session.to_owned(),
-            status: self.status.clone(),
+            // The handover itself starts a new conversation; old offsets don't carry over.
+            status: if self.active() { Status::Active } else { self.status.clone() },
             nudges: 0,
             total: self.total,
             hold: None,
             floor: None,
             sent: None,
             background: None,
+            mcp_wait: None,
             lost: None,
         })
     }
 
     pub fn active(&self) -> bool {
-        self.status == Status::Active
+        matches!(self.status, Status::Active | Status::Waiting(_))
     }
 
     /// The offset from which the window looks for prompts; `None` when it need not look.
@@ -370,16 +382,14 @@ impl Goal {
         }
     }
 
-    /// The offset from which Claude's answers are read for GOAL MET and GOAL BLOCKED: what was
+    /// The offset from which Claude's answers are read for goal signals: what was
     /// said before the goal was set or resumed is not about it. `None` after a handover, whose
     /// first turn already knows the phrases.
     pub fn answers_from(&self) -> Option<u64> {
-        self.floor
-    }
-
-    /// A reminder is on its way or its turn has not ended on record.
-    pub fn awaits_turn(&self) -> bool {
-        self.active() && self.sent.is_some()
+        match self.status {
+            Status::Waiting(end) => Some(end.saturating_add(1).max(self.floor.unwrap_or(0))),
+            _ => self.floor,
+        }
     }
 
     /// The user's Pause, a turn the user stopped, or a message the user sent.
@@ -402,6 +412,7 @@ impl Goal {
         self.floor = Some(end);
         self.sent = None;
         self.background = None;
+        self.mcp_wait = None;
         self.lost = None;
     }
 
@@ -412,6 +423,7 @@ impl Goal {
         self.sent = Some(end);
         self.hold = None;
         self.background = None;
+        self.mcp_wait = None;
         self.lost = None;
         self.floor.get_or_insert(end);
     }
@@ -427,6 +439,7 @@ impl Goal {
         let count = format!("{} of {}", self.nudges.min(limit), limit);
         match &self.status {
             Status::Active => format!("Goal · {count}"),
+            Status::Waiting(_) => "Goal · waiting".into(),
             Status::Met => "Goal met".into(),
             Status::Paused(Paused::Blocked(_)) => "Goal blocked".into(),
             Status::Paused(Paused::Limit) => format!("Goal paused · {count}"),
@@ -439,6 +452,7 @@ impl Goal {
     pub fn state_note(&self) -> Option<String> {
         match &self.status {
             Status::Active => self.hold.map(str::to_owned),
+            Status::Waiting(_) => Some("Claude is waiting; reminders resume after a new turn".into()),
             Status::Met => Some("Claude said the goal is met".into()),
             Status::Paused(Paused::User) => Some("you took over".into()),
             Status::Paused(Paused::Limit) => Some("the limit of reminders in a row was reached".into()),
@@ -446,8 +460,14 @@ impl Goal {
             Status::Paused(Paused::Blocked(why)) => Some(format!("Claude: {why}")),
             Status::Paused(Paused::Restored) => Some("not resumed since this session was opened".into()),
             Status::Paused(Paused::Failed) => Some("the reminder could not be sent".into()),
-            Status::Paused(Paused::Lost) => Some("the last reminder started no turn that ended".into()),
+            Status::Paused(Paused::Lost) if self.sent.is_some() => {
+                Some("the last reminder started no turn that ended".into())
+            }
+            Status::Paused(Paused::Lost) => Some("the last turn has no end on record".into()),
             Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
+            Status::Paused(Paused::Mcp) => {
+                Some("an MCP background task has not reported: resume when it is done".into())
+            }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
         }
     }
@@ -455,20 +475,24 @@ impl Goal {
     /// One look at the tab. Order: the session, the user's own message, the turn's end, what
     /// Claude said, the limit, then what holds a send back.
     pub fn step(&mut self, facts: &Facts<'_>, now: Instant) -> Step {
-        let before = (self.status.clone(), self.hold);
+        let before = (self.status.clone(), self.hold, self.nudges);
         let step = self.decide(facts, now);
-        if step == Step::Wait && before != (self.status.clone(), self.hold) { Step::Changed } else { step }
+        if step == Step::Wait && before != (self.status.clone(), self.hold, self.nudges) { Step::Changed } else { step }
     }
 
     fn decide(&mut self, f: &Facts<'_>, now: Instant) -> Step {
         if f.carrying {
+            self.lost = None;
             self.hold = Some("waiting for the handover");
             return Step::Wait;
         }
         match f.session {
             Some(session) if !session.eq_ignore_ascii_case(&self.session) => return Step::Gone,
             Some(_) if f.loaded => {}
-            _ => return Step::Wait,
+            _ => {
+                self.lost = None;
+                return Step::Wait;
+            }
         }
         if !self.active() {
             self.hold = None;
@@ -480,6 +504,25 @@ impl Goal {
             return Step::Wait;
         }
         self.hold = None;
+        if !f.mcp {
+            self.mcp_wait = None;
+        }
+        if let Some((end, signal)) = &f.earlier_signal
+            && self.sent.is_some_and(|sent| f.nudge_prompt.is_some_and(|prompt| sent <= prompt && prompt < *end))
+        {
+            self.accept_signal(signal, *end, true);
+            if !self.active() {
+                return Step::Wait;
+            }
+        }
+        if let Status::Waiting(end) = self.status {
+            if f.wake.is_none_or(|at| at <= end) {
+                return Step::Wait;
+            }
+            self.status = Status::Active;
+            // Never apply the answer that put us to sleep again, even after a local command.
+            self.floor = Some(end.saturating_add(1).max(self.floor.unwrap_or(0)));
+        }
         let ended = match (f.ended, self.sent) {
             // The last reminder must be on record, and its turn over.
             (Some(end), Some(sent)) => f.nudge_prompt.filter(|at| *at >= sent && end > *at).map(|_| end),
@@ -490,11 +533,13 @@ impl Goal {
             (None, _) => None,
         };
         let Some(end) = ended else {
-            // A reminder went and the input rests idle, yet no turn end is on record for it.
-            if self.sent.is_some() && f.idle {
+            // Missing or interrupted turn, before or after the first reminder.
+            if f.idle {
+                self.hold = Some(WAIT_RECORD);
                 let since = *self.lost.get_or_insert(now);
                 if now.saturating_duration_since(since) >= RECORD_WAIT {
                     self.status = Status::Paused(Paused::Lost);
+                    self.hold = None;
                 }
             } else {
                 self.lost = None;
@@ -506,16 +551,9 @@ impl Goal {
             // After a handover: its first turn has ended; the user's messages count from here.
             self.floor = Some(end);
         }
-        match &f.signal {
-            Some(Signal::Met) => {
-                self.status = Status::Met;
-                return Step::Wait;
-            }
-            Some(Signal::Blocked(why)) => {
-                self.status = Status::Paused(Paused::Blocked(why.clone()));
-                return Step::Wait;
-            }
-            None => {}
+        if let Some(signal) = &f.signal {
+            self.accept_signal(signal, end, f.reminder_answer);
+            return Step::Wait;
         }
         if self.nudges >= f.limit.max(1) {
             self.status = Status::Paused(Paused::Limit);
@@ -525,27 +563,48 @@ impl Goal {
             self.status = Status::Paused(Paused::Total);
             return Step::Wait;
         }
-        if f.background {
-            let since = match self.background {
-                Some((at, since)) if at == end => since,
-                _ => now,
-            };
+        if f.mcp {
+            let since = *self.mcp_wait.get_or_insert(now);
+            if now.saturating_duration_since(since) >= BACKGROUND_WAIT {
+                self.status = Status::Paused(Paused::Mcp);
+            } else {
+                self.hold = Some(WAIT_MCP);
+            }
+            return Step::Wait;
+        }
+        if f.background || f.agents {
+            let since = self.background.filter(|(at, _)| *at == end).map_or(now, |(_, since)| since);
             self.background = Some((end, since));
             if now.saturating_duration_since(since) < BACKGROUND_WAIT {
                 self.hold = Some(WAIT_BACKGROUND);
                 return Step::Wait;
             }
-            // A running agent may draw a permission prompt at any moment: nothing is typed.
             if f.agents {
                 self.status = Status::Paused(Paused::Agents);
                 return Step::Wait;
             }
+        } else {
+            self.background = None;
         }
         if let Some(hold) = f.hold {
             self.hold = Some(hold);
             return Step::Wait;
         }
         Step::Send
+    }
+
+    fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool) {
+        self.status = match signal {
+            Signal::Met => Status::Met,
+            Signal::Blocked(why) => Status::Paused(Paused::Blocked(why.clone())),
+            Signal::Waiting => {
+                if self.sent.take().is_some() && reminder_answer {
+                    self.nudges = self.nudges.saturating_sub(1);
+                    self.total = self.total.saturating_sub(1);
+                }
+                Status::Waiting(end)
+            }
+        }
     }
 }
 
@@ -577,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn the_goal_is_one_clean_line_and_the_reminder_names_it_and_the_two_ways_out() {
+    fn the_goal_is_one_clean_line_and_the_reminder_names_it_and_the_three_signals() {
         assert_eq!(clean("  Ship\n the\tfix \u{7} now  ").as_deref(), Some("Ship the fix now"));
         assert_eq!(clean(" \n\t "), None);
         assert_eq!(clean(&"word ".repeat(200)).unwrap().chars().count(), MAX_CHARS - 1, "cut, without the space");
@@ -585,14 +644,16 @@ mod tests {
         assert_eq!(
             text,
             "Continue toward the goal: Ship the fix. When it is met, start a line with GOAL MET. If you are blocked \
-             or need me, start a line with GOAL BLOCKED and say why."
+             or need me, start a line with GOAL BLOCKED and say why. If you are only waiting for background work or \
+             someone else, start a line with GOAL WAITING."
         );
-        assert!(!text.contains('\n') && text.len() < 200);
+        assert!(!text.contains('\n'));
         assert!(nudge("Is it done?").starts_with("Continue toward the goal: Is it done? When"));
         assert!(is_nudge(&text) && is_nudge_for(&text, "Ship the fix") && !is_nudge_for(&text, "Ship"));
         assert!(is_nudge_for(&text.replace(" When", "\n  When"), " Ship the fix "), "spacing aside");
         assert!(!is_nudge("Continue toward the goal: mine, typed by hand"));
         assert!(!is_nudge("Please continue."));
+        assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {OLD_TAIL}")), "older reminders are still Switch's");
     }
 
     #[test]
@@ -600,6 +661,7 @@ mod tests {
         for text in [
             "GOAL MET",
             "GOAL MET.",
+            "GOAL MET — all 41 tests pass",
             "**GOAL MET**",
             "**GOAL MET.** All tests pass.",
             "## GOAL MET",
@@ -642,6 +704,22 @@ mod tests {
             "GOAL BLOCKED?",
             "GOAL BLOCKED when something is missing",
             "- **GOAL MET** when the tests pass\n- **GOAL BLOCKED** if I need you",
+            "- **GOAL MET** — when the tests pass",
+            "- **GOAL BLOCKED** — if I need you",
+            "GOAL BLOCKED: if I need you",
+            "GOAL MET: when everything passes",
+            "`GOAL MET` would end the reminders",
+            "**GOAL MET** means done",
+            "GOAL WAITING: WHEN the work is in the background",
+            "**GOAL WAITING** — will release us",
+            "- `GOAL WAITING` to pause",
+            "GOAL WAITING — at the beginning of a line",
+            "GOAL WAITING — as a status",
+            "> GOAL WAITING",
+            "\"GOAL WAITING\"",
+            "```\nGOAL WAITING\n```",
+            "GOAL WAITING: ?",
+            "GOAL WAITINGROOM",
             "Some text.\n\n    GOAL BLOCKED: no",
             "The line `GOAL BLOCKED` would stop the reminders.",
             "",
@@ -666,12 +744,25 @@ mod tests {
         assert_eq!(signal("GOAL BLOCKED by a missing key"), blocked("by a missing key"));
         assert_eq!(signal("**GOAL BLOCKED** I need the password"), blocked("I need the password"));
         assert_eq!(signal("GOAL BLOCKED."), blocked(""));
+        for (line, why) in [
+            ("GOAL BLOCKED (need the staging password)", "(need the staging password)"),
+            ("GOAL BLOCKED; I need a choice", "I need a choice"),
+            ("GOAL BLOCKED I need you to choose", "I need you to choose"),
+            ("GOAL BLOCKED due to networking", "due to networking"),
+            ("GOAL BLOCKED until access returns", "until access returns"),
+            ("GOAL BLOCKED waiting for access", "waiting for access"),
+            ("GOAL BLOCKED pending approval", "pending approval"),
+        ] {
+            assert_eq!(signal(line), blocked(why), "{line}");
+        }
         let long = format!("GOAL BLOCKED: {}", "x".repeat(400));
         let Some(Signal::Blocked(why)) = signal(&long) else { panic!("blocked") };
         assert_eq!(why.chars().count(), REASON_CHARS + 1, "cut, with an ellipsis");
         // Blocked first, then solved in the same answer; and the other way round.
         assert_eq!(signal("GOAL BLOCKED: no key\n\nFound it in the vault.\n\nGOAL MET"), Some(Signal::Met));
         assert_eq!(signal("GOAL MET\n\nWait, one test is flaky.\n\nGOAL BLOCKED: flaky test"), blocked("flaky test"));
+        assert_eq!(signal("GOAL BLOCKED: no key\n**GOAL WAITING** — a teammate is fetching it"), Some(Signal::Waiting));
+        assert_eq!(signal("GOAL WAITING for the build"), Some(Signal::Waiting));
     }
 
     #[test]
@@ -826,17 +917,18 @@ mod tests {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
-        assert!(g.awaits_turn());
+        assert!(g.sent.is_some());
         // The Enter was swallowed: the old end is still the newest record, the input is idle.
         f.nudge_prompt = None;
         f.ended = Some(150);
         f.idle = true;
-        assert_eq!(g.step(&f, now), Step::Wait);
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_RECORD));
         // A turn that shows (not idle) starts the wait again.
         f.idle = false;
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Wait);
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
         f.idle = true;
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Wait);
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
         assert_eq!(g.step(&f, now + RECORD_WAIT * 2 - Duration::from_secs(1)), Step::Wait);
         assert_eq!(g.step(&f, now + RECORD_WAIT * 2), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Lost));
@@ -847,6 +939,86 @@ mod tests {
         g.step(&f, now);
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Lost));
+    }
+
+    #[test]
+    fn an_idle_incomplete_turn_before_the_first_reminder_also_has_a_bounded_hold() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 10), Step::Wait, "a running turn is not a lost one");
+        f.idle = true;
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 20), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_RECORD));
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 21), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Lost));
+        assert_eq!(g.state_note().as_deref(), Some("the last turn has no end on record"));
+        assert_eq!(g.total, 0);
+    }
+
+    #[test]
+    fn waiting_refunds_only_its_own_reminder_once_even_at_the_total_cap() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.limit = 1;
+        g.total = TOTAL_FACTOR - 1;
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(200);
+        f.wake = Some(200);
+        f.signal = Some(Signal::Waiting);
+        f.reminder_answer = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(200), 0, TOTAL_FACTOR - 1));
+        assert_eq!(g.label(1), "Goal · waiting");
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT * 2), Step::Wait);
+        f.ended = Some(240); // e.g. a local command's output is not a new turn
+        assert_eq!(g.step(&f, now), Step::Wait);
+        f.reminder_answer = false;
+        f.wake = Some(300);
+        f.ended = None;
+        f.signal = None;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.status, Status::Active, "a delivery woke the goal, but the turn is still running");
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Wait);
+        f.ended = Some(350);
+        f.signal = Some(Signal::Waiting);
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!((g.nudges, g.total), (0, TOTAL_FACTOR - 1), "a different turn refunds nothing");
+        assert!(g.pause(), "the user can pause a waiting goal");
+    }
+
+    #[test]
+    fn a_delivery_does_not_override_the_reminders_met_or_blocked_answer() {
+        let now = Instant::now();
+        for (signal, status) in [
+            (Signal::Met, Status::Met),
+            (Signal::Blocked("need access".into()), Status::Paused(Paused::Blocked("need access".into()))),
+        ] {
+            let (mut g, mut f) = (goal(), facts());
+            assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+            f.earlier_signal = Some((200, signal));
+            f.wake = Some(250);
+            f.ended = Some(300);
+            assert_eq!(g.step(&f, now), Step::Changed);
+            assert_eq!(g.status, status);
+        }
+    }
+
+    #[test]
+    fn open_mcp_tasks_time_out_across_turns_without_sending_and_release_when_all_report() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.mcp = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        f.ended = Some(200);
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        assert_eq!(g.total, 0);
+        g.resume(201);
+        assert_eq!(g.step(&f, now), Step::Changed);
+        f.mcp = false;
+        assert_eq!(g.step(&f, now), Step::Send);
     }
 
     #[test]

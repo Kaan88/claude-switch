@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use claude_switch_core::goal::{self, Facts, Goal, Paused, Signal, Status, Step};
-use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind};
+use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus};
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
 
@@ -65,7 +65,7 @@ pub(super) fn line(goal: &Goal, limit: u8) -> Line {
         None => goal.text.clone(),
     };
     let (toggle, tone) = match goal.status {
-        Status::Active => (Some("Pause"), Tone::Running),
+        Status::Active | Status::Waiting(_) => (Some("Pause"), Tone::Running),
         Status::Paused(_) => (Some("Resume"), Tone::Paused),
         Status::Met => (None, Tone::Met),
     };
@@ -79,7 +79,7 @@ pub(crate) fn tab_tip(goal: &Goal, limit: u8) -> String {
 }
 
 /// Where the session's transcript ends now; what is recorded later is at or past it.
-fn transcript_end(pane: &crate::view::Pane) -> u64 {
+pub(super) fn transcript_end(pane: &crate::view::Pane) -> u64 {
     pane.transcript_end()
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)))
 }
@@ -102,8 +102,23 @@ fn current_session(tab: &Tab) -> Option<String> {
     goal_session(tab).or_else(|| tab.session.clone())
 }
 
+pub(super) fn matches_session(tab: &Tab, session: &str) -> bool {
+    tab.session.as_deref().is_none_or(|current| current.eq_ignore_ascii_case(session))
+        && goal_session(tab).is_some_and(|current| current.eq_ignore_ascii_case(session))
+}
+
 fn reads_as_answer(reason: Option<Reason>) -> bool {
-    matches!(reason, Some(Reason::Question | Reason::Approval | Reason::Menu | Reason::Permission | Reason::Tool))
+    matches!(
+        reason,
+        Some(
+            Reason::Question
+                | Reason::QuestionTerminal
+                | Reason::Approval
+                | Reason::Menu
+                | Reason::Permission
+                | Reason::Tool
+        )
+    )
 }
 
 /// Why the composer's send would not take a reminder in this tab now. The same checks a typed
@@ -152,7 +167,13 @@ fn rests(tab: &Tab, now: Instant) -> bool {
     let Some(pane) = tab.pane.as_ref() else { return false };
     let chat = &pane.chat;
     let (gate, reason) = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
-    reason.is_none() && matches!(gate, super::Gate::Ready | super::Gate::Check) && chat.quiet(now) && !chat.locked()
+    reason.is_none()
+        && matches!(gate, super::Gate::Ready | super::Gate::Check)
+        && !matches!(tab.program_title.as_str(), "Claude Code — Working" | "Claude Code — Running")
+        && (chat.screen_idle(&tab.term, now)
+            || pane.model.chat.pending.is_none() && chat.screen_resting(&tab.term, now))
+        && !chat.locked()
+        && !chat.command_in_flight()
 }
 
 /// What the transcript says: the user's own newest prompt and the newest recorded reminder from
@@ -163,6 +184,9 @@ struct Read {
     ended: Option<u64>,
     empty: bool,
     signal: Option<Signal>,
+    wake: Option<u64>,
+    reminder_answer: bool,
+    earlier_signal: Option<(u64, Signal)>,
 }
 
 fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
@@ -171,9 +195,11 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     let (mut user_prompt, mut nudge_prompt) = (None, None);
     if let Some(from) = goal.judged_from() {
         for (id, item) in items.range(ItemId { offset: from, block: 0 }..).rev() {
-            let ItemKind::Prompt { text, synthetic: false, .. } = &item.kind else { continue };
+            let ItemKind::Prompt { text, synthetic: false, queued, .. } = &item.kind else { continue };
             if goal::is_nudge_for(text, &goal.text) {
-                nudge_prompt.get_or_insert(id.offset);
+                if !queued {
+                    nudge_prompt.get_or_insert(id.offset);
+                }
             } else if !goal::is_nudge(text) && !text.trim_start().starts_with('/') {
                 // A reminder for an earlier wording of the goal is Switch's too. A slash command
                 // is no message: `/model`, or the `/rename` Switch itself sends after a handover.
@@ -181,27 +207,58 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             }
         }
     }
-    let ended = info.latest.filter(|(_, phase)| *phase == ChatPhase::EndTurn && info.pending.is_none()).map(|x| x.0);
+    let ended = info.latest.and_then(|(at, phase)| {
+        (phase == ChatPhase::EndTurn && info.pending.is_none() && info.delivery.is_none_or(|delivery| delivery < at))
+            .then_some(at)
+    });
     // Only the turn's last text, and only what was written since the goal was set or resumed:
     // an earlier turn's GOAL MET is not about a goal taken up after it, and "blocked on X, let
     // me look" in the middle of a turn that went on is not the turn's word.
-    let turn = info.prompt.map_or(0, |at| at.saturating_add(1)).max(goal.answers_from().unwrap_or(0));
-    let last = || {
-        items.range(ItemId { offset: turn, block: 0 }..).rev().find_map(|(_, item)| match &item.kind {
-            ItemKind::Assistant { markdown } if !markdown.trim().is_empty() => Some(markdown),
-            _ => None,
-        })
+    let boundary = info.prompt.max(info.delivery);
+    let turn = boundary.map_or(0, |at| at.saturating_add(1)).max(goal.answers_from().unwrap_or(0));
+    let last_text = |from, through| {
+        items.range(ItemId { offset: from, block: 0 }..=ItemId { offset: through, block: usize::MAX }).rev().find_map(
+            |(id, item)| match &item.kind {
+                ItemKind::Assistant { markdown } if !markdown.trim().is_empty() => Some((id.offset, markdown)),
+                _ => None,
+            },
+        )
     };
-    let signal = ended.and_then(|_| last()).and_then(|text| goal::signal(text));
+    let last = info.latest.filter(|(latest, _)| *latest >= turn).and_then(|(latest, _)| last_text(turn, latest));
+    let signal = ended.and(last).and_then(|(_, text)| goal::signal(text));
+    // A later local command's output is not a wake. Nor is an answer to another Switch
+    // reminder started after we went to sleep (e.g. one that was recorded late).
+    let switch_turn = match (&goal.status, info.prompt) {
+        (Status::Waiting(end), Some(prompt)) if prompt > *end && Some(prompt) == boundary => items
+            .get(&ItemId { offset: prompt, block: 0 })
+            .is_some_and(|item| matches!(&item.kind, ItemKind::Prompt { text, .. } if goal::is_nudge(text))),
+        _ => false,
+    };
+    let wake = info.delivery.max(last.filter(|_| !switch_turn).map(|(at, _)| at));
+    let reminder_answer = nudge_prompt.is_some() && nudge_prompt == boundary;
+    let over_before_delivery = nudge_prompt.zip(info.delivery).filter(|(at, next)| at < next);
+    let prior_end = over_before_delivery.and_then(|(at, next)| info.turn_end_before(at, next));
+    let earlier_signal = nudge_prompt.zip(prior_end).and_then(|(at, end)| {
+        let (_, text) = last_text(at + 1, end)?;
+        Some((end, goal::signal(text)?))
+    });
+    if over_before_delivery.is_some() && prior_end.is_none() {
+        // The delivery's end cannot substitute for the end of an interrupted reminder.
+        nudge_prompt = None;
+    }
     let empty = info.latest.is_none() && info.prompt.is_none() && items.is_empty() && !pane.chat.first_sent;
-    Read { user_prompt, nudge_prompt, ended, empty, signal }
+    Read { user_prompt, nudge_prompt, ended, empty, signal, wake, reminder_answer, earlier_signal }
 }
 
 /// The terminal's agent list shows a subagent running: Claude Code starts a turn by itself when
 /// it reports, and it may ask for permission at any moment.
-fn agents_running(pane: &crate::view::Pane) -> bool {
+pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
     use crate::view::agent_status::State;
     pane.model.agents.iter().any(|agent| pane.model.agent_status(agent).state == State::Running)
+}
+
+pub(super) fn mcp_running(pane: &crate::view::Pane) -> bool {
+    pane.model.mcp_tasks.iter().any(|task| task.status == McpStatus::Running)
 }
 
 impl Tab {
@@ -265,14 +322,13 @@ impl AppState {
         // A reminder is on the CLI's input and the gate waits to see it there before Enter.
         if let Some(end) = tab.goal_sending {
             let chat = &pane.chat;
-            if chat.error.is_none() && chat.waiting().is_some() {
+            if chat.goal_echo_pending() {
                 return Step::Wait;
             }
             tab.goal_sending = None;
-            if chat.error.is_none() && chat.editor.text.is_empty() && !chat.locked() {
+            if chat.error.is_none() && chat.editor.text.is_empty() && !chat.goal_withdrawing() {
                 goal.sent(end);
-            } else {
-                // Typed but not entered: the composer says what to do, as for any send.
+            } else if goal.active() {
                 goal.failed();
             }
             return Step::Changed;
@@ -293,12 +349,15 @@ impl AppState {
             facts.ended = read.ended;
             facts.empty = read.empty;
             facts.signal = read.signal;
+            facts.wake = read.wake;
+            facts.reminder_answer = read.reminder_answer;
+            facts.earlier_signal = read.earlier_signal;
+            facts.mcp = mcp_running(pane);
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
-            // After a reminder: does the input rest idle with no turn to show for it?
-            facts.idle = goal.awaits_turn() && may_write && rests(tab, now);
+            facts.idle = goal.active() && may_write && rests(tab, now);
             if goal.active() && (read.ended.is_some() || read.empty) {
                 facts.agents = agents_running(pane);
-                facts.background = facts.agents || pane.model.running_shells() > 0;
+                facts.background = pane.model.running_shells() > 0;
                 let handover = tab.in_place.is_some()
                     || self.auto_handover_making(id)
                     || self
@@ -320,6 +379,7 @@ impl AppState {
         let tab = self.tabs.get_mut(id).unwrap();
         let goal = tab.goal.as_mut().unwrap();
         if agent_view && goal.active() && !carrying {
+            goal.step(&facts, now); // No main-session sample: stop timing a missing end.
             let changed = goal.hold.replace(WAIT_AGENT) != Some(WAIT_AGENT);
             return if changed { Step::Changed } else { Step::Wait };
         }
@@ -349,9 +409,7 @@ impl AppState {
             return false; // Not verified as the goal's session right now: looked at again next tick.
         }
         let Some(tab) = self.tabs.get_mut(id) else { return false };
-        if current_session(tab).is_none_or(|current| !current.eq_ignore_ascii_case(&session))
-            || held(tab, now, true, false).is_some()
-        {
+        if !matches_session(tab, &session) || held(tab, now, true, false).is_some() {
             return false;
         }
         let pane = tab.pane.as_mut().unwrap();
@@ -369,7 +427,7 @@ impl AppState {
             tab.goal.as_mut().unwrap().sent(end);
             return true;
         }
-        if chat.error.is_none() && chat.queue.is_none() && chat.waiting().is_some() {
+        if chat.goal_echo_pending() {
             tab.goal_sending = Some(end);
             return true;
         }
@@ -377,8 +435,7 @@ impl AppState {
             // Held by the gate after all: taken back, so nothing of the goal's waits in the box.
             chat.stop_waiting();
         }
-        if chat.locked() || chat.recovery_notice().is_some() {
-            // Typed but not entered: the composer says what to do, as for any send.
+        if chat.goal_withdrawing() {
             tab.goal.as_mut().unwrap().failed();
             return true;
         }
@@ -421,6 +478,7 @@ impl AppState {
         let Some(session) = goal_session(tab) else { return };
         let Some(pane) = &tab.pane else { return };
         let Some(goal) = Goal::new(text, &session, transcript_end(pane)) else { return };
+        tab.pane.as_mut().unwrap().chat.cancel_goal_echo(now);
         let text = goal.text.clone();
         tab.goal = Some(goal);
         // A reminder of the goal before, still on its way, is not this goal's.
@@ -430,15 +488,22 @@ impl AppState {
     }
 
     pub(crate) fn clear_goal(&mut self, id: u64) {
-        let Some(goal) = self.tabs.get_mut(id).and_then(|tab| tab.goal.take()) else { return };
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        let Some(goal) = tab.goal.take() else { return };
+        if let Some(pane) = &mut tab.pane {
+            pane.chat.cancel_goal_echo(Instant::now());
+        }
+        tab.goal_sending = None;
         self.goal_persist(&goal.session, None);
     }
 
     /// Pause, or Resume (which also takes a met goal up again).
     pub(crate) fn toggle_goal(&mut self, id: u64) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
-        let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else { return };
+        let (Some(goal), Some(pane)) = (&mut tab.goal, &mut tab.pane) else { return };
         if goal.pause() {
+            pane.chat.cancel_goal_echo(Instant::now());
+            tab.goal_sending = None;
             return;
         }
         // A met goal was forgotten on disk: taken up again, it is kept again.
@@ -455,6 +520,10 @@ impl AppState {
         if let Some(goal) = &mut tab.goal {
             goal.pause();
         }
+        if let Some(pane) = &mut tab.pane {
+            pane.chat.cancel_goal_echo(Instant::now());
+        }
+        tab.goal_sending = None;
     }
 
     /// Switch's own handover took the session on as `new`: in the tab `to`, the goal goes on
@@ -472,12 +541,15 @@ impl AppState {
                 tab.goal = None;
             }
         }
-        let text = carried.as_ref().map(|goal| goal.text.clone());
-        // Only a goal that was carried: one set in the tab while the handover ran (it belongs to
-        // the session the tab runs now) stays.
-        if let Some(tab) = self.tabs.get_mut(to).filter(|_| carried.is_some()) {
+        // A goal set for the destination while the handover ran wins over the carried one.
+        let mut text = carried.as_ref().map(|goal| goal.text.clone());
+        if let Some(tab) = self.tabs.get_mut(to).filter(|_| carried.is_some())
+            && tab.goal.is_none()
+        {
             tab.goal = carried;
             tab.goal_sending = None;
+        } else if self.tabs.get(to).is_some_and(|tab| tab.goal.is_some()) {
+            text = None;
         }
         // This window's marks change even when they cannot be saved (see `goal_persist`).
         let cleared = self.marks.clear_goal(old);
@@ -489,7 +561,7 @@ impl AppState {
     fn goal_items(&self, id: u64) -> Vec<Item<u32>> {
         let goal = self.tabs.get(id).and_then(|tab| tab.goal.as_ref());
         let toggle = match goal.map(|goal| &goal.status) {
-            Some(Status::Active) => "Pause goal",
+            Some(Status::Active | Status::Waiting(_)) => "Pause goal",
             Some(Status::Paused(Paused::Blocked(_))) => "Resume goal (no longer blocked)",
             Some(Status::Met) => "Take goal up again",
             _ => "Resume goal",

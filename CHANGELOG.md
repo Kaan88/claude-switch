@@ -5,11 +5,15 @@
 - A goal kept by Switch, as a softer stand-in for Claude Code's `/goal`: set one line per session
   from the tab's menu or the message box's right-click menu. After each turn of the main session
   Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
-  It stops by itself when Claude starts a line with GOAL MET or GOAL BLOCKED, after five
-  reminders in a row (Settings › Chat) or fifteen in all across handovers, and when you send a
-  message or press Stop; Resume is one click. It never interrupts a question or permission card, a draft, a subagent's conversation or
-  a handover, follows the session through Switch's handover, and comes back paused after a
-  restart. Claude Code's own `/goal` and hooks are not used.
+  It stops when Claude starts a line with GOAL MET or GOAL BLOCKED, after five reminders in a
+  row (Settings › Chat) or fifteen in all across handovers, and when you send a message or press
+  Stop. GOAL WAITING uses neither limit and holds reminders until a turn starts on its own.
+  Open MCP tasks hold reminders until they report; after ten minutes, an unreported MCP task
+  or a still-running subagent pauses the goal. A running background shell holds a reminder for
+  up to ten minutes, then the reminder goes when the normal send gate allows it.
+  The goal never interrupts a question, permission card, draft or handover, follows the session
+  through Switch's handover, and comes back paused after a restart. Claude Code's own `/goal`
+  and hooks are not used.
 
 ## 0.1.8 (2026-11-29)
 

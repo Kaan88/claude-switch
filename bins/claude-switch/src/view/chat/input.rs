@@ -297,7 +297,7 @@ impl AppState {
             }
             let work = Self::has_chat_work(tab);
             let notice = tab.watches_rename_notice(now);
-            // A running goal reads a hidden tab's turn end and gate, at the notice's slow pace.
+            // A running or waiting goal reads a hidden tab's turn end and gate once a second.
             let goal = tab.goal_watches();
             if !shown && !work && !notice && !goal {
                 continue;
@@ -335,6 +335,7 @@ impl AppState {
                 && chat.handover_read.is_none()
                 && chat.question_notice().is_none()
                 && !chat.managed_rename_in_flight()
+                && !chat.goal_withdrawing()
             {
                 continue;
             }
@@ -377,6 +378,7 @@ impl AppState {
         tab.pane.as_ref().is_some_and(|pane| {
             tab.cli_rename.is_some()
                 || pane.chat.managed_rename_in_flight()
+                || pane.chat.goal_withdrawing()
                 || pane.chat.handover_read.is_some()
                 || pane.chat.question_notice().is_some()
                 || pane.chat.enabled

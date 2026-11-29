@@ -1050,17 +1050,19 @@ composer's own send, so the gate's every check applies and Switch never writes t
 itself:
 
     Continue toward the goal: <goal>. When it is met, start a line with GOAL MET. If you are
-    blocked or need me, start a line with GOAL BLOCKED and say why.
+    blocked or need me, start a line with GOAL BLOCKED and say why. If you are only waiting for
+    background work or someone else, start a line with GOAL WAITING.
 
 "Ended" is read from the transcript (the newest record is an `end_turn` with no call pending)
 and "may send" from the gate ("What counts as ready": the screen's idle, quiet input, no card,
 menu or permission prompt). After the first reminder the next one needs more than an idle
 screen: the reminder Switch sent must be on record (a prompt that reads the same, spacing aside,
 at or past where the transcript ended when it went) and the turn's end must come after it. A
-turn that Claude Code starts by itself (a background agent's report), a command's output or a
-late record of the turn before therefore never counts as the reminder's turn, and an interrupted
-turn (no `end_turn`) sends nothing. A goal set at an idle prompt reminds at once; set while a
-turn runs, after that turn; in a new chat with nothing in it, the reminder is the first message.
+command's output or an old turn end alone therefore cannot release another reminder. Task
+notifications and peer messages that start turns are tracked separately from prompts the user
+typed: their completion cannot stand in for an interrupted reminder's turn end. A goal set at an idle
+prompt reminds at once; set while a turn runs, after that turn; in a new chat with nothing in
+it, the reminder is the first message.
 
 **What holds a reminder back** (the goal's line says which): a dialog over the window or a
 minimized window; a handover of the session being written, waiting for review or continuing in
@@ -1070,46 +1072,55 @@ the message box (the box is never filled over a draft, and nothing is typed besi
 or staged send, a command in flight or messages waiting in Claude Code's queue; keys typed in
 the terminal within the last three seconds; a subagent's conversation open in the view (the box
 then sends to that agent and the model holds its records: nothing is read or sent until ‹ Back);
-subagents the terminal's list shows running or background shells still running, for at most ten
-minutes after the turn ended (Claude Code starts a turn itself when they report, and a server
-left running must not hold the goal for good); and anything else that keeps the input from
-reading idle. After the ten minutes a background shell no longer holds the reminder, but a
-subagent still listed as running pauses the goal instead ("a subagent is still running: resume
-when it has reported"): such an agent may draw a permission prompt at any moment, and nothing
-is typed under it.
+and anything else that keeps the input from reading idle.
+
+**Background work.** After a turn ends, a running background shell holds the reminder for up to
+ten minutes. If the shell is still running then, Switch sends the reminder once the usual gate
+allows it; a server left running must not hold the goal for good. A subagent still listed as
+running after the wait pauses the goal instead, since the agent may ask for permission. Switch
+also holds reminders while any MCP background task is open. The CLI's tool result names the task
+it moved to the background, and a notification with that task ID closes it regardless of status
+(a recorded stop also closes it). If MCP work still has not reported ten minutes after first
+holding a reminder, Switch pauses with a note instead of prompting Claude to poll. If a
+notification starts a turn, the usual gate still makes Switch wait for that turn to end.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
-turn: the line is pasted, and Enter goes only once the CLI's input line shows exactly that line
-(five seconds at most), so a permission prompt or menu drawn between the paste and Enter never
-gets the Enter. Meanwhile the box shows the reminder locked, as for any staged send. If the
-gate would only hold it (nothing was typed), it is taken back and tried again later, so the box
-never keeps a waiting message of Switch's. A reminder that was typed and not entered (the line
-never showed, the Enter write failed, keys in the terminal) is left to the composer's own
-notice and recovery, and pauses the goal ("the reminder could not be sent"). A reminder that
-was entered but has no turn end on record while the input then rests for a minute with nothing
-of Chat's on its way (Claude Code swallowed the Enter, or the turn was cut off with Esc) pauses
-it too ("the last reminder started no turn that ended") rather than leave it waiting unseen.
+turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
+line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
+permission prompt nor a new turn gets the Enter. The box is locked only while the send is staged.
+If nothing was typed, Switch drops the draft and tries again later. If the paste or echo fails,
+Switch clears the box and pauses the goal. It takes its paste off the CLI's input with Ctrl+U when
+the same session's input is visible, at rest and still shows the owned paste; it cannot clear a
+line it no longer owns and says to check the terminal if it could not clear it.
+
+If there's no eligible turn end on record, before or after the first reminder, Switch shows a
+hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. It pauses
+after a minute of that idle state (for example, after Esc or a swallowed Enter), not while a turn
+is visibly running.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
 
-- **GOAL MET** or **GOAL BLOCKED** in the last text Claude wrote in the turn that ended (not
+- **GOAL MET**, **GOAL BLOCKED** or **GOAL WAITING** in the last text Claude wrote in the turn that ended (not
   what it wrote before more work: "GOAL BLOCKED on the fixture, let me look…" in the middle of
   a turn that went on says nothing; within that text the last phrase wins). Only text written
   since the goal was set or resumed counts, so Resume, "Take goal up again" or a new goal is not
   undone by the turn before. The phrase counts only in capitals at the start of a line, Markdown
   marks aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`, `1. GOAL MET`, an emoji before
   it): never inside a sentence, a quotation mark, a block quote or a code block (four spaces
-  make one only outside a list), so repeating the instruction back ends nothing. After the
-  phrase may come nothing; closing marks and then any text (`**GOAL MET** All tests pass.`)
-  unless it starts a sentence about the phrase (if, when, once, and, or, is, not, unless, or a
-  question mark); for GOAL MET anything that is no letter, digit or question mark (`GOAL MET
-  ✔`, `GOAL MET — done`); for GOAL BLOCKED only `:`, a dash, a full stop, a comma, `!`, or a
-  reason that starts with "because", "by" or "on". So "GOAL MET is not reached yet", "- GOAL
-  BLOCKED if I need you", "GOAL BLOCKED and say why" and "GOAL BLOCKED?" are not it. The reason
-  shows on the chip's line (the rest of the line, else the next line, at most 200 characters).
+  make one only outside a list), so repeating the instruction back ends nothing. The phrase can
+  stand alone or be followed by a reason (`GOAL BLOCKED (need access)`, `GOAL WAITING for a report`,
+  `GOAL MET — all tests pass`). Bare GOAL MET requires a separator before a reason; closing
+  Markdown marks suffice. Even after punctuation, a question or a sentence about the phrase
+  (starting with "if", "when", "would", "means", etc.) does not count. A BLOCKED reason shows on
+  the chip's line (the rest of the line, else the next line, at most 200 characters plus an
+  ellipsis if cut).
   The phrases are read before the limit and even before the first reminder after a handover
   (which tells the new chat the phrases). Nothing overrules BLOCKED: only the user's Resume
   starts the reminders again. A wrong match costs one click.
+- **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
+  reminder, such as a task notification or message from another session. The new turn must end
+  before another reminder can go. A reminder answered with WAITING uses neither limit. The user
+  can still take over, pause, or edit the goal; a handover starts a new conversation.
 - **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
   `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
 - **The limit in all**: a handover starts the count in a row again, so a goal that is never met
@@ -1145,7 +1156,7 @@ the same, so a goal cleared or carried there does not come back paused in that r
 
 **Through a handover.** The goal follows its session only through Switch's own handover. The
 handover's Markdown gets a section `## Goal kept by Claude Switch` (after the summary, whose
-first heading stays `## Goal`) with the goal and the two phrases, from every route: the dialog,
+first heading stays `## Goal`) with the goal and the three phrases, from every route: the dialog,
 the automatic handover and `compact` on the command line read the goal from `marks.json`. The
 reminders themselves are left out of the handover's "User prompts" (their work stays with the
 turn before). When the handover continues, in place or in a new tab, the goal is set again on
@@ -1170,8 +1181,8 @@ goes on in the new session. The counter in a row starts again with each handover
 automatic handover does not end a goal; the limit in all (above) bounds it across handovers.
 
 **What shows.** Chat: in the row over the toolbar (the running shells' row), a chip "Goal · 2 of
-5" (reminders sent of the limit; "Goal paused", "Goal paused · 5 of 5", "Goal blocked", "Goal
-met"), **Pause** or **Resume** beside it, then what it waits for or why it stopped and the goal
+5" (reminders counted toward the limit; "Goal · waiting", "Goal paused", "Goal paused · 5 of 5",
+"Goal blocked", "Goal met"), **Pause** or **Resume** beside it, then what it waits for or why it stopped and the goal
 itself, cut at the row's end. The chip opens a menu: Edit goal…, Pause or Resume, Clear goal.
 The tab has a small ring (the accent while it runs, grey otherwise) whose tooltip is the same
 line; the tab's menu has the same three entries. A tab with a running goal is read while hidden
