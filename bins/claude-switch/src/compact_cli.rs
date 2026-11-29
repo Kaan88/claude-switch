@@ -185,8 +185,11 @@ fn ready(options: &Options) -> Result<Ready, String> {
 fn run(options: Options) -> Result<Option<String>, Failed> {
     let Ready { roots, config, model, program, session, account } = ready(&options)?;
     let account = account.as_str();
+    // The goal Switch keeps for the session, as the window last saved it, goes into the handover.
+    let goal = Marks::load(&roots).ok().and_then(|marks| marks.goal(&session.id).map(str::to_owned));
     let data = compact::Handover::read(session.clone(), name_of(&roots, &session))
-        .map_err(|e| format!("Could not read the transcript: {e}"))?;
+        .map_err(|e| format!("Could not read the transcript: {e}"))?
+        .with_goal(goal.as_deref());
     // An empty focus file (the plugin with no focus text) means no focus of the user's own.
     let own = match options.focus.clone() {
         Some(text) => Some(text),

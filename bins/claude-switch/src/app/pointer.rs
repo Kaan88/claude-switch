@@ -157,12 +157,17 @@ impl AppState {
                             .or_else(|| {
                                 let Target::Tab(id) = key else { return None };
                                 let tab = self.tabs.get(id)?;
-                                let status = tab.cli_rename_status?;
-                                Some(if tab.cli_rename.is_some() {
-                                    format!("Claude Code name waiting · {status}")
-                                } else {
-                                    status.to_owned()
-                                })
+                                let limit = self.config.chat.goal_nudges;
+                                let goal = tab.goal.as_ref().map(|goal| crate::view::chat::goal::tab_tip(goal, limit));
+                                let status = tab.cli_rename_status.map(|status| {
+                                    if tab.cli_rename.is_some() {
+                                        format!("Claude Code name waiting · {status}")
+                                    } else {
+                                        status.to_owned()
+                                    }
+                                });
+                                // The rename's word first: it is the one that asks for something.
+                                status.or(goal)
                             })?
                     }
                     Layer::Dialog => self.dialog_tip(key)?,

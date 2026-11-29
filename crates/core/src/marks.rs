@@ -206,6 +206,23 @@ impl Marks {
         self.clear_session_key(id, "handoverFrom");
     }
 
+    /// The goal Claude Switch keeps for session `id` (`goal`): its text only. Whether it is
+    /// running is the window's, so a goal read back from here starts paused.
+    pub fn goal(&self, id: &str) -> Option<&str> {
+        self.data["sessions"][id]["goal"].as_str().filter(|goal| !goal.trim().is_empty())
+    }
+
+    pub fn set_goal(&mut self, id: &str, goal: &str) -> bool {
+        crate::launch::validate_session_id(id).is_ok()
+            && crate::goal::clean(goal).is_some_and(|goal| self.set("sessions", id, "goal", json!(goal)))
+    }
+
+    pub fn clear_goal(&mut self, id: &str) -> bool {
+        let had = self.data["sessions"][id].get("goal").is_some();
+        self.clear_session_key(id, "goal");
+        had
+    }
+
     /// The session a handover continued this one in, once it was handed over.
     pub fn handed_over_to(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["handedOverTo"]
@@ -402,6 +419,22 @@ mod tests {
         put(&path(&roots), r#"{"sessions":{"s":{"hidden":"yes"}}}"#);
         assert!(!Marks::load(&roots).unwrap().unchanged(&roots));
     }
+    #[test]
+    fn a_goal_is_kept_per_session_as_one_clean_line_and_cleared_without_leaving_an_empty_entry() {
+        let (a, b) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let t = TempDir::new("marks-goal");
+        let roots = t.roots();
+        let mut marks = Marks::default();
+        assert!(marks.set_goal(a, "  Make the\nsuite green "));
+        assert!(!marks.set_goal(a, "Make the suite green"), "unchanged");
+        assert!(!marks.set_goal(a, " \n") && !marks.set_goal("not an id", "x"));
+        marks.save(&roots).unwrap();
+        let mut read = Marks::load(&roots).unwrap();
+        assert_eq!((read.goal(a), read.goal(b)), (Some("Make the suite green"), None));
+        assert!(read.clear_goal(a) && !read.clear_goal(a));
+        assert_eq!(read.data, json!({"sessions": {}}));
+    }
+
     #[test]
     fn marks_compare_and_replace_refuses_when_another_handle_holds_the_lock() {
         let t = crate::util::testing::TempDir::new("marks-locked");

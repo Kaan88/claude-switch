@@ -22,7 +22,7 @@ use super::{
     documents::{self, Document},
     outputs::{self, Output},
 };
-use claude_switch_core::transcript::{BackgroundShell, McpTask, ShellStatus};
+use claude_switch_core::transcript::{BackgroundShell, Launched, McpTask, ShellStatus};
 
 const CHUNK: usize = 256 * 1024;
 
@@ -206,6 +206,7 @@ struct Update {
     outputs: Vec<(ItemId, Vec<Output>)>,
     shells: Option<Vec<BackgroundShell>>,
     mcp_tasks: Option<Vec<McpTask>>,
+    launched: Option<Vec<Launched>>,
     /// The writes of turns a rewind replaced, with their files, whenever the items are shown afresh.
     replaced: Option<Vec<(ItemId, Item, Files)>>,
 }
@@ -243,6 +244,8 @@ pub struct Model {
     pub(super) output_list: Vec<Output>,
     pub(super) shells: Vec<BackgroundShell>,
     pub(super) mcp_tasks: Vec<McpTask>,
+    /// The agents and workflows moved to the background, as the transcript records them.
+    pub(super) launched: Vec<Launched>,
     shell_logs: ShellLogs,
     pub(super) shell_tails: BTreeMap<ItemId, Option<Vec<String>>>,
     tail_requested: BTreeSet<ItemId>,
@@ -285,6 +288,7 @@ impl Model {
                 refs: Default::default(),
                 shells: Default::default(),
                 mcp_tasks: Default::default(),
+                launched: Default::default(),
                 shell_logs: worker_logs,
             };
             let mut error = None;
@@ -333,6 +337,7 @@ impl Model {
             output_list: Vec::new(),
             shells: Vec::new(),
             mcp_tasks: Vec::new(),
+            launched: Vec::new(),
             shell_logs,
             shell_tails: Default::default(),
             tail_requested: Default::default(),
@@ -381,6 +386,9 @@ impl Model {
                     }
                     if let Some(tasks) = u.mcp_tasks {
                         self.mcp_tasks = tasks;
+                    }
+                    if let Some(launched) = u.launched {
+                        self.launched = launched;
                     }
                     if let Some(replaced) = u.replaced {
                         self.replaced = replaced;
@@ -574,6 +582,7 @@ struct Worker {
     refs: file_refs::FileRefs,
     shells: Vec<BackgroundShell>,
     mcp_tasks: Vec<McpTask>,
+    launched: Vec<Launched>,
     shell_logs: ShellLogs,
 }
 
@@ -586,7 +595,7 @@ fn refs(item: &Item) -> &[Picture] {
 
 fn named_paths(item: &Item) -> Vec<String> {
     match &item.kind {
-        ItemKind::Assistant { markdown } => super::preview::markdown_names(markdown),
+        ItemKind::Assistant { markdown, .. } => super::preview::markdown_names(markdown),
         ItemKind::Prompt { text, .. } | ItemKind::Notice { text, .. } => {
             links::detect(text).into_iter().map(|(_, name)| name).collect()
         }
@@ -752,6 +761,11 @@ impl Worker {
                 self.mcp_tasks.clone_from(&tasks);
                 u.mcp_tasks = Some(tasks);
             }
+            let launched = reader.launched();
+            if rebuild || self.launched != launched {
+                self.launched.clone_from(&launched);
+                u.launched = Some(launched);
+            }
         }
         Ok((rebuild
             || earlier_request
@@ -760,6 +774,7 @@ impl Worker {
             || !u.files.is_empty()
             || u.shells.is_some()
             || u.mcp_tasks.is_some()
+            || u.launched.is_some()
             || u.tasks.is_some()
             || u.agents.is_some())
         .then(|| Event::Update(Box::new(u))))
@@ -838,7 +853,7 @@ mod tests {
             tool(None),
             tool(Some("scout".into())),
             tool(None),
-            ItemKind::Assistant { markdown: "Done".into() },
+            ItemKind::Assistant { thought: false, markdown: "Done".into() },
             tool(None),
         ]
         .into_iter()
@@ -960,7 +975,7 @@ mod tests {
                 .values()
                 .filter_map(|item| match &item.kind {
                     ItemKind::Prompt { text, .. } => Some(format!("> {text}")),
-                    ItemKind::Assistant { markdown } => Some(markdown.clone()),
+                    ItemKind::Assistant { markdown, .. } => Some(markdown.clone()),
                     _ => None,
                 })
                 .collect()

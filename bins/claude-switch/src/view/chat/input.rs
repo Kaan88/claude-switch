@@ -55,6 +55,10 @@ pub enum Control {
     /// The CLI's suggested next prompt.
     NextPrompt,
     Stop,
+    /// The chip of the goal Switch keeps for the session: its menu (`goal`).
+    Goal,
+    /// Pause or Resume beside that chip.
+    GoalToggle,
     /// Send now on the messages waiting in Claude Code's queue.
     SendQueued,
     /// The composer's `!` mark: back from shell mode to a message.
@@ -247,6 +251,13 @@ impl AppState {
         if self.cli_rename_waiting() || self.in_place_waiting() {
             cx.wake_at(now + SUBMISSION_POLL);
         }
+        // After the rename and the handover, which both go before a goal's reminder.
+        if self.goal_tick(now, window_allows_writes) {
+            cx.request_redraw_all();
+        }
+        if self.goal_waiting() {
+            cx.wake_at(now + super::goal::POLL);
+        }
         for tab in &self.tabs.list {
             let Some(pane) = &tab.pane else { continue };
             if Self::has_chat_work(tab) || Some(tab.id) == active && pane.chat.enabled && pane.chat.commands.loading() {
@@ -287,14 +298,23 @@ impl AppState {
             }
             let work = Self::has_chat_work(tab);
             let notice = tab.watches_rename_notice(now);
-            if !shown && !work && !notice {
+            // A running or waiting goal reads a hidden tab's turn end and gate once a second.
+            let goal = tab.goal_watches();
+            if !shown && !work && !notice && !goal {
                 continue;
             }
             let Some(pane) = &mut tab.pane else { continue };
-            let collected = if (!shown || !shown_reader) && (work || notice) {
+            let collected = if (!shown || !shown_reader) && (work || notice || goal) {
                 if pane.next.is_none_or(|at| at <= now) {
                     pane.model.poll();
-                    pane.next = Some(now + if work { SUBMISSION_POLL } else { RENAME_NOTICE_POLL });
+                    let pace = if work {
+                        SUBMISSION_POLL
+                    } else if goal {
+                        super::goal::POLL
+                    } else {
+                        RENAME_NOTICE_POLL
+                    };
+                    pane.next = Some(now + pace);
                 }
                 pane.model.collect()
             } else {
@@ -302,7 +322,7 @@ impl AppState {
             };
             redraw |= tab.expire_rename_notice();
             redraw |= tab.release_rename_left(now);
-            if !shown && !work {
+            if !shown && !work && !goal {
                 continue;
             }
             let pane = tab.pane.as_mut().unwrap();
@@ -317,7 +337,14 @@ impl AppState {
                 && chat.handover_read.is_none()
                 && chat.question_notice().is_none()
                 && !chat.managed_rename_in_flight()
+                && !chat.goal_withdrawing()
             {
+                // The tab shows the terminal: Chat does nothing more, but a goal still reads when
+                // the screen settles, so a turn end's bell is let go as in Chat (an idle input, or
+                // the next record after it was noted).
+                if goal {
+                    chat.settle_hidden(&pane.model.chat, &tab.term, &tab.program_title, now);
+                }
                 continue;
             }
             let reported = chat.observe_cli(&pane.model.chat, &tab.term.screen, now);
@@ -360,6 +387,7 @@ impl AppState {
         tab.pane.as_ref().is_some_and(|pane| {
             tab.cli_rename.is_some()
                 || pane.chat.managed_rename_in_flight()
+                || pane.chat.goal_withdrawing()
                 || pane.chat.handover_read.is_some()
                 || pane.chat.question_notice().is_some()
                 || pane.chat.enabled
@@ -678,6 +706,13 @@ impl AppState {
                 return;
             }
             Control::Model | Control::Effort => return self.chat_choice_menu(control),
+            Control::Goal => return self.goal_menu(),
+            Control::GoalToggle => {
+                if let Some(id) = self.tabs.active {
+                    self.toggle_goal(id);
+                }
+                return self.arm_chat_tick(cx);
+            }
             Control::Question(super::question::Hit::CopyPreview) => {
                 let text = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|pane| {
                     let previews = &pane.chat.question.previews;
@@ -805,6 +840,10 @@ impl AppState {
                         && chat.queue.is_none()
                         && chat.error == Some(submission::CHECK)) =>
             {
+                // A message of the user's own: a goal stops reminding until it is resumed.
+                if chat.has_draft() {
+                    Self::goal_user_took_over(tab);
+                }
                 Self::chat_send(tab, cx.now(), control != Control::Send);
             }
             Control::PressEnter => Self::retry_enter(tab, cx.now()),

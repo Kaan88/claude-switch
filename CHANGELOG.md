@@ -68,6 +68,53 @@
   for Esc, with more calls than fit, with a long command, and with a footer in words Chat does not
   know. Stop and Escape also refuse while the line "Esc will approve …" is on screen. Blocked
   calls are never offered as plain choices.
+- A goal kept by Switch, as a softer stand-in for Claude Code's `/goal`: set one line per session
+  from the tab's menu or the message box's right-click menu. After each turn of the main session
+  Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
+  The reminder asks Claude to end its reply, when one applies, with a status line on its own as
+  the very last line: `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or `GOAL STATUS: WAITING
+  - <what for>`. Only that last line is read, so instructions repeated back, recaps, lists and
+  negations elsewhere in the reply never count, and MET counts only with nothing after it. The
+  goal also stops after five reminders in a row (Settings › Chat) or fifteen in all across
+  handovers, and when you send a message or press Stop. WAITING holds reminders until a turn
+  starts on its own; it doesn't use the streak limit, but still counts toward the total. MCP
+  tasks started since Claude Code attached to the session (including by the turn running when
+  the goal was set, or by a turn of your own before Resume) hold reminders until they report;
+  older ones, such as a task from before a `/resume` that never reported, do not. A task that
+  has held the goal for ten minutes pauses it, each on its own clock, so other tasks starting
+  and reporting do not keep a stuck one waiting; Resume from that pause skips the tasks it
+  timed out on (a task started while it was paused, or still within its ten minutes, holds it
+  again for the rest of its ten minutes), and editing the goal keeps them skipped and the
+  others' waits. Resume of a goal read back after a restart waits only for tasks started since
+  Claude Code attached to the session. A status line counts only from a turn that a reminder
+  Switch entered for the goal's current wording started, or from a handover's own first turn when
+  the handover named the goal in that same wording, and only as that turn's final text: never
+  from a turn you, a task notification or another session started (nor from the reminder's words
+  sent by hand), never from a thought, and not when a tool call or anything else followed it.
+  A reminder's status is still read when a task notification or another session's message
+  started the next turn before Switch looked, from the reminder's own turn only. A handover's
+  first-turn status still counts when Switch's `/rename` or a quick `/model` was recorded after
+  it. A reminder Claude Code took as a queued message into another turn is sent once more
+  instead of pausing the goal. A status is taken only once the CLI's screen has rested for two
+  seconds and nothing of the turn (such as a blocking Stop hook's feedback) followed it, so a
+  Stop hook that keeps Claude working can no longer leave a goal marked met; a Stop hook's
+  non-blocking error or message does not take the status away. If the screen never settles, the
+  goal pauses after a minute and says why. A Stop hook that stopped Claude pauses the goal with
+  the hook's reason instead of sending Claude back, and Chat shows that stop as its own line
+  rather than as "Stop hook feedback". A `/model` or `/effort` typed right after the reminder's
+  turn no longer hides that turn's status. A turn Claude Code starts by itself (a wake-up Claude
+  scheduled, its own continuation after a usage limit reset) is never read as the reminder's
+  answer: it wakes a waiting goal, and its end lets the next reminder go. A running workflow, and
+  a background agent the terminal's list does not show, hold reminders like an MCP task until
+  they report or are stopped. A command Claude Code moved to the background by itself (a build
+  or test run whose time ran out) and a background PowerShell command now count as background
+  shells, in the goal and in the Details panel. When the transcript
+  is read again from scratch, the goal starts counting there and sends its reminder again. A still-running subagent also
+  pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
+  minutes, then the reminder goes when the normal send gate allows it.
+  The goal never interrupts a question, permission card, draft or handover, follows the session
+  through Switch's handover, and comes back paused after a restart. Claude Code's own `/goal`
+  and hooks are not used.
 
 ## 0.1.8 (2026-11-29)
 

@@ -280,6 +280,7 @@ mod tests {
             stage,
             since,
             delete_original: false,
+            goal: None,
         }
     }
 

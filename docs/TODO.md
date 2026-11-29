@@ -167,6 +167,35 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Defects noticed
 
+- Try the goal kept by Switch in the running app (2026-11-29, DESIGN.md "A goal kept by Switch":
+  built and tested over the recorded screens and model items, the chip's pictures looked at, never
+  run against Claude Code). In order: set a goal at an idle prompt (tab menu and the message box's
+  menu) and see the reminder go as one message and its turn start; let two turns end and read
+  "Goal · 2 of 5" on the chip and the tab's ring and tooltip; have Claude end with `GOAL STATUS: MET`,
+  and with `GOAL STATUS: BLOCKED - <why>`, and check how it really writes the line (bold, a
+  heading, an emoji first, something after it) against `goal::signal`; check that it does not
+  end with the line just because the reminder names it; reach the limit; send a message of your own, press Stop, type in the terminal, and
+  Resume; leave a question card and a permission card open over an ended turn; open a subagent's
+  conversation; a background agent and a background shell still running when the turn ends (the
+  ten-minute hold, and that Claude Code's own turn on their report is followed by one reminder,
+  not two; a subagent still listed running after the ten minutes pauses the goal); a hidden tab;
+  the terminal layout. The reminder is entered only once the input line shows it: check that
+  Claude Code 2.1.332 shows the pasted line as typed text (not a paste marker) within five
+  seconds, also when it wraps; and that a swallowed Enter ends in "the last reminder started no
+  turn that ended" after Chat's own take-back, with the reminder back in the message box. Then the handovers: in place (the goal's section
+  in the review text, the tab frozen, `/rename` first, then reminder 1 in the new session), a new
+  tab, the automatic one with the context past its point ("the context is full" on the chip, then
+  the handover, then the goal going on), and `/switch-compact`. Restart Switch with the tab
+  restored: the goal is back paused. Not recorded and to be recorded with `recorder compat`:
+  whether `/btw` writes a prompt or an `end_turn` into the main transcript (the goal must send
+  nothing for it; if a side question's prompt is recorded as the user's, it pauses the goal, which
+  is harmless), and whether a task notification's record is ever read as a user prompt.
+  Known limits: the name dialog is one line of 420 px for up to 400 characters; the reminder
+  shows as an ordinary message of yours in the conversation and in Ctrl+R; a reminder whose
+  record does not read like what was sent (it should not happen for one line) leaves the goal
+  waiting until Pause and Resume; a goal on a session with no other mark is never pruned from
+  `marks.json` (its entry has no file path); in the demo the reminder is "sent" to the synthetic
+  screen like any demo message.
 - Try Resume in the desktop app as a further account (fixed 2026-11-28, review finding 5: it was real,
   `claude --desktop --resume` opens a `claude:` link that Windows hands to the first account's
   desktop app; a further account now starts its own desktop app with `--user-data-dir` and the link,

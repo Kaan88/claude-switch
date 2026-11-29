@@ -923,7 +923,7 @@ impl Rows<'_> {
                 }));
                 row
             }
-            ItemKind::Assistant { markdown } => {
+            ItemKind::Assistant { markdown, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Answer);
                 let (newest, branch) = (self.actions.newest == Some(id), self.actions.branch.contains(&id));
                 row.actions = (self.actions.on && self.actions.answers.contains(&id)).then_some(Actions {
@@ -1177,6 +1177,7 @@ fn notice_look(kind: NoticeKind) -> (&'static str, Tone, BodyKind) {
         NoticeKind::HookMessage => ("Hook", Tone::Muted, BodyKind::Plain),
         NoticeKind::PromptBlocked => ("Prompt blocked by a hook", Tone::Warning, BodyKind::Plain),
         NoticeKind::StopHook => ("Stop hook feedback", Tone::Accent, BodyKind::Plain),
+        NoticeKind::HookStopped => ("Stopped by a Stop hook", Tone::Warning, BodyKind::Plain),
         NoticeKind::Memory => ("Memory", Tone::Muted, BodyKind::Plain),
         NoticeKind::Recap => ("Recap", Tone::Muted, BodyKind::Markdown),
         NoticeKind::Info => ("Notice", Tone::Warning, BodyKind::Plain),

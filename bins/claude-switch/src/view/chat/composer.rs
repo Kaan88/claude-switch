@@ -182,14 +182,39 @@ impl Chat {
 }
 
 impl Draw<'_> {
-    pub(super) fn shell_chip(&mut self, p: &mut Painter, area: Rect, count: usize) {
-        if count > 0 && area.h > 0.0 {
+    /// The row over the toolbar: the running shells' chip, then the goal Switch keeps for the
+    /// session (its chip with the counter, Pause or Resume, and the goal itself as far as the
+    /// row has room).
+    pub(super) fn shell_chip(&mut self, p: &mut Painter, area: Rect, count: usize, goal: Option<&super::goal::Line>) {
+        if area.h <= 0.0 {
+            return;
+        }
+        let mut x = area.x + 3.0;
+        if count > 0 {
             let label = crate::view::shells::running_label(count);
             let w = p.measure(Face::Semibold, PILL_FONT, &label) + 18.0;
             if w <= area.w {
-                self.pill(p, Rect::new(area.x + 3.0, area.y + 1.0, w, 21.0), &label, Control::Shells, false, true);
+                self.pill(p, Rect::new(x, area.y + 1.0, w, 21.0), &label, Control::Shells, false, true);
+                x += w + 6.0;
             }
         }
+        let Some(goal) = goal else { return };
+        let w = (p.measure(Face::Semibold, PILL_FONT, &goal.label) + 18.0).ceil();
+        if x + w > area.right() {
+            return;
+        }
+        let running = goal.tone == super::goal::Tone::Running;
+        self.pill(p, Rect::new(x, area.y + 1.0, w, 21.0), &goal.label, Control::Goal, running, true);
+        x += w + 4.0;
+        if let Some(label) = goal.toggle {
+            let w = (p.measure(Face::Semibold, PILL_FONT, label) + 18.0).ceil();
+            if x + w <= area.right() {
+                self.pill(p, Rect::new(x, area.y + 1.0, w, 21.0), label, Control::GoalToggle, false, true);
+                x += w + 4.0;
+            }
+        }
+        let ink = if goal.tone == super::goal::Tone::Met { self.pal.text } else { self.pal.muted };
+        p.text(Face::Ui, 11.5, x + 4.0, area.y + 11.5, &goal.detail, ink, (area.right() - x - 8.0).max(0.0));
     }
 
     pub fn composer(
@@ -210,7 +235,7 @@ impl Draw<'_> {
         }
         self.attachments(p, chat);
         self.editor(p, chat);
-        self.shell_chip(p, l.shell_chip, chat.shell_count);
+        self.shell_chip(p, l.shell_chip, chat.shell_count, chat.goal_line.as_ref());
         self.notice(p, chat, info);
         self.toolbar(p, chat, info);
         p.restore(clip);

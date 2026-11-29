@@ -45,6 +45,9 @@ pub struct InPlace {
     /// The handover dialog's "Delete the original session afterwards": once the first message
     /// is taken and the tab follows the new session, the old one is deleted (`delete`).
     pub delete_original: bool,
+    /// The goal the handover's document names (`goal::handover_goal`): only that wording's goal
+    /// may take a status from the new session's first turn.
+    pub goal: Option<String>,
 }
 
 impl InPlace {
@@ -129,6 +132,7 @@ impl AppState {
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
+            goal: claude_switch_core::goal::handover_goal(text),
         });
         self.show_tab(tab);
         // Chat for this tab only; the saved default for new tabs stays as it was.
@@ -165,6 +169,9 @@ impl AppState {
         // save keeps them and tries again (and any later save writes them).
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
         self.save_marks();
+        // The goal Switch keeps for the old session goes on in the new one, counter at nought.
+        let told = claude_switch_core::goal::Handover { goal: job.goal.clone(), prompt: job.prompt.clone() };
+        self.carry_goal(&job.from_session, new, tab, Some(&told));
         // Claude Code's own name follows (item 39): `/rename` at the next idle prompt, through the
         // Chat view's slash gate, once the first message has gone.
         if let Some(t) = self.tabs.get_mut(tab) {
@@ -213,6 +220,7 @@ mod tests {
             stage: Stage::Clear,
             since: now,
             delete_original: false,
+            goal: None,
         };
         assert_eq!(job.deadline(), now + CLEAR_WAIT);
         job.stage = Stage::Follow;
@@ -279,6 +287,7 @@ mod tests {
             stage: Stage::Sending,
             since: now,
             delete_original: false,
+            goal: None,
         });
         st.in_place_done(tab, new);
         assert!(st.info.is_some(), "the failure is reported");

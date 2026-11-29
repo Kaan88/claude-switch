@@ -94,11 +94,23 @@ pub struct Pane {
     pub chat: chat::Chat,
     pub(crate) transcript_source: model::Source,
     verified_path: Option<PathBuf>,
+    /// Where the session's transcript ended when this tab's Claude Code process attached to it:
+    /// its length when first verified, where a `/clear` or `/resume` in the same process found it,
+    /// 0 for a new chat. What a process that is gone started before this point it will never
+    /// report on (a goal waits only for MCP tasks from here on).
+    attached_at: Option<u64>,
     ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
     next: Option<Instant>,
     _demo: Option<crate::demo::Transcript>,
+}
+
+/// A transcript's length, measured the one way the goal and the gate both use: `None` for
+/// anything that is not a plain file (a link, a folder, a file that is gone).
+fn file_len(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then_some(meta.len())
 }
 
 impl Pane {
@@ -126,8 +138,7 @@ impl Pane {
             // No file yet: everything the CLI writes to it later is newer than this input.
             return Some(0);
         }
-        let meta = std::fs::symlink_metadata(self.verified_path.as_ref()?).ok()?;
-        meta.is_file().then_some(meta.len())
+        file_len(self.verified_path.as_ref()?)
     }
 
     pub(crate) fn note_terminal_input(&mut self) {
@@ -190,13 +201,15 @@ impl Pane {
         // for, nor a new chat whose transcript was never written.
         let verified = self.verified_path.is_some() && !self.chat.identity_unverified;
         let previous = self.pinned_id().filter(|_| verified).map(str::to_owned);
-        let end = match source.probe(id) {
-            model::Probe::Found(path) => std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()),
+        let (end, attached) = match source.probe(id) {
+            model::Probe::Found(path) => {
+                (std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()), file_len(&path))
+            }
             // A session the CLI has yet to write (`/clear`, compaction) continues this one; an
             // existing transcript (`/resume`) is another conversation and is not linked.
             model::Probe::Missing => {
                 self.continued = previous.map(|old| (id.to_owned(), old));
-                0
+                (0, Some(0))
             }
             model::Probe::Rejected => return false,
         };
@@ -204,6 +217,7 @@ impl Pane {
         self.model = model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, move || wake());
         self.transcript_source = source;
         self.verified_path = None;
+        self.attached_at = attached;
         self.chat.followed(&self.model.chat, end);
         true
     }
@@ -254,6 +268,13 @@ impl Pane {
             Identity::Unverified => (None, false),
         };
         let unverified = path.is_none() && !awaiting;
+        if self.attached_at.is_none() {
+            // The first sight of this session in this process (a `follow` sets it itself).
+            self.attached_at = match &path {
+                Some(path) => file_len(path),
+                None => awaiting.then_some(0),
+            };
+        }
         let changed = followed
             || self.chat.identity_unverified != unverified
             || self.chat.awaiting_transcript != awaiting
@@ -270,6 +291,11 @@ impl Pane {
             self.model.error = None;
         }
         changed
+    }
+
+    /// See [`Pane::attached_at`]: `None` until the session is verified.
+    pub(crate) fn attached_at(&self) -> Option<u64> {
+        self.attached_at
     }
 
     pub(crate) fn verified_transcript(&self) -> Option<&Path> {
@@ -439,6 +465,7 @@ impl AppState {
             left: None,
             transcript_source: source,
             verified_path: None,
+            attached_at: None,
             ui,
             working: Default::default(),
             cwd,
@@ -824,6 +851,16 @@ fn session_launch(launch: &Launch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_attach_point_measures_only_a_plain_file() {
+        let root = crate::testing::Scratch::created("file-len");
+        let file = root.join("session.jsonl");
+        std::fs::write(&file, b"{}\n{}\n").unwrap();
+        assert_eq!(file_len(&file), Some(6));
+        assert_eq!(file_len(&root), None, "a folder has no transcript length");
+        assert_eq!(file_len(&root.join("gone.jsonl")), None);
+    }
 
     #[test]
     fn the_width_default_is_inclusive_and_explicit_choices_win() {

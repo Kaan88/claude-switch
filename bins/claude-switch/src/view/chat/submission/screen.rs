@@ -297,6 +297,16 @@ const INPUT_ROWS: usize = 40;
 /// How Claude Code shows a long paste on its input line (to confirm in a live session).
 const PASTE_MARKER: &str = "[Pasted text #";
 
+/// A collapsed single-line paste, alone on the live input. This confirms a new paste only
+/// when the caller owned the empty input before it and no other input intervened.
+pub(super) fn single_line_paste(screen: &Screen) -> Option<String> {
+    let rows = input_rows(screen)?;
+    let [row] = rows.as_slice() else { return None };
+    let text = row.trim();
+    let number = text.strip_prefix(PASTE_MARKER)?.strip_suffix(']')?;
+    (!number.is_empty() && number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit())).then(|| text.to_owned())
+}
+
 /// The live input from its `❯` row down to the cursor row, without box edges.
 fn input_rows(screen: &Screen) -> Option<Vec<String>> {
     if screen.modes().alt_screen || crate::attention::screen_permission_prompt(screen) || menu(screen) {

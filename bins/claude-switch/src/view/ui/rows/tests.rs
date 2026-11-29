@@ -34,7 +34,10 @@ fn tool_only_outputs_follow_the_next_answer_and_repeated_links_use_its_label() {
     use claude_switch_core::transcript::ResultDetails;
     let prompt =
         || item(ItemKind::Prompt { text: "show outputs".into(), pictures: vec![], synthetic: false, queued: false });
-    let answer = item(ItemKind::Assistant { markdown: "[Named artifact](https://claude.ai/artifacts/1)".into() });
+    let answer = item(ItemKind::Assistant {
+        thought: false,
+        markdown: "[Named artifact](https://claude.ai/artifacts/1)".into(),
+    });
     let call = tool("Bash", ToolState::Ok, None);
     let result =
         ResultDetails { text: "https://claude.ai/artifacts/1 https://example.test/report".into(), timestamp: None };
@@ -86,12 +89,12 @@ fn both_views_say_runs_in_words_show_edits_as_rows_and_put_only_successful_named
     let prompt = || item(ItemKind::Prompt { text: "short".into(), pictures: vec![], synthetic: false, queued: false });
     model.items = [
         prompt(),
-        item(ItemKind::Assistant { markdown: "Here is the answer.".into() }),
+        item(ItemKind::Assistant { thought: false, markdown: "Here is the answer.".into() }),
         tool("Write", ToolState::Ok, Some(edit())),
         tool("Edit", ToolState::Ok, Some(edit())),
         tool("Bash", ToolState::Failed, Some(shell)),
         tool("Read", ToolState::Running, None),
-        item(ItemKind::Assistant { markdown: "Done.".into() }),
+        item(ItemKind::Assistant { thought: false, markdown: "Done.".into() }),
         prompt(),
         tool("Edit", ToolState::Failed, Some(edit())),
         tool("Grep", ToolState::Ok, None),
@@ -251,7 +254,7 @@ fn a_run_reads_in_words_by_kind_and_a_call_a_card_asks_about_waits() {
     model.items = [
         item(ItemKind::Prompt { text: "go".into(), pictures: vec![], synthetic: false, queued: false }),
         call("Bash", "cargo test -p tiles", ToolState::Ok, Some(shell("cargo test -p tiles"))),
-        item(ItemKind::Assistant { markdown: "Now the benchmark.".into() }),
+        item(ItemKind::Assistant { thought: false, markdown: "Now the benchmark.".into() }),
         call("Bash", "cargo bench", ToolState::Running, Some(shell("cargo bench"))),
     ]
     .into_iter()
@@ -374,7 +377,7 @@ fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() 
         (id(1), write.clone()),
         (id(2), item(ItemKind::Notice { kind: NoticeKind::PeerMessage, text: text.into() })),
         (id(3), write),
-        (id(4), item(ItemKind::Assistant { markdown: "Done.".into() })),
+        (id(4), item(ItemKind::Assistant { thought: false, markdown: "Done.".into() })),
     ]);
     for i in [1, 3] {
         model.files.insert(id(i), Files::from([(name.into(), file.clone())]));
@@ -647,7 +650,7 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
     let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
     let prompt =
         |text: &str, queued| item(ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued });
-    let answer = |text: &str| item(ItemKind::Assistant { markdown: text.into() });
+    let answer = |text: &str| item(ItemKind::Assistant { thought: false, markdown: text.into() });
     model.items = [
         prompt("first", false),
         answer("looking"),

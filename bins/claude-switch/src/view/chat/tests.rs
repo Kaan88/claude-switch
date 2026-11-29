@@ -782,7 +782,16 @@ fn the_menu_offers_undo_and_redo_and_a_sent_message_clears_the_history() {
     let labels = menu.items.iter().map(|i| (i.label.as_str(), i.enabled)).collect::<Vec<_>>();
     assert_eq!(
         labels,
-        [("Undo", true), ("Redo", false), ("Cut", false), ("Copy", false), ("Paste", true), ("Select all", true)]
+        [
+            ("Undo", true),
+            ("Redo", false),
+            ("Cut", false),
+            ("Copy", false),
+            ("Paste", true),
+            ("Select all", true),
+            // The goal Switch keeps for the session is set from here too (`goal`).
+            ("Set goal…", true)
+        ]
     );
     let tab = app.tabs.shown_mut().unwrap();
     let now = Instant::now();
@@ -1020,7 +1029,7 @@ fn a_branch_is_cut_only_where_a_turn_ended_and_never_in_a_subagents_transcript()
     let at = |offset| ItemId { offset, block: 0 };
     let prompt =
         |text: &str, queued| ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued };
-    let answer = |text: &str| ItemKind::Assistant { markdown: text.into() };
+    let answer = |text: &str| ItemKind::Assistant { thought: false, markdown: text.into() };
     pane.model.items = [
         (at(10), prompt("first", false)),
         (at(20), answer("working on it")),

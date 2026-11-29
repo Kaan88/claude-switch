@@ -20,6 +20,9 @@ const FIND: u32 = 100_001;
 const SPLIT_RIGHT: u32 = 100_002;
 const SPLIT_DOWN: u32 = 100_003;
 const CLOSE_PANE: u32 = 100_004;
+/// The goal's entries (`view::chat::goal`): set or edit, pause or resume, clear.
+const GOAL: u32 = 100_010;
+const GOAL_END: u32 = GOAL + 3;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -95,6 +98,11 @@ impl AppState {
             })
             .collect();
         let folder = self.tab_folder(id).is_some();
+        // A goal is a Claude session's: a shell or OpenCode tab has no such entries.
+        let mut goal = if tab.pane.is_some() { self.goal_tab_items(id, GOAL) } else { Vec::new() };
+        if let Some(first) = goal.first_mut() {
+            first.separator_before = true;
+        }
         items.extend([
             Item::new(COMPACT, "Compact and open as…").enabled(tab.resume_id.is_some()),
             Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
@@ -102,6 +110,9 @@ impl AppState {
             Item::new(SPLIT_RIGHT, "Split right").enabled(self.can_split(id)),
             Item::new(SPLIT_DOWN, "Split down").enabled(self.can_split(id)),
             Item::new(CLOSE_PANE, "Close pane").enabled(tab.shows_panes()).sep(),
+        ]);
+        items.extend(goal);
+        items.extend([
             Item::new(RENAME, "Rename tab…").sep(),
             Item::new(CLOSE, "Close"),
             Item::new(CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
@@ -148,6 +159,7 @@ impl AppState {
             COMPACT => {
                 self.ask_tab_compact(id, None);
             }
+            GOAL..GOAL_END => self.goal_chosen(id, item - GOAL),
             CLOSE_OTHERS => {
                 if self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running()) {
                     self.dialog = Some(Dialog::Confirm {

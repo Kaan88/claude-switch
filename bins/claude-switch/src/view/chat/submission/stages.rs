@@ -8,12 +8,20 @@ pub(super) struct Stamp {
     pub epoch: u64,
     pub(super) generation: u64,
     pub(super) prompt: Option<u64>,
+    pub(super) latest: Option<(u64, super::ChatPhase)>,
+    pub(super) delivery: Option<u64>,
 }
 
 impl Stamp {
     pub fn at(tab: &Tab) -> Self {
         let pane = tab.pane.as_ref().unwrap();
-        Self { epoch: pane.chat.output_epoch, generation: pane.model.chat.generation, prompt: pane.model.chat.prompt }
+        Self {
+            epoch: pane.chat.output_epoch,
+            generation: pane.model.chat.generation,
+            prompt: pane.model.chat.prompt,
+            latest: pane.model.chat.latest,
+            delivery: pane.model.chat.delivery,
+        }
     }
 
     pub fn matches(self, tab: &Tab) -> bool {
@@ -83,6 +91,14 @@ pub(super) struct Owned {
     pub rows: Vec<String>,
     /// A rename's input as last read.
     pub read: Reading,
+    pub goal: Option<GoalPaste>,
+}
+
+pub(super) struct GoalPaste {
+    pub session: String,
+    /// The first fresh marker seen during echo, never inferred during withdrawal.
+    pub marker: Option<String>,
+    pub retry_on_clean: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +107,20 @@ pub(super) enum OwnedStep {
     Entered,
     /// The line is to be taken off the input (Ctrl+U), only while the input shows exactly it.
     Withdraw { presses: u8 },
+}
+
+/// What became of a goal reminder Chat pasted. Only `Entered` counts it as sent: an outcome the
+/// staging did not record (an echo cut short by terminal input, say) is never inferred from the
+/// box's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::view::chat) enum GoalOutcome {
+    /// Enter went on its fresh echo.
+    Entered,
+    /// Not entered: a delivery won the input and the reminder was taken off it again. It does not
+    /// count, and the goal tries again when the gate allows.
+    Recovered,
+    /// Not entered, and maybe left on the input, or no longer followed.
+    Failed,
 }
 
 /// What became of the last command Chat typed on its own.
@@ -121,6 +151,8 @@ pub(super) struct LinesWait {
     pub text: String,
     pub images: Vec<u32>,
     pub into_turn: bool,
+    /// Unattended goal reminder pasted from a verified empty idle prompt.
+    pub goal: Option<GoalPaste>,
     /// A command for Claude Code's shell mode: the input shows it as `! command`.
     pub shell: bool,
 }
@@ -174,6 +206,9 @@ pub(super) struct Sent {
     /// The draft's text.
     pub text: String,
     pub images: Vec<u32>,
+    /// A goal reminder is never returned to the user as a draft.
+    pub goal: bool,
+    pub paste_marker: Option<String>,
 }
 
 /// The CLI's input being emptied of a message it put back: one Ctrl+U at a time, each after
@@ -211,6 +246,9 @@ pub(in crate::view::chat) struct Staging {
     pub(super) command: Option<CommandWait>,
     /// A command Chat typed on its own, followed until Claude Code took it or it is withdrawn.
     pub(super) owned: Option<Owned>,
+    /// What became of the goal reminder Chat last pasted, set where its staging ends and taken
+    /// by the goal (`None` while it is on its way, or when nothing says it went).
+    pub(super) goal_outcome: Option<GoalOutcome>,
     /// A command whose following ended while the input could not be read (taken for run): should
     /// the input later show exactly its line at rest, the box says so.
     pub(super) unseen: Option<String>,

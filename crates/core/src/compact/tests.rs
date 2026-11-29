@@ -414,3 +414,30 @@ fn seven_fields_a_visible_cut_the_recent_files_and_a_stale_task_list() {
     assert!(!out.contains("scratchpad"), "temporary files are left out");
     assert!(out.contains("## Latest task list\n\nPossibly stale"));
 }
+
+#[test]
+fn a_session_goal_gets_its_own_section_and_its_reminders_are_not_the_users_prompts() {
+    let t = TempDir::new("compact-goal");
+    let reminder = crate::goal::nudge("Make the suite green");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("user", json!("Fix the cache test")),
+            message("assistant", json!("FIRST_ANSWER")),
+            message("user", json!(reminder)),
+            message("assistant", json!("SECOND_ANSWER")),
+        ],
+    );
+    let make = |data: Handover| data.make("", PART_CHARS, |_| Ok::<_, ()>("not JSON".into())).unwrap();
+    let plain = make(Handover::read(s.clone(), "session".into()).unwrap());
+    assert!(!plain.contains("Goal kept by Claude Switch"));
+    assert!(!plain.contains("Continue toward the goal"), "a reminder is left out even without a goal:\n{plain}");
+    assert!(plain.contains("Fix the cache test") && plain.contains("FIRST_ANSWER") && plain.contains("SECOND_ANSWER"));
+    let data = Handover::read(s, "session".into()).unwrap().with_goal(Some(" Make the\nsuite green "));
+    let text = make(data);
+    assert!(text.starts_with("## Goal\n\n> unknown"), "the first heading stays the summary's");
+    let at = text.find("## Goal kept by Claude Switch\n\n> Make the suite green\n").expect("the goal's section");
+    assert!(at < text.find("## Files").unwrap());
+    assert!(text[at..].contains("GOAL STATUS: MET") && text[at..].contains("GOAL STATUS: BLOCKED"));
+    assert_eq!(text.matches("Goal kept by Claude Switch").count(), 1);
+}

@@ -4,6 +4,7 @@ mod commands;
 mod composer;
 mod editor;
 pub(crate) mod effort;
+pub(crate) mod goal;
 mod in_place;
 mod input;
 mod layout;
@@ -288,6 +289,11 @@ pub struct Chat {
     clipboard_restore: clipboard::RestoreReport,
     clipboard_wake: Option<super::Wake>,
     staging: submission::Staging,
+    /// What the row over the toolbar shows for the tab's goal (`goal`), as last laid out.
+    goal_line: Option<goal::Line>,
+    /// The next message sent is one Chat sends by itself (a goal's reminder): Enter goes only
+    /// once the CLI's input line shows it. Taken by the send.
+    echo_first: bool,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,
@@ -329,6 +335,8 @@ pub struct Chat {
     writes: Vec<Vec<u8>>,
     #[cfg(test)]
     fail_enter_once: bool,
+    #[cfg(test)]
+    fail_paste_once: bool,
     #[cfg(test)]
     fail_clipboard_backup: bool,
     #[cfg(test)]
@@ -513,6 +521,21 @@ impl Chat {
     /// The transcript's pending call is over, as the screen showed ([`Chat::pending_call`]).
     pub(super) fn call_is_over(&self, info: &ChatInfo, screen: &mdshared_term::Screen) -> bool {
         info.pending.is_some() && self.pending_call(info, screen).is_none()
+    }
+
+    /// For a tab that shows the terminal (Chat off) while a goal watches it: what the gate's stages
+    /// would do about a bell, without touching the drawer. An idle input lets it go, and a bell
+    /// noted as the reason is let go by the next record, as [`observe`](Self::observe) does.
+    pub(super) fn settle_hidden(&mut self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) {
+        let idle = self.screen_idle(term, now);
+        let asks = self.screen_asks(&term.screen);
+        self.settle(idle, submission::screen::working(&term.screen), asks, now);
+        let (_, reason) = self.decision(info, term, title, now);
+        match reason {
+            Some(Reason::Bell) => self.reason = Some(Reason::Bell),
+            _ if self.reason == Some(Reason::Bell) => self.reason = None,
+            _ => {}
+        }
     }
 
     /// When the screen's rest could next change what Chat says: the end of the quiet time after
