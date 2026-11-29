@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The handover dialog's delete box works for a pinned session, and the pin moves to the new
+  session once the handover has succeeded (the old one is unpinned, deleted or not). A failed or
+  stopped handover changes no pin and deletes nothing. Into OpenCode a pinned original is still kept.
 - Handovers retry unreadable parts and merges once, allow honest `unknown` fields along the way,
   and stop before saving or continuing if the final summary is empty. A summary with only one
   usable field says so.

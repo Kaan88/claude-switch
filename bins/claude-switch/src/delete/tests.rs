@@ -333,3 +333,113 @@ fn a_window_test_without_its_own_bin_cannot_reach_the_recycle_bin() {
     assert!(matches!(r.st.delete_session(ID), Deleted::Kept(why) if why.contains("not moved")));
     assert!(r.transcript.is_file() && r.folder.is_dir());
 }
+
+/// A handover of the pinned session `ID` into `NEW`: the in-place case, finished (`in_place_done`)
+/// or stopped (`in_place_failed`), with the tab already following the new session.
+fn in_place(r: &mut Real, delete: bool, done: bool) {
+    use crate::handover_in_place::{InPlace, Seen, Stage};
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(NEW.into()), account: None };
+    let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    r.st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
+        from_session: ID.into(),
+        from_name: "Old".into(),
+        name: "Old continued".into(),
+        prompt: "## Goal".into(),
+        saved: PathBuf::from("h.md"),
+        file_prompt: false,
+        cwd: PathBuf::from("."),
+        basis: 0,
+        pending_auto: None,
+        auto_basis: None,
+        stage: Stage::Sending,
+        since: Instant::now(),
+        delete_original: delete,
+        token: crate::handover_in_place::token(),
+        seen: Seen::default(),
+    });
+    if done { r.st.in_place_done(tab, NEW) } else { r.st.in_place_failed(tab, "stopped") }
+}
+
+fn pinned_old(tag: &str, pinned: bool) -> Real {
+    let mut r = real(tag);
+    r.st.marks.rename(ID, &r.transcript, "Old");
+    r.st.marks.set_topic(ID, &r.transcript, "Build");
+    r.st.marks.pin(ID, &r.transcript, pinned);
+    assert!(r.st.save_marks());
+    r
+}
+
+#[test]
+fn a_pinned_original_can_be_deleted_by_a_handover_and_the_pin_goes_to_the_new_session() {
+    let mut r = pinned_old("pin-delete", true);
+    in_place(&mut r, true, true);
+    r.deleted();
+    assert!(r.st.info.is_none(), "{:?}", r.info());
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID));
+    assert_eq!((disk.parent(NEW), disk.handover_from(NEW)), (Some(ID), Some("Old")));
+}
+
+#[test]
+fn a_pinned_original_that_is_kept_hands_its_pin_over_and_keeps_its_other_marks() {
+    let mut r = pinned_old("pin-keep", true);
+    in_place(&mut r, false, true);
+    r.kept();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID));
+    assert_eq!((disk.name(ID), disk.topic(ID), disk.handed_over_to(ID)), (Some("Old"), Some("Build"), Some(NEW)));
+}
+
+#[test]
+fn an_unpinned_original_leaves_the_new_session_unpinned() {
+    let mut r = pinned_old("pin-none", false);
+    in_place(&mut r, false, true);
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(!disk.pinned(NEW) && !disk.pinned(ID));
+}
+
+#[test]
+fn a_stopped_handover_changes_no_pin_and_deletes_nothing() {
+    let mut r = pinned_old("pin-stopped", true);
+    in_place(&mut r, true, false);
+    r.kept();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(ID) && !disk.pinned(NEW) && disk.handed_over_to(ID).is_none());
+}
+
+fn new_tab_request(r: &Real, program_ok: bool) -> crate::compact_open::NewHandover {
+    let mut launch = claude_switch_core::launch::shell(&r.root);
+    if !program_ok {
+        launch.program = r.root.join("not-a-cli.exe");
+    }
+    crate::compact_open::NewHandover {
+        launch,
+        id: NEW.into(),
+        parent: ID.into(),
+        from: "Old".into(),
+        name: "Old continued".into(),
+        account: r.st.config.current.clone(),
+        pin_file: r.root.join("new.jsonl"),
+        expected_marks: None,
+    }
+}
+
+#[test]
+fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
+    let mut r = pinned_old("pin-new-tab", true);
+    let request = new_tab_request(&r, false);
+    assert!(r.st.open_handover_tab(request).is_err());
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(ID) && !disk.pinned(NEW) && disk.handed_over_to(ID).is_none());
+    r.kept();
+
+    let request = new_tab_request(&r, true);
+    r.st.open_handover_tab(request).unwrap();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW));
+    // The original is no longer pinned, so the handover's own Delete box may remove it.
+    r.st.tabs.list.clear();
+    assert_eq!(r.st.delete_session(ID), Deleted::Done);
+    r.deleted();
+    assert!(r.st.marks.pinned(NEW));
+}

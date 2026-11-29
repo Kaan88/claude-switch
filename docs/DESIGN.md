@@ -1719,6 +1719,16 @@ the reason (a handover opened in a new tab from the session's own tab therefore 
 tab is closed and it is deleted by hand). `/switch-compact`, `compact --open` and automatic handover
 have no such option.
 
+**A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
+dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other
+(the pin is not one of them any more, because it has moved). When a handover of a pinned session
+succeeds, that is when the new session is linked to the old one (a new tab started, or, in place,
+the first message taken), the pin moves to the new session and the old one is unpinned, whether or
+not it is deleted. Its other marks and links stay. A new tab that fails to start puts the pin back
+with the other links; a handover that stops or is cancelled changes no pin and deletes nothing. A
+handover into OpenCode makes no new Claude session to pin, so a pinned original is kept there and
+the notice says it is pinned.
+
 ## Background notices and notification area
 
 An embedded Claude tab can ask for attention when it is not the focused window's selected

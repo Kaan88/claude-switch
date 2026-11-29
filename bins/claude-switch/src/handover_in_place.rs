@@ -4,7 +4,7 @@
 //! (`view::chat::in_place`). The new session is linked as the old one's continuation and the old
 //! one is marked handed over. Every step has a deadline; a step that does not happen in time
 //! stops the handover with its reason. The handover file is kept either way.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::Session;
@@ -294,6 +294,8 @@ impl AppState {
         if let Some(file) = &file {
             self.marks.rename(new, file, &job.name);
         }
+        // A pinned session's pin moves to its continuation, whether or not the old one is deleted.
+        self.move_pin(&job.from_session, new, file.as_deref().unwrap_or(Path::new("")));
         // The session is already continued: nothing would set these links again, so a failed
         // save keeps them and tries again (and any later save writes them).
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;

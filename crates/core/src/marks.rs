@@ -341,6 +341,11 @@ impl Marks {
         self.session(id, file, "pinned", json!(pinned))
     }
 
+    /// Drops the pin mark itself (not `pinned: false`): a pin that was never there.
+    pub fn clear_pinned(&mut self, id: &str) {
+        self.clear_session_key(id, "pinned");
+    }
+
     pub fn hide(&mut self, id: &str, file: &Path, hidden: bool) -> bool {
         self.session(id, file, "hidden", json!(hidden))
     }

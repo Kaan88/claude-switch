@@ -17,8 +17,10 @@ pub struct NewHandover {
     pub account: String,
     pub from: String,
     pub parent: String,
-    name: String,
-    expected_marks: Option<Marks>,
+    pub(crate) name: String,
+    /// Where the new session's transcript will be: the pin moved to it names this file.
+    pub(crate) pin_file: PathBuf,
+    pub(crate) expected_marks: Option<Marks>,
 }
 
 impl NewHandover {
@@ -145,6 +147,10 @@ pub(crate) fn session_id() -> Result<String, String> {
     Ok(out)
 }
 
+fn selected_dir(config: &Config, account: &str) -> Result<PathBuf, String> {
+    Ok(claude_switch_core::account(config, account).map_err(|e| e.to_string())?.cli_dir.clone())
+}
+
 pub fn prepare(
     roots: &Roots,
     config: &Config,
@@ -155,6 +161,7 @@ pub fn prepare(
     saved: &Path,
 ) -> Result<NewHandover, String> {
     let id = session_id()?;
+    let pin_file = crate::view::handover_transcript(&selected_dir(config, account)?, &session.cwd, &id);
     let mut args = first_args(&id, text, saved)?;
     let name = add_name(&mut args, name)?;
     if !session.cwd.is_dir() {
@@ -177,6 +184,7 @@ pub fn prepare(
         from,
         parent: session.id.clone(),
         name,
+        pin_file,
         expected_marks: None,
     })
 }
@@ -184,6 +192,8 @@ pub fn prepare(
 impl AppState {
     pub fn open_handover_tab(&mut self, request: NewHandover) -> Result<(), String> {
         let Source::Real(roots) = &self.source else { return Ok(()) };
+        let roots = roots.clone();
+        let roots = &roots;
         claude_switch_core::account(&self.config, &request.account).map_err(|e| e.to_string())?;
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
@@ -194,10 +204,12 @@ impl AppState {
         // Persist under the exact UUID, never infer it from file creation time.
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&request.parent).map(str::to_owned);
+        let pinned = self.marks.pinned(&request.parent);
         if !self.marks.set_handover_from(&request.id, &request.from)
             || !self.marks.set_parent(&request.id, &request.parent)
             || !self.marks.set_handover_launch_name(&request.id, &request.name, claude_switch_core::usage::now_ms())
             || !self.marks.set_handed_over_to(&request.parent, &request.id)
+            || (pinned && !self.move_pin(&request.parent, &request.id, &request.pin_file))
         {
             self.marks = old;
             return Err("Could not record the new session's provenance.".into());
@@ -222,13 +234,41 @@ impl AppState {
                 Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
                 None => self.marks.clear_handed_over_to(&request.parent),
             }
+            // The pin goes back to the session it came from.
+            if pinned {
+                self.undo_pin_move(&request.parent, &request.id);
+            }
             self.save_marks();
+        } else if pinned {
+            self.rebuild_view();
         }
         result.map(drop).map_err(|_| "Could not start Claude Code in a terminal tab.".into())
     }
 }
 
 impl AppState {
+    /// A handover of a pinned session: the pin moves to the new session (the old one is unpinned,
+    /// so it may be deleted). Nothing when `old` is not pinned. True when the pin moved. Only
+    /// the marks in memory change; the caller saves them with the handover's links.
+    pub(crate) fn move_pin(&mut self, old: &str, new: &str, new_file: &Path) -> bool {
+        if !self.marks.pinned(old) {
+            return false;
+        }
+        let old_file = self.by_id.get(old).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
+        if self.marks.pin(new, new_file, true) && self.marks.pin(old, &old_file, false) {
+            return true;
+        }
+        self.marks.clear_pinned(new);
+        false
+    }
+
+    /// Puts a pin moved by `move_pin` back on `old`.
+    pub(crate) fn undo_pin_move(&mut self, old: &str, new: &str) {
+        let old_file = self.by_id.get(old).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
+        self.marks.pin(old, &old_file, true);
+        self.marks.clear_pinned(new);
+    }
+
     /// Lets a later `claude-switch compact --open` of this user open its tab here.
     pub fn serve_handovers(&mut self) {
         if let Some(reason) = self.compact.listen_failed.take() {
@@ -444,6 +484,7 @@ mod tests {
             from: "Source name".into(),
             name: "Source name · continued".into(),
             account,
+            pin_file: root.join("new.jsonl"),
             expected_marks: None,
         };
         assert!(st.open_handover_tab(request).unwrap_err().contains("Could not start"));
