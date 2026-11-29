@@ -25,17 +25,22 @@ impl AppState {
         std::iter::once(None).chain(fields.map(Some)).collect()
     }
 
-    /// The lit chip: what the typed prefixes name, else (in the list) the picked one.
-    pub fn lit_field(&self) -> Option<Field> {
+    /// The lit chip (`Some(None)` is All): what the typed prefixes name, else (in the list) the
+    /// picked one. `None` lights no chip: the typed prefixes disagree with each other or with the
+    /// picked chip, so no single chip says where the words are matched.
+    pub fn lit_field(&self) -> Option<Option<Field>> {
         let conversations = self.conversation_search.on;
-        search::typed_field(self.search.text(), conversations).or(if conversations { None } else { self.search_scope })
+        let text = self.search.text();
+        if let Some(typed) = search::typed_field(text, conversations) {
+            return Some(Some(typed));
+        }
+        let scope = if conversations { None } else { self.search_scope };
+        (!search::other_prefix(text, conversations, scope)).then_some(scope)
     }
 
-    /// The chip is drawn lit. All is not while a typed prefix still limits some word (mixed
-    /// prefixes light no chip), so it never looks as if the words matched every field.
+    /// The chip is drawn lit.
     pub fn field_chip_lit(&self, field: Option<Field>) -> bool {
-        self.lit_field() == field
-            && (field.is_some() || !search::has_prefix(self.search.text(), self.conversation_search.on))
+        self.lit_field() == Some(field)
     }
 
     /// Picks a chip. Prefixes the box names are rewritten to it; All drops every prefix in both
@@ -62,13 +67,18 @@ impl AppState {
         self.after_search();
     }
 
-    /// Alt+Left or Alt+Right in the search box: the chip before or after the lit one.
+    /// Alt+Left or Alt+Right in the search box: the chip before or after the lit one. With no
+    /// chip lit (mixed prefixes) either key picks All, which drops the prefixes as clicking it
+    /// does.
     pub fn step_field(&mut self, forward: bool) -> bool {
         if !self.field_chips_shown() {
             return false;
         }
         let chips = self.field_chips();
-        let at = chips.iter().position(|&f| f == self.lit_field()).unwrap_or(0);
+        let Some(at) = self.lit_field().and_then(|lit| chips.iter().position(|&f| f == lit)) else {
+            self.pick_field(None);
+            return true;
+        };
         let next = if forward { (at + 1).min(chips.len() - 1) } else { at.saturating_sub(1) };
         if next != at {
             self.pick_field(chips[next]);
@@ -88,10 +98,11 @@ impl AppState {
     /// and typed `title:`, `name:` or `branch:` leaves its words plain, so they are what the
     /// conversations are searched for, as the button promises.
     pub(crate) fn carry_scope_into_conversations(&mut self) {
-        let mut text = search::keep_folders_only(self.search.text());
+        let mut text = self.search.text().to_owned();
         if self.search_scope.take() == Some(Field::Folder) {
             text = search::prefix_plain(&text, Field::Folder);
         }
+        let text = search::keep_folders_only(&text);
         if text != self.search.text() {
             self.search.set_text(&text);
         }
@@ -169,20 +180,24 @@ mod tests {
         assert!(!st.field_chips_shown(), "no chips without a search");
         typed(&mut st, "turkish");
         assert_eq!(st.field_chips().len(), 6);
-        assert_eq!(st.lit_field(), None);
+        assert_eq!(st.lit_field(), Some(None));
         st.pick_field(Some(Field::Title));
-        assert_eq!((st.search.text(), st.lit_field()), ("turkish", Some(Field::Title)), "the box keeps its words");
+        assert_eq!(
+            (st.search.text(), st.lit_field()),
+            ("turkish", Some(Some(Field::Title))),
+            "the box keeps its words"
+        );
         typed(&mut st, "turkish branch:main");
-        assert_eq!(st.lit_field(), Some(Field::Title), "plain words still follow the chip");
+        assert_eq!(st.lit_field(), None, "a prefix other than the chip's: no chip is lit");
         typed(&mut st, "folder:x in:y");
-        assert_eq!(st.lit_field(), Some(Field::Folder), "a typed prefix lights its chip");
+        assert_eq!(st.lit_field(), Some(Some(Field::Folder)), "a typed prefix lights its chip");
         st.pick_field(Some(Field::Branch));
         assert_eq!(st.search.text(), "branch:x branch:y");
         st.pick_field(None);
-        assert_eq!((st.search.text(), st.lit_field()), ("x y", None));
-        assert!(st.step_field(true) && st.lit_field() == Some(Field::Title));
-        assert!(st.step_field(false) && st.lit_field().is_none());
-        assert!(st.step_field(false) && st.lit_field().is_none(), "All is the first");
+        assert_eq!((st.search.text(), st.lit_field()), ("x y", Some(None)));
+        assert!(st.step_field(true) && st.lit_field() == Some(Some(Field::Title)));
+        assert!(st.step_field(false) && st.lit_field() == Some(None));
+        assert!(st.step_field(false) && st.lit_field() == Some(None), "All is the first");
         st.pick_field(Some(Field::Name));
         typed(&mut st, "");
         assert_eq!(st.search_scope, None, "an emptied search forgets the chip");
@@ -211,11 +226,11 @@ mod tests {
         st.toggle_conversation_search(std::time::Instant::now());
         assert_eq!(st.search.text(), "in:cornell", "the list's chip carried over as its prefix");
         assert!(!st.field_chips().contains(&Some(Field::Prompt)));
-        assert_eq!(st.lit_field(), Some(Field::Folder));
+        assert_eq!(st.lit_field(), Some(Some(Field::Folder)));
         typed(&mut st, "caustica");
-        assert_eq!(st.lit_field(), None);
+        assert_eq!(st.lit_field(), Some(None));
         st.pick_field(Some(Field::Branch));
-        assert_eq!((st.search.text(), st.lit_field()), ("caustica branch:", Some(Field::Branch)));
+        assert_eq!((st.search.text(), st.lit_field()), ("caustica branch:", Some(Some(Field::Branch))));
         typed(&mut st, "caustica branch:main");
         st.pick_field(Some(Field::Title));
         assert_eq!(st.search.text(), "caustica title:main");
@@ -233,13 +248,59 @@ mod tests {
             st.toggle_conversation_search(std::time::Instant::now());
             assert_eq!(st.search.text(), "caustica", "{field:?}");
             assert_eq!(search::conversation_split(st.search.text()).1, "caustica", "{field:?}: the word is looked for");
-            assert_eq!(st.lit_field(), None);
+            assert_eq!(st.lit_field(), Some(None));
             assert_eq!(st.search_scope, None);
         }
         let mut st = demo();
         typed(&mut st, "title:caustica in:cornell lens");
         st.toggle_conversation_search(std::time::Instant::now());
         assert_eq!(st.search.text(), "caustica in:cornell lens", "a typed folder filter stays one");
+    }
+
+    #[test]
+    fn a_folder_chip_and_a_typed_title_filter_enter_conversations_as_folder_and_word() {
+        let mut st = demo();
+        typed(&mut st, "cornell");
+        st.pick_field(Some(Field::Folder));
+        typed(&mut st, "cornell title:parser");
+        st.toggle_conversation_search(std::time::Instant::now());
+        assert_eq!(st.search.text(), "in:cornell parser");
+        assert_eq!(search::conversation_split(st.search.text()).1, "parser");
+    }
+
+    #[test]
+    fn a_picked_chip_is_not_lit_while_other_prefixes_apply() {
+        let mut st = demo();
+        typed(&mut st, "y");
+        st.pick_field(Some(Field::Title));
+        typed(&mut st, "prompt:x y");
+        assert_eq!(st.lit_field(), None, "prompt: is not the Title chip");
+        assert!(!st.field_chip_lit(Some(Field::Title)) && !st.field_chip_lit(None));
+        typed(&mut st, "title:x y");
+        assert_eq!(st.lit_field(), Some(Some(Field::Title)), "its own prefix agrees with the chip");
+        st.pick_field(Some(Field::Folder));
+        typed(&mut st, "title:a name:b c");
+        assert_eq!(st.lit_field(), None);
+    }
+
+    #[test]
+    fn stepping_with_no_chip_lit_picks_all_and_drops_the_prefixes() {
+        for forward in [false, true] {
+            let mut st = demo();
+            typed(&mut st, "title:a name:b c");
+            assert!(st.step_field(forward));
+            assert_eq!((st.search.text(), st.lit_field()), ("a b c", Some(None)), "forward {forward}");
+        }
+        let mut st = demo();
+        typed(&mut st, "c");
+        st.pick_field(Some(Field::Title));
+        typed(&mut st, "c prompt:x");
+        assert!(st.step_field(false));
+        assert_eq!((st.search.text(), st.lit_field(), st.search_scope), ("c x", Some(None), None));
+        st.toggle_conversation_search(std::time::Instant::now());
+        typed(&mut st, "in:a branch:b c");
+        assert!(st.step_field(false));
+        assert_eq!((st.search.text(), st.lit_field()), ("a b c", Some(None)), "the same in conversations");
     }
 
     #[test]

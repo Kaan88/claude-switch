@@ -161,9 +161,10 @@ pub fn typed_field(text: &str, conversations: bool) -> Option<Field> {
     fields.all(|f| f == Some(first)).then_some(first)
 }
 
-/// Some word has a field prefix that applies (In conversations, one that picks sessions).
-pub fn has_prefix(text: &str, conversations: bool) -> bool {
-    tokens(text).iter().any(|t| t.field.is_some_and(|f| !conversations || f.picks_sessions()))
+/// Some word has a field prefix that applies (In conversations, one that picks sessions) other
+/// than `field`'s (any prefix, for `None`).
+pub fn other_prefix(text: &str, conversations: bool, field: Option<Field>) -> bool {
+    tokens(text).iter().any(|t| t.field.is_some_and(|f| (!conversations || f.picks_sessions()) && Some(f) != field))
 }
 
 /// `text` with every prefix of `from` (all prefixes that pick sessions, when `None`) changed to
@@ -500,8 +501,11 @@ mod tests {
             "a b c in:d folder:e prompt:f g"
         );
         assert_eq!(unprefix("title:a in:\"b c\" prompt:d e"), "a \"b c\" d e");
-        assert!(has_prefix("x prompt:y", false) && !has_prefix("x prompt:y", true));
-        assert!(has_prefix("x branch:", true) && !has_prefix("x nope:y", false));
+        assert!(other_prefix("x prompt:y", false, None) && !other_prefix("x prompt:y", true, None));
+        assert!(other_prefix("x branch:", true, None) && !other_prefix("x nope:y", false, None));
+        assert!(
+            !other_prefix("x title:y", false, Some(Field::Title)) && other_prefix("x in:y", false, Some(Field::Title))
+        );
     }
 
     #[test]

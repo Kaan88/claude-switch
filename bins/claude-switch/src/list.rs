@@ -105,13 +105,7 @@ pub fn draw_with(
         return moving;
     }
     if st.groups.is_empty() {
-        let text = if !st.scanned {
-            "Reading the sessions\u{2026}"
-        } else if st.search.is_empty() && st.filter == Filter::All {
-            "No sessions to show."
-        } else {
-            "No sessions match this view."
-        };
+        let text = empty_list_text(st);
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
         if st.offers_conversation_search() {
             let target = Target::SearchInConversations;
@@ -532,9 +526,32 @@ pub fn click(st: &mut AppState, entry: usize) {
     }
 }
 
+/// What the list says when it has no rows. A search with no word yet (`in:`) is no search.
+fn empty_list_text(st: &AppState) -> &'static str {
+    if !st.scanned {
+        "Reading the sessions\u{2026}"
+    } else if search::is_blank(st.search.text()) && st.filter == Filter::All {
+        "No sessions to show."
+    } else {
+        "No sessions match this view."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_list_with_a_filter_waiting_for_its_word_reads_as_no_search() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        st.scanned = true;
+        for blank in ["", "in:", "title:\"\""] {
+            st.search.set_text(blank);
+            assert_eq!(empty_list_text(&st), "No sessions to show.", "{blank}");
+        }
+        st.search.set_text("in:x");
+        assert_eq!(empty_list_text(&st), "No sessions match this view.");
+    }
 
     #[test]
     fn times_read_as_a_person_says_them() {

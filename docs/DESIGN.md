@@ -1380,8 +1380,9 @@ the list moves down by the row and is unchanged without a search. A picked chip 
 typed without a prefix to its field, as if each had its prefix. A typed prefix lights its chip
 when every word has that one prefix (`title:` alone counts while its word is being typed); picking
 another chip then rewrites those prefixes (Folder writes `in:`), and All drops every prefix, so the
-box and the chips agree; otherwise the picked chip stays lit. All is never lit while a typed prefix
-still applies: with mixed prefixes no chip is. Emptying the box forgets the chip.
+box and the chips agree; otherwise the picked chip stays lit. No chip is lit while the typed prefixes
+disagree with each other or with the picked chip (`prompt:x y` with Title picked), since no one
+chip then says where the words match; Alt+Left or Alt+Right then picks All, dropping them. Emptying the box forgets the chip.
 Alt+Left and Alt+Right in the box step through the chips; each chip has a tooltip naming its
 prefix.
 

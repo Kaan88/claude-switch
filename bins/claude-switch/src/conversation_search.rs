@@ -294,7 +294,7 @@ mod tests {
         assert!(app.offers_conversation_search());
         app.toggle_conversation_search(Instant::now());
         assert_eq!(app.search.text(), "in:nowhere-at-all caustica");
-        assert_eq!(app.lit_field(), Some(crate::list::search::Field::Folder));
+        assert_eq!(app.lit_field(), Some(Some(crate::list::search::Field::Folder)));
     }
 
     #[test]
