@@ -159,18 +159,16 @@ as the second account, Windows Terminal, the desktop hand-over.
   The second review also checked Esc on a wrapped single-question footer at 42 columns and
   that a remembered reply doesn't hide new text with the same opening words.
 - **A further account asked at every memory write; Chat showed no card for it** (owner,
-  2026-11-29) — done offline on `fix/account-dirs-019`: the sync lists the `projects` link's target
-  in each account's `permissions.additionalDirectories`, and a prompt taller than a closed
-  drawer's terminal gets rows once to be drawn whole (and its size back after), its "via a symlink"
-  warning marked. Review fixes on the same branch: the entry goes only into linked accounts, is
-  tracked (`link-access.json`), can be turned off, is not put back once taken out by hand, and the
-  sync compares files without it. The prompt is rebuilt from the owner's description
+  2026-11-29) — done offline on `fix/account-dirs-019`: the folder the `projects` links point to is
+  added once to `permissions.additionalDirectories` through the ordinary settings write
+  (`memory_dirs`), and a prompt taller than a closed drawer's terminal gets rows once to be drawn
+  whole, its "via a symlink" warning marked. The prompt is rebuilt from the owner's description
   (`perm_write_symlink.txt`), still unrecorded: the recorder needs a signed-in profile or an API
   key, and neither was used. Live checks still to run: record `recorder compat` script
-  `symlink-write` (does Claude Code draw the prompt whole again after the terminal grows?); start
-  Switch once and check that the hand-made entries are left as the user's (no notice, nothing
-  added twice); remove the hand-made entry from one further account, restart, and check the notice
-  and that a memory write no longer asks; toggle the setting off and on.
+  `symlink-write` (does Claude Code draw the prompt whole again after the terminal grows, and does
+  the terminal view's scrollback then hold the conversation twice?); start Switch once on the
+  owner's computer and check that nothing is written and no notice shows (the files list the
+  folder already) and that `memoryDirsAdded` now names it.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap

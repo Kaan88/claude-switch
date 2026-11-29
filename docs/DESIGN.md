@@ -113,59 +113,45 @@ A hard-linked file stops being a link when a program saves it by writing a tempo
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
 as conflicts rather than risking loss of a concurrent edit.
 
-**What Switch writes into `settings.json` for a link.** Claude Code resolves a file's real path
-before a file tool writes, and asks when that path is outside the working directories. A further
-account's auto-memory (`<config dir>\projects\<project>\memory\*.md`) goes through the `projects`
-junction to the first account's folder, so Claude Code 2.1.332 asked at every memory write: "This
-will modify C:\Users\…\.claude\projects\…\memory\x.md (outside working directory) via a
-symlink". Allow rules such as `Write(~/.claude/projects/*/memory/**)` do not lift that check; a
-folder listed in `permissions.additionalDirectories` does (it is a working directory then). The
-owner asked for Switch to do this itself (2026-11-29), so it is on by default:
-**Settings › Claude Code › Memory without asking** (under Accounts) turns it off (the
-`links` flag of `settingsShare` in Switch's config).
+**Memory without asking: what Switch adds to `settings.json`, once.** Claude Code resolves a
+file's real path before a file tool writes, and asks when that path is outside the working
+directories. A further account's auto-memory (`<config dir>\projects\<project>\memory\*.md`) goes
+through the `projects` junction to the first account's folder, so Claude Code 2.1.332 asked at
+every memory write: "This will modify C:\Users\…\.claude\projects\…\memory\x.md (outside working
+directory) via a symlink". Allow rules such as `Write(~/.claude/projects/*/memory/**)` do not lift
+that check; a folder listed in `permissions.additionalDirectories` does (it is a working directory
+then; the owner checked it by hand on 2026-11-29). `claude --add-dir` was considered and not used:
+since 2.1.326 it asks the user to trust such a folder in every interactive session's start until
+trusted, and the docs do not say whether that answer is kept.
 
-- **Where.** Only in an account whose own `projects` is a link Switch made (state Linked), and the
-  first account only when its own `projects` is a link. Never the account holding the real folder,
-  never one whose `projects` is its own (Conflict) or a link elsewhere, and never another account's
-  target. The entry is the link's real target, resolved to the end of the chain. Only `projects`:
-  skills, agents and plugins are written only when the user asks, and ask as they do in the first
-  account. A target that is not named `projects`, sits right under a drive's or share's root, is
-  the home folder, or holds an account's Claude Code folder is refused, and the refusal is said once.
-- **When.** By the settings sync (`link_access::update`): at start, before every launch, after Link
-  in the Accounts dialog and when the setting changes. The sync's report says what it added or took
-  out and where, and the window shows that as a notice, so the first addition is seen.
-- **What Switch remembers.** `link-access.json` in Switch's folder holds, per account, the entries
-  Switch added and what it had to make for each (the `permissions` object, the list, or only the
-  entry). Turning the setting off, a link that goes (or turns into a folder of the account's own),
-  and removing the account take exactly those out again, and the list or `permissions` too when
-  Switch made them and nothing else is left in them. An entry the user took out by hand is
-  remembered as declined and not put back while the setting stays on; turning it off and on again
-  asks for it anew.
-- **How.** The entry is added to the file's text: after the list's last entry, or as a new last
-  member of `permissions` or of the file, in the file's own indent and line endings; taking it out
-  removes exactly that text. The result must parse as exactly the expected value, or nothing is
-  written. Before anything is written the file must be a plain, writable file of at most 8 MiB;
-  it is replaced only if its bytes are still the same just before the rename (Claude Code takes no
-  lock on it), and only then is the file as it was kept in `settings-backups`. A file that cannot
-  be written costs no backup, and its failure is said once, not at every sync.
-- Nothing is added when the list already has the folder in any spelling (either slash, a trailing
-  one, `~`, `\\?\`, case aside); such an entry is the user's, and Switch never removes or reorders
-  the user's entries.
-- A file that is not a JSON object, or whose `permissions` is not an object or
-  `additionalDirectories` not a list, is left as it is. A missing file is made when there is an
-  entry to add: for a sharing account from the shared settings, for one that keeps its own
-  settings with the entry alone.
-- **With the settings sync.** Each account's entries are its own, so the sync compares and copies
-  the sharing accounts' files without the entries Switch keeps there, and puts each account's own
-  back into what it writes to that account. An entry is never a change to spread, a file that could
-  not be written never wins, and the sync's record holds the shared settings without anyone's
-  entries. A file whose only content is a `permissions.additionalDirectories` list (or nothing)
-  holds no settings of the user's: it never wins, and its account takes the shared settings with
-  its folders kept.
-- **One at a time.** The sync holds `settings-sync.json.lock` in Switch's folder. It never waits on
-  the window thread: when another window's sync holds the lock it does nothing and says so
-  (`Report::busy`). A Claude Code setting saved then is saved in the master account, and the page
-  says the others get it at the next sync instead of saying it was not saved.
+The step is one-time and add-only (`memory_dirs::add_once`), and goes through the ordinary write
+path for Claude Code's settings. It runs at start, after Link in the Accounts dialog and when
+**Settings › Claude Code › Memory without asking** (under Accounts, on by default; the `memoryDirs`
+flag of `settingsShare` in Switch's config) is turned on.
+
+- **Which folder.** The real folder a further account's `projects` link points to (state Linked),
+  resolved to the end of the chain and written as Claude Code shows paths (no `\\?\`; `\\?\UNC\`
+  as `\\`). Refused (and said once) when it is not named `projects`, sits right under a drive's or
+  share's root, is the home folder, or holds an account's Claude Code folder.
+- **Which files.** When a linked account shares settings, the master account's `settings.json`, as a
+  change on the Claude Code page is saved; the sync then shares it as any change of the master's
+  (it is no special entry: nothing in the sync treats it differently). For a linked account that
+  keeps its own settings, that account's file. A file that already lists the folder in any spelling
+  (either slash, a trailing one, `~`, `\\?\`, case aside) is not written.
+- **How.** The file is read (at most 8 MiB), only the list changes (made when missing), the file as
+  it was goes to `settings-backups`, and the new file is written beside it and renamed over it only
+  if the file still holds what was read. A file that is not a plain writable file costs no backup.
+  A file that is not valid JSON, or whose `permissions` or list has another shape, is left as it is
+  and said once.
+- **Once.** When every file is done (written, already listing it, or left as the user's to fix), the
+  folder is noted in `settingsShare.memoryDirsAdded`. A noted folder is never added again and its
+  files are never looked at for it again, so an entry the user takes out stays out; the config on
+  disk is read first, so another window's note counts too. A write that may succeed later (a busy or
+  read-only file) is tried again at the next start. Switch never removes the entry. Turning the
+  setting off only stops further additions; its help says entries stay until removed by hand.
+- **Said.** A notice names the folder and the files it was added to. On a computer whose files list
+  the folder already (the owner's, added by hand) nothing is written and nothing is said: the
+  folder is only noted.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`
@@ -2099,11 +2085,12 @@ while the drawer is closed, such a prompt gives the terminal 100 rows once, whic
 with the width kept so that nothing rewraps (`Chat::make_room`). Claude Code draws its screen again
 at the new size, with the whole prompt, and the card shows it under the same checks. For 1.5 s
 after the resize the card says it is making room and takes no choice, and the drawer stays closed.
-A prompt still cut after that is not grown for again: it goes to the terminal. Once no permission
-prompt is on the screen (answered or gone) the terminal gets its earlier size back, unless
-something else resized it meanwhile. An open drawer sizes the terminal itself: Chat then forgets
-the grown size and puts nothing back, so opening the drawer costs no extra resize, and an open
-drawer's terminal is never grown. Claude Code's warning about where a file tool really writes ("This will modify
+A prompt still cut after that is not grown for again: it goes to the terminal. The terminal keeps
+those rows while the drawer stays closed: each resize can make Claude Code draw its conversation
+again, which the terminal view's scrollback would then hold twice, so there is one resize per tall
+prompt and none back. The record of a grow goes with its prompt, and also when the terminal no
+longer has the size Chat gave it (the drawer or the terminal layout sized it since), so the next
+tall prompt grows it again. An open drawer sizes the terminal itself and is never grown. Claude Code's warning about where a file tool really writes ("This will modify
 <path> (outside working directory) via a symlink", from its first row to the row it ends on, with
 "via a symlink" taken in when it wraps onto a row of its own, above the file's rows,
 `screens::warning`) is drawn in the warning colour with a bar in the well's

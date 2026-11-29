@@ -14,8 +14,8 @@
 //! A closed drawer's terminal keeps the drawer's size, which a prompt with a file's contents (a
 //! Create file of a memory file) easily outgrows. Then the terminal, which nobody sees, gets more
 //! rows once ([`Chat::make_room`]), and Claude Code draws the prompt again whole; the card waits for
-//! that a moment before it sends the user to the terminal, and the terminal gets its size back
-//! once the prompt is gone. Claude Code's warning about where a
+//! that a moment before it sends the user to the terminal. The terminal keeps those rows while the
+//! drawer stays closed. Claude Code's warning about where a
 //! file tool really writes ("This will modify … via a symlink") is drawn in the warning colour.
 use super::*;
 
@@ -68,24 +68,27 @@ fn top_hidden(screen: &Screen) -> bool {
 
 impl Chat {
     /// A permission prompt taller than the terminal while the drawer is closed: the terminal, which
-    /// nobody sees then, gets [`ROOM_ROWS`] rows, once, with its width kept so that nothing
-    /// rewraps. Claude Code draws its screen again at the new size, and the prompt whole. A prompt
-    /// still cut after that is not grown for again. Once no prompt is on the screen (answered or
-    /// gone) the terminal gets its size back, if nothing else resized it meanwhile. An open drawer
-    /// sizes the terminal itself, so Switch forgets the grown size then and puts nothing back.
-    /// True when the terminal was resized.
+    /// nobody sees then, gets [`ROOM_ROWS`] rows, with its width kept so that nothing rewraps.
+    /// Claude Code draws its screen again at the new size, and the prompt whole. Once per prompt:
+    /// a prompt still cut after that is not grown for again, and the record goes with the prompt
+    /// (answered or gone). Nothing is given back while the drawer stays closed: each resize can
+    /// make Claude Code draw its conversation again, which the terminal's scrollback would keep
+    /// twice. The drawer sizes the terminal itself when it opens. A record whose size the terminal
+    /// no longer has (the drawer, or the terminal layout, sized it since) is dropped, so the next
+    /// tall prompt grows it again. True when the terminal was resized.
     pub(in crate::view::chat) fn make_room(&mut self, term: &mut crate::term::Term, now: Instant) -> bool {
-        if self.drawer != Drawer::Closed {
+        let size = (term.screen.cols(), term.screen.rows());
+        if self.drawer != Drawer::Closed || self.room.is_some_and(|room| room.to != size) {
             self.room = None;
+        }
+        if self.drawer != Drawer::Closed {
             return false;
         }
-        let size = (term.screen.cols(), term.screen.rows());
-        if let Some(room) = self.room {
-            if self.making_room(now) || crate::attention::screen_permission_prompt(&term.screen) {
-                return false;
+        if self.room.is_some() {
+            if !self.making_room(now) && !crate::attention::screen_permission_prompt(&term.screen) {
+                self.room = None;
             }
-            self.room = None;
-            return size == room.to && term.resize(room.from.0, room.from.1);
+            return false;
         }
         let may = self.enabled && !self.menus_off && !term.screen.modes().alt_screen;
         if !may || size.1 >= ROOM_ROWS || !top_hidden(&term.screen) {
@@ -93,7 +96,7 @@ impl Chat {
         }
         let grown = term.resize(size.0, ROOM_ROWS);
         if grown {
-            self.room = Some(super::super::Room { from: size, to: (size.0, ROOM_ROWS), at: now });
+            self.room = Some(super::super::Room { to: (size.0, ROOM_ROWS), at: now });
         }
         grown
     }

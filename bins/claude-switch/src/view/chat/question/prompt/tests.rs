@@ -657,7 +657,7 @@ fn tall_write(lines: usize, rows: usize) -> String {
 }
 
 #[test]
-fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_once_and_its_size_back_after() {
+fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_once_and_keeps_them() {
     let mut f = Live::new();
     f.turn();
     f.tab().term.resize(100, 24);
@@ -682,12 +682,28 @@ fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_once_and_its_size_
     assert_eq!(f.writes(), [downs(1)], "the user's choice, No");
     f.pass(REDRAW);
     assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS, "kept while the prompt is there");
-    // The prompt is gone: the terminal gets its size back.
+    // The prompt is gone: nothing is given back while the drawer is closed (each resize can make
+    // Claude Code draw its conversation again into the scrollback).
     f.show(&format!("cursor 2 2\n@size 100 {ROOM_ROWS}\n\n❯ remember this\n"));
     f.pass(TICK);
-    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (100, 24));
-    f.pass(TICK);
-    assert_eq!(f.tab().term.screen.rows(), 24, "and stays so");
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS);
+    assert!(f.chat().room.is_none(), "the record went with the prompt");
+}
+
+#[test]
+fn a_terminal_sized_elsewhere_while_grown_lets_the_next_tall_prompt_grow_it_again() {
+    let mut f = Live::new();
+    f.turn();
+    f.tab().term.resize(100, 24);
+    f.show(&tall_write(20, 24));
+    f.pass(QUIET);
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS);
+    // The tab shows its terminal (or the drawer opens) with the prompt still up: that layout
+    // sizes the terminal, and the record of the grow no longer holds.
+    f.tab().term.resize(120, 30);
+    f.show(&tall_write(20, 30).replace("@size 100 30", "@size 120 30"));
+    f.pass(REDRAW);
+    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (120, ROOM_ROWS), "grown once more");
 }
 
 #[test]

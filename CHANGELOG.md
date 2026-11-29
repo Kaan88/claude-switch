@@ -3,22 +3,15 @@
 ## Unreleased
 
 - Further accounts no longer ask before every memory write. Claude Code asked because their
-  `projects` folder is a link to the first account's. Switch now adds that folder to the linked
-  account's `settings.json` under `permissions.additionalDirectories`, and a notice says where.
-  Only that entry is added: the rest of the file stays as it was, a backup is kept, and a file
-  that isn't valid JSON is left alone. If you take the entry out yourself, Switch leaves it out.
-  Turn it off in Settings › Claude Code; Switch then takes out what it added. It also takes it out
-  when the link goes or the account is removed.
+  `projects` folder is a link to the first account's. Switch now adds that folder once to
+  `permissions.additionalDirectories` in Claude Code's settings (the shared settings, or the
+  account's own) and says where. A file that already lists it is left as it is. Switch never adds
+  it again and never removes it, so if you take it out it stays out. Turn this off in
+  Settings › Claude Code › Memory without asking.
 - Chat shows a permission request taller than the terminal, such as creating a memory file, as a
   card. Before, it said "Answer the permission question in the terminal." While the terminal is
-  hidden, Chat gives it room to draw the whole request, then checks every row as usual, and gives
-  the terminal its size back afterwards. Claude Code's "This will modify … via a symlink" warning
-  is highlighted in the card.
-- Changing a Claude Code setting while another window brings the settings in line now says it was
-  saved and will be shared at the next sync, instead of saying it was not saved. That window no
-  longer waits up to 2 seconds for the other one.
-- A further account that has no `settings.json` yet gets the shared settings along with that
-  entry, instead of waiting for a setting to change.
+  hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude
+  Code's "This will modify … via a symlink" warning is highlighted in the card.
 
 ## 0.1.8 (2026-11-29)
 

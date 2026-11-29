@@ -234,12 +234,12 @@ impl Source {
         }
     }
 
-    /// Takes the entries Switch added out of an account's `settings.json` before it leaves the list
-    /// (`settings_sync::forget_account`).
-    pub fn forget_links(&self, a: &Account) -> Result<claude_switch_core::settings_sync::Report, Refusal> {
+    /// "Memory without asking": the folder linked accounts point to, added once
+    /// (`memory_dirs::add_once`).
+    pub fn add_memory_dirs(&self, c: &Config) -> Vec<claude_switch_core::memory_dirs::Step> {
         match self {
-            Source::Real(roots) => claude_switch_core::settings_sync::forget_account(roots, a),
-            Source::Demo => Ok(Default::default()),
+            Source::Real(roots) => claude_switch_core::memory_dirs::add_once(roots, c),
+            Source::Demo => Vec::new(),
         }
     }
 

@@ -622,13 +622,6 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::UnarchiveAll) => st.unarchive(now, None),
             (OK | CANCEL, Pending::RestartOpenCode(request)) => st.confirm_restart_opencode(request, id == OK),
             (OK, Pending::Remove { slug }) => {
-                // The entries Switch added to its settings.json go first; its folders stay.
-                if let Some(account) = st.config.accounts.iter().find(|a| a.slug == slug).cloned() {
-                    match st.source.forget_links(&account) {
-                        Ok(report) => st.sync_notice(&report, now),
-                        Err(e) => st.error("Switch's entry stays in the account's Claude Code settings", e.to_string()),
-                    }
-                }
                 match st.source.remove(&mut st.config, &slug) {
                     Ok(()) => accounts_changed(st, now),
                     Err(e) => st.error("Not removed", e.to_string()),
@@ -708,11 +701,7 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             if let Err(e) = st.source.share_apply(&a) {
                 st.error("Not every link was made", e.to_string());
             } else {
-                // The sync lists the new link's folder in the account's settings.json.
-                match st.source.settings_sync(&st.config) {
-                    Ok(report) => st.sync_notice(&report, now),
-                    Err(e) => st.error("The link's folder was not added to Claude Code's settings", e.to_string()),
-                }
+                st.add_memory_dirs(now);
             }
             st.dialog = Some(accounts(st, now));
         }
@@ -728,12 +717,10 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             }
             st.save_config();
             match st.source.settings_sync(&st.config) {
-                Ok(report) => {
-                    if report.settings.is_some() || !report.prefs.is_empty() {
-                        st.toast("Claude Code settings brought in line; the replaced files were backed up".into(), now)
-                    }
-                    st.sync_notice(&report, now);
+                Ok(report) if report.settings.is_some() || !report.prefs.is_empty() => {
+                    st.toast("Claude Code settings brought in line; the replaced files were backed up".into(), now)
                 }
+                Ok(_) => {}
                 Err(e) => st.error("Not every account's settings were brought in line", e.to_string()),
             }
             st.dialog = Some(accounts(st, now));
@@ -773,27 +760,33 @@ fn settings_master(config: &claude_switch_core::Config) -> &str {
 
 /// After an account was added, renamed or removed: save, tell the bridge, read again.
 impl AppState {
-    /// Says what a settings sync did about the folders Switch lists for links: what it added or
-    /// took out, and where, and what it could not do (each said once by the sync).
-    pub(crate) fn sync_notice(&mut self, report: &claude_switch_core::settings_sync::Report, now: Instant) {
-        let name = |st: &AppState, slug: &str| {
-            st.config.accounts.iter().find(|a| a.slug == slug).map_or_else(|| slug.to_owned(), |a| a.name.clone())
-        };
-        for (slug, dir) in &report.links_added {
-            let text = format!(
-                "Claude Code in {} now writes memory without asking: {dir} was added to its settings.json \
-                 (Settings › Claude Code turns this off)",
-                name(self, slug)
-            );
-            self.toast(text, now);
+    /// "Memory without asking" (Settings › Claude Code): the folder linked accounts' `projects`
+    /// point to is added once to Claude Code's settings (`memory_dirs`). Each folder done is noted
+    /// in the config, so it is never added again; a notice says where it went.
+    pub(crate) fn add_memory_dirs(&mut self, now: Instant) {
+        let steps = self.source.add_memory_dirs(&self.config);
+        let mut noted = false;
+        for step in steps {
+            if !step.written.is_empty() {
+                let files: Vec<String> = step.written.iter().map(|p| p.display().to_string()).collect();
+                let text = format!(
+                    "Claude Code in linked accounts now writes memory without asking: {} was added to {}. \
+                     Remove it there by hand if you don't want it.",
+                    step.target,
+                    files.join(", ")
+                );
+                self.toast(text, now);
+            }
+            for note in &step.notes {
+                self.toast(note.clone(), now);
+            }
+            if step.done {
+                self.config.settings_share.memory_dirs_added.push(step.target);
+                noted = true;
+            }
         }
-        for (slug, dir) in &report.links_removed {
-            let text = format!("{dir} was taken out of {}'s Claude Code settings again", name(self, slug));
-            self.toast(text, now);
-        }
-        for (slug, note) in &report.links_notes {
-            let text = format!("{}: {note}", name(self, slug));
-            self.toast(text, now);
+        if noted {
+            self.save_config();
         }
     }
 }

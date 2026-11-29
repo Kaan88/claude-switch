@@ -98,29 +98,23 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         let row = Row::toggle(id, label, on);
         rows.push(if id == SET_CHROME { row.help("These three apply to new sessions.") } else { row });
     }
-    rows.push(Row::header("Accounts"));
     // A further account's projects folder is a link to the first account's, and Claude Code asks
-    // before every memory write through it. On: Switch adds that folder to the account's
-    // settings.json (permissions.additionalDirectories). Off: Switch takes out what it added.
-    let on = st.config.settings_share.links;
-    rows.push(
-        Row::toggle(SET_LINKS, "Memory without asking", on).help("Lists linked projects folders in settings.json."),
-    );
+    // before every memory write through it. On: Switch adds the linked folder once to
+    // permissions.additionalDirectories. Off: nothing more is added; entries stay until removed by
+    // hand.
+    rows.push(Row::header("Accounts"));
+    let on = st.config.settings_share.memory_dirs;
+    rows.push(Row::toggle(SET_LINKS, "Memory without asking", on).help("Added once; off removes nothing."));
     rows
 }
 
 /// A change on the page: saved in the master and shared, then the page is read again.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     if let (SET_LINKS, Value::Bool(on)) = (id, &value) {
-        st.config.settings_share.links = *on;
+        st.config.settings_share.memory_dirs = *on;
         st.save_config();
-        let now = std::time::Instant::now();
-        match st.source.settings_sync(&st.config) {
-            Ok(report) if report.busy => {
-                st.toast("Another window is bringing the settings in line; this applies at the next sync".into(), now)
-            }
-            Ok(report) => st.sync_notice(&report, now),
-            Err(e) => st.error("Not every account's settings were brought in line", e.to_string()),
+        if *on {
+            st.add_memory_dirs(std::time::Instant::now());
         }
         refresh(st);
         return;
@@ -137,18 +131,8 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
         _ => None,
     };
     let Some((setting, value)) = change else { return };
-    match st.source.set_claude_setting(&st.config, setting, value) {
-        Err(e) => st.error("Claude Code's setting was not saved", e.to_string()),
-        Ok(report) if report.busy || report.unshared.is_some() => {
-            let master = claude_switch_core::settings_sync::master_account(&st.config, &st.config.settings_share)
-                .map_or_else(|| "the first account".to_owned(), |a| a.name.clone());
-            let why = report.unshared.unwrap_or_else(|| "another window is bringing the settings in line".into());
-            st.toast(
-                format!("Saved in {master}; the other accounts get it at the next sync ({why})"),
-                std::time::Instant::now(),
-            );
-        }
-        Ok(report) => st.sync_notice(&report, std::time::Instant::now()),
+    if let Err(e) = st.source.set_claude_setting(&st.config, setting, value) {
+        st.error("Claude Code's setting was not saved", e.to_string());
     }
     refresh(st);
 }
