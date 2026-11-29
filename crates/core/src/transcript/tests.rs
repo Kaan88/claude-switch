@@ -221,20 +221,117 @@ fn bounded_tail_and_history_keep_ids_and_apply_results_that_were_read_first() {
     let call = tool("old", "Grep", json!({"pattern":"old\nvalue"}));
     let result = record(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"old"}]}}));
     let last = prompt("recent");
-    fs::write(&path, first.clone() + &call + &result + &last).unwrap();
+    let call_at = first.len() as u64;
+    fs::write(&path, first + &call + &result + &last).unwrap();
     let mut reader = Reader::open(&path, result.len() + last.len() + 5).unwrap();
     assert!(reader.has_earlier());
     assert_eq!(reader.items().count(), 1);
     let recent = reader.items().next().unwrap().0;
     let change = reader.earlier().unwrap();
-    assert_eq!(change.added, BTreeSet::from([ItemId { offset: first.len() as u64, block: 0 }]));
-    assert!(matches!(&reader.items().next().unwrap().1.kind, ItemKind::Tool { state: ToolState::Ok, summary, .. }
+    assert_eq!(change.added, BTreeSet::from([ItemId { offset: 0, block: 0 }, ItemId { offset: call_at, block: 0 }]));
+    assert!(matches!(&reader.items().nth(1).unwrap().1.kind, ItemKind::Tool { state: ToolState::Ok, summary, .. }
         if summary == "old value"));
-    assert!(reader.has_earlier());
-    assert_eq!(reader.earlier().unwrap().added.len(), 1);
     assert!(!reader.has_earlier());
     assert_eq!(reader.items().next_back().unwrap().0, recent);
     assert_eq!(reader.earlier().unwrap(), Changes::default());
+}
+
+#[test]
+fn one_press_loads_a_page_through_large_hidden_records_and_the_next_reaches_start() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let hidden = record(json!({"type":"api-request-blob","payload":"x".repeat(96 * 1024)}));
+    let mut text = prompt("first");
+    for i in 0..30 {
+        text += &hidden;
+        text += &record(json!({"type":"assistant","message":{"content":format!("Answer {i}")}}));
+    }
+    fs::write(&path, text).unwrap();
+    let mut reader = Reader::open(&path, EARLIER_CHUNK as usize).unwrap();
+    let recent = reader.items().next_back().unwrap().0;
+    let initial = reader.items().count();
+    let page = reader.earlier().unwrap();
+    assert!((EARLIER_ITEMS..30).contains(&page.added.len()));
+    assert_eq!(reader.items().count(), initial + page.added.len());
+    assert_eq!(reader.items().next_back().unwrap().0, recent);
+    assert!(reader.has_earlier());
+    assert!(reader.earlier().unwrap().added.contains(&ItemId { offset: 0, block: 0 }));
+    assert_eq!(reader.items().count(), 31);
+    assert!(!reader.has_earlier());
+}
+
+#[test]
+fn three_earlier_prompts_make_a_page_without_twenty_items() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let hidden = record(json!({"type":"file-history-snapshot","payload":"x".repeat(200 * 1024)}));
+    fs::write(&path, (hidden + &prompt("prompt")).repeat(12)).unwrap();
+    let mut reader = Reader::open(&path, EARLIER_CHUNK as usize).unwrap();
+    let page = reader.earlier().unwrap();
+    assert!((EARLIER_PROMPTS..5).contains(&page.added.len()));
+    assert!(page.added.iter().all(|&id| matches!(reader.item(id).unwrap().kind, ItemKind::Prompt { .. })));
+    assert!(reader.has_earlier());
+}
+
+#[test]
+fn the_byte_cap_can_split_a_clipped_record_that_finishes_before_the_next_press() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let older = prompt("older");
+    let large = prompt(&"x".repeat((EARLIER_BYTES + EARLIER_CHUNK) as usize));
+    fs::write(&path, older.clone() + &large[..large.len() - 1]).unwrap();
+    let mut reader = Reader::open(&path, EARLIER_CHUNK as usize).unwrap();
+    assert_eq!(reader.earlier().unwrap(), Changes::default());
+    assert!(reader.has_earlier(), "the byte cap stopped the boundary scan");
+
+    append(&path, "\n".to_owned() + &prompt("new"));
+    assert_eq!(reader.poll().unwrap().added.len(), 1);
+    let page = reader.earlier().unwrap();
+    let recovered = ItemId { offset: older.len() as u64, block: 0 };
+    assert_eq!(page.added, BTreeSet::from([ItemId { offset: 0, block: 0 }, recovered]));
+    assert!(matches!(&reader.item(recovered).unwrap().kind, ItemKind::Prompt { text, .. }
+        if text.len() == (EARLIER_BYTES + EARLIER_CHUNK) as usize));
+    assert!(!reader.has_earlier());
+}
+
+#[test]
+fn a_record_over_the_line_limit_is_skipped_without_extending_the_press() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let older = prompt("older");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(older.as_bytes()).unwrap();
+    file.write_all(prompt("too long").trim_end().as_bytes()).unwrap();
+    let padding = [b' '; 64 * 1024];
+    for _ in 0..MAX_LINE / padding.len() {
+        file.write_all(&padding).unwrap();
+    }
+    write!(file, "\n{}", prompt("new")).unwrap();
+    drop(file);
+    let mut reader = Reader::open(&path, EARLIER_CHUNK as usize).unwrap();
+    for _ in 0..MAX_LINE as u64 / EARLIER_BYTES {
+        assert_eq!(reader.earlier().unwrap(), Changes::default());
+        assert!(reader.has_earlier());
+    }
+    assert_eq!(reader.earlier().unwrap().added, BTreeSet::from([ItemId { offset: 0, block: 0 }]));
+    assert!(!reader.has_earlier());
+    assert_eq!(reader.items().count(), 2);
+}
+
+#[test]
+fn a_replacement_resets_the_reader_instead_of_prepending_stale_history() {
+    let folder = Folder::new();
+    let path = folder.session();
+    fs::write(&path, prompt(&"old".repeat(1000)) + &prompt("recent")).unwrap();
+    let mut reader = Reader::open(&path, 128).unwrap();
+    assert!(reader.has_earlier());
+    fs::rename(&path, folder.0.join("old.jsonl")).unwrap();
+    fs::write(&path, prompt("replacement")).unwrap();
+    let reset = reader.earlier().unwrap();
+    assert!(reset.reset);
+    assert!(!reader.has_earlier());
+    assert_eq!(reader.items().count(), 1);
+    assert!(matches!(&reader.items().next().unwrap().1.kind, ItemKind::Prompt { text, .. } if text == "replacement"));
 }
 
 #[test]
@@ -256,8 +353,7 @@ fn clipped_partial_line_survives_poll_or_interleaved_history_load() {
         append(&path, "\n".to_owned() + &prompt("new"));
         assert_eq!(reader.poll().unwrap().added.len(), if load_history_first { 2 } else { 1 });
         if !load_history_first {
-            assert_eq!(reader.earlier().unwrap().added.len(), 1);
-            assert_eq!(reader.earlier().unwrap().added.len(), 1);
+            assert_eq!(reader.earlier().unwrap().added.len(), 2);
         }
         assert!(!reader.has_earlier());
         assert!(matches!(&reader.items().nth(1).unwrap().1.kind, ItemKind::Prompt { text: got, .. } if *got == text));

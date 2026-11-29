@@ -1,0 +1,19 @@
+cursor 19 80
+❯ Review the signal path before making changes.
+
+● The meters currently read the signal after processing.
+  A separate input meter would make comparisons easier.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☐ Pre-DSP tap  ☐ ReplayGain  ☐ Spectrum  ☐ Frame rate  ✔ Submit  →
+
+Would you like to meter the input before processing?
+
+❯ 1. Add an input meter
+     Compare raw and processed levels.
+  2. Keep the existing meter
+     Continue to show only processed levels.
+  3. Type something.
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

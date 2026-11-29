@@ -11,6 +11,10 @@ pub(crate) mod handover;
 const MAX_PICTURE: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_LINE: usize = 48 * 1024 * 1024;
 const MAX_SIDECAR: u64 = 1024 * 1024;
+const EARLIER_CHUNK: u64 = 256 * 1024;
+const EARLIER_BYTES: u64 = 8 * 1024 * 1024;
+const EARLIER_ITEMS: usize = 20;
+const EARLIER_PROMPTS: usize = 3;
 mod active;
 mod background;
 mod chat;
@@ -210,7 +214,7 @@ pub struct Reader {
 
 impl Reader {
     /// Open a session (or an agent transcript). The initial transcript read is bounded by `chunk_bytes`.
-    /// A zero bound is allowed; historical loads still make progress one line at a time.
+    /// A zero bound is allowed; historical loads have their own budget.
     pub fn open(path: impl AsRef<Path>, chunk_bytes: usize) -> io::Result<Self> {
         let path = path.as_ref();
         let is_agent = path.parent().and_then(Path::file_name).is_some_and(|name| name == "subagents");
@@ -316,18 +320,31 @@ impl Reader {
     }
 
     pub fn has_earlier(&self) -> bool {
-        self.tail.head != Some(0)
+        self.tail.has_earlier()
     }
 
-    /// Prepend one historical chunk, extending backward if needed to fit at least one whole line.
+    /// Prepend a page of visible conversation, or as much as fits in the history read budget.
     pub fn earlier(&mut self) -> io::Result<Changes> {
         let mut changes = Changes::default();
         if self.tail.replaced()? {
+            // The next poll refreshes agent statistics; they are not part of this bounded read.
             return self.reset();
         }
-        let view = &mut self.view;
-        self.tail.earlier(|offset, line| view.line(offset, line, &mut changes))?;
-        view.finish(&mut changes);
+        let mut remaining = EARLIER_BYTES - tail::CHECKPOINT_BYTES;
+        while remaining > 0 && self.tail.has_earlier() {
+            let view = &mut self.view;
+            remaining -= self
+                .tail
+                .earlier(remaining.min(EARLIER_CHUNK), |offset, line| view.line(offset, line, &mut changes))?;
+            // Don't recompute the active branch until the unfiltered additions could fill a page.
+            if view.history_page_ready(&changes, false) {
+                view.finish_branch(&mut changes);
+                if view.history_page_ready(&changes, true) {
+                    break;
+                }
+            }
+        }
+        self.view.finish(&mut changes);
         self.settle_agents(&mut changes);
         Ok(changes)
     }
@@ -336,13 +353,15 @@ impl Reader {
     /// byte window started inside that line, it belongs to `earlier()` once complete, unless a
     /// history load already recovered its prefix.
     pub fn poll(&mut self) -> io::Result<Changes> {
-        if self.tail.replaced()? {
-            return self.reset();
-        }
-        let mut changes = Changes::default();
-        let view = &mut self.view;
-        self.tail.append(|offset, line| view.line(offset, line, &mut changes))?;
-        view.finish(&mut changes);
+        let mut changes = if self.tail.replaced()? {
+            self.reset()?
+        } else {
+            let mut changes = Changes::default();
+            let view = &mut self.view;
+            self.tail.append(|offset, line| view.line(offset, line, &mut changes))?;
+            view.finish(&mut changes);
+            changes
+        };
         self.refresh_agents(&mut changes)?;
         Ok(changes)
     }
@@ -387,7 +406,6 @@ impl Reader {
         self.agents.clear();
         let mut changes = Changes { reset: true, ..Changes::default() };
         self.initial(&mut changes)?;
-        self.refresh_agents(&mut changes)?;
         Ok(changes)
     }
 
@@ -986,15 +1004,36 @@ impl View {
         }
     }
 
-    fn finish(&mut self, changes: &mut Changes) {
+    fn history_page_ready(&self, changes: &Changes, active_only: bool) -> bool {
+        let (mut items, mut prompts) = (0, 0);
+        for id in &changes.added {
+            if active_only && self.active.hides(id.offset) {
+                continue;
+            }
+            items += 1;
+            prompts += usize::from(matches!(self.items[id].kind, ItemKind::Prompt { synthetic: false, .. }));
+            if items >= EARLIER_ITEMS || prompts >= EARLIER_PROMPTS {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_branch(&mut self, changes: &mut Changes) {
         if self.active.finish() {
             changes.branch_changed = true;
-            changes.added.retain(|id| !self.active.hides(id.offset));
-            changes.updated.retain(|id| !self.active.hides(id.offset));
             // The pages read the branch too: the plan again, the agents and shells afresh.
             self.plans_dirty = true;
             changes.subagents_changed = true;
             changes.background_changed = true;
+        }
+    }
+
+    fn finish(&mut self, changes: &mut Changes) {
+        self.finish_branch(changes);
+        if changes.branch_changed {
+            changes.added.retain(|id| !self.active.hides(id.offset));
+            changes.updated.retain(|id| !self.active.hides(id.offset));
         }
         if !std::mem::take(&mut self.plans_dirty) {
             return;

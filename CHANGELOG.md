@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A goal kept by Switch, as a softer stand-in for Claude Code's `/goal`: set one line per session
+  from the tab's menu or the message box's right-click menu. After each turn of the main session
+  Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
+  It stops by itself when Claude starts a line with GOAL MET or GOAL BLOCKED, after five
+  reminders in a row (Settings › Chat) or fifteen in all across handovers, and when you send a
+  message or press Stop; Resume is one click. It never interrupts a question or permission card, a draft, a subagent's conversation or
+  a handover, follows the session through Switch's handover, and comes back paused after a
+  restart. Claude Code's own `/goal` and hooks are not used.
+
+## 0.1.8 (2026-11-29)
+
+- **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible
+  history instead of a single file chunk.
 - Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
   task notifications as small expandable lines, not as messages you typed.
 - Chat keeps incoming replies visible and removes rewound turns even when the next turn starts
@@ -44,14 +57,16 @@
 - Chat: the Compact chip sends `/switch-handover:switch-compact` to Claude Code. You can still
   choose `/compact` in Settings.
 - Handovers: “When the context reaches” now offers 40% without editing the config file.
-- A goal kept by Switch, as a softer stand-in for Claude Code's `/goal`: set one line per session
-  from the tab's menu or the message box's right-click menu. After each turn of the main session
-  Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
-  It stops by itself when Claude starts a line with GOAL MET or GOAL BLOCKED, after five
-  reminders in a row (Settings › Chat) or fifteen in all across handovers, and when you send a message or press Stop; Resume is one
-  click. It never interrupts a question or permission card, a draft, a subagent's conversation or
-  a handover, follows the session through Switch's handover, and comes back paused after a
-  restart. Claude Code's own `/goal` and hooks are not used.
+- Chat shows the tabs, current question and final answer review even when Claude Code hasn't
+  written the form to the transcript. Answer from the card without opening the terminal.
+- Chat distinguishes a question from a permission request when it asks you to answer in the terminal.
+- If Claude's latest reply is still missing from the transcript while a card waits, Chat shows
+  a plain-text excerpt above the card and removes it when the transcript catches up.
+- Chat keeps question forms usable when the terminal wraps their key hints. If a form cannot
+  be read, Chat shows the terminal card. Reply excerpts skip CLI status messages and don't
+  reappear after a redraw once their transcript text is present.
+- Esc still cancels a single question when its key hints wrap. New screen text is not hidden
+  just because it starts like an earlier reply.
 
 ## 0.1.7 (2026-11-28)
 

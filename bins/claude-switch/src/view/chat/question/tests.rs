@@ -2913,6 +2913,115 @@ fn a_preview_question_on_the_screens_menu_card_is_answered_from_the_same_reading
 }
 
 #[test]
+fn four_tabs_and_descriptions_are_read_without_the_call_even_with_permission_like_wording() {
+    use screens::recorded::{FORM_FOUR_SCREEN, recorded};
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.tab().term.screen = recorded(FORM_FOUR_SCREEN);
+    f.sync();
+    assert_eq!(f.decide(now), Some(Reason::Question));
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    let pane = f.tab().pane.as_ref().unwrap();
+    let parts = cards::parts(&pane.chat, &pane.model, 640.0).unwrap();
+    assert!(parts.iter().any(|part| matches!(part, cards::Part::Tabs(tabs) if
+        tabs.iter().map(|tab| tab.label.as_str()).eq(["Pre-DSP tap", "ReplayGain", "Spectrum", "Frame rate", "Submit"])
+        && tabs[0].terminal && tabs.iter().all(|tab| tab.hit.is_none()))));
+    assert!(parts.iter().any(|part| matches!(part, cards::Part::Choices { rows, .. } if
+        rows.len() == 2 && rows[0].note == "Compare raw and processed levels.")));
+    assert!(parts.iter().any(|part| matches!(part, cards::Part::Field { .. })));
+
+    f.tab().term.screen = recorded(&FORM_FOUR_SCREEN.replace("4. Chat about this", "4. Unknown action"));
+    f.sync();
+    assert!(f.chat().question.menu.is_none());
+    assert_eq!(f.decide(now), Some(Reason::QuestionTerminal));
+    assert_eq!(Reason::QuestionTerminal.label(), "Answer Claude's question in the terminal.");
+    f.chat().menus_off = true;
+    f.tab().term.screen = recorded(screens::recorded::PERM_BASH);
+    f.sync();
+    assert_eq!(f.decide(now), Some(Reason::Permission));
+    assert_eq!(Reason::Permission.label(), "Answer the permission question in the terminal.");
+}
+
+#[test]
+fn screen_form_keys_follow_recorded_pages_and_submit_only_the_displayed_review() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    let show = |f: &mut Fixture, fixture: &str| {
+        f.tab().term.screen = recorded(fixture);
+        f.chat().output(now, true, false);
+        advance(f.tab(), now, true);
+    };
+    show(&mut f, PREVIEW_FORM);
+    let menu = f.chat().question.menu.as_ref().unwrap();
+    assert_eq!(menu.form.as_ref().unwrap().current, Some(0));
+    assert_eq!(menu.choices, ["Boxed", "Tree", "Chat about this"]);
+    assert!(press(f.tab(), now, Hit::Option(1)));
+    assert_eq!(f.writes(), [down(1)]);
+    advance(f.tab(), now, true);
+    assert!(f.writes().is_empty(), "a fresh screen must show the highlight");
+    show(&mut f, PREVIEW_FORM_TREE);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    show(&mut f, PREVIEW_FORM_EXTRAS);
+    let menu = f.chat().question.menu.as_ref().unwrap();
+    let form = menu.form.as_ref().unwrap();
+    assert_eq!(form.current, Some(1));
+    assert_eq!(form.questions[0], ("Layout".into(), true));
+    assert_eq!(menu.choices[4], "Next");
+    assert!(press(f.tab(), now, Hit::Option(0)));
+    assert_eq!(f.writes(), [b"\r".to_vec()], "tick Logs, no navigation");
+
+    let mut f = Fixture::idle();
+    show(&mut f, FORM_MULTI_TYPE);
+    f.chat().question.field.set_text("Kiwi");
+    assert!(press(f.tab(), now, Hit::Answer));
+    assert_eq!(f.writes(), [b"Kiwi".to_vec()]);
+    show(&mut f, FORM_MULTI_TYPED);
+    assert!(f.writes().is_empty(), "typing on a checkbox must not press Enter");
+    assert!(f.chat().question.step.is_none());
+    assert!(press(f.tab(), now, Hit::Option(4)));
+    assert_eq!(f.writes(), [down(1)]);
+    show(&mut f, FORM_MULTI_NEXT);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    show(&mut f, FORM_SECOND);
+    assert_eq!(f.chat().question.menu.as_ref().unwrap().form.as_ref().unwrap().current, Some(1));
+
+    show(&mut f, FORM_REVIEW);
+    let pane = f.tab().pane.as_ref().unwrap();
+    let parts = cards::parts(&pane.chat, &pane.model, 640.0).unwrap();
+    assert!(parts.iter().any(|part| matches!(part, cards::Part::Answers(rows) if
+        rows[0].1 == "Apple, Plum, Kiwi" && rows[1].1 == "Large")));
+    let on_cancel =
+        FORM_REVIEW.replace("❯ 1. Submit answers", "  1. Submit answers").replace("  2. Cancel", "❯ 2. Cancel");
+    show(&mut f, &on_cancel);
+    assert!(!press(f.tab(), now, Hit::Option(0)), "a stale choice hit is not a review confirmation");
+    assert!(press(f.tab(), now, Hit::ScreenSubmit));
+    assert_eq!(f.writes(), [moves(1, 0, &f.tab().term.screen)]);
+    show(&mut f, &FORM_REVIEW.replace("→ Large", "→ Small"));
+    assert!(f.writes().is_empty(), "the review changed since the click");
+    show(&mut f, FORM_REVIEW);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn an_old_screen_form_hit_cannot_answer_the_new_page_or_review() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.tab().term.screen = recorded(FORM_MULTI);
+    f.sync();
+    f.chat().question.painted_form = f.chat().question.menu.clone();
+    f.tab().term.screen = recorded(FORM_SECOND);
+    f.sync();
+    assert!(press(f.tab(), now, Hit::Option(0)));
+    assert!(f.writes().is_empty());
+    f.tab().term.screen = recorded(FORM_REVIEW);
+    f.sync();
+    assert!(press(f.tab(), now, Hit::Option(0)));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
 fn chat_about_this_under_its_rule_is_the_highlight_when_the_last_option_keeps_its_mark() {
     use screens::recorded::{PREVIEW_ASKED, PREVIEW_CHAT, PREVIEW_NONE, recorded};
     // One Down below "3. Plain": both rows carry `❯`, in the same colours (recorded).

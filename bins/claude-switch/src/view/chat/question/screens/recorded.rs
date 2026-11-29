@@ -59,6 +59,8 @@ pub(in crate::view::chat) const FORM_MULTI_TYPED: &str = include_str!("../fixtur
 pub(in crate::view::chat) const FORM_MULTI_NEXT: &str = include_str!("../fixtures/form_multi_next.txt");
 pub(in crate::view::chat) const FORM_SECOND: &str = include_str!("../fixtures/form_second.txt");
 pub(in crate::view::chat) const FORM_REVIEW: &str = include_str!("../fixtures/form_review.txt");
+/// Synthetic: the four-tab screen shape reported when the transcript held neither text nor call.
+pub(in crate::view::chat) const FORM_FOUR_SCREEN: &str = include_str!("../fixtures/form_four_screen.txt");
 pub(in crate::view::chat) const MULTI_SUBMIT: &str = include_str!("../fixtures/multi_submit.txt");
 pub(in crate::view::chat) const MULTI_REVIEW: &str = include_str!("../fixtures/multi_review.txt");
 pub(in crate::view::chat) const PERM_BASH: &str = include_str!("../fixtures/perm_bash.txt");

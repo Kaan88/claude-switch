@@ -219,12 +219,31 @@ fn the_bounded_slice_hides_only_what_its_records_prove_and_history_completes_it(
     assert_eq!(texts(&reader), ["second", "> two again", "again"]);
     let changes = reader.earlier().unwrap();
     assert!(changes.branch_changed);
-    assert_eq!(texts(&reader), ["first", "> two again", "again"]);
-    while reader.has_earlier() {
-        reader.earlier().unwrap();
-    }
+    assert!(!reader.has_earlier());
     assert_eq!(reader.items().count(), 4);
     assert_eq!(texts(&reader)[1..], ["first", "> two again", "again"]);
+}
+
+#[test]
+fn rewound_rows_do_not_fill_a_history_page() {
+    let folder = Folder::new("page");
+    let path = folder.0.join("s.jsonl");
+    let older = line(json!({"type":"assistant","message":{"content":"Older"}})).repeat(EARLIER_ITEMS);
+    let gap = line(json!({"type":"api-request-blob","payload":"x".repeat(EARLIER_CHUNK as usize)}));
+    let mut rewound = prompt("rewound", Some("base"), "Rewound");
+    for i in 0..EARLIER_ITEMS {
+        rewound += &answer(&format!("r{i}"), "rewound", "Replaced");
+    }
+    let recent = prompt("now", Some("base"), "Here");
+    fs::write(&path, older + &gap + &prompt("base", None, "Base") + &rewound + &recent).unwrap();
+    let mut reader = Reader::open(&path, recent.len() + 1).unwrap();
+    assert_eq!(texts(&reader), ["> Here"]);
+
+    let page = reader.earlier().unwrap();
+    assert!(page.branch_changed);
+    assert_eq!(page.added.len(), EARLIER_ITEMS + 1);
+    assert_eq!(texts(&reader)[..EARLIER_ITEMS], ["Older"; EARLIER_ITEMS]);
+    assert_eq!(texts(&reader)[EARLIER_ITEMS..], ["> Base", "> Here"]);
 }
 
 #[test]

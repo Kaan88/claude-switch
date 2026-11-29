@@ -356,7 +356,9 @@ impl AppState {
             chat.set_selection(pane.ui.has_selection());
             let changed =
                 card | chat.react_at(decision.1, now) | (chat.last_gate.replace(decision.0) != Some(decision.0));
-            let changed = changed | super::terminal_card::observe(chat, &tab.term.screen);
+            let changed = changed
+                | super::screen_context::observe(chat, &pane.model, &tab.term.screen)
+                | super::terminal_card::observe(chat, &tab.term.screen);
             let may_write = window_allows_writes && (!shown || !chat.drawer_focus);
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);

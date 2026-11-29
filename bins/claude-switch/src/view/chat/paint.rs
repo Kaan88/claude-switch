@@ -77,6 +77,7 @@ impl AppState {
         );
         super::question::place(chat, &pane.model);
         super::terminal_card::place(chat, scale);
+        super::screen_context::place(chat, scale);
         self.session_view.pane_area = chat.layout.conversation;
         chat.layout.drawer
     }
@@ -273,6 +274,7 @@ impl AppState {
             hit(p, Rect::new(row.right() - 120.0, row.y, 120.0, 22.0), "Open terminal", Control::Open, false);
         }
         chat.question.colours = Some(diff);
+        super::screen_context::draw(&chat.screen_context, p, pal);
         super::question::Draw { pal, scheme, hover, focused, now }.card(p, chat, &pane.model, &mut self.hits);
         super::terminal_card::draw(chat, p, pal, scheme, hover, &mut self.hits);
         if std::mem::take(&mut chat.question.relayout) {

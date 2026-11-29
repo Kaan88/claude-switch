@@ -122,13 +122,19 @@ pub(super) fn cause(chat: &Chat) -> Option<Cause> {
     unread(chat)
 }
 
+pub(super) fn waiting(chat: &Chat) -> bool {
+    cause(chat).is_some_and(|cause| chat.terminal_card.dismissed != Some(cause))
+}
+
 /// [`cause`] whether or not the terminal is in view.
 fn unread(chat: &Chat) -> Option<Cause> {
     if chat.question.visible() && !chat.question.only_denials() {
         return None;
     }
     match chat.reason {
-        Some(reason @ (Reason::Tool | Reason::Bell | Reason::Permission)) => Some(Cause::Reason(reason)),
+        Some(reason @ (Reason::Tool | Reason::Bell | Reason::Permission | Reason::QuestionTerminal)) => {
+            Some(Cause::Reason(reason))
+        }
         Some(_) => None,
         None => chat
             .error
@@ -177,7 +183,15 @@ pub(super) fn observe(chat: &mut Chat, screen: &Screen) -> bool {
     let card = &mut chat.terminal_card;
     let cause = cause.filter(|c| card.dismissed != Some(*c));
     let (source, rows, cols) = match cause {
-        Some(_) => encode(screen, rows(screen)),
+        Some(_) => {
+            let mut rows = rows(screen);
+            // If a distinct prose block was recognisable, it belongs above the card (or is
+            // already in the transcript), not again inside its terminal grid.
+            if let Some(top) = chat.screen_context.boundary() {
+                rows.start = top.max(rows.start).min(rows.end);
+            }
+            encode(screen, rows)
+        }
         None => (String::new(), 0, 0),
     };
     let changed = closed || card.cause != cause || card.source != source;

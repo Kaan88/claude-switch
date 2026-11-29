@@ -151,7 +151,7 @@ impl Chat {
             _ => r.label(),
         };
         self.reason
-            .filter(|r| *r == super::Reason::Permission)
+            .filter(|r| matches!(r, super::Reason::Permission | super::Reason::QuestionTerminal))
             .map(super::Reason::label)
             .or_else(|| (self.clipboard_restore.failed() && !self.locked()).then_some(super::clipboard::RESTORE_FAILED))
             .or(error)

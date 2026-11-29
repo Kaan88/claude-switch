@@ -8,7 +8,8 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::QUIET;
 use crate::view::chat::question::screens::recorded::{
-    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
+    ASK_OTHER, ASK_OTHER_FIRST, ASK_OTHER_LONG, ASK_OTHER_TYPED, ASK_SINGLE, FORM_FOUR_SCREEN, FORM_MULTI,
+    FORM_MULTI_NEXT, FORM_MULTI_TYPE, FORM_MULTI_TYPED, FORM_OTHER, FORM_OTHER_FIRST, FORM_OTHER_TYPED,
 };
 use crate::view::chat::question::screens::recorded::{
     PLAIN_EMPTIED, PLAIN_IDLE, PLAIN_INTERRUPTED, PLAIN_NAMED, PLAIN_QUESTION, PLAIN_RESTORED, PLAIN_TRUST,
@@ -563,14 +564,14 @@ fn a_question_the_transcript_does_not_hold_yet_shows_as_a_card_and_as_waiting() 
     // only once it is answered).
     f.turn();
     f.show(PLAIN_QUESTION);
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     let chat = f.chat();
     assert!(chat.question.menu.is_some() && chat.drawer == Drawer::Closed);
     assert_eq!(chat.menu_waiting(), Some("Waiting for your answer"));
     // A send says to answer first; nothing is typed into the question.
     f.send("later");
     assert!(f.writes().is_empty() && f.chat().queue.is_none());
-    assert_eq!(f.chat().error, Some(Reason::Menu.label()));
+    assert_eq!(f.chat().error, Some(Reason::Question.label()));
     // A click on the second choice moves the highlight there first.
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(1)));
@@ -917,7 +918,7 @@ fn a_typed_answer_goes_on_the_type_something_row_and_enter_only_once_it_reads_ex
     let mut f = Live::new();
     f.turn();
     f.show(ASK_OTHER_FIRST);
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     // The highlight first: three rows down, and no text before the screen shows it there.
     f.answer("my own answer");
     assert_eq!(f.writes(), [downs(3)]);
@@ -998,6 +999,73 @@ fn a_forms_typed_answer_ticks_its_box_and_is_left_for_next_or_submit() {
     let now = f.now;
     assert!(question::press(f.tab(), now, Hit::Option(4)));
     assert_eq!(f.writes(), [downs(1)]);
+}
+
+#[test]
+fn a_single_question_can_be_cancelled_from_the_card_with_a_wrapped_footer() {
+    let body = ASK_SINGLE.lines().skip_while(|row| !row.starts_with("────")).collect::<Vec<_>>().join("\n");
+    let body = body.replace(&"─".repeat(100), &"─".repeat(42)).replace(" · Esc to cancel", " ·\nEsc to cancel");
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&format!("cursor 0 0\n@size 42 40\n{body}"));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    let now = f.now;
+    assert!(question::press(f.tab(), now, Hit::Escape));
+    assert_eq!(f.writes(), [b"\x1b".to_vec()]);
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    assert_eq!(f.chat().question.probe().1, None);
+}
+
+#[test]
+fn a_form_still_reads_and_verifies_a_typed_answer_with_wrapped_footers() {
+    let narrow = |fixture: &str, width| {
+        let body = fixture.lines().skip_while(|row| !row.starts_with("────")).collect::<Vec<_>>().join("\n");
+        let body = body.replace(&"─".repeat(100), &"─".repeat(width)).replace(" · Esc to cancel", " ·\nEsc to cancel");
+        format!("cursor 0 0\n@size {width} 40\n{body}")
+    };
+
+    let mut f = Live::new();
+    f.turn();
+    let page = narrow(FORM_MULTI, 56);
+    f.draw(&page);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    assert!(f.chat().question.menu.is_some());
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&narrow(FORM_MULTI_TYPE, 80));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
+    f.answer("Kiwi");
+    assert_eq!(f.writes(), [b"Kiwi".to_vec()]);
+    f.draw(&narrow(FORM_MULTI_TYPED, 80));
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty() && !f.chat().question.probe().0);
+    assert_eq!(f.chat().question.probe().1, None);
+    let now = f.now;
+    assert!(question::press(f.tab(), now, Hit::Option(4)));
+    assert_eq!(f.writes(), [downs(1)]);
+    // A hard wrap can split the hint itself instead of folding at the dot separator.
+    f.draw(&narrow(FORM_MULTI_NEXT, 80).replace(" ·\nEsc to cancel", " · Esc t\no cancel"));
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn an_unreadable_question_shows_the_terminal_card_with_its_excerpt_above() {
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&FORM_FOUR_SCREEN.replace("4. Chat about this", "4. Unknown action"));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::QuestionTerminal)));
+    let chat = f.chat();
+    assert_eq!(chat.drawer, Drawer::Closed);
+    assert!(chat.question.menu.is_none());
+    assert!(chat.screen_context.text().is_some_and(|text| text.starts_with("The meters currently read")));
+    let source = chat.terminal_card.source();
+    assert!(source.contains("Unknown action") && !source.contains("The meters currently read"));
+    f.send("later");
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(Reason::QuestionTerminal.label()));
 }
 
 /// The CLI's input at rest holding `text` (or nothing), as the screen shows it.
@@ -1443,7 +1511,7 @@ fn a_review_step_over_blank_rows_and_a_named_rule_shows_as_a_card() {
     f.turn();
     f.draw(&review);
     // The transcript holds no call while the question waits: a card for the screen's menu.
-    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Question)));
     let shown = f.chat().question.menu.clone().expect("a card");
     assert!(format!("{shown:?}").contains(r#"["Submit answers", "Cancel"]"#), "{shown:?}");
     assert_eq!(f.chat().drawer, Drawer::Closed, "no terminal needed");

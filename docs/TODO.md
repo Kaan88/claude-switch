@@ -171,12 +171,22 @@ as the second account, Windows Terminal, the desktop hand-over.
   wrote the turn's text (a review's findings) and its `AskUserQuestion` call, stamped 22:57:43 and
   22:57:50, to the transcript only when the question was answered at 22:58:55 (after queue lines of
   22:58:39). So while it waited, Chat had no text and no call: the findings stayed in the terminal
-  only, and the screen's question, a form with four tabs (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum
-  ☐ Frame rate ✔ Submit`), was shown as "Answer the permission question in the terminal" (wrong
-  word, no card). It popped up as a card only when asked again. Needed: the tabbed form read from
-  the screen as a card (the open part of "Question previews and tabbed forms" below); the notice
-  says "question", not "permission question", for a question; and the text above a waiting
-  question shown from the screen (marked as not yet in the transcript) until the transcript has it.
+  only, and the screen's four-tab form (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum ☐ Frame rate ✔ Submit`)
+  was shown as "Answer the permission question in the terminal" (wrong word, no card). It popped up
+  as a card only when asked again.
+  **Done offline on `fix/question-018`:** the screen form shows its tabs and review and can be
+  answered page by page from Chat; an unreadable question form is called a question, not a
+  permission question. A bounded, literal excerpt of Claude's text sits above the waiting
+  card with "Not yet in transcript", and goes when the transcript shows the text. Covered by
+  recorded form pages, a synthetic four-tab screen, screen-context unit tests and the
+  `form-screen` / `form-screen-submit` picture test states. Live check still needed: on
+  2.1.332 or later, have Claude write a short finding and then open a four-question form
+  in one turn. While the transcript lags, check the finding and all tabs in Chat, answer
+  through the review, and check the finding appears only once when the transcript catches up.
+  Review follow-up checked status bullets, transcript matches across partial redraws, footers
+  at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
+  The second review also checked Esc on a wrapped single-question footer at 42 columns and
+  that a remembered reply doesn't hide new text with the same opening words.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
@@ -245,9 +255,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   - Form tabs and the Submit step built 2026-11-28 on the same branch (DESIGN.md, "Forms"), for
     the card built from the transcript's call. Seen in `chat_shots` states `form-tabs` and
     `form-submit` (same sizes and themes) and unit tests; the keys to Claude Code's form are the
-    ones already tested over recorded screens. Not done: tabs on the menu card read from the
-    screen, which is what shows while Claude Code (as 2.1.332 did) keeps the call out of the
-    transcript until it is answered: that card still answers one page at a time.
+    ones already tested over recorded screens. **Screen tabs and Submit also done** on
+    `fix/question-018`: while the call is missing, tabs reflect what the terminal shows and the
+    screen card follows the active page to the review. Other tabs are indicators, not shortcuts
+    to unseen pages. Tested over the existing `preview_form_*` / `form_*` recordings (no recorder
+    run needed for the offline coverage); see the live check above.
 - **Workers tab**: built 2026-11-28 on branch `feature/workers-tab` (DESIGN.md, "The Workers tab").
   Seen only in the picture test `workers_tab_shots` (made-up jobs, both themes, wide and 760×480)
   and unit tests; never in the running app against the real folder. To try: the first scan of a
