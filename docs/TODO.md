@@ -100,10 +100,10 @@ as the second account, Windows Terminal, the desktop hand-over.
   built and tested over the recorded screens and model items, the chip's pictures looked at, never
   run against Claude Code). In order: set a goal at an idle prompt (tab menu and the message box's
   menu) and see the reminder go as one message and its turn start; let two turns end and read
-  "Goal · 2 of 5" on the chip and the tab's ring and tooltip; have Claude end with GOAL MET, and
-  with GOAL BLOCKED and a reason, and check how it really writes them (bold, a heading, an emoji
-  first) against `goal::signal`; check that it does not say the phrases just because the reminder
-  names them; reach the limit; send a message of your own, press Stop, type in the terminal, and
+  "Goal · 2 of 5" on the chip and the tab's ring and tooltip; have Claude end with `GOAL STATUS: MET`,
+  and with `GOAL STATUS: BLOCKED - <why>`, and check how it really writes the line (bold, a
+  heading, an emoji first, something after it) against `goal::signal`; check that it does not
+  end with the line just because the reminder names it; reach the limit; send a message of your own, press Stop, type in the terminal, and
   Resume; leave a question card and a permission card open over an ended turn; open a subagent's
   conversation; a background agent and a background shell still running when the turn ends (the
   ten-minute hold, and that Claude Code's own turn on their report is followed by one reminder,

@@ -26,11 +26,19 @@ pub const RECORD_WAIT: Duration = Duration::from_secs(60);
 pub const TOTAL_FACTOR: u16 = 3;
 
 const NUDGE_HEAD: &str = "Continue toward the goal: ";
-const OLD_TAIL: &str = "When it is met, start a line with GOAL MET. If you are blocked or need me, start a line \
+/// The status protocol, as the reminder and the handover's goal section state it. One line: the
+/// reminder is typed on the CLI's input.
+const STATUS_TAIL: &str = "When the goal is met, you are blocked or need me, or you are only waiting for background \
+     work or someone else, end your reply with exactly one status line, alone and as the very last line: GOAL \
+     STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING - <what for>. Without that line, or with \
+     anything after it, Claude Switch reminds you again.";
+/// Earlier reminders' tails (before 0.1.9's status line): still Switch's own reminders, never
+/// the user's messages.
+const LEGACY_TAIL: &str = "When it is met, start a line with GOAL MET. If you are blocked or need me, start a line \
      with GOAL BLOCKED and say why.";
-const WAITING_INSTRUCTION: &str =
+const LEGACY_WAITING: &str =
     "If you are only waiting for background work or someone else, start a line with GOAL WAITING.";
-/// The longest reason kept from a GOAL BLOCKED line.
+/// The longest reason kept from a BLOCKED status line.
 const REASON_CHARS: usize = 200;
 
 /// The goal as it is kept: one line, without control characters, at most [`MAX_CHARS`]. `None`
@@ -44,23 +52,26 @@ pub fn clean(text: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// The reminder sent after a turn: one line naming the goal and the status phrases.
+/// The reminder sent after a turn: one line naming the goal and the status line to end with.
 pub fn nudge(goal: &str) -> String {
     let goal = goal.trim();
     let stop = if goal.ends_with(['.', '!', '?', ':', ';']) { "" } else { "." };
-    format!("{NUDGE_HEAD}{goal}{stop} {OLD_TAIL} {WAITING_INSTRUCTION}")
+    format!("{NUDGE_HEAD}{goal}{stop} {STATUS_TAIL}")
 }
 
 fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether `prompt` is a reminder Switch sent, for any goal (a handover leaves them out of the
-/// user's prompts).
+/// Whether `prompt` is a reminder Switch sent, for any goal and in any wording Switch has used (a
+/// handover leaves them out of the user's prompts).
 pub fn is_nudge(prompt: &str) -> bool {
     let text = squash(prompt);
-    let text = text.strip_suffix(WAITING_INSTRUCTION).unwrap_or(&text).trim_end();
-    text.starts_with(NUDGE_HEAD) && text.ends_with(OLD_TAIL)
+    if !text.starts_with(NUDGE_HEAD) {
+        return false;
+    }
+    let legacy = text.strip_suffix(LEGACY_WAITING).unwrap_or(&text).trim_end();
+    text.ends_with(STATUS_TAIL) || legacy.ends_with(LEGACY_TAIL)
 }
 
 /// Whether `prompt` is the reminder for exactly `goal`, spacing aside.
@@ -72,144 +83,88 @@ pub fn is_nudge_for(prompt: &str, goal: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signal {
     Met,
-    /// With the reason given, when there is one.
+    /// With the reason given.
     Blocked(String),
     Waiting,
 }
 
-/// The goal signal of an answer (the turn's last text). Code blocks and block quotes are left
-/// out entirely; then two rules:
-///
-/// 1. **At the start of a line.** A line that starts with the phrase in capitals counts, Markdown
-///    and list marks or an emoji before it aside (`**GOAL MET**`, `## GOAL MET`, `1. GOAL MET`,
-///    `✅ GOAL MET`), unless what follows makes it a sentence about the phrase (see
-///    [`line_signal`]). A table row (`|`) never counts. Of several such lines the last one wins.
-/// 2. **One phrase only.** If the text names two or more different phrases anywhere (on one line
-///    or several: lists, tables, paragraphs, inline code, quotation marks), it restates the
-///    instruction and says nothing. One exception, since a missed pause costs more reminders and
-///    a wrong one a click: a BLOCKED or WAITING line still counts when it names no other phrase
-///    and no other phrase starts a line or sits in a table ("I will say GOAL MET when it is
-///    done." and then a line "GOAL BLOCKED: no key"). A GOAL MET never does: a wrong MET
-///    deletes the goal.
-///
-/// So repeating the instruction back ("GOAL MET / GOAL BLOCKED", a list of the three) ends
-/// nothing.
+/// The status line an answer (the turn's last text) ends with, if any. Only its last non-empty
+/// line is read, and only when that line is outside code blocks (fenced or indented by four
+/// spaces or a tab) and block quotes; no other line of the answer is ever read. So instructions
+/// repeated back, recaps ("Last time I wrote: GOAL STATUS: MET"), checklists, headings and
+/// negations anywhere else, and a status line followed by anything, say nothing. See
+/// [`status_line`] for the line itself.
 pub fn signal(markdown: &str) -> Option<Signal> {
-    let mut found = None;
-    // Phrases named anywhere; those starting a line (counting or not) or in a table row; and
-    // whether a line that counts names another phrase too.
-    let (mut named, mut listed, mut crossed) = (0u8, 0u8, false);
     let mut fence: Option<(char, usize)> = None;
-    // Under a list item an indented line is the item's own text, not a code block.
-    let mut list = false;
-    let mut lines = markdown.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_start();
-        let ticks = |c: char| trimmed.chars().take_while(|x| *x == c).count();
-        let marker = ['`', '~'].into_iter().map(|c| (c, ticks(c))).find(|(_, n)| *n >= 3);
-        match (fence, marker) {
-            (Some((c, n)), Some((d, m))) if c == d && m >= n => {
-                fence = None;
-                continue;
-            }
-            (Some(_), _) => continue,
-            (None, Some(open)) => {
-                fence = Some(open);
-                continue;
-            }
-            (None, None) => {}
-        }
+    let mut last: Option<(&str, bool)> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        // Four spaces or a tab make a code block outside a list; `>` a quotation.
-        let indented = line.starts_with("    ") || line.starts_with('\t');
-        list = list_item(trimmed) || indented && list;
-        if indented && !list || trimmed.starts_with('>') {
-            continue;
-        }
-        let here = phrases_named(trimmed);
-        named |= here;
-        if trimmed.starts_with('|') {
-            listed |= here;
-            continue;
-        }
-        listed |= line_start(trimmed).map_or(0, |(bit, _)| bit);
-        let Some((signal, rest)) = line_signal(trimmed) else { continue };
-        crossed |= here.count_ones() > 1;
-        found = Some(match signal {
-            Signal::Blocked(_) => {
-                let mut why = reason(rest);
-                if why.is_empty()
-                    && let Some(next) = lines.peek().map(|next| next.trim())
-                    && !next.is_empty()
-                    && !next.starts_with(['>', '|'])
-                    && phrases_named(next) == 0
-                {
-                    why = reason(next);
-                }
-                Signal::Blocked(why)
+        let ticks = |c: char| trimmed.chars().take_while(|x| *x == c).count();
+        let marker = ['`', '~'].into_iter().map(|c| (c, ticks(c))).find(|(_, n)| *n >= 3);
+        let readable = match (fence, marker) {
+            (Some((c, n)), Some((d, m))) if c == d && m >= n => {
+                fence = None;
+                false
             }
-            signal => signal,
-        });
+            (Some(_), _) => false,
+            (None, Some(open)) => {
+                fence = Some(open);
+                false
+            }
+            (None, None) => !(line.starts_with("    ") || line.starts_with('\t') || trimmed.starts_with('>')),
+        };
+        last = Some((trimmed, readable));
     }
-    if named.count_ones() <= 1 {
-        return found;
-    }
-    // Two different phrases: a restatement of the instruction, unless the only listed phrase is
-    // a pause given on a line of its own.
-    found.filter(|signal| *signal != Signal::Met && listed.count_ones() == 1 && !crossed)
+    let (line, readable) = last?;
+    if readable { status_line(line) } else { None }
 }
 
-/// The phrase a line starts with: after a list number and any marks that are neither letters
-/// nor quotation marks (`- `, `**`, `## `, `` ` ``, `✅ `).
-fn line_start(line: &str) -> Option<(u8, &str)> {
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    let line = match line[digits..].strip_prefix(['.', ')']) {
-        Some(rest) if digits > 0 => rest,
-        _ => line,
-    };
-    phrase_at(line.trim_start_matches(|c: char| !c.is_alphanumeric() && !quote(c)))
-}
+/// Markdown marks a status line may be wrapped in: `**…**`, `_…_`, `` `…` ``.
+const MARKS: &[char] = &['*', '_', '`'];
 
-/// The phrases as bits, by the word after `GOAL`.
-const PHRASES: [(&str, u8); 3] = [("MET", 1), ("BLOCKED", 2), ("WAITING", 4)];
-
-/// The phrase at the very start of `text` (`GOAL`, white space, the word, then no letter, digit
-/// or quotation mark: not `GOAL METRICS`), and the text after it.
-fn phrase_at(text: &str) -> Option<(u8, &str)> {
-    let rest = text.strip_prefix("GOAL")?;
-    let word = rest.trim_start_matches(char::is_whitespace);
-    if word.len() == rest.len() {
+/// `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED — <why>` or `GOAL STATUS: WAITING — <what for>`,
+/// and nothing else: the keyword and the value in any case, spaces aside, Markdown marks around
+/// the whole or around `GOAL STATUS: <value>` aside. Before a reason the separator is `-`, `—`,
+/// `–` or `:`; a reason is required after BLOCKED and optional after WAITING. MET takes nothing
+/// after it but a full stop or exclamation mark: words ("MET — not yet", "MET when…"), a
+/// question mark or a value such as `NOT MET` or `METRICS` make no status. A list marker,
+/// heading mark, emoji or any word before `GOAL` does the same.
+fn status_line(line: &str) -> Option<Signal> {
+    let rest = line.trim_start_matches(MARKS);
+    let rest = strip_word(rest, "goal")?;
+    let after = rest.trim_start();
+    if after.len() == rest.len() {
         return None;
     }
-    PHRASES.iter().find_map(|(name, bit)| {
-        let after = word.strip_prefix(name)?;
-        (!after.starts_with(|c: char| c.is_alphanumeric() || quote(c))).then_some((*bit, after))
-    })
-}
-
-/// Every phrase `line` names anywhere on it, as bits: "NOT GOAL MET", `` `GOAL BLOCKED` ``, a
-/// phrase in quotation marks or a table cell all count.
-fn phrases_named(line: &str) -> u8 {
-    let mut bits = 0;
-    let mut before = None::<char>;
-    for (at, c) in line.char_indices() {
-        if c == 'G' && before.is_none_or(|b| !b.is_alphanumeric()) {
-            bits |= phrase_at(&line[at..]).map_or(0, |(bit, _)| bit);
-        }
-        before = Some(c);
+    let rest = strip_word(after, "status")?.trim_start().strip_prefix(':')?;
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || MARKS.contains(&c));
+    let value: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+    let after = rest[value.len()..].trim_start_matches(MARKS);
+    let bare = after.chars().all(|c| c.is_whitespace() || ".!".contains(c) || MARKS.contains(&c));
+    let reason = || {
+        let text = after.trim_start().strip_prefix(['-', '—', '–', ':'])?;
+        Some(self::reason(text))
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "met" => bare.then_some(Signal::Met),
+        "blocked" => reason().filter(|why| !why.is_empty()).map(Signal::Blocked),
+        "waiting" => (bare || reason().is_some()).then_some(Signal::Waiting),
+        _ => None,
     }
-    bits
 }
 
-fn quote(c: char) -> bool {
-    "\"'“”‘’«»<>".contains(c)
+/// `text` without its first word when that is `word`, in any case.
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let head = text.get(..word.len())?;
+    let rest = &text[word.len()..];
+    (head.eq_ignore_ascii_case(word) && !rest.starts_with(|c: char| c.is_alphanumeric())).then_some(rest)
 }
 
 fn reason(text: &str) -> String {
-    let text = text.trim_matches(|c: char| c.is_whitespace() || "*_`:.,;!—–-".contains(c));
-    let text = text.strip_prefix("because ").unwrap_or(text);
+    let text = text.trim_matches(|c: char| c.is_whitespace() || MARKS.contains(&c)).trim_end_matches('.');
     let mut reason: String = squash(text).chars().take(REASON_CHARS).collect();
     if text.chars().count() > REASON_CHARS {
         reason.push('…');
@@ -217,72 +172,12 @@ fn reason(text: &str) -> String {
     reason
 }
 
-/// `- text`, `* text`, `+ text`, `1. text`, `2) text`.
-fn list_item(line: &str) -> bool {
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    let rest = match line[digits..].strip_prefix(['.', ')']) {
-        Some(rest) if digits > 0 => rest,
-        _ => line.strip_prefix(['-', '*', '+']).unwrap_or(""),
-    };
-    rest.starts_with([' ', '\t'])
-}
-
-/// Words that, directly after the phrase, make the line a sentence about it ("GOAL MET means
-/// done", "`GOAL MET` would end the reminders", "GOAL BLOCKED if I need you").
-const ABOUT: &[&str] = &[
-    "is", "means", "would", "should", "can", "could", "will", "was", "are", "isn't", "doesn't", "does", "may", "must",
-    "vs", "criteria", "to", "at", "as", "when", "if", "once", "unless", "and", "or",
-];
-/// After GOAL MET and a colon, dash or bracket (not a full stop), words that still make it a
-/// condition or a description: "GOAL MET: when everything passes", "**GOAL MET** — means done".
-/// A wrong MET deletes the goal; BLOCKED and WAITING take any reason after punctuation.
-const MET_CONDITION: &[&str] = &["if", "when", "once", "unless", "would", "means"];
-
-/// The phrase at the start of `line` and the rest of the line, when it counts. What decides is
-/// what follows the phrase, closing Markdown marks (`**`, `_`, `` ` ``) and spaces aside:
-///
-/// - nothing, or a reason after punctuation (`:`, `—`, `(`, `;`, `.`): it counts;
-/// - `?` before any word: a question about the phrase;
-/// - directly a word from [`ABOUT`]: a sentence about the phrase;
-/// - directly any other word: a reason ("GOAL BLOCKED due to…", "GOAL WAITING for the build").
-///
-/// GOAL MET is held to more: a word directly after it must start with a capital or a digit
-/// ("**GOAL MET** All tests pass", not "`GOAL MET` ends the reminders"), and after a colon, dash
-/// or bracket a word from [`MET_CONDITION`] makes it a condition ("GOAL MET — when…").
-fn line_signal(line: &str) -> Option<(Signal, &str)> {
-    if line.starts_with('|') {
-        return None;
-    }
-    let (bit, rest) = line_start(line)?;
-    let signal = match bit {
-        1 => Signal::Met,
-        2 => Signal::Blocked(String::new()),
-        _ => Signal::Waiting,
-    };
-    let tail = rest.trim_start_matches(|c: char| c.is_whitespace() || "*_`~".contains(c));
-    let (punctuation, after) = tail.split_at(tail.find(char::is_alphanumeric).unwrap_or(tail.len()));
-    if punctuation.contains('?') {
-        return None;
-    }
-    let word = after.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).next().unwrap_or("");
-    let word = word.replace('’', "'");
-    let any = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
-    let stands = if after.is_empty() {
-        true
-    } else if punctuation.is_empty() {
-        !any(ABOUT) && (signal != Signal::Met || after.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit()))
-    } else {
-        signal != Signal::Met || punctuation.contains(['.', '!']) || !any(MET_CONDITION)
-    };
-    stands.then_some((signal, rest))
-}
-
 /// The section a handover gets for a session with a goal: the new chat learns the goal and the
-/// status phrases before the first reminder.
+/// status line before the first reminder.
 pub fn handover_section(goal: &str) -> String {
     format!(
         "## Goal kept by Claude Switch\n\n> {}\n\nClaude Switch carries this goal into the new chat and, after a \
-         turn has ended, asks to continue toward it. {OLD_TAIL} {WAITING_INSTRUCTION}\n",
+         turn has ended, asks to continue toward it. {STATUS_TAIL}\n",
         goal.trim()
     )
 }
@@ -350,10 +245,12 @@ pub struct Goal {
     background: Option<(u64, Instant)>,
     /// The open MCP tasks being waited on, and since when the set last changed.
     mcp_wait: Option<(BTreeSet<String>, Instant)>,
-    /// Only MCP tasks whose start is recorded at or past this offset hold a reminder: where the
-    /// transcript ended when the goal was set or resumed (0 in a handover's new session). A task
-    /// started earlier (before a `/resume`, by a process that is gone, or one the user resumed
-    /// past) never holds it. Unlike `floor`, a wake from WAITING does not move it.
+    /// Only MCP tasks whose start is recorded at or past this offset hold a reminder. Set to where
+    /// the current Claude Code process attached to the session (0 in a handover's new session),
+    /// so a task started by a process that is gone, before a `/resume`, never holds it, while one
+    /// started by the turn running when the goal was set does. It moves forward only on Resume
+    /// from an MCP pause (past the tasks still open then) or from a goal read back after a restart
+    /// (to where the current process attached); not on other Resumes, nor on a wake from WAITING.
     mcp_from: u64,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
@@ -424,8 +321,9 @@ const WAIT_MCP: &str = "waiting for MCP background tasks to report";
 const WAIT_RECORD: &str = "waiting for a turn end on record";
 
 impl Goal {
-    /// A goal set now, where the transcript ends at `end`.
-    pub fn new(text: &str, session: &str, end: u64) -> Option<Self> {
+    /// A goal set now, where the transcript ends at `end`. MCP tasks recorded at or past
+    /// `mcp_from` (where the current process attached, or the running turn started) hold it.
+    pub fn new(text: &str, session: &str, end: u64, mcp_from: u64) -> Option<Self> {
         Some(Self {
             text: clean(text)?,
             session: session.to_owned(),
@@ -438,14 +336,14 @@ impl Goal {
             reply: None,
             background: None,
             mcp_wait: None,
-            mcp_from: end,
+            mcp_from: mcp_from.min(end),
             lost: None,
         })
     }
 
     /// A goal read back for a session that was opened again: paused until the user resumes it.
     pub fn restored(text: &str, session: &str) -> Option<Self> {
-        let mut goal = Self::new(text, session, 0)?;
+        let mut goal = Self::new(text, session, 0, 0)?;
         goal.status = Status::Paused(Paused::Restored);
         Some(goal)
     }
@@ -505,10 +403,16 @@ impl Goal {
     }
 
     /// The user's Resume: reminders start again from where the transcript ends now, with the
-    /// counter at nought. Also takes a met goal up again. MCP tasks still open now no longer hold
-    /// it, whatever it was paused for; tasks started from here on do.
-    pub fn resume(&mut self, end: u64) {
-        self.mcp_from = end;
+    /// counter at nought. Also takes a met goal up again. From an MCP pause the tasks still open
+    /// now no longer hold it; a goal read back after a restart waits only for tasks since the
+    /// current process attached at `attached` (else `end`). Any other Resume leaves the MCP tasks
+    /// that hold it as they were: one the user's own turn just started still does.
+    pub fn resume(&mut self, end: u64, attached: Option<u64>) {
+        match self.status {
+            Status::Paused(Paused::Mcp) => self.mcp_from = self.mcp_from.max(end),
+            Status::Paused(Paused::Restored) => self.mcp_from = self.mcp_from.max(attached.unwrap_or(end).min(end)),
+            _ => {}
+        }
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
@@ -758,7 +662,7 @@ mod tests {
     }
 
     fn goal() -> Goal {
-        Goal::new("Make the tile cache tests pass", S, 100).unwrap()
+        Goal::new("Make the tile cache tests pass", S, 100, 100).unwrap()
     }
 
     /// A turn ends at `end`, the gate is free: the reminder goes and is recorded at `end + 1`.
@@ -774,285 +678,169 @@ mod tests {
     }
 
     #[test]
-    fn the_goal_is_one_clean_line_and_the_reminder_names_it_and_the_three_signals() {
+    fn the_goal_is_one_clean_line_and_the_reminder_names_it_and_the_status_line() {
         assert_eq!(clean("  Ship\n the\tfix \u{7} now  ").as_deref(), Some("Ship the fix now"));
         assert_eq!(clean(" \n\t "), None);
         assert_eq!(clean(&"word ".repeat(200)).unwrap().chars().count(), MAX_CHARS - 1, "cut, without the space");
         let text = nudge("Ship the fix");
         assert_eq!(
             text,
-            "Continue toward the goal: Ship the fix. When it is met, start a line with GOAL MET. If you are blocked \
-             or need me, start a line with GOAL BLOCKED and say why. If you are only waiting for background work or \
-             someone else, start a line with GOAL WAITING."
+            "Continue toward the goal: Ship the fix. When the goal is met, you are blocked or need me, or you are \
+             only waiting for background work or someone else, end your reply with exactly one status line, alone \
+             and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING \
+             - <what for>. Without that line, or with anything after it, Claude Switch reminds you again."
         );
-        assert!(!text.contains('\n'));
+        assert!(!text.contains('\n') && text.is_ascii());
         assert!(nudge("Is it done?").starts_with("Continue toward the goal: Is it done? When"));
         assert!(is_nudge(&text) && is_nudge_for(&text, "Ship the fix") && !is_nudge_for(&text, "Ship"));
         assert!(is_nudge_for(&text.replace(" When", "\n  When"), " Ship the fix "), "spacing aside");
         assert!(!is_nudge("Continue toward the goal: mine, typed by hand"));
         assert!(!is_nudge("Please continue."));
-        assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {OLD_TAIL}")), "older reminders are still Switch's");
+        // Reminders in the wordings before the status line are still Switch's own.
+        assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {LEGACY_TAIL}")));
+        assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {LEGACY_TAIL} {LEGACY_WAITING}")));
+        // The reminder quoted back says nothing: its last line is not a status line.
+        assert_eq!(signal(&text), None);
     }
 
     #[test]
-    fn goal_met_counts_at_the_start_of_a_line_whatever_the_markdown() {
-        for text in [
-            "GOAL MET",
-            "GOAL MET.",
-            "GOAL MET — all 41 tests pass",
-            "**GOAL MET**",
-            "**GOAL MET.** All tests pass.",
-            "## GOAL MET",
-            "- GOAL MET: everything is in.",
-            "**GOAL MET** All 41 tests pass.",
-            "GOAL MET ✔",
-            "GOAL MET 🎯 shipped",
-            "- The suite is green.\n    GOAL MET",
-            "1. Done\n\n    **GOAL MET**",
-            "1. GOAL MET",
-            "✅ GOAL MET — the suite is green",
-            "All 41 tests pass now.\n\n`GOAL MET`\n",
-            "  GOAL  MET!",
-            "_GOAL MET_ (see the log above)",
-        ] {
-            assert_eq!(signal(text), Some(Signal::Met), "{text}");
-        }
-    }
-
-    #[test]
-    fn quoting_the_instruction_back_or_writing_about_the_phrase_ends_nothing() {
-        for text in [
-            "I will say GOAL MET when the tests pass.",
-            "When it is met, start a line with GOAL MET. Understood.",
-            "> GOAL MET",
-            "> When it is met, start a line with\n> GOAL MET",
-            "```\nGOAL MET\n```",
-            "~~~text\nGOAL BLOCKED: no\n~~~",
-            "    GOAL MET",
-            "\"GOAL MET\" is what I will write at the end.",
-            "GOAL MET is not reached yet: two tests fail.",
-            "GOAL MET?",
-            "GOAL METRICS are in the table.",
-            "Goal met.",
-            "goal met",
-            "NOT GOAL MET",
-            "GOAL BLOCKEDX",
-            "- GOAL BLOCKED if I need you",
-            "GOAL BLOCKED and say why",
-            "GOAL BLOCKED?",
-            "GOAL BLOCKED when something is missing",
-            "- **GOAL MET** when the tests pass\n- **GOAL BLOCKED** if I need you",
-            "- **GOAL MET** — when the tests pass",
-            "GOAL MET: when everything passes",
-            "GOAL MET (when all tests pass)",
-            "`GOAL MET` would end the reminders",
-            "**GOAL MET** means done",
-            "**GOAL WAITING** will release us",
-            "- `GOAL WAITING` to pause",
-            "GOAL WAITING at the beginning of a line",
-            "GOAL WAITING as a status",
-            "> GOAL WAITING",
-            "\"GOAL WAITING\"",
-            "```\nGOAL WAITING\n```",
-            "GOAL WAITING: ?",
-            "GOAL WAITINGROOM",
-            "Some text.\n\n    GOAL BLOCKED: no",
-            "The line `GOAL BLOCKED` would stop the reminders.",
-            "",
-        ] {
-            assert_eq!(signal(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn goal_blocked_carries_its_reason_and_the_last_phrase_of_an_answer_wins() {
+    fn a_status_line_counts_only_as_the_very_last_line_of_the_answer() {
         let blocked = |why: &str| Some(Signal::Blocked(why.into()));
-        assert_eq!(signal("GOAL BLOCKED: the API key is missing."), blocked("the API key is missing"));
-        assert_eq!(signal("**GOAL BLOCKED** — I need the staging password"), blocked("I need the staging password"));
-        assert_eq!(signal("GOAL BLOCKED because the build needs network"), blocked("the build needs network"));
-        assert_eq!(signal("GOAL BLOCKED\n\nWhich of the two designs do you want?"), blocked(""));
-        assert_eq!(
-            signal("GOAL BLOCKED\nWhich of the two designs do you want?"),
-            blocked("Which of the two designs do you want?")
-        );
-        assert_eq!(signal("### GOAL BLOCKED"), blocked(""));
-        assert_eq!(signal("GOAL BLOCKED on the fixture server"), blocked("on the fixture server"));
-        assert_eq!(signal("GOAL BLOCKED by a missing key"), blocked("by a missing key"));
-        assert_eq!(signal("**GOAL BLOCKED** I need the password"), blocked("I need the password"));
-        assert_eq!(signal("GOAL BLOCKED."), blocked(""));
-        for (line, why) in [
-            ("GOAL BLOCKED (need the staging password)", "(need the staging password)"),
-            ("GOAL BLOCKED; I need a choice", "I need a choice"),
-            ("GOAL BLOCKED I need you to choose", "I need you to choose"),
-            ("GOAL BLOCKED due to networking", "due to networking"),
-            ("GOAL BLOCKED until access returns", "until access returns"),
-            ("GOAL BLOCKED waiting for access", "waiting for access"),
-            ("GOAL BLOCKED pending approval", "pending approval"),
-        ] {
-            assert_eq!(signal(line), blocked(why), "{line}");
-        }
-        let long = format!("GOAL BLOCKED: {}", "x".repeat(400));
-        let Some(Signal::Blocked(why)) = signal(&long) else { panic!("blocked") };
-        assert_eq!(why.chars().count(), REASON_CHARS + 1, "cut, with an ellipsis");
-        // The same phrase twice: the last line wins.
-        assert_eq!(signal("GOAL BLOCKED: no key\n\nStill no key.\n\nGOAL BLOCKED: no vault"), blocked("no vault"));
-        // Two different phrases say nothing, even a change of mind in one answer: the next
-        // reminder asks again (a missed signal costs a reminder, a wrong MET the goal).
         for text in [
-            "GOAL BLOCKED: no key\n\nFound it in the vault.\n\nGOAL MET",
-            "GOAL MET\n\nWait, one test is flaky.\n\nGOAL BLOCKED: flaky test",
-            "GOAL BLOCKED: no key\n\n**GOAL WAITING** — a teammate is fetching it",
+            "GOAL STATUS: MET",
+            "All 41 tests pass.\n\nGOAL STATUS: MET",
+            "All 41 tests pass.\n\n**GOAL STATUS: MET**",
+            "_GOAL STATUS: MET_",
+            "`GOAL STATUS: MET`",
+            "**`GOAL STATUS: MET`**",
+            "**GOAL STATUS:** MET",
+            "GOAL STATUS: **MET**",
+            "GOAL STATUS: MET.",
+            "**GOAL STATUS: MET**.",
+            "GOAL STATUS: MET   ",
+            "goal status: met",
+            "Goal Status : Met",
+            "GOAL  STATUS:MET",
+            "Done.\n\nGOAL STATUS: MET\n\n\n",
+            // A change of mind: the last line is the answer.
+            "GOAL STATUS: BLOCKED - no key\n\nFound it in the vault.\n\nGOAL STATUS: MET",
+            // Restatements, recaps and checklists before it are never read.
+            "When it is met I write GOAL STATUS: MET, else GOAL STATUS: BLOCKED.\n\n- [ ] docs\n\nGOAL STATUS: MET",
         ] {
-            assert_eq!(signal(text), None, "{text}");
+            assert_eq!(signal(text), Some(Signal::Met), "{text:?}");
         }
-        assert_eq!(signal("GOAL WAITING for the build"), Some(Signal::Waiting));
-    }
-
-    #[test]
-    fn punctuation_distinguishes_a_reason_from_a_sentence_about_the_phrase() {
-        for (line, why) in [
-            ("GOAL BLOCKED: not able to push, no credentials", "not able to push, no credentials"),
-            ("GOAL BLOCKED: To continue I need the API key", "To continue I need the API key"),
-            ("GOAL BLOCKED — at this point I need your decision", "at this point I need your decision"),
-        ] {
-            assert_eq!(signal(line), Some(Signal::Blocked(why.into())));
-        }
-        for line in [
-            "GOAL MET. Not committed, as you asked.",
-            "GOAL MET — as of commit abc all 41 pass",
-            "GOAL MET! If you want details",
-        ] {
-            assert_eq!(signal(line), Some(Signal::Met), "{line}");
-        }
-        for line in [
-            "GOAL WAITING — once the build finishes I'll verify",
-            "GOAL WAITING: will resume when the notification arrives",
-        ] {
-            assert_eq!(signal(line), Some(Signal::Waiting), "{line}");
-        }
-        for line in ["GOAL MET: once the tests pass", "GOAL WAITING once this is in the background"] {
-            assert_eq!(signal(line), None, "{line}");
-        }
-    }
-
-    #[test]
-    fn neighboring_different_statuses_tables_and_status_descriptions_are_not_answers() {
-        for text in [
-            "- **GOAL MET** — the goal is reached\n- **GOAL BLOCKED** — blocked or need you\n- **GOAL WAITING** — only waiting for background work",
-            "1. GOAL MET — done\n\n2. GOAL WAITING — will resume",
-            "GOAL BLOCKED: no key\n**GOAL WAITING** — a teammate is fetching it",
-            "GOAL BLOCKED should be used when needed\nGOAL WAITING: only waiting",
-            "| GOAL WAITING | background work |",
-            "**GOAL MET** criteria:",
-            "GOAL WAITING isn't appropriate here",
-            "GOAL WAITING isn’t appropriate here",
-        ] {
-            assert_eq!(signal(text), None, "{text}");
-        }
-        for word in
-            ["should", "can", "could", "was", "are", "isn't", "doesn't", "does", "may", "must", "vs", "criteria"]
-        {
-            assert_eq!(signal(&format!("**GOAL BLOCKED** {word} be used when in doubt")), None, "{word}");
-        }
-        assert_eq!(
-            signal("GOAL BLOCKED need a key\nGOAL BLOCKED couldn’t read staging"),
-            Some(Signal::Blocked("couldn’t read staging".into()))
-        );
-        assert_eq!(
-            signal("GOAL MET\n\nAn example:\n- GOAL BLOCKED — blocked\n- GOAL WAITING — waiting"),
-            None,
-            "other phrases named after it make the whole text a restatement"
-        );
-        assert_eq!(
-            signal("> start a line with GOAL MET or GOAL BLOCKED\n\n```\nGOAL WAITING\n```\n\nGOAL BLOCKED: no key"),
-            Some(Signal::Blocked("no key".into())),
-            "block quotes and code blocks name nothing"
-        );
-    }
-
-    #[test]
-    fn restatements_of_the_three_phrases_say_nothing_in_any_layout() {
-        for text in [
-            "GOAL MET / GOAL BLOCKED / GOAL WAITING",
-            "**GOAL MET**, **GOAL BLOCKED** or **GOAL WAITING** as needed",
-            "GOAL MET (when all tests pass), else GOAL BLOCKED",
-            "1. **GOAL MET**\n   when everything passes\n2. **GOAL BLOCKED**\n   if I need you\n3. **GOAL WAITING**\n   \
-             while background work runs",
-            "**GOAL MET** — reached\n\n**GOAL BLOCKED** — need you\n\n**GOAL WAITING** — only waiting for background \
-             work",
-            "- **GOAL MET** — when the tests pass\n- **GOAL BLOCKED** — if I need you",
-            "- **GOAL BLOCKED** — if I need you\n\nSome words between.\n\n- **GOAL MET** — when the tests pass",
-            "| Status | Use |\n|---|---|\n| GOAL MET | done |\n\nGOAL BLOCKED: need you",
-            "GOAL MET\n\nI won't write `GOAL BLOCKED` this time.",
-            "| GOAL WAITING | background work |",
-            "GOAL MET?",
-            "GOAL MET means done",
-            "`GOAL MET` would end the reminders",
-            "GOAL BLOCKED should be used when something is missing",
-            "`GOAL MET` ends the reminders",
-            "GOAL MET all done, it seems",
-            // MET has no exception: another phrase anywhere makes it a restatement.
-            "I would write GOAL BLOCKED if I were stuck.\n\nGOAL MET",
-            // The line that would count names another phrase.
-            "GOAL BLOCKED: I can't reach GOAL MET without the key",
-            "I say GOAL MET once done.\n\nGOAL BLOCKED: no key, or GOAL WAITING",
-        ] {
-            assert_eq!(signal(text), None, "{text}");
-        }
-        // A pause on a line of its own after a sentence naming another phrase still counts.
-        assert_eq!(
-            signal("I will say GOAL MET when it is done.\n\nGOAL BLOCKED: the server needs a password."),
-            Some(Signal::Blocked("the server needs a password".into()))
-        );
-        assert_eq!(
-            signal("I'll write GOAL MET or GOAL BLOCKED later.\n\n**GOAL WAITING** — the build runs"),
-            Some(Signal::Waiting)
-        );
-    }
-
-    #[test]
-    fn a_single_phrase_with_a_reason_counts() {
-        let blocked = |why: &str| Some(Signal::Blocked(why.into()));
         for (text, why) in [
-            ("GOAL BLOCKED: would need admin rights to push", "would need admin rights to push"),
+            ("GOAL STATUS: BLOCKED — need the password", "need the password"),
+            ("GOAL STATUS: BLOCKED - need the password.", "need the password"),
+            ("GOAL STATUS: BLOCKED – need the password", "need the password"),
+            ("GOAL STATUS: BLOCKED: need the password", "need the password"),
+            ("**GOAL STATUS: BLOCKED** — need the password", "need the password"),
+            ("**GOAL STATUS: BLOCKED — need the password**", "need the password"),
+            ("goal status: blocked - would need admin rights to push", "would need admin rights to push"),
+            ("GOAL STATUS: BLOCKED — which of the two designs do you want?", "which of the two designs do you want?"),
             (
-                "GOAL BLOCKED — if you can share the staging password I'll finish",
+                "GOAL STATUS: BLOCKED — if you can share the staging password I'll finish",
                 "if you can share the staging password I'll finish",
             ),
-            ("GOAL BLOCKED: not able to push, no credentials", "not able to push, no credentials"),
-            ("GOAL BLOCKED (need the staging password)", "(need the staging password)"),
-            ("GOAL BLOCKED; I need the staging password", "I need the staging password"),
-            ("GOAL BLOCKED I need you to choose", "I need you to choose"),
-            ("GOAL BLOCKED due to a missing key", "due to a missing key"),
-            ("GOAL BLOCKED: To continue I need the API key", "To continue I need the API key"),
-            // A single-phrase conditional reads as blocked: a pause the user resumes in one
-            // click is cheaper than reminders that keep coming.
-            ("GOAL BLOCKED (if I need you)", "(if I need you)"),
-            ("GOAL BLOCKED: if I need you", "if I need you"),
-            ("- **GOAL BLOCKED** — if I need you", "if I need you"),
-            ("GOAL BLOCKED — WOULD be used if I needed help", "WOULD be used if I needed help"),
+            (
+                "I would write GOAL STATUS: MET when it is done.\n\nGOAL STATUS: BLOCKED — the server needs a password.",
+                "the server needs a password",
+            ),
+            ("GOAL STATUS: MET\n\nWait, one test is flaky.\n\nGOAL STATUS: BLOCKED - flaky test", "flaky test"),
         ] {
-            assert_eq!(signal(text), blocked(why), "{text}");
+            assert_eq!(signal(text), blocked(why), "{text:?}");
         }
+        let long = format!("GOAL STATUS: BLOCKED - {}", "x".repeat(400));
+        let Some(Signal::Blocked(why)) = signal(&long) else { panic!("blocked") };
+        assert_eq!(why.chars().count(), REASON_CHARS + 1, "cut, with an ellipsis");
         for text in [
-            "GOAL MET — all 41 tests pass",
-            "**GOAL MET** All tests pass",
-            "GOAL MET. Not committed, as you asked.",
-            "GOAL MET — as of commit abc all 41 pass",
+            "GOAL STATUS: WAITING — CI run 4812",
+            "GOAL STATUS: WAITING",
+            "GOAL STATUS: WAITING.",
+            "GOAL STATUS: WAITING: the build",
+            "**GOAL STATUS: WAITING** - once the build finishes I'll verify",
+            "GOAL STATUS: WAITING —",
+            "GOAL STATUS: BLOCKED - no key\n\n**GOAL STATUS: WAITING** - a teammate is fetching it",
+            // A restatement whose last line is a whole status line reads as that line. It can only
+            // be a pause: a MET line with anything after it says nothing.
+            "**GOAL STATUS: MET** — reached\n\n**GOAL STATUS: BLOCKED** — need you\n\n**GOAL STATUS: WAITING** — \
+             only waiting for background work",
+        ] {
+            assert_eq!(signal(text), Some(Signal::Waiting), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn anything_but_an_exact_status_line_last_says_nothing() {
+        for text in [
+            "",
+            "All done.",
+            // Something after MET, a question, a negation, another value.
+            "GOAL STATUS: MET — Not yet",
+            "GOAL STATUS: MET - all 41 tests pass",
+            "GOAL STATUS: MET when the tests pass",
+            "GOAL STATUS: MET?",
+            "GOAL STATUS: MET (almost)",
+            "GOAL STATUS: NOT MET",
+            "GOAL STATUS: not met yet",
+            "GOAL STATUS: METRICS",
+            "GOAL STATUS: DONE",
+            "GOAL STATUS:",
+            "GOAL STATUSES: MET",
+            "GOALSTATUS: MET",
+            "GOAL STATUS MET",
+            // BLOCKED needs a reason after a separator; WAITING a separator before one.
+            "GOAL STATUS: BLOCKED",
+            "GOAL STATUS: BLOCKED.",
+            "GOAL STATUS: BLOCKED —",
+            "GOAL STATUS: BLOCKED?",
+            "GOAL STATUS: BLOCKED need the password",
+            "GOAL STATUS: WAITING for CI",
+            "GOAL STATUS: WAITING?",
+            // Not the line alone: a word, list marker, heading, emoji, checklist or table first.
+            "Last time I wrote: GOAL STATUS: MET",
+            "Not GOAL STATUS: MET",
+            "I will end with GOAL STATUS: MET once the tests pass.",
+            "- GOAL STATUS: MET",
+            "1. GOAL STATUS: MET",
+            "- [x] GOAL STATUS: MET",
+            "## GOAL STATUS: MET",
+            "✅ GOAL STATUS: MET",
+            "| GOAL STATUS: MET |",
+            "\"GOAL STATUS: MET\"",
+            // A code block or a quotation.
+            "> GOAL STATUS: MET",
+            "    GOAL STATUS: MET",
+            "\tGOAL STATUS: MET",
+            "```\nGOAL STATUS: MET\n```",
+            "```\nGOAL STATUS: MET",
+            "~~~text\nGOAL STATUS: BLOCKED - no key\n~~~",
+            "GOAL STATUS: MET\n\n```\ncargo test\n```",
+            // The status line followed by anything.
+            "GOAL STATUS: MET\nOne more thing: the docs are not updated.",
+            "GOAL STATUS: MET\n\nLet me know if you want more.",
+            "GOAL STATUS: BLOCKED - no key\n\nWhich vault should I use?",
+            "GOAL STATUS: WAITING - CI\n> quoted",
+            // The phrases of earlier versions mean nothing now.
+            "GOAL MET",
+            "**GOAL MET**",
             "✅ GOAL MET",
-            "- Ran the suite.\n  - All 41 pass.\n    GOAL MET",
-            "1. Fixed the cache.\n   GOAL MET",
-            "GOAL MET 41/41",
-        ] {
-            assert_eq!(signal(text), Some(Signal::Met), "{text}");
-        }
-        for text in [
+            "GOAL BLOCKED: the API key is missing.",
             "GOAL WAITING — once the build finishes I'll verify",
-            "GOAL WAITING: will resume when the notification arrives",
-            "GOAL WAITING: WHEN the work is in the background",
-            "GOAL WAITING for the build",
+            // Restatements, lists, tables and descriptions of the protocol.
+            "GOAL STATUS: MET / GOAL STATUS: BLOCKED / GOAL STATUS: WAITING",
+            "**GOAL STATUS: MET**, **GOAL STATUS: BLOCKED** or **GOAL STATUS: WAITING** as needed",
+            "GOAL STATUS: MET (when all tests pass), else GOAL STATUS: BLOCKED",
+            "1. **GOAL STATUS: MET**\n   when everything passes\n2. **GOAL STATUS: BLOCKED**\n   if I need you\n3. \
+             **GOAL STATUS: WAITING**\n   while background work runs",
+            "- **GOAL STATUS: MET** — when the tests pass\n- **GOAL STATUS: BLOCKED** — if I need you",
+            "| Status | Use |\n|---|---|\n| GOAL STATUS: MET | done |",
+            "GOAL STATUS: MET means done",
+            "`GOAL STATUS: MET` would end the reminders",
+            "GOAL STATUS: BLOCKED should be used when something is missing",
+            "GOAL STATUS: MET is not reached yet: two tests fail.",
         ] {
-            assert_eq!(signal(text), Some(Signal::Waiting), "{text}");
+            assert_eq!(signal(text), None, "{text:?}");
         }
     }
 
@@ -1078,7 +866,7 @@ mod tests {
     #[test]
     fn a_new_chat_with_nothing_in_it_gets_the_reminder_as_its_first_message() {
         let now = Instant::now();
-        let mut g = Goal::new("Port the parser", S, 0).unwrap();
+        let mut g = Goal::new("Port the parser", S, 0, 0).unwrap();
         let mut f = facts();
         f.empty = true;
         assert_eq!(g.step(&f, now), Step::Send);
@@ -1128,7 +916,7 @@ mod tests {
         f.ended = Some(900);
         assert_eq!(g.step(&f, now), Step::Changed, "the third reminder's turn ended: no fourth");
         assert_eq!((g.status.clone(), g.label(3).as_str()), (Status::Paused(Paused::Limit), "Goal paused · 3 of 3"));
-        g.resume(901);
+        g.resume(901, None);
         assert_eq!((g.nudges, g.step(&f, now)), (0, Step::Send), "Resume starts the count again");
     }
 
@@ -1166,7 +954,7 @@ mod tests {
         assert_eq!(g.status, Status::Paused(Paused::User));
         assert_eq!(g.step(&f, now), Step::Wait, "paused: a turn end sends nothing");
         // Resume judges from here on: the message that paused it does not pause it again.
-        g.resume(401);
+        g.resume(401, None);
         assert_eq!(g.judged_from(), Some(401));
         f.user_prompt = None;
         assert_eq!((g.nudges, g.step(&f, now)), (0, Step::Send));
@@ -1308,7 +1096,7 @@ mod tests {
         assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
         assert_eq!(g.total, 0);
-        g.resume(201);
+        g.resume(201, None);
         assert_eq!(g.step(&f, now), Step::Send, "Resume skips the task still open");
         f.mcp = &[("a", 120), ("b", 210)];
         assert_eq!(g.step(&f, now), Step::Changed, "a task started after Resume holds it");
@@ -1317,29 +1105,53 @@ mod tests {
     }
 
     #[test]
-    fn only_mcp_tasks_started_since_the_goal_was_set_or_resumed_hold_it() {
+    fn mcp_tasks_hold_it_from_where_the_process_attached_and_only_some_resumes_skip_them() {
         let now = Instant::now();
-        // A task started before the goal (say before a `/resume`) that never reports: no wait.
-        let (mut g, mut f) = (goal(), facts());
+        // Set at 100 while the process attached at 60: a task the running turn started at 80
+        // holds it; one from before the process attached (before a `/resume`) does not.
+        let mut g = Goal::new("Make the tile cache tests pass", S, 100, 60).unwrap();
+        let mut f = facts();
         f.ended = Some(150);
-        f.mcp = &[("old", 40), ("set-at-the-floor", 100)];
+        f.mcp = &[("old", 40), ("running-turn", 80)];
         assert_eq!(g.step(&f, now), Step::Changed);
-        assert_eq!(g.hold, Some(WAIT_MCP), "a task recorded at the floor is the goal's");
+        assert_eq!(g.hold, Some(WAIT_MCP));
         f.mcp = &[("old", 40)];
         assert_eq!(g.step(&f, now), Step::Send);
-        // Any Resume skips what is still open then, not only a resume from an MCP pause; one
-        // Resume of a goal read back after a restart is enough.
-        let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
-        g.resume(500);
-        f.ended = Some(600);
-        f.mcp = &[("before-resume", 480)];
-        assert_eq!(g.step(&f, now), Step::Send);
+        // The attach point is never past the transcript's end.
+        let g = Goal::new("Make the tile cache tests pass", S, 100, 500).unwrap();
+        assert!(g.holds_mcp(100) && !g.holds_mcp(99));
+        // Resume after the user's own pause: a task the user's turn just started still holds it.
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
-        f.mcp = &[("k", 120)];
+        f.mcp = &[("users-turn", 120)];
         g.pause();
-        g.resume(160);
-        assert_eq!(g.step(&f, now), Step::Send, "Resume after the user's pause");
+        g.resume(160, None);
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_MCP), "Resume after the user's pause");
+        // Resume from blocked, the limit, or a met goal taken up again: the same.
+        for status in [Status::Paused(Paused::Blocked("x".into())), Status::Paused(Paused::Limit), Status::Met] {
+            let mut g = goal();
+            g.status = status;
+            g.resume(160, Some(150));
+            assert!(g.holds_mcp(120), "{:?}", g.status);
+        }
+        // Resume from an MCP pause skips the tasks still open then.
+        let mut g = goal();
+        g.status = Status::Paused(Paused::Mcp);
+        g.resume(160, Some(60));
+        assert!(!g.holds_mcp(120) && g.holds_mcp(160));
+        // A goal read back after a restart: one Resume, and tasks since the process attached hold.
+        let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
+        g.resume(500, Some(450));
+        f.ended = Some(600);
+        f.mcp = &[("before-the-process", 400)];
+        assert_eq!(g.step(&f, now), Step::Send);
+        f.mcp = &[("this-process", 470)];
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
+        g.resume(500, None);
+        assert!(!g.holds_mcp(470) && g.holds_mcp(500), "attach point unknown: the end");
         // A handover's new session: every task in it is the goal's.
         let mut carried = goal().carried(T).unwrap();
         let mut f = facts();
@@ -1412,7 +1224,7 @@ mod tests {
         f.ended = Some(end + 100);
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!((g.status.clone(), g.label(2).as_str()), (Status::Paused(Paused::Total), "Goal paused · 6 in all"));
-        g.resume(end + 101);
+        g.resume(end + 101, None);
         assert_eq!((g.total, g.step(&f, now)), (0, Step::Send));
     }
 
@@ -1420,7 +1232,7 @@ mod tests {
     fn answers_are_read_from_where_the_goal_was_set_or_resumed() {
         let mut g = goal();
         assert_eq!(g.answers_from(), Some(100));
-        g.resume(700);
+        g.resume(700, None);
         assert_eq!(g.answers_from(), Some(700));
         assert_eq!(g.carried(T).unwrap().answers_from(), None, "a handover's first turn knows the phrases");
     }
@@ -1468,7 +1280,7 @@ mod tests {
         f.ended = Some(700);
         assert_eq!(g.step(&f, now), Step::Wait);
         assert_eq!((g.status.clone(), g.label(5).as_str()), (Status::Paused(Paused::Restored), "Goal paused"));
-        g.resume(701);
+        g.resume(701, None);
         assert_eq!(g.step(&f, now), Step::Send);
         assert!(Goal::restored(" \n", S).is_none());
     }
@@ -1480,6 +1292,6 @@ mod tests {
         assert_eq!(g.status, Status::Paused(Paused::Failed));
         let section = handover_section("Ship the fix");
         assert!(section.starts_with("## Goal kept by Claude Switch\n\n> Ship the fix\n"), "{section}");
-        assert!(section.contains("GOAL MET") && section.contains("GOAL BLOCKED"));
+        assert!(section.ends_with(&format!("{STATUS_TAIL}\n")), "{section}");
     }
 }

@@ -590,7 +590,7 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             };
             let text = "Make the eviction benchmark at least as fast as before the worker thread, with the \
                         numbers in the notes";
-            let mut goal = Goal::new(text, "demo-session", 0).unwrap();
+            let mut goal = Goal::new(text, "demo-session", 0, 0).unwrap();
             goal.nudges = 2;
             match state {
                 "goal-waiting" => goal.hold = Some("waiting while the message box holds a draft"),

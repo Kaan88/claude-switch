@@ -129,7 +129,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     set(&mut f);
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "kept with the session");
     reminded(&mut f);
-    turn(&mut f, 100, "All 41 tests pass.\n\n**GOAL MET**");
+    turn(&mut f, 100, "All 41 tests pass.\n\n**GOAL STATUS: MET**");
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).status, Status::Met);
@@ -141,7 +141,12 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
-    turn(&mut f, 100, "I will say GOAL MET when it is done.\n\nGOAL BLOCKED: the fixture server needs a password.");
+    turn(
+        &mut f,
+        100,
+        "I will write GOAL STATUS: MET when it is done.\n\nGOAL STATUS: BLOCKED - the fixture server needs a \
+         password.",
+    );
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
     let why = "the fixture server needs a password".to_owned();
@@ -441,7 +446,7 @@ fn resume_and_a_new_goal_are_not_undone_by_what_the_turn_before_said() {
     // Resume after BLOCKED: the same ended turn is still the newest, and says nothing new.
     let mut f = live();
     set(&mut f);
-    ends_with(&mut f, "GOAL BLOCKED: no key");
+    ends_with(&mut f, "GOAL STATUS: BLOCKED - no key");
     assert_eq!(goal(&mut f).status, blocked());
     let id = f.tab().id;
     f.app.toggle_goal(id);
@@ -450,15 +455,15 @@ fn resume_and_a_new_goal_are_not_undone_by_what_the_turn_before_said() {
     // "Take goal up again" after MET: running again, and kept on disk again.
     let mut f = live();
     set(&mut f);
-    ends_with(&mut f, "GOAL MET");
+    ends_with(&mut f, "GOAL STATUS: MET");
     assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
     f.app.toggle_goal(id);
     reminded(&mut f);
     assert_eq!((goal(&mut f).active(), f.app.marks.goal(OLD)), (true, Some(GOAL)));
-    // A new goal set after a turn that said GOAL MET is not met at once.
+    // A new goal set after a turn that said MET is not met at once.
     let mut f = live();
     set(&mut f);
-    ends_with(&mut f, "GOAL MET");
+    ends_with(&mut f, "GOAL STATUS: MET");
     let now = f.now;
     f.app.set_goal(now, id, "Now port the parser");
     assert!(tick(&mut f, SECOND));
@@ -466,7 +471,7 @@ fn resume_and_a_new_goal_are_not_undone_by_what_the_turn_before_said() {
     assert_eq!((goal(&mut f).active(), f.app.marks.goal(OLD)), (true, Some("Now port the parser")));
     // A goal read back after a restart whose last turn said BLOCKED: Resume resumes.
     let mut f = live();
-    answer(&mut f, 20, "GOAL BLOCKED: no key");
+    answer(&mut f, 20, "GOAL STATUS: BLOCKED - no key");
     assert!(f.app.marks.set_goal(OLD, GOAL));
     assert!(tick(&mut f, SECOND));
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Restored));
@@ -482,7 +487,7 @@ fn only_the_turns_last_text_speaks_and_an_older_wordings_reminder_is_not_the_use
     reminded(&mut f);
     // Blocked in the middle of the turn, then it went on and ended with something else.
     prompt(&mut f, 100, &goal::nudge(GOAL));
-    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL BLOCKED on the fixture, let me look.".into() });
+    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL STATUS: BLOCKED - the fixture".into() });
     answer(&mut f, 150, "Found the fixture. Two tests left.");
     // A reminder for an earlier wording of the goal, recorded late.
     record(
@@ -814,7 +819,7 @@ fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
     let mut f = live();
     f.app.config.chat.goal_nudges = 1;
     set(&mut f);
-    ends_with(&mut f, "**GOAL WAITING** — the worker has not reported");
+    ends_with(&mut f, "**GOAL STATUS: WAITING** — the worker has not reported");
     assert_eq!(line(&goal(&mut f), 1).label, "Goal · waiting");
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
     assert!(f.tab().goal_watches(), "a hidden waiting tab observes its deliveries");
@@ -837,15 +842,15 @@ fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
 #[test]
 fn a_waiting_signal_respects_the_floor_and_the_last_text_and_yields_to_user_input() {
     let mut f = live();
-    answer(&mut f, 40, "GOAL WAITING");
+    answer(&mut f, 40, "GOAL STATUS: WAITING");
     set(&mut f);
     reminded(&mut f); // Previous answer was before the floor.
     prompt(&mut f, 100, &goal::nudge(GOAL));
-    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL WAITING for a check; I'll see if it's done.".into() });
+    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL STATUS: WAITING - a check".into() });
     answer(&mut f, 150, "I found the check and fixed two tests.");
     idle(&mut f);
     reminded(&mut f);
-    turn(&mut f, 200, "GOAL WAITING for the worker");
+    turn(&mut f, 200, "GOAL STATUS: WAITING - the worker");
     tick(&mut f, SECOND);
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (1, 2));
     prompt(&mut f, 300, "Please check something else");
@@ -927,7 +932,7 @@ fn a_waiting_answer_refunds_its_reminder_when_the_answer_and_a_peer_turn_arrive_
     let thought = json!({"type":"assistant","message":{"id":"response","stop_reason":"end_turn",
         "content":[{"type":"thinking","thinking":"I'll wait."}]}});
     let waiting = json!({"type":"assistant","message":{"id":"response","stop_reason":"end_turn",
-        "content":[{"type":"text","text":"GOAL WAITING for the worker"}]}});
+        "content":[{"type":"text","text":"GOAL STATUS: WAITING - the worker"}]}});
     let peer = json!({"type":"user","isMeta":true,"turnOrigin":"peer",
         "origin":{"kind":"peer","name":"worker","body":"The tests are done."},"message":{"content":"Peer envelope"}});
     let answer = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"I saw the report."}});
@@ -1061,4 +1066,62 @@ fn only_mcp_tasks_started_since_the_goal_was_set_hold_it_and_one_resume_is_enoug
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Restored));
     f.app.toggle_goal(id);
     reminded(&mut f);
+}
+
+#[test]
+fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder() {
+    // Set while a turn runs that started an MCP task: the task holds the reminder.
+    let mut f = live();
+    prompt(&mut f, 100, "Run the benchmarks in the background");
+    f.show(WORKING_TOOL);
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(120, "k-running-turn")];
+    record(&mut f, 130, ItemKind::Assistant { markdown: "Benchmarks started; reading the logs.".into() });
+    set(&mut f);
+    assert!(!goal(&mut f).holds_mcp(99) && goal(&mut f).holds_mcp(100), "from the running turn's start");
+    answer(&mut f, 150, "Started the benchmarks.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    // The user pauses, starts a task in a turn of their own, and resumes: it still holds.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "One test left.");
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    prompt(&mut f, 200, "Kick off the nightly job");
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(220, "k-users-turn")];
+    answer(&mut f, 250, "The nightly job runs.");
+    idle(&mut f);
+    f.app.toggle_goal(id);
+    assert!(goal(&mut f).active());
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "no reminder while the user's task runs");
+    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+}
+
+#[test]
+fn a_goal_waits_for_mcp_tasks_since_its_process_attached_not_for_older_ones() {
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks =
+        vec![mcp_task(10, "k-gone-process"), mcp_task(40, "k-this-process")];
+    answer(&mut f, 50, "Started a job.");
+    f.tab().pane.as_mut().unwrap().attached_at = Some(30);
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks[1].status = McpStatus::Reported;
+    reminded(&mut f);
+}
+
+#[test]
+fn with_a_subagents_conversation_open_and_no_session_file_a_goal_is_not_set_from_its_offsets() {
+    let mut f = live();
+    answer(&mut f, 900, "The agent's own record.");
+    f.tab().pane.as_mut().unwrap().model.agent = Some("agent-1".into());
+    set(&mut f);
+    assert!(f.tab().goal.is_none(), "its offsets are another file's");
 }

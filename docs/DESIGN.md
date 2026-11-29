@@ -1049,9 +1049,15 @@ verified to run (or the new chat the tab followed Claude Code to, before its fir
 composer's own send, so the gate's every check applies and Switch never writes to the terminal
 itself:
 
-    Continue toward the goal: <goal>. When it is met, start a line with GOAL MET. If you are
-    blocked or need me, start a line with GOAL BLOCKED and say why. If you are only waiting for
-    background work or someone else, start a line with GOAL WAITING.
+    Continue toward the goal: <goal>. When the goal is met, you are blocked or need me, or you
+    are only waiting for background work or someone else, end your reply with exactly one status
+    line, alone and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or
+    GOAL STATUS: WAITING - <what for>. Without that line, or with anything after it, Claude
+    Switch reminds you again.
+
+It is ASCII on purpose (a plain `-` before the reason), since the gate waits for its echo on the
+CLI's input. Reminders in the wordings Switch used before (which asked for a line starting with
+GOAL MET, GOAL BLOCKED or GOAL WAITING) are still recognized as Switch's own, never the user's.
 
 "Ended" is read from the transcript (the newest record is an `end_turn` with no call pending)
 and "may send" from the gate ("What counts as ready": the screen's idle, quiet input, no card,
@@ -1082,18 +1088,27 @@ allows it; a server left running must not hold the goal for good. A subagent sti
 running after the wait pauses the goal instead, since the agent may ask for permission. Switch
 also holds reminders while an MCP background task of the goal's is open. The result of a
 recorded MCP call names the task it moved to the background, and a notification with that task
-ID closes it regardless of status (a recorded stop also closes it). Only tasks whose call is
-recorded at or past where the transcript ended when the goal was set or last resumed are the
-goal's (in a handover's new session, all of its tasks): a task started before a `/resume`, by a
-process that is gone, or one the user resumed past never holds it, however long it stays open
-without a notification. That point is always at or after the current Claude Code process
-attached, since a goal lives in one tab, a tab runs one process, and a goal opened again comes
-back paused until Resume moves the point. A wake from WAITING moves where answers are read
-from, not this point. The ten-minute wait starts when MCP work first holds a reminder and
-restarts whenever the set of open tasks being waited on changes. On timeout Switch pauses with a
-note instead of prompting Claude to poll; any Resume (from that pause or any other, including a
-goal read back after a restart) skips the tasks still open then. Tasks started later still hold
-it. If a notification starts a turn, Switch waits for that turn to end before it sends.
+ID closes it regardless of status (a recorded stop also closes it). A task is the goal's when its
+call is recorded at or past the goal's MCP point. A new goal takes that point from where the
+current Claude Code process attached to the session (the transcript's length when the tab first
+verified it, where a `/clear` or `/resume` in the same process found it, 0 for a new chat); when
+that is not known yet, from the start of a turn still running, else the transcript's end. So a
+task started by the turn running when the goal is set or edited, or by an earlier turn of this
+process, holds it, while one a process that is gone started (before a `/resume`) never does,
+however long it stays open without a notification. In a handover's new session the point is 0.
+It moves forward only on Resume from the MCP pause below (past the tasks still open then) and
+on Resume of a goal read back after a restart (to where the current process attached, else the
+transcript's end). Any other Resume leaves it: a task the user's own turn started just before
+Resume still holds the reminder, and the submission gate still withdraws a reminder staged
+while it runs. A wake from WAITING moves where answers are read from, not this point. The
+offsets are the main session's file only: with a subagent's conversation open, a goal is set or
+resumed only when that file can be measured (the model then holds the agent's records). A
+handover in place carries the goal only once the tab has followed the new session, and following
+replaces the model, so the old session's open tasks are gone by the new session's first step.
+The ten-minute wait starts when MCP work first holds a reminder and restarts whenever the set of
+open tasks being waited on changes. On timeout Switch pauses with a note instead of prompting
+Claude to poll. Tasks started later still hold it. If a notification starts a turn, Switch waits
+for that turn to end before it sends.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
@@ -1119,44 +1134,35 @@ for a missing turn end.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
 
-- **GOAL MET**, **GOAL BLOCKED** or **GOAL WAITING** in the last text Claude wrote in the turn
-  that ended (not what it wrote before more work: "GOAL BLOCKED on the fixture, let me look…" in
-  the middle of a turn that went on says nothing). Only text written since the goal was set or
-  resumed counts, so Resume, "Take goal up again" or a new goal is not undone by the turn
-  before. Code blocks (fenced, or four spaces outside a list) and block quotes are left out
-  entirely. Then two rules, meant to be read without a word list per punctuation mark:
+- **A status line** as the very last non-empty line of the last text Claude wrote in the turn
+  that ended (not what it wrote before more work: a status line in the middle of a turn that went
+  on says nothing). Only text written since the goal was set or resumed counts, so Resume, "Take
+  goal up again" or a new goal is not undone by the turn before. Four rounds of reading GOAL
+  MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
+  lists, negations, conditionals), so the protocol itself is now strict and the reader small:
 
-  1. *At the start of a line.* A line that starts with the phrase in capitals counts, list and
-     Markdown marks or an emoji before it aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`,
-     `1. GOAL MET`, `✅ GOAL MET`, a line indented under a list item), never one inside a
-     sentence, a quotation mark or a table row starting with `|`. What decides is what follows
-     the phrase, closing Markdown marks and spaces aside. Nothing, or punctuation and a reason,
-     counts (`GOAL BLOCKED: would need admin rights`, `GOAL BLOCKED (need access)`, `GOAL
-     WAITING — once the build finishes`). A `?` before any word is a question. Directly a word
-     such as is, means, would, should, can, could, will, was, are, isn't, doesn't, does, may,
-     must, vs, criteria, to, at, as, when, if, once, unless, and, or makes a sentence about the
-     phrase (`GOAL MET means done`, `` `GOAL MET` would end the reminders ``, `GOAL BLOCKED if
-     I need you`). Any other word directly after it is a reason (`GOAL BLOCKED due to…`, `GOAL
-     WAITING for a report`). GOAL MET is held to more, since a wrong MET deletes the goal: a
-     word directly after it must start with a capital or a digit (`**GOAL MET** All tests
-     pass`, not `` `GOAL MET` ends the reminders ``), and after a colon, dash or bracket (not a
-     full stop) if, when, once, unless, would or means still make it a condition (`GOAL MET —
-     when the tests pass`). Of several lines that count, the last wins.
-  2. *One phrase only.* If the text names two or more different phrases anywhere (one line or
-     several: a list, a table, paragraphs, inline code or quotation marks), it restates the
-     instruction and says nothing, whatever its lines look like. One exception: a BLOCKED or
-     WAITING line still counts when it names no other phrase itself and no other phrase starts
-     a line or sits in a table ("I will say GOAL MET when it is done." followed by a line
-     "GOAL BLOCKED: no key"). GOAL MET has no exception.
+  - Only the last non-empty line is read, and only if it is outside a code block (fenced, or
+    indented by four spaces or a tab) and not a block quote. No other line of the reply is ever
+    read: instructions repeated back, recaps ("Last time I wrote: GOAL STATUS: MET"),
+    checklists, headings and negations anywhere else cannot trigger anything, and a status line
+    followed by any other line says nothing.
+  - The line is `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or `GOAL STATUS: WAITING -
+    <what for>`, keyword and value in any case and spacing aside. It may be wrapped in `**…**`,
+    `_…_` or single backticks, whole or around `GOAL STATUS: <value>` (`**GOAL STATUS:
+    BLOCKED** - no key`), and may end in spaces. Before the reason the separator is `-`, `—`, `–`
+    or `:`. BLOCKED needs a reason (shown on the chip's line, at most 200 characters plus an
+    ellipsis); WAITING may have one. A question mark inside a BLOCKED reason is fine: Claude
+    often asks the user which way to go.
+  - MET counts only with nothing after it but a full stop or exclamation mark. Anything else
+    (`GOAL STATUS: MET — not yet`, `MET when…`, `MET?`, `NOT MET`, `METRICS`), a list marker,
+    heading mark, emoji, quotation mark or word before `GOAL`, or any other value says nothing.
 
-  The costs are deliberately uneven. A single-phrase conditional such as `GOAL BLOCKED (if I
-  need you)` or `GOAL BLOCKED: if I need you` reads as blocked: a pause costs one click on
-  Resume, while a missed one keeps reminders coming. An answer that changes its mind ("GOAL
-  BLOCKED…" then "GOAL MET") says nothing, and the next reminder asks again. A BLOCKED reason
-  shows on the chip's line (the rest of the line, else the next line, at most 200 characters
-  plus an ellipsis if cut).
-  The phrases are read before the limit and even before the first reminder after a handover
-  (which tells the new chat the phrases). Nothing overrules BLOCKED: only the user's Resume
+  Nothing read is one more reminder, bounded by the limits below, so a status line Claude got
+  slightly wrong costs a reminder, never the goal. A reply whose last line is a whole BLOCKED or
+  WAITING line pauses or waits even if the lines above restate the protocol; that is the cheap
+  mistake (one click on Resume).
+  The status line is read before the limit and even before the first reminder after a handover
+  (which tells the new chat the protocol). Nothing overrules BLOCKED: only the user's Resume
   starts the reminders again. A wrong match costs one click.
 - **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
   reminder, such as a task notification or message from another session. The new turn must end
@@ -1198,7 +1204,8 @@ the same, so a goal cleared or carried there does not come back paused in that r
 
 **Through a handover.** The goal follows its session only through Switch's own handover. The
 handover's Markdown gets a section `## Goal kept by Claude Switch` (after the summary, whose
-first heading stays `## Goal`) with the goal and the three phrases, from every route: the dialog,
+first heading stays `## Goal`) with the goal and the status line protocol, in the reminder's own
+words, from every route: the dialog,
 the automatic handover and `compact` on the command line read the goal from `marks.json`. The
 reminders themselves are left out of the handover's "User prompts" (their work stays with the
 turn before). When the handover continues, in place or in a new tab, the goal is set again on

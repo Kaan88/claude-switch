@@ -84,6 +84,30 @@ pub(super) fn transcript_end(pane: &crate::view::Pane) -> u64 {
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)))
 }
 
+/// As [`transcript_end`], for setting or resuming a goal: the main session's file only. With a
+/// subagent's conversation open the model holds that agent's records, whose offsets are another
+/// file's: `None` then unless the session's own file can be measured.
+fn main_end(pane: &crate::view::Pane) -> Option<u64> {
+    pane.transcript_end().or_else(|| pane.model.agent.is_none().then(|| transcript_end(pane)))
+}
+
+/// From where MCP tasks hold a goal set now, with the transcript ending at `end`: where the
+/// current process attached to the session, else the start of a turn that is still running,
+/// else `end`. A task the running turn (or an earlier one of this process) started holds it.
+fn mcp_point(pane: &crate::view::Pane, end: u64) -> u64 {
+    let info = &pane.model.chat;
+    let running = || {
+        let ended = info.latest.is_some_and(|(at, phase)| {
+            phase == ChatPhase::EndTurn && info.pending.is_none() && info.delivery.is_none_or(|d| d < at)
+        });
+        // The model holds a subagent's records while its conversation is open.
+        (pane.model.agent.is_none() && !ended).then(|| info.prompt.max(info.delivery)).flatten()
+    };
+    pane.attached_at().or_else(running).unwrap_or(end).min(end)
+}
+
+const NOT_READ: &str = "The session's transcript is not read yet: close the subagent's conversation and try again.";
+
 /// The session a goal set in this tab belongs to: the verified one, or the new chat the tab
 /// followed Claude Code to and whose transcript is still to come.
 fn goal_session(tab: &Tab) -> Option<String> {
@@ -214,7 +238,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             .then_some(at)
     });
     // Only the turn's last text, and only what was written since the goal was set or resumed:
-    // an earlier turn's GOAL MET is not about a goal taken up after it, and "blocked on X, let
+    // an earlier turn's status line is not about a goal taken up after it, and "blocked on X, let
     // me look" in the middle of a turn that went on is not the turn's word.
     let boundary = info.prompt.max(info.delivery);
     let turn = boundary.map_or(0, |at| at.saturating_add(1)).max(goal.answers_from().unwrap_or(0));
@@ -523,7 +547,8 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let Some(session) = goal_session(tab) else { return };
         let Some(pane) = &tab.pane else { return };
-        let Some(goal) = Goal::new(text, &session, transcript_end(pane)) else { return };
+        let Some(end) = main_end(pane) else { return self.toast(NOT_READ.into(), now) };
+        let Some(goal) = Goal::new(text, &session, end, mcp_point(pane, end)) else { return };
         tab.pane.as_mut().unwrap().chat.cancel_goal_echo(now);
         let text = goal.text.clone();
         tab.goal = Some(goal);
@@ -554,7 +579,8 @@ impl AppState {
         }
         // A met goal was forgotten on disk: taken up again, it is kept again.
         let met = goal.status == Status::Met;
-        goal.resume(transcript_end(pane));
+        let Some(end) = main_end(pane) else { return self.toast(NOT_READ.into(), Instant::now()) };
+        goal.resume(end, pane.attached_at());
         let (session, text) = (goal.session.clone(), goal.text.clone());
         if met {
             self.goal_persist(&session, Some(&text));

@@ -94,6 +94,11 @@ pub struct Pane {
     pub chat: chat::Chat,
     pub(crate) transcript_source: model::Source,
     verified_path: Option<PathBuf>,
+    /// Where the session's transcript ended when this tab's Claude Code process attached to it:
+    /// its length when first verified, where a `/clear` or `/resume` in the same process found it,
+    /// 0 for a new chat. What a process that is gone started before this point it will never
+    /// report on (a goal waits only for MCP tasks from here on).
+    attached_at: Option<u64>,
     ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
@@ -204,6 +209,7 @@ impl Pane {
         self.model = model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, move || wake());
         self.transcript_source = source;
         self.verified_path = None;
+        self.attached_at = (end != u64::MAX).then_some(end);
         self.chat.followed(&self.model.chat, end);
         true
     }
@@ -254,6 +260,13 @@ impl Pane {
             Identity::Unverified => (None, false),
         };
         let unverified = path.is_none() && !awaiting;
+        if self.attached_at.is_none() {
+            // The first sight of this session in this process (a `follow` sets it itself).
+            self.attached_at = match &path {
+                Some(path) => std::fs::symlink_metadata(path).ok().map(|meta| meta.len()),
+                None => awaiting.then_some(0),
+            };
+        }
         let changed = followed
             || self.chat.identity_unverified != unverified
             || self.chat.awaiting_transcript != awaiting
@@ -270,6 +283,11 @@ impl Pane {
             self.model.error = None;
         }
         changed
+    }
+
+    /// See [`Pane::attached_at`]: `None` until the session is verified.
+    pub(crate) fn attached_at(&self) -> Option<u64> {
+        self.attached_at
     }
 
     pub(crate) fn verified_transcript(&self) -> Option<&Path> {
@@ -439,6 +457,7 @@ impl AppState {
             left: None,
             transcript_source: source,
             verified_path: None,
+            attached_at: None,
             ui,
             working: Default::default(),
             cwd,

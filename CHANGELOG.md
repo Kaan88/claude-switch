@@ -5,17 +5,20 @@
 - A goal kept by Switch, as a softer stand-in for Claude Code's `/goal`: set one line per session
   from the tab's menu or the message box's right-click menu. After each turn of the main session
   Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
-  It stops when Claude starts a line with GOAL MET or GOAL BLOCKED, after five reminders in a
-  row (Settings › Chat) or fifteen in all across handovers, and when you send a message or press
-  Stop. An answer that names two different phrases (a list or a sentence restating the
-  instruction) says nothing; a GOAL BLOCKED or GOAL WAITING line of its own still counts after
-  a sentence that mentions another phrase. GOAL WAITING holds reminders until a turn starts on
-  its own; it doesn't use the streak limit, but still counts toward the total. MCP tasks started
-  since the goal was set or resumed hold reminders until they report (older ones, such as a task
-  from before a `/resume` that never reported, do not); ten minutes with no change in the open
-  tasks pauses the goal, and any Resume skips the tasks still open then. A still-running subagent also pauses the goal after ten minutes. A running
-  background shell holds a reminder for up to ten minutes, then the reminder goes when the
-  normal send gate allows it.
+  The reminder asks Claude to end its reply, when one applies, with a status line on its own as
+  the very last line: `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or `GOAL STATUS: WAITING
+  - <what for>`. Only that last line is read, so instructions repeated back, recaps, lists and
+  negations elsewhere in the reply never count, and MET counts only with nothing after it. The
+  goal also stops after five reminders in a row (Settings › Chat) or fifteen in all across
+  handovers, and when you send a message or press Stop. WAITING holds reminders until a turn
+  starts on its own; it doesn't use the streak limit, but still counts toward the total. MCP
+  tasks started since Claude Code attached to the session (including by the turn running when
+  the goal was set, or by a turn of your own before Resume) hold reminders until they report;
+  older ones, such as a task from before a `/resume` that never reported, do not. Ten minutes
+  with no change in the open tasks pauses the goal, and Resume from that pause (or from a goal
+  read back after a restart) skips the tasks still open then. A still-running subagent also
+  pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
+  minutes, then the reminder goes when the normal send gate allows it.
   The goal never interrupts a question, permission card, draft or handover, follows the session
   through Switch's handover, and comes back paused after a restart. Claude Code's own `/goal`
   and hooks are not used.
