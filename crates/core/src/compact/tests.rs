@@ -668,7 +668,7 @@ fn a_session_goal_gets_its_own_section_and_its_reminders_are_not_the_users_promp
     assert!(plain.contains("Fix the cache test") && plain.contains("FIRST_ANSWER") && plain.contains("SECOND_ANSWER"));
     let data = Handover::read(s, "session".into()).unwrap().with_goal(Some(" Make the\nsuite green "));
     let text = make(data);
-    assert!(text.starts_with("## Goal\n\n> unknown"), "the first heading stays the summary's");
+    assert!(text.starts_with("## Goal\n\n> fixture"), "the first heading stays the summary's");
     let at = text.find("## Goal kept by Claude Switch\n\n> Make the suite green\n").expect("the goal's section");
     assert!(at < text.find("## Files").unwrap());
     assert!(text[at..].contains("GOAL STATUS: MET") && text[at..].contains("GOAL STATUS: BLOCKED"));

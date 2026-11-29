@@ -4,7 +4,7 @@
 //! (`view::chat::in_place`). The new session is linked as the old one's continuation and the old
 //! one is marked handed over. Every step has a deadline; a step that does not happen in time
 //! stops the handover with its reason. The handover file is kept either way.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::Session;
@@ -347,11 +347,23 @@ impl AppState {
             .as_deref()
             .and_then(|a| claude_switch_core::account(&self.config, a).ok())
             .map(|a| crate::view::handover_transcript(&a.cli_dir, &job.cwd, new));
+        // The pin is judged as saved, not as this window last saw it: another window may have
+        // pinned or unpinned the old session since. A file that cannot be read is reported by
+        // the save below as well.
+        if let Err(e) = self.refresh_marks() {
+            self.error("Could not save session marks", e);
+        }
         self.marks.set_handover_from(new, &job.from_name);
         self.marks.set_parent(new, &job.from_session);
         self.marks.set_handed_over_to(&job.from_session, new);
         if let Some(file) = &file {
             self.marks.rename(new, file, &job.name);
+        }
+        // A pinned session's pin moves to its continuation, whether or not the old one is
+        // deleted: with the link, never without it, and in the same save (the file never has
+        // the pin on neither session).
+        if self.marks.handed_over_to(&job.from_session).is_some_and(|to| to.eq_ignore_ascii_case(new)) {
+            self.move_pin(&job.from_session, new, file.as_deref().unwrap_or(Path::new("")));
         }
         // The session is already continued: nothing would set these links again, so a failed
         // save keeps them and tries again (and any later save writes them).

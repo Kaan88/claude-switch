@@ -2192,6 +2192,38 @@ the reason (a handover opened in a new tab from the session's own tab therefore 
 tab is closed and it is deleted by hand). `/switch-compact`, `compact --open` and automatic handover
 have no such option.
 
+**A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
+dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other
+(the pin is not one of them any more, because it has moved). When a handover of a pinned session
+succeeds, that is when the new session is linked to the old one (a new tab started, or, in place,
+the first message taken), the pin moves to the new session and the old one is unpinned, whether or
+not it is deleted. Its other marks and links stay. A new tab that fails to start puts the pin back
+with the other links; a handover that stops or is cancelled changes no pin and deletes nothing. A
+handover into OpenCode makes no new Claude session to pin, so a pinned original is kept there and
+the notice says it is pinned.
+
+The pin is never on neither session and never on both because of the move:
+
+- The move is part of the same save of `marks.json` as the links. The file is replaced in one
+  step, so it holds the pin on the old session or on the new one.
+- The pin moves only with the link. A handover that would end in the session it left links
+  nothing and moves nothing. A new session the user already pinned keeps that pin, and the old one
+  still loses its own.
+- Whether the old session is pinned is read from `marks.json` as saved at that moment
+  (`Marks::refresh`), not from what this window last saw: a pin set in another window moves too,
+  and a pin removed in another window is not given to the new session.
+- The delete comes after that save and checks the saved pin again. If the save failed (another
+  window was writing), the file still says the old session is pinned and it is kept with a notice;
+  the save is tried again.
+- When a new tab fails to start, the new session's whole entry is removed (it never existed) and
+  the old session gets back its pin and its earlier link, each mark by itself, so changes another
+  window saved in between stay. If that save fails, it is tried again and the exit saves it.
+
+Left as it is: a new tab counts as started once its terminal runs. If Claude Code then never
+writes the new session (the tab is closed at once, or Switch is killed between the save and the
+tab's start), the pin stays with the new session's id, which the list never shows, and the old one
+is unpinned, as its handover link says.
+
 ## Background notices and notification area
 
 An embedded Claude tab can ask for attention when it is not the focused window's selected
