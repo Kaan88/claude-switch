@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.9 (2026-11-29)
+
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session
   from the tab's menu or the message box's right-click menu. After each turn of the main session
   Chat sends a short reminder to continue toward it, and the tab and Chat show "Goal · 2 of 5".
