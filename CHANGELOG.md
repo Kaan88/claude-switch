@@ -44,6 +44,14 @@
 - Chat: the Compact chip sends `/switch-handover:switch-compact` to Claude Code. You can still
   choose `/compact` in Settings.
 - Handovers: “When the context reaches” now offers 40% without editing the config file.
+- A goal kept by Switch, as a softer stand-in for Claude Code's `/goal`: set one line per session
+  from the tab's menu or the message box's right-click menu. After each turn of the main session
+  Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
+  It stops by itself when Claude starts a line with GOAL MET or GOAL BLOCKED, after five
+  reminders in a row (Settings › Chat), and when you send a message or press Stop; Resume is one
+  click. It never interrupts a question or permission card, a draft, a subagent's conversation or
+  a handover, follows the session through Switch's handover, and comes back paused after a
+  restart. Claude Code's own `/goal` and hooks are not used.
 
 ## 0.1.7 (2026-11-28)
 

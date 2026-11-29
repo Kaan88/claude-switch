@@ -1024,6 +1024,126 @@ a process that ends, a tab that changes session before `/clear`, or a Claude Cod
 full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and the notice names the saved
 handover file, which is kept either way.
 
+## A goal kept by Switch
+
+A softer stand-in for Claude Code's own `/goal` (2.1.332), which the owner found too insistent
+("agents can't stop it at all"): that goal is enforced by a built-in Stop hook that sends Claude
+back after every turn, fires in `/btw` side chats too, and is cleared when Switch hands a session
+over (a new session; reason `resume_swap`). Switch keeps its own goal instead (decided
+2026-11-29). It never types `/goal`, sets no hook and writes nothing outside its own state; the
+only thing Claude Code sees is an ordinary message. The rules are in `crates/core/src/goal.rs`
+(no window, no files), the window's side in `view/chat/goal.rs`.
+
+**What it is.** One line of text (white space folded, control characters dropped, at most 400
+characters) for one session. It is set from the tab's menu (**Set goal…**), from the message
+box's right-click menu, or edited from its chip; no keyboard shortcut. A blank text clears it.
+Setting or editing starts it running with the counter at nought. It needs a session the tab is
+verified to run (or the new chat the tab followed Claude Code to, before its first message).
+
+**The reminder.** When a turn of the main session has ended, Switch sends one line through the
+composer's own send, so the gate's every check applies and Switch never writes to the terminal
+itself:
+
+    Continue toward the goal: <goal>. When it is met, start a line with GOAL MET. If you are
+    blocked or need me, start a line with GOAL BLOCKED and say why.
+
+"Ended" is read from the transcript (the newest record is an `end_turn` with no call pending)
+and "may send" from the gate ("What counts as ready": the screen's idle, quiet input, no card,
+menu or permission prompt). After the first reminder the next one needs more than an idle
+screen: the reminder Switch sent must be on record (a prompt that reads the same, spacing aside,
+at or past where the transcript ended when it went) and the turn's end must come after it. A
+turn that Claude Code starts by itself (a background agent's report), a command's output or a
+late record of the turn before therefore never counts as the reminder's turn, and an interrupted
+turn (no `end_turn`) sends nothing. A goal set at an idle prompt reminds at once; set while a
+turn runs, after that turn; in a new chat with nothing in it, the reminder is the first message.
+
+**What holds a reminder back** (the goal's line says which): a dialog over the window or a
+minimized window; a handover of the session being written, waiting for review or continuing in
+the tab; the handover's `/rename` still to go; the tab showing the terminal instead of Chat; a
+question, permission or menu card, or an answer on its way; a draft, attachment or shell mode in
+the message box (the box is never filled over a draft, and nothing is typed beside it); a held
+or staged send, a command in flight or messages waiting in Claude Code's queue; keys typed in
+the terminal within the last three seconds; a subagent's conversation open in the view (the box
+then sends to that agent and the model holds its records: nothing is read or sent until ‹ Back);
+subagents the terminal's list shows running or background shells still running, for at most ten
+minutes after the turn ended (Claude Code starts a turn itself when they report, and a server
+left running must not hold the goal for good); and anything else that keeps the input from
+reading idle. A reminder is all or nothing: if the gate would only hold it, it is taken back
+and tried again later, so the box never shows a locked message of Switch's. Only a reminder that
+was typed and could not be entered (the Enter write failed) is left to the composer's own
+"Press Enter" recovery, and pauses the goal.
+
+**How it stops by itself.** Each is a state of its own, shown on the chip:
+
+- **GOAL MET** or **GOAL BLOCKED** in what Claude wrote in the turn that ended (every answer
+  after the turn's prompt; the last phrase wins, so "blocked, …, found it, met" is met). The
+  phrase counts only in capitals at the start of a line, Markdown marks aside (`**GOAL MET**`,
+  `## GOAL MET`, `- GOAL MET.`, `1. GOAL MET`, an emoji before it): never inside a sentence, a
+  quotation mark, a block quote or a code block, so repeating the instruction back ends nothing.
+  GOAL MET must stand alone or be followed by punctuation ("GOAL MET is not reached yet" is
+  not it); GOAL BLOCKED may go straight on with its reason, which the chip's line shows (the
+  rest of the line, else the next line, at most 200 characters). It is read before the limit and
+  even before the first reminder (a handover tells the new chat the phrases). Nothing overrules
+  BLOCKED: only the user's Resume starts the reminders again. A wrong match costs one click.
+- **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
+  `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
+- **The user takes over**: a prompt of the user's own on record after the goal was set (typed in
+  Chat or in the terminal, also one handed into a running turn), Send in Chat with a draft, or
+  Stop. A slash command is no message (the `/rename` Switch sends after a handover, a chip's
+  `/model`). Typing alone only holds the reminder, as above; sending pauses.
+- **Resume** (one click on the chip's row, or the menus) starts again from where the transcript
+  ends now, with the counter at nought; it also takes a met goal up again. **Pause** is the same
+  pause by hand.
+
+**Main session only.** The reminder is typed only into the main session's idle input, in the tab
+whose session is the goal's. Before every send the tab's live records are read again, as for a
+`/rename`. A `/btw` side chat has no turn end after a reminder on record in the main transcript
+and draws over the input, so it gets nothing (not recorded yet: TODO). A tab whose session
+changed underneath (`/clear`, `/resume`, `/fork` by hand) loses the goal at once and nothing is
+sent into the other session; the goal stays with its session.
+
+**Where it is kept, and restarts.** The text is kept per session in `marks.json`
+(`sessions.<id>.goal`), with the session's name and its handover links: the goal belongs to a
+session, not to a tab, and the saved tab list holds identifiers only. Whether it runs, its
+counter and what it waits for are the window's and are not saved. So a session that is opened
+again (Switch restarted with its tabs restored, the session resumed later, a tab that went back
+to it) has its goal back **paused**, until Resume: a window never sends into a session it was
+not told to in this run, least of all into several restored tabs at once. A met goal is
+forgotten on disk (the tab still shows "Goal met" until it is cleared); Clear forgets it.
+
+**Through a handover.** The goal follows its session only through Switch's own handover. The
+handover's Markdown gets a section `## Goal kept by Claude Switch` (after the summary, whose
+first heading stays `## Goal`) with the goal and the two phrases, from every route: the dialog,
+the automatic handover and `compact` on the command line read the goal from `marks.json`. The
+reminders themselves are left out of the handover's "User prompts" (their work stays with the
+turn before). When the handover continues, in place or in a new tab, the goal is set again on
+the new session with the counter at nought and removed from the old one (tab and `marks.json`):
+running stays running, paused stays paused, a met goal is not carried; with no tab that had it
+(a handover from the list or the command line) it arrives paused. While a handover in place has
+the tab the goal is frozen, and the tab moving to the new session does not count as another
+session underneath. The new session's first prompt is the handover, not the user taking over:
+the user's messages count from its first ended turn, after which the `/rename` goes, then the
+first reminder. A handover in place that fails after `/clear` leaves the tab without the goal
+(the old session keeps it).
+
+**The automatic handover goes first.** Both wait for an ended turn, and a reminder sent the
+moment a turn ends would leave the handover's watcher (every 5 seconds) no ended turn to see. In
+a tab started with Claude Code's compaction off, the goal therefore checks the handover's own
+threshold itself, from the context size Chat already reads, before every reminder: at or past
+it, no reminder goes ("the context is full: make a handover to continue") whatever the handover
+setting says now and whether or not it already asked for this session, since such a tab has
+nothing else to keep its context in bounds. The handover then finds the turn ended, and the goal
+goes on in the new session. A counter that starts again with each handover means an automatic
+handover does not end a goal; the limit bounds the reminders per session.
+
+**What shows.** Chat: in the row over the toolbar (the running shells' row), a chip "Goal · 2 of
+5" (reminders sent of the limit; "Goal paused", "Goal paused · 5 of 5", "Goal blocked", "Goal
+met"), **Pause** or **Resume** beside it, then what it waits for or why it stopped and the goal
+itself, cut at the row's end. The chip opens a menu: Edit goal…, Pause or Resume, Clear goal.
+The tab has a small ring (the accent while it runs, grey otherwise) whose tooltip is the same
+line; the tab's menu has the same three entries. A tab with a running goal is read while hidden
+too, once a second.
+
 ## Pictures into the CLI
 
 Ctrl+V, Ctrl+Shift+V and the palette's Paste send clipboard text using the terminal's usual paste
