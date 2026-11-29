@@ -88,6 +88,74 @@ pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
     Some(Stamp(meta.modified().ok()?, meta.len()))
 }
 
+/// Records Claude Code appends to a transcript that do not change the conversation, also while
+/// it is idle (the owner's transcripts show them after the last turn: cost, titles, the last
+/// prompt, hook and turn summaries, the away summary, snapshots, context attachments).
+const BOOKKEEPING: &[&str] = &[
+    "cost-state",
+    "last-prompt",
+    "data-flow-records",
+    "data-flow-incomplete",
+    "atis-latch",
+    "session-owner",
+    "mode",
+    "permission-mode",
+    "tools-used",
+    "custom-title",
+    "ai-title",
+    "agent-name",
+    "summary",
+    "file-history-snapshot",
+    "pr-link",
+    "artifact-comment-monitor",
+    "artifact-autoreact-ledger",
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "derived-from",
+    "relocated",
+    "frame-link",
+    "bridge-session",
+];
+const BOOKKEEPING_SYSTEM: &[&str] =
+    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
+/// More appended than this since a summary is not read through; it counts as a change.
+const COVER_READ: u64 = 8 * 1024 * 1024;
+
+/// Whether `file` still holds no more conversation than a summary made at `stamp` covered: it is
+/// unchanged, or only bookkeeping records were appended after the summary's offset. Anything
+/// else counts as a change: a shorter file, a record not yet complete, one that does not parse,
+/// a user or assistant record, a queued item, a compaction, a queued command, a kind Switch does
+/// not know.
+pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
+    use std::io::{Read as _, Seek as _};
+    let Some(now) = stamp(file) else { return false };
+    if now == sampled {
+        return true;
+    }
+    let Some(added) = now.1.checked_sub(sampled.1).filter(|n| (1..=COVER_READ).contains(n)) else { return false };
+    let Ok(mut handle) = std::fs::File::open(file) else { return false };
+    let mut bytes = Vec::new();
+    if handle.seek(std::io::SeekFrom::Start(sampled.1)).is_err()
+        || handle.take(added).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 != added
+        || bytes.last() != Some(&b'\n')
+    {
+        return false;
+    }
+    bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| {
+            let kind = record["type"].as_str().unwrap_or_default();
+            match kind {
+                "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
+                "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
+                "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
+                _ => BOOKKEEPING.contains(&kind),
+            }
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Background {
     Unchecked,
@@ -157,7 +225,22 @@ impl Cursor {
             let watch = taken.or_else(|| BackgroundWatch::new(file, left.floor).ok().map(Box::new));
             next.lefts.push_back(Left::Transcript { file: file.clone(), floor: left.floor, watch, ready });
         }
+        // The worker settles the list on every poll; only switches faster than that pile up.
+        // Beyond the cap the oldest is dropped unread, so this attachment cannot be verified.
+        while next.lefts.len() > MAX_LEFTS {
+            next.lefts.pop_front();
+            next.uncertain = true;
+        }
         next
+    }
+
+    /// A left entry could not be read to its end. Only the attachment right after it is
+    /// unverified: the next entry's (already left, so nothing to block), else this one's.
+    fn lost_front(&mut self) {
+        if self.lefts.len() == 1 {
+            self.uncertain = true;
+        }
+        self.lefts.pop_front();
     }
 
     /// Reads the left transcripts to their end. `Some(Scanning)` while that is not done.
@@ -168,7 +251,10 @@ impl Cursor {
                     let previous = previous.clone();
                     self.lefts.pop_front();
                     let Ok(mut old) = previous.lock() else {
-                        self.uncertain = true;
+                        // Its entries are unknown: the next one (if any) is the one it was for.
+                        if self.lefts.is_empty() {
+                            self.uncertain = true;
+                        }
                         continue;
                     };
                     // It was first in line, so its carry is where this one starts.
@@ -191,21 +277,24 @@ impl Cursor {
                         *watch = BackgroundWatch::new(file, *floor).ok().map(Box::new);
                     }
                     let Some(watch) = watch else {
-                        self.uncertain = true;
-                        self.lefts.pop_front();
+                        self.lost_front();
                         continue;
                     };
                     if !std::mem::replace(ready, true) {
                         watch.inherit(self.carry.clone());
                     }
-                    match watch.poll(yield_now) {
+                    let read = match watch.poll(yield_now) {
                         Ok(BackgroundProgress::Scanning) => return Some(Background::Scanning),
-                        Ok(BackgroundProgress::Ready(_)) => {}
+                        Ok(BackgroundProgress::Ready(_)) => true,
                         // Keep what it read; the rest of that transcript is unknown.
-                        Err(_) => self.uncertain = true,
-                    }
+                        Err(_) => false,
+                    };
                     self.carry = watch.carry();
-                    self.lefts.pop_front();
+                    if read {
+                        self.lefts.pop_front();
+                    } else {
+                        self.lost_front();
+                    }
                 }
             }
         }
@@ -213,7 +302,11 @@ impl Cursor {
     }
 }
 
-/// Settles the left transcripts only (the session is not due yet), so a due scan finds them read.
+/// The most left transcripts an attachment keeps pending (each holds an open file).
+const MAX_LEFTS: usize = 4;
+
+/// Settles the left transcripts only, on every poll and whatever the tab's mode, so their files
+/// close soon and a due scan finds them read.
 fn settle_background(cursor: &BackgroundCursor, yield_now: &dyn Fn() -> bool) {
     if let Ok(mut cursor) = cursor.lock() {
         cursor.settle(yield_now);
@@ -298,9 +391,9 @@ impl TabAuto {
         self.background_cursor = Arc::new(Mutex::new(cursor));
     }
 
-    /// Left transcripts still to be read (a busy cursor counts as such).
+    /// Left transcripts still to be read (a busy cursor is the worker's, already on it).
     fn settling(&self) -> bool {
-        self.background_cursor.try_lock().map_or(true, |cursor| !cursor.lefts.is_empty())
+        self.background_cursor.try_lock().is_ok_and(|cursor| !cursor.lefts.is_empty())
     }
 
     /// The left transcripts still to be read, for tests.
@@ -576,7 +669,14 @@ impl AppState {
         }
         // Tabs started with compaction off stay watched even after the setting goes Off.
         let watched = self.tabs.list.iter().any(watching);
-        if !watched || self.source.is_demo() {
+        let settling: Vec<_> = self
+            .tabs
+            .list
+            .iter()
+            .filter(|t| t.auto.managed && t.auto.settling())
+            .map(|t| t.auto.background_cursor.clone())
+            .collect();
+        if !watched && settling.is_empty() || self.source.is_demo() {
             return;
         }
         if self.compact.auto.job.is_none() && self.compact.auto.next.is_none_or(|at| at <= now) {
@@ -593,7 +693,7 @@ impl AppState {
                     let session = t.resume_id.clone()?;
                     let elapsed =
                         t.auto.background.as_ref().is_some_and(|w| w.session == session && !w.paused && w.until <= now);
-                    let old = if elapsed || t.auto.settling() { None } else { t.auto.stamp };
+                    let old = if elapsed { None } else { t.auto.stamp };
                     let cli_dir = t
                         .account
                         .as_deref()
@@ -606,6 +706,12 @@ impl AppState {
                 .collect();
             self.compact.auto.next = Some(now + POLL);
             self.compact.auto.job = Job::start(self.wake_fn(), move |cancel, _| {
+                // Left transcripts first, for every managed tab (Automatic or not, watched or
+                // not): they are read once and their files closed.
+                for cursor in &settling {
+                    let until = Instant::now() + BACKGROUND_SCAN;
+                    settle_background(cursor, &|| cancel.cancelled() || Instant::now() >= until);
+                }
                 watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
@@ -629,14 +735,13 @@ impl AppState {
                             .as_deref()
                             .map(|dir| account_limits(dir, sample.model.as_deref()))
                             .unwrap_or_default();
-                        if let Some((cursor, floor)) = background {
+                        if let Some((cursor, floor)) = background
+                            && due(&sample, &prefs, &limits).is_some()
+                        {
                             let until = Instant::now() + BACKGROUND_SCAN;
-                            let yield_now = || cancel.cancelled() || Instant::now() >= until;
-                            if due(&sample, &prefs, &limits).is_some() {
-                                sample.background = scan_background(&cursor, &file, floor, &yield_now);
-                            } else {
-                                settle_background(&cursor, &yield_now);
-                            }
+                            sample.background = scan_background(&cursor, &file, floor, &|| {
+                                cancel.cancelled() || Instant::now() >= until
+                            });
                         }
                         (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
@@ -850,7 +955,7 @@ impl AppState {
                 self.auto_retry(tab, &session.id);
                 return None;
             }
-            Ok(Some(_)) if stamp(&session.file) != Some(sampled) => {
+            Ok(Some(_)) if !covers(&session.file, sampled) => {
                 self.auto_retry_changed(tab, &session.id);
                 return None;
             }
@@ -893,6 +998,32 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn auto_retries(&self, tab: u64) -> u8 {
         self.tabs.get(tab).and_then(|t| t.auto.retries.as_ref()).map_or(0, |(_, n)| *n)
+    }
+
+    /// Continues in place, or, if that cannot start (the tab's identity recheck failed, marks
+    /// are read-only, the tab closed), keeps the paid summary while it covers the session.
+    pub(crate) fn auto_in_place_or_keep(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        names: (String, String),
+        text: &str,
+        (basis, sampled): (u64, Stamp),
+    ) {
+        if let Err(why) = self.continue_auto_in_place(tab, session, names, text, basis, sampled) {
+            let why = format!("it could not continue in that tab ({})", why.trim_end_matches('.'));
+            if covers(&session.file, sampled) {
+                self.auto_kept(tab, &session.id, &why, text);
+            } else {
+                self.auto_failed(tab, &session.id, &format!("{why}, and the session changed since the summary."));
+            }
+        }
+    }
+
+    /// The left-transcript cursors the worker would settle now, for tests.
+    #[cfg(test)]
+    pub(crate) fn settling_tabs(&self) -> usize {
+        self.tabs.list.iter().filter(|t| t.auto.managed && t.auto.settling()).count()
     }
 
     /// Why a finished summary of an unchanged session cannot go on in its tab, if it cannot.
@@ -944,7 +1075,7 @@ impl AppState {
         let name = crate::compact_open::names::suggest(from);
         // In place by default: the same tab and process continue (`handover_in_place`).
         if let Some(tab) = self.in_place_target(&session.id, Some(account)) {
-            self.continue_auto_in_place(tab, session, (from.to_owned(), name), text, basis, sampled)?;
+            self.auto_in_place_or_keep(tab, session, (from.to_owned(), name), text, (basis, sampled));
             return Ok(true);
         }
         let saved =
@@ -1245,6 +1376,108 @@ mod tests {
         assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Open(BackgroundWork::Agent)));
         append(&c, &done("agent-b", "toolu_b"));
         assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear), "B's own and A's closed");
+    }
+
+    #[test]
+    fn only_conversation_appended_after_a_summary_counts_as_a_change() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers");
+        let file = folder.join("s.jsonl");
+        let reset = || {
+            std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
+            stamp(&file).unwrap()
+        };
+        let sampled = reset();
+        assert!(covers(&file, sampled), "unchanged");
+        // What the owner's transcripts show Claude Code appending while idle.
+        for record in [
+            r#"{"type":"last-prompt","lastPrompt":"x"}"#,
+            r#"{"type":"cost-state","costUSD":1}"#,
+            r#"{"type":"system","subtype":"stop_hook_summary"}"#,
+            r#"{"type":"system","subtype":"turn_duration"}"#,
+            r#"{"type":"system","subtype":"away_summary","content":"While you were away"}"#,
+            r#"{"type":"custom-title","customTitle":"t"}"#,
+            r#"{"type":"file-history-snapshot","snapshot":{}}"#,
+            r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#,
+            r#"{"type":"queue-operation","operation":"remove"}"#,
+        ] {
+            append(&file, &format!("{record}\n"));
+            assert!(covers(&file, sampled), "{record}");
+        }
+        for record in [
+            r#"{"type":"user","message":{"content":"next"}}"#,
+            r#"{"type":"assistant","message":{"content":"more"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>"}"#,
+            r#"{"type":"system","subtype":"compact_boundary"}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"x"}}"#,
+            r#"{"type":"something-new"}"#,
+            r#"{"no":"type"}"#,
+            "not json",
+        ] {
+            let sampled = reset();
+            append(&file, &format!("{{\"type\":\"last-prompt\"}}\n{record}\n"));
+            assert!(!covers(&file, sampled), "{record}");
+        }
+        let sampled = reset();
+        append(&file, "{\"type\":\"last-prompt\"");
+        assert!(!covers(&file, sampled), "a record still being written");
+        let sampled = reset();
+        std::fs::write(&file, "").unwrap();
+        assert!(!covers(&file, sampled), "shorter");
+        std::fs::remove_file(&file).unwrap();
+        assert!(!covers(&file, sampled), "gone");
+    }
+
+    #[test]
+    fn left_transcripts_settle_in_any_mode_stay_few_and_mark_only_the_attachment_after_a_lost_one() {
+        use crate::{tabs::NewTab, term::Term};
+        let folder = crate::testing::Scratch::created("cs-auto-carry-cap");
+        let files: Vec<_> = (0..8).map(|n| folder.join(format!("s{n}.jsonl"))).collect();
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        // A managed tab in Ask first (no automatic handover): its left transcripts are still settled.
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.config.compact.auto = AutoHandover::Ask;
+        let new = NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
+        auto.managed = true;
+        auto.attach("s0", || 0, Some(&files[0]), false);
+        auto.attach("s1", || 0, Some(&files[1]), true);
+        assert_eq!(st.settling_tabs(), 1, "whatever the mode, watched or not");
+        let cursor = st.tabs.get(tab).unwrap().auto.background_cursor.clone();
+        settle_background(&cursor, &|| false);
+        assert_eq!(st.settling_tabs(), 0, "read once; its file closed");
+
+        // Switches faster than the worker: at most MAX_LEFTS pending, and the attachment that
+        // lost the oldest cannot be verified.
+        let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
+        for (n, file) in files.iter().enumerate().skip(2) {
+            auto.attach(&format!("s{n}"), || 0, Some(file), true);
+        }
+        assert_eq!(auto.carries_from().len(), MAX_LEFTS);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &files[7], 0, &|| false), Background::Unreadable));
+
+        // A lost entry that is not the last: the attachment right after it is already left, so
+        // this one reads the rest and is verified.
+        let (gone, kept, now) = (folder.join("gone.jsonl"), folder.join("kept.jsonl"), folder.join("now.jsonl"));
+        std::fs::write(&kept, "").unwrap();
+        std::fs::write(&now, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("gone", || 0, Some(&gone), false);
+        auto.attach("kept", || 0, Some(&kept), true);
+        auto.attach("now", || 0, Some(&now), true);
+        assert_eq!(auto.carries_from(), [gone.clone(), kept.clone()].as_slice());
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Clear));
+        // The lost one last: this attachment is the one right after it.
+        let mut auto = TabAuto::default();
+        auto.attach("kept", || 0, Some(&kept), false);
+        auto.attach("gone", || 0, Some(&gone), true);
+        auto.attach("now", || 0, Some(&now), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Unreadable));
     }
 
     #[test]

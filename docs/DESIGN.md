@@ -996,12 +996,14 @@ attachment records its verified transcript with its boundary, and the new attach
 the left transcripts to their end (each from its own boundary, oldest first) and starts with
 what is still open there. The left transcript is opened at the switch, or its scan taken over
 with the progress made so far, so a delete afterwards (Switch's own, after an in-place handover)
-does not stop it being read. The worker reads them on every poll, also before the session is
-due, so they are read once. Several switches before that keep one flat list. A left transcript
+does not stop it being read. The worker reads them on every poll for every tab started with
+compaction off (in any handover mode, due or not, verified or not, before sampling it),
+so each is read once and its file closed. Several switches before that keep one flat list of at
+most four; one dropped beyond that makes the newest attachment unverified. A left transcript
 that cannot be opened (gone before the switch) or read to its end counts as unverified for the
-attachment right after it only, whose automatic handover then pauses after the wait below and
-offers the manual command; later attachments carry what was read. A new process carries
-nothing.
+attachment right after it only (if that one is itself already left, nothing is blocked); its
+automatic handover then pauses after the wait below and offers the manual command. Later
+attachments carry what was read. A new process carries nothing.
 
 A matching terminal notification or task result closes a background job. A system
 `task_notification` record that names no call closes only a run that began before it (by the
@@ -1021,7 +1023,12 @@ not repeatedly rescanned after that. Watching for changes remains on, so a late 
 still unblock unattended handover.
 If the transcript changes before the summary request, before opening, or while waiting to send
 automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. The check
-uses the session's own transcript file. While the tab's identity is being rechecked (the tab has
+uses the session's own transcript file. Once a summary is made, a change means conversation
+past the summary's offset: Claude Code appends bookkeeping while idle (the owner's transcripts
+show cost, last-prompt, title, hook and turn-duration, away-summary, snapshot and context
+records after the last turn), and those alone do not count. A user or assistant record, a
+queued item, a compaction, a queued command, an incomplete or unreadable record, a kind Switch
+does not know, a shorter file, or more than 8 MiB appended all count as a change. While the tab's identity is being rechecked (the tab has
 no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
 the step's deadline (whose notice then says the session could not be verified), and a summary
 that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
@@ -1029,16 +1036,24 @@ session changed counts: after two such retries for a session (three paid summari
 stops trying by itself, says so and asks with the dialog from then on. A finished summary of an
 unchanged session that cannot go on (the tab closed or went on to another session, its program
 ended, its identity did not settle, another handover is continuing there) is saved and named,
-and that tab asks next time; it does not count as a retry. Automatic in-place handovers stay in memory until the slash gate is ready, so those
+and that tab asks next time; it does not count as a retry. So is one whose in-place start fails
+(the tab's identity recheck, marks that cannot be written). Automatic in-place handovers stay in memory until the slash gate is ready, so those
 retries leave no saved revisions. If the transcript changes during the save itself, Switch keeps
 the revision for recovery but does not send `/clear`. If the gate refuses `/clear` after the
 save (new output since its check, say), the automatic handover waits for the gate's own retry
 up to the step's deadline, as a manual one does, but checks before every try that the session's
 transcript is still as the saved summary saw it; if not (the model answered a task result, say),
-it stops, naming the saved file, without `/clear`. The gate itself checks the same in the tick of
-each write that could run that `/clear`: typing the line, and its Enter after the echo. It never
-holds a guarded `/clear` for its own quiet-prompt wait (the handover's step tries again instead),
-and a failed check before the Enter takes the typed line back off and stops the handover. When an automatic in-place handover stops for
+it stops, naming the saved file, without `/clear`. Every in-place handover hands its own
+`/clear` to the gate with a guard for that one write (a `/clear` the user types has none). The
+gate checks it in the tick of each write that could run the command, typing the line and its
+Enter after the echo: the same job must still be waiting for its `/clear`, and an automatic
+one's summary must still cover the session. It never holds a guarded `/clear` for its own
+quiet-prompt wait (the handover's step tries again instead). A failed check before the Enter
+takes the typed line back off; if the handover has stopped meanwhile (a deadline, say), its
+`/clear` is never entered. While waiting to follow, the handover stops only for its own
+`/clear` (withheld, or not taken) or its deadline, not for another notice in the box (a command
+of the user's refused meanwhile), since stopping after `/clear` ran would leave the session
+cleared without the handover. When an automatic in-place handover stops for
 any other reason while its summary is still in memory (a deadline, an ended program, the
 full-screen view, the tab not in front), Switch saves it if the session's transcript is still
 as the summary saw it and names the file; otherwise the notice says the session changed and

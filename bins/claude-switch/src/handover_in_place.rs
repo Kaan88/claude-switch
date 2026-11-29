@@ -50,6 +50,14 @@ pub struct InPlace {
     /// The handover dialog's "Delete the original session afterwards": once the first message
     /// is taken and the tab follows the new session, the old one is deleted (`delete`).
     pub delete_original: bool,
+    /// Tells this job's own `/clear` in the gate from any other (`ClearGuard`).
+    pub(crate) token: u64,
+}
+
+/// A fresh job token.
+pub(crate) fn token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// An automatic summary of `file` as it was at `stamp`, not yet saved.
@@ -63,7 +71,7 @@ pub(crate) struct PendingAuto {
 impl PendingAuto {
     /// The session's transcript is as the summary saw it.
     pub(crate) fn current(&self) -> bool {
-        crate::auto_handover::stamp(&self.file) == Some(self.stamp)
+        crate::auto_handover::covers(&self.file, self.stamp)
     }
 }
 
@@ -200,6 +208,7 @@ impl AppState {
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
+            token: token(),
         });
         self.show_tab(tab);
         // Chat for this tab only; the saved default for new tabs stays as it was.
@@ -306,6 +315,7 @@ mod tests {
             stage: Stage::Clear,
             since: now,
             delete_original: false,
+            token: token(),
         };
         assert!(claude_switch_core::compact::list(&roots, "old").unwrap().is_empty());
         assert!(!failure_text("the prompt was busy", &job.saved).contains("is saved at"));
@@ -333,6 +343,7 @@ mod tests {
             stage: Stage::Clear,
             since: now,
             delete_original: false,
+            token: token(),
         };
         assert_eq!(job.deadline(), now + CLEAR_WAIT);
         job.stage = Stage::Follow;
@@ -401,6 +412,7 @@ mod tests {
             stage: Stage::Sending,
             since: now,
             delete_original: false,
+            token: token(),
         });
         st.in_place_done(tab, new);
         assert!(st.info.is_some(), "the failure is reported");

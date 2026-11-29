@@ -32,6 +32,8 @@ pub(super) struct EchoWait {
     pub line: String,
     pub from_editor: bool,
     pub rename: bool,
+    /// An in-place handover's own `/clear`: checked again right before its Enter.
+    pub guard: Option<crate::view::chat::ClearGuard>,
 }
 
 /// A command Chat typed on its own (a button's, a handover's `/clear`, a `/rename`), followed

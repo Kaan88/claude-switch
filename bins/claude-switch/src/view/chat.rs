@@ -208,28 +208,39 @@ impl Chip {
     }
 }
 
-/// An automatic in-place handover's precondition for its `/clear`: the old session's transcript
-/// is still as the saved summary saw it. The gate checks it in the same tick as each write that
-/// could run the command (typing the line, and its Enter), and never defers a guarded `/clear`
-/// to its own later tick. A failed check writes nothing more, takes a typed line back off, and
-/// marks the guard tripped for the handover's step.
+/// An in-place handover's own `/clear`, as its step hands it to the gate (for that one call):
+/// the job it belongs to and, for an automatic one, the old session's transcript as the saved
+/// summary saw it. The gate keeps it with that write (never with the line's text) and checks it
+/// in the same tick as each write that could run the command: typing the line, and its Enter.
+/// It holds only while that same job still waits for its `/clear` (Clear or Follow) and the
+/// summary still covers the session. A guarded `/clear` is never deferred to the gate's own
+/// later tick; a failed check writes nothing more and takes a typed line back off.
+#[derive(Clone)]
 pub(crate) struct ClearGuard {
-    pub file: std::path::PathBuf,
-    pub stamp: crate::auto_handover::Stamp,
-    pub tripped: bool,
+    pub job: u64,
+    pub basis: Option<(std::path::PathBuf, crate::auto_handover::Stamp)>,
 }
 
 impl ClearGuard {
-    fn holds(&self) -> bool {
-        crate::auto_handover::stamp(&self.file) == Some(self.stamp)
+    /// Its own job still waits for this `/clear`. `job`: the tab's in-place job now, if any.
+    pub(super) fn waits(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        use crate::handover_in_place::Stage;
+        job.is_some_and(|(token, stage)| token == self.job && matches!(stage, Stage::Clear | Stage::Follow))
+    }
+
+    /// `job`: the tab's in-place job now, if any (its token and stage).
+    pub(super) fn holds(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        self.waits(job) && self.basis.as_ref().is_none_or(|(file, stamp)| crate::auto_handover::covers(file, *stamp))
     }
 }
 
 #[derive(Default)]
 pub struct Chat {
     pub enabled: bool,
-    /// Set by an automatic in-place handover while it sends `/clear` (`ClearGuard`).
+    /// Set by an in-place handover's step for its own `/clear` call only (`ClearGuard`).
     pub(crate) clear_guard: Option<ClearGuard>,
+    /// The gate withheld or could not enter a guarded `/clear`: why, for the handover's step.
+    pub(crate) clear_withheld: Option<&'static str>,
     pub(crate) identity_unverified: bool,
     /// The live record pinned a session whose transcript Claude Code has not written yet.
     pub(crate) awaiting_transcript: bool,
