@@ -77,6 +77,11 @@ impl Tab {
         self.apply_identity(found)
     }
 
+    /// A handover whose `/clear` ran is held here until the tab is shown again: its mark's text.
+    pub(crate) fn handover_waiting(&self) -> Option<&'static str> {
+        self.in_place.as_ref().filter(|job| job.seen.noted).map(|_| crate::handover_in_place::HELD_TIP)
+    }
+
     /// As [`apply_live_identity`](Self::apply_live_identity), for an id the pane itself followed.
     fn apply_identity(&mut self, found: Option<&str>) -> bool {
         let Some(pane) = &mut self.pane else { return false };
@@ -474,7 +479,9 @@ pub fn draw(
         }
         if tw >= 28.0
             && tabs.get(*id).is_some_and(|t| {
-                t.cli_rename_status.is_some() || t.auto.background_status(t.resume_id.as_deref()).is_some()
+                t.cli_rename_status.is_some()
+                    || t.handover_waiting().is_some()
+                    || t.auto.background_status(t.resume_id.as_deref()).is_some()
             })
         {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);

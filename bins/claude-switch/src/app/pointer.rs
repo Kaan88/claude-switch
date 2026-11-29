@@ -151,6 +151,9 @@ impl AppState {
                         topbar::tip_of(key).map(Into::into).or_else(|| self.session_tip(key)).or_else(|| {
                             let Target::Tab(id) = key else { return None };
                             let tab = self.tabs.get(id)?;
+                            if let Some(waiting) = tab.handover_waiting() {
+                                return Some(waiting.to_owned());
+                            }
                             if let Some((status, why)) = tab.auto.background_status(tab.resume_id.as_deref()) {
                                 return Some(format!("{status} · {why}"));
                             }

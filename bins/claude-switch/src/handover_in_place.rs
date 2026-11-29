@@ -68,7 +68,22 @@ pub(crate) struct Seen {
     /// When the gate last refused this job's `/clear` with a notice it does not retry by itself
     /// (the session could not be checked): the step tries again, but not every tick.
     pub refused: Option<Instant>,
+    /// That last refusal was the gate's own check of the session right before writing.
+    pub unchecked: bool,
+    /// Another handover was in progress in another tab when this one started. Handovers go one
+    /// at a time: this tab is shown, and its clock starts, once it is first in line.
+    pub queued: bool,
+    /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on.
+    pub noted: bool,
+    /// The same is still to be said through the tray, once (the window may be minimized).
+    pub alert: bool,
 }
+
+/// The title of the notice for a handover held after its `/clear`.
+pub(crate) const HELD_TITLE: &str = "Handover waiting";
+/// The same on its tab's mark.
+pub(crate) const HELD_TIP: &str =
+    "Handover waiting · The conversation was cleared; show this tab in the Chat view to send the handover";
 
 /// A fresh job token.
 pub(crate) fn token() -> u64 {
@@ -88,6 +103,11 @@ impl PendingAuto {
     /// The session's transcript is as the summary saw it.
     pub(crate) fn current(&self) -> bool {
         crate::auto_handover::covers(&self.file, self.stamp)
+    }
+
+    /// The same, telling a change from a record still being written.
+    pub(crate) fn cover(&self) -> crate::auto_handover::Cover {
+        crate::auto_handover::coverage(&self.file, self.stamp)
     }
 }
 
@@ -112,6 +132,22 @@ impl InPlace {
                 self.seen.held = None;
             }
             _ => {}
+        }
+    }
+
+    /// What closing its tab or the window does to this handover, for the confirmation.
+    pub(crate) fn close_note(&self) -> String {
+        if self.saved.as_os_str().is_empty() {
+            return "An automatic handover has not started in its tab yet. Its summary is not saved and is lost."
+                .into();
+        }
+        let saved = self.saved.display();
+        if self.stage == Stage::Clear {
+            format!("A handover has not started in its tab yet. It stays saved at {saved}.")
+        } else {
+            format!(
+                "A tab's conversation was cleared and its handover has not been sent. It stays saved at {saved}; open it from the old session's Handovers list."
+            )
         }
     }
 
@@ -234,6 +270,9 @@ impl AppState {
         if self.recheck_tab_identity(tab).as_deref() != Some(session.id.as_str()) {
             return Err("The tab no longer runs this session, or it could not be verified.".into());
         }
+        // One at a time: a handover in another tab keeps the front until it has ended (taking
+        // it from one whose `/clear` already ran would leave that session cleared and waiting).
+        let queued = self.tabs.list.iter().any(|t| t.id != tab && t.in_place.is_some());
         let Some(t) = self.tabs.get_mut(tab) else { return Err("The tab was closed.".into()) };
         t.in_place = Some(InPlace {
             from_session: session.id.clone(),
@@ -250,16 +289,32 @@ impl AppState {
             since: Instant::now(),
             delete_original: false,
             token: token(),
-            seen: Seen::default(),
+            seen: Seen { queued, ..Seen::default() },
         });
-        self.show_tab(tab);
-        // Chat for this tab only; the saved default for new tabs stays as it was.
-        self.set_shown_tab_chat(true);
+        if queued {
+            let text = "Another handover is continuing in its tab. This one follows in its own tab right after.";
+            self.toast(text.into(), Instant::now());
+            return Ok(());
+        }
+        self.show_in_place_tab(tab);
         self.toast(
             "Continuing here: Claude Code clears the conversation, then gets the handover.".into(),
             Instant::now(),
         );
         Ok(())
+    }
+
+    /// Brings the tab of a starting handover to the front, in the Chat view.
+    pub(crate) fn show_in_place_tab(&mut self, tab: u64) {
+        self.show_tab(tab);
+        // Chat for this tab only; the saved default for new tabs stays as it was.
+        self.set_shown_tab_chat(true);
+    }
+
+    /// What closing the window does to handovers continuing in tabs (`tab`: that tab's only).
+    pub(crate) fn in_place_close_notes(&self, tab: Option<u64>) -> Vec<String> {
+        let tabs = self.tabs.list.iter().filter(|t| tab.is_none_or(|id| t.id == id));
+        tabs.filter_map(|t| t.in_place.as_ref()).map(InPlace::close_note).collect()
     }
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {

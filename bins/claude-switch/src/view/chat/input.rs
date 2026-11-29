@@ -243,6 +243,7 @@ impl AppState {
         if self.in_place_tick_in(now, window_allows_writes) {
             cx.request_redraw_all();
         }
+        self.alert_waiting_handovers(cx);
         if self.cli_rename_waiting() || self.in_place_waiting() {
             cx.wake_at(now + SUBMISSION_POLL);
         }

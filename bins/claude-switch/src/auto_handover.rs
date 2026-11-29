@@ -133,12 +133,28 @@ const COVER_READ: u64 = 8 * 1024 * 1024;
 /// rewrite at the same size is caught only when a check lands between it and the next growth:
 /// one that grew back meanwhile is read from the last offset as if it had only grown.
 pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
-    let Some(now) = stamp(file) else { return false };
+    coverage(file, sampled) == Cover::Yes
+}
+
+/// As `covers`, telling a change from a record still being written at the end of the file
+/// (`Unsettled`): that one is a change for now only, so a caller that would stop for good on it
+/// (or drop a paid summary) looks again a moment later instead.
+pub(crate) fn coverage(file: &std::path::Path, sampled: Stamp) -> Cover {
+    let Some(now) = stamp(file) else { return Cover::Changed };
     let mut again = || {
         std::thread::sleep(PARTIAL_PAUSE);
         stamp(file)
     };
-    with_covers(|read| read.check(file, sampled, now, &mut again)).unwrap_or(false)
+    with_covers(|read| read.check(file, sampled, now, &mut again)).unwrap_or(Cover::Changed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cover {
+    Yes,
+    /// Conversation was added, or the file was cut or written again: for good.
+    Changed,
+    /// The file ends in a record not yet complete: not covered now, read again once it is.
+    Unsettled,
 }
 
 /// A record caught while Claude Code is still writing it is looked at again this many times, a
@@ -146,6 +162,9 @@ pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
 /// once (it drops a paid summary, or stops a handover for good), and a record is written in far
 /// less than this. Once per state of the file, so a transcript left ending mid-record costs one
 /// wait, not one a check.
+/// How long a finished summary waits for a record still being written at the transcript's end.
+const UNSETTLED_HOLD: Duration = Duration::from_secs(5);
+const UNSETTLED_LOOK: Duration = Duration::from_secs(1);
 const PARTIAL_TRIES: u32 = 4;
 const PARTIAL_PAUSE: Duration = Duration::from_millis(10);
 
@@ -157,7 +176,7 @@ impl Covers {
         sampled: Stamp,
         mut now: Stamp,
         again: &mut dyn FnMut() -> Option<Stamp>,
-    ) -> bool {
+    ) -> Cover {
         let read = self;
         let key = (file.to_owned(), sampled);
         read.clock += 1;
@@ -170,10 +189,10 @@ impl Covers {
             None => (sampled, true),
         };
         if !still {
-            return false;
+            return Cover::Changed;
         }
         if now == last {
-            return true;
+            return Cover::Yes;
         }
         // Not grown since the last read (shorter, or as long but written again), or grown past what
         // is read through: a change for good.
@@ -190,10 +209,10 @@ impl Covers {
             let state = (file.to_owned(), now);
             if tries == PARTIAL_TRIES || read.waited.as_ref() == Some(&state) {
                 read.waited = Some(state);
-                return false;
+                return Cover::Unsettled;
             }
             tries += 1;
-            let Some(next) = again() else { return false };
+            let Some(next) = again() else { return Cover::Changed };
             now = next;
         };
         read.entries.insert(key, Covered { last: now, still: ok, used: clock });
@@ -205,7 +224,7 @@ impl Covers {
             };
             read.entries.remove(&oldest);
         }
-        ok
+        if ok { Cover::Yes } else { Cover::Changed }
     }
 }
 
@@ -1105,10 +1124,14 @@ impl AppState {
         let unverified = self.tabs.get(making.tab).is_some_and(|t| {
             runs(t) && t.in_place.is_none() && t.pane.as_ref().is_some_and(|p| p.chat.identity_unverified)
         });
-        if unverified {
+        // A record Claude Code is still writing is no change yet: the paid summary waits a few
+        // seconds for it rather than being dropped (and counted as a retry) on that one look.
+        let unsettled = coverage(&making.session.file, making.stamp) == Cover::Unsettled;
+        if unverified || unsettled {
             let since = *making.held.get_or_insert(now);
-            if now < since + IDENTITY_HOLD {
-                return Some((now + POLL).min(since + IDENTITY_HOLD));
+            let (hold, look) = if unverified { (IDENTITY_HOLD, POLL) } else { (UNSETTLED_HOLD, UNSETTLED_LOOK) };
+            if now < since + hold {
+                return Some((now + look).min(since + hold));
             }
         }
         let Making { tab, session, from, account, stamp: sampled, job, .. } = self.compact.auto.making.take()?;
@@ -1622,7 +1645,8 @@ mod tests {
             append(&file, ",\"lastPrompt\":\"x\"}\n");
             stamp(&file)
         };
-        assert!(read.check(&file, sampled, stamp(&file).unwrap(), &mut finish), "complete a moment later");
+        let looked = read.check(&file, sampled, stamp(&file).unwrap(), &mut finish);
+        assert_eq!(looked, Cover::Yes, "complete a moment later");
         assert_eq!(looks, 1);
 
         // Conversation is still a change, however it was caught.
@@ -1631,7 +1655,7 @@ mod tests {
             append(&file, ",\"message\":{\"content\":\"next\"}}\n");
             stamp(&file)
         };
-        assert!(!read.check(&file, sampled, stamp(&file).unwrap(), &mut finish));
+        assert_eq!(read.check(&file, sampled, stamp(&file).unwrap(), &mut finish), Cover::Changed);
 
         // A file left ending mid-record (a crash) is waited for once, not at every check.
         std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
@@ -1644,12 +1668,12 @@ mod tests {
             looks += 1;
             stamp(&file)
         };
-        assert!(!read.check(&file, sampled, now, &mut same), "a change for now");
-        assert!(!read.check(&file, sampled, now, &mut same));
+        assert_eq!(read.check(&file, sampled, now, &mut same), Cover::Unsettled, "a change for now only");
+        assert_eq!(read.check(&file, sampled, now, &mut same), Cover::Unsettled);
         assert_eq!(looks, PARTIAL_TRIES, "the second check does not wait again");
         // Read again once the record is complete.
         append(&file, "}\n");
-        assert!(read.check(&file, sampled, stamp(&file).unwrap(), &mut || unreachable!()));
+        assert_eq!(read.check(&file, sampled, stamp(&file).unwrap(), &mut || unreachable!()), Cover::Yes);
     }
 
     #[test]

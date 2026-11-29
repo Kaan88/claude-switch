@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::ChatInfo;
 
 use super::{Chat, ChatPhase, Chip, Drawer, Gate, Reason, clipboard};
+use crate::auto_handover::Cover;
 use crate::{state::AppState, tabs::Tab};
 pub(super) use report::CliReport;
 use report::local_reports;
@@ -55,6 +56,9 @@ pub(super) const CLEAR_INPUT: &str =
 pub(crate) const WITHHELD_INPUT: &str = "something was typed or left in the box before /clear was entered";
 /// For the handover's step (`Chat::clear_withheld`).
 pub(crate) const WITHHELD_CHANGED: &str = "the old session changed after the handover was saved";
+/// The transcript ended in a record still being written when `/clear` was to be typed.
+pub(in crate::view::chat) const CLEAR_UNSETTLED: &str =
+    "Claude Code is still writing the session's last record. The handover's /clear waits for it.";
 pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
 /// Terminal input while the handover's `/clear` waited for its Enter: Switch let go of it.
 pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the handover's /clear waited for its \
@@ -764,12 +768,13 @@ impl AppState {
         if advance_image(tab, now, may_write) {
             return true;
         }
+        tab.pane.as_mut().unwrap().chat.staging.hold_echo(now, may_write);
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
         if let Some(wait) = &chat.staging.lines {
             let result = if !can_confirm(tab, now, wait.stamp, wait.into_turn) {
                 Some(Err(LINES_INTERRUPTED))
-            } else if now >= wait.due {
+            } else if may_write && now >= wait.due {
                 Some(Err(LINES_TIMEOUT))
             } else if may_write
                 && chat.output_epoch != wait.stamp.epoch
@@ -807,13 +812,20 @@ impl AppState {
             }
         }
         if let Some(wait) = &chat.staging.echo {
+            let writable = if wait.rename { may_rename } else { may_write };
+            let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
+            // The handover's /clear with a record still being written at the transcript's end:
+            // no change yet. Its Enter waits for the record, tick by tick, rather than the
+            // handover stopping for good; the echo's own deadline still ends the wait.
+            // Read once a tick: whether its own job still waits for it, and what the session's
+            // transcript is to the summary now.
+            let guard = chat.job_clear.as_ref().map(|clear| (clear.guard.waits(job), clear.guard.cover()));
+            let unsettled = guard == Some((true, Cover::Unsettled));
             let result = if !can_confirm(tab, now, wait.stamp, false) {
                 Some(Err(COMMAND_INTERRUPTED))
-            } else if now >= wait.due {
-                Some(Err(COMMAND_TIMEOUT))
-            } else if (if wait.rename { may_rename } else { may_write })
-                && chat.output_epoch != wait.stamp.epoch
-                && shown_exactly(tab, &wait.line)
+            } else if (wait.rename || may_write) && now >= wait.due {
+                Some(Err(if unsettled { CLEAR_CHANGED } else { COMMAND_TIMEOUT }))
+            } else if writable && !unsettled && chat.output_epoch != wait.stamp.epoch && shown_exactly(tab, &wait.line)
             {
                 Some(Ok(()))
             } else {
@@ -823,7 +835,6 @@ impl AppState {
                 let screen = &tab.term.screen;
                 let (shows, clean, hidden) =
                     (shown_exactly(tab, &wait.line), clean_prompt(screen), prompt(screen).is_none());
-                let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.echo.take().unwrap();
                 // The last check before the Enter that runs the handover's /clear, in this same
@@ -831,8 +842,8 @@ impl AppState {
                 // of the user's is in the box or was typed or sent since its keys (a /clear under
                 // it would leave the cleared session with the user's text and no handover).
                 let result = match (&result, &chat.job_clear) {
-                    (Ok(()), Some(clear)) if !clear.guard.holds(job) => {
-                        Err(if clear.guard.waits(job) { CLEAR_CHANGED } else { CLEAR_STOPPED })
+                    (Ok(()), Some(_)) if guard != Some((true, Cover::Yes)) => {
+                        Err(if guard.is_some_and(|(waits, _)| waits) { CLEAR_CHANGED } else { CLEAR_STOPPED })
                     }
                     (Ok(()), Some(clear))
                         if chat.has_draft() || chat.queue.is_some() || chat.input_since(clear.typed) =>
@@ -1090,6 +1101,12 @@ impl AppState {
         if let Some(guard) = &guard
             && !guard.holds(job)
         {
+            if guard.unsettled(job) {
+                // A record still being written: nothing is typed, and the handover's step tries
+                // again (it is no change until the record is read).
+                chat.refused(CLEAR_UNSETTLED, None);
+                return;
+            }
             chat.clear_withheld = Some(WITHHELD_CHANGED);
             chat.refused(CLEAR_CHANGED, None);
             return;

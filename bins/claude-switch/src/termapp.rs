@@ -218,9 +218,11 @@ impl AppState {
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
         if tab.any_running() {
+            // A handover continuing in this tab ends with it: say what becomes of it.
+            let text = std::iter::once("The session ends.".to_owned()).chain(self.in_place_close_notes(Some(id)));
             self.dialog = Some(Dialog::Confirm {
                 title: "Close this tab?".into(),
-                text: "The session ends.".into(),
+                text: text.collect::<Vec<_>>().join(" "),
                 ok: "Close".into(),
                 then: Pending::CloseTab(id),
             });

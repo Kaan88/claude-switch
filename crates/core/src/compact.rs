@@ -508,11 +508,85 @@ fn usable(text: &str) -> bool {
     !text.is_empty() && !["unknown", "n/a", "not applicable"].iter().any(|word| text.eq_ignore_ascii_case(word))
 }
 
-/// A field that hands something over: not "unknown", and not a bare "none" or "nothing" either
-/// (true of one field, but a summary that says nothing else is empty).
+/// A field that hands something over: not "unknown", and not just a way of saying there is
+/// nothing ("None.", "No open items.", "Nothing yet", "(none)", a dash, a list of those). Such a
+/// field is true by itself, but a summary that says nothing else is empty.
 fn says_something(field: &str) -> bool {
-    let text = field.trim().trim_end_matches('.').trim_end();
-    usable(text) && !["none", "nothing", "null", "-", "\u{2014}"].iter().any(|word| text.eq_ignore_ascii_case(word))
+    usable(field) && field.lines().any(|line| !says_nothing(line))
+}
+
+/// Words that deny, and words that only go with them. A line counts as saying nothing when it is
+/// short, has one of the first and nothing outside both lists: one word of substance (a name, a
+/// verb, a version) keeps the field, since a real summary must never be refused.
+const DENIALS: &[&str] = &["no", "none", "nothing", "not", "null", "nil", "na", "unknown", "empty"];
+const WITH_DENIALS: &[&str] = &[
+    "a",
+    "any",
+    "applicable",
+    "are",
+    "at",
+    "currently",
+    "decisions",
+    "else",
+    "far",
+    "flight",
+    "for",
+    "further",
+    "given",
+    "hand",
+    "here",
+    "in",
+    "instructions",
+    "is",
+    "issues",
+    "item",
+    "items",
+    "known",
+    "mention",
+    "mentioned",
+    "moment",
+    "more",
+    "note",
+    "now",
+    "of",
+    "open",
+    "other",
+    "outstanding",
+    "over",
+    "pending",
+    "promised",
+    "promises",
+    "questions",
+    "remaining",
+    "report",
+    "right",
+    "so",
+    "specified",
+    "standing",
+    "stated",
+    "tasks",
+    "the",
+    "there",
+    "this",
+    "time",
+    "to",
+    "work",
+    "yet",
+];
+const DENIAL_WORDS: usize = 8;
+
+fn says_nothing(line: &str) -> bool {
+    let line = line.to_lowercase().replace("n/a", "na");
+    // Brackets, quotes, list markers, dashes and full stops are no words. A few of them alone
+    // (a dash, an ellipsis, empty brackets) say nothing; a long run of signs is not judged.
+    let words: Vec<&str> = line.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let filler = |word: &&str| WITH_DENIALS.contains(word) || word.chars().all(|c| c.is_ascii_digit());
+    if words.is_empty() {
+        return line.trim().chars().count() <= DENIAL_WORDS;
+    }
+    words.len() <= DENIAL_WORDS
+        && words.iter().any(|word| DENIALS.contains(word))
+        && words.iter().all(|word| DENIALS.contains(word) || filler(word))
 }
 
 /// The handover as it can go through a terminal paste: line breaks as LF and no other control

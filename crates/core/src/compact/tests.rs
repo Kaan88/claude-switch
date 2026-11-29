@@ -392,6 +392,69 @@ fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() 
 }
 
 #[test]
+fn ways_of_saying_there_is_nothing_are_empty_and_anything_of_substance_is_not() {
+    for nothing in [
+        "None.",
+        "No open items.",
+        "Nothing yet.",
+        "None at this time",
+        "(none)",
+        "[None]",
+        "\"none\"",
+        "\u{2013}",
+        "\u{2014}",
+        "--",
+        "...",
+        "- None",
+        "* N/A",
+        "1. None",
+        "None so far.",
+        "Nothing to report.",
+        "Not applicable at this time.",
+        "No decisions yet.",
+        "No standing instructions given.",
+        "There are no open items at the moment.",
+        "Nothing is in flight right now.",
+        "- None\n- Nothing else",
+        "NONE",
+    ] {
+        assert!(!says_something(nothing), "{nothing:?} hands nothing over");
+    }
+    // One word of substance keeps a field, however much it sounds like a denial.
+    for real in [
+        "Ship 0.1.9",
+        "No tests were run.",
+        "None of the fixes are pushed yet.",
+        "Nothing is deployed; the branch is local.",
+        "Not verified: the Read prompt on a live CLI.",
+        "No open PRs.",
+        "Open: write the docs",
+        "- None\n- Run clippy",
+        "No, the user wants LF line endings kept.",
+        "Do not push.",
+        "Never merge.",
+        "0.1.9",
+        "TBD",
+        "Yok.",
+        "No items are open, there is nothing to report at this time and nothing else is pending.",
+    ] {
+        assert!(says_something(real), "{real:?} is a real field");
+    }
+
+    let t = TempDir::new("compact-nothing-forms");
+    let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let nothing = r#"{"goal":"(none)","stands":"Nothing yet.","in_flight":["None"],"decisions":"No decisions yet.",
+        "instructions":"None at this time","open":"No open items.","not_verified":"-"}"#;
+    let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
+    assert_eq!(error, "The final summary contains no usable handover fields.");
+    // The same summary with one real field is handed over, and says it is sparse.
+    let one = nothing.replace("Nothing yet.", "No tests were run.");
+    let text = data.make("", PART_CHARS, |_| Ok(one.clone())).unwrap();
+    assert!(text.contains("> No tests were run.") && text.contains("Summary is sparse"), "{text}");
+}
+
+#[test]
 fn the_handover_carries_no_control_characters_from_verbatim_text() {
     let t = TempDir::new("compact-control-characters");
     let (s, _) = fixture(

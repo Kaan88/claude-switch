@@ -278,6 +278,21 @@ impl AppState {
         }
     }
 
+    /// A handover whose `/clear` ran is waiting for its tab to be shown: said once through
+    /// the tray as well (a click shows that tab), since the window may be minimized or behind.
+    pub(crate) fn alert_waiting_handovers(&mut self, cx: &mut Cx<'_, Msg>) {
+        let waiting = |t: &mut Tab| std::mem::take(&mut t.in_place.as_mut()?.seen.alert).then_some(t.id);
+        let ids: Vec<u64> = self.tabs.list.iter_mut().filter_map(waiting).collect();
+        if self.config.notifications.attention == Attention::Off {
+            return;
+        }
+        for id in ids {
+            let text = "A handover is waiting: its conversation was cleared. Show its tab to send it.";
+            self.notifications.tray.notice("Claude Switch", text, Some(id));
+            tray::flash(cx.window());
+        }
+    }
+
     fn show_from_tray(&mut self, cx: &mut Cx<'_, Msg>) {
         self.notifications.hidden = false;
         tray::show(cx.window());

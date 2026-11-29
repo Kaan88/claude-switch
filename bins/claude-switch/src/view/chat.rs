@@ -230,7 +230,19 @@ impl ClearGuard {
 
     /// `job`: the tab's in-place job now, if any (its token and stage).
     pub(super) fn holds(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
-        self.waits(job) && self.basis.as_ref().is_none_or(|(file, stamp)| crate::auto_handover::covers(file, *stamp))
+        self.waits(job) && self.cover() == crate::auto_handover::Cover::Yes
+    }
+
+    /// Its own job still waits, and the session's transcript ends in a record still being
+    /// written: not a change yet, so this `/clear` is neither entered nor given up now.
+    pub(super) fn unsettled(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        self.waits(job) && self.cover() == crate::auto_handover::Cover::Unsettled
+    }
+
+    /// What the session's transcript is to the summary this `/clear` is guarded by.
+    pub(super) fn cover(&self) -> crate::auto_handover::Cover {
+        let cover = |(file, stamp): &(std::path::PathBuf, _)| crate::auto_handover::coverage(file, *stamp);
+        self.basis.as_ref().map_or(crate::auto_handover::Cover::Yes, cover)
     }
 }
 

@@ -179,6 +179,30 @@ pub(in crate::view::chat) struct Staging {
     pub(super) unseen: Option<String>,
     /// What became of the last such command (for the one who asked for it, a `/rename`).
     pub(in crate::view::chat) result: Option<CommandResult>,
+    /// Since when the window has taken no writes while text typed by Chat waits to show on the
+    /// CLI input (`lines`, `echo`): that time is added to their deadlines.
+    pub(super) blocked: Option<Instant>,
+}
+
+impl Staging {
+    /// The five seconds Claude Code has to show what Chat typed do not pass while the window
+    /// takes no writes (minimized, a dialog or menu over it): the Enter could not go then
+    /// anyway, and giving up would leave the text on the input (after a handover's `/clear`,
+    /// the handover itself, with the session already cleared). A managed `/rename` keeps its
+    /// own rule (it is withdrawn and tried again).
+    pub(super) fn hold_echo(&mut self, now: Instant, may_write: bool) {
+        if !may_write {
+            self.blocked.get_or_insert(now);
+        } else if let Some(since) = self.blocked.take() {
+            let held = now.saturating_duration_since(since);
+            if let Some(wait) = &mut self.lines {
+                wait.due += held;
+            }
+            if let Some(wait) = self.echo.as_mut().filter(|wait| !wait.rename) {
+                wait.due += held;
+            }
+        }
+    }
 }
 
 impl Chat {

@@ -1749,6 +1749,80 @@ fn a_clear_in_flight_when_its_handover_stops_is_taken_back_not_entered() {
 }
 
 #[test]
+fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written() {
+    use crate::handover_in_place::Stage;
+    use std::io::Write as _;
+    let scratch = crate::testing::Scratch::created("cs-clear-held");
+    let file = scratch.join("old.jsonl");
+    let raw = |text: &str| {
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(text.as_bytes()).unwrap();
+    };
+    let typed = |file: &std::path::Path| {
+        std::fs::write(file, "{}\n").unwrap();
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(SECOND);
+        let token = handover_job(&mut f, Stage::Follow);
+        job_clear(&mut f, token, file);
+        assert_eq!(f.writes(), [b"/clear".to_vec()]);
+        f
+    };
+
+    // The window is minimized right after the keys, for an hour: the five seconds Claude Code
+    // has to show the line do not pass meanwhile, and its Enter goes once the window is back.
+    let mut f = typed(&file);
+    let now = f.now;
+    f.app.progress_chat_tabs(now, false);
+    f.now += SECOND * 3600;
+    let now = f.now;
+    f.app.progress_chat_tabs(now, false);
+    assert!(f.chat().error.is_none() && f.chat().job_clear.is_some(), "not given up");
+    assert!(f.writes().is_empty() && f.chat().clear_withheld.is_none());
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+
+    // The last check before the Enter lands while Claude Code writes a record: no change yet.
+    // The Enter waits for the record instead of the handover stopping for good.
+    let mut f = typed(&file);
+    raw(r#"{"type":"last-prompt""#);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert!(f.writes().is_empty(), "no Enter while the record is incomplete");
+    assert!(f.chat().job_clear.is_some() && f.chat().clear_withheld.is_none(), "and not given up");
+    raw("}\n");
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "bookkeeping, once complete: entered");
+
+    // The record turns out to be conversation: withheld, as any change.
+    let mut f = typed(&file);
+    raw(r#"{"type":"user""#);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert!(f.chat().clear_withheld.is_none() && f.writes().is_empty());
+    raw(",\"message\":{\"content\":\"next\"}}\n");
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_CHANGED));
+
+    // Before the keys: nothing is typed and nothing is given up; the step tries again.
+    std::fs::write(&file, "{}\n").unwrap();
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    let stamp = crate::auto_handover::stamp(&file).unwrap();
+    raw(r#"{"type":"last-prompt""#);
+    f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: Some((file.clone(), stamp)) });
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(CLEAR_UNSETTLED));
+    assert!(f.chat().clear_withheld.is_none() && f.chat().job_clear.is_none());
+}
+
+#[test]
 fn a_handovers_clear_not_taken_after_its_enter_stops_it_and_a_stopped_jobs_clear_is_never_retried() {
     use crate::handover_in_place::Stage;
     let scratch = crate::testing::Scratch::created("cs-clear-after-enter");

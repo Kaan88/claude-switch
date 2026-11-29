@@ -39,8 +39,19 @@
   handover and emptying the box no longer marks the old session handed over (or deletes it).
 - A handover with Windows line breaks is sent after `/clear` instead of being refused there, and
   stray control characters in quoted prompts or commands no longer fail a finished summary.
-- A summary whose fields only say "None" or "Nothing" counts as empty and is not handed over; a
-  field the model answers as a list is kept.
+- A summary whose fields only say there is nothing ("None", "Nothing yet.", "No open items.",
+  "(none)", a dash) counts as empty and is not handed over; a field the model answers as a list
+  is kept.
+- A handover waiting after `/clear` for its tab to be shown says so (a bar, a mark on the tab, a
+  tray notice). Handovers in several tabs go one at a time, so a second one no longer takes the
+  front from the first. Closing a tab or the window says what becomes of a handover still
+  continuing there.
+- Text Switch typed is no longer given up on after five seconds while the window is minimized or
+  a dialog is open.
+- A transcript record still being written no longer stops a handover or drops its summary; it is
+  read again a moment later.
+- If the handover's Enter could not be written, Press Enter finishes that handover; it is never
+  pasted and sent a second time. A cancelled handover send stops at once and says so.
 - The `/rename` after an in-place handover waits for the handover's own first message, not for
   the `/clear` record at the head of the new session, so it is no longer left on the input.
 - The automatic Yes also works when the saved file's path is very long, and a transcript record
