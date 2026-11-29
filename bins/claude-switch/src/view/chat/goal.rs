@@ -242,16 +242,40 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     // me look" in the middle of a turn that went on is not the turn's word.
     let boundary = info.prompt.max(info.delivery);
     let turn = boundary.map_or(0, |at| at.saturating_add(1)).max(goal.answers_from().unwrap_or(0));
+    let range =
+        |from, through| items.range(ItemId { offset: from, block: 0 }..=ItemId { offset: through, block: usize::MAX });
     let last_text = |from, through| {
-        items.range(ItemId { offset: from, block: 0 }..=ItemId { offset: through, block: usize::MAX }).rev().find_map(
-            |(id, item)| match &item.kind {
-                ItemKind::Assistant { markdown } if !markdown.trim().is_empty() => Some((id.offset, markdown)),
-                _ => None,
-            },
-        )
+        range(from, through).rev().find_map(|(id, item)| match &item.kind {
+            ItemKind::Assistant { markdown } if !markdown.trim().is_empty() => Some((*id, markdown)),
+            _ => None,
+        })
     };
-    let last = info.latest.filter(|(latest, _)| *latest >= turn).and_then(|(latest, _)| last_text(turn, latest));
-    let signal = ended.and(last).and_then(|(_, text)| goal::signal(text));
+    let last = info
+        .latest
+        .filter(|(latest, _)| *latest >= turn)
+        .and_then(|(latest, _)| last_text(turn, latest))
+        .map(|(id, text)| (id.offset, text));
+    // The turn's word is its final text only, up to the record that ended it (`through`): no
+    // record after the text's own (an answer of thinking alone leaves no text item, or a
+    // thought), and no tool call or other answer after it. A status line written before a tool
+    // call is not the end of the turn.
+    let final_text = |from: u64, through: u64| {
+        let (id, text) = last_text(from, through)?;
+        let after = range(id.offset, through)
+            .any(|(at, item)| *at > id && matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Assistant { .. }));
+        (id.offset >= through && !after).then_some(text)
+    };
+    // Only a turn that started at or past the goal's floor speaks for it: a goal set, edited or
+    // resumed while a turn ran is not met (or blocked) by that turn's last words, which were about
+    // what was asked before (the turn's prompt may be an older reminder). After a handover the
+    // first turn already knows the status line.
+    let fresh = goal.answers_from().is_none_or(|from| boundary.is_some_and(|start| start >= from));
+    let signal = info
+        .latest
+        .filter(|(latest, _)| fresh && *latest >= turn)
+        .and(ended)
+        .and_then(|end| final_text(turn, end))
+        .and_then(|text| goal::signal(text));
     // A later local command's output is not a wake. Nor is an answer to another Switch
     // reminder started after we went to sleep (e.g. one that was recorded late).
     let switch_turn = match (&goal.status, info.prompt) {
@@ -273,10 +297,8 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             remembered
         }
     });
-    let earlier_signal = nudge_prompt.zip(prior_end).and_then(|(at, end)| {
-        let (_, text) = last_text(at + 1, end)?;
-        Some((end, goal::signal(text)?))
-    });
+    let earlier_signal =
+        nudge_prompt.zip(prior_end).and_then(|(at, end)| Some((end, goal::signal(final_text(at + 1, end)?)?)));
     if over_before_delivery.is_some() && prior_end.is_none() {
         // The delivery's end cannot substitute for the end of an interrupted reminder.
         nudge_prompt = None;
@@ -315,7 +337,7 @@ fn open_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
 }
 
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
-    open_mcp(pane).any(|(_, start)| goal.holds_mcp(start))
+    open_mcp(pane).any(|(id, start)| goal.holds_mcp(id, start))
 }
 
 impl Tab {
@@ -549,6 +571,11 @@ impl AppState {
         let Some(pane) = &tab.pane else { return };
         let Some(end) = main_end(pane) else { return self.toast(NOT_READ.into(), now) };
         let Some(goal) = Goal::new(text, &session, end, mcp_point(pane, end)) else { return };
+        // An edit keeps what the goal before it no longer waited for.
+        let goal = match &tab.goal {
+            Some(old) => goal.replacing(old),
+            None => goal,
+        };
         tab.pane.as_mut().unwrap().chat.cancel_goal_echo(now);
         let text = goal.text.clone();
         tab.goal = Some(goal);

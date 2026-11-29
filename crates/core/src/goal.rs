@@ -97,24 +97,34 @@ pub enum Signal {
 pub fn signal(markdown: &str) -> Option<Signal> {
     let mut fence: Option<(char, usize)> = None;
     let mut last: Option<(&str, bool)> = None;
+    // The line before was a block quote's: a text line right after it continues the quotation
+    // (Markdown's lazy continuation), until a blank line.
+    let mut quoted = false;
     for line in markdown.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            quoted = false;
             continue;
         }
         let ticks = |c: char| trimmed.chars().take_while(|x| *x == c).count();
         let marker = ['`', '~'].into_iter().map(|c| (c, ticks(c))).find(|(_, n)| *n >= 3);
         let readable = match (fence, marker) {
-            (Some((c, n)), Some((d, m))) if c == d && m >= n => {
+            // Only a line of nothing but the fence's own character, at least as many, closes it:
+            // "```text" inside a block is the block's text.
+            (Some((c, n)), Some((d, m))) if c == d && m >= n && trimmed.chars().all(|x| x == c) => {
                 fence = None;
                 false
             }
             (Some(_), _) => false,
             (None, Some(open)) => {
                 fence = Some(open);
+                quoted = false;
                 false
             }
-            (None, None) => !(line.starts_with("    ") || line.starts_with('\t') || trimmed.starts_with('>')),
+            (None, None) => {
+                quoted |= trimmed.starts_with('>');
+                !(line.starts_with("    ") || line.starts_with('\t') || quoted)
+            }
         };
         last = Some((trimmed, readable));
     }
@@ -248,10 +258,15 @@ pub struct Goal {
     /// Only MCP tasks whose start is recorded at or past this offset hold a reminder. Set to where
     /// the current Claude Code process attached to the session (0 in a handover's new session),
     /// so a task started by a process that is gone, before a `/resume`, never holds it, while one
-    /// started by the turn running when the goal was set does. It moves forward only on Resume
-    /// from an MCP pause (past the tasks still open then) or from a goal read back after a restart
-    /// (to where the current process attached); not on other Resumes, nor on a wake from WAITING.
+    /// started by the turn running when the goal was set does. It moves forward only on Resume of
+    /// a goal read back after a restart (to where the current process attached); not on other
+    /// Resumes, nor on a wake from WAITING.
     mcp_from: u64,
+    /// The open MCP tasks the goal was waiting on when it paused for them (MCP pause).
+    mcp_timed_out: BTreeSet<String>,
+    /// Tasks Resume from that pause skipped: only those, so a task started while the goal was
+    /// paused, or later, still holds it. Kept when the goal is edited or replaced (same session).
+    mcp_skipped: BTreeSet<String>,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
 }
@@ -337,6 +352,8 @@ impl Goal {
             background: None,
             mcp_wait: None,
             mcp_from: mcp_from.min(end),
+            mcp_timed_out: BTreeSet::new(),
+            mcp_skipped: BTreeSet::new(),
             lost: None,
         })
     }
@@ -366,6 +383,8 @@ impl Goal {
             mcp_wait: None,
             // A new conversation: every task in it is the goal's.
             mcp_from: 0,
+            mcp_timed_out: BTreeSet::new(),
+            mcp_skipped: BTreeSet::new(),
             lost: None,
         })
     }
@@ -403,16 +422,18 @@ impl Goal {
     }
 
     /// The user's Resume: reminders start again from where the transcript ends now, with the
-    /// counter at nought. Also takes a met goal up again. From an MCP pause the tasks still open
-    /// now no longer hold it; a goal read back after a restart waits only for tasks since the
-    /// current process attached at `attached` (else `end`). Any other Resume leaves the MCP tasks
-    /// that hold it as they were: one the user's own turn just started still does.
+    /// counter at nought. Also takes a met goal up again. From an MCP pause the tasks it timed out
+    /// on no longer hold it (only those: one started while it was paused still does); a goal read
+    /// back after a restart waits only for tasks since the current process attached at
+    /// `attached` (else `end`). Any other Resume leaves the MCP tasks that hold it as they were:
+    /// one the user's own turn just started still does.
     pub fn resume(&mut self, end: u64, attached: Option<u64>) {
         match self.status {
-            Status::Paused(Paused::Mcp) => self.mcp_from = self.mcp_from.max(end),
+            Status::Paused(Paused::Mcp) => self.mcp_skipped.append(&mut self.mcp_timed_out),
             Status::Paused(Paused::Restored) => self.mcp_from = self.mcp_from.max(attached.unwrap_or(end).min(end)),
             _ => {}
         }
+        self.mcp_timed_out.clear();
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
@@ -425,9 +446,21 @@ impl Goal {
         self.lost = None;
     }
 
-    /// Whether an open MCP task whose start is recorded at `start` holds this goal's reminder.
-    pub fn holds_mcp(&self, start: u64) -> bool {
-        start >= self.mcp_from
+    /// Whether the open MCP task `id`, whose start is recorded at `start`, holds this goal's
+    /// reminder.
+    pub fn holds_mcp(&self, id: &str, start: u64) -> bool {
+        start >= self.mcp_from && !self.mcp_skipped.contains(id)
+    }
+
+    /// This goal replaces `old` (edited, or set again): for the same session, the MCP tasks the
+    /// old one no longer waited for are not waited for again, so a stuck task skipped once does
+    /// not hold every new wording of the goal.
+    pub fn replacing(mut self, old: &Goal) -> Self {
+        if old.session.eq_ignore_ascii_case(&self.session) {
+            self.mcp_from = self.mcp_from.max(old.mcp_from);
+            self.mcp_skipped.extend(old.mcp_skipped.iter().cloned());
+        }
+        self
     }
 
     pub fn observed_reply_end(&self, generation: u64, prompt: u64) -> Option<u64> {
@@ -526,7 +559,7 @@ impl Goal {
             return Step::Wait;
         }
         self.hold = None;
-        let mcp: BTreeSet<&str> = f.mcp.iter().filter(|(_, at)| self.holds_mcp(*at)).map(|(id, _)| *id).collect();
+        let mcp: BTreeSet<&str> = f.mcp.iter().filter(|(id, at)| self.holds_mcp(id, *at)).map(|(id, _)| *id).collect();
         if mcp.is_empty() {
             self.mcp_wait = None;
         } else if let Some((previous, since)) = &mut self.mcp_wait
@@ -607,8 +640,10 @@ impl Goal {
             return Step::Wait;
         }
         if !mcp.is_empty() {
-            let (_, since) = self.mcp_wait.get_or_insert_with(|| (mcp.into_iter().map(str::to_owned).collect(), now));
+            let (open, since) =
+                self.mcp_wait.get_or_insert_with(|| (mcp.into_iter().map(str::to_owned).collect(), now));
             if now.saturating_duration_since(*since) >= BACKGROUND_WAIT {
+                self.mcp_timed_out = open.clone();
                 self.status = Status::Paused(Paused::Mcp);
             } else {
                 self.hold = Some(WAIT_MCP);
@@ -722,6 +757,10 @@ mod tests {
             "Goal Status : Met",
             "GOAL  STATUS:MET",
             "Done.\n\nGOAL STATUS: MET\n\n\n",
+            // A fence closes on its own line; a blank line ends a quotation.
+            "```\n```text\ncode\n```\n\nGOAL STATUS: MET",
+            "```rust\nfn f() {}\n```\nGOAL STATUS: MET",
+            "> I was told to end with the status.\n\nGOAL STATUS: MET",
             // A change of mind: the last line is the answer.
             "GOAL STATUS: BLOCKED - no key\n\nFound it in the vault.\n\nGOAL STATUS: MET",
             // Restatements, recaps and checklists before it are never read.
@@ -816,6 +855,12 @@ mod tests {
             "```\nGOAL STATUS: MET",
             "~~~text\nGOAL STATUS: BLOCKED - no key\n~~~",
             "GOAL STATUS: MET\n\n```\ncargo test\n```",
+            // A line of the block that begins like a fence does not close it.
+            "```\n```text\nGOAL STATUS: MET",
+            "~~~~\n~~~\nGOAL STATUS: MET",
+            // A text line right after a quotation continues it (lazy continuation).
+            "> Last time I said:\nGOAL STATUS: MET",
+            "> one\n> two\nGOAL STATUS: BLOCKED - quoted",
             // The status line followed by anything.
             "GOAL STATUS: MET\nOne more thing: the docs are not updated.",
             "GOAL STATUS: MET\n\nLet me know if you want more.",
@@ -1119,7 +1164,7 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Send);
         // The attach point is never past the transcript's end.
         let g = Goal::new("Make the tile cache tests pass", S, 100, 500).unwrap();
-        assert!(g.holds_mcp(100) && !g.holds_mcp(99));
+        assert!(g.holds_mcp("k", 100) && !g.holds_mcp("k", 99));
         // Resume after the user's own pause: a task the user's turn just started still holds it.
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
@@ -1133,13 +1178,34 @@ mod tests {
             let mut g = goal();
             g.status = status;
             g.resume(160, Some(150));
-            assert!(g.holds_mcp(120), "{:?}", g.status);
+            assert!(g.holds_mcp("k", 120), "{:?}", g.status);
         }
-        // Resume from an MCP pause skips the tasks still open then.
-        let mut g = goal();
-        g.status = Status::Paused(Paused::Mcp);
+        // Resume from an MCP pause skips the tasks it timed out on, and only those: one the user
+        // started while it was paused, or one started later, still holds it.
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.mcp = &[("stuck", 120)];
+        g.step(&f, now);
+        g.step(&f, now + BACKGROUND_WAIT);
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        f.mcp = &[("stuck", 120), ("started-while-paused", 155)];
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Wait, "paused: nothing is timed");
         g.resume(160, Some(60));
-        assert!(!g.holds_mcp(120) && g.holds_mcp(160));
+        assert!(!g.holds_mcp("stuck", 120) && g.holds_mcp("started-while-paused", 155));
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        f.mcp = &[("stuck", 120)];
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+        // An edit of the goal (a new one for the same session) keeps what was skipped, and the
+        // MCP point; one for another session does not.
+        let edited = Goal::new("Make the tile cache tests pass, then ship", S, 170, 0).unwrap().replacing(&g);
+        assert!(!edited.holds_mcp("stuck", 120) && edited.holds_mcp("new", 120));
+        let mut restored = Goal::restored("x", S).unwrap();
+        restored.resume(300, Some(250));
+        let edited = Goal::new("y", S, 400, 0).unwrap().replacing(&restored);
+        assert!(!edited.holds_mcp("old", 249) && edited.holds_mcp("new", 250));
+        let other = Goal::new("y", T, 400, 0).unwrap().replacing(&g);
+        assert!(other.holds_mcp("stuck", 120));
         // A goal read back after a restart: one Resume, and tasks since the process attached hold.
         let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
         g.resume(500, Some(450));
@@ -1151,7 +1217,7 @@ mod tests {
         assert_eq!(g.hold, Some(WAIT_MCP));
         let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
         g.resume(500, None);
-        assert!(!g.holds_mcp(470) && g.holds_mcp(500), "attach point unknown: the end");
+        assert!(!g.holds_mcp("k", 470) && g.holds_mcp("k", 500), "attach point unknown: the end");
         // A handover's new session: every task in it is the goal's.
         let mut carried = goal().carried(T).unwrap();
         let mut f = facts();

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use claude_switch_core::goal::{self, Goal, Paused, Status};
-use claude_switch_core::transcript::{ChatPhase, Item, ItemId, ItemKind};
+use claude_switch_core::transcript::{ChatPhase, Item, ItemId, ItemKind, NoticeKind};
 
 use super::*;
 use crate::view::chat::question::screens::recorded::{FORM_FOUR_SCREEN, PERM_READ_OUTSIDE, PLAIN_IDLE, WORKING_TOOL};
@@ -896,7 +896,7 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
 }
 
 #[test]
-fn resuming_an_mcp_pause_bypasses_the_open_ids_in_both_send_gates_but_not_new_jobs() {
+fn resuming_an_mcp_pause_bypasses_the_timed_out_ids_in_both_send_gates_but_not_new_jobs() {
     let mut f = live();
     set(&mut f);
     let model = &mut f.tab().pane.as_mut().unwrap().model;
@@ -904,9 +904,9 @@ fn resuming_an_mcp_pause_bypasses_the_open_ids_in_both_send_gates_but_not_new_jo
     tick(&mut f, SECOND);
     tick(&mut f, goal::BACKGROUND_WAIT);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
-    f.tab().pane.as_mut().unwrap().model.mcp_tasks.push(mcp_task(9, "k-open-on-resume"));
-    // The transcript has gone on past both tasks' calls by the time the user resumes.
-    answer(&mut f, 50, "Both tasks are still running.");
+    // The transcript has gone on past the task's call by the time the user resumes. Resume skips
+    // the task the goal timed out on (only that one: see the test after this one).
+    answer(&mut f, 50, "The task is still running.");
     let id = f.tab().id;
     f.app.toggle_goal(id);
     reminded(&mut f);
@@ -1077,7 +1077,7 @@ fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder()
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(120, "k-running-turn")];
     record(&mut f, 130, ItemKind::Assistant { markdown: "Benchmarks started; reading the logs.".into() });
     set(&mut f);
-    assert!(!goal(&mut f).holds_mcp(99) && goal(&mut f).holds_mcp(100), "from the running turn's start");
+    assert!(!goal(&mut f).holds_mcp("k", 99) && goal(&mut f).holds_mcp("k", 100), "from the running turn's start");
     answer(&mut f, 150, "Started the benchmarks.");
     idle(&mut f);
     tick(&mut f, SECOND);
@@ -1124,4 +1124,123 @@ fn with_a_subagents_conversation_open_and_no_session_file_a_goal_is_not_set_from
     f.tab().pane.as_mut().unwrap().model.agent = Some("agent-1".into());
     set(&mut f);
     assert!(f.tab().goal.is_none(), "its offsets are another file's");
+}
+
+fn tool(f: &mut Live, offset: u64) {
+    use claude_switch_core::transcript::ToolState;
+    let kind = ItemKind::Tool {
+        id: format!("toolu_{offset}"),
+        name: "Bash".into(),
+        summary: "git commit".into(),
+        file_path: None,
+        state: ToolState::Ok,
+        duration_ms: None,
+        pictures: Vec::new(),
+        subagent: None,
+        card: None,
+        denial: None,
+    };
+    record(f, offset, kind);
+}
+
+#[test]
+fn a_goal_set_edited_or_resumed_during_a_turn_is_not_met_by_that_turns_status_line() {
+    // Edited mid-turn: the turn was asked the old wording; its MET is not the new goal's.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    f.show(WORKING_TOOL);
+    record(&mut f, 120, ItemKind::Assistant { markdown: "Working on test A.".into() });
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Fix test A, then B");
+    answer(&mut f, 150, "Test A passes.\n\nGOAL STATUS: MET");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active, "not met: one more reminder instead");
+    assert_eq!(f.app.marks.goal(OLD), Some("Fix test A, then B"));
+    assert_eq!(f.writes().len(), 1, "the new wording's reminder is typed");
+    // Set while the user's own turn runs.
+    let mut f = live();
+    prompt(&mut f, 100, "Fix test A");
+    f.show(WORKING_TOOL);
+    record(&mut f, 120, ItemKind::Assistant { markdown: "Looking at test A.".into() });
+    set(&mut f);
+    answer(&mut f, 150, "GOAL STATUS: BLOCKED - need the fixture password");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+    // Resumed while the user's own turn runs.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "One test left.");
+    prompt(&mut f, 200, "Try the other fixture");
+    f.show(WORKING_TOOL);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    record(&mut f, 220, ItemKind::Assistant { markdown: "Trying it.".into() });
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    answer(&mut f, 250, "It works.\n\nGOAL STATUS: MET");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+#[test]
+fn a_status_line_before_a_tool_call_or_a_thinking_only_end_is_not_the_turns_word() {
+    for thought in [false, true] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        prompt(&mut f, 100, &goal::nudge(GOAL));
+        f.show(WORKING_TOOL);
+        record(&mut f, 120, ItemKind::Assistant { markdown: "All green.\n\nGOAL STATUS: MET".into() });
+        tool(&mut f, 130);
+        if thought {
+            let kind = NoticeKind::Thought;
+            record(&mut f, 160, ItemKind::Notice { kind, text: "The hook failed.".into() });
+        }
+        // The commit hook failed; the turn ends with thinking alone.
+        f.tab().pane.as_mut().unwrap().model.chat.latest = Some((160, ChatPhase::EndTurn));
+        idle(&mut f);
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(goal(&mut f).status, Status::Active, "thought: {thought}");
+        assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    }
+    // A thinking-only end right after the text, with no tool call between: not the end either.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL STATUS: MET".into() });
+    f.tab().pane.as_mut().unwrap().model.chat.latest = Some((140, ChatPhase::EndTurn));
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+}
+
+#[test]
+fn an_mcp_task_skipped_once_stays_skipped_when_the_goal_is_edited_but_new_ones_hold() {
+    let mut f = live();
+    set(&mut f);
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-stuck")];
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::BACKGROUND_WAIT);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
+    // Started by the user while the goal was paused: Resume does not skip it.
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks.push(mcp_task(9, "k-started-while-paused"));
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks[1].status = McpStatus::Reported;
+    // Edited: the stuck task stays skipped.
+    let now = f.now;
+    f.app.set_goal(now, id, "Make the tile cache tests pass, then ship");
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes().len(), 1, "the edited goal's reminder goes");
 }

@@ -1096,11 +1096,13 @@ that is not known yet, from the start of a turn still running, else the transcri
 task started by the turn running when the goal is set or edited, or by an earlier turn of this
 process, holds it, while one a process that is gone started (before a `/resume`) never does,
 however long it stays open without a notification. In a handover's new session the point is 0.
-It moves forward only on Resume from the MCP pause below (past the tasks still open then) and
-on Resume of a goal read back after a restart (to where the current process attached, else the
-transcript's end). Any other Resume leaves it: a task the user's own turn started just before
-Resume still holds the reminder, and the submission gate still withdraws a reminder staged
-while it runs. A wake from WAITING moves where answers are read from, not this point. The
+It moves forward only on Resume of a goal read back after a restart (to where the current
+process attached, else the transcript's end). Resume from the MCP pause below skips exactly the
+task IDs the goal timed out on, so a task the user started while the goal was paused still holds
+it. Any other Resume skips nothing: a task the user's own turn started just before Resume still
+holds the reminder, and the submission gate still withdraws a reminder staged while it runs.
+Editing the goal (or setting another for the same session) keeps the larger MCP point and the
+skipped IDs, so a stuck task skipped once does not hold every new wording of the goal. A wake from WAITING moves where answers are read from, not this point. The
 offsets are the main session's file only: with a subagent's conversation open, a goal is set or
 resumed only when that file can be measured (the model then holds the agent's records). A
 handover in place carries the goal only once the tab has followed the new session, and following
@@ -1136,13 +1138,21 @@ for a missing turn end.
 
 - **A status line** as the very last non-empty line of the last text Claude wrote in the turn
   that ended (not what it wrote before more work: a status line in the middle of a turn that went
-  on says nothing). Only text written since the goal was set or resumed counts, so Resume, "Take
-  goal up again" or a new goal is not undone by the turn before. Four rounds of reading GOAL
+  on says nothing). That text must be the turn's final record: a tool call, another answer or
+  any later record of the turn after it (a reply of thinking alone leaves no text, or only a
+  thought) means the turn has no status, so "All green. GOAL STATUS: MET", then a commit whose
+  hook fails, then a thinking-only end is not MET. And only a turn that started at or past where
+  the goal was set, edited or resumed speaks for it: a goal changed while a turn ran is not met
+  by that turn's last words, which answered what was asked before (its prompt may be an older
+  reminder). Such a turn's end gets one more reminder instead. After a handover the first turn
+  already knows the status line and counts. Four rounds of reading GOAL
   MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
   lists, negations, conditionals), so the protocol itself is now strict and the reader small:
 
   - Only the last non-empty line is read, and only if it is outside a code block (fenced, or
-    indented by four spaces or a tab) and not a block quote. No other line of the reply is ever
+    indented by four spaces or a tab) and not a block quote. A fence closes only on a line of
+    nothing but its own character, at least as many (a "```text" line inside it is its text),
+    and a text line right after a `>` line continues the quotation until a blank line. No other line of the reply is ever
     read: instructions repeated back, recaps ("Last time I wrote: GOAL STATUS: MET"),
     checklists, headings and negations anywhere else cannot trigger anything, and a status line
     followed by any other line says nothing.

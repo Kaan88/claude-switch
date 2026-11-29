@@ -15,8 +15,12 @@
   tasks started since Claude Code attached to the session (including by the turn running when
   the goal was set, or by a turn of your own before Resume) hold reminders until they report;
   older ones, such as a task from before a `/resume` that never reported, do not. Ten minutes
-  with no change in the open tasks pauses the goal, and Resume from that pause (or from a goal
-  read back after a restart) skips the tasks still open then. A still-running subagent also
+  with no change in the open tasks pauses the goal; Resume from that pause skips the tasks it
+  timed out on (a task started while it was paused still holds it), and editing the goal keeps
+  them skipped. Resume of a goal read back after a restart waits only for tasks started since
+  Claude Code attached to the session. A status line counts only from a turn that started after
+  the goal was set, edited or resumed, and only as the turn's final text (not one written before
+  a tool call or a reply of thinking alone). A still-running subagent also
   pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
   minutes, then the reminder goes when the normal send gate allows it.
   The goal never interrupts a question, permission card, draft or handover, follows the session

@@ -106,6 +106,13 @@ pub struct Pane {
     _demo: Option<crate::demo::Transcript>,
 }
 
+/// A transcript's length, measured the one way the goal and the gate both use: `None` for
+/// anything that is not a plain file (a link, a folder, a file that is gone).
+fn file_len(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then_some(meta.len())
+}
+
 impl Pane {
     /// What a branch at the message `item` copies: the transcript the reader reads (its file and
     /// the session id it verified) and where to cut it (`Model::branch_cut`). Why not, otherwise.
@@ -131,8 +138,7 @@ impl Pane {
             // No file yet: everything the CLI writes to it later is newer than this input.
             return Some(0);
         }
-        let meta = std::fs::symlink_metadata(self.verified_path.as_ref()?).ok()?;
-        meta.is_file().then_some(meta.len())
+        file_len(self.verified_path.as_ref()?)
     }
 
     pub(crate) fn note_terminal_input(&mut self) {
@@ -195,13 +201,15 @@ impl Pane {
         // for, nor a new chat whose transcript was never written.
         let verified = self.verified_path.is_some() && !self.chat.identity_unverified;
         let previous = self.pinned_id().filter(|_| verified).map(str::to_owned);
-        let end = match source.probe(id) {
-            model::Probe::Found(path) => std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()),
+        let (end, attached) = match source.probe(id) {
+            model::Probe::Found(path) => {
+                (std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()), file_len(&path))
+            }
             // A session the CLI has yet to write (`/clear`, compaction) continues this one; an
             // existing transcript (`/resume`) is another conversation and is not linked.
             model::Probe::Missing => {
                 self.continued = previous.map(|old| (id.to_owned(), old));
-                0
+                (0, Some(0))
             }
             model::Probe::Rejected => return false,
         };
@@ -209,7 +217,7 @@ impl Pane {
         self.model = model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, move || wake());
         self.transcript_source = source;
         self.verified_path = None;
-        self.attached_at = (end != u64::MAX).then_some(end);
+        self.attached_at = attached;
         self.chat.followed(&self.model.chat, end);
         true
     }
@@ -263,7 +271,7 @@ impl Pane {
         if self.attached_at.is_none() {
             // The first sight of this session in this process (a `follow` sets it itself).
             self.attached_at = match &path {
-                Some(path) => std::fs::symlink_metadata(path).ok().map(|meta| meta.len()),
+                Some(path) => file_len(path),
                 None => awaiting.then_some(0),
             };
         }
@@ -843,6 +851,16 @@ fn session_launch(launch: &Launch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_attach_point_measures_only_a_plain_file() {
+        let root = crate::testing::Scratch::created("file-len");
+        let file = root.join("session.jsonl");
+        std::fs::write(&file, b"{}\n{}\n").unwrap();
+        assert_eq!(file_len(&file), Some(6));
+        assert_eq!(file_len(&root), None, "a folder has no transcript length");
+        assert_eq!(file_len(&root.join("gone.jsonl")), None);
+    }
 
     #[test]
     fn the_width_default_is_inclusive_and_explicit_choices_win() {
