@@ -19,8 +19,8 @@ mod active;
 mod background;
 mod chat;
 pub use background::{
-    BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, McpStatus, McpTask, ResultDetails,
-    ShellStatus,
+    BackgroundCarry, BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, McpStatus, McpTask,
+    ResultDetails, ShellStatus,
 };
 mod decode;
 mod denial;

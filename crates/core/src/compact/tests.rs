@@ -268,6 +268,29 @@ fn extracts_wrapped_fields_but_never_mistakes_reasoning_or_placeholders_for_a_su
 }
 
 #[test]
+fn a_trailing_partial_object_never_replaces_a_more_complete_answer() {
+    let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","open":"Docs","not_verified":"Clippy"}"#;
+    let answer = format!(r#"{full} Note: the config {{"instructions": "use tabs"}} was left unchanged."#);
+    let parsed = fields(&answer).unwrap();
+    assert_eq!(parsed[0], "Ship 0.1.9");
+    assert_eq!(parsed[4], "Use spaces", "the trailing quote must not win");
+    assert!(parsed.iter().all(|field| field != "unknown"));
+    // A wrapped answer counts its inner keys; a later object with as many keys wins the tie.
+    let wrapped = format!(r#"{{"result":{full}}} and {{"goal":"x","stands":"y"}}"#);
+    assert_eq!(fields(&wrapped).unwrap()[0], "Ship 0.1.9");
+    let tie = r#"{"goal":"example","stands":"example"} then {"goal":"real","stands":"real"}"#;
+    assert_eq!(fields(tie).unwrap()[0], "real");
+
+    // Inside a part: the part's trailing quote neither sparsifies nor fails the handover.
+    let t = TempDir::new("compact-trailing-partial");
+    let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let text = data.make("", PART_CHARS, |_| Ok(answer.clone())).unwrap();
+    assert!(text.contains("> Ship 0.1.9") && text.contains("> Use spaces"));
+    assert!(!text.contains("use tabs") && !text.contains("Summary is sparse"));
+}
+
+#[test]
 fn every_part_and_merge_retries_unreadable_text_but_aborts_on_an_empty_step_or_call_failure() {
     let t = TempDir::new("compact-step-failures");
     let (s, _) = fixture(

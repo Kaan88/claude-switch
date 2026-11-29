@@ -1,6 +1,6 @@
 //! Detect work the main session still expects to hear from. Starts can predate the chat tail,
 //! so stream the main transcript without retaining conversation rows or opening output files.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,31 +14,52 @@ pub enum BackgroundWork {
     Agent,
     Shell,
     Mcp,
+    Workflow,
+    /// Another tool's task Claude Code launched asynchronously (a remote agent, for one).
+    Task,
 }
 
+#[derive(Clone)]
 enum Call {
     Agent { background: bool },
     Shell,
     Mcp,
+    Workflow,
+    Other,
     Send(String),
     Observe { task: String, stop: bool },
 }
 
-#[derive(Default)]
+/// One run of an agent: its id (if known) and when the result that started it was recorded.
+#[derive(Clone)]
+struct Run {
+    id: String,
+    at: Option<i64>,
+}
+
+#[derive(Clone, Default)]
 struct Work {
     calls: HashMap<String, Call>,
-    /// Agent id (if known) by the call that began its current run. A resume gets its own call id.
-    agents: HashMap<String, String>,
-    known_agents: std::collections::HashSet<String>,
-    shells: std::collections::HashSet<String>,
-    mcp: std::collections::HashSet<String>,
+    /// The current run of an agent by the call that began it. A resume gets its own call id.
+    agents: HashMap<String, Run>,
+    known_agents: HashSet<String>,
+    shells: HashSet<String>,
+    mcp: HashSet<String>,
+    /// Workflows and other asynchronous tasks: kind and launching call by task id.
+    tasks: HashMap<String, (BackgroundWork, String)>,
 }
+
+/// Work still open when a session was left in the same process (`/clear`, `/resume`, an
+/// in-place handover): it keeps running and reports into the session that follows.
+#[derive(Clone, Default)]
+pub struct BackgroundCarry(Work);
 
 pub struct BackgroundWatch {
     path: PathBuf,
     floor: u64,
     tail: tail::Tail,
     work: Work,
+    carried: Work,
     unreadable: bool,
 }
 
@@ -50,13 +71,25 @@ pub enum BackgroundProgress {
 
 impl BackgroundWatch {
     pub fn new(path: &Path, floor: u64) -> io::Result<Self> {
+        Self::carrying(path, floor, BackgroundCarry::default())
+    }
+
+    /// A watch that starts with the open work of the session this one followed.
+    pub fn carrying(path: &Path, floor: u64, carry: BackgroundCarry) -> io::Result<Self> {
         Ok(Self {
             path: path.into(),
             floor,
             tail: tail::Tail::from_offset(path, floor)?,
-            work: Work::default(),
+            work: carry.0.clone(),
+            carried: carry.0,
             unreadable: false,
         })
+    }
+
+    /// The work still open after the last poll, for the session that follows this one. Calls
+    /// without a result are not carried: their results would be in this transcript.
+    pub fn carry(&self) -> BackgroundCarry {
+        BackgroundCarry(Work { calls: HashMap::new(), ..self.work.clone() })
     }
 
     pub fn matches(&self, path: &Path, floor: u64) -> bool {
@@ -71,7 +104,7 @@ impl BackgroundWatch {
         if self.tail.replaced()? {
             // The old offsets no longer identify the same records. Rebuild conservatively.
             self.tail = tail::Tail::from_offset(&self.path, 0)?;
-            self.work = Work::default();
+            self.work = self.carried.clone();
             self.unreadable = false;
         }
         let complete = self.tail.append_until(&yield_now, |_, line| {
@@ -112,7 +145,12 @@ impl Work {
             if !agent_waiting(record["summary"].as_str())
                 && record["status"].as_str().and_then(|s| status(s, None)).is_some()
             {
-                self.ended(record["task_id"].as_str().or(record["taskId"].as_str()), None);
+                let task = record["task_id"].as_str().or(record["taskId"].as_str());
+                match record["tool_use_id"].as_str().or(record["toolUseId"].as_str()) {
+                    Some(tool) => self.ended(task, Some(tool)),
+                    // Without the call, only a run that began before this report can be its subject.
+                    None => self.ended_before(task, time(record)),
+                }
             }
             return;
         }
@@ -140,8 +178,9 @@ impl Work {
                         };
                         Call::Observe { task: task.into(), stop: matches!(name, "TaskStop" | "KillShell") }
                     }
+                    "Workflow" => Call::Workflow,
                     _ if name.starts_with("mcp__") => Call::Mcp,
-                    _ => continue,
+                    _ => Call::Other,
                 };
                 self.calls.insert(tool.into(), call);
             }
@@ -153,21 +192,43 @@ impl Work {
                 let Some(tool) = result["tool_use_id"].as_str() else { continue };
                 let Some(call) = self.calls.remove(tool) else { continue };
                 if result["is_error"] != true {
-                    self.result(tool, call, &result["content"], structured);
+                    self.result(tool, call, &result["content"], structured, time(record));
                 }
             }
         }
     }
 
-    fn result(&mut self, tool: &str, call: Call, content: &Value, structured: &Value) {
+    fn result(&mut self, tool: &str, call: Call, content: &Value, structured: &Value, at: Option<i64>) {
         match call {
             Call::Agent { background }
                 if structured["status"] == "async_launched"
                     || structured["isAsync"] == true
-                    || background && structured.is_null() =>
+                    || structured.is_null()
+                        && (background
+                            || chat::result_text(content)
+                                .any(|text| text.trim_start().starts_with("Async agent launched"))) =>
             {
-                let id = structured["agentId"].as_str().filter(|id| valid_id(id));
-                self.start_agent(tool, id.unwrap_or_default());
+                let id = structured["agentId"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .or_else(|| chat::result_text(content).find_map(launched_agent_id));
+                self.start_agent(tool, id.unwrap_or_default(), at);
+            }
+            Call::Workflow => {
+                let task = launched_task(structured).or_else(|| {
+                    chat::result_text(content).find_map(|text| {
+                        let rest = text.trim_start().strip_prefix("Workflow launched in background. Task ID: ")?;
+                        Some(rest.lines().next()?.trim()).filter(|id| valid_id(id))
+                    })
+                });
+                if let Some(task) = task {
+                    self.tasks.insert(task.into(), (BackgroundWork::Workflow, tool.into()));
+                }
+            }
+            Call::Other => {
+                if let Some(task) = launched_task(structured) {
+                    self.tasks.insert(task.into(), (BackgroundWork::Task, tool.into()));
+                }
             }
             Call::Send(target) => {
                 let parsed;
@@ -182,9 +243,9 @@ impl Work {
                     if let Some(id) =
                         data["resumedAgentId"].as_str().or(data["revivedAgentId"].as_str()).filter(|id| valid_id(id))
                     {
-                        self.start_agent(tool, id);
-                    } else if self.known_agents.contains(&target) && !self.agents.values().any(|id| id == &target) {
-                        self.start_agent(tool, &target);
+                        self.start_agent(tool, id, at);
+                    } else if self.known_agents.contains(&target) && !self.agents.values().any(|run| run.id == target) {
+                        self.start_agent(tool, &target, at);
                     }
                 }
             }
@@ -214,36 +275,73 @@ impl Work {
         }
     }
 
-    fn start_agent(&mut self, tool: &str, id: &str) {
+    fn start_agent(&mut self, tool: &str, id: &str, at: Option<i64>) {
         if !id.is_empty() {
             self.known_agents.insert(id.into());
-            self.agents.retain(|_, old| old != id);
+            self.agents.retain(|_, old| old.id != id);
         }
-        self.agents.insert(tool.into(), id.into());
+        self.agents.insert(tool.into(), Run { id: id.into(), at });
     }
 
     fn ended(&mut self, task: Option<&str>, tool: Option<&str>) {
         if let Some(id) = task {
             self.shells.remove(id);
             self.mcp.remove(id);
-            self.agents.retain(|call, task| task != id || tool.is_some_and(|named| call != named));
+            self.agents.retain(|call, run| run.id != id || tool.is_some_and(|named| call != named));
         }
+        self.tasks.retain(|id, (_, call)| Some(id.as_str()) != task && Some(call.as_str()) != tool);
         if let Some(tool) = tool {
             self.agents.remove(tool);
         }
     }
 
+    /// A report naming only the task: a run that began after it (a SendMessage revival) stays
+    /// open. Without both times the report closes the run.
+    fn ended_before(&mut self, task: Option<&str>, at: Option<i64>) {
+        let Some(id) = task else { return };
+        self.shells.remove(id);
+        self.mcp.remove(id);
+        self.tasks.remove(id);
+        self.agents.retain(|_, run| run.id != id || run.at.zip(at).is_some_and(|(began, report)| began > report));
+    }
+
     fn open(&self) -> Option<BackgroundWork> {
+        let task = |kind| self.tasks.values().any(|(open, _)| *open == kind);
         if !self.mcp.is_empty() {
             Some(BackgroundWork::Mcp)
+        } else if task(BackgroundWork::Workflow) {
+            Some(BackgroundWork::Workflow)
         } else if !self.agents.is_empty() {
             Some(BackgroundWork::Agent)
+        } else if task(BackgroundWork::Task) {
+            Some(BackgroundWork::Task)
         } else if !self.shells.is_empty() {
             Some(BackgroundWork::Shell)
         } else {
             None
         }
     }
+}
+
+fn time(record: &Value) -> Option<i64> {
+    record["timestamp"].as_str().and_then(chat::clock_ms)
+}
+
+/// Claude Code's asynchronous launch result (`status: async_launched` with the task id).
+fn launched_task(structured: &Value) -> Option<&str> {
+    (structured["status"] == "async_launched")
+        .then(|| structured["taskId"].as_str().or(structured["task_id"].as_str()))
+        .flatten()
+        .filter(|id| valid_id(id))
+}
+
+/// The `agentId: <id>` line of an "Async agent launched" result.
+fn launched_agent_id(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("agentId: ")?;
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))).unwrap_or(rest.len());
+        Some(&rest[..end]).filter(|id| valid_id(id))
+    })
 }
 
 #[cfg(test)]
@@ -469,6 +567,197 @@ mod tests {
         );
         writeln!(file, "{}", notify("new-id", "completed")).unwrap();
         assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+    }
+
+    fn at(mut record: Value, time: &str) -> Value {
+        record["timestamp"] = json!(time);
+        record
+    }
+
+    fn system(task: &str, tool: Option<&str>, time: &str) -> Value {
+        let mut record = json!({"type":"system","subtype":"task_notification","task_id":task,"status":"completed",
+            "summary":"Agent \"fixture\" finished","timestamp":time});
+        if let Some(tool) = tool {
+            record["tool_use_id"] = json!(tool);
+        }
+        record
+    }
+
+    #[test]
+    fn a_report_without_a_call_closes_only_runs_that_began_before_it() {
+        let dir = TempDir::new("background-system-report");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |v: Value| writeln!(file, "{v}").unwrap();
+        let mut watch = BackgroundWatch::new(&path, 0).unwrap();
+        let running = BackgroundProgress::Ready(Some(BackgroundWork::Agent));
+        append(call("agent", "Agent", json!({})));
+        append(at(
+            result("agent", json!("Async agent launched"), json!({"status":"async_launched","agentId":"agent-id"})),
+            "2026-11-28T10:00:00.000Z",
+        ));
+        append(call("send", "SendMessage", json!({"to":"agent-id"})));
+        append(at(
+            result("send", json!("sent"), json!({"success":true,"resumedAgentId":"agent-id"})),
+            "2026-11-28T10:05:00.000Z",
+        ));
+        // Written after the revival, but about the first run (its time is earlier).
+        append(system("agent-id", None, "2026-11-28T10:04:59.000Z"));
+        assert_eq!(watch.poll(|| false).unwrap(), running, "the revived run is still open");
+        append(system("agent-id", None, "2026-11-28T10:09:00.000Z"));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+
+        // A report naming its call closes exactly that run, whatever its time.
+        append(call("again", "SendMessage", json!({"to":"agent-id"})));
+        append(at(
+            result("again", json!("sent"), json!({"success":true,"resumedAgentId":"agent-id"})),
+            "2026-11-28T11:00:00.000Z",
+        ));
+        append(system("agent-id", Some("send"), "2026-11-28T12:00:00.000Z"));
+        assert_eq!(watch.poll(|| false).unwrap(), running, "a report of the earlier call");
+        append(system("agent-id", Some("again"), "2026-11-28T10:00:00.000Z"));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+
+        // Records without times keep closing the run, as before.
+        append(call("untimed", "Agent", json!({})));
+        append(result("untimed", json!("Async agent launched"), json!({"status":"async_launched","agentId":"other"})));
+        assert_eq!(watch.poll(|| false).unwrap(), running);
+        append(json!({"type":"system","subtype":"task_notification","task_id":"other","status":"failed"}));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+    }
+
+    #[test]
+    fn an_agent_launch_without_a_structured_result_is_named_by_its_text() {
+        let dir = TempDir::new("background-agent-text");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |v: Value| writeln!(file, "{v}").unwrap();
+        let mut watch = BackgroundWatch::new(&path, 0).unwrap();
+        let text = "Async agent launched successfully. (This tool result is internal metadata.)\n\
+                    agentId: a6d59cb537d111745 (internal ID - do not mention to user. Use SendMessage with to: 'a6d59cb537d111745')";
+        // Neither marked to run in the background nor with a structured result: the text says so.
+        append(call("agent", "Agent", json!({})));
+        append(result("agent", json!([{"type":"text","text":text}]), Value::Null));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
+        append(
+            json!({"type":"system","subtype":"task_notification","task_id":"a6d59cb537d111745","status":"completed"}),
+        );
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None), "closed by its agent id alone");
+        assert_eq!(launched_agent_id("agentId: bad id"), Some("bad"));
+        assert_eq!(launched_agent_id("no agent here"), None);
+        // An ordinary foreground answer is not a launch.
+        append(call("fg", "Agent", json!({})));
+        append(result("fg", json!("The answer is 4."), Value::Null));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+    }
+
+    #[test]
+    fn workflows_and_other_async_tasks_hold_until_their_notification() {
+        let dir = TempDir::new("background-workflow");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |v: Value| writeln!(file, "{v}").unwrap();
+        let mut watch = BackgroundWatch::new(&path, 0).unwrap();
+        append(call("wf", "Workflow", json!({"script":"..."})));
+        append(result(
+            "wf",
+            json!("Workflow launched in background. Task ID: w1ongvg0h\nSummary: fixture"),
+            json!({"status":"async_launched","taskId":"w1ongvg0h","taskType":"local_workflow"}),
+        ));
+        append(call("wf-text", "Workflow", json!({})));
+        append(result("wf-text", json!("Workflow launched in background. Task ID: w2text\nSummary: x"), Value::Null));
+        append(call("remote", "RemoteAgent", json!({})));
+        append(result(
+            "remote",
+            json!("started"),
+            json!({"status":"async_launched","taskId":"r1","taskType":"remote_agent"}),
+        ));
+        append(call("read", "Read", json!({})));
+        append(result("read", json!("Workflow launched in background. Task ID: fake"), json!({"status":"done"})));
+        let workflow = BackgroundProgress::Ready(Some(BackgroundWork::Workflow));
+        assert_eq!(watch.poll(|| false).unwrap(), workflow);
+        append(notice("w1ongvg0h", Some("wf"), "completed", "Dynamic workflow \"fixture\" completed"));
+        assert_eq!(watch.poll(|| false).unwrap(), workflow, "the text-only launch is still running");
+        append(notice("w2text", None, "failed", ""));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Task)));
+        append(call("stop", "TaskStop", json!({"task_id":"r1"})));
+        append(result(
+            "stop",
+            json!("Successfully stopped task: r1"),
+            json!({"task_id":"r1","task_type":"remote_agent"}),
+        ));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+    }
+
+    #[test]
+    fn work_open_when_the_session_was_left_carries_into_the_one_that_follows() {
+        let dir = TempDir::new("background-carry");
+        let old = dir.0.join("old.jsonl");
+        let new = dir.0.join("new.jsonl");
+        let mut file = File::create(&old).unwrap();
+        for record in [
+            call("toolu_agent", "Agent", json!({"run_in_background":true})),
+            result(
+                "toolu_agent",
+                json!("Async agent launched"),
+                json!({"status":"async_launched","agentId":"a6d59cb537d111745"}),
+            ),
+            call("shell", "Bash", json!({})),
+            result("shell", json!(""), json!({"backgroundTaskId":"shell-id"})),
+            call("pending", "Agent", json!({"run_in_background":true})),
+        ] {
+            writeln!(file, "{record}").unwrap();
+        }
+        let mut before = BackgroundWatch::new(&old, 0).unwrap();
+        assert_eq!(before.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
+        let carry = before.carry();
+        assert!(carry.0.calls.is_empty(), "a call without its result is not carried");
+
+        // The new session starts with /clear; the agent and the shell report into it.
+        let mut file = File::create(&new).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"system","subtype":"local_command","content":"<command-name>/clear</command-name>"})
+        )
+        .unwrap();
+        let mut watch = BackgroundWatch::carrying(&new, 0, carry.clone()).unwrap();
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
+        assert_eq!(BackgroundWatch::new(&new, 0).unwrap().poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+        writeln!(file, "{}", notice("a6d59cb537d111745", Some("toolu_agent"), "completed", "Agent \"x\" finished"))
+            .unwrap();
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Shell)));
+        drop(file);
+        // A replaced transcript is rescanned from the carried work, not from nothing.
+        std::fs::write(&new, "").unwrap();
+        let mut file = File::create(&new).unwrap();
+        writeln!(file, "{}", json!({"type":"user","message":{"content":"replaced"}})).unwrap();
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
+        writeln!(file, "{}", notify("a6d59cb537d111745", "completed")).unwrap();
+        writeln!(file, "{}", notify("shell-id", "completed")).unwrap();
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+    }
+
+    #[test]
+    #[ignore = "read-only check; set CS_BACKGROUND_BEFORE and CS_BACKGROUND_AFTER to a session and the one its /clear started"]
+    fn carry_across_a_real_clear() {
+        let before = PathBuf::from(std::env::var_os("CS_BACKGROUND_BEFORE").unwrap());
+        let after = PathBuf::from(std::env::var_os("CS_BACKGROUND_AFTER").unwrap());
+        let mut old = BackgroundWatch::new(&before, 0).unwrap();
+        let open = old.poll(|| false).unwrap();
+        let mut watch = BackgroundWatch::carrying(&after, 0, old.carry()).unwrap();
+        let mut fresh = BackgroundWatch::new(&after, 0).unwrap();
+        eprintln!(
+            "before: {open:?}; after, carried: {:?}; after, alone: {:?}",
+            watch.poll(|| false),
+            fresh.poll(|| false)
+        );
+        let mut agents: Vec<_> = old.work.agents.values().map(|run| run.id.clone()).collect();
+        agents.sort();
+        eprintln!("agents open before /clear: {agents:?}");
+        let mut left: Vec<_> = watch.work.agents.values().map(|run| run.id.clone()).collect();
+        left.sort();
+        eprintln!("agents still open after: {left:?}");
     }
 
     #[test]

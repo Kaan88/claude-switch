@@ -14,7 +14,7 @@ use super::incoming::{field, result};
 use super::{AgentEnd, ItemId, ToolState, chat};
 
 mod watch;
-pub use watch::{BackgroundProgress, BackgroundWatch, BackgroundWork};
+pub use watch::{BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellStatus {

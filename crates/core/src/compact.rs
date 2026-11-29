@@ -451,33 +451,46 @@ fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
     }
     // Parse a complete object at a time rather than treating the first/last brace as a pair.
     // This also handles fences (with or without a language) and braces inside JSON strings.
-    let mut last = None;
+    // The candidate with the most of the seven keys wins, the later one on a tie: the answer can
+    // follow an illustrative object, and prose after the answer can quote a partial object (a
+    // config like {"instructions": ...}) that must not replace it.
+    let mut best: Option<(usize, [String; FIELDS])> = None;
     while let Some(at) = answer.find('{') {
         let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
         if let Some(Ok(object)) = json.next() {
-            let has_keys = |obj: &Value| KEYS.iter().any(|key| obj.get(*key).is_some());
-            let candidate = if has_keys(&object) {
+            let key_count = |obj: &Value| KEYS.iter().filter(|key| obj.get(**key).is_some()).count();
+            let candidate = if key_count(&object) > 0 {
                 Some(&object)
             } else {
                 object
                     .as_object()
                     .filter(|obj| obj.len() == 1)
                     .and_then(|obj| obj.values().next())
-                    .filter(|v| has_keys(v))
+                    .filter(|v| key_count(v) > 0)
             };
             if let Some(candidate) = candidate {
-                // The answer can follow an illustrative object. Even an all-unknown final
-                // object is the answer; it must not fall back to facts in an earlier example.
-                last = Some(KEYS.map(|key| {
-                    candidate[key].as_str().map(cut_field).filter(|s| usable(s)).unwrap_or_else(|| "unknown".into())
-                }));
+                let keys = key_count(candidate);
+                // Even an all-unknown object is the answer when it is at least as complete; it
+                // must not fall back to facts in an earlier, sparser example.
+                if best.as_ref().is_none_or(|(most, _)| keys >= *most) {
+                    best = Some((
+                        keys,
+                        KEYS.map(|key| {
+                            candidate[key]
+                                .as_str()
+                                .map(cut_field)
+                                .filter(|s| usable(s))
+                                .unwrap_or_else(|| "unknown".into())
+                        }),
+                    ));
+                }
             }
             answer = &answer[at + json.byte_offset()..];
         } else {
             answer = &answer[at + 1..];
         }
     }
-    last
+    best.map(|(_, fields)| fields)
 }
 
 fn usable(text: &str) -> bool {

@@ -41,7 +41,7 @@ pub struct InPlace {
     /// the user sent something since, and the handover no longer covers the session.
     pub basis: u64,
     /// An unattended summary is still in memory until the tab can take `/clear`.
-    pub(crate) pending_auto: Option<(crate::auto_handover::Stamp, String)>,
+    pub(crate) pending_auto: Option<PendingAuto>,
     pub stage: Stage,
     pub since: Instant,
     /// The handover dialog's "Delete the original session afterwards": once the first message
@@ -49,9 +49,24 @@ pub struct InPlace {
     pub delete_original: bool,
 }
 
+/// An automatic summary of `file` as it was at `stamp`, not yet saved.
+#[derive(Debug)]
+pub(crate) struct PendingAuto {
+    pub file: PathBuf,
+    pub stamp: crate::auto_handover::Stamp,
+    pub text: String,
+}
+
+impl PendingAuto {
+    /// The session's transcript is as the summary saw it.
+    pub(crate) fn current(&self) -> bool {
+        crate::auto_handover::stamp(&self.file) == Some(self.stamp)
+    }
+}
+
 impl InPlace {
     pub(crate) fn save_auto(&mut self, roots: &claude_switch_core::Roots) -> Result<(), String> {
-        let Some((_, text)) = self.pending_auto.take() else { return Ok(()) };
+        let Some(PendingAuto { text, .. }) = self.pending_auto.take() else { return Ok(()) };
         self.saved = claude_switch_core::compact::save(roots, &self.from_session, &text)
             .map_err(|e| format!("the handover could not be saved: {e}"))?;
         self.prompt = crate::compact_open::first_prompt(&text, &self.saved)?;
@@ -155,7 +170,10 @@ impl AppState {
                 let prompt = crate::compact_open::first_prompt(text, &file)?;
                 (file, prompt, None, text)
             }
-            Message::Automatic(stamp, text) => (PathBuf::new(), String::new(), Some((stamp, text.to_owned())), text),
+            Message::Automatic(stamp, text) => {
+                let pending = PendingAuto { file: session.file.clone(), stamp, text: text.to_owned() };
+                (PathBuf::new(), String::new(), Some(pending), text)
+            }
         };
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
@@ -189,10 +207,21 @@ impl AppState {
     }
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
-        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
         // An automatic handover that stopped here asks next time (compaction is still off).
         self.auto_ask_again(tab, &job.from_session);
-        self.warn("The handover did not continue here", failure_text(reason, &job.saved));
+        let mut reason = reason.to_owned();
+        // A summary still in memory was paid for: keep it while it still covers the session.
+        if let Some(pending) = &job.pending_auto {
+            if !pending.current() {
+                reason.push_str(", and the session changed after the summary was made, so it was not kept");
+            } else if let crate::source::Source::Real(roots) = &self.source
+                && let Err(why) = job.save_auto(roots)
+            {
+                reason = format!("{reason}, and {why}");
+            }
+        }
+        self.warn("The handover did not continue here", failure_text(&reason, &job.saved));
     }
 
     /// The first message was taken: link the new session as the old one's continuation.
@@ -263,7 +292,11 @@ mod tests {
             file_prompt: true,
             cwd: folder.to_path_buf(),
             basis: 0,
-            pending_auto: Some((crate::auto_handover::stamp(&snapshot).unwrap(), text.clone())),
+            pending_auto: Some(PendingAuto {
+                file: snapshot.clone(),
+                stamp: crate::auto_handover::stamp(&snapshot).unwrap(),
+                text: text.clone(),
+            }),
             stage: Stage::Clear,
             since: now,
             delete_original: false,

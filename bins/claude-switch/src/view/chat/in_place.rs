@@ -208,8 +208,12 @@ impl AppState {
                 }
                 Step::RetryAuto => {
                     if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
-                        self.auto_retry(id, &job.from_session);
-                        self.toast("Automatic handover will retry: the old session changed before /clear.".into(), now);
+                        if self.auto_retry_changed(id, &job.from_session) {
+                            self.toast(
+                                "Automatic handover will retry: the old session changed before /clear.".into(),
+                                now,
+                            );
+                        }
                         changed = true;
                     }
                 }
@@ -233,7 +237,8 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
         let Some(job) = &tab.in_place else { return Step::Wait };
         // Demo tabs run no program; their Chat view simulates the writes.
-        if !tab.term.running() && !demo {
+        let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
+        if !tab.term.running() && !simulated {
             return Step::Fail("the tab's program ended");
         }
         if now >= job.deadline() {
@@ -250,10 +255,12 @@ impl AppState {
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
                 }
-                let auto = job.pending_auto.as_ref().map(|(stamp, _)| *stamp);
-                if let Some(stamp) = auto
-                    && pane.verified_transcript().and_then(crate::auto_handover::stamp) != Some(stamp)
-                {
+                let auto = job.pending_auto.as_ref().map(|pending| pending.current());
+                if auto.is_some() && pane.verified_transcript().is_none() {
+                    // The identity is being rechecked: no /clear meanwhile, and no new summary.
+                    return Step::Wait;
+                }
+                if auto == Some(false) {
                     return Step::RetryAuto;
                 }
                 if pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
@@ -267,23 +274,19 @@ impl AppState {
                     // it; wait for it to go (the deadline says why if it stays).
                     return Step::Wait;
                 }
-                if let Some(stamp) = auto {
+                if auto.is_some() {
                     if !Self::in_place_clear_ready(tab, now) {
                         return Step::Wait;
                     }
                     let crate::source::Source::Real(roots) = &self.source else {
                         return Step::Fail("there is no handover folder");
                     };
-                    if let Err(why) = tab.in_place.as_mut().unwrap().save_auto(roots) {
+                    let job = tab.in_place.as_mut().unwrap();
+                    let file = job.pending_auto.as_ref().map(|pending| (pending.file.clone(), pending.stamp));
+                    if let Err(why) = job.save_auto(roots) {
                         return Step::SaveFailed(why);
                     }
-                    if tab
-                        .pane
-                        .as_ref()
-                        .and_then(|pane| pane.verified_transcript())
-                        .and_then(crate::auto_handover::stamp)
-                        != Some(stamp)
-                    {
+                    if file.is_some_and(|(file, stamp)| crate::auto_handover::stamp(&file) != Some(stamp)) {
                         return Step::Fail("the old session changed while saving the handover");
                     }
                 }
@@ -294,9 +297,9 @@ impl AppState {
                 {
                     job.stage = Stage::Follow;
                     job.since = now;
-                } else if auto.is_some() {
-                    return Step::Fail("the slash gate did not take /clear");
                 }
+                // A refusal (new output since the check, say) waits for the gate's own retry, as
+                // for a manual handover; the saved file is named if the deadline passes.
                 Step::Wait
             }
             Stage::Follow => {
@@ -868,7 +871,11 @@ mod tests {
         let mut job = job(Stage::Clear, now);
         job.from_session = OLD.into();
         job.saved = PathBuf::new();
-        job.pending_auto = Some((crate::auto_handover::stamp(&file).unwrap(), "A good summary.".into()));
+        job.pending_auto = Some(crate::handover_in_place::PendingAuto {
+            file: file.clone(),
+            stamp: crate::auto_handover::stamp(&file).unwrap(),
+            text: "A good summary.".into(),
+        });
         r.tab().in_place = Some(job);
         r.tab().auto.done = Some(OLD.into());
         // Activity need not be a human prompt: an older turn can deliver a result or a task.
@@ -880,6 +887,138 @@ mod tests {
         assert!(r.chat().writes.is_empty());
         assert!(r.tab().in_place.is_none() && r.tab().auto.done.is_none());
         assert!(!r.tab().auto.ask, "resume automatic watching, not a permanent downgrade");
+    }
+
+    impl Real {
+        /// An automatic job with its summary still in memory, saved under a real handover folder.
+        fn auto(name: &str, now: Instant) -> (Self, PathBuf) {
+            let mut r = Self::new(name);
+            let roots = claude_switch_core::Roots { home: r.root.join("home"), appdata: r.root.join("appdata") };
+            r.st.source = Source::Real(roots);
+            let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+            let mut job = job(Stage::Clear, now);
+            job.from_session = OLD.into();
+            job.saved = PathBuf::new();
+            job.prompt = String::new();
+            job.pending_auto = Some(crate::handover_in_place::PendingAuto {
+                file: file.clone(),
+                stamp: crate::auto_handover::stamp(&file).unwrap(),
+                text: "## Goal\n\nA good summary.".into(),
+            });
+            r.tab().in_place = Some(job);
+            r.tab().auto.done = Some(OLD.into());
+            r.chat().last_output = Some(now - super::super::QUIET);
+            (r, file)
+        }
+
+        fn notice(&self) -> String {
+            self.st.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default()
+        }
+
+        fn saved(&self) -> Vec<PathBuf> {
+            let crate::source::Source::Real(roots) = &self.st.source else { return Vec::new() };
+            claude_switch_core::compact::list(roots, OLD).unwrap_or_default()
+        }
+    }
+
+    fn append(file: &std::path::Path) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        writeln!(file, r#"{{"type":"system","subtype":"task_notification","status":"completed","task_id":"t"}}"#)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_automatic_handover_keeps_its_summary_while_it_still_covers_the_session() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-fail-keep", now);
+        r.tab().pane.as_mut().unwrap().chat.error = Some(super::super::Reason::Menu.label());
+        assert!(!r.st.in_place_tick(now), "a menu holds the /clear");
+        assert!(r.saved().is_empty(), "still in memory while it waits");
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT));
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1, "the paid summary is kept");
+        assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), "## Goal\n\nA good summary.");
+        let notice = r.notice();
+        assert!(notice.contains("is saved at") && notice.contains(&saved[0].display().to_string()), "{notice}");
+        assert!(r.chat().writes.is_empty());
+        assert!(r.tab().auto.ask, "asks next time");
+
+        // Once the session has moved on, the summary no longer covers it: not kept, and said so.
+        let (mut r, file) = Real::auto("auto-fail-stale", now);
+        r.tab().pane.as_mut().unwrap().chat.error = Some(super::super::Reason::Menu.label());
+        r.tab().in_place.as_mut().unwrap().since = now - crate::handover_in_place::CLEAR_WAIT;
+        append(&file);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.saved().is_empty());
+        let notice = r.notice();
+        assert!(notice.contains("changed after the summary was made") && notice.contains("No handover was saved"));
+    }
+
+    #[test]
+    fn an_automatic_handover_waits_out_a_refusal_after_saving_like_a_manual_one() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-refused", now);
+        // The gate refuses /clear right before writing (here: the tab's session record moved).
+        r.tab().session = Some("someone-else".into());
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.chat().writes.is_empty());
+        assert!(r.chat().error.is_some(), "the gate said why");
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1, "saved right before /clear");
+        let job = r.tab().in_place.as_ref().unwrap();
+        assert_eq!((job.stage, job.pending_auto.is_none(), &job.saved), (Stage::Clear, true, &saved[0]));
+        assert!(job.prompt.contains("A good summary."));
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(1)), "still waiting for the gate's retry");
+        assert!(r.tab().in_place.is_some());
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT), "the deadline stops it");
+        assert!(r.notice().contains(&saved[0].display().to_string()), "and names the saved file");
+        assert_eq!(r.saved().len(), 1, "no second revision");
+    }
+
+    #[test]
+    fn an_unverified_tab_waits_and_session_changes_retry_a_bounded_number_of_times() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-unverified", now);
+        // The identity is being rechecked: the session's own file changed, but no new summary yet.
+        r.tab().pane.as_mut().unwrap().update_identity(None, false);
+        assert!(r.tab().pane.as_ref().unwrap().verified_transcript().is_none());
+        append(&file);
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_some() && r.tab().auto.done.is_some(), "waits, does not retry");
+        assert!(r.chat().writes.is_empty());
+        assert!(r.tab().apply_live_identity(Some(OLD)));
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none() && r.tab().auto.done.is_none(), "now the change retries");
+        assert!(!r.tab().auto.ask);
+
+        for retry in 2..=crate::auto_handover::AUTO_RETRIES + 1 {
+            let (stamp, text) = (crate::auto_handover::stamp(&file).unwrap(), "## Goal\n\nAgain.".to_owned());
+            let mut next = job(Stage::Clear, now);
+            next.from_session = OLD.into();
+            next.saved = PathBuf::new();
+            next.pending_auto = Some(crate::handover_in_place::PendingAuto { file: file.clone(), stamp, text });
+            r.tab().in_place = Some(next);
+            r.tab().auto.done = Some(OLD.into());
+            append(&file);
+            assert!(r.st.in_place_tick(now));
+            assert!(r.tab().in_place.is_none());
+            let asks = retry > crate::auto_handover::AUTO_RETRIES;
+            assert_eq!(r.tab().auto.ask, asks, "retry {retry}");
+        }
+        assert!(r.notice().contains("kept changing"), "{}", r.notice());
+        assert!(r.saved().is_empty(), "dropped summaries leave no revisions");
+    }
+
+    #[test]
+    fn following_a_clear_in_the_same_process_carries_the_left_sessions_background_watch() {
+        let mut r = Real::new("carry-follow");
+        let old = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+        r.tab().auto.managed = true;
+        r.tab().apply_live_identity(Some(OLD));
+        assert_eq!(r.tab().auto.carries_from(), None, "the first attachment carries nothing");
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        assert_eq!(r.tab().auto.carries_from(), Some(old), "the process left OLD; its work goes on");
     }
 
     #[test]

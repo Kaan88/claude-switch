@@ -688,8 +688,11 @@ parts one at a time, prefers turn boundaries and splits oversized turns. Adjacen
 merge in bounded stages. Model replies supply only seven Markdown
 fields (goal, where it stands, in flight and promised, decisions, standing instructions, open
 items, not verified); the application renders the headings and all local evidence independently.
-Switch skips leading reasoning blocks and reads the last complete JSON object with a summary key,
-including inside a code fence, surrounding prose, or one enclosing object. Missing, invalid and
+Switch skips leading reasoning blocks and reads complete JSON objects with a summary key,
+including inside a code fence, surrounding prose, or one enclosing object. The object with the
+most of the seven keys is the answer, the later one on a tie: an illustrative object before the
+answer loses to it, and an object quoted after it with fewer keys (a config's `{"instructions":
+…}`, say) never replaces it. Missing, invalid and
 placeholder values such as `Unknown.` and `n/a` become `unknown`. A readable part or merge can be
 all unknown. An empty reply or one without a readable summary object gets one retry; if it still
 has none, or the call fails, Switch names that part or merge. A final summary with no usable
@@ -975,16 +978,29 @@ asks first and says so. Either way it happens once per session in a tab. If an a
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
 from then on instead of trying by itself. Before summarizing unattended, Switch checks for
-background subagents, shells and MCP tasks in the verified main transcript, including launches
-that have fallen out of the context tail. It starts at the transcript's pre-launch length for a
-known resume, at attachment for a session followed in the terminal, or at zero for a fresh
-session. Launches before this boundary belonged to an earlier attachment and are not replayed.
+background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
+launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
+in the verified main transcript, including launches that have fallen out of the context tail.
+It starts at the transcript's pre-launch length for a known resume, at attachment for a session
+followed in the terminal, or at zero for a fresh session. Launches before this boundary belonged to an earlier attachment and are not replayed.
 The worker scans incrementally (up to 2 GiB per transcript, 48 MiB per record), yielding between
 records when its three-second slice expires. It keeps the byte cursor and open tasks for the
 next poll, including when a dialog or another summary delays handover. A replaced transcript
-starts a conservative fresh scan.
+starts a conservative fresh scan (from the work carried over from a left session, if any).
 
-A matching terminal notification or task result closes a background job. A successful
+When the tab's process leaves a session for another (`/clear`, `/resume`, an in-place
+handover), its background work keeps running and reports into the new session, so the new
+attachment first reads the left session's transcript to its end (from that attachment's
+boundary) and starts with what is still open there; a left transcript that cannot be read (one
+deleted after an in-place handover, say) counts as unverified, not as finished: automatic
+handover there pauses after the wait below and offers the manual command. A new process carries
+nothing.
+
+A matching terminal notification or task result closes a background job. A system
+`task_notification` record that names no call closes only a run that began before it (by the
+records' times), so a report about an earlier run leaves a run revived by **SendMessage** open;
+without times it closes the run. An agent launch with no structured result is named by the
+`agentId:` line of its "Async agent launched" text. A successful
 **TaskStop** closes the named task even without a notification. Shell calls moved automatically
 by Claude Code count as background work even without an output path. A "completed" notification
 saying an agent is waiting on its own background work leaves it open; a successful **SendMessage**
@@ -995,10 +1011,19 @@ still open or couldn't be checked. An unchanged transcript is checked again at t
 not repeatedly rescanned after that. Watching for changes remains on, so a late notification can
 still unblock unattended handover.
 If the transcript changes before the summary request, before opening, or while waiting to send
-automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. Automatic
-in-place handovers stay in memory until the slash gate is ready, so those retries leave no
-saved revisions. If the transcript changes during the save itself, Switch keeps the revision
-for recovery but does not send `/clear`. By default the handover
+automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. The check
+uses the session's own transcript file; while the tab's identity is being rechecked it waits
+instead. A finished summary dropped this way counts: after two such retries for a session
+(three paid summaries), Switch stops trying by itself, says so and asks with the dialog from
+then on. Automatic in-place handovers stay in memory until the slash gate is ready, so those
+retries leave no saved revisions. If the transcript changes during the save itself, Switch keeps
+the revision for recovery but does not send `/clear`. If the gate refuses `/clear` after the
+save (new output since its check, say), the automatic handover waits for the gate's own retry
+up to the step's deadline, as a manual one does. When an automatic in-place handover stops for
+any other reason while its summary is still in memory (a deadline, an ended program, the
+full-screen view, the tab not in front), Switch saves it if the session's transcript is still
+as the summary saw it and names the file; otherwise the notice says the session changed and
+nothing is kept. By default the handover
 continues in place in that tab (below); only with a new tab chosen does the new chat open beside
 the old tab. The new chat is linked, not forked: it carries the handover provenance
 (`handoverFrom`, `parentSessionId`), so it shows as a continuation in the list and Threads, and
@@ -1066,7 +1091,8 @@ over; then, once the new transcript exists and at the next idle prompt, `/rename
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
 a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws its
 full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and if
-the file was already saved, the notice names it and the file is kept.
+the file was already saved, the notice names it and the file is kept (an automatic summary still
+in memory is saved then, while the session is unchanged; see above).
 
 ## Pictures into the CLI
 

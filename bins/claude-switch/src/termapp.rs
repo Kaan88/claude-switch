@@ -139,7 +139,7 @@ impl AppState {
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;
             if managed && let Some(session) = session {
-                tab.auto.attach(session, || offset);
+                tab.auto.attach(session, || offset, None);
             }
             tab.cwd = pane.as_ref().and(l.cwd.clone());
             tab.folder = l.cwd.clone();

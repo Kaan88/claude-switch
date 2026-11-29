@@ -12,7 +12,17 @@
   one when the work eventually finishes. It tracks resumed agents, automatic shell moves and
   confirmed task stops, and checks only new records since the current terminal attachment.
 - Retrying an automatic in-place handover because the session changed before `/clear` no longer
-  leaves unused saved revisions.
+  leaves unused saved revisions. Such retries stop after two for a session, then Switch asks; a
+  tab whose identity is being rechecked waits instead of retrying.
+- An automatic in-place handover that stops before `/clear` keeps its summary as a saved handover
+  (and names it) while the session is unchanged, and a refused `/clear` after saving waits for the
+  gate's retry instead of failing.
+- A handover summary followed by a quoted partial object (such as a config's
+  `{"instructions": …}`) keeps the fuller answer.
+- Automatic handover also waits for workflows and other asynchronously launched tasks, and for
+  work launched before a `/clear` (or `/resume`) in the same tab that still reports into the new
+  session. A report naming no call no longer closes a revived agent, and an agent launch without
+  structured data is tracked by its text.
 
 ## 0.1.8 (2026-11-29)
 
