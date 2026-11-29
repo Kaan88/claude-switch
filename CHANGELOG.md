@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+## 0.1.8 (2026-11-29)
+
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible
-  history instead of a single file chunk, without moving your place in the conversation.
+  history instead of a single file chunk.
 - Chat and the Session view show messages from other Claude Code sessions, Monitor events, and
   task notifications as small expandable lines, not as messages you typed.
 - Chat keeps incoming replies visible and removes rewound turns even when the next turn starts
