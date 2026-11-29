@@ -7,10 +7,12 @@
   Chat sends a short reminder to continue toward it, and the tab and Chat show “Goal · 2 of 5”.
   It stops when Claude starts a line with GOAL MET or GOAL BLOCKED, after five reminders in a
   row (Settings › Chat) or fifteen in all across handovers, and when you send a message or press
-  Stop. GOAL WAITING uses neither limit and holds reminders until a turn starts on its own.
-  Open MCP tasks hold reminders until they report; after ten minutes, an unreported MCP task
-  or a still-running subagent pauses the goal. A running background shell holds a reminder for
-  up to ten minutes, then the reminder goes when the normal send gate allows it.
+  Stop. GOAL WAITING holds reminders until a turn starts on its own; it doesn't use the streak
+  limit, but still counts toward the total. Open MCP tasks hold reminders until they report;
+  ten minutes with no change in the open tasks pauses the goal, and Resume skips the tasks
+  still open then. A still-running subagent also pauses the goal after ten minutes. A running
+  background shell holds a reminder for up to ten minutes, then the reminder goes when the
+  normal send gate allows it.
   The goal never interrupts a question, permission card, draft or handover, follows the session
   through Switch's handover, and comes back paused after a restart. Claude Code's own `/goal`
   and hooks are not used.

@@ -13,6 +13,13 @@ pub enum TurnBoundary {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorTurn {
+    Ended(u64),
+    Missing,
+    Evicted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Active,
     EndTurn,
@@ -27,6 +34,7 @@ pub struct ChatInfo {
     /// The newest incoming delivery that starts its own turn, not a prompt the user typed.
     pub delivery: Option<u64>,
     pub(super) boundaries: BTreeMap<u64, TurnBoundary>,
+    boundaries_evicted_through: Option<u64>,
     pub pending: Option<u64>,
     pub model: Option<String>,
     pub context: Option<u64>,
@@ -52,21 +60,27 @@ pub struct ChatInfo {
 impl ChatInfo {
     /// The last end record after a prompt but before the next delivery or the given turn start.
     /// Claude Code can put `end_turn` on both the thinking and the text of one response.
-    pub fn turn_end_before(&self, prompt: u64, next: u64) -> Option<u64> {
+    pub fn turn_end_before(&self, prompt: u64, next: u64) -> PriorTurn {
         if next <= prompt {
-            return None;
+            return PriorTurn::Missing;
+        }
+        if self.boundaries_evicted_through.is_some_and(|at| at > prompt) {
+            return PriorTurn::Evicted;
         }
         self.boundaries
             .range((std::ops::Bound::Excluded(prompt), std::ops::Bound::Excluded(next)))
             .take_while(|(_, kind)| **kind == TurnBoundary::AssistantEnd)
             .map(|(&at, _)| at)
             .last()
+            .map_or(PriorTurn::Missing, PriorTurn::Ended)
     }
 
     pub(super) fn boundary(&mut self, at: u64, kind: TurnBoundary) {
         self.boundaries.insert(at, kind);
-        if self.boundaries.len() > TURN_BOUNDARIES {
-            self.boundaries.pop_first();
+        if self.boundaries.len() > TURN_BOUNDARIES
+            && let Some((at, _)) = self.boundaries.pop_first()
+        {
+            self.boundaries_evicted_through = self.boundaries_evicted_through.max(Some(at));
         }
     }
 

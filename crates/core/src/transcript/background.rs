@@ -188,16 +188,13 @@ impl Background {
         if ok && let Some(start) = start(&details.text, structured) {
             self.starts.insert(tool.into(), start);
         }
-        if ok && let Some((name, job, id)) = mcp_start(&details.text) {
-            let (item, start) = self
-                .mcp_calls
-                .get(tool)
-                .copied()
-                .unwrap_or((at, details.timestamp.as_deref().and_then(chat::clock_ms)));
-            if self.mcp_starts.get(id).is_none_or(|old| old.at < at) {
-                self.mcp_starts
-                    .insert(id.into(), McpStart { tool: item, at, time: start, job: job.into(), name: name.into() });
-            }
+        if ok
+            && let Some(&(item, start)) = self.mcp_calls.get(tool)
+            && let Some((name, job, id)) = mcp_start(&details.text)
+            && self.mcp_starts.get(id).is_none_or(|old| old.at < at)
+        {
+            self.mcp_starts
+                .insert(id.into(), McpStart { tool: item, at, time: start, job: job.into(), name: name.into() });
         }
         // A stop of an MCP task: the structured result says so, or a stop named a known task.
         let stopped = if structured["task_type"] == "mcp_task" {
@@ -660,8 +657,26 @@ mod tests {
                 "message":{"content":format!("<task-notification><task-id>{id}</task-id><status>{status}</status></task-notification>")}})
         };
         let rows = |values: Vec<Value>| values.into_iter().map(|row| row.to_string() + "\n").collect::<String>();
-        put(&path, &rows(vec![notice("kone", "completed"), start("one", "kone"), start("two", "ktwo")]));
+        let call = |id: &str, name: &str| {
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":id,"name":name,"input":{}}
+            ]}})
+        };
+        put(
+            &path,
+            &rows(vec![
+                notice("kone", "completed"),
+                call("one", "mcp__opencode__opencode_run"),
+                start("one", "kone"),
+                call("two", "mcp__opencode__opencode_run"),
+                start("two", "ktwo"),
+                call("grep", "Bash"),
+                start("grep", "kfixture"),
+                start("unknown", "kunpaired"),
+            ]),
+        );
         let mut reader = Reader::open(&path, 8192).unwrap();
+        assert_eq!(reader.mcp_tasks().len(), 2, "the same text from Bash or an unpaired result opens nothing");
         assert!(
             reader.mcp_tasks().iter().all(|task| task.status == McpStatus::Running),
             "old report, before the start"

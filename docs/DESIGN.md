@@ -1060,9 +1060,11 @@ screen: the reminder Switch sent must be on record (a prompt that reads the same
 at or past where the transcript ended when it went) and the turn's end must come after it. A
 command's output or an old turn end alone therefore cannot release another reminder. Task
 notifications and peer messages that start turns are tracked separately from prompts the user
-typed: their completion cannot stand in for an interrupted reminder's turn end. A goal set at an idle
-prompt reminds at once; set while a turn runs, after that turn; in a new chat with nothing in
-it, the reminder is the first message.
+typed: their completion cannot stand in for an interrupted reminder's turn end. A goal remembers
+its verified reminder end while a draft or another gate holds it. If the end fell out of recent
+history before it could be verified, the goal pauses with that explanation rather than assuming
+the reminder was interrupted. A goal set at an idle prompt reminds at once; set while a turn
+runs, after that turn; in a new chat with nothing in it, the reminder is the first message.
 
 **What holds a reminder back** (the goal's line says which): a dialog over the window or a
 minimized window; a handover of the session being written, waiting for review or continuing in
@@ -1078,49 +1080,59 @@ and anything else that keeps the input from reading idle.
 ten minutes. If the shell is still running then, Switch sends the reminder once the usual gate
 allows it; a server left running must not hold the goal for good. A subagent still listed as
 running after the wait pauses the goal instead, since the agent may ask for permission. Switch
-also holds reminders while any MCP background task is open. The CLI's tool result names the task
-it moved to the background, and a notification with that task ID closes it regardless of status
-(a recorded stop also closes it). If MCP work still has not reported ten minutes after first
-holding a reminder, Switch pauses with a note instead of prompting Claude to poll. If a
-notification starts a turn, the usual gate still makes Switch wait for that turn to end.
+also holds reminders while any MCP background task is open. The result of a recorded MCP call
+names the task it moved to the background, and a notification with that task ID closes it
+regardless of status (a recorded stop also closes it). The ten-minute wait starts when MCP work
+first holds a reminder and restarts whenever the set of open tasks being waited on changes.
+On timeout Switch pauses with a note instead of prompting Claude to poll; Resume skips the task
+IDs still open at that moment for this goal in this session. New tasks still hold it. If a
+notification starts a turn, Switch waits for that turn to end before it sends.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
 line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
 permission prompt nor a new turn gets the Enter. The box is locked only while the send is staged.
 If nothing was typed, Switch drops the draft and tries again later. If the paste or echo fails,
-Switch clears the box and pauses the goal. It takes its paste off the CLI's input with Ctrl+U when
-the same session's input is visible, at rest and still shows the owned paste; it cannot clear a
-line it no longer owns and says to check the terminal if it could not clear it.
+Switch clears the box and withdraws its paste with Ctrl+U when the same session's input is
+visible, at rest and still shows the exact reminder or the same marker seen during echo.
+A failed paste write is withdrawn by exact text only. If a delivery interrupted the echo and
+the input clears, the goal stays active and the unsent reminder does not count; the usual gate
+decides when it can try again. Other send failures or an input it could not safely clear pause
+the goal with a notice.
 
 If there's no eligible turn end on record, before or after the first reminder, Switch shows a
 hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. It pauses
 after a minute of that idle state (for example, after Esc or a swallowed Enter), not while a turn
-is visibly running.
+is visibly running. A carried goal waiting for the handover's first prompt is not yet waiting
+for a missing turn end.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
 
 - **GOAL MET**, **GOAL BLOCKED** or **GOAL WAITING** in the last text Claude wrote in the turn that ended (not
   what it wrote before more work: "GOAL BLOCKED on the fixture, let me look…" in the middle of
-  a turn that went on says nothing; within that text the last phrase wins). Only text written
+  a turn that went on says nothing; within that text the last eligible phrase wins). Only text written
   since the goal was set or resumed counts, so Resume, "Take goal up again" or a new goal is not
   undone by the turn before. The phrase counts only in capitals at the start of a line, Markdown
   marks aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`, `1. GOAL MET`, an emoji before
-  it): never inside a sentence, a quotation mark, a block quote or a code block (four spaces
-  make one only outside a list), so repeating the instruction back ends nothing. The phrase can
+  it): never inside a sentence, a quotation mark, a block quote, a table row starting with `|`,
+  or a code block (four spaces make one only outside a list). Adjacent lines or list items that
+  name different statuses are treated as a restatement, not as answers. The phrase can
   stand alone or be followed by a reason (`GOAL BLOCKED (need access)`, `GOAL WAITING for a report`,
   `GOAL MET — all tests pass`). Bare GOAL MET requires a separator before a reason; closing
-  Markdown marks suffice. Even after punctuation, a question or a sentence about the phrase
-  (starting with "if", "when", "would", "means", etc.) does not count. A BLOCKED reason shows on
-  the chip's line (the rest of the line, else the next line, at most 200 characters plus an
+  Markdown marks suffice. Questions and wording about the phrase do not count. Directly after
+  it, words such as "should", "isn't" or "criteria" make a description; after a colon or dash,
+  only "if", "when", "once", "unless", "would" or "means" do (except "once" can give the end of a
+  WAITING reason). A period or exclamation mark can start a new sentence about the work. A BLOCKED
+  reason shows on the chip's line (the rest of the line, else the next line, at most 200 characters plus an
   ellipsis if cut).
   The phrases are read before the limit and even before the first reminder after a handover
   (which tells the new chat the phrases). Nothing overrules BLOCKED: only the user's Resume
   starts the reminders again. A wrong match costs one click.
 - **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
   reminder, such as a task notification or message from another session. The new turn must end
-  before another reminder can go. A reminder answered with WAITING uses neither limit. The user
-  can still take over, pause, or edit the goal; a handover starts a new conversation.
+  before another reminder can go. A reminder answered with WAITING doesn't count toward the
+  streak, but it still counts toward the total cap. The user can still take over, pause, or edit
+  the goal; a handover starts a new conversation.
 - **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
   `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
 - **The limit in all**: a handover starts the count in a row again, so a goal that is never met

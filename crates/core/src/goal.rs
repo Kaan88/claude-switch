@@ -5,7 +5,10 @@
 //! transcript and its send gate, [`Goal::step`] decides, and the window sends. Claude Code's own
 //! `/goal` and its hooks are never used.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 /// The longest goal kept, in characters. It is one line: the reminder is typed on the CLI's input.
 pub const MAX_CHARS: usize = 400;
@@ -84,6 +87,7 @@ pub enum Signal {
 /// [`line_signal`].
 pub fn signal(markdown: &str) -> Option<Signal> {
     let mut found = None;
+    let mut group = SignalGroup::default();
     let mut fence: Option<(char, usize)> = None;
     // Under a list item an indented line is the item's own text, not a code block.
     let mut list = false;
@@ -99,38 +103,75 @@ pub fn signal(markdown: &str) -> Option<Signal> {
             }
             (Some(_), _) => continue,
             (None, Some(open)) => {
+                group.finish(&mut found);
                 fence = Some(open);
                 continue;
             }
             (None, None) => {}
         }
         if trimmed.is_empty() {
+            // Markdown also allows a blank line between items of one list.
+            if !(list && lines.peek().is_some_and(|line| list_item(line.trim_start()))) {
+                group.finish(&mut found);
+            }
             continue;
         }
         // Four spaces or a tab make a code block outside a list; `>` a quotation.
         let indented = line.starts_with("    ") || line.starts_with('\t');
         let item = list_item(trimmed);
         list = item || indented && list;
-        if indented && !list || trimmed.starts_with('>') {
+        if indented && !list || trimmed.starts_with(['>', '|']) {
+            group.finish(&mut found);
             continue;
         }
-        let Some((signal, rest)) = line_signal(trimmed) else { continue };
-        found = Some(match signal {
-            Signal::Blocked(_) => {
-                let mut reason = reason(rest);
-                if reason.is_empty()
-                    && let Some(next) = lines.peek().map(|next| next.trim())
-                    && !next.is_empty()
-                    && line_signal(next).is_none()
-                {
-                    reason = self::reason(next);
+        let Some((signal, rest, accepted)) = line_signal(trimmed) else {
+            group.finish(&mut found);
+            continue;
+        };
+        group.push(
+            match signal {
+                Signal::Blocked(_) if accepted => {
+                    let mut reason = reason(rest);
+                    if reason.is_empty()
+                        && let Some(next) = lines.peek().map(|next| next.trim())
+                        && !next.is_empty()
+                        && line_signal(next).is_none()
+                    {
+                        reason = self::reason(next);
+                    }
+                    Signal::Blocked(reason)
                 }
-                Signal::Blocked(reason)
-            }
-            signal => signal,
-        });
+                signal => signal,
+            },
+            accepted,
+        );
     }
+    group.finish(&mut found);
     found
+}
+
+#[derive(Default)]
+struct SignalGroup {
+    last: Option<Signal>,
+    kind: Option<std::mem::Discriminant<Signal>>,
+    mixed: bool,
+}
+
+impl SignalGroup {
+    fn push(&mut self, signal: Signal, accepted: bool) {
+        let kind = std::mem::discriminant(&signal);
+        self.mixed |= *self.kind.get_or_insert(kind) != kind;
+        if accepted {
+            self.last = Some(signal);
+        }
+    }
+
+    fn finish(&mut self, found: &mut Option<Signal>) {
+        let group = std::mem::take(self);
+        if !group.mixed && group.last.is_some() {
+            *found = group.last;
+        }
+    }
 }
 
 fn reason(text: &str) -> String {
@@ -154,13 +195,19 @@ fn list_item(line: &str) -> bool {
 }
 
 /// Words that make the line a sentence about the phrase ("GOAL MET when the tests pass").
-const ABOUT: [&str; 14] =
-    ["if", "when", "once", "and", "or", "is", "not", "unless", "would", "means", "will", "to", "at", "as"];
+const CONDITIONAL: &[&str] = &["if", "when", "once", "unless", "would", "means"];
+const ABOUT: &[&str] = &[
+    "and", "or", "is", "not", "will", "to", "at", "as", "should", "can", "could", "was", "are", "isn't", "doesn't",
+    "does", "may", "must", "vs", "criteria",
+];
 
 /// The phrase at the start of `line`, and what follows it on the line. After the phrase:
 /// nothing, or a reason (with a separator for unmarked GOAL MET). Skip punctuation when checking
 /// for a question or a sentence about the phrase, e.g. `**GOAL MET** — when the tests pass`.
-fn line_signal(line: &str) -> Option<(Signal, &str)> {
+fn line_signal(line: &str) -> Option<(Signal, &str, bool)> {
+    if line.starts_with('|') {
+        return None;
+    }
     // A list number, then any marks that are neither letters nor quotation marks.
     let digits = line.chars().take_while(char::is_ascii_digit).count();
     let line = match line[digits..].strip_prefix(['.', ')']) {
@@ -190,10 +237,20 @@ fn line_signal(line: &str) -> Option<(Signal, &str)> {
     let marks = unmarked.len() != rest.len();
     let tail = unmarked.trim_start();
     let lead = tail.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '?');
-    let word = lead.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
-    let about = lead.starts_with('?') || ABOUT.iter().any(|about| word.eq_ignore_ascii_case(about));
+    let word = lead.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).next().unwrap_or("");
+    let word = word.replace('’', "'");
+    let conditional = CONDITIONAL.iter().any(|w| word.eq_ignore_ascii_case(w));
+    let about = lead.starts_with('?')
+        || if tail.starts_with(char::is_alphanumeric) {
+            conditional || ABOUT.iter().any(|w| word.eq_ignore_ascii_case(w))
+        } else if tail.starts_with([':', '—', '–', '-']) {
+            // "GOAL WAITING — once the build finishes I'll verify" gives the wait's end.
+            conditional && !(signal == Signal::Waiting && word.eq_ignore_ascii_case("once"))
+        } else {
+            false
+        };
     let stands = !about && (signal != Signal::Met || marks || !tail.starts_with(char::is_alphanumeric));
-    stands.then_some((signal, rest))
+    Some((signal, rest, stands))
 }
 
 /// The section a handover gets for a session with a goal: the new chat learns the goal and the
@@ -222,6 +279,8 @@ pub enum Paused {
     Failed,
     /// No eligible turn end was recorded while the input rested idle.
     Lost,
+    /// The reminder's turn fell out of the bounded transcript history before it was verified.
+    History,
     /// A subagent still ran when the wait for background work was over: nothing is typed while
     /// an agent may ask for permission.
     Agents,
@@ -261,9 +320,12 @@ pub struct Goal {
     /// Where the transcript ended when the last reminder went: the next one needs that reminder
     /// recorded at or past it, and a turn end after it.
     sent: Option<u64>,
+    /// The last reminder's verified (transcript generation, prompt, end).
+    reply: Option<(u64, u64, u64)>,
     /// Which turn end built-in background work is holding a reminder for, and since when.
     background: Option<(u64, Instant)>,
-    mcp_wait: Option<Instant>,
+    mcp_wait: Option<(BTreeSet<String>, Instant)>,
+    ignored_mcp: BTreeSet<String>,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
 }
@@ -277,6 +339,7 @@ pub struct Facts<'a> {
     pub carrying: bool,
     /// The transcript has been read.
     pub loaded: bool,
+    pub generation: u64,
     /// The newest prompt of the main session at or past [`Goal::judged_from`] that the user sent
     /// (not a reminder, not a slash command).
     pub user_prompt: Option<u64>,
@@ -286,6 +349,8 @@ pub struct Facts<'a> {
     pub ended: Option<u64>,
     /// The session has no record at all yet: a new chat nothing was sent in.
     pub empty: bool,
+    /// The handover prompt has been recorded; only then can its first turn be missing an end.
+    pub handover_started: bool,
     /// What Claude's answers of the turn that ended say about the goal.
     pub signal: Option<Signal>,
     /// A delivery or new assistant text that can wake a waiting goal.
@@ -294,12 +359,14 @@ pub struct Facts<'a> {
     pub reminder_answer: bool,
     /// The reminder's final signal, if a newer delivery arrived in the same transcript read.
     pub earlier_signal: Option<(u64, Signal)>,
+    pub reminder_end: Option<u64>,
+    pub reminder_history_unknown: bool,
     /// A background shell of the session is still running.
     pub background: bool,
     /// The terminal's agent list shows a subagent running.
     pub agents: bool,
-    /// An MCP background task still owes a notification.
-    pub mcp: bool,
+    /// IDs of the MCP background tasks still awaiting a notification.
+    pub mcp: &'a [&'a str],
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a
@@ -338,8 +405,10 @@ impl Goal {
             hold: None,
             floor: Some(end),
             sent: None,
+            reply: None,
             background: None,
             mcp_wait: None,
+            ignored_mcp: BTreeSet::new(),
             lost: None,
         })
     }
@@ -364,8 +433,10 @@ impl Goal {
             hold: None,
             floor: None,
             sent: None,
+            reply: None,
             background: None,
             mcp_wait: None,
+            ignored_mcp: BTreeSet::new(),
             lost: None,
         })
     }
@@ -404,16 +475,33 @@ impl Goal {
 
     /// The user's Resume: reminders start again from where the transcript ends now, with the
     /// counter at nought. Also takes a met goal up again.
-    pub fn resume(&mut self, end: u64) {
+    pub fn resume(&mut self, end: u64, open_mcp: Option<&[&str]>) {
+        if self.status == Status::Paused(Paused::Mcp) {
+            if let Some(open) = open_mcp {
+                self.ignored_mcp.extend(open.iter().map(|id| (*id).to_owned()));
+            } else if let Some((last_seen, _)) = self.mcp_wait.take() {
+                // In an agent's view the main session's current task list isn't visible.
+                self.ignored_mcp.extend(last_seen);
+            }
+        }
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
         self.hold = None;
         self.floor = Some(end);
         self.sent = None;
+        self.reply = None;
         self.background = None;
         self.mcp_wait = None;
         self.lost = None;
+    }
+
+    pub fn ignores_mcp(&self, id: &str) -> bool {
+        self.ignored_mcp.contains(id)
+    }
+
+    pub fn observed_reply_end(&self, generation: u64, prompt: u64) -> Option<u64> {
+        self.reply.filter(|(recorded, at, _)| *recorded == generation && *at == prompt).map(|(_, _, end)| end)
     }
 
     /// The reminder went, where the transcript ended at `end`.
@@ -421,6 +509,7 @@ impl Goal {
         self.nudges = self.nudges.saturating_add(1);
         self.total = self.total.saturating_add(1);
         self.sent = Some(end);
+        self.reply = None;
         self.hold = None;
         self.background = None;
         self.mcp_wait = None;
@@ -464,9 +553,12 @@ impl Goal {
                 Some("the last reminder started no turn that ended".into())
             }
             Status::Paused(Paused::Lost) => Some("the last turn has no end on record".into()),
+            Status::Paused(Paused::History) => {
+                Some("the last reminder's turn could not be verified in recent history".into())
+            }
             Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
             Status::Paused(Paused::Mcp) => {
-                Some("an MCP background task has not reported: resume when it is done".into())
+                Some("an MCP background task has not reported; Resume skips the tasks still open".into())
             }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
         }
@@ -504,8 +596,20 @@ impl Goal {
             return Step::Wait;
         }
         self.hold = None;
-        if !f.mcp {
+        let mcp: BTreeSet<&str> = f.mcp.iter().copied().filter(|id| !self.ignores_mcp(id)).collect();
+        if mcp.is_empty() {
             self.mcp_wait = None;
+        } else if let Some((previous, since)) = &mut self.mcp_wait
+            && !previous.iter().map(String::as_str).eq(mcp.iter().copied())
+        {
+            *previous = mcp.iter().map(|id| (*id).to_owned()).collect();
+            *since = now;
+        }
+        if let (Some(sent), Some(prompt), Some(end)) = (self.sent, f.nudge_prompt, f.reminder_end)
+            && sent <= prompt
+            && prompt < end
+        {
+            self.reply = Some((f.generation, prompt, end));
         }
         if let Some((end, signal)) = &f.earlier_signal
             && self.sent.is_some_and(|sent| f.nudge_prompt.is_some_and(|prompt| sent <= prompt && prompt < *end))
@@ -533,8 +637,17 @@ impl Goal {
             (None, _) => None,
         };
         let Some(end) = ended else {
+            if self.floor.is_none() && !f.handover_started {
+                self.hold = Some("waiting for the handover's first message");
+                self.lost = None;
+                return Step::Wait;
+            }
             // Missing or interrupted turn, before or after the first reminder.
             if f.idle {
+                if self.sent.is_some() && f.reminder_history_unknown {
+                    self.status = Status::Paused(Paused::History);
+                    return Step::Wait;
+                }
                 self.hold = Some(WAIT_RECORD);
                 let since = *self.lost.get_or_insert(now);
                 if now.saturating_duration_since(since) >= RECORD_WAIT {
@@ -563,9 +676,9 @@ impl Goal {
             self.status = Status::Paused(Paused::Total);
             return Step::Wait;
         }
-        if f.mcp {
-            let since = *self.mcp_wait.get_or_insert(now);
-            if now.saturating_duration_since(since) >= BACKGROUND_WAIT {
+        if !mcp.is_empty() {
+            let (_, since) = self.mcp_wait.get_or_insert_with(|| (mcp.into_iter().map(str::to_owned).collect(), now));
+            if now.saturating_duration_since(*since) >= BACKGROUND_WAIT {
                 self.status = Status::Paused(Paused::Mcp);
             } else {
                 self.hold = Some(WAIT_MCP);
@@ -600,7 +713,6 @@ impl Goal {
             Signal::Waiting => {
                 if self.sent.take().is_some() && reminder_answer {
                     self.nudges = self.nudges.saturating_sub(1);
-                    self.total = self.total.saturating_sub(1);
                 }
                 Status::Waiting(end)
             }
@@ -711,10 +823,10 @@ mod tests {
             "`GOAL MET` would end the reminders",
             "**GOAL MET** means done",
             "GOAL WAITING: WHEN the work is in the background",
-            "**GOAL WAITING** — will release us",
+            "**GOAL WAITING** will release us",
             "- `GOAL WAITING` to pause",
-            "GOAL WAITING — at the beginning of a line",
-            "GOAL WAITING — as a status",
+            "GOAL WAITING at the beginning of a line",
+            "GOAL WAITING as a status",
             "> GOAL WAITING",
             "\"GOAL WAITING\"",
             "```\nGOAL WAITING\n```",
@@ -761,8 +873,71 @@ mod tests {
         // Blocked first, then solved in the same answer; and the other way round.
         assert_eq!(signal("GOAL BLOCKED: no key\n\nFound it in the vault.\n\nGOAL MET"), Some(Signal::Met));
         assert_eq!(signal("GOAL MET\n\nWait, one test is flaky.\n\nGOAL BLOCKED: flaky test"), blocked("flaky test"));
-        assert_eq!(signal("GOAL BLOCKED: no key\n**GOAL WAITING** — a teammate is fetching it"), Some(Signal::Waiting));
+        assert_eq!(
+            signal("GOAL BLOCKED: no key\n\n**GOAL WAITING** — a teammate is fetching it"),
+            Some(Signal::Waiting)
+        );
         assert_eq!(signal("GOAL WAITING for the build"), Some(Signal::Waiting));
+    }
+
+    #[test]
+    fn punctuation_distinguishes_a_reason_from_a_sentence_about_the_phrase() {
+        for (line, why) in [
+            ("GOAL BLOCKED: not able to push, no credentials", "not able to push, no credentials"),
+            ("GOAL BLOCKED: To continue I need the API key", "To continue I need the API key"),
+            ("GOAL BLOCKED — at this point I need your decision", "at this point I need your decision"),
+        ] {
+            assert_eq!(signal(line), Some(Signal::Blocked(why.into())));
+        }
+        for line in [
+            "GOAL MET. Not committed, as you asked.",
+            "GOAL MET — as of commit abc all 41 pass",
+            "GOAL MET! If you want details",
+        ] {
+            assert_eq!(signal(line), Some(Signal::Met), "{line}");
+        }
+        for line in [
+            "GOAL WAITING — once the build finishes I'll verify",
+            "GOAL WAITING: will resume when the notification arrives",
+        ] {
+            assert_eq!(signal(line), Some(Signal::Waiting), "{line}");
+        }
+        for line in [
+            "GOAL MET: once the tests pass",
+            "GOAL BLOCKED — WOULD be used if I needed help",
+            "GOAL WAITING once this is in the background",
+        ] {
+            assert_eq!(signal(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn neighboring_different_statuses_tables_and_status_descriptions_are_not_answers() {
+        for text in [
+            "- **GOAL MET** — the goal is reached\n- **GOAL BLOCKED** — blocked or need you\n- **GOAL WAITING** — only waiting for background work",
+            "1. GOAL MET — done\n\n2. GOAL WAITING — will resume",
+            "GOAL BLOCKED: no key\n**GOAL WAITING** — a teammate is fetching it",
+            "GOAL BLOCKED should be used when needed\nGOAL WAITING: only waiting",
+            "| GOAL WAITING | background work |",
+            "**GOAL MET** criteria:",
+            "GOAL WAITING isn't appropriate here",
+            "GOAL WAITING isn’t appropriate here",
+        ] {
+            assert_eq!(signal(text), None, "{text}");
+        }
+        for word in
+            ["should", "can", "could", "was", "are", "isn't", "doesn't", "does", "may", "must", "vs", "criteria"]
+        {
+            assert_eq!(signal(&format!("**GOAL BLOCKED** {word} be used when in doubt")), None, "{word}");
+        }
+        assert_eq!(
+            signal("GOAL BLOCKED need a key\nGOAL BLOCKED couldn’t read staging"),
+            Some(Signal::Blocked("couldn’t read staging".into()))
+        );
+        assert_eq!(
+            signal("GOAL MET\n\nAn example:\n- GOAL BLOCKED — blocked\n- GOAL WAITING — waiting"),
+            Some(Signal::Met)
+        );
     }
 
     #[test]
@@ -794,7 +969,16 @@ mod tests {
         // After a handover the new session's own first message is still on its way.
         let mut carried = goal().carried(T).unwrap();
         f.session = Some(T);
-        assert_eq!(carried.step(&f, now), Step::Wait);
+        f.idle = true;
+        assert_eq!(carried.step(&f, now), Step::Changed);
+        assert_eq!(carried.step(&f, now + RECORD_WAIT * 2), Step::Wait);
+        assert_eq!(carried.hold, Some("waiting for the handover's first message"));
+        f.empty = false;
+        f.handover_started = true;
+        assert_eq!(carried.step(&f, now + RECORD_WAIT * 2), Step::Changed);
+        assert_eq!(carried.hold, Some(WAIT_RECORD));
+        carried.step(&f, now + RECORD_WAIT * 3);
+        assert_eq!(carried.status, Status::Paused(Paused::Lost));
     }
 
     #[test]
@@ -828,7 +1012,7 @@ mod tests {
         f.ended = Some(900);
         assert_eq!(g.step(&f, now), Step::Changed, "the third reminder's turn ended: no fourth");
         assert_eq!((g.status.clone(), g.label(3).as_str()), (Status::Paused(Paused::Limit), "Goal paused · 3 of 3"));
-        g.resume(901);
+        g.resume(901, None);
         assert_eq!((g.nudges, g.step(&f, now)), (0, Step::Send), "Resume starts the count again");
     }
 
@@ -866,7 +1050,7 @@ mod tests {
         assert_eq!(g.status, Status::Paused(Paused::User));
         assert_eq!(g.step(&f, now), Step::Wait, "paused: a turn end sends nothing");
         // Resume judges from here on: the message that paused it does not pause it again.
-        g.resume(401);
+        g.resume(401, None);
         assert_eq!(g.judged_from(), Some(401));
         f.user_prompt = None;
         assert_eq!((g.nudges, g.step(&f, now)), (0, Step::Send));
@@ -956,34 +1140,27 @@ mod tests {
     }
 
     #[test]
-    fn waiting_refunds_only_its_own_reminder_once_even_at_the_total_cap() {
+    fn waiting_refunds_the_streak_but_repeated_wait_and_wake_stops_at_the_total_cap() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         f.limit = 1;
-        g.total = TOTAL_FACTOR - 1;
-        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
-        f.ended = Some(200);
-        f.wake = Some(200);
-        f.signal = Some(Signal::Waiting);
-        f.reminder_answer = true;
-        assert_eq!(g.step(&f, now), Step::Changed);
-        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(200), 0, TOTAL_FACTOR - 1));
-        assert_eq!(g.label(1), "Goal · waiting");
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT * 2), Step::Wait);
-        f.ended = Some(240); // e.g. a local command's output is not a new turn
-        assert_eq!(g.step(&f, now), Step::Wait);
-        f.reminder_answer = false;
-        f.wake = Some(300);
-        f.ended = None;
-        f.signal = None;
-        assert_eq!(g.step(&f, now), Step::Changed);
-        assert_eq!(g.status, Status::Active, "a delivery woke the goal, but the turn is still running");
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Wait);
-        f.ended = Some(350);
-        f.signal = Some(Signal::Waiting);
-        assert_eq!(g.step(&f, now), Step::Changed);
-        assert_eq!((g.nudges, g.total), (0, TOTAL_FACTOR - 1), "a different turn refunds nothing");
-        assert!(g.pause(), "the user can pause a waiting goal");
+        for i in 1..=TOTAL_FACTOR {
+            let end = u64::from(i) * 100;
+            assert_eq!(round(&mut g, &mut f, end, now), Step::Send);
+            f.ended = Some(end + 10);
+            f.wake = f.ended;
+            f.signal = Some(Signal::Waiting);
+            f.reminder_answer = true;
+            assert_eq!(g.step(&f, now), Step::Changed);
+            assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(end + 10), 0, i));
+            assert_eq!(g.step(&f, now), Step::Wait);
+            f.wake = Some(end + 30);
+            f.ended = None;
+            f.signal = None;
+            assert_eq!(g.step(&f, now), Step::Changed, "the delivery is still running");
+        }
+        assert_eq!(round(&mut g, &mut f, 450, now), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Total));
     }
 
     #[test]
@@ -1008,17 +1185,39 @@ mod tests {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
-        f.mcp = true;
+        f.mcp = &["a"];
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_MCP));
         f.ended = Some(200);
         assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
         assert_eq!(g.total, 0);
-        g.resume(201);
-        assert_eq!(g.step(&f, now), Step::Changed);
-        f.mcp = false;
+        g.resume(201, Some(&["a"]));
         assert_eq!(g.step(&f, now), Step::Send);
+        f.mcp = &["a", "b"];
+        assert_eq!(g.step(&f, now), Step::Changed);
+        f.mcp = &["a"];
+        assert_eq!(g.step(&f, now), Step::Send);
+    }
+
+    #[test]
+    fn mcp_hold_restarts_when_a_task_starts_or_reports_even_during_another_turn() {
+        let now = Instant::now();
+        let minute = Duration::from_secs(60);
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.mcp = &["a"];
+        g.step(&f, now);
+        f.ended = None;
+        f.mcp = &["b", "a"];
+        g.step(&f, now + minute * 8);
+        f.ended = Some(200);
+        f.mcp = &["b"];
+        g.step(&f, now + minute * 9);
+        assert_eq!(g.step(&f, now + minute * 10), Step::Wait);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        assert_eq!(g.step(&f, now + minute * 19), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
     }
 
     #[test]
@@ -1049,7 +1248,7 @@ mod tests {
         f.ended = Some(end + 100);
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!((g.status.clone(), g.label(2).as_str()), (Status::Paused(Paused::Total), "Goal paused · 6 in all"));
-        g.resume(end + 101);
+        g.resume(end + 101, None);
         assert_eq!((g.total, g.step(&f, now)), (0, Step::Send));
     }
 
@@ -1057,7 +1256,7 @@ mod tests {
     fn answers_are_read_from_where_the_goal_was_set_or_resumed() {
         let mut g = goal();
         assert_eq!(g.answers_from(), Some(100));
-        g.resume(700);
+        g.resume(700, None);
         assert_eq!(g.answers_from(), Some(700));
         assert_eq!(g.carried(T).unwrap().answers_from(), None, "a handover's first turn knows the phrases");
     }
@@ -1082,6 +1281,7 @@ mod tests {
         // The handover is the new session's first prompt: it does not count as the user taking over.
         f.user_prompt = Some(0);
         f.ended = None;
+        f.handover_started = true;
         assert_eq!(carried.step(&f, now), Step::Wait, "the handover's first turn runs");
         f.ended = Some(60);
         assert_eq!(carried.step(&f, now), Step::Send);
@@ -1104,7 +1304,7 @@ mod tests {
         f.ended = Some(700);
         assert_eq!(g.step(&f, now), Step::Wait);
         assert_eq!((g.status.clone(), g.label(5).as_str()), (Status::Paused(Paused::Restored), "Goal paused"));
-        g.resume(701);
+        g.resume(701, None);
         assert_eq!(g.step(&f, now), Step::Send);
         assert!(Goal::restored(" \n", S).is_none());
     }

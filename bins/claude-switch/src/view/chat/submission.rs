@@ -16,8 +16,8 @@ use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
 pub(super) use stages::CommandResult;
 pub(super) use stages::Staging;
 use stages::{
-    CommandWait, Completion, EchoWait, EnterOnly, LinesWait, Owned, OwnedStep, Recovery, Sent, Stamp, Takeback,
-    can_confirm, can_withdraw, recovery_ready, shown_exactly, shows_sent,
+    CommandWait, Completion, EchoWait, EnterOnly, GoalPaste, LinesWait, Owned, OwnedStep, Recovery, Sent, Stamp,
+    Takeback, can_confirm, can_withdraw, recovery_ready, shown_exactly, shows_sent,
 };
 
 /// Claude Code reads the clipboard's picture through a helper process on Windows, which can take
@@ -238,14 +238,13 @@ impl Chat {
         // A command Chat typed on its own is no longer followed (and never cleared): the input
         // may hold the user's own text now, or belong to another session.
         // After its Enter it most likely went; before (being withdrawn), it did not.
-        if let Some(owned) =
-            self.staging.owned.take_if(|owned| !keep_rename || !(owned.rename || owned.goal_session.is_some()))
+        if let Some(owned) = self.staging.owned.take_if(|owned| !keep_rename || !(owned.rename || owned.goal.is_some()))
         {
             self.staging.result = Some(match owned.step {
                 OwnedStep::Entered => CommandResult::Unknown,
                 OwnedStep::Withdraw { .. } => CommandResult::Left,
             });
-            if owned.goal_session.is_some() {
+            if owned.goal.is_some() {
                 self.error = Some(GOAL_LEFT);
             }
         }
@@ -269,9 +268,9 @@ impl Chat {
             self.staging.recovery = Some(Recovery::Command(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(COMMAND_INTERRUPTED);
         } else if let Some(wait) = lines {
-            let goal = wait.goal_session.is_some();
-            if let Some(session) = wait.goal_session.filter(|_| keep_rename) {
-                self.withdraw_goal(wait.expected, wait.stamp, session, Instant::now());
+            let goal = wait.goal.is_some();
+            if let Some(paste) = wait.goal.filter(|_| keep_rename) {
+                self.withdraw_goal(wait.expected, wait.stamp, paste, Instant::now());
             } else {
                 if goal {
                     self.editor.set(String::new());
@@ -297,12 +296,12 @@ impl Chat {
     }
 
     pub(super) fn cancel_goal_echo(&mut self, now: Instant) {
-        if let Some(wait) = self.staging.lines.take_if(|wait| wait.goal_session.is_some()) {
-            self.withdraw_goal(wait.expected, wait.stamp, wait.goal_session.unwrap(), now);
+        if let Some(wait) = self.staging.lines.take_if(|wait| wait.goal.is_some()) {
+            self.withdraw_goal(wait.expected, wait.stamp, wait.goal.unwrap(), now);
         }
     }
 
-    fn withdraw_goal(&mut self, line: String, stamp: Stamp, session: String, now: Instant) {
+    fn withdraw_goal(&mut self, line: String, stamp: Stamp, paste: GoalPaste, now: Instant) {
         self.editor.set(String::new());
         self.editor.clear_history();
         self.staging.owned = Some(Owned {
@@ -315,17 +314,25 @@ impl Chat {
             seen: now,
             was_resting: false,
             rename: false,
-            goal_session: Some(session),
+            goal: Some(paste),
         });
         self.refused(GOAL_WITHDRAWING, None);
     }
 
     pub(super) fn goal_echo_pending(&self) -> bool {
-        self.staging.lines.as_ref().is_some_and(|wait| wait.goal_session.is_some())
+        self.staging.lines.as_ref().is_some_and(|wait| wait.goal.is_some())
     }
 
     pub(super) fn goal_withdrawing(&self) -> bool {
-        self.staging.owned.as_ref().is_some_and(|owned| owned.goal_session.is_some())
+        self.staging.owned.as_ref().is_some_and(|owned| owned.goal.is_some())
+    }
+
+    pub(super) fn goal_retry_pending(&self) -> bool {
+        self.staging.owned.as_ref().and_then(|owned| owned.goal.as_ref()).is_some_and(|paste| paste.retry_on_clean)
+    }
+
+    pub(super) fn take_goal_recovered(&mut self) -> bool {
+        std::mem::take(&mut self.staging.goal_recovered)
     }
 
     /// An ended process or a dropped rename must not leave an owned command blocking Chat.
@@ -775,20 +782,37 @@ impl AppState {
         if advance_image(tab, now, may_write) {
             return true;
         }
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if let Some(wait) = &mut chat.staging.lines
+            && chat.output_epoch != wait.stamp.epoch
+            && let Some(paste) = &mut wait.goal
+            && paste.marker.is_none()
+        {
+            paste.marker = screen::single_line_paste(&tab.term.screen);
+        }
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
         if let Some(wait) = &chat.staging.lines {
-            let goal = wait.goal_session.is_some();
-            let goal_interrupted = wait.goal_session.as_deref().is_some_and(|session| {
+            let goal = wait.goal.is_some();
+            let delivery = pane.model.chat.delivery > wait.stamp.delivery;
+            // The screen may show the unsolicited turn before its delivery is on record.
+            let maybe_delivery = delivery
+                || screen::working(&tab.term.screen)
+                || pane.model.chat.latest.map(|(at, _)| at) > wait.stamp.latest.map(|(at, _)| at);
+            let marker = wait
+                .goal
+                .as_ref()
+                .and_then(|paste| paste.marker.as_ref())
+                .and_then(|seen| screen::single_line_paste(&tab.term.screen).filter(|current| current == seen));
+            let goal_interrupted = wait.goal.as_ref().is_some_and(|paste| {
                 !chat.enabled
                     || pane.model.chat.latest != wait.stamp.latest
                     || pane.model.chat.delivery != wait.stamp.delivery
-                    || !super::goal::matches_session(tab, session)
-                    || tab.goal.as_ref().is_none_or(|g| !g.active())
+                    || !super::goal::matches_session(tab, &paste.session)
+                    || tab.goal.as_ref().is_none_or(|g| !g.active() || super::goal::mcp_holds(pane, g))
                     || tab.in_place.is_some()
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
-                    || super::goal::mcp_running(pane)
                     || super::goal::agents_running(pane)
                     || super::question::screens::list_has_keys(&tab.term.screen)
                     || super::question::screens::agent_shown(&tab.term.screen)
@@ -803,8 +827,7 @@ impl AppState {
                 && if wait.shell {
                     super::shell::shows(&tab.term.screen, &wait.expected)
                 } else {
-                    shows_sent(tab, &wait.expected, &wait.images, wait.into_turn)
-                        || goal && screen::single_line_paste(&tab.term.screen).is_some()
+                    shows_sent(tab, &wait.expected, &wait.images, wait.into_turn) || marker.is_some()
                 }
             {
                 Some(Ok(()))
@@ -815,15 +838,17 @@ impl AppState {
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.lines.take().unwrap();
                 match result {
-                    Err(_) if goal => chat.withdraw_goal(wait.expected, wait.stamp, wait.goal_session.unwrap(), now),
+                    Err(_) if goal => {
+                        let mut paste = wait.goal.unwrap();
+                        paste.retry_on_clean = maybe_delivery;
+                        chat.withdraw_goal(wait.expected, wait.stamp, paste, now);
+                    }
                     Err(error) => {
                         let stamp = Stamp { epoch: chat.output_epoch, ..wait.stamp };
                         chat.staging.recovery = Some(Recovery::Manual(stamp, !wait.images.is_empty()));
                         chat.refused(error, None);
                     }
                     Ok(()) => {
-                        let marker =
-                            wait.goal_session.as_ref().and_then(|_| screen::single_line_paste(&tab.term.screen));
                         let input = EnterOnly {
                             stamp: wait.stamp,
                             expected: wait.expected,
@@ -833,7 +858,7 @@ impl AppState {
                         };
                         let end = goal.then(|| super::goal::transcript_end(tab.pane.as_ref().unwrap()));
                         let entered = submit_enter_kind(tab, input, false);
-                        if let Some(session) = wait.goal_session {
+                        if let Some(paste) = wait.goal {
                             let chat = &mut tab.pane.as_mut().unwrap().chat;
                             if entered {
                                 tab.goal_sending = end;
@@ -842,7 +867,7 @@ impl AppState {
                                 sent.paste_marker = marker;
                             } else {
                                 let line = chat.staging.retry.take().unwrap().expected;
-                                chat.withdraw_goal(line, wait.stamp, session, now);
+                                chat.withdraw_goal(line, wait.stamp, paste, now);
                             }
                         }
                     }
@@ -891,7 +916,7 @@ impl AppState {
                             seen,
                             was_resting: false,
                             rename: wait.rename,
-                            goal_session: None,
+                            goal: None,
                         });
                         if !wait.rename {
                             chat.error = None;
@@ -949,7 +974,7 @@ impl AppState {
                                 seen,
                                 was_resting: false,
                                 rename,
-                                goal_session: None,
+                                goal: None,
                             });
                         }
                     }
@@ -1119,7 +1144,7 @@ impl AppState {
                     seen: now,
                     was_resting: false,
                     rename,
-                    goal_session: None,
+                    goal: None,
                 });
             } else {
                 chat.staging.recovery = Some(Recovery::Command(stamp));
@@ -1295,8 +1320,15 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let screen = &tab.term.screen;
     let fresh = chat.output_epoch != owned.epoch;
     let readable = prompt(screen).is_some();
-    let goal = owned.goal_session.is_some();
-    let exactly = shown_exactly(tab, &owned.line) || goal && screen::single_line_paste(screen).is_some();
+    let goal = owned.goal.is_some();
+    let retry_on_clean = owned.goal.as_ref().is_some_and(|paste| paste.retry_on_clean)
+        && pane.model.chat.delivery > owned.stamp.delivery;
+    let exactly = shown_exactly(tab, &owned.line)
+        || owned
+            .goal
+            .as_ref()
+            .and_then(|paste| paste.marker.as_ref())
+            .is_some_and(|seen| screen::single_line_paste(screen).as_ref() == Some(seen));
     let resting = chat.screen_resting(&tab.term, now);
     let rename = owned.rename;
     let at_rest = resting && (readable || exactly) && !busy_title(&tab.program_title);
@@ -1318,7 +1350,12 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             chat.staging.result = Some(result);
         }
         if goal {
-            chat.refused(if result == CommandResult::Withdrawn { GOAL_WITHDRAWN } else { GOAL_LEFT }, None);
+            chat.staging.goal_recovered = retry_on_clean && result == CommandResult::Withdrawn;
+            if chat.staging.goal_recovered {
+                chat.error = None;
+            } else {
+                chat.refused(if result == CommandResult::Withdrawn { GOAL_WITHDRAWN } else { GOAL_LEFT }, None);
+            }
         } else if !rename && result != CommandResult::Taken {
             // Nothing of it runs: the command's tracking would wait for an input that never
             // empties by itself.
@@ -1330,8 +1367,8 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         }
         true
     };
-    if owned.goal_session.as_deref().is_some_and(|session| {
-        !super::goal::matches_session(tab, session)
+    if owned.goal.as_ref().is_some_and(|paste| {
+        !super::goal::matches_session(tab, &paste.session)
             || pane.model.chat.generation != owned.stamp.generation
             || pane.chat.identity_unverified
             || tab.term.ended.is_some()
@@ -1745,7 +1782,14 @@ fn offer_clipboard_loss(chat: &mut Chat, stamp: Stamp, initial: Option<Initial>)
 fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, images: Vec<u32>, into_turn: bool) {
     let stamp = Stamp::at(tab);
     let echo_first = std::mem::take(&mut tab.pane.as_mut().unwrap().chat.echo_first);
-    let goal_session = tab.goal.as_ref().filter(|_| echo_first).map(|goal| goal.session.clone());
+    let goal = tab.goal.as_ref().filter(|_| echo_first).map(|goal| GoalPaste {
+        session: goal.session.clone(),
+        marker: None,
+        retry_on_clean: false,
+    });
+    if goal.is_some() {
+        tab.pane.as_mut().unwrap().chat.staging.goal_recovered = false;
+    }
     let picture = !images.is_empty();
     let expected = std::str::from_utf8(paste)
         .unwrap_or("")
@@ -1768,8 +1812,8 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.queue = None;
-        if let Some(session) = goal_session.filter(|_| !chat.demo) {
-            return chat.withdraw_goal(expected, stamp, session, now);
+        if let Some(paste) = goal.filter(|_| !chat.demo) {
+            return chat.withdraw_goal(expected, stamp, paste, now);
         }
         chat.staging.recovery = Some(Recovery::Manual(stamp, picture));
         chat.refused(error, None);
@@ -1788,7 +1832,7 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         chat.error = None;
         chat.retry = None;
         let due = now + ECHO_TIMEOUT;
-        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, images, into_turn, shell, goal_session });
+        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, images, into_turn, shell, goal });
         return;
     }
     submit_enter(tab, EnterOnly { stamp, expected, completion, images, into_turn });
@@ -1874,6 +1918,9 @@ pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), 
     #[cfg(test)]
     {
         chat.writes.push(bytes.to_vec());
+        if bytes.starts_with(b"\x1b[200~") && std::mem::take(&mut chat.fail_paste_once) {
+            return Err("Simulated paste write failure");
+        }
         if bytes == b"\r" && std::mem::take(&mut chat.fail_enter_once) {
             return Err("Simulated Enter write failure");
         }
@@ -1939,18 +1986,8 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
-    chat.staging.owned = Some(Owned {
-        line,
-        stamp,
-        step,
-        epoch,
-        due,
-        last,
-        seen,
-        was_resting: false,
-        rename: false,
-        goal_session: None,
-    });
+    chat.staging.owned =
+        Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false, goal: None });
 }
 
 #[cfg(test)]

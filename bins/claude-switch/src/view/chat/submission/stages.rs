@@ -60,8 +60,14 @@ pub(super) struct Owned {
     pub was_resting: bool,
     /// Switch's queued session name pauses its deadline while an interaction hides its input.
     pub rename: bool,
-    /// The verified session an unattended reminder was pasted into.
-    pub goal_session: Option<String>,
+    pub goal: Option<GoalPaste>,
+}
+
+pub(super) struct GoalPaste {
+    pub session: String,
+    /// The first fresh marker seen during echo, never inferred during withdrawal.
+    pub marker: Option<String>,
+    pub retry_on_clean: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +101,7 @@ pub(super) struct LinesWait {
     pub images: Vec<u32>,
     pub into_turn: bool,
     /// Unattended goal reminder pasted from a verified empty idle prompt.
-    pub goal_session: Option<String>,
+    pub goal: Option<GoalPaste>,
     /// A command for Claude Code's shell mode: the input shows it as `! command`.
     pub shell: bool,
 }
@@ -189,6 +195,7 @@ pub(in crate::view::chat) struct Staging {
     pub(super) command: Option<CommandWait>,
     /// A command Chat typed on its own, followed until Claude Code took it or it is withdrawn.
     pub(super) owned: Option<Owned>,
+    pub(super) goal_recovered: bool,
     /// A command whose following ended while the input could not be read (taken for run): should
     /// the input later show exactly its line at rest, the box says so.
     pub(super) unseen: Option<String>,

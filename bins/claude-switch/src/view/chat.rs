@@ -312,6 +312,8 @@ pub struct Chat {
     #[cfg(test)]
     fail_enter_once: bool,
     #[cfg(test)]
+    fail_paste_once: bool,
+    #[cfg(test)]
     fail_clipboard_backup: bool,
     #[cfg(test)]
     picture_lease_busy: bool,

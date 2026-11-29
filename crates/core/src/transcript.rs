@@ -27,7 +27,7 @@ mod local;
 pub use local::escape_len;
 mod native_tasks;
 mod notices;
-pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, Question, QuestionOption, ToolCard};
+pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, ToolCard};
 mod tail;
 use decode::*;
 pub(crate) use decode::{LineKind, line_kind};

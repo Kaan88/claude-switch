@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use claude_switch_core::goal::{self, Facts, Goal, Paused, Signal, Status, Step};
-use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus};
+use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus, PriorTurn};
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
 
@@ -187,6 +187,8 @@ struct Read {
     wake: Option<u64>,
     reminder_answer: bool,
     earlier_signal: Option<(u64, Signal)>,
+    reminder_end: Option<u64>,
+    reminder_history_unknown: bool,
 }
 
 fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
@@ -237,7 +239,16 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     let wake = info.delivery.max(last.filter(|_| !switch_turn).map(|(at, _)| at));
     let reminder_answer = nudge_prompt.is_some() && nudge_prompt == boundary;
     let over_before_delivery = nudge_prompt.zip(info.delivery).filter(|(at, next)| at < next);
-    let prior_end = over_before_delivery.and_then(|(at, next)| info.turn_end_before(at, next));
+    let mut reminder_history_unknown = false;
+    let prior_end = over_before_delivery.and_then(|(at, next)| match info.turn_end_before(at, next) {
+        PriorTurn::Ended(end) => Some(end),
+        PriorTurn::Missing => None,
+        PriorTurn::Evicted => {
+            let remembered = goal.observed_reply_end(info.generation, at).filter(|end| *end < next);
+            reminder_history_unknown = remembered.is_none();
+            remembered
+        }
+    });
     let earlier_signal = nudge_prompt.zip(prior_end).and_then(|(at, end)| {
         let (_, text) = last_text(at + 1, end)?;
         Some((end, goal::signal(text)?))
@@ -247,7 +258,19 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         nudge_prompt = None;
     }
     let empty = info.latest.is_none() && info.prompt.is_none() && items.is_empty() && !pane.chat.first_sent;
-    Read { user_prompt, nudge_prompt, ended, empty, signal, wake, reminder_answer, earlier_signal }
+    let reminder_end = prior_end.or_else(|| ended.filter(|_| reminder_answer));
+    Read {
+        user_prompt,
+        nudge_prompt,
+        ended,
+        empty,
+        signal,
+        wake,
+        reminder_answer,
+        earlier_signal,
+        reminder_end,
+        reminder_history_unknown,
+    }
 }
 
 /// The terminal's agent list shows a subagent running: Claude Code starts a turn by itself when
@@ -257,8 +280,12 @@ pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
     pane.model.agents.iter().any(|agent| pane.model.agent_status(agent).state == State::Running)
 }
 
-pub(super) fn mcp_running(pane: &crate::view::Pane) -> bool {
-    pane.model.mcp_tasks.iter().any(|task| task.status == McpStatus::Running)
+fn open_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = &str> {
+    pane.model.mcp_tasks.iter().filter(|task| task.status == McpStatus::Running).map(|task| task.id.as_str())
+}
+
+pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
+    open_mcp(pane).any(|id| !goal.ignores_mcp(id))
 }
 
 impl Tab {
@@ -315,17 +342,22 @@ impl AppState {
         let shown = self.tabs.active == Some(id);
         let limit = self.config.chat.goal_nudges;
         let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
-        let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else {
+        let (Some(goal), Some(pane)) = (&mut tab.goal, &mut tab.pane) else {
             tab.goal_sending = None;
             return Step::Wait;
         };
         // A reminder is on the CLI's input and the gate waits to see it there before Enter.
         if let Some(end) = tab.goal_sending {
-            let chat = &pane.chat;
-            if chat.goal_echo_pending() {
+            let chat = &mut pane.chat;
+            if chat.goal_echo_pending() || chat.goal_retry_pending() {
                 return Step::Wait;
             }
             tab.goal_sending = None;
+            if chat.take_goal_recovered() {
+                // A delivery won the input. The unsent reminder does not count, and the
+                // normal turn/gate checks decide when to stage it again.
+                return Step::Changed;
+            }
             if chat.error.is_none() && chat.editor.text.is_empty() && !chat.goal_withdrawing() {
                 goal.sent(end);
             } else if goal.active() {
@@ -343,16 +375,19 @@ impl AppState {
         let agent_view = pane.model.agent.is_some();
         if !agent_view && !carrying && tab.term.ended.is_none() {
             facts.loaded = pane.model.error.is_none() && (pane.model.loaded || pane.chat.awaiting_transcript);
+            facts.generation = pane.model.chat.generation;
             let read = read(pane, goal);
             facts.user_prompt = read.user_prompt;
             facts.nudge_prompt = read.nudge_prompt;
             facts.ended = read.ended;
             facts.empty = read.empty;
+            facts.handover_started = pane.model.chat.prompt.is_some();
             facts.signal = read.signal;
             facts.wake = read.wake;
             facts.reminder_answer = read.reminder_answer;
             facts.earlier_signal = read.earlier_signal;
-            facts.mcp = mcp_running(pane);
+            facts.reminder_end = read.reminder_end;
+            facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
             facts.idle = goal.active() && may_write && rests(tab, now);
             if goal.active() && (read.ended.is_some() || read.empty) {
@@ -377,7 +412,9 @@ impl AppState {
             }
         }
         let tab = self.tabs.get_mut(id).unwrap();
-        let goal = tab.goal.as_mut().unwrap();
+        let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else { return Step::Wait };
+        let mcp = if facts.loaded { open_mcp(pane).collect::<Vec<_>>() } else { Vec::new() };
+        facts.mcp = &mcp;
         if agent_view && goal.active() && !carrying {
             goal.step(&facts, now); // No main-session sample: stop timing a missing end.
             let changed = goal.hold.replace(WAIT_AGENT) != Some(WAIT_AGENT);
@@ -508,7 +545,8 @@ impl AppState {
         }
         // A met goal was forgotten on disk: taken up again, it is kept again.
         let met = goal.status == Status::Met;
-        goal.resume(transcript_end(pane));
+        let open = pane.model.agent.is_none().then(|| open_mcp(pane).collect::<Vec<_>>());
+        goal.resume(transcript_end(pane), open.as_deref());
         let (session, text) = (goal.session.clone(), goal.text.clone());
         if met {
             self.goal_persist(&session, Some(&text));
