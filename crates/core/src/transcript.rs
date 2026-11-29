@@ -19,7 +19,8 @@ mod active;
 mod background;
 mod chat;
 pub use background::{
-    BackgroundShell, BackgroundWork, McpStatus, McpTask, ResultDetails, ShellStatus, open_background_work,
+    BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, McpStatus, McpTask, ResultDetails,
+    ShellStatus,
 };
 mod decode;
 mod denial;
@@ -218,7 +219,13 @@ impl Reader {
     /// Open a session (or an agent transcript). The initial transcript read is bounded by `chunk_bytes`.
     /// A zero bound is allowed; historical loads have their own budget.
     pub fn open(path: impl AsRef<Path>, chunk_bytes: usize) -> io::Result<Self> {
-        let mut reader = Self::open_transcript(path.as_ref(), chunk_bytes)?;
+        Self::open_with_initial(path, chunk_bytes, chunk_bytes)
+    }
+
+    /// A larger first read need not increase the budget after a replacement or reset.
+    pub fn open_with_initial(path: impl AsRef<Path>, initial_bytes: usize, chunk_bytes: usize) -> io::Result<Self> {
+        let mut reader = Self::open_transcript(path.as_ref(), initial_bytes)?;
+        reader.tail.chunk = chunk_bytes;
         reader.refresh_agents(&mut Changes::default())?;
         Ok(reader)
     }

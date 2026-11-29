@@ -276,6 +276,11 @@ impl Pane {
     pub(crate) fn verified_transcript(&self) -> Option<&Path> {
         self.verified_path.as_deref()
     }
+
+    /// Length before launching a known resume, not after its process has already written.
+    pub(crate) fn launch_transcript_offset(&self) -> u64 {
+        self.transcript_source.find_file().and_then(|file| std::fs::metadata(file).ok()).map_or(0, |meta| meta.len())
+    }
 }
 
 impl AppState {

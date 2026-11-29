@@ -118,6 +118,7 @@ impl super::Chat {
 enum Step {
     Wait,
     Fail(&'static str),
+    SaveFailed(String),
     RetryAuto,
     Done(String),
 }
@@ -201,10 +202,14 @@ impl AppState {
                     self.in_place_failed(id, reason);
                     changed = true;
                 }
+                Step::SaveFailed(reason) => {
+                    self.in_place_failed(id, &reason);
+                    changed = true;
+                }
                 Step::RetryAuto => {
                     if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
                         self.auto_retry(id, &job.from_session);
-                        self.toast("Automatic handover paused: the old session changed before /clear.".into(), now);
+                        self.toast("Automatic handover will retry: the old session changed before /clear.".into(), now);
                         changed = true;
                     }
                 }
@@ -245,7 +250,8 @@ impl AppState {
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
                 }
-                if let Some(stamp) = job.auto_stamp
+                let auto = job.pending_auto.as_ref().map(|(stamp, _)| *stamp);
+                if let Some(stamp) = auto
                     && pane.verified_transcript().and_then(crate::auto_handover::stamp) != Some(stamp)
                 {
                     return Step::RetryAuto;
@@ -261,6 +267,26 @@ impl AppState {
                     // it; wait for it to go (the deadline says why if it stays).
                     return Step::Wait;
                 }
+                if let Some(stamp) = auto {
+                    if !Self::in_place_clear_ready(tab, now) {
+                        return Step::Wait;
+                    }
+                    let crate::source::Source::Real(roots) = &self.source else {
+                        return Step::Fail("there is no handover folder");
+                    };
+                    if let Err(why) = tab.in_place.as_mut().unwrap().save_auto(roots) {
+                        return Step::SaveFailed(why);
+                    }
+                    if tab
+                        .pane
+                        .as_ref()
+                        .and_then(|pane| pane.verified_transcript())
+                        .and_then(crate::auto_handover::stamp)
+                        != Some(stamp)
+                    {
+                        return Step::Fail("the old session changed while saving the handover");
+                    }
+                }
                 self.chat_confirm_slash(now, id, Some(from), "/clear", false);
                 let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
                 if tab.pane.as_ref().is_some_and(|p| p.chat.error.is_none())
@@ -268,6 +294,8 @@ impl AppState {
                 {
                     job.stage = Stage::Follow;
                     job.since = now;
+                } else if auto.is_some() {
+                    return Step::Fail("the slash gate did not take /clear");
                 }
                 Step::Wait
             }
@@ -368,7 +396,7 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("C:/"),
             basis: u64::MAX,
-            auto_stamp: None,
+            pending_auto: None,
             stage,
             since,
             delete_original: false,
@@ -604,7 +632,7 @@ mod tests {
     const HANDOVER_PATH: &str = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md";
 
     #[test]
-    fn first_read_uses_the_live_two_choice_box_with_a_verbatim_drive_path() {
+    fn first_read_accepts_the_reconstructed_two_choice_box_with_a_verbatim_drive_path() {
         use serde_json::json;
 
         const SAVED: &str = r"\\?\C:\Users\user1\AppData\Roaming\claude-switch\handover\aaaaaaaa-0000-4000-8000-000000000001-01795914157162215000.md";
@@ -839,8 +867,8 @@ mod tests {
         let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
         let mut job = job(Stage::Clear, now);
         job.from_session = OLD.into();
-        job.auto_stamp = crate::auto_handover::stamp(&file);
-        assert!(job.auto_stamp.is_some());
+        job.saved = PathBuf::new();
+        job.pending_auto = Some((crate::auto_handover::stamp(&file).unwrap(), "A good summary.".into()));
         r.tab().in_place = Some(job);
         r.tab().auto.done = Some(OLD.into());
         // Activity need not be a human prompt: an older turn can deliver a result or a task.

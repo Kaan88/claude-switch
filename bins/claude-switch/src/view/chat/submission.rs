@@ -954,6 +954,11 @@ impl AppState {
         Self::submit_slash_kind(tab, now, line, from_editor, false);
     }
 
+    /// An automatic handover keeps its summary in memory until the slash gate is ready to stage.
+    pub(super) fn in_place_clear_ready(tab: &Tab, now: Instant) -> bool {
+        blocked(tab, now, Intent::Slash).is_none()
+    }
+
     pub(super) fn submit_rename(tab: &mut Tab, now: Instant, line: &str) {
         Self::submit_slash_kind(tab, now, line, false, true);
     }

@@ -14,7 +14,7 @@ use super::incoming::{field, result};
 use super::{AgentEnd, ItemId, ToolState, chat};
 
 mod watch;
-pub use watch::{BackgroundWork, open_background_work};
+pub use watch::{BackgroundProgress, BackgroundWatch, BackgroundWork};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellStatus {
@@ -132,9 +132,17 @@ pub(super) fn bounded_text(content: &Value) -> String {
         }
         let raw = &raw[..raw.floor_char_boundary(raw.len().min(cap - 1))];
         let start = raw.trim_start();
-        if !["Command running in background", "Stopped task ", "<retrieval_status>", "<task_id>", "MCP tool \""]
-            .iter()
-            .any(|prefix| start.starts_with(prefix))
+        if ![
+            "Command running in background",
+            "Command was moved to the background",
+            "Stopped task ",
+            "Successfully stopped task: ",
+            "<retrieval_status>",
+            "<task_id>",
+            "MCP tool \"",
+        ]
+        .iter()
+        .any(|prefix| start.starts_with(prefix))
             && ![b"https://".as_slice(), b"http://"]
                 .into_iter()
                 .any(|scheme| raw.as_bytes().windows(scheme.len()).any(|window| window.eq_ignore_ascii_case(scheme)))
@@ -390,19 +398,36 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn start(text: &str, structured: &Value) -> Option<Start> {
-    let pair = structured["backgroundTaskId"]
-        .as_str()
-        .zip(structured["outputFile"].as_str().or_else(|| structured["outputPath"].as_str()));
-    let (id, output) = pair.or_else(|| {
-        let rest = text.trim_start().strip_prefix("Command running in background with ID: ")?;
-        let (id, output) = rest.split_once(". Output is being written to: ")?;
+    let text = text.trim_start();
+    let from_text = || {
+        let (id, output) = if let Some(rest) = text.strip_prefix("Command running in background with ID: ") {
+            rest.split_once(". Output is being written to: ")?
+        } else {
+            let (id, rest) = text.strip_prefix("Command was moved to the background (ID: ")?.split_once(')')?;
+            (id, rest.split_once("Output is being written to: ")?.1)
+        };
         let output = output.lines().next()?;
         let output = output.split_once(". You will be notified when it completes").map_or(output, |(p, _)| p);
         Some((id, output))
-    })?;
-    let output = output.trim().strip_prefix('`').and_then(|p| p.strip_suffix('`')).unwrap_or(output.trim());
-    (valid_id(id) && (1..=4096).contains(&output.len()) && !output.chars().any(char::is_control))
-        .then(|| Start { id: id.into(), output: output.into() })
+    };
+    let parsed = from_text();
+    let id = structured["backgroundTaskId"].as_str().or(parsed.map(|(id, _)| id)).filter(|id| valid_id(id))?;
+    let output = structured["outputFile"]
+        .as_str()
+        .or_else(|| structured["outputPath"].as_str())
+        .or_else(|| parsed.filter(|(named, _)| *named == id).map(|(_, path)| path))
+        .unwrap_or_default()
+        .trim();
+    let output = output.strip_prefix('`').and_then(|p| p.strip_suffix('`')).unwrap_or(output);
+    let output = if output.len() <= 4096 && !output.chars().any(char::is_control) { output } else { "" };
+    Some(Start { id: id.into(), output: output.into() })
+}
+
+fn agent_waiting(summary: Option<&str>) -> bool {
+    summary.is_some_and(|line| {
+        let line = line.trim().trim_end_matches('.');
+        line.starts_with("Agent \"") && line.ends_with("\" is waiting on its own background work")
+    })
 }
 
 /// `MCP tool "server/tool" started server-side task JOB. It was moved to the background as task
@@ -454,15 +479,28 @@ fn status_xml(text: &str) -> Option<(&str, ShellStatus)> {
 
 fn status(raw: &str, code: Option<i32>) -> Option<ShellStatus> {
     match raw {
-        "completed" | "failed" | "finished" => Some(ShellStatus::Finished(code)),
+        "completed" | "failed" | "finished" | "error" => Some(ShellStatus::Finished(code)),
         "stopped" | "killed" | "cancelled" | "canceled" => Some(ShellStatus::Killed),
         _ => None,
     }
 }
 
 fn stopped_task(text: &str, id: &str) -> bool {
-    text.strip_prefix("Stopped task ")
-        .is_some_and(|s| s == id || s.strip_prefix(id).is_some_and(|suffix| suffix.starts_with([' ', '.', ':'])))
+    ["Stopped task ", "Successfully stopped task: ", "Task "].into_iter().any(|prefix| {
+        let Some(rest) = text.trim_start().strip_prefix(prefix).and_then(|s| s.strip_prefix(id)) else { return false };
+        if prefix == "Task " { rest == " is stopped." } else { rest.is_empty() || rest.starts_with([' ', '.', ':']) }
+    })
+}
+
+/// Called only for a successful TaskStop / KillShell result, bound to its requested task.
+fn stopped_id(text: &str, structured: &Value, id: &str) -> bool {
+    let matches = |value: &Value| value["task_id"] == id && value["task_type"].as_str().is_some_and(|s| !s.is_empty());
+    matches(structured)
+        || stopped_task(text, id)
+        || (text.trim_start().starts_with('{')
+            && serde_json::from_str::<Value>(text).is_ok_and(|value| {
+                matches(&value) || value["message"].as_str().is_some_and(|message| stopped_task(message, id))
+            }))
 }
 
 #[cfg(test)]

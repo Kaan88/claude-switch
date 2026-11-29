@@ -40,8 +40,8 @@ pub struct InPlace {
     /// The transcript's length when the handover was made: a prompt recorded at or past it means
     /// the user sent something since, and the handover no longer covers the session.
     pub basis: u64,
-    /// Automatic handovers also recheck the background-work snapshot immediately before `/clear`.
-    pub(crate) auto_stamp: Option<crate::auto_handover::Stamp>,
+    /// An unattended summary is still in memory until the tab can take `/clear`.
+    pub(crate) pending_auto: Option<(crate::auto_handover::Stamp, String)>,
     pub stage: Stage,
     pub since: Instant,
     /// The handover dialog's "Delete the original session afterwards": once the first message
@@ -50,6 +50,14 @@ pub struct InPlace {
 }
 
 impl InPlace {
+    pub(crate) fn save_auto(&mut self, roots: &claude_switch_core::Roots) -> Result<(), String> {
+        let Some((_, text)) = self.pending_auto.take() else { return Ok(()) };
+        self.saved = claude_switch_core::compact::save(roots, &self.from_session, &text)
+            .map_err(|e| format!("the handover could not be saved: {e}"))?;
+        self.prompt = crate::compact_open::first_prompt(&text, &self.saved)?;
+        Ok(())
+    }
+
     pub fn deadline(&self) -> Instant {
         self.since
             + match self.stage {
@@ -71,10 +79,18 @@ impl InPlace {
 }
 
 pub fn failure_text(reason: &str, saved: &std::path::Path) -> String {
+    if saved.as_os_str().is_empty() {
+        return format!("Stopped because {reason}. No handover was saved and nothing was sent.");
+    }
     format!(
         "Stopped because {reason}. Nothing else was sent. The handover is saved at {}; open it from the session's Handovers list.",
         saved.display()
     )
+}
+
+enum Message<'a> {
+    Saved(PathBuf, &'a str),
+    Automatic(crate::auto_handover::Stamp, &'a str),
 }
 
 impl AppState {
@@ -106,12 +122,41 @@ impl AppState {
         text: &str,
         (saved, basis): (PathBuf, u64),
     ) -> Result<(), String> {
+        self.begin_in_place(tab, session, (from, name), basis, Message::Saved(saved, text))
+    }
+
+    pub(crate) fn continue_auto_in_place(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        names: (String, String),
+        text: &str,
+        basis: u64,
+        stamp: crate::auto_handover::Stamp,
+    ) -> Result<(), String> {
+        self.begin_in_place(tab, session, names, basis, Message::Automatic(stamp, text))
+    }
+
+    fn begin_in_place(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        (from, name): (String, String),
+        basis: u64,
+        message: Message<'_>,
+    ) -> Result<(), String> {
         // The handover itself up to the same 15,000 characters as a new process's first message
         // (`recorder compat`'s `long-paste` checks that Claude Code shows such a paste within the
         // gate's echo wait); a longer one would be slow to show, so that the wait could end after
         // `/clear` already ran: the new session reads it from its file instead (in manual mode
         // Claude Code may ask first; the Chat gate can approve exactly that Read once).
-        let prompt = crate::compact_open::first_prompt(text, &saved)?;
+        let (saved, prompt, pending_auto, text) = match message {
+            Message::Saved(file, text) => {
+                let prompt = crate::compact_open::first_prompt(text, &file)?;
+                (file, prompt, None, text)
+            }
+            Message::Automatic(stamp, text) => (PathBuf::new(), String::new(), Some((stamp, text.to_owned())), text),
+        };
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
         }
@@ -128,7 +173,7 @@ impl AppState {
             file_prompt: crate::compact_open::uses_file(text),
             cwd: session.cwd.clone(),
             basis,
-            auto_stamp: None,
+            pending_auto,
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
@@ -202,6 +247,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_automatic_summary_is_saved_only_when_prepared_for_clear() {
+        let folder = crate::testing::Scratch::created("auto-save-before-clear");
+        let roots = claude_switch_core::Roots { home: folder.join("home"), appdata: folder.join("appdata") };
+        let snapshot = folder.join("transcript.jsonl");
+        std::fs::write(&snapshot, "{}\n").unwrap();
+        let now = Instant::now();
+        let text = format!("## Goal\n\n{}", "Keep the evidence. ".repeat(1000));
+        let mut job = InPlace {
+            from_session: "old".into(),
+            from_name: "Old".into(),
+            name: "Old".into(),
+            prompt: String::new(),
+            saved: PathBuf::new(),
+            file_prompt: true,
+            cwd: folder.to_path_buf(),
+            basis: 0,
+            pending_auto: Some((crate::auto_handover::stamp(&snapshot).unwrap(), text.clone())),
+            stage: Stage::Clear,
+            since: now,
+            delete_original: false,
+        };
+        assert!(claude_switch_core::compact::list(&roots, "old").unwrap().is_empty());
+        assert!(!failure_text("the prompt was busy", &job.saved).contains("is saved at"));
+        job.save_auto(&roots).unwrap();
+        assert_eq!(std::fs::read_to_string(&job.saved).unwrap(), text);
+        assert!(job.prompt.starts_with("Read the handover file"));
+        job.save_auto(&roots).unwrap();
+        assert_eq!(claude_switch_core::compact::list(&roots, "old").unwrap(), [job.saved]);
+    }
+
+    #[test]
     fn each_step_has_its_own_deadline_and_reason() {
         let now = Instant::now();
         let mut job = InPlace {
@@ -213,7 +289,7 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
-            auto_stamp: None,
+            pending_auto: None,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
@@ -280,7 +356,7 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
-            auto_stamp: None,
+            pending_auto: None,
             stage: Stage::Sending,
             since: now,
             delete_original: false,

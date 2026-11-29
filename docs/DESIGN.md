@@ -688,19 +688,21 @@ parts one at a time, prefers turn boundaries and splits oversized turns. Adjacen
 merge in bounded stages. Model replies supply only seven Markdown
 fields (goal, where it stands, in flight and promised, decisions, standing instructions, open
 items, not verified); the application renders the headings and all local evidence independently.
-Switch reads a complete JSON object even inside a code fence or surrounding prose, and skips
-leading reasoning blocks. Invalid or missing summary fields say `unknown` only if at least one
-field is usable. Each part and merge with no usable fields (including an empty answer or all
-`unknown`) gets one retry. If it still has none, or a request fails, Switch identifies the failed
-part or merge and stops before previewing, saving, opening a new chat, or sending `/clear`. The
-failed answer is not rendered. The fixed prompt asks for at most 800 characters
+Switch skips leading reasoning blocks and reads the last complete JSON object with a summary key,
+including inside a code fence, surrounding prose, or one enclosing object. Missing, invalid and
+placeholder values such as `Unknown.` and `n/a` become `unknown`. A readable part or merge can be
+all unknown. An empty reply or one without a readable summary object gets one retry; if it still
+has none, or the call fails, Switch names that part or merge. A final summary with no usable
+fields also fails. Neither failure renders an answer, previews or saves a handover, opens a chat,
+or sends `/clear`. A final summary with just one usable field gets a coverage notice (no specific
+field is required). The fixed prompt asks for at most 800 characters
 a field; a longer one is cut at the last line break before 1,500 characters and ends with a
 visible `[cut]`. It tells the summarizer that it sees assistant text and tool categories only,
 that the user's prompts are appended verbatim afterwards, and never to infer that a permission
 was given or a rule lifted; it defines "instructions" as the user's rules still in force (no
 tasks or next steps), and "in flight" as jobs, workers and reviews still running or unread with
 id, worktree, branch and state and what was promised for when one reports. When partial
-summaries disagree the later wins, and items a later part shows done are dropped. The Files
+summaries disagree the later wins, unless it says unknown, and items a later part shows done are dropped. The Files
 section leaves out paths in temporary and scratch folders and keeps the 30 most recently edited
 (saying how many older ones were left out); the task list is marked possibly stale.
 
@@ -972,18 +974,31 @@ that account and folder have it. It needs that provider's consent already record
 asks first and says so. Either way it happens once per session in a tab. If an automatic
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
-from then on instead of trying by itself. Before it starts summarizing unattended, Switch streams
-the verified main transcript on the worker (up to 2 GiB, 48 MiB per record, with a three-second
-scan budget) to check for background subagents, shells and MCP tasks, including launches that have
-fallen out of the context tail. A tool's background-launch result is not its completion: a matching
-terminal task notification or task result closes it. The tab shows what Switch is waiting for, and
+from then on instead of trying by itself. Before summarizing unattended, Switch checks for
+background subagents, shells and MCP tasks in the verified main transcript, including launches
+that have fallen out of the context tail. It starts at the transcript's pre-launch length for a
+known resume, at attachment for a session followed in the terminal, or at zero for a fresh
+session. Launches before this boundary belonged to an earlier attachment and are not replayed.
+The worker scans incrementally (up to 2 GiB per transcript, 48 MiB per record), yielding between
+records when its three-second slice expires. It keeps the byte cursor and open tasks for the
+next poll, including when a dialog or another summary delays handover. A replaced transcript
+starts a conservative fresh scan.
+
+A matching terminal notification or task result closes a background job. A successful
+**TaskStop** closes the named task even without a notification. Shell calls moved automatically
+by Claude Code count as background work even without an output path. A "completed" notification
+saying an agent is waiting on its own background work leaves it open; a successful **SendMessage**
+that resumes an agent starts a new run. The tab shows what Switch is waiting for, and
 a new eligible poll resumes automatic handover when the work is closed. It waits up to two minutes
 while over the threshold, then marks the handover paused and offers the manual command if work is
 still open or couldn't be checked. An unchanged transcript is checked again at the deadline but
 not repeatedly rescanned after that. Watching for changes remains on, so a late notification can
 still unblock unattended handover.
 If the transcript changes before the summary request, before opening, or while waiting to send
-automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. By default the handover
+automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. Automatic
+in-place handovers stay in memory until the slash gate is ready, so those retries leave no
+saved revisions. If the transcript changes during the save itself, Switch keeps the revision
+for recovery but does not send `/clear`. By default the handover
 continues in place in that tab (below); only with a new tab chosen does the new chat open beside
 the old tab. The new chat is linked, not forked: it carries the handover provenance
 (`handoverFrom`, `parentSessionId`), so it shows as a continuation in the list and Threads, and
@@ -1016,8 +1031,8 @@ session uncleared. At an idle prompt it then sends `/clear` with the gate's slas
 to 90 seconds for the prompt to become idle), waits until the tab has followed
 the CLI to the new session that `/clear` starts (the same following as for any `/clear`; the
 running records are read every second meanwhile, up to 30 seconds; the new session counts as
-followed once the pane is pinned to it and awaits its transcript, which the CLI writes only with
-the first message), then puts the handover in the empty composer and sends it with the
+followed once the pane is pinned to it, even if the CLI has yet to write its transcript),
+then puts the handover in the empty composer and sends it with the
 composer's own send as that new chat's first message, so its checks, refusals and staging apply:
 a handover of several lines is entered by the gate once the input line shows it, and a staging
 the gate gives up on stops the handover with the draft left for the gate's recovery (up to 60
@@ -1030,14 +1045,17 @@ running session has no rule for that file, which lies outside the project folder
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. The new transcript can start with the CLI's own local `/clear` command record; that
 is not the first model message. For file-based in-place handovers the new pane reads up to 2 MiB
-initially so API-request records do not push the first prompt out of the normal tail. It requires
-the full permission prompt (the two-choice Read file prompt can be bounded by its own dashed
-rules) and the exact absolute drive path (Windows slash, verbatim prefix and ordinal case
+on its first open so API-request records do not push the first prompt out of the normal tail;
+later reopens use the normal 256 KiB. Approval requires the full permission prompt and exact
+absolute drive path (Windows slash, verbatim prefix and ordinal case
 differences aside). The transcript must show a lone pending Read
 whose `file_path` is that exact file, with no subagent that could be asking. If the transcript has
 not caught up yet, Switch waits; it never approves from the screen alone. For a path split over
 rows, Switch removes one margin cell from each continuation and ignores terminal padding. It does
 not infer spaces, require full rows, or use terminal wrap flags, which can survive a redraw.
+The recorded **Read file** prompt has a solid divider above its title. A reconstructed test also
+covers an unrecorded variant without that divider: it requires the exact title directly above
+the opening dashed rule, a matching closing rule, the exact question, Yes/No choices and footer.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
@@ -1047,8 +1065,8 @@ new session gets the handover provenance and continuation name, and the old one 
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
 a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws its
-full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and the notice names the saved
-handover file, which is kept either way.
+full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and if
+the file was already saved, the notice names it and the file is kept.
 
 ## Pictures into the CLI
 

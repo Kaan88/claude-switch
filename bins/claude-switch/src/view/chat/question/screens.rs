@@ -458,8 +458,8 @@ pub(super) fn permission_rows(screen: &Screen, prompt: &Permission) -> Option<Ve
 /// Physical rows of the body, including blanks, for checks that need the original row boundaries.
 pub(super) fn permission_body(screen: &Screen, prompt: &Permission) -> Option<std::ops::Range<usize>> {
     let first = prompt.menu.entries.first()?.row;
-    // A two-choice Read file prompt also has its own dashed box, which proves the complete
-    // request even when the solid separator above its title is absent.
+    // A strictly framed two-choice Read file prompt also proves the complete request when the
+    // solid separator above its title is absent. This variant is reconstructed, not recorded.
     if let Some(body) = two_choice_read_body(screen, prompt, first) {
         return Some(body);
     }

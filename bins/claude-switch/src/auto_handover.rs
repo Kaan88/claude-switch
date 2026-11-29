@@ -11,10 +11,11 @@
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{self, AutoHandover};
-use claude_switch_core::transcript::{BackgroundWork, ChatPhase as Phase, Reader, open_background_work};
+use claude_switch_core::transcript::{BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader};
 use claude_switch_core::{Roots, Session};
 use mdshared_app::job::Job;
 use mdshared_ui::host::Cx;
@@ -41,6 +42,9 @@ pub struct TabAuto {
     pub managed: bool,
     stamp: Option<Stamp>,
     background: Option<Waiting>,
+    attachment: Option<(String, u64)>,
+    attachment_epoch: u64,
+    background_cursor: BackgroundCursor,
     /// Asked or handed over for this session; never again for it.
     pub done: Option<String>,
     /// An automatic handover failed here: ask with the dialog from now on.
@@ -74,6 +78,7 @@ pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
 #[derive(Clone, Copy, Debug)]
 enum Background {
     Unchecked,
+    Scanning,
     Clear,
     Open(BackgroundWork),
     Unreadable,
@@ -82,12 +87,34 @@ enum Background {
 impl Background {
     fn why(self) -> Option<&'static str> {
         match self {
+            Self::Scanning => Some("Switch is still checking the transcript for background work"),
             Self::Open(BackgroundWork::Agent) => Some("a background subagent is still running"),
             Self::Open(BackgroundWork::Shell) => Some("a background shell is still running"),
             Self::Open(BackgroundWork::Mcp) => Some("an MCP background task is still running"),
             Self::Unreadable => Some("Switch could not verify that background work has ended"),
             _ => None,
         }
+    }
+}
+
+type BackgroundCursor = Arc<Mutex<Option<BackgroundWatch>>>;
+
+fn scan_background(
+    cursor: &BackgroundCursor,
+    file: &std::path::Path,
+    floor: u64,
+    yield_now: impl Fn() -> bool,
+) -> Background {
+    let Ok(mut cursor) = cursor.lock() else { return Background::Unreadable };
+    if cursor.as_ref().is_none_or(|watch| !watch.matches(file, floor)) {
+        let Ok(watch) = BackgroundWatch::new(file, floor) else { return Background::Unreadable };
+        *cursor = Some(watch);
+    }
+    match cursor.as_mut().unwrap().poll(yield_now) {
+        Ok(BackgroundProgress::Ready(Some(work))) => Background::Open(work),
+        Ok(BackgroundProgress::Ready(None)) => Background::Clear,
+        Ok(BackgroundProgress::Scanning) => Background::Scanning,
+        Err(_) => Background::Unreadable,
     }
 }
 
@@ -106,6 +133,21 @@ enum BackgroundGate {
 }
 
 impl TabAuto {
+    pub(crate) fn attach(&mut self, session: &str, floor: impl FnOnce() -> u64) {
+        if self.attachment.as_ref().is_none_or(|(id, _)| id != session) {
+            self.attachment = Some((session.to_owned(), floor()));
+            self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
+            self.stamp = None;
+            self.background = None;
+            // An in-flight poll for the session we left must not update the new cursor.
+            self.background_cursor = BackgroundCursor::default();
+        }
+    }
+
+    fn floor(&self, session: &str) -> u64 {
+        self.attachment.as_ref().filter(|(id, _)| id == session).map_or(0, |(_, floor)| *floor)
+    }
+
     pub fn background_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
         self.background
             .as_ref()
@@ -119,6 +161,9 @@ impl TabAuto {
         if matches!(background, Background::Unchecked) {
             self.stamp = None;
             return BackgroundGate::Wait;
+        }
+        if matches!(background, Background::Scanning) {
+            self.stamp = None;
         }
         let Some(why) = background.why() else {
             self.background = None;
@@ -147,6 +192,7 @@ struct Sample {
     model: Option<String>,
     ended: bool,
     background: Background,
+    attachment_epoch: u64,
 }
 
 /// Whether the model runs with a 1M window without a `[1m]` suffix (Claude Code's model docs:
@@ -373,7 +419,9 @@ impl AppState {
                         .as_deref()
                         .and_then(|a| claude_switch_core::account(&self.config, a).ok())
                         .map(|a| a.cli_dir.clone());
-                    Some((t.id, session, file, old, cli_dir, can_auto && !t.auto.ask))
+                    let background =
+                        (can_auto && !t.auto.ask).then(|| (t.auto.background_cursor.clone(), t.auto.floor(&session)));
+                    Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch))
                 })
                 .collect();
             self.compact.auto.next = Some(now + POLL);
@@ -381,7 +429,7 @@ impl AppState {
                 watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
-                    .filter_map(|(tab, session, file, old, cli_dir, check)| {
+                    .filter_map(|(tab, session, file, old, cli_dir, background, attachment_epoch)| {
                         let sampled = stamp(&file)?;
                         if Some(sampled) == old {
                             return None;
@@ -395,19 +443,19 @@ impl AppState {
                             model,
                             ended,
                             background: Background::Unchecked,
+                            attachment_epoch,
                         };
                         let limits = cli_dir
                             .as_deref()
                             .map(|dir| account_limits(dir, sample.model.as_deref()))
                             .unwrap_or_default();
-                        if check && due(&sample, &prefs, &limits).is_some() {
+                        if let Some((cursor, floor)) = background
+                            && due(&sample, &prefs, &limits).is_some()
+                        {
                             let until = Instant::now() + BACKGROUND_SCAN;
-                            sample.background =
-                                match open_background_work(&file, || cancel.cancelled() || Instant::now() >= until) {
-                                    Ok(Some(work)) => Background::Open(work),
-                                    Ok(None) => Background::Clear,
-                                    Err(_) => Background::Unreadable,
-                                };
+                            sample.background = scan_background(&cursor, &file, floor, || {
+                                cancel.cancelled() || Instant::now() >= until
+                            });
                         }
                         (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
@@ -431,6 +479,7 @@ impl AppState {
             let Some(tab) = self.tabs.get_mut(sample.tab) else { continue };
             if !watching(tab)
                 || tab.resume_id.as_deref() != Some(sample.session.as_str())
+                || tab.auto.attachment_epoch != sample.attachment_epoch
                 || tab.pane.as_ref().and_then(|p| p.verified_transcript()) != Some(file.as_path())
                 || stamp(&file) != Some(sample.stamp)
             {
@@ -613,15 +662,14 @@ impl AppState {
         let Source::Real(roots) = &self.source else { return Err("Demo".into()) };
         let roots = roots.clone();
         crate::compact_open::validate_prompt(text)?;
-        let saved =
-            compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
         let name = crate::compact_open::names::suggest(from);
         // In place by default: the same tab and process continue (`handover_in_place`).
         if let Some(tab) = self.in_place_target(&session.id, Some(account)) {
-            self.continue_in_place(tab, session, (from.to_owned(), name), text, (saved, basis))?;
-            self.tabs.get_mut(tab).unwrap().in_place.as_mut().unwrap().auto_stamp = Some(sampled);
+            self.continue_auto_in_place(tab, session, (from.to_owned(), name), text, basis, sampled)?;
             return Ok(true);
         }
+        let saved =
+            compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
         let agent = self.config.compact.default_agent.clone().filter(|default| {
             let found = claude_switch_core::account(&self.config, account)
                 .map(|target| crate::compact_dialog::agents::discover(&roots, target, &session.cwd, || false))
@@ -698,6 +746,7 @@ mod tests {
             model: Some("claude-opus".into()),
             ended,
             background: Background::Unchecked,
+            attachment_epoch: 0,
         }
     }
 
@@ -773,6 +822,21 @@ mod tests {
         );
         assert_eq!(auto.background_status(Some("old")), None);
         assert_eq!(auto.done, None);
+    }
+
+    #[test]
+    fn a_tab_preserves_its_prelaunch_offset_and_discards_the_previous_sessions_cursor() {
+        let mut auto = TabAuto::default();
+        auto.attach("old", || 123);
+        let cursor = auto.background_cursor.clone();
+        let old_epoch = auto.attachment_epoch;
+        auto.attach("old", || panic!("rechecking identity must not advance the launch boundary"));
+        assert_eq!(auto.floor("old"), 123);
+        assert!(Arc::ptr_eq(&auto.background_cursor, &cursor));
+        auto.attach("new", || 987);
+        assert_eq!((auto.floor("new"), auto.floor("old")), (987, 0));
+        assert!(!Arc::ptr_eq(&auto.background_cursor, &cursor));
+        assert_ne!(auto.attachment_epoch, old_epoch);
     }
 
     #[test]

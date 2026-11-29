@@ -2,13 +2,17 @@
 
 ## Unreleased
 
-- Handovers no longer save or continue from an empty summary. Each unreadable part or merge is
-  retried once; if it still has no usable fields, Switch says which step failed.
+- Handovers retry unreadable parts and merges once, allow honest `unknown` fields along the way,
+  and stop before saving or continuing if the final summary is empty. A summary with only one
+  usable field says so.
 - Long in-place handovers can give the one-time Yes on Claude Code's two-choice Read prompt for
   the exact saved Windows path, even when Claude Code records `/clear` before the first message.
 - Automatic handover waits for background agents, shells and MCP tasks. The tab says why it is
   waiting, and Switch offers a manual handover after two minutes without dropping the automatic
-  one when the work eventually finishes.
+  one when the work eventually finishes. It tracks resumed agents, automatic shell moves and
+  confirmed task stops, and checks only new records since the current terminal attachment.
+- Retrying an automatic in-place handover because the session changed before `/clear` no longer
+  leaves unused saved revisions.
 
 ## 0.1.8 (2026-11-29)
 

@@ -83,11 +83,18 @@ impl Tab {
         // A record still naming the session the transcript left stands for the one it went on in.
         let went_on = pane.live_session(found);
         let found = went_on.as_deref().or(found);
+        let was_pinned = pane.pinned_id().is_some();
         let handover = self
             .in_place
             .as_ref()
             .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
         let pane_changed = pane.update_identity(found, handover);
+        if self.auto.managed
+            && !pane.chat.identity_unverified
+            && let Some(id) = pane.pinned_id()
+        {
+            self.auto.attach(id, || if !was_pinned || handover { 0 } else { pane.launch_transcript_offset() });
+        }
         // A session awaiting its first transcript is not yet one to route, mark or resume.
         let verified = found.filter(|_| !pane.chat.identity_unverified && !pane.chat.awaiting_transcript);
         // An absent PID record must not permit a duplicate resume of an already open tab.

@@ -246,6 +246,7 @@ fn extracts_wrapped_fields_but_never_mistakes_reasoning_or_placeholders_for_a_su
         "```\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```",
         "```json\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```",
         "<think>{\"goal\":\"private\"}</think>\n```json\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```",
+        r#"Example: {"goal":"example","stands":"example"} Actual: {"result":{"goal":"Keep {braces} and \"quotes\"","stands":"Unknown.","in_flight":" N/A ","open":"Not applicable."}}"#,
     ] {
         let parsed = fields(response).unwrap();
         assert_eq!(parsed[0], "Keep {braces} and \"quotes\"");
@@ -254,13 +255,16 @@ fn extracts_wrapped_fields_but_never_mistakes_reasoning_or_placeholders_for_a_su
     for response in [
         "",
         "private output, not JSON",
-        r#"{"goal":" Unknown ","stands":"\u0000 ","open":[],"other":"ignore"}"#,
         r#"<think>{"goal":"private"}</think>"#,
         r#"<reasoning>{"goal":"private"}"#,
-        r#"{"example":{"goal":"not a top-level field"}}"#,
+        r#"{"nested":{"nested":{"goal":"more than one wrapper"}}}"#,
+        r#"{"other":"no handover keys"}"#,
     ] {
         assert!(fields(response).is_none(), "{response}");
     }
+    let unknown =
+        fields(r#"Example: {"goal":"wrong"} Actual: {"goal":" Unknown. ","stands":"\u0000 ","open":[]}"#).unwrap();
+    assert!(unknown.iter().all(|field| field == "unknown"));
 }
 
 #[test]
@@ -295,7 +299,7 @@ fn every_part_and_merge_retries_unreadable_text_but_aborts_on_an_empty_step_or_c
     ] {
         let mut responses = responses.into_iter();
         let error = data.make("", 24, |_| Ok(responses.next().unwrap().into())).unwrap_err();
-        assert_eq!(error, format!("{step} returned no usable handover fields after two attempts."));
+        assert_eq!(error, format!("{step} returned no readable handover fields after two attempts."));
         assert!(responses.next().is_none());
     }
     let mut calls = 0;
@@ -307,6 +311,38 @@ fn every_part_and_merge_retries_unreadable_text_but_aborts_on_an_empty_step_or_c
         .unwrap_err();
     assert_eq!(error, "Summary merge 1 failed: The request timed out.");
     assert_eq!(calls, 3, "an actual call failure is not retried");
+}
+
+#[test]
+fn readable_unknown_parts_reach_the_merge_but_an_empty_final_summary_cannot_handover() {
+    let t = TempDir::new("compact-final-coverage");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("assistant", json!("first evidence")),
+            message("user", json!("next")),
+            message("assistant", json!("second evidence")),
+        ],
+    );
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let unknown = r#"{"goal":"unknown","stands":"n/a","open":"Unknown."}"#;
+    let known = r#"{"instructions":"Keep the exact formatting."}"#;
+    let mut answers = [known, unknown, known].into_iter();
+    let text = data.make("", 24, |_| Ok(answers.next().unwrap().into())).unwrap();
+    assert!(answers.next().is_none());
+    assert!(text.contains("Summary is sparse"), "one good field is usable even without stands or in_flight");
+    assert!(text.contains("Keep the exact formatting."));
+    let mut calls = 0;
+    let error = data
+        .make("", 24, |_| {
+            calls += 1;
+            Ok(unknown.into())
+        })
+        .unwrap_err();
+    assert_eq!(calls, 3, "readable unknown fields do not consume a retry at any step");
+    assert_eq!(error, "The final summary contains no usable handover fields.");
+    let full = data.make("", PART_CHARS, |_| Ok(r#"{"goal":"A goal","stands":"Work remains"}"#.into())).unwrap();
+    assert!(!full.contains("Summary is sparse"));
 }
 
 #[test]

@@ -38,6 +38,31 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
 }
 
 #[test]
+fn a_two_choice_read_without_a_solid_divider_requires_the_exact_dashed_frame_and_footer() {
+    let path = Path::new(r"\\?\C:\data\handover\fixture.md");
+    let dashed = "╌".repeat(69);
+    let form = format!(
+        " Read file\r\n{dashed}\r\n Read({})\r\n{dashed}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend",
+        path.display()
+    );
+    let shows = |text: &str| {
+        let mut screen = Screen::new(70, 14, 0);
+        screen.feed(text.as_bytes());
+        handover_read(&screen, path).is_some()
+    };
+    assert!(shows(&form));
+    for other in [
+        form.replace("Read file", "Read file · from an agent"),
+        form.replacen(&dashed, "", 1),
+        form.replace("to proceed?", "to allow it?"),
+        form.replace("1. Yes", "1. Yes, always"),
+        form.replace("Esc to cancel · Tab to amend", "Esc to cancel"),
+    ] {
+        assert!(!shows(&other));
+    }
+}
+
+#[test]
 fn a_wrapped_read_joins_the_recorded_box_rows_without_using_flags_or_inventing_spaces() {
     let prefix = format!(r"C:\data\{}", "first".repeat(12));
     let middle = "middle".repeat(8);

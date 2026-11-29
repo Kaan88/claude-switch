@@ -264,6 +264,9 @@ impl Handover {
             };
         }
         let summary = summary.expect("at least one part");
+        if summary.iter().all(|field| field == "unknown") {
+            return Err("The final summary contains no usable handover fields.".into());
+        }
         Ok(self.render(&summary))
     }
 
@@ -276,6 +279,9 @@ impl Handover {
                 let _ = writeln!(out, "> {line}");
             }
             out.push('\n');
+        }
+        if summary.iter().filter(|field| *field != "unknown").count() == 1 {
+            out.push_str("**Summary is sparse:** Only one section has a usable summary. Check the source or the excerpts below.\n\n");
         }
         out.push_str("## Files\n\n");
         let files: Vec<_> = self.files.iter().filter(|(path, _)| !scratch(path)).collect();
@@ -398,6 +404,7 @@ fn request(focus: &str, kind: &str, evidence: &str) -> String {
          worktree, branch and state, and what was promised for when one reports (\"when X reports, do Y\"). \
          instructions: only rules the user set that are still in force, in their latest form; no tasks or next steps. \
          When partial summaries disagree, the later one wins; drop items that a later part shows done. \
+         An unknown field does not override a known field. \
          Write \"unknown\" rather than guessing. \
          Keep each field concise (at most 800 characters). Do not supply additional sections.\n\nDATA:\n";
     let clean = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
@@ -427,7 +434,7 @@ fn summarize_step(
             return Ok(fields);
         }
     }
-    Err(format!("{step} returned no usable handover fields after two attempts."))
+    Err(format!("{step} returned no readable handover fields after two attempts."))
 }
 
 fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
@@ -444,24 +451,38 @@ fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
     }
     // Parse a complete object at a time rather than treating the first/last brace as a pair.
     // This also handles fences (with or without a language) and braces inside JSON strings.
+    let mut last = None;
     while let Some(at) = answer.find('{') {
         let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
         if let Some(Ok(object)) = json.next() {
-            let fields = KEYS.map(|key| {
-                object[key]
-                    .as_str()
-                    .map(cut_field)
-                    .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
-            });
-            if fields.iter().any(Option::is_some) {
-                return Some(fields.map(|field| field.unwrap_or_else(|| "unknown".into())));
+            let has_keys = |obj: &Value| KEYS.iter().any(|key| obj.get(*key).is_some());
+            let candidate = if has_keys(&object) {
+                Some(&object)
+            } else {
+                object
+                    .as_object()
+                    .filter(|obj| obj.len() == 1)
+                    .and_then(|obj| obj.values().next())
+                    .filter(|v| has_keys(v))
+            };
+            if let Some(candidate) = candidate {
+                // The answer can follow an illustrative object. Even an all-unknown final
+                // object is the answer; it must not fall back to facts in an earlier example.
+                last = Some(KEYS.map(|key| {
+                    candidate[key].as_str().map(cut_field).filter(|s| usable(s)).unwrap_or_else(|| "unknown".into())
+                }));
             }
             answer = &answer[at + json.byte_offset()..];
         } else {
             answer = &answer[at + 1..];
         }
     }
-    None
+    last
+}
+
+fn usable(text: &str) -> bool {
+    let text = text.trim().trim_end_matches('.').trim_end();
+    !text.is_empty() && !["unknown", "n/a", "not applicable"].iter().any(|word| text.eq_ignore_ascii_case(word))
 }
 
 /// At most [`FIELD_CUT`] characters, cut at the last line break before it with a visible mark.

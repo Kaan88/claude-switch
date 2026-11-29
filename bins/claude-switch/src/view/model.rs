@@ -619,7 +619,8 @@ impl Worker {
                     path
                 }
             };
-            self.root = Some(Reader::open(&path, self.initial_bytes)?);
+            self.root = Some(Reader::open_with_initial(&path, self.initial_bytes, CHUNK)?);
+            self.initial_bytes = CHUNK;
             self.session = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
             reset = true;
             lists.reset = true;
