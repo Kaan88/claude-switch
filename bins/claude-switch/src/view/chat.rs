@@ -231,6 +231,9 @@ pub struct Chat {
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
     drawer: Drawer,
+    /// When the closed drawer's terminal last got more rows so that a permission prompt taller
+    /// than it could be drawn whole (`question::prompt`).
+    room_at: Option<Instant>,
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,
@@ -530,6 +533,9 @@ impl Chat {
             // prompt Chat cannot read whole.
             let card = info.pending.is_some() && self.question.approval && self.question.answerable == info.pending;
             let card = card || self.question.prompt_answers() && permission;
+            // A prompt taller than the closed drawer's terminal: the terminal has just got more
+            // rows, and Claude Code draws it again whole in a moment. The drawer stays closed.
+            let card = card || permission && self.question.prompt_cut() && self.making_room(now);
             return (Gate::Check, Some(if card { Reason::Approval } else { Reason::Permission }));
         }
         if self.demo

@@ -158,6 +158,15 @@ as the second account, Windows Terminal, the desktop hand-over.
   at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
   The second review also checked Esc on a wrapped single-question footer at 42 columns and
   that a remembered reply doesn't hide new text with the same opening words.
+- **A further account asked at every memory write; Chat showed no card for it** (owner,
+  2026-11-29) — done offline on `fix/account-dirs-019`: the sync lists the `projects` link's target
+  in each account's `permissions.additionalDirectories`, and a prompt taller than a closed
+  drawer's terminal gets rows to be drawn whole, its "via a symlink" warning marked. The prompt is
+  rebuilt from the owner's description (`perm_write_symlink.txt`), not recorded. Live checks still
+  to run: record `recorder compat` script `symlink-write` (does Claude Code draw the prompt whole
+  again after the terminal grows?); start Switch once and check that each account's
+  `settings.json` keeps the hand-made entry, once, with nothing else changed; then have a further
+  account save a memory with the hand-made entry removed from one copy.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap

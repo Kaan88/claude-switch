@@ -650,7 +650,7 @@ pub fn save(
 
 /// Writes `bytes` beside `path`, then replaces `path` only if it still holds `before` (absent for
 /// `None`): the compare is the last thing before the rename. `Err(None)` when it changed.
-fn replace_if_same(path: &Path, before: Option<&[u8]>, bytes: &[u8]) -> Result<(), Option<Refusal>> {
+pub(crate) fn replace_if_same(path: &Path, before: Option<&[u8]>, bytes: &[u8]) -> Result<(), Option<Refusal>> {
     use std::io::Write as _;
     regular_target(path).map_err(Some)?;
     let tmp = temp_beside(path);

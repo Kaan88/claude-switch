@@ -24,6 +24,8 @@
 //!   `highlight`: the highlighted row's text, `body`: a permission prompt's rows above its
 //!   question, `request`: every row of the prompt from its top rule to its question, as the card
 //!   for a prompt no pending call covers shows it (`-` when the top is off the screen),
+//!   `warning`: the rows of Claude Code's warning about where a file tool really writes ("This
+//!   will modify … via a symlink"; `-` for none, or when the top is off the screen),
 //!   `tell` and `keep`: the declining row of a prompt and of the plan approval,
 //!   `notes`: a question's descriptions, `rows`: a panel's rows, `answers`: a review's
 //!   `question = answer` pairs.
@@ -202,6 +204,12 @@ fn fact(s: &Screen, key: &str, want: &str) -> String {
         "pending" => blocked(s).and_then(|b| b.pending).unwrap_or_else(|| NONE.to_owned()),
         "esc-does" => blocked(s).map(|b| b.esc).unwrap_or_else(|| NONE.to_owned()),
         "request" => joined(permission(s).and_then(|p| permission_rows(s, &p)).unwrap_or_default()),
+        "warning" => joined(
+            permission(s)
+                .and_then(|p| permission_rows(s, &p))
+                .and_then(|rows| warning(&rows).map(|at| rows[at].to_vec()))
+                .unwrap_or_default(),
+        ),
         "tell" => pick(permission(s).and_then(|p| p.tell)),
         "keep" => pick(plan(s).and_then(|menu| plan_keep(&menu))),
         "notes" => joined(panel(s).map(|p| p.notes).unwrap_or_default()),

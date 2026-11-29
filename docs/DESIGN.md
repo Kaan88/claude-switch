@@ -101,8 +101,10 @@ The first account is the one that exists: CLI folder `%USERPROFILE%\.claude`, de
 A further account **shares** with the first, so nothing has to be kept in step by hand:
 
 - linked into its CLI folder (directory junctions or hard links):
-  `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`, `settings.json`,
+  `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`,
   `CLAUDE.md`, `keybindings.json`;
+- copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
+  (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
 - the first account's `mcpServers` seeds a missing secondary `.claude.json`; existing Claude-owned
   files are never overwritten, since Claude doesn't participate in the app's locks;
 - never shared: `.credentials.json`, `oauthAccount`, `sessions`.
@@ -110,6 +112,39 @@ A further account **shares** with the first, so nothing has to be kept in step b
 A hard-linked file stops being a link when a program saves it by writing a temporary file and renaming
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
 as conflicts rather than risking loss of a concurrent edit.
+
+**What Switch writes into `settings.json` for a link.** Claude Code resolves a file's real path
+before a file tool writes, and asks when that path is outside the working directories. A further
+account's auto-memory (`<config dir>\projects\<project>\memory\*.md`) goes through the `projects`
+junction to the first account's folder, so Claude Code 2.1.332 asked at every memory write: "This
+will modify C:\Users\…\.claude\projects\…\memory\x.md (outside working directory) via a
+symlink". Allow rules such as `Write(~/.claude/projects/*/memory/**)` do not lift that check; a
+folder listed in `permissions.additionalDirectories` does (it is a working directory then). So the
+settings sync (`link_access`, at start, before every launch and after Link in the Accounts dialog)
+adds to an account's `settings.json` the real target of each link Switch made for a folder Claude
+Code writes into by itself. That is only `projects`: skills, agents and plugins are written only
+when the user asks, and ask as they do in the first account. The target is resolved to the end of
+the chain: the first account's `projects`, or what that is a link to. The first account gets it
+too when its own `projects` is a link. A link to anywhere else is the owner's and gets nothing. No
+setting governs this: the settings share (master, accounts switched off) only decides which
+accounts get one another's entries.
+
+- The entry is added to the file's text: after the list's last entry, or as a new last member of
+  `permissions` or of the file, in the file's own indent and line endings. Nothing else moves. The
+  result must parse as exactly the file plus the entry, or nothing is written. The file as read
+  goes to `settings-backups`, and it is replaced only if its bytes are still the same just before
+  the rename (Claude Code takes no lock on it). One sync runs at a time across windows: the sync
+  holds `settings-sync.json.lock` in Switch's folder, waiting up to 2 s for another window's.
+- Nothing is added when the list already has the folder in any spelling (either slash, a trailing
+  one, `~`, `\\?\`, case aside). The user's entries are never removed or reordered.
+- A file that is not a JSON object, or whose `permissions` is not an object or
+  `additionalDirectories` not a list, is left as it is and counted as unreadable in the sync's
+  report. A missing file is made: for a sharing account with the shared settings and the entry,
+  for one that keeps its own settings with the entry alone.
+- Sharing accounts get the targets of all of them, so that their files stay the same, and the
+  sync's record of the last shared settings has the entry too. The next sync sees no change, so it
+  neither takes the entry back nor adds it twice. A file holding nothing but the entry counts as no
+  settings at all, so it never wins over the shared settings when its account joins.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`
@@ -2034,8 +2069,20 @@ question and choices; a prompt that changed gets no Enter, the step stops after 
 "The prompt changed in the terminal", and the card shows the new prompt, to be read again. Esc is
 written under the same check, without reading to the end. The gate reports such a prompt as it does
 the pending call's card: sends are refused with "Answer Claude's request above", the drawer stays
-closed and the working line reads "Waiting for your approval", also after the main turn's end. Left
-to the terminal: a prompt whose top rule is not on the screen (taller than the terminal: the card
+closed and the working line reads "Waiting for your approval", also after the main turn's end. A prompt taller than the terminal has its top rule above the screen. The drawer's terminal keeps
+the drawer's size while closed, and a Create file with a memory file's content (fifteen lines,
+wrapped to about 33 rows, 2026-11-29) outgrew it, so Chat sent the owner to the terminal. Now,
+while the drawer is closed, such a prompt gives the terminal more rows, which nobody sees then:
+twice as many, at least 60 and at most 200, with the width kept so that nothing rewraps
+(`Chat::make_room`). Claude Code draws its screen again at the new size, with the whole prompt, and
+the card shows it under the same checks. For 1.5 s after a resize the card says it is making room
+and takes no choice, and the drawer stays closed. A prompt still cut after that grows the terminal
+again, and at 200 rows it goes to the terminal. An open drawer's terminal is the drawer's own size
+and is never grown. Claude Code's warning about where a file tool really writes ("This will modify
+<path> (outside working directory) via a symlink", from its first row to the row it ends on, above
+the file's rows, `screens::warning`) is drawn in the warning colour with a bar in the well's
+margin. The pending call's own card shows it in a part of its own above the other rows, never cut.
+Left to the terminal: a prompt whose top rule is still not on the screen (the card
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a
 decline with text (how the comment field draws was never recorded, and the transcript cannot
 confirm it for a call it does not hold). The pending call's own card stays as it was where it

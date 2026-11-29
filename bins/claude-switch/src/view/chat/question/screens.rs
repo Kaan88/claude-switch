@@ -479,6 +479,34 @@ pub(super) fn is_rule(text: &str) -> bool {
     rule(text.trim())
 }
 
+/// How Claude Code's warning about a file tool's real target starts: "This will modify <path>
+/// (outside working directory) via a symlink" (2.1.332, a further account's memory file, whose
+/// `projects` is a link to the first account's).
+const WARNING_START: &str = "This will modify ";
+/// How that warning ends, lower case.
+const WARNING_ENDS: [&str; 3] = ["via a symlink", "(outside working directory)", "(outside working directories)"];
+/// How many rows the warning may wrap onto.
+const WARNING_ROWS: usize = 4;
+
+/// The rows of a permission prompt that hold Claude Code's warning about where a file tool really
+/// writes, from the row it starts on to the row it ends on. Only above the prompt's first rule
+/// (above the file's contents, whose rows start with their line number) and never the first row
+/// (what is asked for). `rows` are the prompt's rows as `permission_rows` or its body give them.
+pub(super) fn warning(rows: &[String]) -> Option<std::ops::Range<usize>> {
+    let end = rows.iter().position(|row| is_rule(row)).unwrap_or(rows.len());
+    let start = (1..end).find(|&i| rows[i].trim_start().starts_with(WARNING_START))?;
+    let mut text = String::new();
+    for (i, row) in rows.iter().enumerate().take(end.min(start + WARNING_ROWS)).skip(start) {
+        text.push_str(row.trim());
+        text.push(' ');
+        let joined = collapse(&text).to_lowercase();
+        if WARNING_ENDS.iter().any(|ending| joined.ends_with(ending)) {
+            return Some(start..i + 1);
+        }
+    }
+    None
+}
+
 /// The permission mode the indicator under the input row names, if any.
 pub(in crate::view::chat) fn mode(screen: &Screen) -> Option<&'static str> {
     let row = screen.cursor().row;

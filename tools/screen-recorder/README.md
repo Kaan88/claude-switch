@@ -176,6 +176,13 @@ check those too:
 - `shell-paste`: `!echo shellcheck` pasted into the empty input, as the composer's `!` toggle sends
   a command, then Enter. Not recorded yet: whether the input then shows shell mode as
   `! echo shellcheck` on the cursor's row, which Chat waits for before Enter.
+- `symlink-write`: a Write into a folder reached through a junction outside the work folder, as a
+  further account's auto-memory goes through its `projects` link. Not recorded yet: that the
+  prompt reads "This will modify <real path> (outside working directory) via a symlink" above
+  the file's rows, which Chat marks as a warning; that in a terminal shorter than the prompt its
+  top is off the screen; and that after the terminal grows Claude Code draws it again whole (Chat
+  gives a closed drawer's terminal rows for that). The shell command that makes the junction runs
+  in Claude Code's shell mode, without the model.
 - `branch`: two turns, then two branches written by the app's own code: one cut at the end of the
   first turn, one at the end of the newest. Each resumes in print mode under its new id and
   remembers the turns before its cut only; the first is also opened in the terminal (`reopen`),
@@ -317,6 +324,7 @@ runs of blanks count as one and `\n` is a line break.
 | `choices`, `count`, `highlight` | The rows joined with ` \| `, how many, the highlighted row's text |
 | `body`, `request` | A permission prompt's rows above its question; all its rows from its top rule, as the card for a prompt no pending call covers shows them |
 | `marks`, `pending`, `esc-does` | In the list of blocked calls: each call's mark (`none`, `approve`, `retry`), the row saying what Esc will do, the footer's words for it (`close`, `approve 1 blocked`); `title` is the tab's note and `body` the highlighted call's rows |
+| `warning` | The rows of Claude Code's warning about where a file tool really writes ("This will modify … via a symlink"), from a prompt whose top is on the screen; `-` for none |
 | `tell`, `keep` | The declining row of a permission prompt and of the plan approval |
 | `notes`, `rows`, `answers` | A question's descriptions, a panel's rows, a review's `question = answer` pairs |
 | `answer`, `lines`, `wrapped` | This text reads back exactly on the highlighted row; the input shows this text of several lines; this long line |

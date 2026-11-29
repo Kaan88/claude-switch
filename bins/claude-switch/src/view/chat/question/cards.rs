@@ -126,6 +126,8 @@ pub(super) enum Part {
     },
     /// Rows of the CLI as text, one line each.
     Rows(Vec<String>),
+    /// Rows of a warning of the CLI's (where a file tool really writes), in the warning colour.
+    Warning(Vec<String>),
     /// Code as the transcript has it (a command, an edit's lines), in a well; `more` of its
     /// lines are not shown, which its last row says.
     Well {
@@ -176,7 +178,7 @@ impl Part {
                 let cut = if lines < total { CUT_ROW } else { 0.0 };
                 (*lines as f32 * line).ceil() + 1.0 + cut + ASK_GAP
             }
-            Part::Rows(rows) => rows.len() as f32 * TEXT_ROW + 6.0,
+            Part::Rows(rows) | Part::Warning(rows) => rows.len() as f32 * TEXT_ROW + 6.0,
             Part::Well { lines, more } => {
                 (lines.len() + usize::from(*more > 0)) as f32 * WELL_LINE + 2.0 * WELL_PAD + WELL_GAP
             }
@@ -546,7 +548,19 @@ fn permission(chat: &Chat, kind: &ItemKind, width: f32, scale: f32) -> Vec<Part>
         let row = squash(row);
         detail.iter().any(|line| squash(line) == row) || row.len() >= 12 && whole.contains(&row)
     };
-    let kept: Vec<&String> = shown.body.iter().skip(1).filter(|row| !repeats(row)).collect();
+    // Claude Code's warning about where the tool really writes is always shown, in its own colour.
+    let warning = screens::warning(&shown.body).unwrap_or_default();
+    if !warning.is_empty() {
+        parts.push(Part::Warning(shown.body[warning.clone()].to_vec()));
+    }
+    let kept: Vec<&String> = shown
+        .body
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(i, row)| !warning.contains(i) && !repeats(row))
+        .map(|(_, row)| row)
+        .collect();
     let rows: Vec<String> = kept.iter().rev().take(BODY_LINES).rev().map(|row| (*row).clone()).collect();
     if !rows.is_empty() {
         parts.push(Part::Rows(rows));
@@ -1103,6 +1117,12 @@ impl Draw<'_> {
                 for (i, row) in rows.iter().enumerate() {
                     let cy = y + TEXT_ROW * (i as f32 + 0.5);
                     copied_row(p, Face::Ui, 13.5, x, cy, row, look::soft(pal), w);
+                }
+            }
+            Part::Warning(rows) => {
+                for (i, row) in rows.iter().enumerate() {
+                    let cy = y + TEXT_ROW * (i as f32 + 0.5);
+                    copied_row(p, Face::Semibold, 13.5, x, cy, row, pal.warn, w);
                 }
             }
             Part::Well { lines, more } => self.well(p, Rect::new(x, y, w, h - WELL_GAP), lines, *more, colours),

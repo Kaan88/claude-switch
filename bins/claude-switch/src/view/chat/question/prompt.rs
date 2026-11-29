@@ -10,6 +10,12 @@
 //! Enter once the highlight is on the chosen row. A prompt whose top is above the terminal's
 //! screen is shown as far as it can be read and left to the terminal. A decline with text stays in
 //! the terminal too: how the comment field looks on the screen is not recorded.
+//!
+//! A closed drawer's terminal keeps the drawer's size, which a prompt with a file's contents (a
+//! Create file of a memory file) easily outgrows. Then the terminal, which nobody sees, gets more
+//! rows ([`Chat::make_room`]), and Claude Code draws the prompt again whole; the card waits for
+//! that a moment before it sends the user to the terminal. Claude Code's warning about where a
+//! file tool really writes ("This will modify … via a symlink") is drawn in the warning colour.
 use super::*;
 
 /// How long the card must have shown a prompt before a choice is taken: a second click meant for
@@ -20,6 +26,12 @@ pub(super) const TOP_HIDDEN: &str =
 pub(super) const TOO_WIDE: &str = "A row of this request does not fit the card. Answer it in the terminal.";
 pub(super) const READ_ALL: &str = "Scroll to the end of the request to answer it.";
 pub(super) const NOT_SEEN: &str = "This request has only just appeared. Read it, then answer.";
+pub(super) const MAKING_ROOM: &str = "This request is taller than the terminal. Making room to show all of it…";
+/// The fewest and the most rows a closed drawer's terminal gets so that a prompt fits.
+const ROOM_ROWS: (usize, usize) = (60, 200);
+/// How long Claude Code has to draw a prompt again in the taller terminal before the card sends
+/// the user to the terminal (or grows it again).
+pub(super) const REDRAW: Duration = Duration::from_millis(1500);
 /// The rows the wheel and the More button move by.
 const WHEEL: usize = 3;
 const MONO: f32 = 11.5;
@@ -46,6 +58,39 @@ pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
     let whole = rows.is_some();
     let choices = prompt.menu.texts();
     Some(Prompt { rows: rows.unwrap_or(prompt.body), question: prompt.question, choices, whole })
+}
+
+/// The screen shows a permission prompt whose own top rule is above it.
+fn top_hidden(screen: &Screen) -> bool {
+    crate::attention::screen_permission_prompt(screen) && shown(screen).is_some_and(|prompt| !prompt.whole)
+}
+
+impl Chat {
+    /// A permission prompt taller than the terminal while the drawer is closed: the terminal, which
+    /// nobody sees then, gets more rows (as many again, at least [`ROOM_ROWS`]`.0`, at most
+    /// `.1`), with its width kept so that nothing rewraps. Claude Code draws its screen again at the
+    /// new size, and the prompt whole. Once per [`REDRAW`]; the drawer gives the terminal its own
+    /// size again when it opens. True when the terminal grew.
+    pub(in crate::view::chat) fn make_room(&mut self, term: &mut crate::term::Term, now: Instant) -> bool {
+        let closed = self.drawer == Drawer::Closed && self.enabled && !self.menus_off;
+        if !closed || self.making_room(now) || term.screen.modes().alt_screen || !top_hidden(&term.screen) {
+            return false;
+        }
+        let rows = term.screen.rows();
+        if rows >= ROOM_ROWS.1 {
+            return false;
+        }
+        let grown = term.resize(term.screen.cols(), (rows * 2).clamp(ROOM_ROWS.0, ROOM_ROWS.1));
+        if grown {
+            self.room_at = Some(now);
+        }
+        grown
+    }
+
+    /// The terminal got more rows a moment ago: Claude Code is drawing the prompt again.
+    pub(in crate::view::chat) fn making_room(&self, now: Instant) -> bool {
+        self.room_at.is_some_and(|at| now.saturating_duration_since(at) < REDRAW)
+    }
 }
 
 /// The screen still shows this prompt, row for row: its menu, for the highlight.
@@ -173,6 +218,8 @@ enum Line {
     /// The prompt's first row: what is asked for, and by whom.
     Head(String),
     Text(String),
+    /// Claude Code's warning about where a file tool really writes (`screens::warning`).
+    Warn(String),
     Rule,
 }
 
@@ -201,6 +248,7 @@ impl View {
     fn flow(&mut self, prompt: &Prompt, width: f32) {
         let per = ((width / if self.mono > 0.0 { self.mono } else { MONO_W }).floor() as usize).max(MIN_CHARS);
         let mut lines = Vec::new();
+        let warning = screens::warning(&prompt.rows).unwrap_or_default();
         for (i, row) in prompt.rows.iter().enumerate() {
             if screens::is_rule(row) {
                 lines.push(Line::Rule);
@@ -209,7 +257,11 @@ impl View {
             let chars: Vec<char> = row.chars().collect();
             for part in chars.chunks(per) {
                 let text: String = part.iter().collect();
-                lines.push(if i == 0 { Line::Head(text) } else { Line::Text(text) });
+                lines.push(match () {
+                    _ if i == 0 => Line::Head(text),
+                    _ if warning.contains(&i) => Line::Warn(text),
+                    _ => Line::Text(text),
+                });
             }
         }
         if self.lines != lines {
@@ -245,6 +297,11 @@ impl Card {
     /// The card answers the permission prompt on the screen from the screen alone.
     pub(in crate::view::chat) fn prompt_answers(&self) -> bool {
         self.prompt.as_ref().is_some_and(|prompt| prompt.whole)
+    }
+
+    /// The card shows a permission prompt read from the screen whose top is above the terminal.
+    pub(in crate::view::chat) fn prompt_cut(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|prompt| !prompt.whole)
     }
 
     /// The wheel over the card scrolls a prompt longer than the card.
@@ -323,7 +380,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit, shown: Prompt) -> boo
         _ => return false,
     };
     if !shown.whole {
-        chat.question.error = Some(TOP_HIDDEN);
+        chat.question.error = Some(if chat.making_room(now) { MAKING_ROOM } else { TOP_HIDDEN });
         return true;
     }
     if target.is_some() {
@@ -375,6 +432,7 @@ impl Draw<'_> {
         let title = ("Claude Code asks for permission", crate::view::look::TERMINAL);
         self.head(p, hits, Rect::new(x, y, w, cards::HEAD), "", title, "", close);
         y += cards::HEAD + 10.0;
+        let making_room = chat.making_room(self.now);
         let view = &mut chat.question.prompt_view;
         view.mono = p.measure(Face::Mono, MONO, "MMMMMMMMMM") / 10.0;
         view.show(self.now);
@@ -387,21 +445,27 @@ impl Draw<'_> {
         for line in view.lines.iter().skip(view.scroll).take(view.room) {
             let cy = ly + LINE / 2.0;
             ly += LINE;
-            let (face, text, size) = match line {
+            let (face, text, size, ink) = match line {
                 Line::Rule => {
                     p.fill(Rect::new(inner.x, cy, inner.w, p.px()), pal.line);
                     continue;
                 }
-                Line::Head(text) => (Face::Semibold, text, 12.5),
-                Line::Text(text) => (Face::Mono, text, MONO),
+                Line::Head(text) => (Face::Semibold, text, 12.5, pal.text),
+                Line::Text(text) => (Face::Mono, text, MONO, pal.text),
+                Line::Warn(text) => {
+                    // A bar in the well's margin marks the warning's rows.
+                    p.fill(Rect::new(well.x + 4.0, cy - LINE / 2.0, 3.0, LINE), pal.warn);
+                    (Face::Mono, text, MONO, pal.warn)
+                }
             };
             clipped |= p.measure(face, size, text) > inner.w;
-            p.text(face, size, inner.x, cy, text, pal.text, inner.w);
+            p.text(face, size, inner.x, cy, text, ink, inner.w);
         }
         view.clipped = clipped;
         let more = view.lines.len().saturating_sub(view.scroll + view.room);
         let can_answer = prompt.whole && view.read_all() && !view.clipped;
         let status = notice.or(match () {
+            _ if !prompt.whole && making_room => Some(MAKING_ROOM),
             _ if !prompt.whole => Some(TOP_HIDDEN),
             _ if view.clipped => Some(TOO_WIDE),
             _ if !view.read_all() => Some(READ_ALL),

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Further accounts no longer ask before every memory write. Claude Code asked because their
+  `projects` folder is a link to the first account's. Switch now adds that folder to the account's
+  `settings.json` under `permissions.additionalDirectories`, at start, before each launch and
+  after Link. Only that entry is added: the rest of the file stays as it was, a backup is kept,
+  and a file that isn't valid JSON is left alone. The settings sync keeps the entry in every
+  sharing account, once.
+- Chat shows a permission request taller than the terminal, such as creating a memory file, as a
+  card. Before, it said "Answer the permission question in the terminal." While the terminal is
+  hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude
+  Code's "This will modify … via a symlink" warning is highlighted in the card.
+- A further account that has no `settings.json` yet gets the shared settings along with that
+  entry, instead of waiting for a setting to change.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible

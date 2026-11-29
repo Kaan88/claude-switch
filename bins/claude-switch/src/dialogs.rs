@@ -700,6 +700,9 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
         ACT_LINK => {
             if let Err(e) = st.source.share_apply(&a) {
                 st.error("Not every link was made", e.to_string());
+            } else if let Err(e) = st.source.settings_sync(&st.config) {
+                // The sync lists the new link's folder in the account's settings.json.
+                st.error("The link's folder was not added to Claude Code's settings", e.to_string());
             }
             st.dialog = Some(accounts(st, now));
         }

@@ -74,7 +74,7 @@ fn is_empty_real_dir(dir: &Path) -> bool {
         && std::fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_none())
 }
 
-fn state_of(source: &Path, target: &Path) -> LinkState {
+pub(crate) fn state_of(source: &Path, target: &Path) -> LinkState {
     let Ok(src) = std::fs::metadata(source) else { return LinkState::NoSource };
     let Ok(dst) = std::fs::symlink_metadata(target) else { return LinkState::Missing };
     if src.is_dir() {
