@@ -382,7 +382,9 @@ fn joined_words(text: &str, low: &str) -> bool {
 /// `~/` is dropped; other punctuation in front (`_private`) reaches the letters after it.
 fn word_match(text: &str, low: &str) -> bool {
     let low = without_path_start(low);
-    if low.starts_with(|c: char| !c.is_alphanumeric() && (LITERAL_START.contains(c) || !c.is_ascii())) {
+    let literal_start = low.starts_with(|c: char| !c.is_alphanumeric() && (LITERAL_START.contains(c) || !c.is_ascii()));
+    // A word with no letter or digit at all (`&` in "R & D", `=>`, a French `?`) has none to reach.
+    if literal_start || !low.contains(char::is_alphanumeric) {
         return phrase_match(text, low);
     }
     let mut prev = None;
@@ -685,6 +687,15 @@ mod tests {
         assert!(word_match("fix the parser", "parser."), "trailing punctuation still drops");
         let f = fields(None, "Ship 🚀 today", "", "a");
         assert!(Query::parse("🚀").score(&f).is_some() && Query::parse("🎉").score(&f).is_none());
+    }
+
+    #[test]
+    fn a_word_of_symbols_only_matches_as_written() {
+        let f = fields(None, "Tom & Jerry: R & D => quoi ?", "", "a");
+        let hit = |q: &str| Query::parse(q).score(&f).is_some();
+        assert!(hit("Tom & Jerry") && hit("r & d") && hit("=>") && hit("quoi ?") && hit("&"));
+        let plain = fields(None, "Tom and Jerry", "", "a");
+        assert!(Query::parse("tom & jerry").score(&plain).is_none() && Query::parse("=>").score(&plain).is_none());
     }
 
     #[test]

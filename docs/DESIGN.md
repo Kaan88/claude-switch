@@ -1365,7 +1365,8 @@ run). Quotes and brackets around a typed word (`'turkish'`, `` `parser` ``, curl
 `(draft)`) and sentence punctuation after it (`parser.`, `B,`) are not looked for. A search word
 that then begins with `. # - @ $ ~ / +`, a symbol or an emoji (`.env`, `#42`, `--resume`) matches
 as written, anywhere, after a path's start (`~/`, `./`, `../`) is dropped and with either slash
-matching either; other punctuation in front (`_private`) reaches the letters after it.
+matching either; so does a word with no letter or digit at all (`&` in "R & D", `=>`); other
+punctuation in front (`_private`) reaches the letters after it.
 Short labels (the local name, the folder name, the branch, the
 topic and, where the list groups by project, the project name) take those and also the toolkit's
 fuzzy match, but only one whose runs of consecutive matched letters each begin a word or are at
