@@ -1001,7 +1001,9 @@ compaction off (in any handover mode, due or not, verified or not, before sampli
 so each is read once and its file closed. Several switches before that keep one flat list of at
 most four; one dropped beyond that makes the newest attachment unverified. A left transcript
 that cannot be opened (gone before the switch) or read to its end, wherever it is in the list,
-leaves what it launched unknown; that work may still report into every later session of the
+leaves what it launched unknown. One that ends in a record Claude Code is still writing (no final
+newline yet) is not lost: it counts as still being checked and is read again on the next poll,
+and only a record still incomplete after 20 seconds makes it lost. For a lost one, that work may still report into every later session of the
 process, so this attachment and every later one in that process count as unverified, and their
 automatic handover pauses after the wait below and offers the manual command. A new process
 carries nothing and starts verified.
@@ -1029,10 +1031,14 @@ past the summary's offset: Claude Code appends bookkeeping while idle (the owner
 show cost, last-prompt, title, hook and turn-duration, away-summary, snapshot and context
 records after the last turn), and those alone do not count. A user or assistant record, a
 queued item, a compaction, a queued command, an incomplete or unreadable record, a kind Switch
-does not know, a shorter file, or more than 8 MiB appended all count as a change
+does not know, a shorter file, a file of the same size with a new modification time (written
+again), or more than 8 MiB appended all count as a change
 (`file-history-delta` and `permission_retry` records among them: the owner's transcripts never
 show them after a turn, and a permission retry carries text Claude hears at the next prompt).
-What was read is remembered per transcript and summary, so each appended byte is parsed once. While the tab's identity is being rechecked (the tab has
+What was read is remembered per transcript and summary (the size and modification time read
+through), so each appended byte is parsed once, and a change once found stays one: a file that
+shrank, or was written again at the same size, never counts as covered again, even if it then
+grows with bookkeeping only. While the tab's identity is being rechecked (the tab has
 no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
 the step's deadline (whose notice then says the session could not be verified), and a summary
 that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
@@ -1060,10 +1066,14 @@ again instead). A failed check before the Enter takes the typed line back off (o
 line, at rest) and stops the handover with the reason; if the handover has stopped meanwhile (a
 deadline, say), its `/clear` is never entered. Chat stays locked while the `/clear` is in the
 gate's hands, so what the gate records next is about it: after the Enter, a `/clear` withdrawn,
-left on the input, interrupted with nothing in flight, or whose Enter could not be written
-stops the handover at once (rather than waiting to follow while the user might go on to another
-session), and a stopped handover's `/clear` waiting for a press of Enter is dropped, never
-entered. Only after its Enter does another notice in the box (a command of the user's refused
+left on the input, or interrupted with nothing in flight stops the handover at once (rather than waiting to follow while the user might go on to another
+session). If the Enter itself could not be written, the line is never left for a later press
+of Enter: the gate takes it back off the same way (Ctrl+U, only while the input shows exactly
+`/clear` at rest), and the handover stops saying so; if it cannot (the input shows other text,
+say), the box and the handover's notice say that `/clear` is still on the CLI input. Typing in
+the terminal while the handover's `/clear` waits for its Enter lets go of it, and the handover
+stops saying that the user typed in the terminal (and that if the user's own Enter ran
+`/clear`, the session was cleared without the handover), not that Claude Code refused it. Only after its Enter does another notice in the box (a command of the user's refused
 meanwhile) not stop it, since stopping once `/clear` ran would leave the session cleared without
 the handover. The handover is sent only into the session that `/clear` started: one that had no
 transcript when the tab followed it, or one read and found to hold no message of its own; a

@@ -56,6 +56,17 @@ pub(crate) const WITHHELD_INPUT: &str = "something was typed or left in the box 
 /// For the handover's step (`Chat::clear_withheld`).
 pub(crate) const WITHHELD_CHANGED: &str = "the old session changed after the handover was saved";
 pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
+/// Terminal input while the handover's `/clear` waited for its Enter: Switch let go of it.
+pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the handover's /clear waited for its \
+    Enter, so Switch did not enter it (if your own Enter ran it, the session was cleared without the handover)";
+/// The Enter of the handover's `/clear` could not be written.
+pub(crate) const WITHHELD_ENTER_FAILED: &str =
+    "the Enter for /clear could not be written to the terminal, so /clear was taken off the input again";
+pub(crate) const WITHHELD_CLEAR_LEFT: &str =
+    "the Enter for /clear could not be written to the terminal, and /clear is still on the CLI input";
+/// In the box when the handover's `/clear` is left on the CLI input.
+pub(super) const CLEAR_LEFT: &str =
+    "The handover's /clear could not be entered and is still on the CLI input: clear it in the terminal.";
 pub(super) const NO_QUIET_PROMPT: &str = "No quiet, empty Claude Code prompt is visible. Check the terminal.";
 pub(super) const NOT_EMPTY: &str = "The CLI input line is not visibly empty. Wait or use the terminal.";
 pub(super) const INPUT_HAS_TEXT: &str =
@@ -880,13 +891,16 @@ impl AppState {
                             rename,
                         );
                         let chat = &mut tab.pane.as_mut().unwrap().chat;
+                        let job_failed = !entered && chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
                         if !from_editor && entered && chat.demo {
                             // No CLI behind the demo to let go of it.
                             chat.staging.result = Some(CommandResult::Taken);
-                        } else if !from_editor && (rename || entered) {
+                        } else if !from_editor && (rename || entered || job_failed) {
                             // A failed managed Enter is withdrawn and retried, never left in the
-                            // composer's manual Press Enter state.
-                            let retry = rename && !entered;
+                            // composer's manual Press Enter state. A handover's /clear whose Enter
+                            // failed is withdrawn the same way (exactly its line, at rest), never
+                            // left for a later Enter.
+                            let retry = !entered;
                             let (step, epoch, due) = if retry {
                                 (OwnedStep::Withdraw { presses: 0 }, chat.output_epoch.wrapping_sub(1), now)
                             } else {
@@ -1099,7 +1113,7 @@ impl AppState {
         chat.staging.echo =
             Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
         if let Some(guard) = guard {
-            chat.job_clear = Some(super::JobClear { guard, typed: Instant::now() });
+            chat.job_clear = Some(super::JobClear { guard, typed: Instant::now(), enter_failed: false });
             chat.staging.result = None;
         }
     }
@@ -1137,8 +1151,18 @@ fn settle_job_clear(tab: &mut Tab) -> bool {
     }
     let staging = &chat.staging;
     let in_flight = staging.echo.is_some() || staging.owned.is_some() || staging.retry.is_some();
+    let enter_failed = chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
     match staging.result {
         Some(CommandResult::Taken | CommandResult::Unknown) => {}
+        Some(CommandResult::Withdrawn) if enter_failed => {
+            chat.clear_withheld.get_or_insert(WITHHELD_ENTER_FAILED);
+        }
+        Some(CommandResult::Left) if enter_failed => {
+            if chat.clear_withheld.is_none() {
+                chat.refused(CLEAR_LEFT, None);
+            }
+            chat.clear_withheld.get_or_insert(WITHHELD_CLEAR_LEFT);
+        }
         Some(CommandResult::Withdrawn | CommandResult::Left) => {
             chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
         }
@@ -1152,6 +1176,15 @@ fn settle_job_clear(tab: &mut Tab) -> bool {
 }
 
 impl Chat {
+    /// The handover's own `/clear` is typed and not entered yet: waiting for its echo or its
+    /// Enter, or being taken back off the input.
+    pub(in crate::view::chat) fn job_clear_before_enter(&self) -> bool {
+        self.job_clear.is_some()
+            && (self.staging.echo.is_some()
+                || self.staging.retry.is_some()
+                || self.staging.owned.as_ref().is_some_and(|owned| matches!(owned.step, OwnedStep::Withdraw { .. })))
+    }
+
     /// The handover is over: a `/clear` of its still waiting for a press of Enter (after a failed
     /// write) is dropped; one still in the gate's hands checks the job itself and is withheld.
     pub(in crate::view::chat) fn end_job_clear(&mut self) {
@@ -1778,10 +1811,15 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         if !rename {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.queue = None;
-            chat.staging.retry = Some(input);
-            chat.refused(ENTER_ONLY, None);
-            if chat.job_clear.is_some() {
-                chat.clear_withheld = Some(WITHHELD_NOT_TAKEN);
+            if let Some(clear) = chat.job_clear.as_mut() {
+                // The handover's /clear: no Press Enter for it later. The caller takes the line
+                // back off; `settle_job_clear` says what became of it.
+                clear.enter_failed = true;
+                chat.error = None;
+                chat.retry = None;
+            } else {
+                chat.staging.retry = Some(input);
+                chat.refused(ENTER_ONLY, None);
             }
         }
         return false;

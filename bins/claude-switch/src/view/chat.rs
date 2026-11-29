@@ -241,6 +241,8 @@ pub(crate) struct JobClear {
     pub guard: ClearGuard,
     /// When its keys went: input of the user's after this withholds its Enter.
     pub typed: Instant,
+    /// Its Enter could not be written: the line is being taken back off the input.
+    pub enter_failed: bool,
 }
 
 #[derive(Default)]
@@ -415,7 +417,13 @@ impl Chat {
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.last_terminal_input = Some(Instant::now());
         question::disarm_handover_read(self, "the user sent terminal input");
+        // The handover's /clear waiting for its Enter is let go of: say that the user's typing
+        // stopped it (their own Enter may have run it), not that Claude Code refused it.
+        let clear_waiting = self.job_clear_before_enter();
         self.interrupt_submission();
+        if clear_waiting {
+            self.clear_withheld = Some(submission::WITHHELD_TERMINAL);
+        }
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).
         self.question.cli_agent = None;

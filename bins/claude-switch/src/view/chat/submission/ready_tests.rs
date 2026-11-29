@@ -1711,8 +1711,13 @@ fn a_clear_in_flight_when_its_handover_stops_is_taken_back_not_entered() {
     f.tab().pane.as_mut().unwrap().note_terminal_input();
     let writes = settle_with(&mut f, "/clear x");
     assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
-    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_TAKEN));
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_TERMINAL), "the user's typing, not a refusal");
     assert!(f.chat().job_clear.is_none());
+    let now = f.now;
+    assert!(f.app.in_place_tick(now), "the handover stops, saying why");
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("you typed in the terminal") && notice.contains("if your own Enter ran it"), "{notice}");
+    assert!(!notice.contains("did not take"), "{notice}");
 
     // Same, but the handover stops (here its deadline) before the echo: never entered.
     let mut f = Live::new();
@@ -1748,7 +1753,8 @@ fn a_handovers_clear_not_taken_after_its_enter_stops_it_and_a_stopped_jobs_clear
     let scratch = crate::testing::Scratch::created("cs-clear-after-enter");
     let file = scratch.join("old.jsonl");
     std::fs::write(&file, "{}\n").unwrap();
-    // The Enter could not be written: not taken; the job stops; "Press Enter" refuses its /clear.
+    // The Enter could not be written: no Press Enter for it; exactly its line comes off the
+    // input again (Ctrl+U at rest), and the job stops saying so.
     let mut f = Live::new();
     f.show(PLAIN_IDLE);
     f.pass(SECOND);
@@ -1758,16 +1764,47 @@ fn a_handovers_clear_not_taken_after_its_enter_stops_it_and_a_stopped_jobs_clear
     f.chat().fail_enter_once = true;
     input_holds(&mut f, "/clear");
     f.pass(SECOND);
-    assert_eq!(f.chat().error, Some(ENTER_ONLY));
-    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_TAKEN));
+    assert_eq!(f.writes(), [b"\r".to_vec()], "the Enter that failed");
+    assert_ne!(f.chat().error, Some(ENTER_ONLY));
+    assert!(f.chat().staging.retry.is_none() && f.chat().clear_withheld.is_none());
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+    assert!(writes.iter().any(|w| w == b"\x15"), "the line comes off: {writes:?}");
+    assert_eq!(f.chat().staging.result, Some(CommandResult::Withdrawn));
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_ENTER_FAILED));
+    assert!(f.chat().job_clear.is_none());
     let now = f.now;
     assert!(f.app.in_place_tick(now));
     assert!(f.tab().in_place.is_none());
     f.writes();
     AppState::retry_enter(f.tab(), now);
     assert!(f.writes().is_empty(), "no Enter for a stopped handover's /clear");
-    assert_eq!(f.chat().error, Some(CLEAR_STOPPED));
-    assert!(f.chat().job_clear.is_none());
+
+    // Same, but the input no longer reads exactly /clear (the user added to it): never cleared;
+    // the user is told that /clear is still on the input.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.writes();
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "the Enter that failed");
+    let mut writes = Vec::new();
+    for _ in 0..4 {
+        input_holds(&mut f, "/clear and more");
+        f.pass(SECOND);
+        writes.extend(f.writes());
+    }
+    assert!(writes.is_empty(), "nothing typed over the user's text: {writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_CLEAR_LEFT));
+    assert_eq!(f.chat().error, Some(CLEAR_LEFT));
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("still on the CLI input"), "{notice}");
 
     // Entered, but Claude Code did not take it (the line stays): taken off, and the job stops at
     // once instead of waiting to follow a session the user might go on to meanwhile.

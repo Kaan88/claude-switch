@@ -124,37 +124,46 @@ const COVER_READ: u64 = 8 * 1024 * 1024;
 
 /// Whether `file` still holds no more conversation than a summary made at `stamp` covered: it is
 /// unchanged, or only bookkeeping records were appended after the summary's offset. Anything
-/// else counts as a change: a shorter file, a record not yet complete, one that does not parse,
-/// a user or assistant record, a queued item, a compaction, a queued command, a kind Switch does
-/// not know.
+/// else counts as a change: a shorter file, the same size with a new modification time (it was
+/// rewritten), a record not yet complete, one that does not parse, a user or assistant record, a
+/// queued item, a compaction, a queued command, a kind Switch does not know.
 ///
 /// The UI checks this several times a tick: what was read for a (file, summary) is remembered,
-/// so each appended byte is parsed once (a change, once found, stays one).
+/// so each appended byte is parsed once. A change, once found, stays one: a file that shrank
+/// and grew again is never read from the old offset as if it had only grown.
 pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
     use std::collections::HashMap;
-    /// Per (transcript, summary): read through this offset, and whether it still covers.
-    type Read = HashMap<(PathBuf, Stamp), (u64, bool)>;
+    /// Per (transcript, summary): the file as last read through, and whether it still covers.
+    type Read = HashMap<(PathBuf, Stamp), (Stamp, bool)>;
     static READ: Mutex<Option<Read>> = Mutex::new(None);
     let Some(now) = stamp(file) else { return false };
-    if now == sampled {
-        return true;
-    }
     let key = (file.to_owned(), sampled);
     let Ok(mut read) = READ.lock() else { return false };
     let read = read.get_or_insert_with(HashMap::new);
-    let (from, still) = read.get(&key).copied().unwrap_or((sampled.1, true));
-    if !still || now.1 < from || now.1 - sampled.1 > COVER_READ {
+    let (last, still) = read.get(&key).copied().unwrap_or((sampled, true));
+    if !still {
         return false;
     }
-    if now.1 == from {
+    if now == last {
         return true;
     }
-    // A record still being written is a change for now, but is read again once complete.
-    let Some(ok) = appended_bookkeeping(file, from, now.1) else { return false };
+    // Not grown since the last read (shorter, or as long but written again), or grown past what
+    // is read through: a change for good.
+    let ok = if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
+        false
+    } else {
+        // A record still being written is a change for now, but is read again once complete.
+        let Some(ok) = appended_bookkeeping(file, last.1, now.1) else { return false };
+        ok
+    };
     if read.len() > 64 {
-        read.clear();
+        // Forget what can be read again from the summary's offset; a change found is kept.
+        read.retain(|_, (_, still)| !*still);
+        if read.len() > 64 {
+            read.clear();
+        }
     }
-    read.insert(key, (now.1, ok));
+    read.insert(key, (now, ok));
     ok
 }
 
@@ -228,9 +237,14 @@ enum Left {
     Cursor(BackgroundCursor),
     /// A left transcript. Its watch is opened at the switch, so that a later delete (Switch's
     /// own, after an in-place handover) does not stop it from being read to the end. `ready`:
-    /// the watch already started from the work carried before it.
-    Transcript { file: PathBuf, floor: u64, watch: Option<Box<BackgroundWatch>>, ready: bool },
+    /// the watch already started from the work carried before it. `partial`: since when its last
+    /// record has been seen still being written.
+    Transcript { file: PathBuf, floor: u64, watch: Option<Box<BackgroundWatch>>, ready: bool, partial: Option<Instant> },
 }
+
+/// How long a left transcript may end in a record still being written before it counts as lost.
+/// Claude Code writes a record at once; one left half written this long was cut off.
+const PARTIAL_GRACE: Duration = Duration::from_secs(20);
 
 impl Cursor {
     /// The cursor for a session the same process went on to from `left`.
@@ -251,7 +265,13 @@ impl Cursor {
             let taken = taken.filter(|watch| watch.matches(file, left.floor)).map(Box::new);
             let ready = taken.is_some();
             let watch = taken.or_else(|| BackgroundWatch::new(file, left.floor).ok().map(Box::new));
-            next.lefts.push_back(Left::Transcript { file: file.clone(), floor: left.floor, watch, ready });
+            next.lefts.push_back(Left::Transcript {
+                file: file.clone(),
+                floor: left.floor,
+                watch,
+                ready,
+                partial: None,
+            });
         }
         // The worker settles the list on every poll; only switches faster than that pile up.
         // Beyond the cap the oldest is dropped unread, so this attachment cannot be verified.
@@ -284,7 +304,7 @@ impl Cursor {
                     self.carry = std::mem::take(&mut old.carry);
                     self.uncertain |= old.uncertain;
                     let watch = old.watch.take();
-                    if let (Some(watch), Some(Left::Transcript { file, floor, watch: slot, ready })) =
+                    if let (Some(watch), Some(Left::Transcript { file, floor, watch: slot, ready, .. })) =
                         (watch, self.lefts.front_mut())
                         && !*ready
                         && watch.matches(file, *floor)
@@ -296,7 +316,7 @@ impl Cursor {
                         self.lefts.push_front(left);
                     }
                 }
-                Left::Transcript { file, floor, watch, ready } => {
+                Left::Transcript { file, floor, watch, ready, partial } => {
                     if watch.is_none() {
                         *watch = BackgroundWatch::new(file, *floor).ok().map(Box::new);
                     }
@@ -310,8 +330,15 @@ impl Cursor {
                     let read = match watch.poll(yield_now) {
                         Ok(BackgroundProgress::Scanning) => return Some(Background::Scanning),
                         Ok(BackgroundProgress::Ready(_)) => true,
+                        // The last record is still being written: read it again on the next poll.
+                        // Only one never completed within the grace counts as lost.
+                        Ok(BackgroundProgress::Partial)
+                            if partial.get_or_insert_with(Instant::now).elapsed() < PARTIAL_GRACE =>
+                        {
+                            return Some(Background::Scanning);
+                        }
                         // Keep what it read; the rest of that transcript is unknown.
-                        Err(_) => false,
+                        Ok(BackgroundProgress::Partial) | Err(_) => false,
                     };
                     self.carry = watch.carry();
                     if read {
@@ -356,7 +383,8 @@ fn scan_background(
     let polled = cursor.watch.as_mut().unwrap().poll(yield_now);
     match polled {
         Err(_) => Background::Unreadable,
-        Ok(BackgroundProgress::Scanning) => Background::Scanning,
+        // The current transcript's last record is still being written: checked again next scan.
+        Ok(BackgroundProgress::Scanning | BackgroundProgress::Partial) => Background::Scanning,
         Ok(_) if cursor.uncertain => Background::Unreadable,
         Ok(BackgroundProgress::Ready(Some(work))) => Background::Open(work),
         Ok(BackgroundProgress::Ready(None)) => Background::Clear,
@@ -1464,6 +1492,96 @@ mod tests {
         assert!(!covers(&file, sampled), "shorter");
         std::fs::remove_file(&file).unwrap();
         assert!(!covers(&file, sampled), "gone");
+    }
+
+    #[test]
+    fn a_left_transcript_ending_in_a_record_still_being_written_is_read_again_not_lost() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry-partial");
+        let [a, b] = ["a", "b"].map(|name| folder.join(format!("{name}.jsonl")));
+        let half = "{\"type\":\"system\",\"subtype\":\"turn_dura";
+        std::fs::write(&a, launch("toolu_a", "agent-a") + half).unwrap();
+        std::fs::write(&b, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        auto.attach("b", || 0, Some(&b), true);
+        let cursor = auto.background_cursor.clone();
+        // Claude Code is still writing A's last record: still checking, not lost.
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        append(&a, "tion\"}\n");
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&b, &done("agent-a", "toolu_a"));
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Clear), "verified, not lost");
+        // A later session of the process is not marked unverified either.
+        let c = folder.join("c.jsonl");
+        std::fs::write(&c, "").unwrap();
+        auto.attach("c", || 0, Some(&c), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear));
+
+        // A record that never completes within the grace: then the file counts as lost.
+        std::fs::write(&a, launch("toolu_a", "agent-a") + half).unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        auto.attach("b", || 0, Some(&b), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        for left in &mut cursor.lock().unwrap().lefts {
+            if let Left::Transcript { partial: Some(since), .. } = left {
+                *since = Instant::now().checked_sub(PARTIAL_GRACE).unwrap();
+            }
+        }
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Unreadable));
+        assert!(auto.carries_from().is_empty() && cursor.lock().unwrap().uncertain);
+    }
+
+    #[test]
+    fn a_rewrite_of_the_same_size_or_a_shrink_is_a_change_for_good() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers-rewrite");
+        let file = folder.join("s.jsonl");
+        let touch = |at: std::time::SystemTime| {
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        };
+        let base = "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n";
+        let later = |stamp: Stamp| stamp.0 + Duration::from_secs(5);
+
+        // The same size with a new modification time, nothing read for it yet: rewritten.
+        std::fs::write(&file, base).unwrap();
+        let sampled = stamp(&file).unwrap();
+        std::fs::write(&file, base.replace("done", "gone")).unwrap();
+        touch(later(sampled));
+        assert_eq!(stamp(&file).unwrap().1, sampled.1);
+        assert!(!covers(&file, sampled), "rewritten in place");
+        std::fs::write(&file, base).unwrap();
+        touch(sampled.0);
+        assert!(!covers(&file, sampled), "still a change, though it looks as sampled again");
+
+        // The same, after bookkeeping was read: rewritten since that read.
+        std::fs::write(&file, base).unwrap();
+        touch(sampled.0 - Duration::from_secs(60));
+        let sampled = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"last-prompt\"}\n");
+        assert!(covers(&file, sampled));
+        let read = stamp(&file).unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("done", "gone")).unwrap();
+        touch(later(read));
+        assert!(!covers(&file, sampled), "the same size as read, written again");
+
+        // A shrink is stored: growing back past the old offset with bookkeeping does not cover.
+        std::fs::write(&file, base).unwrap();
+        touch(sampled.0 - Duration::from_secs(120));
+        let sampled = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"last-prompt\"}\n");
+        assert!(covers(&file, sampled));
+        let through = stamp(&file).unwrap().1 as usize;
+        std::fs::write(&file, "").unwrap();
+        assert!(!covers(&file, sampled), "shorter");
+        // A new conversation exactly as long as what was read, then a bookkeeping record.
+        let empty = "{\"type\":\"user\",\"message\":{\"content\":\"\"}}\n".len();
+        let user = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n", "x".repeat(through - empty));
+        assert_eq!(user.len(), through);
+        std::fs::write(&file, format!("{user}{{\"type\":\"last-prompt\"}}\n")).unwrap();
+        assert!(!covers(&file, sampled), "grown again after a shrink");
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub struct BackgroundWatch {
 #[derive(Debug, PartialEq, Eq)]
 pub enum BackgroundProgress {
     Scanning,
+    /// Read to the end but the last record has no final newline yet (Claude Code is still
+    /// writing it): poll again; what came before it is kept.
+    Partial,
     Ready(Option<BackgroundWork>),
 }
 
@@ -135,7 +138,7 @@ impl BackgroundWatch {
         } else if yield_now() {
             Ok(BackgroundProgress::Scanning)
         } else {
-            Err(io::Error::new(io::ErrorKind::InvalidData, "Transcript has a partial record"))
+            Ok(BackgroundProgress::Partial)
         }
     }
 }
@@ -448,7 +451,8 @@ mod tests {
         }
         assert_eq!(open(&path).unwrap(), None);
         write!(file, "{{").unwrap();
-        assert!(open(&path).is_err());
+        let partial = BackgroundWatch::new(&path, 0).unwrap().poll(|| false).unwrap();
+        assert_eq!(partial, BackgroundProgress::Partial, "never all clear while a record is half written");
     }
 
     #[test]
@@ -552,7 +556,7 @@ mod tests {
         write!(file, "{{").unwrap(); // A record started before attachment should not be parsed.
         let floor = file.metadata().unwrap().len();
         let mut watch = BackgroundWatch::new(&path, floor).unwrap();
-        assert!(watch.poll(|| false).is_err(), "wait for the partial old record's final newline");
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Partial, "wait for the final newline");
         writeln!(file, "}}").unwrap();
         assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
         for record in shell("new", "new-id") {
