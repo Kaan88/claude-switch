@@ -114,9 +114,32 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
         _ => None,
     };
     let Some((setting, value)) = change else { return };
-    if let Err(e) = st.source.set_claude_setting(&st.config, setting, value) {
-        st.error("Claude Code's setting was not saved", e.to_string());
+    match st.source.set_claude_setting(&st.config, setting, value) {
+        Ok(saved) => {
+            // Another account's change since the last sync was brought in first, not overwritten.
+            if saved.first.spread() {
+                let text = "Another account's Claude Code settings had changed; they were brought in line before \
+                            saving, and the replaced files were backed up.";
+                st.toast(text.into(), std::time::Instant::now());
+            }
+            // Saved; an account that could not be written gets it at a later sync.
+            let failed: Vec<&str> =
+                saved.first.failed.iter().chain(&saved.then.failed).map(|f| f.why.as_str()).collect();
+            if !failed.is_empty() {
+                let text = format!(
+                    "Saved in the master account; not every account got it yet (they get it at the next sync): {}",
+                    failed.join(" ")
+                );
+                st.warn("Not shared yet", text);
+            }
+        }
+        Err(e) => st.error("Claude Code's setting was not saved", e.to_string()),
     }
+    refresh(st);
+}
+
+/// The page's rows read again.
+fn refresh(st: &mut AppState) {
     let rows = rows(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == CLAUDE_CODE

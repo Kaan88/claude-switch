@@ -1,0 +1,33 @@
+# A Write into a folder reached through a junction outside the work folder, as a further account's
+# auto-memory goes through its `projects` link to the first account's (Claude Code 2.1.332 asks
+# "This will modify <real path> (outside working directory) via a symlink"). The prompt is then
+# made taller than the terminal, and the terminal taller again, as Chat does with a closed drawer.
+# One model request; the junction is made in Claude Code's shell mode and goes with the scratch
+# folder.
+#: args --permission-mode default
+#: size 100 40
+#: seconds 40
+start
+send \e[200~!mkdir -p ../linked-target && cmd //c mklink /J linked ..\\linked-target\e[201~
+sleep 1000
+send \r
+sleep 1500
+quiet 1500 15000
+send Use the Write tool to create linked/note.md containing the numbers 1 to 20, one per line. Nothing else.
+sleep 800
+send \r
+need Do you want to create 120000
+sleep 1500
+snap write
+resize 100 16
+sleep 1500
+quiet 1500 10000
+snap short
+resize 100 100
+sleep 1500
+quiet 1500 10000
+snap regrown
+send \e
+sleep 2000
+quiet 1500 30000
+snap declined

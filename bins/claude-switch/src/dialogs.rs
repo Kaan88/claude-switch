@@ -718,7 +718,7 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             }
             st.save_config();
             match st.source.settings_sync(&st.config) {
-                Ok(report) if report.settings.is_some() || !report.prefs.is_empty() => {
+                Ok(report) if report.spread() => {
                     st.toast("Claude Code settings brought in line; the replaced files were backed up".into(), now)
                 }
                 Ok(_) => {}

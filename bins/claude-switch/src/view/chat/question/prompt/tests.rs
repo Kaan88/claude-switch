@@ -577,3 +577,207 @@ fn a_prompt_longer_than_the_card_takes_a_choice_only_once_it_was_scrolled_to_its
     }
     assert!(f.paint(900.0, 520.0).contains(&Hit::Option(0)));
 }
+
+/// The prompt the owner met on 2026-11-29 (Claude Code 2.1.332), in the layout of the recorded
+/// `perm_write`: a further account's memory file, whose `projects` is a link to the first
+/// account's, so the CLI names the real file under a warning. Rebuilt from the owner's
+/// description, paths replaced; `tools/screen-recorder/scripts/symlink-write.txt` records it.
+const SYMLINK_WRITE: &str = include_str!("../fixtures/perm_write_symlink.txt");
+const SYMLINK_FILE: &str = r"C:\Users\user1\.claude-accounts\second\cli\projects\C--work\memory\opus-only.md";
+const SYMLINK_WARNING: [&str; 2] = [
+    r"This will modify C:\Users\user1\.claude\projects\C--work\memory\opus-only.md (outside working",
+    "directory) via a symlink",
+];
+
+#[test]
+fn a_write_through_a_link_is_a_card_with_its_warning_marked_and_only_the_users_choice_goes() {
+    let mut f = Live::new();
+    f.turn();
+    // The transcript's call names the file by its absolute path; the screen by its path from the
+    // session's folder: the card for the prompt as the screen has it answers.
+    pending_tool(&mut f, 200, "Write", SYMLINK_FILE);
+    f.show(SYMLINK_WRITE);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Approval)));
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    let shown = f.card().prompt.clone().expect("the prompt as the screen has it");
+    assert!(shown.whole);
+    assert_eq!(shown.rows[0], "Create file");
+    assert_eq!(shown.rows[2..4], SYMLINK_WARNING);
+    assert_eq!(shown.question, "Do you want to create opus-only.md?");
+    assert_eq!(shown.choices, ["Yes", "No"]);
+    assert_eq!(screens::warning(&shown.rows), Some(2..4));
+    let hits = f.read_card();
+    let warned: Vec<String> = f
+        .card()
+        .prompt_view
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Warn(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warned.concat(), SYMLINK_WARNING.concat(), "both rows of the warning, and nothing else");
+    assert!(hits.contains(&Hit::Option(0)) && hits.contains(&Hit::Option(1)));
+    assert!(f.writes().is_empty(), "nothing goes before the user chooses");
+    assert!(f.click(Hit::Option(0)));
+    assert_eq!(f.writes(), [b"\r".to_vec()], "Yes is highlighted: Enter only");
+
+    // A changed row (another file behind the link) stops the key.
+    let mut f = Live::new();
+    f.turn();
+    f.show(SYMLINK_WRITE);
+    f.pass(QUIET);
+    f.read_card();
+    f.tab().term.screen =
+        recorded(&SYMLINK_WRITE.replace(r"memory\opus-only.md (outside", r"memory\other.md (outside"));
+    assert!(f.click(Hit::Option(1)));
+    assert!(f.writes().is_empty(), "the screen no longer shows the prompt the card showed");
+}
+
+#[test]
+fn the_warning_is_found_only_above_the_contents_and_only_whole() {
+    let rows = |text: &[&str]| text.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+    let dashed = "╌".repeat(20);
+    let prompt = rows(&["Create file", "a.md", SYMLINK_WARNING[0], SYMLINK_WARNING[1], &dashed, " 1 hi", &dashed]);
+    assert_eq!(screens::warning(&prompt), Some(2..4));
+    let one_row = rows(&["Edit file", r"This will modify C:\x\a.md (outside working directory)", &dashed]);
+    assert_eq!(screens::warning(&one_row), Some(1..2));
+    // The file's own words, below its rule, are never the warning; nor is a cut warning.
+    let content = rows(&["Create file", "a.md", &dashed, "This will modify x via a symlink", &dashed]);
+    assert_eq!(screens::warning(&content), None);
+    let cut = rows(&["Create file", "a.md", SYMLINK_WARNING[0], &dashed]);
+    assert_eq!(screens::warning(&cut), None);
+    assert_eq!(screens::warning(&rows(&[SYMLINK_WARNING[0], SYMLINK_WARNING[1]])), None, "not the first row");
+}
+
+#[test]
+fn the_pending_calls_own_card_keeps_the_warning_above_the_files_rows() {
+    use super::super::cards::{Part, parts};
+
+    let mut f = Live::new();
+    f.turn();
+    // A call that names the file as the screen does: the pending call's own card answers.
+    pending_tool(&mut f, 200, "Write", r"..\..\.claude-accounts\second\cli\projects\C--work\memory\opus-only.md");
+    f.show(SYMLINK_WRITE);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Approval)));
+    assert!(f.card().shown.as_ref().is_some_and(|shown| shown.matched));
+    let pane = f.tab().pane.as_ref().unwrap();
+    let parts = parts(&pane.chat, &pane.model, 700.0).expect("the call's card");
+    let warning = parts.iter().position(|part| matches!(part, Part::Warning(_))).expect("a part of its own");
+    assert_eq!(parts[warning], Part::Warning(SYMLINK_WARNING.map(str::to_owned).to_vec()));
+    let rows = parts.iter().position(|part| matches!(part, Part::Rows(_)));
+    assert!(rows.is_none_or(|rows| rows > warning), "above the file's rows");
+}
+
+/// `SYMLINK_WRITE` with a file of `lines` rows, on a screen of `rows` rows: the last rows of what
+/// the CLI drew when it does not fit.
+fn tall_write(lines: usize, rows: usize) -> String {
+    let mut all: Vec<String> = SYMLINK_WRITE.lines().skip(1).map(str::to_owned).collect();
+    let first = all.iter().position(|row| row.starts_with("  1 ")).unwrap();
+    let last = all.iter().rposition(|row| row.starts_with("  8 ")).unwrap();
+    all.splice(first..=last, (1..=lines).map(|n| format!(" {n:>2} line {n} of the memory file")));
+    let start = all.len().saturating_sub(rows);
+    format!("cursor {} 0\n@size 100 {rows}\n{}", rows - 1, all[start..].join("\n"))
+}
+
+#[test]
+fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_once_and_keeps_them() {
+    let mut f = Live::new();
+    f.turn();
+    f.tab().term.resize(100, 24);
+    pending_tool(&mut f, 200, "Write", SYMLINK_FILE);
+    f.show(&tall_write(20, 24));
+    assert!(!f.card().prompt_answers());
+    // The terminal grows (nobody sees it while the drawer is closed) and the drawer stays closed.
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Approval)));
+    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (100, ROOM_ROWS));
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    f.read_card();
+    assert!(f.click(Hit::Option(0)));
+    assert_eq!(f.card().error, Some(MAKING_ROOM));
+    assert!(f.writes().is_empty(), "nothing is answered before the card shows the whole prompt");
+    // Claude Code draws the prompt again, whole: the card answers it.
+    f.show(&tall_write(20, ROOM_ROWS));
+    f.pass(TICK);
+    assert!(f.card().prompt.as_ref().is_some_and(|prompt| prompt.whole));
+    f.chat().question.error = None;
+    f.read_card();
+    assert!(f.click(Hit::Option(1)));
+    assert_eq!(f.writes(), [downs(1)], "the user's choice, No");
+    f.pass(REDRAW);
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS, "kept while the prompt is there");
+    // The prompt is gone: nothing is given back while the drawer is closed (each resize can make
+    // Claude Code draw its conversation again into the scrollback).
+    f.show(&format!("cursor 2 2\n@size 100 {ROOM_ROWS}\n\n❯ remember this\n"));
+    f.pass(TICK);
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS);
+    assert!(f.chat().room.is_none(), "the record went with the prompt");
+}
+
+#[test]
+fn a_terminal_sized_elsewhere_while_grown_lets_the_next_tall_prompt_grow_it_again() {
+    let mut f = Live::new();
+    f.turn();
+    f.tab().term.resize(100, 24);
+    f.show(&tall_write(20, 24));
+    f.pass(QUIET);
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS);
+    // The tab shows its terminal (or the drawer opens) with the prompt still up: that layout
+    // sizes the terminal, and the record of the grow no longer holds.
+    f.tab().term.resize(120, 30);
+    f.show(&tall_write(20, 30).replace("@size 100 30", "@size 120 30"));
+    f.pass(REDRAW);
+    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (120, ROOM_ROWS), "grown once more");
+}
+
+#[test]
+fn a_prompt_still_cut_after_one_grow_goes_to_the_terminal_and_an_open_drawer_keeps_its_size() {
+    let mut f = Live::new();
+    f.turn();
+    f.tab().term.resize(100, 24);
+    f.show(&tall_write(20, 24));
+    f.pass(QUIET);
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS);
+    // Claude Code never draws it whole: no second grow, and the user is sent to the terminal.
+    let cut = tall_write(20, 24).replace("@size 100 24", &format!("@size 100 {ROOM_ROWS}"));
+    for _ in 0..3 {
+        f.show(&cut);
+        f.pass(REDRAW);
+        assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS, "one grow only");
+    }
+    assert_eq!(f.chat().reason, Some(Reason::Permission));
+    assert_eq!(f.chat().drawer, Drawer::Auto(Reason::Permission));
+    // The drawer sizes the terminal now: Chat puts nothing back, even once the prompt goes.
+    f.show("cursor 2 2\n@size 100 30\n\n❯ \n");
+    f.pass(TICK);
+    assert_eq!(f.tab().term.screen.rows(), 30);
+
+    // With the drawer open the terminal is the drawer's: it is never grown.
+    let mut f = Live::new();
+    f.turn();
+    f.tab().term.resize(100, 24);
+    f.chat().drawer = Drawer::Manual;
+    f.show(&tall_write(20, 24));
+    f.pass(QUIET);
+    assert_eq!(f.tab().term.screen.rows(), 24);
+    assert_eq!(f.chat().reason, Some(Reason::Permission));
+}
+
+#[test]
+fn the_warning_takes_its_last_row_when_the_symlink_words_wrap_alone() {
+    let rows = |text: &[&str]| text.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+    let dashed = "╌".repeat(20);
+    let prompt = rows(&[
+        "Create file",
+        "a.md",
+        r"This will modify C:\Users\user1\.claude\projects\C--work\memory\a-long-name.md",
+        "(outside working directory)",
+        "via a symlink",
+        &dashed,
+    ]);
+    assert_eq!(screens::warning(&prompt), Some(2..5));
+    // Without the symlink words, the warning ends where it says so.
+    let outside = rows(&["Create file", "a.md", r"This will modify C:\x\a.md (outside working directory)", "1 hi"]);
+    assert_eq!(screens::warning(&outside), Some(2..3));
+}

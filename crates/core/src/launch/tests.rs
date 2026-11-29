@@ -388,6 +388,88 @@ fn the_shell_is_the_first_one_on_the_path() {
     assert_eq!(s.cwd.as_deref(), Some(t.0.as_path()));
 }
 
+/// Every way a Claude Code session starts as `account`: new (the handover's new session and
+/// "continue in another folder" start through these too), resume (a restored tab also), copy, branch.
+fn sessions_started(roots: &Roots, config: &Config, s: &Session, account: &str) -> Vec<Launch> {
+    vec![
+        new_session(roots, config, account, App::Cli, &s.cwd).unwrap(),
+        resume(roots, config, s, account, App::Cli, &[]).unwrap(),
+        fork(roots, config, s, account, COPY).unwrap(),
+        branch(roots, config, s, account, COPY).unwrap(),
+    ]
+}
+
+#[test]
+fn a_linked_further_account_is_told_where_its_memory_is_however_a_session_starts() {
+    let t = TempDir::new("lau-memory");
+    let (roots, config) = setup(&t);
+    let folder = t.0.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let s = session(&folder);
+    let work = &config.accounts[1];
+    let started = sessions_started(&roots, &config, &s, "work");
+    // The first account's folder as it is on disk, spelled plainly: Claude Code adds
+    // `projects/<project>/memory` to it and so names the first account's files without the link.
+    let root = started[0].env.get(MEMORY_VAR).expect("the new session is told").clone();
+    assert!(!root.starts_with(r"\\?\"), "{root}");
+    let same = |a: &Path, b: &Path| std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap();
+    assert!(same(Path::new(&root), &roots.primary_cli_dir()));
+    assert!(same(&Path::new(&root).join("projects"), &work.cli_dir.join("projects")));
+    assert!(!same(Path::new(&root), &work.cli_dir));
+    for launch in &started {
+        assert_eq!(launch.env.get(MEMORY_VAR), Some(&root), "{}", launch.label);
+        assert_eq!(launch.env.len(), 2, "the account's folder and its memory: {}", launch.label);
+    }
+
+    // Never the first account, however it starts.
+    for launch in sessions_started(&roots, &config, &s, "main") {
+        assert!(launch.env.is_empty(), "{}", launch.label);
+    }
+    assert!(resume(&roots, &config, &s, "main", App::Desktop, &[]).unwrap().env.is_empty());
+
+    // Not a sign-in, a tool-less request (`naming`) or a shell.
+    let others = [
+        login(&roots, &config, "work").unwrap(),
+        cli_launch(work, &["-p"], folder.clone(), Place::Detached, String::new()),
+        shell(&folder),
+    ];
+    for launch in &others {
+        assert!(!launch.env.contains_key(MEMORY_VAR), "{:?}", launch.args);
+    }
+    // Not the desktop app, which is not the CLI and has a folder of its own.
+    #[cfg(windows)]
+    for launch in [
+        open_desktop(&config, "work").unwrap(),
+        new_session(&roots, &config, "work", App::Desktop, &folder).unwrap(),
+        resume(&roots, &config, &s, "work", App::Desktop, &[]).unwrap(),
+    ] {
+        assert!(launch.env.is_empty(), "{}", launch.label);
+    }
+    // The window's own value never reaches a child: it goes with the other Claude variables.
+    assert!(scrub_name(OsStr::new(MEMORY_VAR)));
+}
+
+#[test]
+fn an_account_with_a_projects_folder_of_its_own_is_told_nothing_about_memory() {
+    let t = TempDir::new("lau-memory-own");
+    let (roots, config) = setup(&t);
+    let mut s = session(&t.0);
+    // Its own transcripts, in its own folder: nothing is linked, so its memory is where Claude
+    // Code keeps it anyway.
+    s.file = config.accounts[1].cli_dir.join("projects").join("project").join(format!("{ID}.jsonl"));
+    put(&s.file, "work data");
+    let started = [
+        resume(&roots, &config, &s, "work", App::Cli, &[]).unwrap(),
+        fork(&roots, &config, &s, "work", COPY).unwrap(),
+        branch(&roots, &config, &s, "work", COPY).unwrap(),
+    ];
+    for launch in &started {
+        assert_eq!(launch.env.keys().collect::<Vec<_>>(), [CONFIG_VAR], "{}", launch.label);
+    }
+    assert_eq!(crate::share::memory_root(&roots, &config.accounts[1]), None);
+    assert_eq!(crate::share::memory_root(&roots, &config.accounts[0]), None);
+}
+
 #[test]
 fn a_carry_to_another_account_is_warned_about() {
     let t = TempDir::new("lau-carry");

@@ -348,6 +348,8 @@ impl AppState {
                 }
                 continue;
             }
+            // A permission prompt taller than the closed drawer's terminal gets rows to be drawn whole.
+            let room = chat.make_room(&mut tab.term, now);
             let reported = chat.observe_cli(&pane.model.chat, &tab.term.screen, now);
             let catalog = chat.commands.collect() | chat.popups.collect();
             let suggested = shown && chat.popups.read_next_prompt(&tab.term.screen);
@@ -378,8 +380,8 @@ impl AppState {
                 // Chat says Claude Code may be waiting and cannot show why: keep what it read.
                 super::screen_report::save(tab, now, super::Reason::Tool.label());
             }
-            redraw |=
-                shown && (changed || catalog || suggested || reported || advanced || collected || recalled || queued);
+            redraw |= shown
+                && (changed || catalog || suggested || reported || advanced || collected || recalled || queued || room);
         }
         redraw
     }

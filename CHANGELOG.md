@@ -240,6 +240,37 @@
 - Temporary files left by a crash during a save are removed at the next start (only Switch's own,
   in its own folder, and only those older than ten minutes). A branch made on a drive without hard
   links can no longer leave a half-written transcript behind.
+- Further accounts no longer ask before every memory write. Claude Code asked because their
+  `projects` folder is a link to the first account's. Switch now tells Claude Code, when it starts
+  a session for such an account, that the memory is in the first account's folder, so Claude Code
+  sees its own memory folder and writes without asking. Sessions already open ask until they are
+  started again.
+  - This uses a Claude Code variable that is not documented (`CLAUDE_CODE_REMOTE_MEMORY_DIR`). The
+    CLI compatibility run now checks that a memory write still goes through without a prompt.
+  - With it, subagents that keep memory for the user share the first account's `agent-memory`
+    folder too, instead of one per account.
+  - An account with a `projects` folder of its own, and the first account, are started as before.
+  - Switch does not add anything to `permissions.additionalDirectories`. If you added the
+    `projects` folder there by hand, it is no longer needed; Switch leaves it where it is.
+- Settings shared between accounts are safer:
+  - A missing or empty `settings.json` in a sharing account, the master's included, is filled with
+    the shared settings. It can no longer replace every account's settings with almost nothing.
+  - A settings file from an account that had none at the last sync, such as one Claude Code just
+    made, no longer replaces the shared settings.
+  - Saving on the Claude Code page, and on its Advanced page, first brings in another account's
+    unsynced change instead of overwriting it, and says so. It waits while another account's
+    settings cannot be read. A read-only file in some other account no longer stops the save: the
+    accounts it did not reach are named.
+  - A `settings.json` that starts with a byte-order mark is shared, and keeps its mark.
+  - An account whose settings could not be written, such as a read-only file, gets them at the
+    next sync. Before, its old settings came back to every account at the next sync and undid the
+    change. If you change a setting in that account meanwhile, both changes are kept; where both
+    changed the same setting, that account's newer value stays.
+  - A `.claude.json` that starts with a byte-order mark is shared too, and keeps its mark.
+- Chat shows a permission request taller than the terminal, such as creating a memory file, as a
+  card. Before, it said "Answer the permission question in the terminal." While the terminal is
+  hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude
+  Code's "This will modify … via a symlink" warning is highlighted in the card.
 
 ## 0.1.8 (2026-11-29)
 

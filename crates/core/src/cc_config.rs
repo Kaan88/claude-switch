@@ -524,6 +524,8 @@ pub struct Saved {
     /// `settings.json` was saved in the master account, but bringing the sharing accounts in line
     /// failed (they get it at the next sync).
     pub sync_error: Option<Refusal>,
+    /// Another account's change since the last sync was brought in before the save.
+    pub brought_in: bool,
 }
 
 /// Refuses while a Claude Code may hold `account`'s `.claude.json`: a live session record in its
@@ -601,6 +603,19 @@ pub fn save(
         }
         Store::Settings => None,
     };
+    // settings.json is the master's: the accounts are brought in line first, in this process's
+    // sync turn until the sync after the save (`settings_sync::around_master`).
+    let turn = (entry.store == Store::Settings).then(settings_sync::turn);
+    let first = match turn {
+        Some(_) => {
+            let first = settings_sync::sync_in_turn(roots, config, &config.settings_share);
+            if let Some(why) = settings_sync::unsafe_to_write(config, &first, account, settings_sync::Part::Settings) {
+                return Err(Refusal::Invalid(format!("Nothing was changed, because {why}. Try again in a moment.")));
+            }
+            Some(first)
+        }
+        None => None,
+    };
     let before = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -642,9 +657,12 @@ pub fn save(
         settings_sync::backup_bytes(roots, account, name, before)?;
     }
     replace_if_same(&path, before.as_deref(), &bytes).map_err(|e| e.unwrap_or_else(changed))?;
-    if entry.store == Store::Settings {
-        saved.sync_error = settings_sync::sync(roots, config, &config.settings_share).err();
+    if let Some(first) = first {
+        let then = settings_sync::sync_in_turn(roots, config, &config.settings_share);
+        saved.sync_error = then.failed.first().map(|f| Refusal::Io(f.why.clone()));
+        saved.brought_in = first.spread();
     }
+    drop(turn);
     Ok(saved)
 }
 

@@ -116,6 +116,30 @@ pub struct Helper {
     pub remove: Vec<String>,
 }
 
+/// Where Claude Switch tells a session of the account with the config folder `config` its memory
+/// is (the app's own rule, through its test program `cli_memory_root`): `None` when it says
+/// nothing, as for the first account and one with a `projects` folder of its own.
+pub fn linked_memory_root(
+    helper: &Helper,
+    config: &Path,
+    out: &Path,
+    stop: Arc<AtomicBool>,
+) -> Result<Option<PathBuf>, Abort> {
+    let file = out.join("memory-root.json");
+    let mut command = std::process::Command::new(&helper.program);
+    for var in &helper.remove {
+        command.env_remove(var);
+    }
+    command.args(["cli_memory_root", "--ignored", "--nocapture"]).stdin(std::process::Stdio::null());
+    command.env("CS_MEMORY_CONFIG", config).env("CS_MEMORY_OUT", &file);
+    let made = run_for_output(command, Duration::from_secs(60), Some(stop))?;
+    let answer = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    match answer {
+        Some(answer) if made.status.success() => Ok(answer["root"].as_str().map(PathBuf::from)),
+        _ => Err(Abort::Io(format!("cli_memory_root: {}", String::from_utf8_lossy(&made.stdout).trim()))),
+    }
+}
+
 /// Why a script ended before its last line.
 #[derive(Debug)]
 pub enum Abort {
@@ -174,6 +198,9 @@ pub struct Recorder {
     args: Vec<String>,
     /// The work folder's transcripts (`REC_PROJECT` when not set).
     pub project: Option<PathBuf>,
+    /// The work folder's memory folder, where `claude` was told to keep it (`#: memory-root` in
+    /// `recorder compat`), for `memfiles`.
+    pub memory: Option<PathBuf>,
     pub helper: Option<Helper>,
     /// What the clipboard held before `clipimage`, put back when the script ends.
     clipboard: Option<Saved>,
@@ -231,6 +258,7 @@ impl Recorder {
             env: launch.env.to_vec(),
             args: launch.args.to_vec(),
             project: None,
+            memory: None,
             helper: None,
             clipboard: None,
             branches: Vec::new(),
@@ -541,6 +569,26 @@ impl Recorder {
         Ok(())
     }
 
+    /// Copies the work folder's memory folder, as it is now, into `NAME.memory/` (an empty folder
+    /// when Claude Code wrote nothing there). Only where the script told `claude` where its memory
+    /// is (`#: memory-root`).
+    fn memory_files(&mut self, name: &str) -> Result<(), Abort> {
+        self.pump();
+        let from = self
+            .memory
+            .clone()
+            .ok_or_else(|| Abort::Script("memfiles needs `#: memory-root` in `recorder compat`".into()))?;
+        let to = self.out.join(format!("{name}.memory"));
+        std::fs::create_dir_all(&to).map_err(|e| Abort::Io(format!("{}: {e}", to.display())))?;
+        let copied = if from.is_dir() {
+            copy_tree(&from, &to).map_err(|e| Abort::Io(format!("{}: {e}", to.display())))?
+        } else {
+            0
+        };
+        self.note(&format!("memfiles {name}: {copied} files in {}", from.display()));
+        Ok(())
+    }
+
     fn live(&mut self, name: &str) -> Result<(), Abort> {
         self.pump();
         let config = self.config_dir()?;
@@ -813,6 +861,7 @@ impl Recorder {
             Step::Branch { name, at } => self.branch(&name, &at)?,
             Step::Live(name) => self.live(&name)?,
             Step::TaskFiles(name) => self.task_files(&name)?,
+            Step::MemFiles(name) => self.memory_files(&name)?,
             // Claude Code again, resuming the session `branch` wrote, as the app's Branch opens it.
             Step::Reopen(name) => {
                 let id = std::fs::read_to_string(self.out.join(format!("{name}.id"))).unwrap_or_default();
@@ -897,6 +946,8 @@ enum Step {
     /// `tasks` and `todos` folders named after the session or written during the recording,
     /// copied into `NAME.tasks/`.
     TaskFiles(String),
+    /// The files of the work folder's memory folder, copied into `NAME.memory/`.
+    MemFiles(String),
     /// A branch at a message: `prompt TEXT` or `answer TEXT`.
     Branch {
         name: String,
@@ -1115,6 +1166,8 @@ impl Step {
             "live" if !rest.is_empty() => Step::Live(rest.to_owned()),
             "taskfiles" if !rest.is_empty() => Step::TaskFiles(rest.to_owned()),
             "taskfiles" => return Err("taskfiles needs NAME".to_owned()),
+            "memfiles" if !rest.is_empty() => Step::MemFiles(rest.to_owned()),
+            "memfiles" => return Err("memfiles needs NAME".to_owned()),
             "live" => return Err("live needs NAME".to_owned()),
             "start" => Step::Start,
             _ => return Err(format!("unknown op {op}")),
@@ -1236,6 +1289,7 @@ mod tests {
         assert_eq!(Step::read("clipimage dot.png"), Ok(Step::ClipImage("dot.png".into())));
         assert_eq!(Step::read("help cli"), Ok(Step::Help("cli".into())));
         assert_eq!(Step::read("agentcopy sent"), Ok(Step::AgentCopy("sent".into())));
+        assert_eq!(Step::read("memfiles saved"), Ok(Step::MemFiles("saved".into())));
         assert_eq!(
             Step::read("handover new Reply with kilo"),
             Ok(Step::Handover { name: "new".into(), text: "Reply with kilo".into() })
@@ -1256,6 +1310,7 @@ mod tests {
             "send \\x4",
             "clipimage",
             "agentcopy",
+            "memfiles",
             "reopen",
             "handover new",
             "branch cut",

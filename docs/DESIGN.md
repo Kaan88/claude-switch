@@ -101,8 +101,10 @@ The first account is the one that exists: CLI folder `%USERPROFILE%\.claude`, de
 A further account **shares** with the first, so nothing has to be kept in step by hand:
 
 - linked into its CLI folder (directory junctions or hard links):
-  `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`, `settings.json`,
+  `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`,
   `CLAUDE.md`, `keybindings.json`;
+- copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
+  (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
 - the first account's `mcpServers` seeds a missing secondary `.claude.json`; existing Claude-owned
   files are never overwritten, since Claude doesn't participate in the app's locks;
 - never shared: `.credentials.json`, `oauthAccount`, `sessions`.
@@ -110,6 +112,118 @@ A further account **shares** with the first, so nothing has to be kept in step b
 A hard-linked file stops being a link when a program saves it by writing a temporary file and renaming
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
 as conflicts rather than risking loss of a concurrent edit.
+
+**The settings sync never spreads an empty file.** A sharing account's `settings.json` that is
+missing, empty or white space only has no settings of its own: it never wins, and it is filled with
+the winner's copy, or else with the settings as last synced (`settings-sync.json`), before anything
+else. The sync also notes which accounts had settings (`present`); a copy from an account that had
+none at the last sync (one that just joined, or a file Claude Code made from nothing) is not a
+change of the shared settings, so it is replaced by them (backed up) rather than replacing everyone's.
+A file that is not valid JSON is read once more a moment later (Claude Code may have been saving it)
+and then left alone, as before; that account keeps its place, so its next copy is still a change. A
+UTF-8 byte-order mark is read past and kept when the file is written back.
+
+**A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
+(`settings_sync::set`) and on its Advanced page (`cc_config::save`) each sync first, write, then
+sync again (`settings_sync::around_master`), while holding the sync turn of this process, so no
+other sync in the process runs in between. Nothing
+is written when that could still lose another account's change (`unsafe_to_write`): a sharing
+account's file could not be read just now, the first sync could not write the master, or the
+master's `settings.json` is still missing or empty while another account has settings. Any other
+failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
+change: it is saved, shared where it can be, and the accounts it did not reach are named.
+
+**An account a sync could not write is behind, not changed.** Its file still holds the old
+settings, which differ from the ones just synced. Read plainly at the next sync that would be the
+one changed copy, and it would win: the change would be undone in every account. So the sync
+records what such an account held when the write failed (`behind` in `settings-sync.json`, and
+`behindPrefs` for the `/config` choices of a `.claude.json`). While its copy still equals that
+record it is not a change and is written again. The record stays while the account is not
+brought in line: also over a sync that could not read its file, or found no `.claude.json`. It
+goes when the account leaves the sharing.
+
+Once the account holds something else, that is a change made on top of its old settings. It is
+joined with the change the account missed (`join_behind`, a three-way merge: the record is the
+base), so both survive: each side keeps what only it changed, down to the entries of a setting
+that is an object (`permissions.allow`, `env.NAME`, a hook event). Where both changed the same
+setting, the account's value stays, as the newer edit, and the sync's report names the account
+and the setting (`kept`). The joined settings then go to every account as any change does, the
+account itself included. A `/config` choice in `.claude.json` is one value, so there the
+account's new value simply wins.
+
+A `.claude.json` is written only for the keys the sync changed, so a failure there never
+rewrites the others, and the report names a preference only for the files that were written. A
+byte-order mark at its start is read past and kept, as in `settings.json`.
+
+**Memory without asking: Claude Code is told where the memory is.** Claude Code keeps a
+project's auto-memory in `<config dir>\projects\<project>\memory\*.md`. In a further account that
+path goes through the `projects` junction to the first account's folder, and Claude Code 2.1.332
+asked at every memory write: "This will modify C:\Users\…\.claude\projects\…\memory\x.md (outside
+working directory) via a symlink". What its code does (read in the 2.1.332 binary, 2026-11-29):
+
+- A file tool's write check takes every spelling of the path: the one asked for, and where it
+  lands on disk. Claude Code's own rule "auto memory files are allowed for writing" needs every
+  spelling to be inside the memory folder. The landing spelling,
+  `C:\Users\…\.claude\projects\…`, is not inside `<the further account's folder>\projects\…`, and
+  links are only mapped back at a few known roots, not at `projects`. So the rule does not apply.
+- The check for sensitive files comes next and stops on the `.claude` folder in the landing
+  spelling. It runs before working directories, allow rules and permission modes are looked at, so
+  neither `permissions.additionalDirectories` nor a rule such as
+  `Write(~/.claude/projects/*/memory/**)` lifts it. (An earlier build of this branch added the
+  folder to `additionalDirectories`; the prompt stayed.)
+- The memory folder is `<root>\projects\<project>\memory`, and the root is the config folder
+  unless the variable `CLAUDE_CODE_REMOTE_MEMORY_DIR` names another one.
+
+So for a session of a further account whose `projects` is a link to the first account's, Switch
+sets `CLAUDE_CODE_REMOTE_MEMORY_DIR` to the first account's CLI folder as it is on disk
+(`share::memory_root`, `launch::session_launch`). Claude Code then names the same memory files
+without the link, and its own rule allows the write, as in the first account. The owner checked
+it by hand on 2026-11-29 with `C:\Users\kaank\.claude`: no prompt.
+
+- **Who gets it.** Only a further account whose `projects` is a link, and only when that link's
+  real folder is exactly `projects` in the first account's real CLI folder. Claude Code adds
+  `projects` to the folder it is given and compares paths as text, so anything else would name
+  other files or fail the rule: a `projects` folder of the account's own, a link that leads
+  elsewhere, a first account whose `projects` is itself a link to another place, a network share.
+  Those get nothing and behave as before. The first account never gets it. The value has no
+  `\\?\` prefix.
+- **Which launches.** Every Claude Code session Switch starts: new, resume, copy, branch, and
+  through those a restored tab, "Continue in another folder" and the handover's new session. Not a
+  sign-in, not the tool-less requests for names and summaries (they write no memory), not the
+  desktop app, not a shell tab. Switch removes every `CLAUDE_*` variable of its own environment
+  from every child, so the variable never reaches a launch it was not set for.
+- **A session already running** keeps the environment it was started with: it asks until it is
+  started again. A `claude` run by hand in a further account's folder asks too, which is why Chat
+  still shows that prompt as a card.
+- **The variable is internal to Claude Code.** Its hosted sessions set it; it is not documented and
+  may change. With it set and `CLAUDE_CODE_REMOTE` not set, 2.1.332 changes only this:
+  - auto-memory is under the named folder, with the same project name (Switch sets no
+    `CLAUDE_CODE_PROJECT_DIR_NAME`, the one thing that would name it differently);
+  - a subagent's user-scope memory is `<named folder>\agent-memory\`, so a further account shares
+    the first account's instead of keeping its own in its CLI folder, and a subagent's local memory
+    is `<named folder>\projects\<project>\agent-memory-local\` instead of
+    `.claude\agent-memory-local\` in the working folder. Memory a further account's subagents
+    wrote to the old places is not read from the new ones;
+  - an Edit of a file under the named folder strips trailing spaces from the new text, also in
+    Markdown;
+  - a file tool call under the named folder first resolves the path (made for a memory folder on
+    a network mount; at once on a local disk).
+
+  Nothing of a hosted session switches on: those parts also need `CLAUDE_CODE_REMOTE`.
+- **Guarded by the CLI compatibility run.** The script `memory-write`
+  (`tools/screen-recorder/scripts`) starts Claude Code with the variable, as Switch sets it for a
+  linked account (the value comes from Switch's own rule, through the check's test program), asks
+  for a memory file, and fails when the turn ends at a permission prompt or the file is not under
+  the named folder. With an account that is not linked, and with an API key, it uses a `.claude`
+  folder in the scratch folder, which is the same to Claude Code. If a Claude Code update drops or
+  changes the variable, that run says so; until then linked accounts are asked again, and nothing
+  else breaks.
+- **Nothing in `settings.json`.** Switch no longer adds the linked folder to
+  `permissions.additionalDirectories` (it made every project's transcripts a working directory,
+  for nothing), and the setting "Memory without asking" is gone. An entry an earlier build or the
+  user added is left where it is: Switch never removes it. The records that step kept in
+  `settingsShare` (`memoryDirs`, `memoryDirsAdded`, `memoryDirsFaults`, `memoryDirsRemoved`) are
+  ignored when the config is read and gone when the sharing is next saved.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`
@@ -201,8 +315,10 @@ A reservation left by an interrupted process blocks for 60 seconds.
 Child CLI programs (including naming and debug shells) and Desktop use one environment rule:
 remove `ANTHROPIC_*`, `CLAUDE_*`, and `CLAUDECODE`, case-insensitively. This includes API/OAuth
 tokens, provider flags, base URLs, session/account IDs and the parent's `CLAUDE_CONFIG_DIR`.
-The only Claude variable Switch sets back is `CLAUDE_CONFIG_DIR` for a secondary CLI account;
-primary and direct Desktop launches do not receive it. `--shell` and `--type` are debug-build
+The Claude variables Switch sets back are `CLAUDE_CONFIG_DIR` for a secondary CLI account, and
+for a session of one whose `projects` is a link to the first account's also
+`CLAUDE_CODE_REMOTE_MEMORY_DIR` (see "Memory without asking");
+primary and direct Desktop launches receive neither. `--shell` and `--type` are debug-build
 switches; delayed input belongs only to the tab that switch opened.
 
 Desktop resume runs out of sight on a worker. The window shows pending until the CLI returns (or,
@@ -2989,8 +3105,26 @@ question and choices; a prompt that changed gets no Enter, the step stops after 
 "The prompt changed in the terminal", and the card shows the new prompt, to be read again. Esc is
 written under the same check, without reading to the end. The gate reports such a prompt as it does
 the pending call's card: sends are refused with "Answer Claude's request above", the drawer stays
-closed and the working line reads "Waiting for your approval", also after the main turn's end. Left
-to the terminal: a prompt whose top rule is not on the screen (taller than the terminal: the card
+closed and the working line reads "Waiting for your approval", also after the main turn's end.
+
+A prompt taller than the terminal has its top rule above the screen. The drawer's terminal keeps
+the drawer's size while closed, and a Create file with a memory file's content (fifteen lines,
+wrapped to about 33 rows, 2026-11-29) outgrew it, so Chat sent the owner to the terminal. Now,
+while the drawer is closed, such a prompt gives the terminal 100 rows once, which nobody sees then,
+with the width kept so that nothing rewraps (`Chat::make_room`). Claude Code draws its screen again
+at the new size, with the whole prompt, and the card shows it under the same checks. For 1.5 s
+after the resize the card says it is making room and takes no choice, and the drawer stays closed.
+A prompt still cut after that is not grown for again: it goes to the terminal. The terminal keeps
+those rows while the drawer stays closed: each resize can make Claude Code draw its conversation
+again, which the terminal view's scrollback would then hold twice, so there is one resize per tall
+prompt and none back. The record of a grow goes with its prompt, and also when the terminal no
+longer has the size Chat gave it (the drawer or the terminal layout sized it since), so the next
+tall prompt grows it again. An open drawer sizes the terminal itself and is never grown. Claude Code's warning about where a file tool really writes ("This will modify
+<path> (outside working directory) via a symlink", from its first row to the row it ends on, with
+"via a symlink" taken in when it wraps onto a row of its own, above the file's rows,
+`screens::warning`) is drawn in the warning colour with a bar in the well's
+margin. The pending call's own card shows it in a part of its own above the other rows, never cut.
+Left to the terminal: a prompt whose top rule is still not on the screen (the card
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a
 decline with text (how the comment field draws was never recorded, and the transcript cannot
 confirm it for a call it does not hold). The pending call's own card stays as it was where it

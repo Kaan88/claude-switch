@@ -181,6 +181,13 @@ fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
     }
 }
 
+/// A closed drawer's terminal grown for a tall permission prompt (`Chat::make_room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    to: (usize, usize),
+    at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Drawer {
     #[default]
@@ -303,6 +310,9 @@ pub struct Chat {
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
     drawer: Drawer,
+    /// The closed drawer's terminal got more rows for the permission prompt on the screen
+    /// (`question::prompt`): the size it got, and when.
+    room: Option<Room>,
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,
@@ -752,6 +762,9 @@ impl Chat {
             // prompt Chat cannot read whole.
             let card = info.pending.is_some() && self.question.approval && self.question.answerable == info.pending;
             let card = card || self.question.prompt_answers() && permission;
+            // A prompt taller than the closed drawer's terminal: the terminal has just got more
+            // rows, and Claude Code draws it again whole in a moment. The drawer stays closed.
+            let card = card || permission && self.question.prompt_cut() && self.making_room(now);
             return (Gate::Check, Some(if card { Reason::Approval } else { Reason::Permission }));
         }
         if self.demo

@@ -64,6 +64,7 @@ does not read (an unknown op, a number that is not one) ends the script before a
 | `agentcopy NAME` | As `tscopy`, and its agents' transcripts and sidecars (`agent-*.jsonl`, `agent-*.meta.json`) into `NAME/subagents/`, where the app's reader finds them beside `NAME.jsonl`. For `agent-message`: whether a message sent while an agent is shown lands in the agent's transcript. |
 | `live NAME` | What the recorded Claude Code's live record (`sessions/<pid>.json` in its config folder) names, into `NAME.live.json` (the pid and the record, `null` when there is none), and a copy of every transcript of the work folder in `NAME.transcripts/`, as they are now. For `fork`: whether `/fork` moves the record and when the new session's transcript is written. |
 | `taskfiles NAME` | What Claude Code keeps for the newest session's tasks: every entry of the account's `tasks` and `todos` folders named after the session, copied into `NAME.tasks/tasks/` and `NAME.tasks/todos/` as they are now (an empty folder when there is none). For `rewind-task`. |
+| `memfiles NAME` | Only in a `recorder compat` script with `#: memory-root`: the work folder's memory folder, where Claude Code was told to keep it, copied into `NAME.memory/` as it is now (an empty folder when nothing was written there). For `memory-write`. |
 | `clipimage FILE` | Writes a small PNG as `FILE` in the work folder and puts it on the clipboard, for `send \ev` (Alt+V, as Chat sends a pasted picture). The first call needs an empty clipboard or plain text; a second uses a different colour and checks the first is still on the clipboard. The original text (or empty clipboard) is restored at the end unless something else was copied meanwhile. Uses Windows PowerShell. |
 | `help NAME` | `claude --help`, with the same account, into `NAME.help.txt`. |
 | `handover NAME TEXT` | Only in `recorder compat`: ends the recorded Claude Code and starts it again as the app starts a new handover session, with the app's own arguments (`compact_open::first_args`, through the check's test program `cli_handover_args`) for a handover that starts with TEXT and is long enough to be read from its file, written to a `handover` folder beside the work folder (outside it, as the app's is). `NAME.args.json` holds the arguments. |
@@ -72,9 +73,18 @@ does not read (an unknown op, a number that is not one) ends the script before a
 
 Lines that start with `#:` are for `recorder compat` (comments to a plain run): `#: args …` (more
 arguments for `claude`; `{scripts}` is this folder's `scripts`), `#: size COLS ROWS` (100 x 40
-without it), `#: seconds N` (about how long the script takes, for the time left) and `#: env
+without it), `#: seconds N` (about how long the script takes, for the time left), `#: env
 NAME=value` (a variable for `claude`, one per line; a name in capitals, never `CLAUDE_CONFIG_DIR` or
-an `ANTHROPIC_*` one).
+an `ANTHROPIC_*` one) and `#: memory-root`.
+
+`#: memory-root` starts `claude` with `CLAUDE_CODE_REMOTE_MEMORY_DIR`, the variable Claude Switch
+sets for a session of a further account whose `projects` folder is a link to the first account's.
+Claude Code then keeps the work folder's memory in `<its value>/projects/<project>/memory`. With
+such an account the value is the one Claude Switch gives (its own rule, through the check's test
+program `cli_memory_root`). With any other account, and with an API key, it is a `.claude` folder
+in the scratch folder, which is the same to Claude Code: a memory folder outside the work folder,
+under a `.claude` folder, not in its config folder. The run says which one it used. The work
+folder's memory folder there is emptied before the script.
 
 Type a prompt and its Enter as separate sends with a pause between them (`send …`, `sleep 800`,
 `send \r`); the CLI takes text and Enter in one write for a paste. The model does not always do
@@ -176,6 +186,17 @@ check those too:
 - `shell-paste`: `!echo shellcheck` pasted into the empty input, as the composer's `!` toggle sends
   a command, then Enter. Not recorded yet: whether the input then shows shell mode as
   `! echo shellcheck` on the cursor's row, which Chat waits for before Enter.
+- `symlink-write`: a Write into a folder reached through a junction outside the work folder, as a
+  further account's auto-memory goes through its `projects` link. Not recorded yet: that the
+  prompt reads "This will modify <real path> (outside working directory) via a symlink" above
+  the file's rows, which Chat marks as a warning; that in a terminal shorter than the prompt its
+  top is off the screen; and that after the terminal grows Claude Code draws it again whole (Chat
+  gives a closed drawer's terminal rows for that). The shell command that makes the junction runs
+  in Claude Code's shell mode, without the model.
+- `memory-write`: a memory file written while Claude Code is told where its memory is
+  (`#: memory-root`). The variable is internal to Claude Code and may change with any version, so
+  this is what guards it: the turn must end at the input, not at a permission prompt, and the file
+  must be in the memory folder under the folder named. Not recorded yet.
 - `branch`: two turns, then two branches written by the app's own code: one cut at the end of the
   first turn, one at the end of the newest. Each resumes in print mode under its new id and
   remembers the turns before its cut only; the first is also opened in the terminal (`reopen`),
@@ -317,6 +338,7 @@ runs of blanks count as one and `\n` is a line break.
 | `choices`, `count`, `highlight` | The rows joined with ` \| `, how many, the highlighted row's text |
 | `body`, `request` | A permission prompt's rows above its question; all its rows from its top rule, as the card for a prompt no pending call covers shows them |
 | `marks`, `pending`, `esc-does` | In the list of blocked calls: each call's mark (`none`, `approve`, `retry`), the row saying what Esc will do, the footer's words for it (`close`, `approve 1 blocked`); `title` is the tab's note and `body` the highlighted call's rows |
+| `warning` | The rows of Claude Code's warning about where a file tool really writes ("This will modify … via a symlink"), from a prompt whose top is on the screen; `-` for none |
 | `tell`, `keep` | The declining row of a permission prompt and of the plan approval |
 | `notes`, `rows`, `answers` | A question's descriptions, a panel's rows, a review's `question = answer` pairs |
 | `answer`, `lines`, `wrapped` | This text reads back exactly on the highlighted row; the input shows this text of several lines; this long line |
@@ -333,6 +355,7 @@ A section can also name a file the script wrote instead of a snapshot (the check
 | --- | --- |
 | `<state>.jsonl` (`tscopy`), read by the app's transcript reader | `prompts` (each prompt joined with ` \| `, ` (during a turn)` after one sent while a turn ran, ` [N pictures]`), `pictures` (`yes` when every picture of such a message loads, `none` for none), `turn` (the prompt that started the newest turn), `answers`, `thinking` (the `thinkingDisplay` values of records with thinking), `phase` (the newest record's phase: `active`, `end-turn`, `unknown`; `end-turn` after a local command typed at rest whose output ended it), `outputs` (each command output row as `NAME: colours` or `NAME: plain`: whether the reader kept colour codes beside its text) |
 | `<state>.json` and `.id` (`branch`) | `resumed` (`yes`: answered under the copy's id), `words` (which of alpha, bravo, charlie the answer names) |
+| `<state>.memory/` (`memfiles`) | `files` (the files' names, ` \| ` between, `-` for none), `holds` (the value itself when a file there contains it, else `not found`), `lacks` (the value itself when none does, else `found`) |
 | `<state>.help.txt` (`help`) | `flags` (the value itself when `claude --help` lists every flag of it) |
 
 To write or renew expectations, look at what the readers make of a run's recordings, printed in

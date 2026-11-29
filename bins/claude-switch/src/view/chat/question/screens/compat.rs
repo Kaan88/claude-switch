@@ -24,6 +24,8 @@
 //!   `highlight`: the highlighted row's text, `body`: a permission prompt's rows above its
 //!   question, `request`: every row of the prompt from its top rule to its question, as the card
 //!   for a prompt no pending call covers shows it (`-` when the top is off the screen),
+//!   `warning`: the rows of Claude Code's warning about where a file tool really writes ("This
+//!   will modify … via a symlink"; `-` for none, or when the top is off the screen),
 //!   `tell` and `keep`: the declining row of a prompt and of the plan approval,
 //!   `notes`: a question's descriptions, `rows`: a panel's rows, `answers`: a review's
 //!   `question = answer` pairs.
@@ -77,6 +79,11 @@
 //! - What Claude Code keeps for a session's tasks (`taskfiles`, the `<state>.tasks/` folder):
 //!   `holds` (the value when a file there contains it, else `not found`) and `lacks` (the value
 //!   when none does, else `found`).
+//! - The memory folder Claude Code was told to keep (`memfiles`, the `<state>.memory/` folder, in
+//!   a script with `#: memory-root`): `files` (the files' names, ` | ` between, `-` for none), and
+//!   `holds` and `lacks` as above. Claude Switch tells a further account whose `projects` folder is
+//!   a link where its memory is, with a variable internal to Claude Code: `memory-write` checks
+//!   that a memory file then lands there, and that Claude Code did not ask first.
 //! - A branch (`branch`, `<state>.json` and `<state>.id`): `resumed` (`yes` when Claude Code
 //!   answered under the copy's id) and `words` (which of alpha, bravo and charlie the answer names).
 //! - `claude --help` (`help`, `<state>.help.txt`): `flags` (the text itself when every flag of it is
@@ -202,6 +209,12 @@ fn fact(s: &Screen, key: &str, want: &str) -> String {
         "pending" => blocked(s).and_then(|b| b.pending).unwrap_or_else(|| NONE.to_owned()),
         "esc-does" => blocked(s).map(|b| b.esc).unwrap_or_else(|| NONE.to_owned()),
         "request" => joined(permission(s).and_then(|p| permission_rows(s, &p)).unwrap_or_default()),
+        "warning" => joined(
+            permission(s)
+                .and_then(|p| permission_rows(s, &p))
+                .and_then(|rows| warning(&rows).map(|at| rows[at].to_vec()))
+                .unwrap_or_default(),
+        ),
         "tell" => pick(permission(s).and_then(|p| p.tell)),
         "keep" => pick(plan(s).and_then(|menu| plan_keep(&menu))),
         "notes" => joined(panel(s).map(|p| p.notes).unwrap_or_default()),
@@ -609,6 +622,30 @@ fn task_files_fact(dir: &Path, key: &str, want: &str) -> String {
     }
 }
 
+/// The memory folder as `memfiles` copied it (`<state>.memory/`): `files` (the names of its files,
+/// sorted, ` | ` between, `-` for none), and `holds` and `lacks` as [`task_files_fact`].
+fn memory_files_fact(dir: &Path, key: &str, want: &str) -> String {
+    fn names(dir: &Path, under: &str, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok) {
+            let name = format!("{under}{}", entry.file_name().to_string_lossy());
+            if entry.path().is_dir() {
+                names(&entry.path(), &format!("{name}/"), out);
+            } else {
+                out.push(name);
+            }
+        }
+    }
+    match key {
+        "files" => {
+            let mut all = Vec::new();
+            names(dir, "", &mut all);
+            all.sort();
+            if all.is_empty() { NONE.to_owned() } else { all.join(" | ") }
+        }
+        _ => task_files_fact(dir, key, want),
+    }
+}
+
 /// Whether `claude --help` lists every flag in `want`.
 fn help_fact(help: &Path, key: &str, want: &str) -> String {
     let text = std::fs::read_to_string(help).unwrap_or_default();
@@ -667,6 +704,8 @@ fn check(folder: &Path, state: &str, wanted: &[(String, String)]) -> Result<Vec<
         Box::new(move |key, want| help_fact(&path, key, want))
     } else if let Some(dir) = Some(folder.join(format!("{state}.tasks"))).filter(|p| p.is_dir()) {
         Box::new(move |key, want| task_files_fact(&dir, key, want))
+    } else if let Some(dir) = Some(folder.join(format!("{state}.memory"))).filter(|p| p.is_dir()) {
+        Box::new(move |key, want| memory_files_fact(&dir, key, want))
     } else {
         return Err("no recording".to_owned());
     };
@@ -703,6 +742,21 @@ fn cli_handover_args() {
     let args = crate::compact_open::first_args(&id, &text, &saved).expect("the arguments");
     let out = std::env::var("CS_HANDOVER_OUT").expect("CS_HANDOVER_OUT");
     std::fs::write(out, serde_json::to_string(&args).unwrap()).expect("the arguments' file");
+}
+
+/// For `recorder compat`'s `#: memory-root`: where Claude Switch tells a session of the account
+/// with the CLI folder `CS_MEMORY_CONFIG` its memory is (`core::share::linked_memory_root`, beside
+/// the first account's `.claude` in the user's folder), as JSON to `CS_MEMORY_OUT`: `{"root": …}`,
+/// `null` when it says nothing (the first account, an account with a `projects` folder of its own).
+#[test]
+#[ignore = "a tool for recorder compat: says where a linked account's memory is"]
+fn cli_memory_root() {
+    let config = std::path::PathBuf::from(std::env::var_os("CS_MEMORY_CONFIG").expect("CS_MEMORY_CONFIG"));
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).expect("the user's folder");
+    let primary = std::path::PathBuf::from(home).join(".claude");
+    let root = claude_switch_core::share::linked_memory_root(&primary, &config);
+    let answer = serde_json::json!({"root": root.as_deref().and_then(Path::to_str)});
+    std::fs::write(std::env::var_os("CS_MEMORY_OUT").expect("CS_MEMORY_OUT"), answer.to_string()).expect("the answer");
 }
 
 /// For `recorder compat`'s `branch`: writes a branch of the transcript `CS_BRANCH_SOURCE` with the
@@ -876,6 +930,30 @@ fn task_files_and_a_transcripts_tasks_read_as_the_rewind_task_script_checks() {
     )
     .unwrap();
     assert_eq!(transcript_fact(&dir.join("copy.jsonl"), "tasks"), "rewound-task-bravo (Pending)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_memory_folder_reads_as_the_memory_write_script_checks() {
+    let dir = crate::testing::unique("cs-compat-memory");
+    let memory = dir.join("files.memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    let wanted = |key: &str, want: &str| vec![(key.to_owned(), want.to_owned())];
+    // Nothing written where Claude Code was told: both keys say so.
+    assert_eq!(check(&dir, "files", &wanted("files", "*compat-note.md*")).unwrap()[0].2, "-");
+    assert_eq!(check(&dir, "files", &wanted("holds", "compat ok")).unwrap()[0].2, "not found");
+    std::fs::write(memory.join("compat-note.md"), "---\nname: note\n---\ncompat ok\n").unwrap();
+    std::fs::write(memory.join("MEMORY.md"), "- [note](compat-note.md)\n").unwrap();
+    assert_eq!(check(&dir, "files", &wanted("files", "*compat-note.md*")), Ok(vec![]));
+    assert_eq!(check(&dir, "files", &wanted("files", "MEMORY.md | compat-note.md")), Ok(vec![]));
+    assert_eq!(check(&dir, "files", &wanted("holds", "compat ok")), Ok(vec![]));
+    // The script's own expectations, read as the check reads them.
+    let expect = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/screen-recorder/expect/memory-write.expect");
+    let sections = sections(&std::fs::read_to_string(expect).expect("the expectations"));
+    let files = &sections.iter().find(|(name, _)| name == "files").expect("[files]").1;
+    assert_eq!(check(&dir, "files", files), Ok(vec![]));
+    let saved = &sections.iter().find(|(name, _)| name == "saved").expect("[saved]").1;
+    assert!(saved.contains(&("kind".to_owned(), "idle".to_owned())), "a prompt is a mismatch: {saved:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
