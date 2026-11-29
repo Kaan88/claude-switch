@@ -9,8 +9,8 @@
 //! continuous activity there is at most one check every [`SETTLE`]. A check encodes what would be
 //! saved and writes only when that differs from what this window last wrote. It never scans
 //! processes: the running poll (every five seconds) already keeps each tab's session id current,
-//! and a running tab whose live record is missing for the moment keeps the id it was opened with
-//! or last verified as (`rows`).
+//! and a tab whose live record is missing for the moment, or whose program has just ended, keeps
+//! the id it was opened with or last verified as (`rows`).
 //!
 //! The write itself (a temporary file, a flush to disk and a rename) runs on a thread of its own,
 //! one at a time, so a busy disk never stalls a frame; the UI thread only compares text. The next
@@ -18,6 +18,9 @@
 //! the next baseline). Every synchronous write (the exit, dismissing the offer) first waits for a
 //! write still under way ([`AppState::autosave_drain`]), so the order of writes and the conflict
 //! check stay those of a single thread.
+//!
+//! A second window writes neither file while it runs. Its tabs go to a file of its own instead
+//! (`side`), which the next first window takes in when this window ended without closing.
 
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -26,7 +29,8 @@ use std::time::{Duration, Instant};
 use claude_switch_core::Refusal;
 use mdshared_ui::infobar::{InfoBar, Severity};
 
-use super::{Entry, RestoreTabs, decode, encode, path, rows};
+use super::side::{Left, Side};
+use super::{Entry, RestoreTabs, UNREAD_TITLE, decode, encode, path, rows, saved_id};
 use crate::state::AppState;
 
 /// How long after a change the check runs: a burst of changes (a drag, a restore) is one write.
@@ -40,6 +44,8 @@ const BACKOFF: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// The info bar's action that makes this window's tabs the saved ones after a conflict.
 pub const TAKE_OVER: u32 = 0x4700_0000;
+/// The info bar's action that reads the saved tabs again after they could not be read.
+pub const REREAD: u32 = 0x4700_0001;
 pub(crate) const BLOCKED_TITLE: &str = "Terminal tabs are not being saved";
 
 /// One file's write as planned on the UI thread and done on the writer's.
@@ -56,6 +62,8 @@ type Outcome = Option<(String, Result<(), Refusal>)>;
 struct Done {
     tabs: Outcome,
     window: Outcome,
+    /// A second window's own file.
+    side: Outcome,
 }
 
 /// Retries of one file after a failed write.
@@ -101,6 +109,15 @@ pub struct Autosave {
     carried: Vec<Entry>,
     /// When a second window next tries to claim the handover channel.
     next_claim: Option<Instant>,
+    /// The saved tabs could not be read at the start: nothing is written over them until a
+    /// read succeeds (tried again at every slow check, and from the info bar).
+    pub(crate) unread: bool,
+    next_reread: Option<Instant>,
+    /// This window's own tabs file while it is a second window (`side`).
+    side: Option<Side>,
+    /// Files of windows that ended without closing whose rows this window took in: removed once
+    /// the saved tabs hold them (or the user dismissed them).
+    adopted: Vec<Left>,
     /// Writes run on the calling thread (tests).
     #[cfg(test)]
     pub(crate) inline: bool,
@@ -109,6 +126,26 @@ pub struct Autosave {
 impl Autosave {
     pub fn window_written(&mut self, text: String) {
         self.window = Some(text);
+    }
+
+    /// The saved tabs of a first window that ended without closing, kept beside this window's.
+    pub(super) fn carried(&self) -> &[Entry] {
+        &self.carried
+    }
+
+    pub(super) fn forget_carried(&mut self) {
+        self.carried.clear();
+    }
+
+    /// Rows of `left` are among those this window offers to reopen.
+    pub(super) fn adopt(&mut self, left: Left) {
+        self.adopted.push(left);
+    }
+
+    /// The saved tabs now hold everything this window took in from other windows' files (or the
+    /// user dismissed it): those files go.
+    pub(super) fn saved_adopted(&mut self) {
+        self.adopted.drain(..).for_each(Left::remove);
     }
 }
 
@@ -133,8 +170,12 @@ fn claim_channel() -> Option<Option<crate::handover_pipe::Listener>> {
     CHANNEL_FREE.with(std::cell::Cell::get).then_some(None)
 }
 
-fn run(tabs: Option<Planned>, window: Option<Planned>) -> Done {
+fn run(tabs: Option<Planned>, window: Option<Planned>, side: Option<Planned>) -> Done {
     Done {
+        side: side.map(|p| {
+            let result = claude_switch_core::write_app_file(&p.file, p.text.as_bytes());
+            (p.text, result)
+        }),
         tabs: tabs.map(|p| {
             let baseline = p.baseline.as_deref().map(str::as_bytes);
             let result = claude_switch_core::replace_if_unchanged(&p.file, baseline, p.text.as_bytes());
@@ -193,19 +234,23 @@ impl AppState {
             return shown;
         }
         self.autosave_claim(now);
+        if self.autosave.unread && self.autosave.next_reread.is_none_or(|at| at <= now) {
+            self.autosave_reread(now, false);
+        }
         let tabs = self.tabs_plan(now);
         let window = self.window_plan(now);
-        if tabs.is_some() || window.is_some() {
+        let side = self.side_plan(now);
+        if tabs.is_some() || window.is_some() || side.is_some() {
             #[cfg(test)]
             let inline = self.autosave.inline;
             #[cfg(not(test))]
             let inline = false;
             if inline {
-                shown |= self.autosave_apply(run(tabs, window), now);
+                shown |= self.autosave_apply(run(tabs, window, side), now);
             } else {
                 let wake = self.wake_fn();
                 let spawned = std::thread::Builder::new().name("autosave".into()).spawn(move || {
-                    let done = run(tabs, window);
+                    let done = run(tabs, window, side);
                     wake();
                     done
                 });
@@ -242,6 +287,8 @@ impl AppState {
             Some((text, Ok(()))) => {
                 self.restore.set_baseline(text);
                 self.autosave.tabs_retry.succeeded();
+                // What was taken in from other windows' files is in that text (`tabs_to_save`).
+                self.autosave.saved_adopted();
             }
             // The file holds what another window wrote: refused, never overwritten.
             Some((_, Err(Refusal::Invalid(_)))) => self.autosave.blocked = true,
@@ -263,27 +310,81 @@ impl AppState {
             }
             Some((_, Err(_))) | None => {}
         }
+        match done.side {
+            Some((text, Ok(()))) => {
+                if let Some(side) = &mut self.autosave.side {
+                    side.written = Some(text);
+                }
+                self.autosave.tabs_retry.succeeded();
+            }
+            Some((_, Err(error))) if self.autosave.tabs_retry.failed(now) => {
+                self.error("Could not save terminal tabs", format!("{error} Trying again while Switch runs."));
+                shown = true;
+            }
+            Some((_, Err(_))) | None => {}
+        }
         shown
     }
 
-    /// While the saved tabs are blocked, the info bar says so; it comes back whenever the bar is
-    /// free, until this window takes over or closes. True when it was shown.
+    /// While the saved tabs are not being written (another window replaced them, or they could
+    /// not be read), the info bar says so; it comes back whenever the bar is free, until that is
+    /// over or the window closes. True when it was shown.
     fn autosave_hint(&mut self) -> bool {
-        if !self.autosave.blocked || self.info.is_some() {
+        if self.info.is_some() || self.restore.second_window {
             return false;
         }
-        self.info = Some(
-            InfoBar::new(
-                Severity::Warning,
-                BLOCKED_TITLE,
-                String::from(
-                    "Another Switch window replaced the saved tabs, so this window no longer saves its own while \
-                     it runs.",
-                ),
+        let (text, action, label) = if self.autosave.blocked {
+            (
+                "Another Switch window replaced the saved tabs, so this window no longer saves its own while it runs.",
+                TAKE_OVER,
+                "Save this window's tabs",
             )
-            .action(TAKE_OVER, "Save this window's tabs"),
-        );
+        } else if self.autosave.unread && self.win_file.restore_tabs != RestoreTabs::Never {
+            (
+                "The saved tabs could not be read, so Switch does not write over them. It keeps this window's tabs \
+                 aside meanwhile and tries again by itself while it runs.",
+                REREAD,
+                "Try again",
+            )
+        } else {
+            return false;
+        };
+        self.info = Some(InfoBar::new(Severity::Warning, BLOCKED_TITLE, text).action(action, label));
         true
+    }
+
+    /// Reads the saved tabs again after they could not be read at the start. Once they can be,
+    /// they are offered (or reopened) as at the start and this window saves its tabs from then
+    /// on. `asked`: from the info bar, so a failure is said again.
+    pub fn autosave_reread(&mut self, now: Instant, asked: bool) {
+        if !self.autosave.unread {
+            return;
+        }
+        self.autosave_drain();
+        self.autosave.next_reread = Some(now + SAFETY);
+        let Some(file) = path(&self.source) else { return };
+        match self.restore.load_snapshot(&file) {
+            Ok(()) => {
+                self.autosave.unread = false;
+                self.restore.save_failed = false;
+                if self.info.as_ref().is_some_and(|bar| [BLOCKED_TITLE, UNREAD_TITLE].contains(&bar.title())) {
+                    self.info = None;
+                }
+                if !self.restore.started && self.restore.pending.is_empty() {
+                    self.offer_loaded();
+                }
+                self.autosave.due = Some(now);
+            }
+            Err(error) if asked => {
+                let text = format!(
+                    "{error} The saved file was left unchanged. If this stays, move {} away: Switch then starts a \
+                     new one.",
+                    file.display()
+                );
+                self.error(UNREAD_TITLE, text);
+            }
+            Err(_) => {}
+        }
     }
 
     /// The hint's action: the file as it is now becomes the baseline, and this window's tabs are
@@ -323,8 +424,10 @@ impl AppState {
 
     /// The saved tabs as they would be written now; `None` when this window must not write them.
     fn tabs_to_save(&self) -> Option<String> {
-        // A second window never replaces the first window's tabs; an unreadable file is kept.
-        if self.restore.second_window || self.restore.save_failed || self.autosave.blocked {
+        // A second window never replaces the first window's tabs; an unreadable file is kept. A
+        // close that stopped at a failed save (`save_failed` alone) does not end these saves: the
+        // window may go on being used.
+        if self.restore.second_window || self.autosave.unread || self.autosave.blocked {
             return None;
         }
         if self.win_file.restore_tabs == RestoreTabs::Never {
@@ -337,6 +440,13 @@ impl AppState {
     }
 
     fn tabs_plan(&mut self, now: Instant) -> Option<Planned> {
+        // A session of the window that ended, once open in this one, is this window's tab: closing
+        // it here must take it out of the file like any other.
+        if !self.autosave.carried.is_empty() {
+            let open: std::collections::HashSet<String> =
+                self.tabs.list.iter().filter_map(|t| saved_id(t, true)).map(|id| id.to_ascii_lowercase()).collect();
+            self.autosave.carried.retain(|row| row.id.is_empty() || !open.contains(&row.id.to_ascii_lowercase()));
+        }
         if self.autosave.tabs_retry.waiting(now) {
             return None;
         }
@@ -348,13 +458,77 @@ impl AppState {
             // No file yet and nothing to save: nothing to write either.
             None => text == "[]",
         };
+        if unchanged {
+            // The file holds all there is to save, so also whatever was taken in from other
+            // windows' files and is still to reopen.
+            self.autosave.saved_adopted();
+        }
         (!unchanged).then_some(Planned { file, text, baseline })
+    }
+
+    /// The tabs of a window that does not write the saved tabs (a second window, or one whose
+    /// saves are blocked or that could not read them), for its own file (`side`): written when
+    /// they changed, so that a crash keeps them all the same.
+    fn side_plan(&mut self, now: Instant) -> Option<Planned> {
+        let tabs_file = path(&self.source)?;
+        if self.win_file.restore_tabs == RestoreTabs::Never {
+            if let Some(side) = self.autosave.side.take() {
+                side.remove();
+            }
+            return None;
+        }
+        if !(self.restore.second_window || self.autosave.blocked || self.autosave.unread) {
+            // It writes the saved tabs itself (again): its own file goes once they hold its rows.
+            if let Some(side) = self.autosave.side.take() {
+                self.autosave.adopt(side.left());
+            }
+            return None;
+        }
+        if self.autosave.tabs_retry.waiting(now) {
+            return None;
+        }
+        let text = encode(rows(&self.tabs, true));
+        if self.autosave.side.is_none() {
+            // No tabs yet: no file either.
+            if text == "[]" {
+                return None;
+            }
+            self.autosave.side = Side::claim(&tabs_file);
+        }
+        let side = self.autosave.side.as_ref()?;
+        (side.written.as_deref() != Some(text.as_str())).then(|| Planned {
+            file: side.file.clone(),
+            text,
+            baseline: None,
+        })
+    }
+
+    /// The window closes (its exit goes on): a second window's own file goes, as its tabs are
+    /// not kept when it is closed; one that became the last window has saved them as the first
+    /// window's already. A window that never could read the saved tabs, and so saved none, leaves
+    /// its own file with its tabs as they are now: the next start offers them.
+    pub fn autosave_closed(&mut self) {
+        self.autosave_drain();
+        let keep =
+            self.autosave.unread && !self.restore.second_window && self.win_file.restore_tabs != RestoreTabs::Never;
+        if !keep {
+            if let Some(side) = self.autosave.side.take() {
+                side.remove();
+            }
+            return;
+        }
+        let text = encode(rows(&self.tabs, true));
+        let claim = || path(&self.source).filter(|_| text != "[]").and_then(|file| Side::claim(&file));
+        if let Some(side) = self.autosave.side.take().or_else(claim) {
+            let _ = claude_switch_core::write_app_file(&side.file, text.as_bytes());
+        }
     }
 
     fn window_plan(&mut self, now: Instant) -> Option<Planned> {
         // A second window writes no window.ini while it runs: the settings in it are the first
-        // window's, and this one's would replace them (its exit still writes, as before).
-        if self.restore.second_window || self.restore.window_save_failed || self.autosave.window_retry.waiting(now) {
+        // window's, and this one's would replace them (its exit still writes, as before). A close
+        // that stopped at a failed write does not end these writes.
+        if self.restore.second_window || self.autosave.window_retry.waiting(now) {
             return None;
         }
         let file = self.source.window_file()?;
@@ -367,7 +541,7 @@ impl AppState {
     pub(crate) fn autosave_tabs(&mut self) -> Result<bool, Refusal> {
         let now = Instant::now();
         let planned = self.tabs_plan(now);
-        let done = run(planned, None);
+        let done = run(planned, None, None);
         let out = outcome(&done.tabs);
         self.autosave_apply(done, now);
         out
@@ -378,7 +552,7 @@ impl AppState {
     pub(crate) fn autosave_window(&mut self) -> Result<bool, Refusal> {
         let now = Instant::now();
         let planned = self.window_plan(now);
-        let done = run(None, planned);
+        let done = run(None, planned, None);
         let out = outcome(&done.window);
         self.autosave_apply(done, now);
         out
@@ -394,14 +568,15 @@ fn outcome(done: &Outcome) -> Result<bool, Refusal> {
     }
 }
 
-/// The open tabs' rows, then each further row whose session is not among them (an OpenCode row
-/// always). At most one row stays active: an open tab's, when one is.
-fn union<'a>(mut rows: Vec<Entry>, extra: impl Iterator<Item = &'a Entry>) -> Vec<Entry> {
+/// The open tabs' rows, then each further row whose session is not among them (a row without a
+/// session, an OpenCode tab or a new conversation's draft, always). At most one row stays active:
+/// an open tab's, when one is.
+pub(super) fn union<'a>(mut rows: Vec<Entry>, extra: impl Iterator<Item = &'a Entry>) -> Vec<Entry> {
     let mut ids: std::collections::HashSet<String> =
-        rows.iter().filter(|r| !r.opencode).map(|r| r.id.to_ascii_lowercase()).collect();
+        rows.iter().filter(|r| !r.id.is_empty()).map(|r| r.id.to_ascii_lowercase()).collect();
     let mut active = rows.iter().any(|r| r.active);
     for row in extra {
-        if !row.opencode && !ids.insert(row.id.to_ascii_lowercase()) {
+        if !row.id.is_empty() && !ids.insert(row.id.to_ascii_lowercase()) {
             continue;
         }
         let mut row = row.clone();

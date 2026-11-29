@@ -924,6 +924,13 @@ deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the
 back to the setup and closing the dialog; a handover written again replaces the unopened copy of
 the one before. Only a file of the handover folder that still has its mark is deleted.
 
+A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
+to take `/clear`, follow Claude Code to the new session and get the text as its first message. Its
+kept file therefore stays marked (or is marked, for an automatic handover) until that first message
+is taken, or until the handover stops with its notice, which names the file. A crash in between
+leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
+among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`).
+
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is
 canceled, and a written one that was not opened is kept and offered again next time. An open
@@ -1449,14 +1456,15 @@ slugs, launch folders and active flags, in strip order. Shell and sign-in tabs n
 snapshot; neither local tab labels nor terminal contents are saved. For a new or forked tab,
 identity must match the PTY’s live CLI process (or its immediate npm shim child), account and
 folder. Ambiguous or unavailable identities are not guessed. Ask is the default; Always
-starts the batch after the first scan, Never clears the snapshot. The pending offer survives
-an exit with no replacement tabs. Only the window holding the handover channel restores and saves
-the snapshot; a second window started meanwhile neither restores it nor writes it on exit (its
-tabs are not saved), so the first window's tabs survive whichever window closes first. The one
-exception is a second window that closes after the first has gone: on exit it tries to claim the
-channel, and when it gets it (no other window holds it) it is the last window, re-reads the
-snapshot the first one left and replaces it with its own tabs. With no tabs of its own it leaves
-the first window's.
+starts the batch after the first scan, Never clears the snapshot. An offer that was not answered
+survives the exit: it is saved again beside the tabs open at the exit, each session once, until
+it is reopened or dismissed (closing with a new tab open does not answer it). Only the window
+holding the handover channel restores and saves the snapshot; a second window started meanwhile
+neither restores it nor writes it on exit (its tabs are not kept when it is closed), so the first
+window's tabs survive whichever window closes first. The one exception is a second window that
+closes after the first has gone: on exit it tries to claim the channel, and when it gets it (no
+other window holds it) it is the last window, re-reads the snapshot the first one left and
+replaces it with its own tabs. With no tabs of its own it leaves the first window's.
 
 The snapshot and `window.ini` are also kept current while the window runs, so a frozen PC or a
 killed process reopens the tabs of that run, not those of the run before
@@ -1467,22 +1475,40 @@ not moved back by later events, so continuous activity gives at most one check e
 slow check every 10 s catches what came another way. A check encodes what would be saved and
 writes only when that differs from what this window last wrote, so an idle window writes nothing.
 It does not scan processes: the five-second running poll keeps each tab's identity, and a
-running tab whose live record is missing for the moment keeps the id it was opened with or last
+tab whose live record is missing for the moment keeps the id it was opened with or last
 verified as, so a save in that gap does not drop it. After `/clear` or `/fork` the tab's new
 session counts as verified only once its transcript exists; until then the tab is saved as the
 session it last had verified (`Tab::last_verified`), a conversation the user had in that tab, so
-a crash in that gap reopens that conversation rather than losing the tab.
+a crash in that gap reopens that conversation rather than losing the tab. A tab whose program has
+ended stays in these saves as it was while it ran, an OpenCode tab too, for as long as it is in
+the strip: when Windows shuts down or restarts it ends the programs in the tabs first, and a save
+in the moments before Switch itself is ended must not take those tabs for closed ones (the exit's
+own save, after its scan, still keeps only verified sessions and running OpenCode tabs). A resize
+sends no move event, so a check that is due first reads the window's place again (not while the
+window is minimized or hidden).
+
+A new conversation has no session to resume until its first message is written. Such a tab is
+saved, while the window runs and at the exit, when Chat's message box holds a draft (`"kind":
+"new"` with the account, the folder and the draft; no id, so an older build skips the row).
+Reopening it starts a new session in that folder as that account, as **New session** does, and
+puts the draft back in the box. Nothing is sent. Without a draft there is nothing to keep. A new
+conversation whose first message was just sent is saved once the running poll has verified its
+session (up to a few seconds later).
 
 The writes themselves (temporary file, flush to disk, rename) run on a thread of their own, one
 write at a time, so a busy disk never holds up a frame; the UI thread only builds and compares
 the text. A check while a write is under way waits for it, and the write's result is applied
 before the next one is planned (the written text is the next baseline). The exit and dismissing
 the offer write synchronously as before and first wait for a write still under way, so the exit's
-write is the last one.
+write is the last one. After the rename that puts the new tabs file in place, the file is flushed
+once more: that makes NTFS write its log, so the rename is on disk when the write returns and a
+power cut seconds later does not bring the file before back (best effort; the same is done for a
+handover saved on arrival).
 
-Each write uses the same rules as the exit, with these differences. A second window writes no
-tabs and no `window.ini` while it runs (the settings in that file are the first window's; its own
-exit still writes, as before). Never writes `[]`. While the offer is not yet answered, and while
+Each write uses the same rules as the exit, with these differences. A second window writes
+neither `terminal-tabs.json` nor `window.ini` while it runs (the settings in that file are the
+first window's; its own exit still writes, as before; its tabs go to a file of its own, below).
+Never writes `[]`. While the offer is not yet answered, and while
 a restore is under way, the file holds the tabs open now and, beside them, the offered or still
 to come ones, each session once, so neither the offer nor a tab opened meanwhile is lost. The
 write replaces the file only if it still holds what this window last read or wrote. When another
@@ -1490,11 +1516,34 @@ window replaced it, this window writes no tabs for the rest of the run and an in
 coming back whenever the bar is free, until **Save this window's tabs** makes the file as it now
 is the baseline and saves this window's tabs over it. Any other failed write is reported once,
 tried again after 10 s, then after a wait that doubles up to 5 minutes, and reported again only
-after a write has succeeded in between.
+after a write has succeeded in between. A close that stopped at a failed save (the window stays
+open) does not end these saves; only the close itself is let through at the second try, as its
+message says.
 
-A second window whose first window ended without closing (a crash) tries every 10 s to claim the
-handover channel. Once it has it, it is the first window: it serves handovers, saves its tabs
-and `window.ini`, and keeps the saved tabs of the window that ended beside its own.
+Saved tabs that cannot be read at the start (another program holds the file, or it is damaged) are
+never written over. The read is tried three times at the start, then again at every slow check;
+meanwhile the same info bar says that tabs are not being saved, with **Try again**. Once the file
+can be read, what it holds is offered (or reopened) as at the start and the window saves its tabs
+from then on. Until then the window keeps its tabs in a file of its own (next paragraph), which
+it leaves in place when it is closed, so the next start offers them.
+
+A window that does not write `terminal-tabs.json` (a second window, or a first one that is blocked
+or could not read the file) writes its tabs, by the same checks, to a file of its own beside it:
+`terminal-tabs-window-<process id>-<time>.json`, with a lock held on `<that name>.lock` for as
+long as the window lives (`resume_tabs_side.rs`). Closing a second window removes both, since a
+second window's tabs are not kept when it is closed. After a crash, a frozen PC or a Windows
+shutdown the file stays and Windows has released its lock. The next first window, at its start,
+takes the rows of every such file whose lock is free into what it offers to reopen, beside the
+first window's and each session once, and removes the file only once `terminal-tabs.json` holds
+those rows (or the offer was dismissed); a file whose lock is held belongs to a running window and
+is left alone. With Never, such files are only removed. Only names of that exact form in Switch's
+own folder are ever read or removed.
+
+A second window whose first window ended (a crash, or a normal close) tries every 10 s to claim
+the handover channel. Once it has it, it is the first window: it serves handovers, saves its tabs
+and `window.ini`, and keeps the saved tabs of the window that ended beside its own, also in the
+save of its own exit. One of those sessions opened in this window is this window's tab from then
+on (closing it takes it out of the file), and dismissing the offer or choosing Never drops them.
 
 `window.ini` also keeps the Sessions list's folded folders (one `collapsed=` line each, by folder
 key) and the Chat drawer's height, saved by the same checks when they change; folders folded in
@@ -1697,7 +1746,10 @@ tab, only when that box is empty. It is never sent by itself, and a queued send 
 draft text, never as a send. Attached files that no longer exist are left out quietly; pictures
 from the clipboard live in memory only and are not saved. One draft is cut to 256 KiB and all
 drafts together take at most 2 MiB (a draft past that is left out), so a huge draft never brings
-the file near its 8 MiB limit or costs a tab. A second window saves no tabs and so no drafts. The
+the file near its 8 MiB limit or costs a tab with a session. A tab whose conversation has not
+started is saved for its draft alone and reopens as a new session with the draft in its box (see
+"Window placement and reopening terminal tabs"). A second window's drafts are in its own tabs file
+and survive a crash with it. The
 drawer's height as last dragged is kept in `window.ini` (`chat_drawer`) and is the height of a
 tab's drawer until it is dragged in that tab; the rest of the drawer state stays in memory. The
 closed drawer keeps its previous PTY grid.

@@ -216,6 +216,15 @@ impl App for AppState {
                 if self.undo_hide.take_if(|undo| undo.until <= now).is_some() {
                     cx.request_redraw_all();
                 }
+                // A resize alone sends no move: the window's place is read again before a check
+                // that is due (not while minimized or hidden, where what Windows reports is not
+                // the place to come back to).
+                if self.autosave.due.is_some_and(|due| due <= now)
+                    && cx.window().is_minimized() != Some(true)
+                    && cx.window().is_visible() != Some(false)
+                {
+                    self.capture_window(cx);
+                }
                 if self.autosave_tick(now) {
                     cx.request_redraw_all();
                 }
@@ -481,6 +490,7 @@ impl AppState {
             cx.request_redraw_all();
             return;
         }
+        self.autosave_closed();
         cx.exit();
     }
 }

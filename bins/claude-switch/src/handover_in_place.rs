@@ -120,6 +120,12 @@ impl AppState {
             return Err("The tab no longer runs this session, or it could not be verified.".into());
         }
         let Some(t) = self.tabs.get_mut(tab) else { return Err("The tab was closed.".into()) };
+        // Kept already, and from here until the first message is taken (or the handover stops
+        // with a notice) marked as not yet opened: a crash in between offers it at the next
+        // start instead of leaving it unmentioned among the kept ones.
+        if let crate::source::Source::Real(roots) = &self.source {
+            claude_switch_core::compact::mark_unopened(roots, &saved);
+        }
         t.in_place = Some(InPlace {
             from_session: session.id.clone(),
             from_name: from,
@@ -144,8 +150,17 @@ impl AppState {
         Ok(())
     }
 
+    /// The handover's kept file is no longer one to offer at the next start: it was delivered,
+    /// or it stopped and the notice names the file.
+    fn in_place_settled(&self, job: &InPlace) {
+        if let crate::source::Source::Real(roots) = &self.source {
+            claude_switch_core::compact::mark_opened(roots, &job.saved);
+        }
+    }
+
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        self.in_place_settled(&job);
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
         // as if never made, and so does the `/rename` waiting for its first turn.
         if let Some((new, earlier)) = &job.linked {
@@ -222,6 +237,7 @@ impl AppState {
         let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
         self.link_continuation(tab, new, (&from_session, &from_name, &name));
         let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        self.in_place_settled(&job);
         self.rebuild_view();
         self.toast("Handed over: this tab continues from the summary.".into(), Instant::now());
         if job.delete_original {
@@ -352,6 +368,51 @@ mod tests {
         assert_eq!((disk.handed_over_to(old), disk.parent(new)), (Some(new), Some(old)));
         assert_eq!(disk.handover_from(new), Some("Old"));
         assert!(std::fs::read_to_string(&file).unwrap().contains("otherWindow"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_handover_continuing_in_place_stays_marked_unopened_until_it_is_delivered_or_stops() {
+        use crate::{source::Source, tabs::NewTab, term::Term};
+        use claude_switch_core::{Roots, compact};
+        let scratch = crate::testing::Scratch::new("cs-in-place-unopened");
+        let root = scratch.to_path_buf();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let (old, new) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let blank = NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+        let tab = st.tabs.open(blank, Term::empty((8, 4)));
+        let start = |st: &mut AppState, text: &str| {
+            // As `continue_in_place` leaves it: kept, marked, and the tab's job names the file.
+            let saved = compact::save(&roots, old, text).unwrap();
+            compact::mark_unopened(&roots, &saved);
+            st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
+                from_session: old.into(),
+                from_name: "Old".into(),
+                name: "Old · continued".into(),
+                prompt: text.into(),
+                saved: saved.clone(),
+                file_prompt: false,
+                cwd: PathBuf::from("."),
+                basis: 0,
+                stage: Stage::Sending,
+                since: Instant::now(),
+                delete_original: false,
+                linked: None,
+            });
+            saved
+        };
+        // A crash now (nothing below runs) finds it at the next start.
+        let first = start(&mut st, "## Goal\n\nFirst.");
+        assert_eq!(compact::unopened(&roots).unwrap(), [(old.to_owned(), first.clone())]);
+        // The first message was taken: delivered, kept, no longer offered.
+        st.in_place_done(tab, new);
+        assert!(compact::unopened(&roots).unwrap().is_empty() && first.is_file());
+        // One that stops says where the file is and is not offered again either.
+        let second = start(&mut st, "## Goal\n\nSecond.");
+        assert_eq!(compact::unopened(&roots).unwrap(), [(old.to_owned(), second.clone())]);
+        st.in_place_failed(tab, "it did");
+        assert!(compact::unopened(&roots).unwrap().is_empty() && second.is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -883,7 +883,11 @@ impl Compact {
     /// the copy saved on arrival goes when what was opened was kept as another (edited) file.
     fn opened(&mut self, st: &AppState) {
         let Source::Real(roots) = &st.source else { return };
-        if let Some(saved) = &self.saved {
+        // One that continues in its tab stays marked until its first message is taken
+        // (`continue_in_place`): the tab's handover clears the mark, not this click.
+        let in_place =
+            |saved: &PathBuf| st.tabs.list.iter().any(|t| t.in_place.as_ref().is_some_and(|j| &j.saved == saved));
+        if let Some(saved) = self.saved.as_ref().filter(|saved| !in_place(saved)) {
             compact::mark_opened(roots, saved);
         }
         if let Some(arrived) = self.arrived.take()

@@ -15,6 +15,25 @@
   on. When another window replaced the saved tabs, an info bar says this window no longer saves
   its own, with a button to save them anyway. A failed save is tried again less and less often
   and reported again after it once worked.
+- More of that crash safety, found in review:
+  - When Windows shuts down or restarts, it ends the programs in the tabs before Switch. Tabs
+    whose program has just ended now stay saved while Switch runs (OpenCode tabs and tabs just
+    after `/clear` used to drop out in those moments).
+  - A second window's tabs are no longer lost when the PC freezes or Switch crashes: each such
+    window keeps them in a file of its own, and the next start offers them together with the first
+    window's. Closing a second window normally still does not keep its tabs.
+  - An offer to reopen tabs that you did not answer is kept when you close Switch with other tabs
+    open, and so are the tabs of a first window that crashed while a second one took its place.
+    They stay until you reopen or dismiss them.
+  - A new conversation whose first message you were still writing is saved for that draft and
+    comes back as a new session in the same folder with the draft in the box. Nothing is sent.
+  - If the saved tabs cannot be read at the start (another program holds the file), Switch tries
+    again by itself, never writes over them, and shows a lasting bar with **Try again** until it
+    can. A close that failed to save no longer stops the saving for the rest of the run.
+  - A handover that continues in the same tab stays marked as not opened until its first message
+    is taken, so a crash in between offers it again at the next start.
+  - The window's size is saved after a resize alone, and a save of the tabs is flushed to disk so
+    that a power cut right after it does not bring the older file back.
 - A written handover is saved as soon as it arrives, not only when you open it, and shows under
   the session's **Handovers…** at once. Dismissing it (✕) deletes that copy. If Switch crashes or
   closes before you open it, it waits in the Sessions column at the next start with **Review**

@@ -196,6 +196,7 @@ impl AppState {
             Target::InfoClose => self.info = None,
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
             Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
+            Target::Info(crate::resume_tabs::REREAD) => self.autosave_reread(now, true),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
                 self.info = None;
                 let job = u64::from(id - crate::handover_jobs::INFO_RETRY);

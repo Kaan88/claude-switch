@@ -17,6 +17,7 @@ use crate::view::chat::Draft;
 use crate::winfile::RestoreTabs;
 
 const TOAST_PREFIX: &str = "Tabs not reopened: ";
+const UNREAD_TITLE: &str = "Could not read saved terminal tabs";
 
 #[path = "resume_tabs_autosave.rs"]
 mod autosave;
@@ -26,11 +27,15 @@ mod drawing;
 mod ownership;
 #[path = "resume_tabs_process.rs"]
 mod process;
-pub use autosave::{Autosave, TAKE_OVER};
+#[path = "resume_tabs_side.rs"]
+mod side;
+pub use autosave::{Autosave, REREAD, TAKE_OVER};
 pub use drawing::draw_toasts;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
+    /// The session to resume. Empty for an OpenCode tab, and for a new conversation that had
+    /// only a draft ([`Entry::fresh`]).
     id: String,
     account: String,
     cwd: PathBuf,
@@ -119,6 +124,12 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Entry {
+    /// A Claude tab whose conversation had not started (no session to resume) and whose message
+    /// box held a draft: it reopens as a new session in its folder with the draft in the box.
+    fn fresh(&self) -> bool {
+        self.id.is_empty() && !self.opencode
+    }
+
     fn opencode(cwd: PathBuf, active: bool) -> Self {
         Self {
             id: String::new(),
@@ -149,6 +160,21 @@ fn decode(text: &str) -> VecDeque<Entry> {
                 let active = row["active"].as_bool()?;
                 return cwd.is_absolute().then(|| Entry { panes: panes_of(&row), ..Entry::opencode(cwd, active) });
             }
+            if row["kind"] == "new" {
+                let account = row["account"].as_str().filter(|a| !a.is_empty())?;
+                let cwd = PathBuf::from(row["folder"].as_str()?);
+                let active = row["active"].as_bool()?;
+                // Kept for its draft alone: without one there is nothing to reopen.
+                let draft = draft_of(&row).filter(|d| !d.text.trim().is_empty() || !d.files.is_empty())?;
+                return cwd.is_absolute().then(|| Entry {
+                    account: account.into(),
+                    chat: row["chat"].as_bool(),
+                    panes: panes_of(&row),
+                    draft: Some(draft),
+                    opencode: false,
+                    ..Entry::opencode(cwd, active)
+                });
+            }
             let id = row["id"].as_str()?;
             let account = row["account"].as_str()?;
             let cwd = PathBuf::from(row["folder"].as_str()?);
@@ -171,7 +197,8 @@ fn decode(text: &str) -> VecDeque<Entry> {
 }
 
 /// The saved tabs' text. Drafts take at most [`DRAFTS_MAX`] bytes together, in the rows' order: a
-/// draft past that is left out, never a tab, so the file stays far below its size limit.
+/// draft past that is left out, never a tab with a session, so the file stays far below its size
+/// limit.
 fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
     let mut room = DRAFTS_MAX;
     Value::Array(
@@ -185,6 +212,11 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 });
                 let mut v = if row.opencode {
                     json!({"kind": "opencode", "folder": row.cwd.to_str()?, "active": row.active})
+                } else if row.id.is_empty() {
+                    // A new conversation is saved for its draft: none (left out for room), no row.
+                    draft.as_ref()?;
+                    json!({"kind": "new", "account": row.account, "folder": row.cwd.to_str()?, "active": row.active,
+                    "chat": row.chat})
                 } else {
                     json!({"id": row.id, "account": row.account, "folder": row.cwd.to_str()?, "active": row.active,
                     "chat":row.chat})
@@ -213,15 +245,18 @@ fn snapshot(tabs: &Tabs) -> Vec<Entry> {
     rows(tabs, false)
 }
 
-/// The tabs to save. `launched`: a running tab whose live record is missing for the moment (the
-/// CLI has not written it yet, or is between sessions) keeps the id it was opened with or last
-/// verified as (`Tab::session`, never a guess), so a save while it runs does not drop the tab.
-/// After `/clear` or `/fork` the new session is verified only once its transcript exists; until
-/// then the tab keeps the session it last had verified (`Tab::last_verified`), a conversation the
-/// user had in that tab, rather than dropping out of the file.
+/// The tabs to save. `launched` (a save while the window runs): a tab whose live record is
+/// missing for the moment (the CLI has not written it yet, or is between sessions) keeps the id
+/// it was opened with or last verified as (`Tab::session`, never a guess), so the save does not
+/// drop the tab. After `/clear` or `/fork` the new session is verified only once its transcript
+/// exists; until then the tab keeps the session it last had verified (`Tab::last_verified`), a
+/// conversation the user had in that tab, rather than dropping out of the file. A tab whose
+/// program has ended stays in such a save as it was while it ran, for as long as it is in the
+/// strip: when Windows shuts down it ends the programs first, and a save in the moments before
+/// Switch itself is ended must not take those tabs for closed ones.
 fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
     let entry = |t: &crate::tabs::Tab| {
-        let id = saved_id(t, launched && t.term.running())?.clone();
+        let id = saved_id(t, launched)?.clone();
         let account = t.account.clone()?;
         let cwd = t.cwd.clone()?;
         let rename = rename_of(t, &id);
@@ -237,29 +272,43 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             rename,
         })
     };
+    // A new conversation not yet started has no session to resume. It is saved when its message
+    // box holds a draft, so neither a crash nor closing Switch loses what was being written.
+    let fresh = |t: &crate::tabs::Tab| {
+        let pane = t.pane.as_ref().filter(|_| !t.signing_in)?;
+        let draft = pane.chat.draft().filter(|d| !d.text.trim().is_empty() || !d.files.is_empty())?;
+        Some(Entry {
+            account: t.account.clone()?,
+            chat: Some(pane.chat.enabled),
+            panes: crate::panes::saved::save(&t.panes),
+            draft: Some(draft),
+            opencode: false,
+            ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
+        })
+    };
     let active = tabs.shown().and_then(entry).map(|t| t.id.to_ascii_lowercase());
     let mut ids = HashSet::new();
     tabs.list
         .iter()
         .filter_map(|t| match &t.opencode {
-            Some(folder) if t.term.ended.is_none() => Some(Entry {
+            Some(folder) if launched || t.term.ended.is_none() => Some(Entry {
                 panes: crate::panes::saved::save(&t.panes),
                 ..Entry::opencode(folder.clone(), tabs.active == Some(t.id))
             }),
             Some(_) => None,
-            None => entry(t),
+            None => entry(t).or_else(|| fresh(t)),
         })
         .filter(|t| {
             let key = t.id.to_ascii_lowercase();
-            t.opencode || (t.active || active.as_ref() != Some(&key)) && ids.insert(key)
+            key.is_empty() || (t.active || active.as_ref() != Some(&key)) && ids.insert(key)
         })
         .collect()
 }
 
-/// The id a tab is saved under: its verified id, else while its program runs (`running`) the
-/// id it was opened with or last verified as.
-fn saved_id(t: &crate::tabs::Tab, running: bool) -> Option<&String> {
-    let kept = t.session.as_ref().or(t.last_verified.as_ref()).filter(|_| running);
+/// The id a tab is saved under: its verified id, else in a save while the window runs
+/// (`launched`) the id it was opened with or last verified as.
+fn saved_id(t: &crate::tabs::Tab, launched: bool) -> Option<&String> {
+    let kept = t.session.as_ref().or(t.last_verified.as_ref()).filter(|_| launched);
     t.resume_id.as_ref().or(kept).filter(|id| valid_id(id))
 }
 
@@ -366,13 +415,36 @@ impl AppState {
     }
 
     pub fn load_tab_restore(&mut self) {
-        if let Some(file) = path(&self.source)
-            && let Err(error) = self.restore.load_snapshot(&file)
-        {
-            self.restore.save_failed = true;
-            self.error("Could not read saved terminal tabs", format!("{error} The saved file was left unchanged."));
+        if let Some(file) = path(&self.source) {
+            // Another program may hold the file for a moment (a scanner, a backup): tried again
+            // before it counts as unreadable, and then again while the window runs.
+            let mut read = self.restore.load_snapshot(&file);
+            for _ in 0..2 {
+                if read.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                read = self.restore.load_snapshot(&file);
+            }
+            if let Err(error) = read {
+                self.restore.save_failed = true;
+                self.autosave.unread = true;
+                self.error(UNREAD_TITLE, format!("{error} The saved file was left unchanged."));
+            }
         }
-        if self.win_file.restore_tabs == RestoreTabs::Never || self.restore.second_window {
+        self.offer_loaded();
+    }
+
+    /// The saved tabs as just read become the ones to reopen, with the tabs of second windows
+    /// that ended without closing beside them (`side`).
+    fn offer_loaded(&mut self) {
+        if self.restore.second_window || self.autosave.unread {
+            return;
+        }
+        let file = path(&self.source);
+        if self.win_file.restore_tabs == RestoreTabs::Never {
+            // Nothing is reopened: what such windows left is only removed.
+            file.iter().flat_map(|file| side::orphans(file)).for_each(|(_, left)| left.remove());
             return;
         }
         if self.source.is_demo() {
@@ -396,6 +468,12 @@ impl AppState {
                 .collect();
         } else if let Some(text) = &self.restore.baseline {
             self.restore.pending = decode(text);
+        }
+        for (text, left) in file.iter().flat_map(|file| side::orphans(file)) {
+            let rows = decode(&text);
+            self.restore.pending =
+                autosave::union(std::mem::take(&mut self.restore.pending).into(), rows.iter()).into();
+            self.autosave.adopt(left);
         }
     }
 
@@ -432,13 +510,17 @@ impl AppState {
             self.running = running;
             self.identify_tabs();
         }
-        let rows = snapshot(&self.tabs);
+        // Beside the open tabs, as in the saves while the window runs: an offer not yet answered
+        // (closing with new tabs open does not answer it) and the tabs of a first window that
+        // ended without closing. Each stays until it is reopened or dismissed.
+        let extra = self.restore.pending.iter().chain(&self.restore.waiting).chain(self.autosave.carried());
+        let rows = autosave::union(snapshot(&self.tabs), extra);
+        // A last window with nothing to save leaves what the first window saved.
         if rows.is_empty() && self.restore.inherited {
             return Ok(());
         }
-        if !rows.is_empty() || self.restore.pending.is_empty() && self.restore.waiting.is_none() {
-            return self.restore.save_snapshot(&file, rows);
-        }
+        self.restore.save_snapshot(&file, rows)?;
+        self.autosave.saved_adopted();
         Ok(())
     }
 
@@ -452,6 +534,9 @@ impl AppState {
         if self.restore.second_window && self.restore.load_snapshot(&file).is_ok() {
             self.restore.second_window = false;
             self.restore.inherited = true;
+            // Read now, whatever the start made of it.
+            self.autosave.unread = false;
+            self.restore.save_failed = false;
         }
     }
 
@@ -463,10 +548,13 @@ impl AppState {
         if second_window {
             return;
         }
-        if let Some(file) = path(&self.source)
-            && let Err(e) = self.restore.write(&file, "[]".into())
-        {
-            self.error("Could not clear the saved tabs", e.to_string());
+        // Dismissed: the tabs a crashed first window left go with the offer.
+        self.autosave.forget_carried();
+        if let Some(file) = path(&self.source) {
+            match self.restore.write(&file, "[]".into()) {
+                Ok(()) => self.autosave.saved_adopted(),
+                Err(e) => self.error("Could not clear the saved tabs", e.to_string()),
+            }
         }
     }
 
@@ -498,6 +586,10 @@ impl AppState {
         while let Some(entry) = self.restore.pending.pop_front() {
             if entry.opencode {
                 self.restore_opencode(&entry);
+                continue;
+            }
+            if entry.fresh() {
+                self.restore_fresh(&entry);
                 continue;
             }
             match self.check_restore(&entry) {
@@ -616,6 +708,42 @@ impl AppState {
             let files = draft.files.iter().filter(|f| f.is_file()).cloned().collect();
             pane.chat.restore_draft(Draft { files, ..draft.clone() });
         }
+    }
+
+    /// A new conversation that had only a draft: a new session starts in its folder as its
+    /// account, as from New session, and the draft goes back into its box. Nothing is sent.
+    fn restore_fresh(&mut self, item: &Entry) {
+        let started = self
+            .source
+            .new_session(&self.config, &item.account, App::Cli, &item.cwd)
+            .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true));
+        let id = match started {
+            Ok((Ok(id), _)) => id,
+            Ok((Err(e), _)) => {
+                self.restore_fresh_failed(item, &e.to_string());
+                None
+            }
+            Err(e) => {
+                self.restore_fresh_failed(item, &e.to_string());
+                None
+            }
+        };
+        let Some(id) = id else { return };
+        if let (Some(chat), Some(pane)) = (item.chat, self.tabs.get_mut(id).and_then(|tab| tab.pane.as_mut())) {
+            pane.restore_chat_layout(chat);
+        }
+        self.restore_tab_extras(id, item);
+        if let Some(panes) = &item.panes {
+            self.restore_panes(id, panes);
+        }
+        if item.active {
+            self.restore.active = Some(id);
+        }
+    }
+
+    fn restore_fresh_failed(&mut self, item: &Entry, reason: &str) {
+        let folder = claude_switch_core::sessions::folder_name(&item.cwd);
+        self.restore.failures.push(format!("new session in {folder} with a draft ({reason})"));
     }
 
     fn fake_restored_tab(&mut self, item: &Entry, session: &Session) -> u64 {

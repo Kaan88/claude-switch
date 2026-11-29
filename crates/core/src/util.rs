@@ -228,7 +228,19 @@ pub fn replace_if_unchanged(path: &Path, baseline: Option<&[u8]>, bytes: &[u8]) 
     if current.as_deref() != baseline {
         return Err(Refusal::Invalid("Saved tabs changed in another window; the newer snapshot was kept.".into()));
     }
-    write_atomic(path, bytes)
+    write_atomic(path, bytes)?;
+    settle(path);
+    Ok(())
+}
+
+/// After a rename put a new file in place: flushes that file, which makes the file system write
+/// its log, so the rename itself is on disk when this returns rather than some seconds later (a
+/// power cut in between would bring the file before back). Best effort: a failure changes
+/// nothing, the file is already in place.
+pub(crate) fn settle(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.sync_all();
+    }
 }
 
 pub const APP_FILE_LIMIT: usize = 8 * 1024 * 1024;
@@ -331,6 +343,10 @@ mod tests {
         assert!(super::replace_if_unchanged(&p, None, b"[]").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"[1]");
         super::replace_if_unchanged(&p, Some(b"[1]"), b"[]").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"[]");
+        // The flush after the rename is best effort: a missing file or a folder is no error.
+        super::settle(&t.0.join("absent.json"));
+        super::settle(&t.0);
         assert_eq!(std::fs::read(&p).unwrap(), b"[]");
     }
 

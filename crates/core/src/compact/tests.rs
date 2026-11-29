@@ -443,6 +443,15 @@ fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
     fs::write(outside.with_extension("unopened"), "").unwrap();
     discard_unopened(&roots, &outside).unwrap();
     assert!(outside.is_file());
+    // An in-place handover that took a kept one marks it again until it has delivered it; a
+    // file outside the handover folder gets no mark.
+    mark_unopened(&roots, &first);
+    assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone())]);
+    mark_opened(&roots, &first);
+    assert!(unopened(&roots).unwrap().is_empty() && first.is_file());
+    fs::remove_file(outside.with_extension("unopened")).unwrap();
+    mark_unopened(&roots, &outside);
+    assert!(!outside.with_extension("unopened").exists());
     // A mark whose file is gone is dropped.
     let third = save_unopened(&roots, "session-d", "third").unwrap();
     fs::remove_file(&third).unwrap();

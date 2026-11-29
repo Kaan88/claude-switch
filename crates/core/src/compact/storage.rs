@@ -244,8 +244,22 @@ fn kept_id(roots: &Roots, path: &Path) -> Option<String> {
 /// opened or kept loses nothing: [`unopened`] finds it again. Returns its file.
 pub fn save_unopened(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
     let path = save(roots, id, text)?;
-    fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension(UNOPENED))?;
+    let marker = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension(UNOPENED))?;
+    // Flushing the mark makes the file system write its log: the handover's own file, renamed
+    // into place a moment ago, and the mark are then both on disk (best effort).
+    let _ = marker.sync_all();
     Ok(path)
+}
+
+/// Marks the kept handover at `path` as not yet opened again: an in-place handover took it and
+/// has not delivered it yet, so a crash before it does offers it at the next start.
+pub fn mark_unopened(roots: &Roots, path: &Path) {
+    if kept_id(roots, path).is_some()
+        && let Ok(marker) =
+            fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension(UNOPENED))
+    {
+        let _ = marker.sync_all();
+    }
 }
 
 /// The handover at `path` was opened or kept: it is no longer offered at the next start.

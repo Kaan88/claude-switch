@@ -157,6 +157,47 @@ fn a_handover_is_saved_on_arrival_and_discarding_it_deletes_the_copy() {
 }
 
 #[test]
+fn opening_a_handover_in_place_leaves_its_mark_to_the_tab_until_it_is_delivered() {
+    let scratch = crate::testing::Scratch::new("cs-open-in-place-mark");
+    let root = scratch.to_path_buf();
+    std::fs::create_dir(&root).unwrap();
+    let roots = claude_switch_core::Roots { home: root.clone(), appdata: root.clone() };
+    let mut st = app();
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("expected handover dialog") };
+    let id = dialog.session.id.clone();
+    st.source = Source::Real(roots.clone());
+    dialog.apply(&mut st, Ok(Update::Preview("continues in its tab".into())));
+    let saved = dialog.saved.clone().unwrap();
+    // Open started a handover in the session's tab with this very file.
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+    let tab = st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    st.tabs.get_mut(tab).unwrap().in_place = Some(crate::handover_in_place::InPlace {
+        from_session: id.clone(),
+        from_name: "Old".into(),
+        name: "Old · continued".into(),
+        prompt: "continues in its tab".into(),
+        saved: saved.clone(),
+        file_prompt: false,
+        cwd: PathBuf::from("."),
+        basis: 0,
+        stage: crate::handover_in_place::Stage::Clear,
+        since: Instant::now(),
+        delete_original: false,
+        linked: None,
+    });
+    dialog.opened(&st);
+    assert_eq!(compact::unopened(&roots).unwrap(), [(id.clone(), saved.clone())], "a crash now offers it again");
+    // The dialog closes without deleting the file the tab is about to send.
+    dialog.discard_arrival(&st);
+    assert!(saved.is_file());
+    // Opened in a new tab instead (no handover under way in a tab): the mark goes at once.
+    st.tabs.get_mut(tab).unwrap().in_place = None;
+    dialog.opened(&st);
+    assert!(compact::unopened(&roots).unwrap().is_empty() && saved.is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_unopened_handover_is_offered_at_the_next_start_and_never_opened_by_itself() {
     let scratch = crate::testing::Scratch::new("cs-unopened-offer");
     let root = scratch.to_path_buf();
