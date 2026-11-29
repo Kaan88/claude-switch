@@ -204,9 +204,13 @@ fn wait_for(
         return Some(TRANSCRIPT);
     }
     // Once a first turn has ended its prompt can already be outside the loaded tail.
+    // The `/clear` record Claude Code can write into the new session before any message is not
+    // that first prompt: with only it, the handover's turn has yet to start, and its input can
+    // read idle for a moment (a hook that runs first), where the name would land in the turn.
+    let info = &pane.model.chat;
     if rename.after_handover
-        && pane.model.chat.prompt.is_none()
-        && !pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
+        && info.prompt.is_none_or(|at| Some(at) == info.local_clear)
+        && !info.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
     {
         return Some(FIRST_TURN);
     }
@@ -319,6 +323,24 @@ mod tests {
         assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
         f.tab().pane.as_mut().unwrap().model.chat.latest = Some((200, super::super::ChatPhase::EndTurn));
         assert!(tick(&mut f, SECOND));
+    }
+
+    #[test]
+    fn the_clear_record_at_the_head_of_the_new_session_is_not_the_handovers_first_prompt() {
+        // Claude Code can write `/clear` into the new session before any message. Chat reads it
+        // as a prompt, which used to end the wait at once: the name was typed while the
+        // handover's own turn had yet to start, and stayed on the input.
+        let mut f = live();
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.local_clear, model.latest) = (Some(0), Some(0), None);
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+        assert!(!tick(&mut f, SECOND * 30));
+        assert!(f.writes().is_empty(), "only /clear is recorded: the handover's turn has not begun");
+        assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
+        // The handover's own prompt, after it.
+        f.tab().pane.as_mut().unwrap().model.chat.prompt = Some(10);
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
     }
 
     #[test]

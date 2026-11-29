@@ -1189,6 +1189,12 @@ fn settle_job_clear(tab: &mut Tab) -> bool {
 }
 
 impl Chat {
+    /// The box shows a refusal the gate checks again by itself (`retry`) and clears once it no
+    /// longer holds. Any other notice stays until the user acts: nothing to wait for.
+    pub(in crate::view::chat) fn gate_retries(&self) -> bool {
+        self.error.is_some() && self.retry.is_some()
+    }
+
     /// Why the handover stops when the user types in the terminal now, while its own `/clear` is
     /// typed and not taken: waiting for its echo or its Enter, or being taken back off the input
     /// (after an Enter Claude Code did not take, or one that could not be written).
@@ -1860,10 +1866,13 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         }
         return false;
     }
-    let first_read = match &input.completion {
-        Completion::Message(text) if !input.into_turn => super::in_place::FirstRead::submitted(tab, text),
-        _ => None,
-    };
+    // The in-place handover's own first message, sent by its step: only this Enter ends its job
+    // as handed over, and only it can arm the one-time Read of its saved file.
+    let own = matches!(input.completion, Completion::Message(_)) && super::in_place::own_first_message(tab);
+    let first_read = if own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
+    if own && let Some(job) = &mut tab.in_place {
+        job.seen.entered = true;
+    }
     let pane = tab.pane.as_mut().unwrap();
     // Where the transcript ends now: Claude Code records the message only after this Enter.
     let floor = pane

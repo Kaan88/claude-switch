@@ -369,6 +369,47 @@ fn readable_unknown_parts_reach_the_merge_but_an_empty_final_summary_cannot_hand
 }
 
 #[test]
+fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() {
+    let t = TempDir::new("compact-none-and-lists");
+    let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    // Every field answered, none with anything to hand over: as empty as seven unknowns.
+    let nothing = r#"{"goal":"None.","stands":"nothing","in_flight":"None","decisions":"-","instructions":"none",
+        "open":"N/A","not_verified":"unknown"}"#;
+    let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
+    assert_eq!(error, "The final summary contains no usable handover fields.");
+    // "None" beside a real field stays as the model wrote it, and the summary says it is sparse.
+    let one = r#"{"goal":"Ship 0.1.9","in_flight":"None"}"#;
+    let text = data.make("", PART_CHARS, |_| Ok(one.into())).unwrap();
+    assert!(text.contains("> Ship 0.1.9") && text.contains("> None") && text.contains("Summary is sparse"));
+    // A list of strings is a field, not an unknown one (which would have made this summary empty).
+    let lists = r#"{"open":["Write the docs", " ", "Run clippy"],"decisions":[],"stands":[{"not":"text"}]}"#;
+    let parsed = fields(lists).unwrap();
+    assert_eq!(parsed[5], "- Write the docs\n- Run clippy");
+    assert!(parsed.iter().enumerate().all(|(i, field)| i == 5 || field == "unknown"));
+    let text = data.make("", PART_CHARS, |_| Ok(lists.into())).unwrap();
+    assert!(text.contains("> - Write the docs\n> - Run clippy"));
+}
+
+#[test]
+fn the_handover_carries_no_control_characters_from_verbatim_text() {
+    let t = TempDir::new("compact-control-characters");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("user", json!("Pasted output:\r\n\u{1b}[31mFAILED\u{1b}[0m one test\u{c}\rdone")),
+            message("assistant", json!("Fixed it.\r\nSee\u{8} the\u{85} log.")),
+            message("assistant", json!([tool("Bash", "b1", json!({"command": "echo \u{1b}[1mhi"}))])),
+        ],
+    );
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let text = data.make("", PART_CHARS, |_| Ok(r#"{"goal":"Keep\r\ngoing\u0007"}"#.into())).unwrap();
+    assert!(!text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')), "{text:?}");
+    assert!(text.contains("Pasted output:\n[31mFAILED[0m one test\ndone"), "{text}");
+    assert!(text.contains("Fixed it.\nSee the log.") && text.contains("echo [1mhi"), "{text}");
+}
+
+#[test]
 fn retention_is_per_session_and_preferences_cannot_be_resurrected_by_a_stale_save() {
     let t = TempDir::new("compact-save");
     let roots: Roots = t.roots();

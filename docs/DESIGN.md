@@ -696,8 +696,12 @@ answer loses to it, and an object quoted after it with fewer keys (a config's `{
 placeholder values such as `Unknown.` and `n/a` become `unknown`. A readable part or merge can be
 all unknown. An empty reply or one without a readable summary object gets one retry; if it still
 has none, or the call fails, Switch names that part or merge. A final summary with no usable
-fields also fails. Neither failure renders an answer, previews or saves a handover, opens a chat,
-or sends `/clear`. A final summary with just one usable field gets a coverage notice (no specific
+fields also fails, and so does one whose fields say only that there is nothing (`None`,
+`Nothing.`, a dash). A field answered as a list of strings is read as a Markdown list rather than
+dropped. Neither failure renders an answer, previews or saves a handover, opens a chat,
+or sends `/clear`. The finished handover has line breaks as LF and no other control characters
+(verbatim prompts and commands can carry them): the first message's own check and the Chat
+gate's paste refuse those, and a refusal after `/clear` would leave the session cleared. A final summary with just one usable field gets a coverage notice (no specific
 field is required). The fixed prompt asks for at most 800 characters
 a field; a longer one is cut at the last line break before 1,500 characters and ends with a
 visible `[cut]`. It tells the summarizer that it sees assistant text and tool categories only,
@@ -1031,7 +1035,9 @@ uses the session's own transcript file. Once a summary is made, a change means c
 past the summary's offset: Claude Code appends bookkeeping while idle (the owner's transcripts
 show cost, last-prompt, title, hook and turn-duration, away-summary, snapshot and context
 records after the last turn), and those alone do not count. A user or assistant record, a
-queued item, a compaction, a queued command, an incomplete or unreadable record, a kind Switch
+queued item, a compaction, a queued command, an incomplete or unreadable record (looked at
+again up to four times, 10 ms apart, before it counts, since every caller acts on the answer at
+once; a file left ending mid-record is waited for once, not at every check), a kind Switch
 does not know, a shorter file, a file of the same size with a new modification time (written
 again), or more than 8 MiB appended all count as a change
 (`file-history-delta` and `permission_retry` records among them: the owner's transcripts never
@@ -1120,7 +1126,11 @@ dialog's, the automatic one's and `compact --open`'s, which passes it in its req
 prompt recorded at or past that offset means the user sent something since, so it stops with that
 reason before clearing. It also waits while the composer holds a draft or a picture, or anything
 is queued or staging, and never clears under them; if they stay past the deadline it stops, the
-session uncleared. At an idle prompt it then sends `/clear` with the gate's slash command path (up
+session uncleared. A refusal the gate checks again by itself (a menu, new output) is waited for;
+any other notice in the box (an earlier handover's, a command taken back) is not, since nothing
+would clear it. If the gate's own re-read of the session right before writing cannot be made, the
+step tries again a second later, and a check that never passes stops at the deadline saying the
+session could not be verified. At an idle prompt it then sends `/clear` with the gate's slash command path (up
 to 90 seconds for the prompt to become idle), waits until the tab has followed
 the CLI to the new session that `/clear` starts (the same following as for any `/clear`; the
 running records are read every second meanwhile, up to 30 seconds; the new session counts as
@@ -1129,7 +1139,19 @@ then puts the handover in the empty composer and sends it with the
 composer's own send as that new chat's first message, so its checks, refusals and staging apply:
 a handover of several lines is entered by the gate once the input line shows it, and a staging
 the gate gives up on stops the handover with the draft left for the gate's recovery (up to 60
-seconds). A draft in the composer is never replaced. Up to the same 15,000 UTF-16 units as a new
+seconds). A draft in the composer is never replaced. The handover counts as sent only once the
+gate has written the Enter of that very message: a box that is merely empty again (the queued
+send cancelled, its text removed) marks nothing as handed over and deletes nothing, and the step
+stops at its deadline. A handover still queued when its job stops leaves the queue and stays in
+the box. Line breaks in the first message are LF (CRLF from an edited or saved handover would
+pass the prompt's check and be refused by the gate's paste after `/clear`).
+
+Time during which Switch cannot act does not count against a step's deadline: while the window
+takes no writes (minimized, a dialog or menu over it), in every step, and, once `/clear` has run,
+while the tab is behind another or shows its terminal. The handover then goes on when the tab is
+back, rather than leaving the session cleared without it. Before `/clear` a tab left behind
+another still stops at the deadline (the session is untouched), and the notice says the tab was
+not in front. An ended program stops the job at once in every case. Up to the same 15,000 UTF-16 units as a new
 tab's first message the handover goes whole, pasted on the input (script `long-paste` of
 `recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
 wait); above it the first message asks the session to read the saved file, as for a new tab, since
@@ -1152,8 +1174,11 @@ the opening dashed rule, a matching closing rule, the exact question, Yes/No cho
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
-is left to the user. The automatic Read waits at most two minutes and reports why it gave up
-to the Windows debugger, naming only the saved file's basename. When the message is taken, the
+is left to the user. The automatic Read waits at most two minutes (time in which the window
+takes no writes not counted) and reports why it gave up
+to the Windows debugger, naming only the saved file's basename. It is armed by the gate's Enter
+of the job's own first message, compared in full (the gate's own report of what it entered is
+cut to 400 characters, which a file request for a long path exceeds). When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
 over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
 name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
@@ -1583,7 +1608,9 @@ layout, independently of any old Chat notice. It waits for a verified, quiet, em
 running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
 terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
 says what it is waiting for. An in-place handover's rename also waits for evidence of the new
-session's first turn (its prompt or completion), without a deadline while waiting. A handover
+session's first turn (its prompt or completion), without a deadline while waiting. The `/clear`
+record Claude Code can write at the head of the new session is not that prompt: with only it
+recorded, the handover's turn has yet to start, and a name typed then could stay on the input. A handover
 that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
 
 Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
@@ -1842,7 +1869,8 @@ attachments and no held draft: otherwise the message stays on the CLI input, wit
 or clear it in the terminal (which lets a held draft go, back to the box) and then send the draft.
 Text the user typed in the terminal is never cleared, and no text is cleared without a place to go.
 A minimized window, an open dialog or another blocking window overlay pauses automatic writes in
-every tab; stage deadlines still run. **Cancel** unlocks a held draft without sending. No path
+every tab; the gate's stage deadlines still run (an in-place handover's own step deadlines and its
+automatic Read do not; see Continuing in place). **Cancel** unlocks a held draft without sending. No path
 overrides a recognized permission question, a pending tool or a menu. Direct terminal input cancels a queued or staged send, and samples a
 transcript byte watermark before writing so a buffered earlier prompt cannot rearm Chat.
 

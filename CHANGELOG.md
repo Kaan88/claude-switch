@@ -27,6 +27,24 @@
   Code writes while idle no longer counts as a change, but a transcript seen shorter or written
   again at the same size stays a change for as long as its summary is in use, and a summary whose in-place start fails is kept. A tab whose session is being
   rechecked waits before `/clear`, and a summary that finishes then is held for it.
+- An in-place handover no longer runs out of time while Switch cannot act. A minimized window
+  or an open dialog used to let its deadlines pass, so it stopped on return (an automatic one then
+  only asked from there on), and after `/clear` that left the session cleared without the
+  handover. Now that time does not count, nor does time the tab spends behind another once
+  `/clear` has run; the automatic Yes for the handover's Read waits the same way.
+- A notice left in the message box (from an earlier handover, say) no longer holds the next
+  handover's `/clear` or its first message until the deadline. A session check that cannot be
+  read once is tried again a second later instead of ending the handover 90 seconds on.
+- A handover counts as sent only when Switch has entered that very message. Cancelling the queued
+  handover and emptying the box no longer marks the old session handed over (or deletes it).
+- A handover with Windows line breaks is sent after `/clear` instead of being refused there, and
+  stray control characters in quoted prompts or commands no longer fail a finished summary.
+- A summary whose fields only say "None" or "Nothing" counts as empty and is not handed over; a
+  field the model answers as a list is kept.
+- The `/rename` after an in-place handover waits for the handover's own first message, not for
+  the `/clear` record at the head of the new session, so it is no longer left on the input.
+- The automatic Yes also works when the saved file's path is very long, and a transcript record
+  caught half written is read again before a summary is dropped for it.
 - A handover summary followed by a quoted partial object (such as a config's
   `{"instructions": …}`) keeps the fuller answer.
 - Automatic handover also waits for workflows and other asynchronously launched tasks, and for

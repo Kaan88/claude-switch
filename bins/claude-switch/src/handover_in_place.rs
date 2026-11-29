@@ -52,6 +52,22 @@ pub struct InPlace {
     pub delete_original: bool,
     /// Tells this job's own `/clear` in the gate from any other (`ClearGuard`).
     pub(crate) token: u64,
+    pub(crate) seen: Seen,
+}
+
+/// What a job's steps have seen so far.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    /// The gate wrote the Enter of the handover's own first message: only that ends the job as
+    /// handed over, never a box that is merely empty again (a cancelled send, text removed).
+    pub entered: bool,
+    /// Since when the step has not been able to run: the window took no writes (minimized, a
+    /// dialog or menu over it) or, once `/clear` ran, the tab was not in front. That time does
+    /// not count against the step's deadline.
+    pub held: Option<Instant>,
+    /// When the gate last refused this job's `/clear` with a notice it does not retry by itself
+    /// (the session could not be checked): the step tries again, but not every tick.
+    pub refused: Option<Instant>,
 }
 
 /// A fresh job token.
@@ -75,13 +91,36 @@ impl PendingAuto {
     }
 }
 
+/// The first message as the Chat gate takes it: line breaks as LF. A handover edited or read
+/// from a file can carry CRLF, which `validate_prompt` allows and the gate's paste refuses.
+fn sendable(prompt: String) -> String {
+    if prompt.contains('\r') { prompt.replace("\r\n", "\n").replace('\r', "\n") } else { prompt }
+}
+
 impl InPlace {
+    /// Whether `text`, as the gate enters it, is this job's own first message.
+    pub(crate) fn is_prompt(&self, text: &str) -> bool {
+        self.stage == Stage::Sending && !self.prompt.is_empty() && text == self.prompt
+    }
+
+    /// The step could not run at `now` (`held`), or can again: time held is added to the deadline.
+    pub(crate) fn hold(&mut self, held: bool, now: Instant) {
+        match (held, self.seen.held) {
+            (true, None) => self.seen.held = Some(now),
+            (false, Some(since)) => {
+                self.since += now.saturating_duration_since(since);
+                self.seen.held = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn save_auto(&mut self, roots: &claude_switch_core::Roots) -> Result<(), String> {
         let Some(PendingAuto { file, stamp, text }) = self.pending_auto.take() else { return Ok(()) };
         self.auto_basis = Some((file, stamp));
         self.saved = claude_switch_core::compact::save(roots, &self.from_session, &text)
             .map_err(|e| format!("the handover could not be saved: {e}"))?;
-        self.prompt = crate::compact_open::first_prompt(&text, &self.saved)?;
+        self.prompt = sendable(crate::compact_open::first_prompt(&text, &self.saved)?);
         Ok(())
     }
 
@@ -179,10 +218,12 @@ impl AppState {
         // Claude Code may ask first; the Chat gate can approve exactly that Read once).
         let (saved, prompt, pending_auto, text) = match message {
             Message::Saved(file, text) => {
-                let prompt = crate::compact_open::first_prompt(text, &file)?;
+                let prompt = sendable(crate::compact_open::first_prompt(text, &file)?);
                 (file, prompt, None, text)
             }
             Message::Automatic(stamp, text) => {
+                // Checked now, as a saved one is: never `/clear` for a message that cannot be sent.
+                crate::compact_open::validate_prompt(text)?;
                 let pending = PendingAuto { file: session.file.clone(), stamp, text: text.to_owned() };
                 (PathBuf::new(), String::new(), Some(pending), text)
             }
@@ -209,6 +250,7 @@ impl AppState {
             since: Instant::now(),
             delete_original: false,
             token: token(),
+            seen: Seen::default(),
         });
         self.show_tab(tab);
         // Chat for this tab only; the saved default for new tabs stays as it was.
@@ -316,6 +358,7 @@ mod tests {
             since: now,
             delete_original: false,
             token: token(),
+            seen: Seen::default(),
         };
         assert!(claude_switch_core::compact::list(&roots, "old").unwrap().is_empty());
         assert!(!failure_text("the prompt was busy", &job.saved).contains("is saved at"));
@@ -344,6 +387,7 @@ mod tests {
             since: now,
             delete_original: false,
             token: token(),
+            seen: Seen::default(),
         };
         assert_eq!(job.deadline(), now + CLEAR_WAIT);
         job.stage = Stage::Follow;
@@ -413,6 +457,7 @@ mod tests {
             since: now,
             delete_original: false,
             token: token(),
+            seen: Seen::default(),
         });
         st.in_place_done(tab, new);
         assert!(st.info.is_some(), "the failure is reported");

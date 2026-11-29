@@ -134,11 +134,30 @@ const COVER_READ: u64 = 8 * 1024 * 1024;
 /// one that grew back meanwhile is read from the last offset as if it had only grown.
 pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
     let Some(now) = stamp(file) else { return false };
-    with_covers(|read| read.check(file, sampled, now)).unwrap_or(false)
+    let mut again = || {
+        std::thread::sleep(PARTIAL_PAUSE);
+        stamp(file)
+    };
+    with_covers(|read| read.check(file, sampled, now, &mut again)).unwrap_or(false)
 }
 
+/// A record caught while Claude Code is still writing it is looked at again this many times, a
+/// moment apart, before the check answers "changed" for now: every caller acts on that answer at
+/// once (it drops a paid summary, or stops a handover for good), and a record is written in far
+/// less than this. Once per state of the file, so a transcript left ending mid-record costs one
+/// wait, not one a check.
+const PARTIAL_TRIES: u32 = 4;
+const PARTIAL_PAUSE: Duration = Duration::from_millis(10);
+
 impl Covers {
-    fn check(&mut self, file: &std::path::Path, sampled: Stamp, now: Stamp) -> bool {
+    /// `again`: waits a moment and stats the file anew, for a record still being written.
+    fn check(
+        &mut self,
+        file: &std::path::Path,
+        sampled: Stamp,
+        mut now: Stamp,
+        again: &mut dyn FnMut() -> Option<Stamp>,
+    ) -> bool {
         let read = self;
         let key = (file.to_owned(), sampled);
         read.clock += 1;
@@ -158,12 +177,24 @@ impl Covers {
         }
         // Not grown since the last read (shorter, or as long but written again), or grown past what
         // is read through: a change for good.
-        let ok = if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
-            false
-        } else {
-            // A record still being written is a change for now, but is read again once complete.
-            let Some(ok) = appended_bookkeeping(file, last.1, now.1) else { return false };
-            ok
+        let mut tries = 0;
+        let ok = loop {
+            if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
+                break false;
+            }
+            if let Some(ok) = appended_bookkeeping(file, last.1, now.1) {
+                break ok;
+            }
+            // A record still being written (or bytes that could not be read): a change for now,
+            // read again once complete. Wait a moment for it first, once per state of the file.
+            let state = (file.to_owned(), now);
+            if tries == PARTIAL_TRIES || read.waited.as_ref() == Some(&state) {
+                read.waited = Some(state);
+                return false;
+            }
+            tries += 1;
+            let Some(next) = again() else { return false };
+            now = next;
         };
         read.entries.insert(key, Covered { last: now, still: ok, used: clock });
         // Summaries still in use are checked every tick, so the least recently checked go first.
@@ -184,6 +215,8 @@ struct Covers {
     entries: std::collections::HashMap<(PathBuf, Stamp), Covered>,
     /// Counts checks: the order entries were last used in.
     clock: u64,
+    /// The file state last waited for in vain (it still ended mid-record): not waited for again.
+    waited: Option<(PathBuf, Stamp)>,
 }
 
 struct Covered {
@@ -1571,6 +1604,52 @@ mod tests {
         assert!(!covers(&file, sampled), "shorter");
         std::fs::remove_file(&file).unwrap();
         assert!(!covers(&file, sampled), "gone");
+    }
+
+    #[test]
+    fn a_record_caught_half_written_is_looked_at_again_before_it_counts_as_a_change() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers-partial");
+        let file = folder.join("s.jsonl");
+        std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
+        let sampled = stamp(&file).unwrap();
+        // Claude Code is in the middle of writing a bookkeeping record when the check lands:
+        // every caller acts on "changed" at once (a paid summary is dropped, a handover stops).
+        append(&file, "{\"type\":\"last-prompt\"");
+        let mut read = Covers::default();
+        let mut looks = 0;
+        let mut finish = || {
+            looks += 1;
+            append(&file, ",\"lastPrompt\":\"x\"}\n");
+            stamp(&file)
+        };
+        assert!(read.check(&file, sampled, stamp(&file).unwrap(), &mut finish), "complete a moment later");
+        assert_eq!(looks, 1);
+
+        // Conversation is still a change, however it was caught.
+        append(&file, "{\"type\":\"user\"");
+        let mut finish = || {
+            append(&file, ",\"message\":{\"content\":\"next\"}}\n");
+            stamp(&file)
+        };
+        assert!(!read.check(&file, sampled, stamp(&file).unwrap(), &mut finish));
+
+        // A file left ending mid-record (a crash) is waited for once, not at every check.
+        std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
+        let sampled = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"last-prompt\"");
+        let now = stamp(&file).unwrap();
+        let mut read = Covers::default();
+        let mut looks = 0;
+        let mut same = || {
+            looks += 1;
+            stamp(&file)
+        };
+        assert!(!read.check(&file, sampled, now, &mut same), "a change for now");
+        assert!(!read.check(&file, sampled, now, &mut same));
+        assert_eq!(looks, PARTIAL_TRIES, "the second check does not wait again");
+        // Read again once the record is complete.
+        append(&file, "}\n");
+        assert!(read.check(&file, sampled, stamp(&file).unwrap(), &mut || unreachable!()));
     }
 
     #[test]

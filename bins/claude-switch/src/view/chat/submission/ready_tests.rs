@@ -1593,6 +1593,7 @@ fn handover_job(f: &mut Live, stage: crate::handover_in_place::Stage) -> u64 {
         since: f.now,
         delete_original: false,
         token,
+        seen: Default::default(),
     });
     token
 }

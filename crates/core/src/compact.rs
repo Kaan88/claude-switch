@@ -264,10 +264,10 @@ impl Handover {
             };
         }
         let summary = summary.expect("at least one part");
-        if summary.iter().all(|field| field == "unknown") {
+        if !summary.iter().any(|field| says_something(field)) {
             return Err("The final summary contains no usable handover fields.".into());
         }
-        Ok(self.render(&summary))
+        Ok(sendable(&self.render(&summary)))
     }
 
     fn render(&self, summary: &[String; FIELDS]) -> String {
@@ -280,7 +280,7 @@ impl Handover {
             }
             out.push('\n');
         }
-        if summary.iter().filter(|field| *field != "unknown").count() == 1 {
+        if summary.iter().filter(|field| says_something(field)).count() == 1 {
             out.push_str("**Summary is sparse:** Only one section has a usable summary. Check the source or the excerpts below.\n\n");
         }
         out.push_str("## Files\n\n");
@@ -476,9 +476,8 @@ fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
                     best = Some((
                         keys,
                         KEYS.map(|key| {
-                            candidate[key]
-                                .as_str()
-                                .map(cut_field)
+                            field_text(&candidate[key])
+                                .map(|text| cut_field(&text))
                                 .filter(|s| usable(s))
                                 .unwrap_or_else(|| "unknown".into())
                         }),
@@ -493,9 +492,36 @@ fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
     best.map(|(_, fields)| fields)
 }
 
+/// A field's text: a string, or a list of strings (some models answer with one) as a Markdown list.
+fn field_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    let items: Vec<&str> = value.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let items: Vec<String> =
+        items.into_iter().filter(|item| !item.trim().is_empty()).map(|item| format!("- {}", item.trim())).collect();
+    (!items.is_empty()).then(|| items.join("\n"))
+}
+
 fn usable(text: &str) -> bool {
     let text = text.trim().trim_end_matches('.').trim_end();
     !text.is_empty() && !["unknown", "n/a", "not applicable"].iter().any(|word| text.eq_ignore_ascii_case(word))
+}
+
+/// A field that hands something over: not "unknown", and not a bare "none" or "nothing" either
+/// (true of one field, but a summary that says nothing else is empty).
+fn says_something(field: &str) -> bool {
+    let text = field.trim().trim_end_matches('.').trim_end();
+    usable(text) && !["none", "nothing", "null", "-", "\u{2014}"].iter().any(|word| text.eq_ignore_ascii_case(word))
+}
+
+/// The handover as it can go through a terminal paste: line breaks as LF and no other control
+/// characters. A prompt, an answer or a command kept verbatim can carry them (CRLF, an escape
+/// sequence from pasted terminal output); left in, the finished handover would be refused after
+/// its summary was paid for, or after `/clear` already ran.
+fn sendable(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// At most [`FIELD_CUT`] characters, cut at the last line break before it with a visible mark.

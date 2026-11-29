@@ -240,7 +240,7 @@ impl AppState {
         if self.cli_rename_tick(now, window_allows_writes) {
             cx.request_redraw_all();
         }
-        if window_allows_writes && self.in_place_tick(now) {
+        if self.in_place_tick_in(now, window_allows_writes) {
             cx.request_redraw_all();
         }
         if self.cli_rename_waiting() || self.in_place_waiting() {
