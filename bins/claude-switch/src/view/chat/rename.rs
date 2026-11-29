@@ -21,12 +21,14 @@ const RENAME_LEFT: &str = "Claude Code did not take the session's new name, and 
 const RENAME_PARTIAL: &str = "Switch could take back only part of its /rename from Claude Code's input. \
     In the terminal, clear the rest of that line (do not press Enter on it), then type /rename and the name.";
 /// Neither the rename's line nor part of it is on the input: nothing of Switch's holds Chat.
-const RENAME_UNSURE: &str = "Switch could not confirm the session's new name: Claude Code's input shows \
-    other text. If the name did not change, type /rename and the name in the terminal.";
+const RENAME_UNSURE: &str = "Switch could not confirm the session's new name: what Claude Code's input \
+    shows did not read back as its /rename line. Check the terminal; if the name did not change, type /rename \
+    and the name there.";
 /// A name Switch could not read back on Claude Code's input once it wraps onto several rows.
-const UNCHECKABLE: &str = "Switch cannot check this name on Claude Code's input: it is too long for one \
-    row and has repeated or unusual spaces (no-break, ideographic) or a part without spaces wider than a row. \
-    Type /rename and the name in the terminal to set it.";
+const UNCHECKABLE: &str = "Switch cannot check this name on Claude Code's input: it has characters that \
+    combine or join (decomposed accents, emoji variants or skin tones, flags, some scripts), or it is too long \
+    for one row and has repeated or unusual spaces (no-break, ideographic) or a part without spaces wider than a \
+    row. Type /rename and the name in the terminal to set it.";
 const FIRST_TURN: &str = "Waiting for a completed turn in the new session.";
 /// How long the new session's input must stay idle and quiet after its first record when no
 /// record closed the turn (a compaction, a Claude Code that wrote no notice), before the rename
@@ -230,8 +232,49 @@ impl AppState {
 fn checkable(line: &str, cols: usize) -> bool {
     let text = submission::screen::input_text_width(cols);
     let width = mdshared_term::str_width;
-    width(line) <= text
-        || submission::screen::rename_rows_readable(line) && line.split(' ').all(|part| width(part) <= text)
+    line.chars().all(cell_by_cell)
+        && (width(line) <= text
+            || submission::screen::rename_rows_readable(line) && line.split(' ').all(|part| width(part) <= text))
+}
+
+/// `c` takes its own cells on the terminal, read back as itself: not a mark that combines with
+/// the character before it (a name in decomposed form), a zero-width space or joiner, a
+/// variation selector (the emoji form of `❤️`), an emoji skin tone, a flag's half or a tag.
+/// Claude Code and the terminal can then disagree on the cells, and the line never reads back.
+/// Scripts whose letters take such marks as a rule (Hebrew and Arabic points, the Indic and
+/// Southeast Asian scripts) are refused as a whole: their marks are not all in the terminal's
+/// table of zero-width characters.
+fn cell_by_cell(c: char) -> bool {
+    const REFUSED: &[(u32, u32)] = &[
+        (0x0300, 0x036F),   // combining diacritical marks
+        (0x0483, 0x0489),   // Cyrillic combining marks
+        (0x0591, 0x05C7),   // Hebrew points
+        (0x0610, 0x061A),   // Arabic marks
+        (0x064B, 0x065F),   // Arabic vowel marks
+        (0x0670, 0x0670),   // Arabic superscript alef
+        (0x06D6, 0x06ED),   // Arabic Koranic marks
+        (0x0900, 0x0DFF),   // Indic scripts
+        (0x0E00, 0x0FFF),   // Thai, Lao, Tibetan
+        (0x1000, 0x109F),   // Myanmar
+        (0x1160, 0x11FF),   // Hangul jamo that combine
+        (0x1780, 0x17FF),   // Khmer
+        (0x1AB0, 0x1AFF),   // combining marks, extended
+        (0x1DC0, 0x1DFF),   // combining marks, supplement
+        (0x200B, 0x200F),   // zero-width space, joiners, direction marks
+        (0x202A, 0x202E),   // direction embedding
+        (0x2060, 0x206F),   // word joiner, invisible operators
+        (0x20D0, 0x20FF),   // combining marks for symbols (keycaps)
+        (0xD7B0, 0xD7FF),   // Hangul jamo, extended
+        (0xFE00, 0xFE0F),   // variation selectors
+        (0xFE20, 0xFE2F),   // combining half marks
+        (0xFEFF, 0xFEFF),   // zero-width no-break space
+        (0x1F1E6, 0x1F1FF), // regional indicators (flags)
+        (0x1F3FB, 0x1F3FF), // emoji skin tones
+        (0xE0000, 0xE007F), // tags
+        (0xE0100, 0xE01EF), // variation selectors, supplement
+    ];
+    let code = u32::from(c);
+    !c.is_control() && mdshared_term::char_width(c) > 0 && !REFUSED.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
 }
 
 impl Tab {
@@ -686,7 +729,8 @@ mod tests {
         assert!(checkable("/rename 長い名前  x", 100));
         assert!(checkable(&line(LONG), 80));
         assert!(!checkable(&line(&"長".repeat(40)), 80), "80 columns of one run");
-        assert!(checkable(&line(&"長".repeat(38)), 80), "76 columns fit one row");
+        assert!(!checkable(&line(&"長".repeat(37)), 80), "74 columns: a later row surely holds only 73");
+        assert!(checkable(&line(&"長".repeat(36)), 80), "72 columns surely fit a later row");
     }
 
     #[test]
@@ -785,6 +829,93 @@ mod tests {
         assert!(f.tab().cli_rename.is_none() && f.writes().is_empty());
         assert_eq!(f.tab().cli_rename_status, Some(RENAME_UNSURE));
         assert!(f.chat().error.is_none(), "nothing of Switch's holds Chat's sends");
+    }
+
+    #[test]
+    fn an_arrow_key_during_take_back_reports_what_was_last_read_there() {
+        // A press of ↑ in the terminal ends the following whatever it leaves on the input.
+        let key = |f: &mut Live| f.tab().pane.as_mut().unwrap().note_terminal_input();
+        // Only the first rows were left by a Ctrl+U that cleared the cursor's row.
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
+        assert!(tick(&mut f, SECOND));
+        let typed = line(LONG);
+        f.writes();
+        input_wraps(&mut f, &typed);
+        let rows = super::super::submission::screen::line_rows(&f.tab().term.screen).unwrap();
+        tick(&mut f, SECOND / 10);
+        tick(&mut f, SECOND * 4);
+        input_wraps(&mut f, &typed);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\r".to_vec(), b"\x15".to_vec()]);
+        input_wraps(&mut f, &rows[0]);
+        tick(&mut f, SECOND / 2);
+        key(&mut f);
+        tick(&mut f, SECOND);
+        assert!(f.tab().cli_rename.is_none() && f.writes().is_empty());
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_PARTIAL), "never Enter on a cut name");
+        assert_eq!(f.chat().error, Some(RENAME_PARTIAL));
+
+        // Its exact line was last read: Enter on it is right.
+        let mut f = withdrawing();
+        tick(&mut f, SECOND / 2);
+        key(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
+        assert_eq!(f.chat().error, Some(RENAME_LEFT));
+
+        // Other text was last read: nothing is said to press, nothing holds Chat.
+        let mut f = withdrawing();
+        input_holds(&mut f, "something else");
+        tick(&mut f, SECOND / 2);
+        key(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_UNSURE));
+        assert!(f.chat().error.is_none());
+    }
+
+    #[test]
+    fn a_key_before_the_renames_echo_showed_is_no_left_line() {
+        for (echoed, status) in [(false, RENAME_UNSURE), (true, RENAME_LEFT)] {
+            let mut f = live();
+            f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+            assert!(tick(&mut f, SECOND));
+            f.writes();
+            // The window is paused: no Enter goes, but the echo is read.
+            if echoed {
+                input_holds(&mut f, "/rename Notes");
+            }
+            let now = f.now;
+            f.app.progress_chat_tabs(now, false);
+            f.tab().pane.as_mut().unwrap().note_terminal_input();
+            tick(&mut f, SECOND);
+            assert!(f.tab().cli_rename.is_none() && f.writes().is_empty(), "{echoed}");
+            assert_eq!(f.tab().cli_rename_status, Some(status), "{echoed}");
+        }
+    }
+
+    #[test]
+    fn names_that_do_not_read_back_cell_by_cell_are_never_typed() {
+        for name in [
+            "Cafe\u{301} notes",
+            "Love \u{2764}\u{fe0f}",
+            "Thumbs \u{1f44d}\u{1f3fd}",
+            "Dev \u{1f468}\u{200d}\u{1f4bb}",
+            "Flag \u{1f1f9}\u{1f1f7}",
+            "Zero\u{200b}width",
+            "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
+        ] {
+            let mut f = live();
+            f.tab().cli_rename = Some(CliRename::new("s-1", name));
+            assert!(!tick(&mut f, SECOND), "{name}");
+            assert!(f.writes().is_empty(), "{name}");
+            assert_eq!(f.tab().cli_rename_status, Some(UNCHECKABLE), "{name}");
+        }
+        for name in ["Café notes", "Toolkit review \u{1f63a}", "長い名前"] {
+            let mut f = live();
+            f.tab().cli_rename = Some(CliRename::new("s-1", name));
+            assert!(tick(&mut f, SECOND), "{name}");
+        }
     }
 
     #[test]

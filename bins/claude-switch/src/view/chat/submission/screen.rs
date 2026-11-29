@@ -360,10 +360,10 @@ pub(in crate::view::chat) fn line_rows(screen: &Screen) -> Option<Vec<String>> {
         firsts.push(mdshared_term::str_width(part.split(' ').next().unwrap_or_default()));
         parts.push(part.to_owned());
     }
-    // A break leaves no room on its row for a space and the next row's first word. Where the
-    // last column goes is not pinned down (the recording breaks a row of 94 columns of 100 before
-    // a word of 6), so allow a column either way.
-    let breaks = (0..parts.len() - 1).all(|i| widths[i] + 1 + firsts[i + 1] + 2 > cols);
+    // A break leaves no room on its row for a space and the next row's first word: the row would
+    // have grown past the narrowest width a row is known to take ([`INPUT_ROW_SLACK`]).
+    let row = cols.saturating_sub(INPUT_ROW_SLACK);
+    let breaks = (0..parts.len() - 1).all(|i| widths[i] + 1 + firsts[i + 1] > row);
     breaks.then_some(parts)
 }
 
@@ -422,10 +422,17 @@ pub(in crate::view::chat) fn rename_rows_readable(line: &str) -> bool {
         && !line.chars().any(|c| c != ' ' && c.is_whitespace())
 }
 
-/// The columns of a row Claude Code fills with input text: the terminal's width less the mark
-/// and its space, the later rows' indent, and a column to spare (2.1.332, `PLAIN_LONG`).
+/// How many of the terminal's columns an input row is known to leave unused at most. Claude
+/// Code 2.1.332 at 100 columns (`PLAIN_LONG`) drew a row 95 columns wide (the indent and 93 of
+/// text) and broke one that would have taken 101: a row holds at least `cols - 5` columns, and
+/// where between that and `cols` the break goes is not recorded. Readers take the narrow end, so
+/// that Switch refuses a name rather than types one it may not read back.
+pub(in crate::view::chat) const INPUT_ROW_SLACK: usize = 5;
+
+/// The text a row of Claude Code's input surely holds: a row's known width ([`INPUT_ROW_SLACK`])
+/// less the mark and its space, or the later rows' two-space indent; `cols - 7`.
 pub(in crate::view::chat) fn input_text_width(cols: usize) -> usize {
-    cols.saturating_sub(4)
+    cols.saturating_sub(INPUT_ROW_SLACK + 2)
 }
 
 /// The cursor is in the CLI's input, whatever it holds.
@@ -471,7 +478,8 @@ fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
 
 /// Claude Code's input box holding `text` as it draws a line too long for one row (2.1.332,
 /// `PLAIN_LONG`): broken at a space that is dropped, later rows indented by two spaces, the
-/// cursor after the last character. Bytes for a terminal `cols` wide.
+/// cursor after the last character, each row at most the narrowest known row width
+/// ([`INPUT_ROW_SLACK`]). Bytes for a terminal `cols` wide.
 #[cfg(test)]
 pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Vec<u8> {
     let mut words: Vec<String> = vec![String::new()];
@@ -479,7 +487,7 @@ pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Ve
         let row = words.last_mut().unwrap();
         if row.is_empty() {
             row.push_str(word);
-        } else if 2 + row.chars().count() + 1 + word.chars().count() > cols - 1 {
+        } else if 2 + row.chars().count() + 1 + word.chars().count() > cols - INPUT_ROW_SLACK {
             words.push(word.to_owned());
         } else {
             row.push(' ');

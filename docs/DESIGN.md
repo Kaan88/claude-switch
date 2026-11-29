@@ -1466,13 +1466,20 @@ A line too long for one row is read as Claude Code wraps it itself (not the term
 marks say nothing there): the mark and a space on the first row, a two-space indent on the
 others, and exactly one space dropped where each row breaks, each break where Claude Code
 would break (the next row's first word would not have fitted after it, so a draft of several
-lines does not read as a wrapped one). A full last row may leave the cursor on an empty indented
-row; that is still the line. A line that cannot be read back across rows is never typed unless
-it surely fits one row (its display width at most the terminal's width less four): one with
-repeated spaces or a space other than a plain one (no-break, ideographic), or with a part
-without spaces wider than a row, which Claude Code splits mid-run with nothing dropped. The tab
-then says to type `/rename` in the terminal instead. Any other input of several rows is someone
-else's text, except the first rows of the line exactly as last read there.
+lines does not read as a wrapped one). Where a row ends is only known within a few columns: the
+0.1.8 recording at 100 columns drew a row 95 wide and broke one that would have taken 101, so
+readers take a row as surely holding the terminal's width less five (text: less seven), and a
+break as genuine once the next word would pass that. A full last row may leave the cursor on an
+empty indented row; that is still the line. A name is never typed when it cannot be read back
+cell by cell: a mark that combines with the character before it (decomposed accents), a
+zero-width space or joiner, a variation selector (emoji forms), a skin tone, a flag's halves,
+tags, or a script whose letters take such marks as a rule (Hebrew and Arabic points, the Indic
+and Southeast Asian scripts). Nor is a line that cannot be read back across rows, unless it
+surely fits one row: one with repeated spaces or a space other than a plain one (no-break,
+ideographic), or with a part without spaces wider than a row, which Claude Code splits mid-run
+with nothing dropped. The tab then says to type `/rename` in the terminal instead. Any other
+input of several rows does not read back as the line, except its first rows exactly as last read
+there.
 It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
 A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
 line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft
@@ -1486,7 +1493,10 @@ press limit (three, plus one per row of a wrapped line beyond its first), requir
 before repeating a key, and counts time only while the input can be read at rest and the window
 allows keys. If the line clears, Switch tries the rename again (at most three attempts).
 If terminal input takes over, the process ends, or the session changes, Switch releases the
-stage and never clears anyone else's text. If it could not confirm or complete the rename, the
+stage and never clears anyone else's text. Switch keeps what it last read of the input on every
+step (its exact line, its first rows, or neither; an input it cannot read keeps the reading
+before), and a key in the terminal ends the stage with that: before the echo showed, it is
+neither. If it could not confirm or complete the rename, the
 tab dot and tooltip report it until the next turn ends, without changing the composer's notices,
 except when Switch's text was the last thing read on the input: that holds every send from Chat,
 so the composer says so too. Its exact line: press Enter on it in the terminal or clear it. Only
@@ -1890,14 +1900,16 @@ like a prompt is left to the terminal (drawer, notice). The list of calls auto m
 (/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu of choices:
 Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
 Its footer can sit just above a still-visible input box and background-agent list, with at most
-two other rows between (a notification, the working line). There a footer is passed over as
-conversation text (an answer quoting it) only on positive evidence: the row over it is not the
-dashed rule that closes the highlighted call's preview, a solid rule or input mark lies between it
-and the dialog's tab row (or the top of the screen), or a visible tab row has another tab
-selected. The dialog fails closed: a list taller than the screen puts its tab row and note into
-scrollback, and a narrow terminal wraps the note (read with its rows joined). Stop, Chat's
-generic Escape and every other Esc Chat writes on its own also refuse while any row offers "Esc
-to approve" or "Esc to retry" in that footer's form, even quoted. In
+two other rows between (a notification, the working line). Below about 58 columns the footer
+wraps after a `·`; such rows are read joined. There a footer is passed over as conversation text
+(an answer quoting it) only on positive evidence: an input mark or a solid rule between it and the
+dialog's tab row (or the top of the screen), outside a call's preview (the rows between its two
+dashed rules, drawn after a `│`), or a visible tab row with another tab selected. With no
+evidence either way it is the dialog: a list taller than the screen puts its tab row and note into
+scrollback, a narrow terminal wraps the note (read with its rows joined), and a call may show no
+preview. Stop, Chat's generic Escape and every other Esc Chat writes on its own also refuse while
+any row offers "Esc to approve" or "Esc to retry" in that footer's form, even quoted; the notice
+says such a line is on screen, perhaps quoted, and to press Esc in the terminal if meant. In
 either layout the live footer blocks ordinary Chat sends and Stop, even when the card cannot read
 the choices or is disabled.
 

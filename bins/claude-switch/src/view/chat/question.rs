@@ -46,6 +46,11 @@ const NOT_SHOWN_TOOL: &str =
     "The terminal is not showing this request for this tool call, so nothing was sent. Answer it in the terminal.";
 const NOT_MOVED: &str = "The terminal did not move to that choice, so nothing was chosen. Check the terminal.";
 const CHANGED: &str = "The prompt changed in the terminal. Check the terminal.";
+/// A card's Esc refused because a row reads like the blocked list's footer offering Esc to apply
+/// its marks: the list may be open behind the card, or Claude's answer may quote that footer.
+const ESC_MARKS: &str = "Chat did not press Esc: a line offering \"Esc to approve\" (or retry) blocked calls \
+    is on screen, from Claude Code's list of blocked calls or quoted in the conversation. Press Esc in the \
+    terminal if that is what you mean.";
 const NOT_TYPED: &str = "The text did not appear in the terminal's prompt; Enter was not pressed. Check the terminal.";
 const NO_COMMENT: &str = "The terminal did not open its comment field; nothing was typed. Check the terminal.";
 const NOT_CLOSED: &str = "The answer was sent, but the prompt is still open. Check the terminal.";
@@ -1093,8 +1098,11 @@ fn answer_text(field: &TextField) -> Result<String, &'static str> {
 }
 
 fn write(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
-    if screens::blocked_dialog(&tab.term.screen) || bytes == ESC && screens::esc_may_apply_marks(&tab.term.screen) {
+    if screens::blocked_dialog(&tab.term.screen) {
         return Err(CHANGED);
+    }
+    if bytes == ESC && screens::esc_may_apply_marks(&tab.term.screen) {
+        return Err(ESC_MARKS);
     }
     write_key(tab, bytes)
 }

@@ -335,14 +335,32 @@ fn esc_that_only_closes_the_list_needs_no_wait_and_other_tabs_are_plain_panels()
 }
 
 /// The reported screen with its dialog gone and `text` on the rows right above the input box (the
-/// footer's row and the one over it), the cursor in the input.
+/// footer's row and the one over it), under the user's own earlier prompt, the cursor in the input.
 fn quoted_above_input(text: [&str; 2]) -> mdshared_term::Screen {
+    let mut screen = quoted_without_prompt(text);
+    screen.feed("\x1b[18;1H❯ what does the dialog's footer say?\x1b[25;3H".as_bytes());
+    screen
+}
+
+/// As [`quoted_above_input`], with nothing above the quote that only the conversation draws.
+fn quoted_without_prompt(text: [&str; 2]) -> mdshared_term::Screen {
     let mut screen = recorded(BLOCKED_FOUR_AGENTS);
     for row in 1..=22 {
         screen.feed(format!("\x1b[{row};1H\x1b[2K").as_bytes());
     }
     screen.feed(format!("\x1b[21;1H{}\x1b[22;1H{}\x1b[25;3H", text[0], text[1]).as_bytes());
     screen
+}
+
+#[test]
+fn a_footer_with_no_evidence_either_way_is_the_dialog() {
+    // No tab row, no preview, nothing only the conversation draws: fail closed.
+    let screen = quoted_without_prompt([
+        "  ❯ 1. ✔ Run shell command",
+        "  r to retry · Enter to approve · Esc to approve 1 blocked",
+    ]);
+    assert!(screens::blocked_dialog(&screen));
+    assert!(crate::view::chat::submission::screen::menu(&screen));
 }
 
 #[test]
@@ -495,4 +513,43 @@ fn a_reply_quoting_an_approving_footer_lets_chat_send_but_stop_refuses() {
     AppState::chat_stop(f.tab(), now);
     assert!(f.writes().is_empty(), "fail closed: an Esc could apply marks if this were the list");
     assert_eq!(f.chat().error, Some(crate::view::chat::submission::STOP_MARKS));
+}
+
+#[test]
+fn a_card_escape_refused_for_a_quoted_footer_says_why() {
+    let mut f = Live::new();
+    let screen = quoted_above_input([
+        "● The dialog's footer reads:",
+        "  r to retry · Enter to approve · Esc to approve 4 blocked",
+    ]);
+    f.tab().term.screen = screen;
+    let question = crate::view::chat::question::write(f.tab(), crate::view::chat::question::ESC);
+    assert_eq!(question, Err(crate::view::chat::question::ESC_MARKS));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_footer_wrapped_after_its_dot_still_holds_every_key_with_the_top_scrolled_off() {
+    let mut screen = recorded(&scrolled(BLOCKED_FOUR_AGENTS, 5));
+    screen.feed(
+        "\x1b[17;1H\x1b[2K  r to retry · Enter to approve ·\x1b[18;1H\x1b[2K  Esc to approve 4 blocked".as_bytes(),
+    );
+    assert!(screens::blocked_dialog(&screen));
+    assert!(screens::esc_may_apply_marks(&screen));
+    assert!(crate::view::chat::submission::screen::menu(&screen));
+    // Quoted the same way under the user's prompt, it is conversation, yet Esc still waits.
+    let mut quoted = quoted_above_input(["  r to retry · Enter to approve ·", "  Esc to approve 4 blocked"]);
+    quoted.feed(b"\x1b[25;3H");
+    assert!(!screens::blocked_dialog(&quoted));
+    assert!(screens::esc_may_apply_marks(&quoted));
+}
+
+#[test]
+fn rules_inside_a_calls_preview_are_no_evidence_of_conversation() {
+    let mut screen = recorded(&scrolled(BLOCKED_FOUR_AGENTS, 5));
+    // A command line of box rules, drawn after the preview's `│`, and a prompt-like line.
+    let rule = "─".repeat(40);
+    screen.feed(format!("\x1b[9;1H\x1b[2K   │ {rule}\x1b[10;1H\x1b[2K   │ ❯ echo hi").as_bytes());
+    assert!(screens::blocked_dialog(&screen));
+    assert!(crate::view::chat::submission::screen::menu(&screen));
 }

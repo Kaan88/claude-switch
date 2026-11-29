@@ -33,6 +33,31 @@ pub(super) struct EchoWait {
     pub line: String,
     pub from_editor: bool,
     pub rename: bool,
+    /// A rename's line as last read on the input (`Exact` or `Other`), for terminal input that
+    /// ends the wait.
+    pub read: Reading,
+}
+
+/// What the input last showed of a rename Chat typed, read at rest or not: its exact line, the
+/// first rows of its line as last read exactly (what a Ctrl+U that clears only the cursor's row
+/// leaves), or neither. Unread inputs (a prompt over it) keep the last reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reading {
+    Exact,
+    FirstRows,
+    #[default]
+    Other,
+}
+
+impl Reading {
+    /// What a rename that stopped being followed leaves, by this reading.
+    pub(super) fn left(self) -> CommandResult {
+        match self {
+            Reading::Exact => CommandResult::Left,
+            Reading::FirstRows => CommandResult::Partial,
+            Reading::Other => CommandResult::Other,
+        }
+    }
 }
 
 /// A command Chat typed on its own (a button's, a handover's `/clear`, a `/rename`), followed
@@ -56,6 +81,8 @@ pub(super) struct Owned {
     /// A rename's rows as last read exactly on the input (`screen::rename_layout`): what is left
     /// of them after a Ctrl+U that clears only the cursor's row is still its own.
     pub rows: Vec<String>,
+    /// A rename's input as last read.
+    pub read: Reading,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

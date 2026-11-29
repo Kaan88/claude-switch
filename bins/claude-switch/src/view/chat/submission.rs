@@ -16,8 +16,8 @@ use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
 pub(super) use stages::CommandResult;
 pub(super) use stages::Staging;
 use stages::{
-    CommandWait, Completion, EchoWait, EnterOnly, LinesWait, Owned, OwnedStep, Recovery, Sent, Stamp, Takeback,
-    can_confirm, can_withdraw, recovery_ready, rename_input, shown_exactly, shows_sent,
+    CommandWait, Completion, EchoWait, EnterOnly, LinesWait, Owned, OwnedStep, Reading, Recovery, Sent, Stamp,
+    Takeback, can_confirm, can_withdraw, recovery_ready, rename_input, shown_exactly, shows_sent,
 };
 
 /// Claude Code reads the clipboard's picture through a helper process on Windows, which can take
@@ -241,14 +241,16 @@ impl Chat {
         if let Some(owned) = self.staging.owned.take_if(|owned| !keep_rename || !owned.rename) {
             self.staging.result = Some(match owned.step {
                 OwnedStep::Entered => CommandResult::Unknown,
+                // A rename says what it left as last read: never "press Enter" on a cut line.
+                OwnedStep::Withdraw { .. } if owned.rename => owned.read.left(),
                 OwnedStep::Withdraw { .. } => CommandResult::Left,
             });
         }
         let echo = self.staging.echo.take_if(|wait| !keep_rename || !wait.rename);
         let lines = self.staging.lines.take();
         let retry = self.staging.retry.take();
-        if echo.as_ref().is_some_and(|wait| wait.rename) {
-            self.staging.result = Some(CommandResult::Left);
+        if let Some(wait) = echo.as_ref().filter(|wait| wait.rename) {
+            self.staging.result = Some(wait.read.left());
         }
         self.staging.unseen = None;
         self.staging.sent.clear();
@@ -825,6 +827,7 @@ impl AppState {
                             was_resting: false,
                             rename: wait.rename,
                             rows: Vec::new(),
+                            read: if wait.rename && shows { Reading::Exact } else { wait.read },
                         });
                         if !wait.rename {
                             chat.error = None;
@@ -883,13 +886,24 @@ impl AppState {
                                 was_resting: false,
                                 rename,
                                 rows: Vec::new(),
+                                // Its exact echo was just confirmed.
+                                read: Reading::Exact,
                             });
                         }
                     }
                 }
                 return true;
             }
+            if wait.rename {
+                let screen = &tab.term.screen;
+                if prompt(screen).is_some() || screen::shows_some_input(screen) {
+                    let read = if screen::rename_echo(screen, &wait.line) { Reading::Exact } else { Reading::Other };
+                    tab.pane.as_mut().unwrap().chat.staging.echo.as_mut().unwrap().read = read;
+                }
+            }
         }
+        let pane = tab.pane.as_ref().unwrap();
+        let chat = &pane.chat;
         if chat.queue.as_ref().is_some_and(|q| q.awaiting && q.generation != pane.model.chat.generation)
             && !chat.awaiting_transcript
         {
@@ -1053,6 +1067,7 @@ impl AppState {
                     was_resting: false,
                     rename,
                     rows: Vec::new(),
+                    read: Reading::Other,
                 });
             } else {
                 chat.staging.recovery = Some(Recovery::Command(stamp));
@@ -1070,8 +1085,14 @@ impl AppState {
         // The live-record recheck before a managed rename can take time; do not spend its
         // echo window before the command text has even gone to the PTY.
         let started = if rename { now.max(Instant::now()) } else { now };
-        chat.staging.echo =
-            Some(EchoWait { stamp, due: started + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
+        chat.staging.echo = Some(EchoWait {
+            stamp,
+            due: started + ECHO_TIMEOUT,
+            line: line.to_owned(),
+            from_editor,
+            rename,
+            read: Reading::Other,
+        });
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
@@ -1227,6 +1248,15 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         let owned = tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap();
         if let Some(rows) = layout {
             owned.rows = rows;
+        }
+        if readable || screen::shows_some_input(&tab.term.screen) {
+            owned.read = if exactly {
+                Reading::Exact
+            } else if prefix {
+                Reading::FirstRows
+            } else {
+                Reading::Other
+            };
         }
         if !at_rest || !owned.was_resting {
             owned.last += now.saturating_duration_since(owned.seen);
@@ -1855,9 +1885,9 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
-    let rows = Vec::new();
+    let (rows, read) = (Vec::new(), Reading::Other);
     chat.staging.owned =
-        Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false, rows });
+        Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false, rows, read });
 }
 
 #[cfg(test)]
