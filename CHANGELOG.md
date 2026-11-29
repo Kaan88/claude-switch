@@ -20,7 +20,13 @@
   permission cards press no key while such a footer is where the list's would be. On a narrow
   terminal the list is recognised wherever Claude Code wraps its footer, mid-hint included, and
   also while a call cannot be marked there (a footer without "r to retry" and "Enter to
-  approve"). The goal proposal's card keeps its choices.
+  approve"). The goal proposal's card keeps its choices. The list is also held in the states
+  Claude Code draws differently: with the keys on its tab row (after Up from the first call, when
+  the footer shows other hints and the selected tab is drawn on a colour), for the moment after
+  one Ctrl+C ("Press Ctrl-C again to close"), on another tab of the dialog while marks wait there
+  for Esc, with more calls than fit, with a long command, and with a footer in words Chat does not
+  know. Stop and Escape also refuse while the line "Esc will approve …" is on screen. Blocked
+  calls are never offered as plain choices.
 
 ## 0.1.8 (2026-11-29)
 

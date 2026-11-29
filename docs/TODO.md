@@ -176,6 +176,17 @@ as the second account, Windows Terminal, the desktop hand-over.
   record it mid-turn with the spinner running, todos expanded and a queued message under it (what
   sits between its footer and the input box; up to eight rows are allowed), and with a call whose
   command does not fit ("This row can't be approved here", the footer without `r` and Enter).
+  The states read only from the dialog's code in the 2.1.332 program need a recording too, each
+  marked and not: the keys on the tab row (Up from the first call: the footer "↓ to navigate ·
+  ←/→ to switch · Esc to …" and the selected tab on a colour), the footer for the moment after one
+  Ctrl+C ("Press Ctrl-C again to close"), another tab (Allow) while a call is marked ("… Esc to
+  approve 1 blocked"), more than ten calls or a short terminal (`↑`/`↓` in front of the first and
+  last call shown, the row counting the hidden ones), a reason long enough to wrap, a command of
+  more than eight lines ("… +n lines (ctrl+o to see more)"), a call whose input cannot be read
+  (the line inside the preview's box), "Marks cleared: terminal shrank." over the note, the tab
+  row wrapped below 80 columns, and screen-reader mode. The list's card does not read a list with
+  hidden calls or a wrapped reason (it shows the read-only panel and the terminal is used): decide
+  after the recording whether it should.
 - In a live account with a long-context opt-in, check that a 500K configured window on a model
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short

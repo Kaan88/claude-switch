@@ -817,28 +817,7 @@ fn the_list_holds_every_key_at_every_width_wherever_its_footer_wraps_with_or_wit
         for (marked, top, input, hints) in (0..16).map(|n| (n & 1 == 1, n & 2 == 2, n & 4 == 4, n & 8 == 8)) {
             let fixture = narrow_list(cols, marked, top, input, hints);
             let name = format!("{cols} columns, marked {marked}, top {top}, input box {input}, r and Enter {hints}");
-            let screen = recorded(&fixture);
-            assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{name}\n{fixture}");
-            assert_eq!(screens::esc_may_apply_marks(&screen), marked, "{name}");
-            assert!(screens::blocked_footer_shown(&screen), "{name}");
-            assert!(crate::view::chat::submission::screen::menu(&screen), "{name}");
-            assert!(screens::panel(&screen).is_none_or(|panel| panel.menu.is_none() && !panel.esc), "{name}");
-            let mut f = Live::new();
-            f.turn(); // The list can open mid-turn: Stop must not take it for the turn.
-            f.draw(&fixture);
-            let now = f.now;
-            AppState::chat_stop(f.tab(), now);
-            assert!(f.writes().is_empty(), "{name}: Stop before any tick");
-            assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)), "{name}");
-            for key in [ENTER, b"1".as_slice(), b"r".as_slice(), ESC] {
-                assert!(write(f.tab(), key).is_err(), "{name}: no generic card key");
-                assert!(crate::view::chat::submission::write(f.tab(), key, "").is_err(), "{name}: no composer key");
-            }
-            f.send("later");
-            let now = f.now;
-            AppState::chat_stop(f.tab(), now);
-            f.click(Hit::Escape);
-            assert!(f.writes().is_empty(), "{name}: no send, no Stop, no generic Escape");
+            held(&name, &fixture, marked);
         }
     }
 }
@@ -925,4 +904,444 @@ fn a_footer_offering_only_to_close_is_the_lists_by_its_rows_above() {
         let screen = quoted_without_prompt([above, "  ↑/↓ to navigate · Esc to close"]);
         assert!(screens::blocked_footer_shown(&screen) && screens::blocked_dialog(&screen), "{above}");
     }
+}
+
+/// Every interlock holds this screen of the open dialog, drawn mid-turn: no Stop, no send, no key
+/// from the composer or a generic card, no generic Escape, and no menu of plain choices.
+fn held(name: &str, fixture: &str, marked: bool) {
+    held_as(name, fixture, marked, screens::BlockedSeen::Dialog);
+}
+
+/// As [`held`], for a screen held as the dialog or as a line that cannot be placed.
+fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen) {
+    let reason = match seen {
+        screens::BlockedSeen::Dialog => Reason::Menu,
+        screens::BlockedSeen::Undecided => Reason::BlockedFooter,
+    };
+    let screen = recorded(fixture);
+    assert_eq!(screens::blocked_seen(&screen), Some(seen), "{name}\n{fixture}");
+    assert_eq!(screens::esc_may_apply_marks(&screen), marked, "{name}\n{fixture}");
+    assert!(screens::blocked_footer_shown(&screen), "{name}\n{fixture}");
+    assert!(crate::view::chat::submission::screen::menu(&screen), "{name}");
+    assert!(screens::panel(&screen).is_none_or(|panel| panel.menu.is_none() && !panel.esc), "{name}");
+    let mut f = Live::new();
+    f.turn(); // The list can open mid-turn: Stop must not take it for the turn.
+    f.draw(fixture);
+    let now = f.now;
+    AppState::chat_stop(f.tab(), now);
+    assert!(f.writes().is_empty(), "{name}: Stop before any tick");
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(reason)), "{name}");
+    for key in [ENTER, b"1".as_slice(), b"r".as_slice(), ESC] {
+        assert!(write(f.tab(), key).is_err(), "{name}: no generic card key");
+        assert!(crate::view::chat::submission::write(f.tab(), key, "").is_err(), "{name}: no composer key");
+    }
+    f.send("later");
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, true);
+    AppState::chat_stop(f.tab(), now);
+    f.click(Hit::Escape);
+    assert!(f.writes().is_empty(), "{name}: no send, no Stop, no generic Escape");
+}
+
+/// `fixture` with `from`, which it holds once, replaced by `to`.
+fn swap(fixture: &str, from: &str, to: &str) -> String {
+    assert_eq!(fixture.matches(from).count(), 1, "{from}");
+    fixture.replace(from, to)
+}
+
+/// `fixture` with the dialog's top (its rule, tab row and note) gone into scrollback.
+fn without_top(fixture: &str) -> String {
+    let mut body = fixture.lines().filter(|line| !line.starts_with("cursor ") && !line.starts_with('@'));
+    let note = body.position(|line| line.contains("Commands auto mode")).expect("the note");
+    scrolled(fixture, note + 2)
+}
+
+/// The selected tab as the recordings have it: inverse, while the tab's own rows have the keys.
+const TAB_LIT: &str = "\x1b[0;1;7m Recently blocked \x1b[0m";
+/// The selected tab while the tab row has the keys (Up from the first call): Claude Code 2.1.332
+/// draws it on the dialog's colour instead (its `Tabs`; from the source, not recorded).
+const TAB_FOCUSED: &str = "\x1b[0;1;38;2;0;0;0;48;2;177;185;249m Recently blocked \x1b[0m";
+/// The footer Claude Code gathers itself while the tab row has the keys.
+const HEADER_FOOTER: &str = "↓ to navigate · ←/→ to switch · Esc to ";
+
+/// The recorded lists and their footers: two calls with one marked, two with none, and four marked
+/// over a still-visible input box.
+const RECORDED_FOOTERS: [(&str, &str, &str, bool); 3] = [
+    ("one marked", BLOCKED_TWO_APPROVE, "r to retry · Enter to approve · Esc to approve 1 blocked", true),
+    ("none marked", BLOCKED_TWO, "↑/↓ to navigate · r to retry · Enter to approve · Esc to close", false),
+    ("over the input box", BLOCKED_FOUR_AGENTS, "r to retry · Enter to approve · Esc to approve 4 blocked", true),
+];
+
+#[test]
+fn the_list_is_held_while_its_tab_row_has_the_keys() {
+    // Up from the first call moves the keys to the tab row. The footer then has other hints and
+    // the selected tab is no longer inverse; `r`, Enter and digits do nothing there, but Down
+    // goes back to the calls, and Esc applies the marks all the same.
+    for (name, fixture, footer, marked) in RECORDED_FOOTERS {
+        let esc = footer.rsplit_once("Esc to ").unwrap().1;
+        let focused = swap(&swap(fixture, TAB_LIT, TAB_FOCUSED), footer, &format!("{HEADER_FOOTER}{esc}"));
+        held(name, &focused, marked);
+        held(name, &without_top(&focused), marked);
+        // Too narrow for its other hints, Claude Code keeps only Esc.
+        let short = swap(&swap(fixture, TAB_LIT, TAB_FOCUSED), footer, &format!("Esc to {esc}"));
+        held(name, &short, marked);
+        // No call can be marked from the tab row: the list's own card is not offered.
+        assert!(screens::blocked(&recorded(&focused)).is_none(), "{name}");
+        let mut f = Live::new();
+        f.show(&focused);
+        f.pass(QUIET);
+        assert!(f.card().blocked.is_none() && f.card().menu.as_ref().is_none_or(|menu| menu.panel()), "{name}");
+        let hits = f.paint(1000.0, 900.0);
+        assert!(!hits.iter().any(|hit| matches!(hit, Hit::Approve | Hit::Retry | Hit::ApplyBlocked | Hit::Option(_))));
+    }
+}
+
+#[test]
+fn the_list_is_held_for_the_moment_its_footer_says_to_press_ctrl_c_again() {
+    // One Ctrl+C in the dialog puts "Press Ctrl-C again to close" in the footer's place for a
+    // moment. Esc still applies the marks then: the row under the calls says so.
+    for (name, fixture, footer, marked) in RECORDED_FOOTERS {
+        for key in ["Ctrl-C", "Ctrl-D", "ctrl+x ctrl+c"] {
+            let closing = swap(fixture, footer, &format!("Press {key} again to close"));
+            held(name, &closing, marked);
+            held(name, &without_top(&closing), marked);
+        }
+    }
+    // The same words under anything else are no list.
+    let screen = quoted_without_prompt(["  Some other dialog", "  Press Ctrl-C again to close"]);
+    assert!(!screens::blocked_footer_shown(&screen) && !screens::blocked_dialog(&screen));
+}
+
+#[test]
+fn marks_made_in_the_list_hold_every_key_on_the_dialogs_other_tabs() {
+    // The marks stay while the user looks at another tab, and Esc there applies them: that tab's
+    // footer says so (the Allow tab's was recorded offering only to close).
+    let footer = "←/→ to switch · / to search · Enter to select · Esc to close";
+    let marked =
+        swap(PERM_TAB_ALLOW, footer, "←/→ to switch · / to search · Enter to select · Esc to approve 1 blocked");
+    held("the Allow tab", &marked, true);
+    let retry = swap(PERM_TAB_ALLOW, footer, "←/→ to switch · / to search · Enter to select · Esc to retry 2 blocked");
+    held("the Allow tab, a retry", &retry, true);
+    let lit = "\x1b[0;1;7m Allow \x1b[0m";
+    let focused = swap(PERM_TAB_ALLOW, lit, "\x1b[0;1;38;2;0;0;0;48;2;177;185;249m Allow \x1b[0m");
+    held("its tab row", &swap(&focused, footer, &format!("{HEADER_FOOTER}tell Claude next prompt")), true);
+    // Over a still-visible input box, where a quoted footer is told from the dialog by its tab row.
+    let other = format!("  Recently blocked  {lit}  Ask ");
+    let boxed = swap(BLOCKED_FOUR_AGENTS, &format!(" {TAB_LIT}  Allow   Ask "), &other);
+    let own = RECORDED_FOOTERS[2].2;
+    held("over the input box", &swap(&boxed, own, &footer.replace("close", "approve 4 blocked")), true);
+
+    // With nothing marked another tab is a plain panel with Close, never the list.
+    let plain = recorded(PERM_TAB_ALLOW);
+    assert!(!screens::blocked_dialog(&plain) && !screens::blocked_footer_shown(&plain));
+    assert!(!screens::esc_may_apply_marks(&plain));
+    assert!(screens::panel(&plain).is_some_and(|panel| panel.esc));
+    for footer in [footer, "↓ to navigate · ←/→ to switch · Esc to close"] {
+        let closes = recorded(&swap(&swap(&boxed, own, footer), "   Esc will approve 4 blocked calls", ""));
+        assert!(!screens::blocked_dialog(&closes), "{footer}");
+    }
+}
+
+#[test]
+fn a_footer_in_words_switch_does_not_know_still_holds_the_list_under_its_preview() {
+    // Whatever a later Claude Code writes in the footer: a line alone under the highlighted
+    // call's preview and the list's own rows holds every key. Under the dialog's tab row it is
+    // the dialog; without it Chat cannot tell it from a reply showing the list, and says so.
+    for (name, fixture, footer, marked) in RECORDED_FOOTERS {
+        let unknown = swap(fixture, footer, "Space to mark · x to apply · q to leave");
+        held(name, &unknown, marked);
+        held_as(name, &without_top(&unknown), marked, screens::BlockedSeen::Undecided);
+    }
+    // A reply that shows the list and goes on in prose is conversation under Claude's `●`.
+    let (_, fixture, footer, _) = RECORDED_FOOTERS[2];
+    let shown = without_top(&swap(fixture, footer, "That is the list as the dialog drew it."));
+    let mut screen = recorded(&shown);
+    assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Undecided));
+    let first = (0..screen.rows()).find(|&row| !screen.row_text(row).trim().is_empty()).unwrap();
+    screen.feed(format!("\x1b[{};1H\x1b[2K● The dialog looked like this:", first + 1).as_bytes());
+    assert_eq!(screens::blocked_seen(&screen), None, "{shown}");
+    // And calls are never plain choices, with no preview either: Enter on one marks it.
+    let (_, fixture, footer, _) = RECORDED_FOOTERS[1];
+    let bare = swap(fixture, footer, "↑/↓ to move · Enter to pick · Esc to cancel").replace('╌', " ");
+    let screen = recorded(&bare);
+    assert!(screens::panel(&screen).is_some_and(|panel| panel.menu.is_none() && !panel.esc), "{bare}");
+    // Other screens with a framed preview and a footer keep their choices: no call above it.
+    let screen = quoted_without_prompt(["  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌", "  Enter to confirm · Esc to cancel"]);
+    assert!(!screens::blocked_footer_shown(&screen) && !screens::blocked_dialog(&screen));
+}
+
+#[test]
+fn the_row_saying_what_esc_will_do_stops_every_esc() {
+    for (row, will) in [
+        ("     Esc will approve 1 blocked call", true),
+        ("     Esc will retry 2 blocked calls", true),
+        ("     Esc will tell Claude about 1 blocked call at your next prompt", true),
+        ("     Esc will appro…", true),
+        ("     Esc will…", true),
+        ("     Esc will tell Cl…", true),
+        ("     Esc will close this dialog", false),
+        ("     Esc will", false),
+        ("     Esc…", false),
+        ("  Pressing Esc will approve 1 blocked call", false),
+    ] {
+        let screen = quoted_above_input(["● The dialog showed:", row]);
+        assert_eq!(screens::esc_may_apply_marks(&screen), will, "{row}");
+    }
+}
+
+#[test]
+fn the_tab_row_and_note_hold_the_dialog_with_a_line_over_the_note_and_the_calls_right_under_it() {
+    // "Marks cleared: terminal shrank." takes the blank row between the note and the calls. Mid
+    // redraw, with no footer yet, the tab row and the note still hold every key.
+    for chip in [TAB_LIT, TAB_FOCUSED] {
+        let fixture = format!(
+            "cursor 10 0\n@size 80 12\n@modes paste\n\n{}\n  Permissions {chip}  Allow   Ask   Deny   Auto mode   Workspace\n\n  Marks cleared: terminal shrank.\n  Commands auto mode recently blocked. Approving adds no rule.\n  ❯ 1. ✘ Run shell command  Auto mode: risky\n    2. ✘ Run shell command  Auto mode: risky\n\n\n\n\n",
+            "─".repeat(80)
+        );
+        let screen = recorded(&fixture);
+        assert!(screens::blocked_dialog(&screen), "{fixture}");
+        assert!(!screens::blocked_footer_shown(&screen));
+    }
+}
+
+/// Who has the keys in the dialog, and so which footer it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keys {
+    /// The list, and the highlighted call can be marked.
+    List,
+    /// The list, but the highlighted call cannot be marked: no `r` and Enter, and lines say why.
+    Unmarkable,
+    /// The tab row.
+    Header,
+    /// The list, a moment after one Ctrl+C.
+    Closing,
+}
+
+/// What is under the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Under {
+    Nothing,
+    /// The input box and a status row.
+    Input,
+    /// Mid-turn: the working line, its tip, a todo and a queued message, then the input box.
+    Busy,
+}
+
+/// The dialog's tab row as Claude Code lays it out (a wrapping flex row with a gap of one, inside
+/// the dialog's padding of two): under 80 columns its tabs go onto further rows.
+fn tab_rows(cols: usize, focused: bool) -> Vec<String> {
+    let width = cols - 4;
+    let mut rows: Vec<(String, usize)> = Vec::new();
+    for chip in ["Permissions", " Recently blocked ", " Allow ", " Ask ", " Deny ", " Auto mode ", " Workspace "] {
+        let drawn = match chip {
+            " Recently blocked " if focused => TAB_FOCUSED.to_owned(),
+            " Recently blocked " => TAB_LIT.to_owned(),
+            _ => chip.to_owned(),
+        };
+        let size = chip.chars().count();
+        match rows.last_mut() {
+            Some((row, used)) if *used + 1 + size <= width => {
+                row.push(' ');
+                row.push_str(&drawn);
+                *used += 1 + size;
+            }
+            _ => rows.push((drawn, size)),
+        }
+    }
+    rows.into_iter().map(|(row, _)| format!("  {row}")).collect()
+}
+
+/// The list laid out for a `cols`-wide terminal from Claude Code 2.1.332's source (its `Pane`,
+/// `Tabs`, `Select` and preview box), not from a recording: the tab row wrapped tab by tab, the
+/// note and footer word-wrapped inside the dialog's padding, each call's reason wrapped in its own
+/// column, of `calls` calls only three shown with an arrow on the last and a row counting the
+/// rest, the highlighted call's command between dashed rules (eight rows and a hint when longer,
+/// and inside the box the line saying why it cannot be marked), and the footer of whoever has the
+/// keys.
+fn drawn_list(cols: usize, marked: bool, top: bool, under: Under, keys: Keys, calls: usize) -> String {
+    let inside = cols - 4;
+    let indent = |rows: Vec<String>, by: usize| rows.into_iter().map(move |row| format!("{}{row}", " ".repeat(by)));
+    let mut rows = vec![String::new(), "─".repeat(cols)];
+    rows.extend(tab_rows(cols, keys == Keys::Header));
+    rows.push(String::new());
+    if keys == Keys::Unmarkable {
+        let line =
+            "Marks cleared: terminal shrank. This row can't be approved here: this terminal is too short to show it";
+        rows.push(format!("  {}", cut_end(line, inside)));
+    }
+    rows.extend(indent(ink_wrap("Commands auto mode recently blocked. Approving adds no rule.", inside), 2));
+    if keys != Keys::Unmarkable {
+        rows.push(String::new());
+    }
+    let first = rows.len();
+    let shown = calls.min(3);
+    let label = cut_end("Run shell command", (cols * 6 / 10).saturating_sub(14).clamp(1, 80));
+    for n in 1..=shown {
+        let cell = match n {
+            1 => '❯',
+            _ if n == shown && calls > shown => '↓',
+            _ => ' ',
+        };
+        let mark = if marked && n == 1 { '✔' } else { '✘' };
+        let head = format!("  {cell} {n}. {mark} {label}  ");
+        let column = head.chars().count();
+        let reason =
+            ink_wrap("Auto mode: risky push of the shared main branch with force and no review", cols - 2 - column);
+        rows.push(format!("{head}{}", reason[0]));
+        rows.extend(indent(reason[1..].to_vec(), column));
+    }
+    if calls > shown {
+        rows.push(format!("     … +{} blocked commands", calls - shown));
+    }
+    if marked {
+        rows.push(format!("  {}", cut_end("   Esc will approve 1 blocked call", inside)));
+    } else {
+        rows.push(String::new());
+    }
+    let dashed = format!("  {}", "╌".repeat(inside));
+    rows.push(dashed.clone());
+    if calls > 1 {
+        rows.extend((1..=8).map(|n| cut(&format!("   │ git push --force origin branch-{n} && \\"), cols - 2)));
+        let hint = if keys == Keys::Header { "… +1 lines" } else { "… +1 lines (ctrl+o to see more)" };
+        rows.push(format!("   {}", cut_end(hint, inside - 1)));
+    } else {
+        rows.push(cut("   git push --force origin main", cols - 2));
+    }
+    if keys == Keys::Unmarkable {
+        let why = "This row can't be approved here: its command can't be read in full";
+        rows.push(format!("   {}", cut_end(why, inside - 1)));
+    }
+    rows.extend([dashed, String::new()]);
+    let footer = match (keys, marked) {
+        (Keys::List, true) => "r to retry · Enter to approve · Esc to approve 1 blocked",
+        (Keys::List, false) => "↑/↓ to navigate · r to retry · Enter to approve · Esc to close",
+        (Keys::Unmarkable, true) => "Esc to approve 1 blocked",
+        (Keys::Unmarkable, false) => "↑/↓ to navigate · Esc to close",
+        (Keys::Header, true) => "↓ to navigate · ←/→ to switch · Esc to approve 1 blocked",
+        (Keys::Header, false) => "↓ to navigate · ←/→ to switch · Esc to close",
+        (Keys::Closing, _) => "Press Ctrl-C again to close",
+    };
+    let footer: Vec<String> = indent(ink_wrap(footer, inside), 2).collect();
+    let end = footer.last().unwrap().chars().count();
+    rows.extend(footer);
+    let mut cursor = (rows.len() - 1, end);
+    if under == Under::Busy {
+        rows.extend(
+            [
+                "",
+                "✻ Working… (12s · esc to interrupt)",
+                "  ⎿  Tip: press ctrl+t to hide todos",
+                "     ☐ Run the checks",
+            ]
+            .map(|row| cut(row, cols)),
+        );
+        rows.push(cut("  ❯ queued: and then commit", cols));
+    }
+    if under == Under::Nothing {
+        rows.extend([String::new(), String::new()]);
+    } else {
+        rows.extend(["─".repeat(cols), "❯ ".to_owned(), "─".repeat(cols), cut("  ⏵⏵ auto mode on", cols)]);
+        // In the input, so that only the interlocks stand between a send and the dialog.
+        cursor = (rows.len() - 3, 2);
+    }
+    let skip = if top { 0 } else { first };
+    let body = rows[skip..].join("\n");
+    format!("cursor {} {}\n@size {cols} {}\n@modes paste\n{body}\n", cursor.0 - skip, cursor.1, rows.len() - skip)
+}
+
+#[test]
+fn the_tab_row_wraps_tab_by_tab_under_eighty_columns() {
+    let plain =
+        |rows: Vec<String>| rows.into_iter().map(|row| row.replace(TAB_LIT, " Recently blocked ")).collect::<Vec<_>>();
+    assert_eq!(
+        plain(tab_rows(110, false)),
+        ["  Permissions  Recently blocked   Allow   Ask   Deny   Auto mode   Workspace "]
+    );
+    assert_eq!(plain(tab_rows(80, false)).len(), 1);
+    assert_eq!(
+        plain(tab_rows(60, false)),
+        ["  Permissions  Recently blocked   Allow   Ask   Deny ", "   Auto mode   Workspace "]
+    );
+    assert_eq!(
+        plain(tab_rows(24, false)),
+        ["  Permissions", "   Recently blocked ", "   Allow   Ask   Deny ", "   Auto mode ", "   Workspace "]
+    );
+}
+
+#[test]
+fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has_the_keys() {
+    let mut screens_read = 0;
+    for cols in 24..=100 {
+        for keys in [Keys::List, Keys::Unmarkable, Keys::Header, Keys::Closing] {
+            for under in [Under::Nothing, Under::Input, Under::Busy] {
+                for (marked, top, calls) in (0..8).map(|n| (n & 1 == 1, n & 2 == 2, if n & 4 == 4 { 12 } else { 1 })) {
+                    let fixture = drawn_list(cols, marked, top, under, keys, calls);
+                    let name =
+                        format!("{cols} columns, {keys:?}, {under:?}, marked {marked}, top {top}, {calls} calls");
+                    let screen = recorded(&fixture);
+                    assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{name}\n{fixture}");
+                    assert_eq!(screens::esc_may_apply_marks(&screen), marked, "{name}\n{fixture}");
+                    assert!(screens::blocked_footer_shown(&screen), "{name}\n{fixture}");
+                    assert!(screens::panel(&screen).is_none_or(|panel| panel.menu.is_none() && !panel.esc), "{name}");
+                    // The card marks only in a list it reads whole, with the keys in the list.
+                    if keys != Keys::List || calls > 3 {
+                        assert!(screens::blocked(&screen).is_none(), "{name}\n{fixture}");
+                    }
+                    screens_read += 1;
+                    if [24, 30, 34, 40, 52, 60, 79, 80, 100].contains(&cols) {
+                        held(&name, &fixture, marked);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(screens_read, 77 * 96);
+}
+
+#[test]
+fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
+    // Every screen recorded from Claude Code, whatever it was recorded for: only the open list
+    // holds Chat as the list, and nothing else stops Stop's Esc.
+    const OPEN: [&str; 9] = [
+        "blocked_four_agents",
+        "blocked_one",
+        "blocked_one_approved",
+        "blocked_one_retry",
+        "blocked_two",
+        "blocked_two_approve",
+        "blocked_two_down",
+        "blocked_two_retry",
+        "blocked_two_second",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/view/chat/question/fixtures");
+    let mut read = 0;
+    for entry in std::fs::read_dir(dir).expect("the recordings") {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        if !text.starts_with("cursor ") {
+            continue;
+        }
+        let screen = recorded(&text);
+        let open = OPEN.contains(&name.as_str());
+        assert_eq!(screens::blocked_dialog(&screen), open, "{name}");
+        assert_eq!(screens::blocked_footer_shown(&screen), open, "{name}");
+        assert!(open || !screens::esc_may_apply_marks(&screen), "{name}");
+        read += 1;
+    }
+    assert!(read >= 100, "{read} recordings read");
+}
+
+#[test]
+fn a_question_whose_choices_start_with_a_mark_keeps_them() {
+    // Only rows of blocked calls lose their choices; Claude may word a question's choices so.
+    use crate::view::chat::question::screens::recorded::ASK_SINGLE;
+    let asked = screens::panel(&recorded(ASK_SINGLE)).expect("the question");
+    let menu = asked.menu.expect("its choices");
+    let first = menu.entries[0].text.clone();
+    let marked = swap(ASK_SINGLE, &format!("1. {first}"), &format!("1. ✔ {first}"));
+    let panel = screens::panel(&recorded(&marked)).expect("the question");
+    assert!(panel.question && panel.esc);
+    assert_eq!(panel.menu.expect("its choices").entries[0].text, format!("✔ {first}"));
+    assert!(!screens::blocked_dialog(&recorded(&marked)));
 }
