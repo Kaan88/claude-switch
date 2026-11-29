@@ -194,7 +194,7 @@ fn reconcile(context: &mut Context, model: &Model, boundary: usize, excerpt: Str
         .rev()
         .take(64)
         .filter_map(|(id, item)| match &item.kind {
-            ItemKind::Assistant { markdown } => Some((*id, markdown.as_str())),
+            ItemKind::Assistant { markdown, .. } => Some((*id, markdown.as_str())),
             _ => None,
         })
         .take(8);
@@ -202,7 +202,7 @@ fn reconcile(context: &mut Context, model: &Model, boundary: usize, excerpt: Str
         (covered.generation, covered.prompt) == (generation, prompt)
             && model.items.get(&covered.assistant).is_some_and(|item| match &item.kind {
                 // A longer or changed screen reading may be new prose, not just reflow.
-                ItemKind::Assistant { markdown } => covered.key == key || transcript_has(markdown, &[&key, &raw]),
+                ItemKind::Assistant { markdown, .. } => covered.key == key || transcript_has(markdown, &[&key, &raw]),
                 _ => false,
             })
     });
@@ -345,7 +345,7 @@ mod tests {
         ] {
             let mut context = Context::default();
             let mut model = model();
-            put(&mut model, 12, ItemKind::Assistant { markdown: markdown.into() });
+            put(&mut model, 12, ItemKind::Assistant { thought: false, markdown: markdown.into() });
             reconcile(&mut context, &model, 10, text.into());
             assert!(context.text().is_none(), "already recorded: {markdown}");
         }
@@ -356,13 +356,17 @@ mod tests {
         let screen = recorded(FORM_FOUR_SCREEN);
         let mut chat = Chat::default();
         let mut model = model();
-        put(&mut model, 12, ItemKind::Assistant { markdown: "Some other prose.".into() });
+        put(&mut model, 12, ItemKind::Assistant { thought: false, markdown: "Some other prose.".into() });
         chat.sync_question(&model, std::path::Path::new("."), &screen);
         assert!(observe(&mut chat, &model, &screen));
         let text = chat.screen_context.text().unwrap().to_owned();
         for offset in [11, 30] {
             // An earlier response loaded into the model or written late to the file.
-            put(&mut model, offset, ItemKind::Assistant { markdown: "An earlier part of the answer.".into() });
+            put(
+                &mut model,
+                offset,
+                ItemKind::Assistant { thought: false, markdown: "An earlier part of the answer.".into() },
+            );
             assert!(!observe(&mut chat, &model, &screen));
             assert_eq!(chat.screen_context.text(), Some(text.as_str()));
         }
@@ -380,6 +384,7 @@ mod tests {
             &mut model,
             12,
             ItemKind::Assistant {
+                thought: false,
                 markdown: "**The meters currently read the signal after processing.**\n\
                            A separate input meter would make comparisons easier."
                     .into(),
@@ -394,7 +399,7 @@ mod tests {
         // The new screen exposes a further row. The known block doesn't reappear just because
         // this reading's key is longer than the last one, even when the item is beyond the scan.
         for offset in 20..90 {
-            put(&mut model, offset, ItemKind::Assistant { markdown: "Other recorded prose.".into() });
+            put(&mut model, offset, ItemKind::Assistant { thought: false, markdown: "Other recorded prose.".into() });
         }
         let resized = FORM_FOUR_SCREEN
             .replace("cursor 19 80", "cursor 19 80\n@size 110 40")
@@ -413,7 +418,7 @@ mod tests {
     fn a_remembered_match_does_not_hide_new_prose_starting_with_the_same_word() {
         let mut context = Context::default();
         let mut model = model();
-        put(&mut model, 12, ItemKind::Assistant { markdown: "Done.".into() });
+        put(&mut model, 12, ItemKind::Assistant { thought: false, markdown: "Done.".into() });
         reconcile(&mut context, &model, 10, "Done.".into());
         assert!(context.text().is_none());
         let fresh = "Done with the first part; now I need your input.";
@@ -427,7 +432,11 @@ mod tests {
         let mut chat = Chat::default();
         let mut model = model();
         let want = "The meters currently read the signal after processing.\nA separate input meter would make comparisons easier.";
-        put(&mut model, 12, ItemKind::Assistant { markdown: "An earlier paragraph from the same turn.".into() });
+        put(
+            &mut model,
+            12,
+            ItemKind::Assistant { thought: false, markdown: "An earlier paragraph from the same turn.".into() },
+        );
         chat.sync_question(&model, std::path::Path::new("."), &screen);
         assert!(observe(&mut chat, &model, &screen));
         assert_eq!(chat.screen_context.text(), Some(want));
@@ -443,7 +452,7 @@ mod tests {
         assert_eq!(chat.screen_context.text(), Some(want));
         let markdown = "The **meters** currently read the signal after processing. \
                         A separate [input meter](https://example.invalid/meters) would make comparisons easier.";
-        put(&mut model, 24, ItemKind::Assistant { markdown: markdown.into() });
+        put(&mut model, 24, ItemKind::Assistant { thought: false, markdown: markdown.into() });
         assert!(observe(&mut chat, &model, &screen));
         assert_eq!(chat.screen_context.text(), None);
         let later_page = recorded(&FORM_FOUR_SCREEN.replace("☐ Pre-DSP tap", "☒ Pre-DSP tap"));
@@ -456,11 +465,12 @@ mod tests {
         let screen = recorded(FORM_FOUR_SCREEN);
         let mut chat = Chat::default();
         let mut model = model();
-        put(&mut model, 8, ItemKind::Assistant { markdown: "A prior turn.".into() });
+        put(&mut model, 8, ItemKind::Assistant { thought: false, markdown: "A prior turn.".into() });
         put(
             &mut model,
             12,
             ItemKind::Assistant {
+                thought: false,
                 markdown: "# The meters currently read the signal after processing.\n\n\
                            A separate **input** meter would make comparisons easier."
                     .into(),

@@ -385,7 +385,7 @@ fn transcript_fact(path: &Path, key: &str) -> String {
             items
                 .iter()
                 .filter_map(|(_, item)| match &item.kind {
-                    ItemKind::Assistant { markdown } => Some(markdown.trim().replace('\n', " ")),
+                    ItemKind::Assistant { markdown, .. } => Some(markdown.trim().replace('\n', " ")),
                     _ => None,
                 })
                 .collect(),
@@ -723,7 +723,7 @@ fn cli_branch_write() {
     let found = |(id, item): (&claude_switch_core::transcript::ItemId, &claude_switch_core::transcript::Item)| {
         let shown = match (&item.kind, kind) {
             (ItemKind::Prompt { text, .. }, "prompt") => text,
-            (ItemKind::Assistant { markdown }, "answer") => markdown,
+            (ItemKind::Assistant { markdown, .. }, "answer") => markdown,
             _ => return None,
         };
         shown.to_lowercase().contains(&text).then_some(*id)

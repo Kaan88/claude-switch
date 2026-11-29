@@ -88,7 +88,7 @@ fn prompt(f: &mut Live, offset: u64, text: &str) {
 }
 
 fn answer(f: &mut Live, offset: u64, text: &str) {
-    record(f, offset, ItemKind::Assistant { markdown: text.into() });
+    record(f, offset, ItemKind::Assistant { thought: false, markdown: text.into() });
     f.tab().pane.as_mut().unwrap().model.chat.latest = Some((offset, ChatPhase::EndTurn));
 }
 
@@ -487,7 +487,7 @@ fn only_the_turns_last_text_speaks_and_an_older_wordings_reminder_is_not_the_use
     reminded(&mut f);
     // Blocked in the middle of the turn, then it went on and ended with something else.
     prompt(&mut f, 100, &goal::nudge(GOAL));
-    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL STATUS: BLOCKED - the fixture".into() });
+    record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "GOAL STATUS: BLOCKED - the fixture".into() });
     answer(&mut f, 150, "Found the fixture. Two tests left.");
     // A reminder for an earlier wording of the goal, recorded late.
     record(
@@ -846,7 +846,7 @@ fn a_waiting_signal_respects_the_floor_and_the_last_text_and_yields_to_user_inpu
     set(&mut f);
     reminded(&mut f); // Previous answer was before the floor.
     prompt(&mut f, 100, &goal::nudge(GOAL));
-    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL STATUS: WAITING - a check".into() });
+    record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "GOAL STATUS: WAITING - a check".into() });
     answer(&mut f, 150, "I found the check and fixed two tests.");
     idle(&mut f);
     reminded(&mut f);
@@ -918,12 +918,15 @@ fn resuming_an_mcp_pause_bypasses_the_timed_out_ids_in_both_send_gates_but_not_n
 }
 
 #[test]
-fn a_waiting_answer_refunds_its_reminder_when_the_answer_and_a_peer_turn_arrive_together() {
+fn a_reminders_answer_seen_only_after_a_peer_turn_started_gives_no_status() {
     use claude_switch_core::transcript::Reader;
     use serde_json::json;
 
+    // The reminder's turn ended with WAITING, but a peer's message started a turn before Switch
+    // read it: the turn that ended last is the peer's, which gives no status. Its end lets the
+    // next reminder go (a missed status costs one reminder; nothing is ever read from a turn
+    // the reminder did not start).
     let mut f = live();
-    f.app.config.chat.goal_nudges = 1;
     set(&mut f);
     reminded(&mut f);
     let root = crate::testing::Scratch::created("goal-delivery");
@@ -935,7 +938,7 @@ fn a_waiting_answer_refunds_its_reminder_when_the_answer_and_a_peer_turn_arrive_
         "content":[{"type":"text","text":"GOAL STATUS: WAITING - the worker"}]}});
     let peer = json!({"type":"user","isMeta":true,"turnOrigin":"peer",
         "origin":{"kind":"peer","name":"worker","body":"The tests are done."},"message":{"content":"Peer envelope"}});
-    let answer = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"I saw the report."}});
+    let answer = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"GOAL STATUS: MET"}});
     std::fs::write(&path, [reminder, thought, waiting, peer, answer].map(|row| row.to_string() + "\n").concat())
         .unwrap();
     let reader = Reader::open(&path, 8192).unwrap();
@@ -943,8 +946,8 @@ fn a_waiting_answer_refunds_its_reminder_when_the_answer_and_a_peer_turn_arrive_
     model.chat = reader.chat();
     model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
     idle(&mut f);
-    reminded(&mut f); // At the streak limit without the refund; both still count toward the total.
-    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (1, 2));
+    reminded(&mut f);
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges, goal(&mut f).total), (Status::Active, 2, 2));
 }
 
 #[test]
@@ -953,7 +956,7 @@ fn the_end_of_a_task_notification_turn_is_not_the_end_of_an_interrupted_reminder
     set(&mut f);
     reminded(&mut f);
     prompt(&mut f, 100, &goal::nudge(GOAL));
-    record(&mut f, 120, ItemKind::Assistant { markdown: "I'll take a look.".into() });
+    record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "I'll take a look.".into() });
     f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(150);
     answer(&mut f, 200, "I saw the task notification.");
     idle(&mut f);
@@ -1056,7 +1059,7 @@ fn only_mcp_tasks_started_since_the_goal_was_set_hold_it_and_one_resume_is_enoug
     answer(&mut f, 50, "Started a job.");
     set(&mut f);
     reminded(&mut f);
-    // A goal read back after a restart: one Resume skips what is still open.
+    // A goal read back after a restart: one Resume skips what is open from before the process attached.
     let mut f = live();
     let id = f.tab().id;
     f.app.marks.set_goal(OLD, GOAL);
@@ -1075,7 +1078,11 @@ fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder()
     prompt(&mut f, 100, "Run the benchmarks in the background");
     f.show(WORKING_TOOL);
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(120, "k-running-turn")];
-    record(&mut f, 130, ItemKind::Assistant { markdown: "Benchmarks started; reading the logs.".into() });
+    record(
+        &mut f,
+        130,
+        ItemKind::Assistant { thought: false, markdown: "Benchmarks started; reading the logs.".into() },
+    );
     set(&mut f);
     assert!(!goal(&mut f).holds_mcp("k", 99) && goal(&mut f).holds_mcp("k", 100), "from the running turn's start");
     answer(&mut f, 150, "Started the benchmarks.");
@@ -1151,7 +1158,7 @@ fn a_goal_set_edited_or_resumed_during_a_turn_is_not_met_by_that_turns_status_li
     reminded(&mut f);
     prompt(&mut f, 100, &goal::nudge(GOAL));
     f.show(WORKING_TOOL);
-    record(&mut f, 120, ItemKind::Assistant { markdown: "Working on test A.".into() });
+    record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "Working on test A.".into() });
     let (now, id) = (f.now, f.tab().id);
     f.app.set_goal(now, id, "Fix test A, then B");
     answer(&mut f, 150, "Test A passes.\n\nGOAL STATUS: MET");
@@ -1164,7 +1171,7 @@ fn a_goal_set_edited_or_resumed_during_a_turn_is_not_met_by_that_turns_status_li
     let mut f = live();
     prompt(&mut f, 100, "Fix test A");
     f.show(WORKING_TOOL);
-    record(&mut f, 120, ItemKind::Assistant { markdown: "Looking at test A.".into() });
+    record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "Looking at test A.".into() });
     set(&mut f);
     answer(&mut f, 150, "GOAL STATUS: BLOCKED - need the fixture password");
     idle(&mut f);
@@ -1179,7 +1186,7 @@ fn a_goal_set_edited_or_resumed_during_a_turn_is_not_met_by_that_turns_status_li
     f.show(WORKING_TOOL);
     tick(&mut f, SECOND);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
-    record(&mut f, 220, ItemKind::Assistant { markdown: "Trying it.".into() });
+    record(&mut f, 220, ItemKind::Assistant { thought: false, markdown: "Trying it.".into() });
     let id = f.tab().id;
     f.app.toggle_goal(id);
     answer(&mut f, 250, "It works.\n\nGOAL STATUS: MET");
@@ -1197,7 +1204,7 @@ fn a_status_line_before_a_tool_call_or_a_thinking_only_end_is_not_the_turns_word
         reminded(&mut f);
         prompt(&mut f, 100, &goal::nudge(GOAL));
         f.show(WORKING_TOOL);
-        record(&mut f, 120, ItemKind::Assistant { markdown: "All green.\n\nGOAL STATUS: MET".into() });
+        record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "All green.\n\nGOAL STATUS: MET".into() });
         tool(&mut f, 130);
         if thought {
             let kind = NoticeKind::Thought;
@@ -1215,7 +1222,7 @@ fn a_status_line_before_a_tool_call_or_a_thinking_only_end_is_not_the_turns_word
     set(&mut f);
     reminded(&mut f);
     prompt(&mut f, 100, &goal::nudge(GOAL));
-    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL STATUS: MET".into() });
+    record(&mut f, 120, ItemKind::Assistant { thought: false, markdown: "GOAL STATUS: MET".into() });
     f.tab().pane.as_mut().unwrap().model.chat.latest = Some((140, ChatPhase::EndTurn));
     idle(&mut f);
     assert!(tick(&mut f, SECOND));
@@ -1243,4 +1250,111 @@ fn an_mcp_task_skipped_once_stays_skipped_when_the_goal_is_edited_but_new_ones_h
     f.app.set_goal(now, id, "Make the tile cache tests pass, then ship");
     tick(&mut f, SECOND);
     assert_eq!(f.writes().len(), 1, "the edited goal's reminder goes");
+}
+
+/// A turn Switch did not start: a task notification is delivered, the turn runs and ends with
+/// `text` at `offset + 50`, and the prompt is idle again.
+fn notification_turn(f: &mut Live, offset: u64, text: &str) {
+    f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(offset);
+    f.show(WORKING_TOOL);
+    tick(f, SECOND);
+    answer(f, offset + 50, text);
+    idle(f);
+}
+
+#[test]
+fn a_turn_the_current_reminder_did_not_start_never_gives_a_status() {
+    // Edited while the reminder was held; a task notification's turn ends with MET about the
+    // old wording: the new goal is not met.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "One test left.");
+    f.chat().editor.set("my draft".into());
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "the draft holds the reminder");
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Fix test A, then B");
+    notification_turn(&mut f, 200, "Tests passed.\n\nGOAL STATUS: MET");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert_eq!(f.app.marks.goal(OLD), Some("Fix test A, then B"));
+    // A new goal after a met one, with a notification before its first reminder.
+    let mut f = live();
+    set(&mut f);
+    ends_with(&mut f, "GOAL STATUS: MET");
+    assert_eq!(goal(&mut f).status, Status::Met);
+    f.chat().editor.set("my draft".into());
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Now port the parser");
+    notification_turn(&mut f, 300, "GOAL STATUS: MET");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert_eq!(f.app.marks.goal(OLD), Some("Now port the parser"));
+    // An edit racing an old reminder's record: the old wording's reminder is recorded after the
+    // edit and its turn ends with MET.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Fix test A, then B");
+    turn(&mut f, 100, "Test A passes.\n\nGOAL STATUS: MET");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert_eq!(f.app.marks.goal(OLD), Some("Fix test A, then B"));
+}
+
+#[test]
+fn a_thought_shown_as_an_update_is_never_the_turns_status() {
+    use claude_switch_core::transcript::Reader;
+    use serde_json::json;
+
+    // Claude Code's "updates" thinking display: a thinking block alone ends the turn, and its
+    // text is shown as an answer line (the record's shape as Claude Code writes it).
+    let thinking = |text: &str| {
+        json!({"type":"assistant","thinkingDisplay":"updates","apiBlockIndex":0,
+            "message":{"id":"msg_think","type":"message","role":"assistant","stop_reason":"end_turn",
+                "content":[{"type":"thinking","thinking":text,"signature":"sig"}]}})
+    };
+    for before in [None, Some("All green.")] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let root = crate::testing::Scratch::created("goal-updates");
+        let path = root.join("session.jsonl");
+        let mut rows = vec![json!({"type":"user","message":{"content":goal::nudge(GOAL)}})];
+        if let Some(text) = before {
+            rows.push(json!({"type":"assistant","message":{"id":"msg_text","stop_reason":"end_turn",
+                "content":[{"type":"text","text":text}]}}));
+        }
+        rows.push(thinking("The suite passed, so I'm done.\n\nGOAL STATUS: MET"));
+        std::fs::write(&path, rows.iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+        let reader = Reader::open(&path, 8192).unwrap();
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        model.chat = reader.chat();
+        model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+        assert!(model.items.values().any(|item| matches!(item.kind, ItemKind::Assistant { thought: true, .. })));
+        idle(&mut f);
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(goal(&mut f).status, Status::Active, "before: {before:?}");
+        assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    }
+}
+
+#[test]
+fn a_status_before_a_stop_hook_continued_the_turn_is_not_read_after_a_notification() {
+    // The reminder's turn ended with MET, a blocking Stop hook continued it, tools ran, Esc, and
+    // a task notification started another turn.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    answer(&mut f, 120, "All green.\n\nGOAL STATUS: MET");
+    tool(&mut f, 130);
+    let kind = NoticeKind::Interrupted;
+    record(&mut f, 140, ItemKind::Notice { kind, text: "Request interrupted by user".into() });
+    notification_turn(&mut f, 150, "Noted the notification.");
+    tick(&mut f, SECOND);
+    assert_ne!(goal(&mut f).status, Status::Met);
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
 }

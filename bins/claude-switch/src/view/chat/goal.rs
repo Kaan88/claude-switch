@@ -210,7 +210,6 @@ struct Read {
     signal: Option<Signal>,
     wake: Option<u64>,
     reminder_answer: bool,
-    earlier_signal: Option<(u64, Signal)>,
     reminder_end: Option<u64>,
     reminder_history_unknown: bool,
 }
@@ -244,9 +243,11 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     let turn = boundary.map_or(0, |at| at.saturating_add(1)).max(goal.answers_from().unwrap_or(0));
     let range =
         |from, through| items.range(ItemId { offset: from, block: 0 }..=ItemId { offset: through, block: usize::MAX });
+    // What Claude said: a thinking block's text, shown as an answer line in Claude Code's
+    // "updates" display, is what it thought and never counts as said.
     let last_text = |from, through| {
         range(from, through).rev().find_map(|(id, item)| match &item.kind {
-            ItemKind::Assistant { markdown } if !markdown.trim().is_empty() => Some((*id, markdown)),
+            ItemKind::Assistant { markdown, thought: false } if !markdown.trim().is_empty() => Some((*id, markdown)),
             _ => None,
         })
     };
@@ -257,22 +258,28 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         .map(|(id, text)| (id.offset, text));
     // The turn's word is its final text only, up to the record that ended it (`through`): no
     // record after the text's own (an answer of thinking alone leaves no text item, or a
-    // thought), and no tool call or other answer after it. A status line written before a tool
-    // call is not the end of the turn.
+    // thought), and no tool call, thought or other answer after it. A status line written before
+    // a tool call is not the end of the turn.
     let final_text = |from: u64, through: u64| {
         let (id, text) = last_text(from, through)?;
         let after = range(id.offset, through)
             .any(|(at, item)| *at > id && matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Assistant { .. }));
         (id.offset >= through && !after).then_some(text)
     };
-    // Only a turn that started at or past the goal's floor speaks for it: a goal set, edited or
-    // resumed while a turn ran is not met (or blocked) by that turn's last words, which were about
-    // what was asked before (the turn's prompt may be an older reminder). After a handover the
-    // first turn already knows the status line.
-    let fresh = goal.answers_from().is_none_or(|from| boundary.is_some_and(|start| start >= from));
+    // Only the goal's own reminder's turn speaks for it: a turn whose starting prompt is the
+    // reminder for the goal's current text, recorded at or past where the goal was set, edited
+    // or resumed. A turn the user, a task notification, a peer or an older wording's reminder
+    // started never gives a status (its end lets the next reminder go): it answered something
+    // else. After a handover its first turn already knows the status line (`answers_from` is
+    // `None` until it ends).
+    let reminder_answer = nudge_prompt.is_some() && nudge_prompt == boundary;
+    let own_turn = match goal.answers_from() {
+        None => true,
+        Some(from) => reminder_answer && nudge_prompt.is_some_and(|at| at >= from),
+    };
     let signal = info
         .latest
-        .filter(|(latest, _)| fresh && *latest >= turn)
+        .filter(|(latest, _)| own_turn && *latest >= turn)
         .and(ended)
         .and_then(|end| final_text(turn, end))
         .and_then(|text| goal::signal(text));
@@ -285,7 +292,6 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         _ => false,
     };
     let wake = info.delivery.max(last.filter(|_| !switch_turn).map(|(at, _)| at));
-    let reminder_answer = nudge_prompt.is_some() && nudge_prompt == boundary;
     let over_before_delivery = nudge_prompt.zip(info.delivery).filter(|(at, next)| at < next);
     let mut reminder_history_unknown = false;
     let prior_end = over_before_delivery.and_then(|(at, next)| match info.turn_end_before(at, next) {
@@ -297,8 +303,6 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             remembered
         }
     });
-    let earlier_signal =
-        nudge_prompt.zip(prior_end).and_then(|(at, end)| Some((end, goal::signal(final_text(at + 1, end)?)?)));
     if over_before_delivery.is_some() && prior_end.is_none() {
         // The delivery's end cannot substitute for the end of an interrupted reminder.
         nudge_prompt = None;
@@ -313,7 +317,6 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         signal,
         wake,
         reminder_answer,
-        earlier_signal,
         reminder_end,
         reminder_history_unknown,
     }
@@ -440,7 +443,6 @@ impl AppState {
             facts.signal = read.signal;
             facts.wake = read.wake;
             facts.reminder_answer = read.reminder_answer;
-            facts.earlier_signal = read.earlier_signal;
             facts.reminder_end = read.reminder_end;
             facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);

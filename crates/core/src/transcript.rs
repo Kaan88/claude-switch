@@ -96,6 +96,10 @@ pub enum ItemKind {
     },
     Assistant {
         markdown: String,
+        /// A thinking block's text, shown as an answer line when Claude Code shows thinking as
+        /// updates. What Claude thought, not what it said: never read as the turn's answer (a
+        /// goal's status line).
+        thought: bool,
     },
     Tool {
         id: String,
@@ -794,7 +798,12 @@ impl View {
                     self.chat.boundary(offset, chat::TurnBoundary::AssistantEnd);
                 }
                 if let Some(markdown) = content.as_str().filter(|s| !s.is_empty()) {
-                    self.add(id(0), timestamp, ItemKind::Assistant { markdown: markdown.into() }, changes);
+                    self.add(
+                        id(0),
+                        timestamp,
+                        ItemKind::Assistant { thought: false, markdown: markdown.into() },
+                        changes,
+                    );
                 }
                 // With thinking shown as updates, Claude Code shows a thinking block's text as an answer
                 // line ("· summary"): it is what Claude says to the user, often the only answer to a
@@ -803,14 +812,19 @@ impl View {
                 for (i, block) in blocks(content).enumerate() {
                     if let Some(text) = notices::thought(block) {
                         let kind = if updates {
-                            ItemKind::Assistant { markdown: text }
+                            ItemKind::Assistant { thought: true, markdown: text }
                         } else {
                             ItemKind::Notice { kind: NoticeKind::Thought, text }
                         };
                         self.add(id(i), timestamp, kind, changes);
                     } else if block["type"] == "text" {
                         if let Some(text) = block["text"].as_str().filter(|s| !s.is_empty()) {
-                            self.add(id(i), timestamp, ItemKind::Assistant { markdown: text.into() }, changes);
+                            self.add(
+                                id(i),
+                                timestamp,
+                                ItemKind::Assistant { thought: false, markdown: text.into() },
+                                changes,
+                            );
                         }
                     } else if let Some((tool, name, input)) = tool_use(block) {
                         let item = ItemKind::Tool {

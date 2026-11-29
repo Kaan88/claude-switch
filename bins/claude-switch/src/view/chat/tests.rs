@@ -1029,7 +1029,7 @@ fn a_branch_is_cut_only_where_a_turn_ended_and_never_in_a_subagents_transcript()
     let at = |offset| ItemId { offset, block: 0 };
     let prompt =
         |text: &str, queued| ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued };
-    let answer = |text: &str| ItemKind::Assistant { markdown: text.into() };
+    let answer = |text: &str| ItemKind::Assistant { thought: false, markdown: text.into() };
     pane.model.items = [
         (at(10), prompt("first", false)),
         (at(20), answer("working on it")),

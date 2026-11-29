@@ -923,7 +923,7 @@ impl Rows<'_> {
                 }));
                 row
             }
-            ItemKind::Assistant { markdown } => {
+            ItemKind::Assistant { markdown, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Answer);
                 let (newest, branch) = (self.actions.newest == Some(id), self.actions.branch.contains(&id));
                 row.actions = (self.actions.on && self.actions.answers.contains(&id)).then_some(Actions {

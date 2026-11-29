@@ -579,7 +579,7 @@ fn refs(item: &Item) -> &[Picture] {
 
 fn named_paths(item: &Item) -> Vec<String> {
     match &item.kind {
-        ItemKind::Assistant { markdown } => super::preview::markdown_names(markdown),
+        ItemKind::Assistant { markdown, .. } => super::preview::markdown_names(markdown),
         ItemKind::Prompt { text, .. } | ItemKind::Notice { text, .. } => {
             links::detect(text).into_iter().map(|(_, name)| name).collect()
         }
@@ -831,7 +831,7 @@ mod tests {
             tool(None),
             tool(Some("scout".into())),
             tool(None),
-            ItemKind::Assistant { markdown: "Done".into() },
+            ItemKind::Assistant { thought: false, markdown: "Done".into() },
             tool(None),
         ]
         .into_iter()
@@ -953,7 +953,7 @@ mod tests {
                 .values()
                 .filter_map(|item| match &item.kind {
                     ItemKind::Prompt { text, .. } => Some(format!("> {text}")),
-                    ItemKind::Assistant { markdown } => Some(markdown.clone()),
+                    ItemKind::Assistant { markdown, .. } => Some(markdown.clone()),
                     _ => None,
                 })
                 .collect()

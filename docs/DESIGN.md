@@ -1101,8 +1101,11 @@ process attached, else the transcript's end). Resume from the MCP pause below sk
 task IDs the goal timed out on, so a task the user started while the goal was paused still holds
 it. Any other Resume skips nothing: a task the user's own turn started just before Resume still
 holds the reminder, and the submission gate still withdraws a reminder staged while it runs.
-Editing the goal (or setting another for the same session) keeps the larger MCP point and the
-skipped IDs, so a stuck task skipped once does not hold every new wording of the goal. A wake from WAITING moves where answers are read from, not this point. The
+Editing the goal (or setting another for the same session) keeps the skipped tasks, and the
+ones the goal had paused for if it was paused for MCP, so a stuck task does not hold every new
+wording of the goal for another ten minutes. The edited goal's MCP point is its own (where the
+process attached), never the old goal's. Tasks are matched by ID and start together, and a
+skipped task is forgotten once it is no longer open. A wake from WAITING moves where answers are read from, not this point. The
 offsets are the main session's file only: with a subagent's conversation open, a goal is set or
 resumed only when that file can be measured (the model then holds the agent's records). A
 handover in place carries the goal only once the tab has followed the new session, and following
@@ -1138,14 +1141,22 @@ for a missing turn end.
 
 - **A status line** as the very last non-empty line of the last text Claude wrote in the turn
   that ended (not what it wrote before more work: a status line in the middle of a turn that went
-  on says nothing). That text must be the turn's final record: a tool call, another answer or
-  any later record of the turn after it (a reply of thinking alone leaves no text, or only a
-  thought) means the turn has no status, so "All green. GOAL STATUS: MET", then a commit whose
-  hook fails, then a thinking-only end is not MET. And only a turn that started at or past where
-  the goal was set, edited or resumed speaks for it: a goal changed while a turn ran is not met
-  by that turn's last words, which answered what was asked before (its prompt may be an older
-  reminder). Such a turn's end gets one more reminder instead. After a handover the first turn
-  already knows the status line and counts. Four rounds of reading GOAL
+  on says nothing). Whose turn it is decides first, simply and strictly: outside a handover's
+  first turn, a status counts only from a turn whose own starting prompt is this goal's reminder
+  for its current text, recorded at or after the goal's start (where it was set, edited or
+  resumed). A turn the user, a task notification, a peer message, a reminder for an older
+  wording or anything else started never gives a status, whatever it ends with; its end only lets
+  the next reminder go. So an edit while a reminder is held, a new goal after a met one, or an
+  edit racing an old reminder's record cannot be met by words about what was asked before. The
+  core applies the same rule to what the window reads. And the status line must be that turn's
+  final record: a tool call, a thought, another answer or any later record of the turn after the
+  text means the turn has no status, so "All green. GOAL STATUS: MET", then a commit whose hook
+  fails, then a thinking-only end is not MET. A thinking block's text never counts as said: in
+  Claude Code's "updates" thinking display it is shown as an answer line, and the reader marks it
+  as a thought. Switch no longer reads a reminder's answer once a later turn has started (a
+  notification right after it): that turn's end gives no status and the next reminder asks
+  again. A missed status costs one reminder; a false MET is impossible by construction. The
+  handover's first turn already knows the status line and counts. Four rounds of reading GOAL
   MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
   lists, negations, conditionals), so the protocol itself is now strict and the reader small:
 
@@ -1175,8 +1186,9 @@ for a missing turn end.
   (which tells the new chat the protocol). Nothing overrules BLOCKED: only the user's Resume
   starts the reminders again. A wrong match costs one click.
 - **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
-  reminder, such as a task notification or message from another session. The new turn must end
-  before another reminder can go. A reminder answered with WAITING doesn't count toward the
+  reminder, such as a task notification or message from another session. WAITING is read from
+  the reminder's turn; the wake is any turn Switch did not start, and what that turn says is not
+  read. The new turn must end before another reminder can go. A reminder answered with WAITING doesn't count toward the
   streak, but it still counts toward the total cap. The user can still take over, pause, or edit
   the goal; a handover starts a new conversation.
 - **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,

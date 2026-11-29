@@ -52,7 +52,7 @@ fn texts(reader: &Reader) -> Vec<String> {
         .items()
         .map(|(_, item)| match &item.kind {
             ItemKind::Prompt { text, .. } => format!("> {text}"),
-            ItemKind::Assistant { markdown } => markdown.clone(),
+            ItemKind::Assistant { markdown, .. } => markdown.clone(),
             ItemKind::Tool { id, state, .. } => format!("{id} {state:?}"),
             ItemKind::Notice { text, .. } => format!("! {text}"),
         })
