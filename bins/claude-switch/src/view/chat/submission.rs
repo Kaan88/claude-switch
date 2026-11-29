@@ -860,7 +860,7 @@ impl AppState {
                             images: wait.images,
                             into_turn: wait.into_turn,
                         };
-                        let end = goal.then(|| super::goal::transcript_end(tab.pane.as_ref().unwrap()));
+                        let end = goal.then(|| super::goal::transcript_mark(tab.pane.as_ref().unwrap()));
                         let entered = submit_enter_kind(tab, input, false);
                         if let Some(paste) = wait.goal {
                             let chat = &mut tab.pane.as_mut().unwrap().chat;

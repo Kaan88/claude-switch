@@ -18,7 +18,8 @@
   has held the goal for ten minutes pauses it, each on its own clock, so other tasks starting
   and reporting do not keep a stuck one waiting; Resume from that pause skips the tasks it
   timed out on (a task started while it was paused, or still within its ten minutes, holds it
-  again), and editing the goal keeps them skipped. Resume of a goal read back after a restart waits only for tasks started since
+  again for the rest of its ten minutes), and editing the goal keeps them skipped and the
+  others' waits. Resume of a goal read back after a restart waits only for tasks started since
   Claude Code attached to the session. A status line counts only from a turn that a reminder
   Switch entered for the goal's current wording started, or from a handover's own first turn when
   the handover named the goal in that same wording, and only as that turn's final text: never
@@ -28,7 +29,10 @@
   started the next turn before Switch looked, from the reminder's own turn only. A handover's
   first-turn status still counts when Switch's `/rename` or a quick `/model` was recorded after
   it. A reminder Claude Code took as a queued message into another turn is sent once more
-  instead of pausing the goal. A still-running subagent also
+  instead of pausing the goal. A status is taken only once the CLI's screen has rested for two
+  seconds and nothing of the turn (such as a blocking Stop hook's feedback) followed it, so a
+  Stop hook that keeps Claude working can no longer leave a goal marked met. When the transcript
+  is read again from scratch, the goal starts counting there and sends its reminder again. A still-running subagent also
   pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
   minutes, then the reminder goes when the normal send gate allows it.
   The goal never interrupts a question, permission card, draft or handover, follows the session

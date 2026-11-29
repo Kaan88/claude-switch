@@ -1116,7 +1116,9 @@ replaces the model, so the old session's open tasks are gone by the new session'
 Each task has its own ten-minute wait, from when it first holds a reminder (matched by ID and
 start), so one stuck task times out on time while others start and report around it. When any
 task's wait is over Switch pauses with a note instead of prompting Claude to poll; Resume then
-skips the tasks whose wait was over, and a task still within its wait holds the goal again. Tasks started later still hold it. If a notification starts a turn, Switch waits
+skips the tasks whose wait was over, and a task still within its wait holds the goal again with
+the time it has already waited (an edit of the goal keeps those times as well), so Resume or an
+edit never gives a task a fresh ten minutes. Tasks started later still hold it. If a notification starts a turn, Switch waits
 for that turn to end before it sends.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
@@ -1134,6 +1136,13 @@ A failed paste write is withdrawn by exact text only. If a delivery interrupted 
 the input clears, the goal stays active and the unsent reminder does not count; the usual gate
 decides when it can try again. Other send failures or an input it could not safely clear pause
 the goal with a notice.
+
+The offsets the goal keeps (where it was set, edited or resumed, where the last reminder went)
+belong to one reading of the transcript, its generation. When the transcript is read again from
+scratch (a new generation, after the file was rewritten), they mean nothing: the goal then counts
+from the new end as if resumed there, the last reminder is treated as gone, so its turn gives no
+status and the reminder is sent again, and a WAITING goal wakes on anything recorded after that
+end.
 
 If there's no eligible turn end on record, before or after the first reminder, Switch shows a
 hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. It pauses
@@ -1153,14 +1162,22 @@ for a missing turn end.
   on says nothing). Whose turn it is decides first, simply and strictly: outside a handover's
   first turn, a status counts only from a turn whose own starting prompt is this goal's reminder
   for its current text, recorded at or after the goal's start (where it was set, edited or
-  resumed), and only once Switch itself entered such a reminder since then: the user typing the
-  reminder's words by hand starts no turn that speaks for the goal. A turn the user, a task notification, a peer message, a reminder for an older
+  resumed), and only once Switch itself entered such a reminder since then. Reminders are told
+  apart by their text alone, so a copy of the reminder's words typed by hand cannot be told from
+  Switch's own: before Switch has entered a reminder since the goal was set, edited or resumed,
+  such a copy gives no status, but once Switch has entered one, a hand-typed copy recorded after
+  it reads as that reminder. A turn the user, a task notification, a peer message, a reminder for an older
   wording or anything else started never gives a status, whatever it ends with; its end only lets
   the next reminder go. So an edit while a reminder is held, a new goal after a met one, or an
   edit racing an old reminder's record cannot be met by words about what was asked before. The
   core applies the same rule to what the window reads. And the status line must be that turn's
   final record: a tool call, a thought, another answer or any later record of the turn after the
-  text means the turn has no status, so "All green. GOAL STATUS: MET", then a commit whose hook
+  text (a Stop hook's feedback or its summary, a notice of any kind but a session recap or a
+  loaded memory file; a slash command typed at rest and its output do not count) means the turn
+  has no status. And it is taken only once the CLI's screen has rested, with no turn, card,
+  output or keys, for two seconds, from the records read at that moment: a blocking Stop hook may
+  run for a while after the turn's last record before it writes anything, and until the screen
+  settles the goal shows "waiting for the turn to settle" and sends nothing. So "All green. GOAL STATUS: MET", then a commit whose hook
   fails, then a thinking-only end is not MET. A thinking block's text never counts as said: in
   Claude Code's "updates" thinking display it is shown as an answer line, and the reader marks it
   as a thought. A later turn's end never gives a status, but the reminder's own answer still
@@ -1172,7 +1189,8 @@ for a missing turn end.
   entered a reminder at or before it since the goal was set, edited or resumed; no other prompt
   sits inside that turn; and nothing follows its end before the delivery (a Stop hook continuing
   the turn, a tool call, an Esc or another answer means no status). The final-text rules apply
-  unchanged. A missed status still costs one reminder. What is guaranteed: a status is taken only from a
+  unchanged. This path needs no rest of the screen: a delivery that started a turn of its own
+  shows the reminder's turn, hooks included, was over. A missed status still costs one reminder. What is guaranteed: a status is taken only from a
   turn that a reminder Switch entered for the goal's current text started, or from the
   handover's own first turn when the handover named the goal in its current text; and only from
   that turn's final, non-thought text, read by the strict line rule below.

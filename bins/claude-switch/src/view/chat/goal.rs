@@ -84,6 +84,11 @@ pub(super) fn transcript_end(pane: &crate::view::Pane) -> u64 {
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)))
 }
 
+/// [`transcript_end`] and the transcript generation its offset belongs to.
+pub(super) fn transcript_mark(pane: &crate::view::Pane) -> (u64, u64) {
+    (transcript_end(pane), pane.model.chat.generation)
+}
+
 /// As [`transcript_end`], for setting or resuming a goal: the main session's file only. With a
 /// subagent's conversation open the model holds that agent's records, whose offsets are another
 /// file's: `None` then unless the session's own file can be measured.
@@ -198,6 +203,18 @@ fn rests(tab: &Tab, now: Instant) -> bool {
             || pane.model.chat.pending.is_none() && chat.screen_resting(&tab.term, now))
         && !chat.locked()
         && !chat.command_in_flight()
+}
+
+/// How long the CLI's screen must rest before a status is taken from a turn that just ended: a
+/// Stop hook may run after the turn's last record before it writes anything.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// The CLI's input has rested, with no output or keys, for [`SETTLE`].
+fn settled(tab: &Tab, now: Instant) -> bool {
+    let Some(pane) = tab.pane.as_ref() else { return false };
+    let chat = &pane.chat;
+    let quiet = |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE);
+    chat.demo || rests(tab, now) && quiet(chat.last_output) && quiet(chat.last_input)
 }
 
 /// What the transcript says: the user's own newest prompt and the newest recorded reminder from
@@ -322,10 +339,18 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     let own_turn = goal.answers_from().is_some_and(|from| reminder_answer && nudge_prompt.is_some_and(|at| at >= from));
     let signal = match handover_end {
         Some((first, end)) => ended.and_then(|_| final_text(first.saturating_add(1), end)),
+        // Nothing of the turn may follow its end: a Stop hook's feedback or summary, a tool, an
+        // answer or an Esc after the status line mean the turn went on (or may yet), so no status.
         None => info
             .latest
             .filter(|(latest, _)| own_turn && *latest >= turn)
             .and(ended)
+            .filter(|end| {
+                items.range(ItemId { offset: end.saturating_add(1), block: 0 }..).all(|(_, item)| {
+                    local_command(&item.kind)
+                        || matches!(item.kind, ItemKind::Notice { kind: NoticeKind::Recap | NoticeKind::Memory, .. })
+                })
+            })
             .and_then(|end| final_text(turn, end)),
     }
     .and_then(|text| goal::signal(text));
@@ -482,14 +507,14 @@ impl AppState {
             return Step::Wait;
         };
         // A reminder is on the CLI's input and the gate waits to see it there before Enter.
-        if let Some(end) = tab.goal_sending {
+        if let Some((end, generation)) = tab.goal_sending {
             let chat = &mut pane.chat;
             if chat.goal_echo_pending() || chat.goal_retry_pending() {
                 return Step::Wait;
             }
             tab.goal_sending = None;
             match chat.take_goal_outcome() {
-                Some(GoalOutcome::Entered) => goal.sent(end),
+                Some(GoalOutcome::Entered) => goal.sent(end, generation),
                 // A delivery won the input. The unsent reminder does not count, and the normal
                 // turn and gate checks decide when to stage it again.
                 Some(GoalOutcome::Recovered) => {}
@@ -514,6 +539,8 @@ impl AppState {
         if !agent_view && !carrying && tab.term.ended.is_none() {
             facts.loaded = pane.model.error.is_none() && (pane.model.loaded || pane.chat.awaiting_transcript);
             facts.generation = pane.model.chat.generation;
+            facts.transcript_end = transcript_end(pane);
+            facts.settled = settled(tab, now);
             let read = read(pane, goal);
             facts.user_prompt = read.user_prompt;
             facts.nudge_prompt = read.nudge_prompt;
@@ -592,7 +619,7 @@ impl AppState {
             return false;
         }
         let pane = tab.pane.as_mut().unwrap();
-        let end = transcript_end(pane);
+        let (end, generation) = transcript_mark(pane);
         let before = (pane.chat.error, pane.chat.retry);
         pane.chat.editor.set(text);
         // Enter only once the input line shows the reminder: a permission prompt or a menu drawn
@@ -603,11 +630,11 @@ impl AppState {
         chat.echo_first = false;
         if chat.demo && chat.error.is_none() && chat.editor.text.is_empty() {
             // The demo has no CLI to show it.
-            tab.goal.as_mut().unwrap().sent(end);
+            tab.goal.as_mut().unwrap().sent(end, generation);
             return true;
         }
         if chat.goal_echo_pending() {
-            tab.goal_sending = Some(end);
+            tab.goal_sending = Some((end, generation));
             return true;
         }
         if chat.queue.is_some() {
@@ -657,7 +684,10 @@ impl AppState {
         let Some(session) = goal_session(tab) else { return };
         let Some(pane) = &tab.pane else { return };
         let Some(end) = main_end(pane) else { return self.toast(NOT_READ.into(), now) };
-        let Some(goal) = Goal::new(text, &session, end, mcp_point(pane, end)) else { return };
+        let Some(mut goal) = Goal::new(text, &session, end, mcp_point(pane, end)) else { return };
+        if pane.model.agent.is_none() {
+            goal.measured_in(pane.model.chat.generation);
+        }
         // An edit keeps what the goal before it no longer waited for.
         let goal = match &tab.goal {
             Some(old) => goal.replacing(old),
@@ -695,6 +725,9 @@ impl AppState {
         let met = goal.status == Status::Met;
         let Some(end) = main_end(pane) else { return self.toast(NOT_READ.into(), Instant::now()) };
         goal.resume(end, pane.attached_at());
+        if pane.model.agent.is_none() {
+            goal.measured_in(pane.model.chat.generation);
+        }
         let (session, text) = (goal.session.clone(), goal.text.clone());
         if met {
             self.goal_persist(&session, Some(&text));

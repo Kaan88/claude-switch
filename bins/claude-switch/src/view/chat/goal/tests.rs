@@ -1004,7 +1004,9 @@ fn a_held_goal_remembers_its_completed_reminder_after_the_turn_history_rolls_ove
         }
         tick(&mut f, goal::RECORD_WAIT * 2);
         assert!(f.writes().is_empty());
-        if saw_reply && !changed_generation {
+        if saw_reply {
+            // A rewritten transcript (a new generation) drops the reminder's offsets: it is
+            // treated as gone and sent again once the draft is out of the way.
             assert_eq!(goal(&mut f).hold, Some(WAIT_DRAFT));
             f.chat().editor.set(String::new());
             reminded(&mut f);
@@ -1541,16 +1543,18 @@ fn a_status_before_a_delivery_counts_only_from_the_current_reminders_own_final_t
     transcript(&mut f, "goal-earlier-hook", &rows);
     tick(&mut f, SECOND);
     unmoved(&mut f, "a Stop hook went on after the status");
-    // A reminder for an older wording (recorded late, after an edit) whose turn said MET.
+    // The goal was set again in the same wording after the reminder's turn (an edit that kept
+    // the text): the reminder, its MET and the delivery are recorded before the edit, so the
+    // reminder matches the current text but was entered before the goal's start.
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
-    let (now, id) = (f.now, f.tab().id);
-    f.app.set_goal(now, id, "Fix test A, then B");
     let reminder = rows::user(&goal::nudge(GOAL));
     transcript(&mut f, "goal-earlier-old", &[reminder, rows::text("GOAL STATUS: MET"), rows::peer()]);
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, GOAL);
     tick(&mut f, SECOND);
-    unmoved(&mut f, "the reminder before the edit");
+    unmoved(&mut f, "a reminder entered before the edit");
     // The user typed the reminder's words before Switch sent one; its turn said MET.
     let mut f = live();
     f.chat().editor.set("my draft".into());
@@ -1640,4 +1644,99 @@ fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of
     assert!(goal(&mut f).active(), "not paused as lost, and not met");
     reminded(&mut f);
     assert_eq!(goal(&mut f).nudges, 2);
+    // Absorbed again by the next delivery's turn, before a reminder's own turn was seen: now it
+    // pauses as lost, and nothing is typed a third time.
+    f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(300);
+    let queued = ItemKind::Prompt { text: goal::nudge(GOAL), pictures: Vec::new(), synthetic: false, queued: true };
+    record(&mut f, 320, queued);
+    answer(&mut f, 400, "Second task done.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::RECORD_WAIT);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
+    assert!(!f.writes().iter().any(|w| w.starts_with(b"[200~")), "not typed a third time");
+}
+
+#[test]
+fn a_status_is_taken_only_once_the_turn_has_settled_with_nothing_after_its_end() {
+    use serde_json::json;
+    let summary = json!({"type":"system","subtype":"stop_hook_summary","hookErrors":[],
+        "preventedContinuation":true,"stopReason":"Run the tests first."});
+    // A blocking Stop hook's feedback, or its summary, after the MET: the turn goes on.
+    for (name, after) in [("goal-hook-feedback", rows::stop_hook()), ("goal-hook-summary", summary)] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let rows = [
+            rows::user(&goal::nudge(GOAL)),
+            rows::text(
+                "All green.
+
+GOAL STATUS: MET",
+            ),
+            after,
+        ];
+        transcript(&mut f, name, &rows);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        tick(&mut f, SECOND * 2);
+        assert!(goal(&mut f).active(), "{name}");
+        assert_eq!(f.writes(), paste(), "{name}: no status, the next reminder is typed");
+        assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "{name}");
+    }
+    // The hook runs and has written nothing yet: the screen is busy, so nothing is taken; it is
+    // taken only once the screen has rested for the settle time, from the records read then.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [
+        rows::user(&goal::nudge(GOAL)),
+        rows::text(
+            "All green.
+
+GOAL STATUS: MET",
+        ),
+    ];
+    transcript(&mut f, "goal-hook-running", &rows);
+    f.show(WORKING_TOOL);
+    for _ in 0..5 {
+        tick(&mut f, SECOND);
+    }
+    assert!(goal(&mut f).active() && f.writes().is_empty(), "busy: no status and no reminder");
+    assert_eq!(goal(&mut f).hold, Some("waiting for the turn to settle"));
+    f.show(PLAIN_IDLE);
+    tick(&mut f, SECOND / 2);
+    assert!(goal(&mut f).active(), "at rest, not yet settled");
+    tick(&mut f, SECOND * 2);
+    assert_eq!(goal(&mut f).status, Status::Met);
+    // While it settles, the hook writes its feedback: read again then, no status.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let met = [
+        rows::user(&goal::nudge(GOAL)),
+        rows::text(
+            "All green.
+
+GOAL STATUS: MET",
+        ),
+    ];
+    transcript(&mut f, "goal-hook-late", &met);
+    f.show(WORKING_TOOL);
+    tick(&mut f, SECOND);
+    let mut rows = met.to_vec();
+    rows.push(rows::stop_hook());
+    transcript(&mut f, "goal-hook-late", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND * 3);
+    assert!(goal(&mut f).active());
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    // A plain MET at rest is taken.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    transcript(&mut f, "goal-plain-met", &[rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET")]);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
 }
