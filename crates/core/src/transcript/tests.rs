@@ -1134,6 +1134,38 @@ fn claude_codes_record_of_an_esc_is_a_notice_and_no_prompt_of_the_users() {
 }
 
 #[test]
+fn a_turn_closes_with_end_turn_an_interrupt_or_an_api_error_but_not_a_compaction() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let user_text =
+        |text: &str| record(json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]}}));
+    let api_error = record(json!({"type":"assistant","isApiErrorMessage":true,
+        "message":{"role":"assistant","content":[{"type":"text","text":"Claude usage limit reached"}]}}));
+    let summary = record(json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}}));
+    let end_turn = record(json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+        "content":[{"type":"text","text":"done"}]}}));
+    fs::write(&path, prompt("first")).unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    assert!(!reader.chat().turn_closed(), "the first turn runs");
+    let mut step = |line: &str, closed: bool, why: &str| {
+        append(&path, line);
+        reader.poll().unwrap();
+        assert_eq!(reader.chat().turn_closed(), closed, "{why}");
+    };
+    step(&api_error, true, "a usage limit ends the turn");
+    step(&prompt("again"), false, "a new turn");
+    step(&user_text("[Request interrupted by user]"), true, "Esc ends the turn");
+    step(&prompt("third"), false, "a new turn");
+    step(&summary, false, "a compaction is no end of the turn");
+    step(&end_turn, true, "end_turn");
+    step(&prompt("fourth"), false, "a new turn");
+    // Esc with a message typed meanwhile starts that message's turn.
+    let esc_and_text = record(json!({"type":"user","message":{"role":"user","content":[
+        {"type":"text","text":"[Request interrupted by user]"},{"type":"text","text":"and now this"}]}}));
+    step(&esc_and_text, false, "the typed message runs");
+}
+
+#[test]
 fn a_long_paste_is_shown_as_its_text_without_claude_codes_tags() {
     let folder = Folder::new();
     let path = folder.session();

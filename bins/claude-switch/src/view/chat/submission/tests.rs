@@ -1,5 +1,59 @@
 use super::report::{Choice, reported_effort, reported_model};
 use super::*;
+
+#[test]
+fn rename_echo_reads_claude_codes_own_wrapping_of_the_recorded_long_line() {
+    use crate::view::chat::question::screens::recorded::{PLAIN_LONG, recorded};
+    let long = "The quick brown fox jumps over the lazy dog while the river keeps moving past the old stone \
+        bridge and the children watch the little boats drift slowly toward the sea where gulls circle above \
+        the harbour walls and fishermen mend their nets in the warm afternoon light.";
+    let screen = recorded(PLAIN_LONG);
+    // No terminal wrap mark on the first row, `>` without Unicode, two-space indents.
+    let first = screen.cursor().row - 2;
+    assert!(prompt(&screen).is_none() && !screen.line(first).unwrap().wrapped());
+    assert!(screen::rename_echo(&screen, long));
+    // Exactly one space where a row breaks, none dropped elsewhere, nothing more or less.
+    for other in [
+        long.replace("stone bridge", "stonebridge"),
+        long.replace("stone bridge", "stone  bridge"),
+        long.replace("the lazy", "the  lazy"),
+        long[..40].to_owned(),
+        format!("{long} more"),
+        long.replace("circle above", "circle Above"),
+    ] {
+        assert!(!screen::rename_echo(&screen, &other), "{other}");
+    }
+}
+
+#[test]
+fn a_long_rename_reads_back_on_an_80_column_terminal_and_a_terminal_soft_wrap_does_not() {
+    let line = format!("/rename {}", "Continue the handover of the tile cache and the flaky test fixes after review");
+    assert!(line.len() > 80);
+    let mut screen = mdshared_term::Screen::new(80, 12, 0);
+    screen.feed(&screen::claude_wrapped_input(80, &line));
+    assert!(prompt(&screen).is_none(), "not one row");
+    assert!(screen::rename_echo(&screen, &line));
+    assert!(!screen::rename_echo(&screen, &line.replace("cache and", "cacheand")));
+    // The terminal's own wrap, which Claude Code never draws: no indent, so not the line.
+    let rule = "─".repeat(18);
+    let mut raw = mdshared_term::Screen::new(18, 6, 0);
+    raw.feed(format!("{rule}\r\n❯ /rename Project Notes\r\n{rule}\x1b[3;7H").as_bytes());
+    assert!(!screen::rename_echo(&raw, "/rename Project Notes"));
+}
+
+#[test]
+fn only_lines_without_ambiguous_spaces_read_across_rows() {
+    assert!(screen::rename_rows_readable("/rename Project Notes"));
+    for line in ["/rename Project  Notes", "/rename Notes ", " /rename Notes", "/rename Pro\u{a0}ject", "/rename a\tb"]
+    {
+        assert!(!screen::rename_rows_readable(line), "{line:?}");
+    }
+    let line = format!("/rename {}", ["word"; 30].join("  "));
+    let mut screen = mdshared_term::Screen::new(80, 12, 0);
+    screen.feed(&screen::claude_wrapped_input(80, &line));
+    assert!(!screen::rename_echo(&screen, &line), "a run of spaces at a break is ambiguous");
+}
+
 use crate::view::chat::QUIET;
 use mdshared_term::Screen;
 
@@ -225,4 +279,21 @@ fn several_lines_show_as_typed_or_as_the_paste_marker() {
     let mut other = Screen::new(60, 10, 0);
     other.feed("❯ [Pasted text #x +4 lines]".as_bytes());
     assert!(!screen::shows_lines(&other, "a\nb"));
+}
+
+#[test]
+fn a_draft_of_several_lines_does_not_read_as_a_wrapped_rename() {
+    // `/rename Foo⏎bar`: Claude Code indents the second line as it does a wrapped row, but the
+    // first row breaks where `bar` would have fitted after it.
+    let rule = "─".repeat(80);
+    let mut screen = mdshared_term::Screen::new(80, 8, 0);
+    screen.feed(format!("{rule}\r\n❯\u{a0}/rename Foo\r\n  bar\r\n{rule}\x1b[3;6H").as_bytes());
+    assert!(screen::shows_some_input(&screen));
+    assert!(!screen::rename_echo(&screen, "/rename Foo bar"));
+    assert!(screen::line_rows(&screen).is_none());
+    // The same words where the first row is full do read as the wrapped line.
+    let name = format!("{} Foo", "x".repeat(80 - 2 - "/rename ".len() - 4 - 1));
+    let mut full = mdshared_term::Screen::new(80, 8, 0);
+    full.feed(&screen::claude_wrapped_input(80, &format!("/rename {name} bar")));
+    assert!(screen::rename_echo(&full, &format!("/rename {name} bar")));
 }

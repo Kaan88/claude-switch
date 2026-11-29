@@ -43,6 +43,31 @@
   a field filter still applies.
 - Search finds "İstanbul" when you type "istanbul" or "ISTANBUL", in the list and in
   conversations.
+- In-place handovers wait for the first turn to close before typing `/rename`: a completed turn,
+  Esc, or an API error such as a usage limit, or else 30 seconds of an idle input. Switch enters a
+  late exact echo, or takes back only its own line and retries, even with background agents
+  visible. A name too long for one input row is read as Claude Code wraps it, and what is left
+  of it after a take-back that clears one row is taken back too. A rename left on the input is
+  said in Chat with what to do, until the input no longer shows it, also when a key in the
+  terminal ends the take-back. A name that could not be read back (combining marks, emoji
+  variants, skin tones or flags; across rows, repeated or unusual spaces or a part without spaces
+  wider than a row) is not typed.
+- Chat reads **Recently blocked** even with the CLI input box and agent list below it (or a
+  notification between), with its top scrolled off or on a narrow terminal; an answer that quotes
+  the dialog's footer under an earlier prompt or in Claude's reply no longer blocks Chat. A
+  footer-like line Chat cannot place holds sends with a notice of its own. Stop and Chat's Escape
+  shortcut cannot apply approval marks, and refuse with a reason while a footer offering to apply
+  them is on screen, even wrapped or quoted; use the explicitly labelled button. Question and
+  permission cards press no key while such a footer is where the list's would be. On a narrow
+  terminal the list is recognised wherever Claude Code wraps its footer, mid-hint included, and
+  also while a call cannot be marked there (a footer without "r to retry" and "Enter to
+  approve"). The goal proposal's card keeps its choices. The list is also held in the states
+  Claude Code draws differently: with the keys on its tab row (after Up from the first call, when
+  the footer shows other hints and the selected tab is drawn on a colour), for the moment after
+  one Ctrl+C ("Press Ctrl-C again to close"), on another tab of the dialog while marks wait there
+  for Esc, with more calls than fit, with a long command, and with a footer in words Chat does not
+  know. Stop and Escape also refuse while the line "Esc will approve …" is on screen. Blocked
+  calls are never offered as plain choices.
 
 ## 0.1.8 (2026-11-29)
 

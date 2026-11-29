@@ -29,6 +29,9 @@ pub struct ChatInfo {
     /// The session Claude Code says this conversation goes on in (a `continued-in` record after the
     /// newest message: `/fork` moves the terminal to a new session that way).
     pub continued_in: Option<String>,
+    /// The newest record that closed a turn without `end_turn`: Claude Code's interrupt notice
+    /// (Esc) or an API error (a usage limit, an overloaded server). See [`turn_closed`](Self::turn_closed).
+    pub closed_at: Option<u64>,
     usage_at: Option<u64>,
     compacted_at: Option<u64>,
     /// A slash command typed while the CLI was at rest: its record's offset, until its output.
@@ -38,6 +41,17 @@ pub struct ChatInfo {
 impl ChatInfo {
     pub fn usage_offset(&self) -> Option<u64> {
         self.usage_at
+    }
+
+    /// The newest record ends a turn: `end_turn`, or an interrupt or API error notice that
+    /// nothing came after. Compaction and an answer block without a stop reason do not.
+    pub fn turn_closed(&self) -> bool {
+        self.latest.is_some_and(|(at, phase)| phase == Phase::EndTurn || self.closed_at == Some(at))
+    }
+
+    /// A record that ends the turn with Claude Code's notice rather than `end_turn`.
+    pub(super) fn close(&mut self, at: u64) {
+        self.closed_at = Some(self.closed_at.map_or(at, |old| old.max(at)));
     }
 
     pub(super) fn observe(&mut self, at: u64, phase: Phase) {

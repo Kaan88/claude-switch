@@ -269,6 +269,7 @@ impl Reader {
             });
         }
         info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
+        info.closed_at = info.closed_at.filter(|&at| !self.view.active.hides(at));
         info.pending =
             self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
                 |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
@@ -657,6 +658,10 @@ impl View {
         if flag(&value, "isCompactSummary") || flag(&value, "isApiErrorMessage") {
             self.chat.observe(offset, ChatPhase::Unknown);
             let kind = if flag(&value, "isCompactSummary") { NoticeKind::Compaction } else { NoticeKind::ApiError };
+            if kind == NoticeKind::ApiError {
+                // The turn is over: Claude Code waits at its input with the error shown.
+                self.chat.close(offset);
+            }
             let text = [content, &value["content"], &value["message"], &value["error"], &value["error"]["message"]]
                 .into_iter()
                 .map(message_text)
@@ -729,6 +734,8 @@ impl View {
                     self.add(id(0), timestamp, ItemKind::Notice { kind: NoticeKind::Interrupted, text }, changes);
                     if texts.is_empty() && pictures.is_empty() {
                         self.chat.observe(offset, ChatPhase::Active);
+                        // Nothing typed with the Esc: the turn is over (a new prompt moves `latest`).
+                        self.chat.close(offset);
                     }
                 }
                 if !texts.is_empty() || !pictures.is_empty() {

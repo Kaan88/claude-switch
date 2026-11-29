@@ -444,12 +444,13 @@ mod tests {
         r.tab().apply_live_identity(Some(NEW));
         assert_eq!(r.tab().session.as_deref(), Some(NEW));
         r.chat().last_output = Some(now - super::super::QUIET);
-        // Not before Chat has read the new session's own first prompt: until then its first
-        // turn reads as an idle input to the gate.
+        // Not before Chat has read a completion: even after the first prompt is recorded the
+        // CLI may still look idle before it draws the working line.
         assert!(!r.st.send_cli_rename(now));
         assert!(r.chat().writes.is_empty());
         let model = &mut r.tab().pane.as_mut().unwrap().model;
         (model.loaded, model.chat.prompt) = (true, Some(1));
+        model.chat.latest = Some((2, super::super::ChatPhase::EndTurn));
         let sent = r.st.send_cli_rename(now);
         let error = r.chat().error;
         assert!(sent, "{error:?}");

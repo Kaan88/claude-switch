@@ -68,6 +68,9 @@ pub enum Reason {
     Approval,
     /// A CLI menu or dialog the card in the conversation shows.
     Menu,
+    /// A line like the blocked-calls list's footer is just above the input, and nothing tells
+    /// whether it is the list's or quoted (`question::screens::BlockedSeen::Undecided`).
+    BlockedFooter,
 }
 
 impl Reason {
@@ -83,6 +86,19 @@ impl Reason {
             Self::QuestionTerminal => "Answer Claude's question in the terminal.",
             Self::Approval => "Answer Claude's request above.",
             Self::Menu => "Choose in Claude Code's menu above, or open the terminal.",
+            Self::BlockedFooter => {
+                "A line like the blocked-calls list's footer is just above Claude Code's input, perhaps \
+                 quoted in a reply, and Chat cannot tell which. If no list is open, send this message from \
+                 the terminal; Chat sends again once Claude's answer has pushed that line up."
+            }
+        }
+    }
+
+    /// Why keys are held for what the screen shows of the blocked-calls list.
+    fn blocked(seen: question::screens::BlockedSeen) -> Self {
+        match seen {
+            question::screens::BlockedSeen::Dialog => Self::Menu,
+            question::screens::BlockedSeen::Undecided => Self::BlockedFooter,
         }
     }
 }
@@ -297,6 +313,9 @@ pub struct Chat {
     /// When the terminal last got input from the user or from Chat.
     last_input: Option<Instant>,
     last_terminal_input: Option<Instant>,
+    /// The `/rename` line a composer notice says is left on Claude Code's input (`rename`): the
+    /// notice goes once the input at rest no longer shows it.
+    rename_left: Option<String>,
     /// When this tab last saved a screen report (`screen_report`).
     last_report: Option<Instant>,
     /// A message or command Chat submitted: the output it was written after, and when.
@@ -571,6 +590,11 @@ impl Chat {
         }
         if term.ended.is_some() || !self.demo && !self.scripted() && !term.running() {
             return (Gate::Ended, Some(Reason::Ended));
+        }
+        // This menu owns Enter and Esc even with a normal-looking input box underneath, or
+        // while the transcript reports a running turn. Stop must not act on that turn here.
+        if let Some(seen) = question::screens::blocked_seen(&term.screen) {
+            return (Gate::Check, Some(Reason::blocked(seen)));
         }
         // A question card answers its own menu, whatever its words.
         let question_card =

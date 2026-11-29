@@ -46,6 +46,14 @@ const NOT_SHOWN_TOOL: &str =
     "The terminal is not showing this request for this tool call, so nothing was sent. Answer it in the terminal.";
 const NOT_MOVED: &str = "The terminal did not move to that choice, so nothing was chosen. Check the terminal.";
 const CHANGED: &str = "The prompt changed in the terminal. Check the terminal.";
+/// A card's Esc refused because a row reads like the blocked list's footer offering Esc to apply
+/// its marks: the list may be open behind the card, or Claude's answer may quote that footer.
+const ESC_MARKS: &str = "Chat did not press Esc: a line offering \"Esc to approve\" (or retry) blocked calls \
+    is on screen, from Claude Code's list of blocked calls or quoted in the conversation. Press Esc in the \
+    terminal if that is what you mean.";
+/// A generic card's key refused because a row reads like the blocked list's footer.
+const FOOTER_KEYS: &str = "Chat did not press the key: a line like the blocked-calls list's footer is on \
+    screen, perhaps quoted in a reply, and a key there could mark a call. Use the terminal.";
 const NOT_TYPED: &str = "The text did not appear in the terminal's prompt; Enter was not pressed. Check the terminal.";
 const NO_COMMENT: &str = "The terminal did not open its comment field; nothing was typed. Check the terminal.";
 const NOT_CLOSED: &str = "The answer was sent, but the prompt is still open. Check the terminal.";
@@ -284,6 +292,8 @@ pub enum Hit {
     Close,
     /// Esc: leave the menu, or decline the question or prompt.
     Escape,
+    /// Click the explicitly labelled button that applies the marks in Recently blocked.
+    ApplyBlocked,
     /// A form's previous and next question in the card (nothing is sent).
     Back,
     Next,
@@ -487,6 +497,8 @@ pub(super) struct Card {
     /// Claude Code's list of the calls auto mode blocked (/permissions), read from the screen.
     blocked: Option<blocked::Shown>,
     blocked_view: blocked::View,
+    /// The dialog has the keys, even if not fully readable or shown in Chat.
+    blocked_live: bool,
     /// The current turn's denied permissions, from the transcript, and how the card shows them.
     denials: Vec<denials::Denied>,
     denials_watch: denials::Watch,
@@ -1089,6 +1101,24 @@ fn answer_text(field: &TextField) -> Result<String, &'static str> {
 }
 
 fn write(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
+    if screens::blocked_dialog(&tab.term.screen) {
+        return Err(CHANGED);
+    }
+    if bytes == ESC && screens::esc_may_apply_marks(&tab.term.screen) {
+        return Err(ESC_MARKS);
+    }
+    // Enter or a choice on the list would mark a call: only its own card sends keys there.
+    if screens::blocked_footer_shown(&tab.term.screen) {
+        return Err(FOOTER_KEYS);
+    }
+    write_key(tab, bytes)
+}
+
+fn write_for(tab: &mut Tab, subject: &Subject, bytes: &[u8]) -> Result<(), &'static str> {
+    if matches!(subject, Subject::Blocked { .. }) { write_key(tab, bytes) } else { write(tab, bytes) }
+}
+
+fn write_key(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
     let chat = &mut tab.pane.as_mut().expect("Chat pane").chat;
     #[cfg(test)]
     chat.writes.push(bytes.to_vec());
@@ -1179,6 +1209,11 @@ impl Chat {
         self.question.error = Some(error);
         self.question.failed = true;
         self.question.answerable = None;
+        if self.question.blocked_live {
+            // Unlike a permission prompt, this dialog can apply approvals on Esc. A stale
+            // card action failing here must not hand the keyboard to the CLI on its own.
+            return;
+        }
         if self.drawer == Drawer::Closed {
             self.drawer = Drawer::Manual;
         }
@@ -1236,6 +1271,7 @@ impl Chat {
 
     /// Follows the transcript's pending call and the screen's prompt; true when the card changed.
     pub(super) fn sync_question(&mut self, model: &Model, cwd: &Path, screen: &Screen) -> bool {
+        let blocked_dialog = screens::blocked_dialog(screen);
         let pending = pending(model);
         let item = pending.as_ref().map(|p| p.item);
         let mut changed = false;
@@ -1295,8 +1331,9 @@ impl Chat {
             }
             changed = true;
         }
+        changed |= std::mem::replace(&mut self.question.blocked_live, blocked_dialog) != blocked_dialog;
         let shown = match pending.as_ref().map(|p| p.kind) {
-            Some(Kind::Tool(kind)) if !self.menus_off => {
+            Some(Kind::Tool(kind)) if !self.menus_off && !blocked_dialog => {
                 tool_prompt(kind, pending.as_ref().is_some_and(|p| p.alone), cwd, screen)
             }
             _ => None,
@@ -1306,7 +1343,7 @@ impl Chat {
         // menu is no such prompt.
         let covered = shown.as_ref().is_some_and(|s| s.matched)
             || matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Tool(kind)) if is_plan(kind) && shown.is_some());
-        let prompt = (!self.menus_off && !covered).then(|| prompt::shown(screen)).flatten();
+        let prompt = (!self.menus_off && !covered && !blocked_dialog).then(|| prompt::shown(screen)).flatten();
         let shown = if prompt.is_some() { None } else { shown };
         if self.question.prompt != prompt {
             self.question.prompt_view = prompt::View::default();
@@ -1345,12 +1382,15 @@ impl Chat {
             && !rewind_holds
             && !matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_)));
         // Claude Code's list of blocked calls has a card of its own: its rows are no plain choices.
-        let blocked = (free && self.question.prompt.is_none()).then(|| blocked::shown(screen)).flatten();
+        let blocked = (!self.menus_off && blocked_dialog).then(|| blocked::shown(screen)).flatten();
         if self.question.blocked != blocked {
+            self.question.blocked_view = blocked::View::default();
             self.question.blocked = blocked;
             changed = true;
         }
-        let menu = (free && self.question.blocked.is_none()).then(|| menu_shown(screen)).flatten();
+        let menu = ((free || !self.menus_off && blocked_dialog) && self.question.blocked.is_none())
+            .then(|| menu_shown(screen))
+            .flatten();
         changed |= self.question.menu != menu;
         let covered =
             shown.is_some() || menu.is_some() || self.question.prompt.is_some() || self.question.blocked.is_some();
@@ -1456,6 +1496,7 @@ pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
             | Hit::ChatAbout
             | Hit::Deny
             | Hit::Escape
+            | Hit::ApplyBlocked
             | Hit::Submit
             | Hit::ScreenSubmit
             | Hit::ScreenCancel
@@ -1796,8 +1837,11 @@ fn start(tab: &mut Tab, now: Instant, mut step: Step, from: usize) -> bool {
     if from == target && step.then == Then::Rest {
         return true;
     }
-    let result =
-        if from == target { arrived(tab, &mut step, now) } else { write(tab, &moves(from, target, &tab.term.screen)) };
+    let result = if from == target {
+        arrived(tab, &mut step, now)
+    } else {
+        write_for(tab, &step.subject, &moves(from, target, &tab.term.screen))
+    };
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
         Ok(()) => chat.question.step = Some(step),
@@ -1818,7 +1862,7 @@ fn escape(tab: &mut Tab, now: Instant, item: Option<ItemId>, subject: Subject) -
     }
     let epoch = tab.pane.as_ref().unwrap().chat.output_epoch;
     let step = Step { item, subject, target: 0, then: Then::Choose, stage: Stage::Sent, due: now + RESULT, epoch };
-    match write(tab, ESC) {
+    match write_for(tab, &step.subject, ESC) {
         Ok(()) => {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.question.error = None;
@@ -1905,12 +1949,12 @@ fn arrived(tab: &mut Tab, step: &mut Step, now: Instant) -> Result<(), &'static 
             step.due = now + STEP;
         }
         Then::Choose | Then::Chat(_) => {
-            write(tab, b"\r")?;
+            write_for(tab, &step.subject, b"\r")?;
             step.stage = Stage::Sent;
             step.due = now + RESULT;
         }
         Then::Press(key) => {
-            write(tab, key)?;
+            write_for(tab, &step.subject, key)?;
             step.stage = Stage::Sent;
             step.due = now + RESULT;
         }
