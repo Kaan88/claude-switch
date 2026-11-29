@@ -1,0 +1,2 @@
+# Recorded screens are compared byte for byte by the tests: keep them as recorded.
+bins/claude-switch/src/view/chat/question/fixtures/** -text
