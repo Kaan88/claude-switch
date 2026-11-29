@@ -4,7 +4,7 @@
 //! ```json
 //! "chat": {"chips": ["model", "effort", "context", "mode", "compact", "clear", "commands"],
 //!          "commands": ["/review --strict", "", ""],
-//!          "compactChip": "handover", "answerMenus": true}
+//!          "compactChip": "handover", "answerMenus": true, "goalNudges": 5}
 //! ```
 //!
 //! Every key is optional; a missing or wrong one gives its default. A chip key this version does
@@ -39,6 +39,8 @@ pub struct ChatPrefs {
     pub compact_handover: bool,
     /// Show the CLI's menus, pickers and permission prompts as cards Chat can answer.
     pub answer_menus: bool,
+    /// How many reminders in a row a goal kept by Switch sends before it pauses (`goal`).
+    pub goal_nudges: u8,
 }
 
 impl Default for ChatPrefs {
@@ -48,6 +50,7 @@ impl Default for ChatPrefs {
             commands: vec![String::new(); OWN_COMMANDS],
             compact_handover: true,
             answer_menus: true,
+            goal_nudges: crate::goal::DEFAULT_NUDGES,
         }
     }
 }
@@ -83,12 +86,18 @@ impl ChatPrefs {
             commands,
             compact_handover,
             answer_menus: v.get("answerMenus").and_then(Value::as_bool).unwrap_or(d.answer_menus),
+            goal_nudges: v
+                .get("goalNudges")
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=u64::from(crate::goal::MAX_NUDGES)).contains(n))
+                .map_or(d.goal_nudges, |n| n as u8),
         }
     }
 
     pub(super) fn json(&self) -> Value {
         let compact = if self.compact_handover { "handover" } else { "cli" };
-        json!({"chips": self.chips, "commands": self.commands, "compactChip": compact, "answerMenus": self.answer_menus})
+        json!({"chips": self.chips, "commands": self.commands, "compactChip": compact,
+            "answerMenus": self.answer_menus, "goalNudges": self.goal_nudges})
     }
 
     /// The known chips that are shown, in order.
@@ -192,6 +201,17 @@ mod tests {
         assert_eq!(ChatPrefs::default().json()["compactChip"], "handover");
         for wrong in [json!("CLI"), json!(false), json!(null)] {
             assert!(ChatPrefs::read(&json!({"compactChip": wrong})).compact_handover);
+        }
+    }
+
+    #[test]
+    fn the_goal_reminder_limit_is_five_unless_a_valid_one_is_saved() {
+        assert_eq!(ChatPrefs::default().goal_nudges, 5);
+        let p = ChatPrefs::read(&json!({"goalNudges": 12}));
+        assert_eq!(p.goal_nudges, 12);
+        assert_eq!(ChatPrefs::read(&p.json()), p);
+        for wrong in [json!(0), json!(51), json!(-3), json!("8"), json!(2.5), json!(null)] {
+            assert_eq!(ChatPrefs::read(&json!({"goalNudges": wrong})).goal_nudges, 5);
         }
     }
 

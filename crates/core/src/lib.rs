@@ -25,6 +25,7 @@ pub mod config;
 pub mod delete;
 pub mod folder_defaults;
 pub mod fulltext;
+pub mod goal;
 pub mod grouping;
 pub mod launch;
 pub mod marks;

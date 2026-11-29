@@ -80,6 +80,8 @@ pub struct Handover {
     calls: Calls,
     /// The transcript's length when it was read: a prompt recorded at or past it came later.
     basis: u64,
+    /// The goal Claude Switch keeps for the session (`goal`), which the handover names.
+    goal: Option<String>,
 }
 
 impl Handover {
@@ -100,6 +102,9 @@ impl Handover {
         let tasks = handover::read(&session.file, cancelled, |entry| {
             let turn = turns.last_mut().expect("initial turn");
             match entry {
+                // A reminder Switch sent for the session's goal is not the user's prompt: its work
+                // stays with the turn before, and the goal itself gets its own section.
+                Entry::Prompt(_, text) if crate::goal::is_nudge(&text) => {}
                 Entry::Prompt(time, text) => {
                     turns.push(Turn { prompt: Some((time, cut_prompt(&text))), ..Turn::default() });
                 }
@@ -142,7 +147,14 @@ impl Handover {
         let mut files: Vec<_> = files.into_iter().collect();
         files.sort_by_key(|(_, (last, _))| *last);
         let files = files.into_iter().map(|(path, (_, count))| (path, count)).collect();
-        Ok(Self { session, name, turns, tasks, files, commands, calls, basis })
+        Ok(Self { session, name, turns, tasks, files, commands, calls, basis, goal: None })
+    }
+
+    /// With the goal Claude Switch keeps for the session, if any: the handover then says so, and
+    /// the goal is set again on the session it continues in.
+    pub fn with_goal(mut self, goal: Option<&str>) -> Self {
+        self.goal = goal.and_then(crate::goal::clean);
+        self
     }
 
     /// The transcript's length when this was read. A handover made from it is stale once the
@@ -269,6 +281,10 @@ impl Handover {
             for line in text.lines() {
                 let _ = writeln!(out, "> {line}");
             }
+            out.push('\n');
+        }
+        if let Some(goal) = &self.goal {
+            out.push_str(&crate::goal::handover_section(goal));
             out.push('\n');
         }
         out.push_str("## Files\n\n");
