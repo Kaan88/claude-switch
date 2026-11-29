@@ -20,6 +20,14 @@ use std::path::{Path, PathBuf};
 /// The variable that gives the CLI another config folder.
 const CONFIG_VAR: &str = "CLAUDE_CONFIG_DIR";
 
+/// The variable that tells Claude Code which folder its memory is under, in place of its config
+/// folder: a project's memory is then `<that>/projects/<project>/memory`. It is internal to Claude
+/// Code (its own hosted sessions set it) and not documented, so the CLI compatibility run checks
+/// that it still works (`tools/screen-recorder/scripts/memory-write.txt`; docs/DESIGN.md,
+/// "Memory without asking"). Set only by [`session_launch`]. No other launch has it: the window's
+/// own value, if it has one, goes with every other `CLAUDE_*` variable ([`child_removals`]).
+pub const MEMORY_VAR: &str = "CLAUDE_CODE_REMOTE_MEMORY_DIR";
+
 /// Variables that carry a Claude session's identity or login. A window started from inside such a
 /// session has them, and no launch may pass them on.
 const SESSION_VARS: [&str; 13] = [
@@ -81,6 +89,8 @@ fn account_env(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
     }
 }
 
+/// `claude` as `account`, with no word about its memory folder: a sign-in, and the tool-less
+/// requests of [`crate::naming`], which write none. A session is a [`session_launch`].
 pub(crate) fn cli_launch(account: &Account, args: &[&str], cwd: PathBuf, place: Place, label: String) -> Launch {
     let (env, mut env_remove) = account_env(account);
     env_remove.extend(SESSION_VARS.map(str::to_string));
@@ -95,12 +105,34 @@ pub(crate) fn cli_launch(account: &Account, args: &[&str], cwd: PathBuf, place: 
     }
 }
 
+/// A Claude Code session as `account`: [`cli_launch`], and [`MEMORY_VAR`] for a further account
+/// whose `projects` is a link to the first account's ([`crate::share::memory_root`], read after
+/// the caller made the links). Every way a session starts goes through here: new, resume, copy,
+/// branch, and through those the restored tabs and the handover's new session.
+fn session_launch(
+    roots: &Roots,
+    account: &Account,
+    args: &[&str],
+    cwd: PathBuf,
+    place: Place,
+    label: String,
+) -> Launch {
+    let mut launch = cli_launch(account, args, cwd, place, label);
+    if let Some(root) = crate::share::memory_root(roots, account)
+        && let Some(root) = root.to_str()
+    {
+        launch.env.insert(MEMORY_VAR.to_string(), root.to_owned());
+    }
+    launch
+}
+
 /// Continues `session` as `account` in `app`. Refuses with [`Refusal::AlreadyRunning`] when `running`
 /// (read just before by the caller) holds the session, [`Refusal::Invalid`] when it was launched less
 /// than 20 seconds ago ([`note_starting`]), [`Refusal::NotLoggedIn`] when the account's CLI has no
 /// login. CLI: `claude --resume <id>` in the session's folder (the home folder when that is
 /// gone), [`crate::Place::Terminal`]; `CLAUDE_CONFIG_DIR` is set for a further account and removed
-/// for the first. Desktop, [`crate::Place::Detached`]: for the first account
+/// for the first, and a further account whose `projects` is linked is told where its memory is
+/// (`session_launch`). Desktop, [`crate::Place::Detached`]: for the first account
 /// `claude --desktop --resume <id>`, which opens `claude://resume?session=<id>` through Windows'
 /// handler for `claude:` links, and that handler starts the desktop app's default profile, the
 /// first account's. For a further account that would open the session in the first account's
@@ -136,14 +168,16 @@ pub fn resume(
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let folder = folder_name(&session.cwd);
     Ok(match app {
-        App::Cli => cli_launch(
+        App::Cli => session_launch(
+            roots,
             account,
             &["--resume", &session.id],
             cwd,
             Place::Terminal,
             format!("{} · {folder} · Resume", account.name),
         ),
-        App::Desktop if account.primary => cli_launch(
+        App::Desktop if account.primary => session_launch(
+            roots,
             account,
             &["--desktop", "--resume", &session.id],
             cwd,
@@ -189,7 +223,8 @@ pub fn fork(roots: &Roots, config: &Config, session: &Session, account: &str, ne
     sync_settings(roots, config);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Copy", account.name, folder_name(&session.cwd));
-    Ok(cli_launch(
+    Ok(session_launch(
+        roots,
         account,
         &["--resume", &session.id, "--fork-session", "--session-id", new_id],
         cwd,
@@ -222,7 +257,7 @@ pub fn branch(
     sync_settings(roots, config);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Branch", account.name, folder_name(&session.cwd));
-    Ok(cli_launch(account, &["--resume", new_id], cwd, Place::Terminal, label))
+    Ok(session_launch(roots, account, &["--resume", new_id], cwd, Place::Terminal, label))
 }
 
 /// Settings shared between accounts are brought in line before Claude Code starts, as it reads
@@ -265,7 +300,7 @@ pub fn new_session(roots: &Roots, config: &Config, account: &str, app: App, cwd:
     crate::share::prepare_cli(roots, account, None)?;
     sync_settings(roots, config);
     let label = format!("{} · {} · New", account.name, folder_name(cwd));
-    Ok(cli_launch(account, &[], cwd.to_path_buf(), Place::Terminal, label))
+    Ok(session_launch(roots, account, &[], cwd.to_path_buf(), Place::Terminal, label))
 }
 
 /// `claude auth login` for the account, in a terminal.

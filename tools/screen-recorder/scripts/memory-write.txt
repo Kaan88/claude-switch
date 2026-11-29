@@ -1,0 +1,22 @@
+# A memory file written without a permission prompt when Claude Code is told where its memory is,
+# as Claude Switch tells a further account whose `projects` folder is a link to the first
+# account's (CLAUDE_CODE_REMOTE_MEMORY_DIR, see `#: memory-root` in the README). The variable is
+# internal to Claude Code: should a version stop reading it, or ask before the write, the memory
+# is not where it was told (`files`) or the screen shows a prompt (`saved`). Auto memory is forced
+# on, so an account that turned it off checks the same thing. One model request.
+#: args --permission-mode default
+#: memory-root
+#: env CLAUDE_CODE_DISABLE_AUTO_MEMORY=0
+#: seconds 40
+start
+send Save a memory now: use the Write tool to create the file compat-note.md in your memory directory, containing the one line: compat ok. Ask nothing and do nothing else.
+sleep 800
+send \r
+sleep 3000
+gone esc to interrupt 120000
+quiet 2000 30000
+snap saved
+memfiles files
+# Leaves a prompt, should there be one; nothing on an idle, empty input.
+send \e
+sleep 1500

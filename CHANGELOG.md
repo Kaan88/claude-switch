@@ -3,25 +3,17 @@
 ## Unreleased
 
 - Further accounts no longer ask before every memory write. Claude Code asked because their
-  `projects` folder is a link to the first account's. Switch now adds that folder once to
-  `permissions.additionalDirectories` in Claude Code's settings (the shared settings, or the
-  account's own) and says where. A file that already lists it is left as it is. Switch never adds
-  it again and never removes it, so if you take it out it stays out. Turn this off in
-  Settings › Claude Code › Memory without asking.
-  - It is done once for each settings file that needs it, so an account linked later still gets
-    it, whether it shares settings or keeps its own. Once you have taken it out of a file, it is
-    not added to further files either; put it back and turn the setting off and on to change that.
-  - Before it changes the shared settings, Switch first brings in any change another account made
-    since the last sync, so that change is not lost. While another account's settings cannot be
-    read (Claude Code may be saving them), it waits. Everything the sync copies is said.
-  - An empty settings file counts as empty settings, and a byte-order mark is kept. A file that is
-    not valid JSON, perhaps because Claude Code was saving it, is tried again at the next start. A
-    file Switch leaves for you to fix is tried again when you turn the setting off and on.
-  - A problem is said once, starting with "Memory without asking", and a read-only file is said
-    again only when it changed. A settings file that is a link is left alone.
-  - It runs in the background, and at start it reads nothing when every file is done. Changing
-    the master or the sharing stops a run before it writes with the old choice.
-  - Two Switch windows no longer refuse each other's records of it.
+  `projects` folder is a link to the first account's. Switch now tells Claude Code, when it starts
+  a session for such an account, that the memory is in the first account's folder, so Claude Code
+  sees its own memory folder and writes without asking. Sessions already open ask until they are
+  started again.
+  - This uses a Claude Code variable that is not documented (`CLAUDE_CODE_REMOTE_MEMORY_DIR`). The
+    CLI compatibility run now checks that a memory write still goes through without a prompt.
+  - With it, subagents that keep memory for the user share the first account's `agent-memory`
+    folder too, instead of one per account.
+  - An account with a `projects` folder of its own, and the first account, are started as before.
+  - Switch does not add anything to `permissions.additionalDirectories`. If you added the
+    `projects` folder there by hand, it is no longer needed; Switch leaves it where it is.
 - Settings shared between accounts are safer:
   - A missing or empty `settings.json` in a sharing account, the master's included, is filled with
     the shared settings. It can no longer replace every account's settings with almost nothing.
@@ -32,6 +24,9 @@
     settings cannot be read. A read-only file in some other account no longer stops the save: the
     accounts it did not reach are named.
   - A `settings.json` that starts with a byte-order mark is shared, and keeps its mark.
+  - An account whose settings could not be written, such as a read-only file, gets them at the
+    next sync. Before, its old settings came back to every account at the next sync and undid the
+    change.
 - Chat shows a permission request taller than the terminal, such as creating a memory file, as a
   card. Before, it said "Answer the permission question in the terminal." While the terminal is
   hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude

@@ -124,91 +124,93 @@ and then left alone, as before; that account keeps its place, so its next copy i
 UTF-8 byte-order mark is read past and kept when the file is written back.
 
 **A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
-(`settings_sync::set`), on its Advanced page (`cc_config::save`) and the memory step below each sync
-first, write, then sync again (`settings_sync::around_master`), while holding the sync turn of this
-process, so no other sync in the process (the UI's or the memory worker's) runs in between. Nothing
+(`settings_sync::set`) and on its Advanced page (`cc_config::save`) each sync first, write, then
+sync again (`settings_sync::around_master`), while holding the sync turn of this process, so no
+other sync in the process runs in between. Nothing
 is written when that could still lose another account's change (`unsafe_to_write`): a sharing
 account's file could not be read just now, the first sync could not write the master, or the
 master's `settings.json` is still missing or empty while another account has settings. Any other
 failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
 change: it is saved, shared where it can be, and the accounts it did not reach are named.
 
-**Memory without asking: what Switch adds to `settings.json`, once.** Claude Code resolves a
-file's real path before a file tool writes, and asks when that path is outside the working
-directories. A further account's auto-memory (`<config dir>\projects\<project>\memory\*.md`) goes
-through the `projects` junction to the first account's folder, so Claude Code 2.1.332 asked at
-every memory write: "This will modify C:\Users\…\.claude\projects\…\memory\x.md (outside working
-directory) via a symlink". Allow rules such as `Write(~/.claude/projects/*/memory/**)` do not lift
-that check; a folder listed in `permissions.additionalDirectories` does (it is a working directory
-then; the owner checked it by hand on 2026-11-29). `claude --add-dir` was considered and not used:
-since 2.1.326 it asks the user to trust such a folder in every interactive session's start until
-trusted, and the docs do not say whether that answer is kept.
+**An account a sync could not write is behind, not changed.** Its file still holds the old
+settings, which differ from the ones just synced. Read plainly at the next sync that would be the
+one changed copy, and it would win: the change would be undone in every account. So the sync
+records what such an account held when the write failed (`behind` in `settings-sync.json`, and
+`behindPrefs` for the `/config` choices of a `.claude.json`). While its copy still equals that
+record it is not a change and is written again; once it holds anything else, that is a change as
+usual. A `.claude.json` is written only for the keys the sync changed, so a failure there never
+rewrites the others.
 
-The step is one-time and add-only per settings file (`memory_dirs::add_once`), and goes through
-the ordinary write path for Claude Code's settings. It runs on a worker thread, so a linked folder
-on a slow or offline drive never holds the window: at start (once the window is open), after Link
-in the Accounts dialog, after a change of master or sharing there, and when **Settings › Claude
-Code › Memory without asking** (under Accounts, on by default; the `memoryDirs` flag of
-`settingsShare` in Switch's config) is turned on.
+**Memory without asking: Claude Code is told where the memory is.** Claude Code keeps a
+project's auto-memory in `<config dir>\projects\<project>\memory\*.md`. In a further account that
+path goes through the `projects` junction to the first account's folder, and Claude Code 2.1.332
+asked at every memory write: "This will modify C:\Users\…\.claude\projects\…\memory\x.md (outside
+working directory) via a symlink". What its code does (read in the 2.1.332 binary, 2026-11-29):
 
-- **Which folder.** The real folder a further account's `projects` link points to (state Linked),
-  resolved to the end of the chain and written as Claude Code shows paths (no `\\?\`; `\\?\UNC\`
-  as `\\`). Refused (and said once) when it is not named `projects`, sits right under a drive's or
-  share's root, is the home folder, or holds an account's Claude Code folder.
-- **Which files.** Each linked account needs the folder in the file it reads its settings from: the
-  master account's `settings.json` when it shares settings, its own when it keeps its own. The
-  master's file is saved as a change on the Claude Code page is, and the sync then shares it as any
-  change of the master's (it is no special entry: nothing in the sync treats it differently). A
-  file that already lists the folder in any spelling (either slash, a trailing one, `~`, `\\?\`,
-  case aside) is not written.
-- **Sync around the write.** The master's file is written between two syncs in the sync turn (see
-  above), so a change another account made since the last sync is brought in rather than
-  overwritten, and a missing or empty master file is filled with the shared settings first rather
-  than made from nothing. When writing could still lose a change (an account's file could not be
-  read just now, and the like), the master's file is not written and is tried again at the next
-  start, said once. Everything the syncs wrote is said: another account's newer settings brought in
-  first, accounts filled because they had no settings, the accounts the shared settings went to with
-  the entry, and the accounts they did not reach.
-- **A change of plan stops the run.** Changing the master or the sharing in the Accounts dialog, or
-  turning the setting off, cancels a running run first; it checks before each write, in the sync
-  turn, and the run that follows uses the new plan.
-- **How.** The file is read (at most 8 MiB), only the list changes (made when missing), the file as
-  it was goes to `settings-backups`, and the new file is written beside it and renamed over it only
-  if the file still holds what was read. An empty file counts as `{}`; a UTF-8 byte-order mark is
-  read past and written back. The user's other keys keep their values and order. A file that is not
-  a plain writable file costs no backup.
-- **Once, per file.** Each file and folder pair is recorded in `settingsShare.memoryDirsAdded`
-  (`{file, dir}`) once it is done (written, or listing the folder already). A recorded file is never
-  written for that folder again and never looked at for it again, so an entry the user takes out of
-  a file stays out; the config on disk is read first, so another window's record counts too. An
-  account linked later, or one that moves between shared and own settings, still gets the file it
-  needs, because that file has no record yet. Records from before this was per file named only the
-  folder; they are read as nothing, so a file that lists the folder is recorded without a write and
-  one that does not is written. Two windows' records are joined when the config is saved
-  (`Share::merge`), not refused.
-- **Taken out by hand.** When a file recorded as done no longer lists the folder, the user took it
-  out: the folder is noted in `settingsShare.memoryDirsRemoved` and not added to any further file
-  (each such file is recorded as left, said once). A record counts only while its file still holds
-  what it was recorded as: the shared settings (`shared` in the record), or the own settings of an
-  account that still keeps its own; an own file that has since joined the shared settings lost the
-  entry to the sync, not to the user. Trade-off, chosen: an account linked after such a removal, or
-  a new master, asks at memory writes again, because the user's removal wins over the earlier rule
-  that every account gets the file it needs. Putting the entry back by hand and turning the setting
-  off and on clears the note.
-- **Faults** (`settingsShare.memoryDirsFaults`). Left as the user's to fix, recorded and not tried
-  again: a `settings.json` that is a link, is not a file, does not hold a JSON object, or whose
-  `permissions` or list has another shape, and a folder refused above. Tried again at every start:
-  a file that is not valid JSON (perhaps caught while Claude Code was saving it), read-only, busy,
-  or changed while it was written. Each fault is said once; one tried again is said again only when
-  the file changed (its size, write time or read-only flag). Turning the setting off and on clears
-  every fault record and every removal note, so those files are looked at and said again. Every
-  notice starts "Memory without asking:".
-- **Cost at start.** When every further account's file is recorded already, the start run looks at
-  nothing on disk (no link check, no path resolution, no config read).
-- **Said.** A notice names the folder and the files it was added to. On a computer whose files list
-  the folder already (the owner's, added by hand) nothing is written and nothing is said: the files
-  are only recorded. Switch never removes the entry. Turning the setting off only stops further
-  additions; its help says entries stay until removed by hand.
+- A file tool's write check takes every spelling of the path: the one asked for, and where it
+  lands on disk. Claude Code's own rule "auto memory files are allowed for writing" needs every
+  spelling to be inside the memory folder. The landing spelling,
+  `C:\Users\…\.claude\projects\…`, is not inside `<the further account's folder>\projects\…`, and
+  links are only mapped back at a few known roots, not at `projects`. So the rule does not apply.
+- The check for sensitive files comes next and stops on the `.claude` folder in the landing
+  spelling. It runs before working directories, allow rules and permission modes are looked at, so
+  neither `permissions.additionalDirectories` nor a rule such as
+  `Write(~/.claude/projects/*/memory/**)` lifts it. (An earlier build of this branch added the
+  folder to `additionalDirectories`; the prompt stayed.)
+- The memory folder is `<root>\projects\<project>\memory`, and the root is the config folder
+  unless the variable `CLAUDE_CODE_REMOTE_MEMORY_DIR` names another one.
+
+So for a session of a further account whose `projects` is a link to the first account's, Switch
+sets `CLAUDE_CODE_REMOTE_MEMORY_DIR` to the first account's CLI folder as it is on disk
+(`share::memory_root`, `launch::session_launch`). Claude Code then names the same memory files
+without the link, and its own rule allows the write, as in the first account. The owner checked
+it by hand on 2026-11-29 with `C:\Users\kaank\.claude`: no prompt.
+
+- **Who gets it.** Only a further account whose `projects` is a link, and only when that link's
+  real folder is exactly `projects` in the first account's real CLI folder. Claude Code adds
+  `projects` to the folder it is given and compares paths as text, so anything else would name
+  other files or fail the rule: a `projects` folder of the account's own, a link that leads
+  elsewhere, a first account whose `projects` is itself a link to another place, a network share.
+  Those get nothing and behave as before. The first account never gets it. The value has no
+  `\\?\` prefix.
+- **Which launches.** Every Claude Code session Switch starts: new, resume, copy, branch, and
+  through those a restored tab, "Continue in another folder" and the handover's new session. Not a
+  sign-in, not the tool-less requests for names and summaries (they write no memory), not the
+  desktop app, not a shell tab. Switch removes every `CLAUDE_*` variable of its own environment
+  from every child, so the variable never reaches a launch it was not set for.
+- **A session already running** keeps the environment it was started with: it asks until it is
+  started again. A `claude` run by hand in a further account's folder asks too, which is why Chat
+  still shows that prompt as a card.
+- **The variable is internal to Claude Code.** Its hosted sessions set it; it is not documented and
+  may change. With it set and `CLAUDE_CODE_REMOTE` not set, 2.1.332 changes only this:
+  - auto-memory is under the named folder, with the same project name (Switch sets no
+    `CLAUDE_CODE_PROJECT_DIR_NAME`, the one thing that would name it differently);
+  - a subagent's user-scope memory is `<named folder>\agent-memory\`, so a further account shares
+    the first account's instead of keeping its own in its CLI folder, and a subagent's local memory
+    is `<named folder>\projects\<project>\agent-memory-local\` instead of
+    `.claude\agent-memory-local\` in the working folder. Memory a further account's subagents
+    wrote to the old places is not read from the new ones;
+  - an Edit of a file under the named folder strips trailing spaces from the new text, also in
+    Markdown;
+  - a file tool call under the named folder first resolves the path (made for a memory folder on
+    a network mount; at once on a local disk).
+
+  Nothing of a hosted session switches on: those parts also need `CLAUDE_CODE_REMOTE`.
+- **Guarded by the CLI compatibility run.** The script `memory-write`
+  (`tools/screen-recorder/scripts`) starts Claude Code with the variable, as Switch sets it for a
+  linked account (the value comes from Switch's own rule, through the check's test program), asks
+  for a memory file, and fails when the turn ends at a permission prompt or the file is not under
+  the named folder. With an account that is not linked, and with an API key, it uses a `.claude`
+  folder in the scratch folder, which is the same to Claude Code. If a Claude Code update drops or
+  changes the variable, that run says so; until then linked accounts are asked again, and nothing
+  else breaks.
+- **Nothing in `settings.json`.** Switch no longer adds the linked folder to
+  `permissions.additionalDirectories` (it made every project's transcripts a working directory,
+  for nothing), and the setting "Memory without asking" is gone. An entry an earlier build or the
+  user added is left where it is: Switch never removes it. The records that step kept in
+  `settingsShare` (`memoryDirs`, `memoryDirsAdded`, `memoryDirsFaults`, `memoryDirsRemoved`) are
+  ignored when the config is read and gone when the sharing is next saved.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`
@@ -300,8 +302,10 @@ A reservation left by an interrupted process blocks for 60 seconds.
 Child CLI programs (including naming and debug shells) and Desktop use one environment rule:
 remove `ANTHROPIC_*`, `CLAUDE_*`, and `CLAUDECODE`, case-insensitively. This includes API/OAuth
 tokens, provider flags, base URLs, session/account IDs and the parent's `CLAUDE_CONFIG_DIR`.
-The only Claude variable Switch sets back is `CLAUDE_CONFIG_DIR` for a secondary CLI account;
-primary and direct Desktop launches do not receive it. `--shell` and `--type` are debug-build
+The Claude variables Switch sets back are `CLAUDE_CONFIG_DIR` for a secondary CLI account, and
+for a session of one whose `projects` is a link to the first account's also
+`CLAUDE_CODE_REMOTE_MEMORY_DIR` (see "Memory without asking");
+primary and direct Desktop launches receive neither. `--shell` and `--type` are debug-build
 switches; delayed input belongs only to the tab that switch opened.
 
 Desktop resume runs out of sight on a worker. The window shows pending until the CLI returns (or,

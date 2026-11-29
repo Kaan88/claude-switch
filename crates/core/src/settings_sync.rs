@@ -49,108 +49,28 @@ pub struct Share {
     pub master: String,
     /// The slugs of accounts that keep settings of their own.
     pub off: Vec<String>,
-    /// "Memory without asking": Switch adds the folder that linked accounts' `projects` point to
-    /// to `permissions.additionalDirectories`, once ([`crate::memory_dirs`]). On unless turned off.
-    pub memory_dirs: bool,
-    /// That step's records, one per settings file and folder: done (never written again, whatever
-    /// the file says now), or why not yet.
-    pub memory_marks: Vec<crate::memory_dirs::Mark>,
-    /// Folders the user took out of a file they had been added to: not added to further files.
-    pub memory_removed: Vec<String>,
 }
 
 impl Default for Share {
     fn default() -> Self {
-        Share {
-            master: "main".into(),
-            off: Vec::new(),
-            memory_dirs: true,
-            memory_marks: Vec::new(),
-            memory_removed: Vec::new(),
-        }
+        Share { master: "main".into(), off: Vec::new() }
     }
 }
 
 impl Share {
+    /// Reads `settingsShare`. Keys of builds that added the linked folder to Claude Code's
+    /// settings (`memoryDirs`, `memoryDirsAdded`, `memoryDirsFaults`, `memoryDirsRemoved`) are
+    /// ignored, and gone at the next save.
     pub(crate) fn read(value: &Value) -> Share {
         let master = value["master"].as_str().filter(|s| !s.is_empty()).unwrap_or("main").to_owned();
         let off = value["off"]
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        let memory_dirs = value["memoryDirs"].as_bool().unwrap_or(true);
-        // Done records, then faults. A folder name alone (as builds before per-file records noted
-        // it) is not a record: see `memory_dirs::add_once`.
-        let memory_marks = ["memoryDirsAdded", "memoryDirsFaults"]
-            .iter()
-            .filter_map(|k| value[*k].as_array())
-            .flatten()
-            .filter_map(crate::memory_dirs::Mark::read)
-            .collect();
-        let memory_removed = value["memoryDirsRemoved"]
-            .as_array()
-            .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        Share { master, off, memory_dirs, memory_marks, memory_removed }
+        Share { master, off }
     }
 
     pub(crate) fn json(&self) -> Value {
-        serde_json::json!({
-            "master": self.master,
-            "off": self.off,
-            "memoryDirs": self.memory_dirs,
-            "memoryDirsAdded": self.memory_marks.iter().filter(|m| m.fault.is_none()).map(|m| m.json()).collect::<Vec<_>>(),
-            "memoryDirsFaults": self.memory_marks.iter().filter(|m| m.fault.is_some()).map(|m| m.json()).collect::<Vec<_>>(),
-            "memoryDirsRemoved": self.memory_removed,
-        })
-    }
-
-    /// This window's changes (`ours`, from `base`) applied onto another window's (`theirs`): the
-    /// memory-folder records are joined (a done record wins over a fault, and faults this window
-    /// cleared stay cleared), the folders noted as taken out are joined unless this window cleared
-    /// them, and the other fields merge one by one. The names of fields both windows changed
-    /// differently are returned; those keep `theirs`.
-    pub(crate) fn merge(base: &Share, ours: &Share, theirs: &Share) -> (Share, Vec<String>) {
-        let mut conflicts = Vec::new();
-        let mut field = |name: &str, b: Value, o: Value, t: Value| {
-            let m = crate::merge::three_way(Some(&b), Some(&o), Some(&t), 0);
-            if !m.conflicts.is_empty() {
-                conflicts.push(name.to_owned());
-            }
-            m.value.unwrap_or(t)
-        };
-        let master =
-            field("master", base.master.clone().into(), ours.master.clone().into(), theirs.master.clone().into());
-        let off = field("off", base.off.clone().into(), ours.off.clone().into(), theirs.off.clone().into());
-        let on = field("memoryDirs", base.memory_dirs.into(), ours.memory_dirs.into(), theirs.memory_dirs.into());
-        // This window turned the setting off and on: the faults it cleared stay cleared.
-        let cleared = |b: &Share, o: &Share| {
-            b.memory_marks.iter().any(|m| m.fault.is_some()) && o.memory_marks.iter().all(|m| m.fault.is_none())
-        };
-        let mut marks = theirs.memory_marks.clone();
-        if cleared(base, ours) {
-            crate::memory_dirs::clear_faults(&mut marks);
-        }
-        for mark in &ours.memory_marks {
-            crate::memory_dirs::record(&mut marks, mark.clone());
-        }
-        let mut removed = if !base.memory_removed.is_empty() && ours.memory_removed.is_empty() {
-            Vec::new()
-        } else {
-            theirs.memory_removed.clone()
-        };
-        for dir in &ours.memory_removed {
-            crate::memory_dirs::note_removed(&mut removed, dir.clone());
-        }
-        let strings = |v: Value| {
-            v.as_array().map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        };
-        let share = Share {
-            master: master.as_str().unwrap_or("main").to_owned(),
-            off: strings(off),
-            memory_dirs: on.as_bool().unwrap_or(true),
-            memory_marks: marks,
-            memory_removed: removed,
-        };
-        (share, conflicts)
+        serde_json::json!({"master": self.master, "off": self.off})
     }
 
     /// Whether `slug` takes part. The master always does.
@@ -304,7 +224,7 @@ pub(crate) fn write_json_bom(path: &Path, value: &Value, bom: bool) -> Result<()
 }
 
 /// Syncs in this process take turns, and a caller that changes the master's file holds it from
-/// the sync before its write to the one after ([`around_master`], `memory_dirs`), so no other
+/// the sync before its write to the one after ([`around_master`], `cc_config::save`), so no other
 /// sync of this process runs in between.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -358,11 +278,17 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
     // from nothing holds a key or two, and must never replace everyone's settings.
     let had: Option<Vec<&str>> =
         state.get("present").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect());
+    // An account whose file could not be written at an earlier sync, with what it held then.
+    // While it still holds that it is behind, not changed: its copy must not win as the one
+    // change since the last sync and undo what the others got. It is written again instead.
+    let behind = state.get("behind").and_then(Value::as_object);
     let eligible: Vec<Copy> = copies
         .iter()
         .map(|c| {
-            let known = last_settings.is_none() || had.as_ref().is_none_or(|h| h.contains(&c.account.slug.as_str()));
-            Copy { value: c.value.clone().filter(|_| known), ..c.clone() }
+            let slug = c.account.slug.as_str();
+            let known = last_settings.is_none() || had.as_ref().is_none_or(|h| h.contains(&slug));
+            let stale = c.value.is_some() && behind.and_then(|b| b.get(slug)) == c.value.as_ref();
+            Copy { value: c.value.clone().filter(|_| known && !stale), ..c.clone() }
         })
         .collect();
     let win = winner(&eligible, last_settings, master);
@@ -370,6 +296,7 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
     // an account whose file went missing or empty).
     let value = win.and_then(|w| w.value.clone()).or_else(|| last_settings.cloned());
     let mut present: Vec<String> = Vec::new();
+    let mut now_behind = Map::new();
     if let Some(value) = &value {
         let mut to = Vec::new();
         for copy in &copies {
@@ -386,8 +313,9 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
                     if copy.value.is_some() { &mut to } else { &mut report.filled }.push(copy.account.slug.clone());
                 }
                 Err(e) => {
-                    if copy.value.is_some() {
+                    if let Some(held) = &copy.value {
                         present.push(copy.account.slug.clone());
+                        now_behind.insert(copy.account.slug.clone(), held.clone());
                     }
                     report.failed.push(Failed {
                         slug: copy.account.slug.clone(),
@@ -425,29 +353,46 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
     }
     let last_prefs = state.get("prefs").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut synced_prefs = last_prefs.clone();
-    let mut changed_files = vec![false; files.len()];
+    // As `behind`, for a `.claude.json` that could not be written: each preference with the value
+    // the file held then.
+    let behind_prefs = state.get("behindPrefs").and_then(Value::as_object);
+    // The preferences this sync sets in each file, and the values it replaces there.
+    let mut set: Vec<Vec<&str>> = vec![Vec::new(); files.len()];
+    let mut replaced: Vec<Map<String, Value>> = vec![Map::new(); files.len()];
     for key in PREFS {
+        let stale: Vec<bool> = files
+            .iter()
+            .map(|(account, _, map)| {
+                let held = behind_prefs.and_then(|b| b.get(&account.slug)).and_then(|keys| keys.get(key));
+                held.is_some() && held == map.get(key)
+            })
+            .collect();
         let copies: Vec<Copy> = files
             .iter()
-            .map(|(account, path, map)| Copy {
+            .zip(&stale)
+            .map(|((account, path, map), stale)| Copy {
                 account,
-                value: map.get(key).cloned(),
+                value: map.get(key).cloned().filter(|_| !stale),
                 written: written(path),
                 exists: true,
                 bom: false,
             })
             .collect();
-        if copies.iter().all(|c| c.value.is_none()) {
-            continue;
-        }
         let last = last_prefs.get(key);
-        let Some(win) = winner(&copies, last, master) else { continue };
-        let value = win.value.clone().unwrap();
+        let win = winner(&copies, last, master).and_then(|win| win.value.clone());
+        // Without a change, an account that is behind still gets the value as last synced.
+        let (value, won) = match (win, last) {
+            (Some(value), _) => (value, true),
+            (None, Some(last)) if stale.contains(&true) => (last.clone(), false),
+            _ => continue,
+        };
         let mut to = Vec::new();
         for (i, (account, _, map)) in files.iter_mut().enumerate() {
-            if map.get(key) != Some(&value) {
-                map.insert(key.to_owned(), value.clone());
-                changed_files[i] = true;
+            if map.get(key) != Some(&value) && (won || stale[i]) {
+                if let Some(held) = map.insert(key.to_owned(), value.clone()) {
+                    replaced[i].insert(key.to_owned(), held);
+                }
+                set[i].push(key);
                 to.push(account.slug.clone());
             }
         }
@@ -456,15 +401,16 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
         }
         synced_prefs.insert(key.to_owned(), value);
     }
-    for (i, (account, path, map)) in files.into_iter().enumerate() {
-        if !changed_files[i] {
+    let mut now_behind_prefs = Map::new();
+    for (((account, path, map), set), replaced) in files.into_iter().zip(set).zip(replaced) {
+        if set.is_empty() {
             continue;
         }
         // Read again just before the write: Claude Code may have saved meanwhile. Only the
-        // preferences change; everything else is taken from the file as it is now.
+        // preferences this sync sets change; everything else is taken from the file as it is now.
         let result = match read_json(&path) {
             Some(Value::Object(mut now)) => {
-                for key in PREFS {
+                for key in set {
                     if let Some(value) = map.get(key) {
                         now.insert(key.to_owned(), value.clone());
                     }
@@ -475,10 +421,19 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
         };
         if let Err(e) = result {
             report.failed.push(Failed { slug: account.slug.clone(), part: Part::Prefs, why: e.to_string() });
+            if !replaced.is_empty() {
+                now_behind_prefs.insert(account.slug.clone(), Value::Object(replaced));
+            }
         }
     }
 
-    let state = serde_json::json!({"settings": synced_settings, "prefs": synced_prefs, "present": present});
+    let state = serde_json::json!({
+        "settings": synced_settings,
+        "prefs": synced_prefs,
+        "present": present,
+        "behind": now_behind,
+        "behindPrefs": now_behind_prefs,
+    });
     if let Err(e) = write_json(&state_file(roots), &state) {
         report.failed.push(Failed { slug: String::new(), part: Part::State, why: e.to_string() });
     }
@@ -611,7 +566,7 @@ mod tests {
         let roots = t.roots();
         let config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
-        let share = Share { master: "work".into(), off: vec!["home".into(), "work".into()], ..Share::default() };
+        let share = Share { master: "work".into(), off: vec!["home".into(), "work".into()] };
         assert!(share.shares("work"), "the master always shares");
         write(main, json!({"model": "opus"}));
         write(work, json!({"model": "sonnet"}));
@@ -802,7 +757,7 @@ mod setting_tests {
         let t = TempDir::new("sync-set");
         let roots = t.roots();
         let mut config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
-        config.settings_share = Share { master: "work".into(), off: vec!["home".into()], ..Share::default() };
+        config.settings_share = Share { master: "work".into(), off: vec!["home".into()] };
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
         put(&home.cli_dir.join("settings.json"), r#"{"model":"haiku"}"#);
         put(&crate::accounts::claude_json(&roots, main), r#"{"numStartups":3}"#);
@@ -982,40 +937,128 @@ mod fill_tests {
     }
 
     #[test]
-    fn two_windows_join_their_memory_records() {
-        use crate::memory_dirs::{Fault, Mark};
-        let mark = |file: &str, fault| Mark { file: file.into(), dir: "d".into(), fault, shared: false };
-        let base = Share { memory_marks: vec![mark("a", Some(Fault::Left))], ..Share::default() };
-        let mut ours = base.clone();
-        ours.memory_marks.push(mark("b", None));
-        ours.memory_removed.push("x".into());
-        let mut theirs = base.clone();
-        theirs.memory_marks.push(mark("c", None));
-        theirs.master = "work".into();
-        let (merged, conflicts) = Share::merge(&base, &ours, &theirs);
-        assert!(conflicts.is_empty());
-        assert_eq!(merged.master, "work");
-        let mut marks = merged.memory_marks.clone();
-        marks.sort_by(|x, y| x.file.cmp(&y.file));
-        assert_eq!(marks, [mark("a", Some(Fault::Left)), mark("b", None), mark("c", None)]);
-        assert_eq!(merged.memory_removed, ["x"]);
-        // This window turned the setting off and on: its cleared faults stay cleared.
-        let mut cleared = base.clone();
-        crate::memory_dirs::retry(&mut cleared);
-        let (merged, _) = Share::merge(&base, &cleared, &theirs);
-        assert_eq!(merged.memory_marks, [mark("c", None)]);
+    fn a_config_with_the_removed_memory_records_loads_and_two_windows_still_merge() {
+        // A build that added the linked folder to Claude Code's settings kept records here.
+        let old = json!({
+            "master": "work",
+            "off": ["home"],
+            "memoryDirs": false,
+            "memoryDirsAdded": [{"file": "C:/a/settings.json", "dir": "C:/a/projects"}],
+            "memoryDirsFaults": [{"file": "C:/b/settings.json", "dir": "C:/a/projects", "fault": "left"}],
+            "memoryDirsRemoved": ["C:/a/projects"],
+        });
+        let share = Share::read(&old);
+        assert_eq!(share, Share { master: "work".into(), off: vec!["home".into()] });
+        assert_eq!(share.json(), json!({"master": "work", "off": ["home"]}));
 
-        // Through the config file: the second window's save is not refused.
-        let t = TempDir::new("share-merge");
+        // Through the config file: it loads, the next change of the sharing drops the records, and
+        // two windows that changed different fields do not refuse each other.
+        let t = TempDir::new("share-old");
         let roots = t.roots();
+        put(&roots.config_file(), &json!({"settingsShare": old, "showHidden": true}).to_string());
         let config = crate::config::load(&roots);
-        crate::config::save(&roots, &config).unwrap();
+        assert_eq!(config.settings_share, share);
+        assert!(config.show_hidden, "the rest of the file is read as before");
         let mut one = config.clone();
-        one.settings_share.memory_marks.push(mark("b", None));
+        one.settings_share.master = "main".into();
         crate::config::save_changes(&roots, &config, &one).unwrap();
         let mut two = config.clone();
-        two.settings_share.memory_marks.push(mark("c", None));
+        two.settings_share.off.clear();
         let saved = crate::config::save_changes(&roots, &config, &two).unwrap();
-        assert_eq!(saved.settings_share.memory_marks.len(), 2);
+        assert_eq!(saved.settings_share, Share::default());
+        let file = read_json(&roots.config_file()).unwrap();
+        assert_eq!(file["settingsShare"], json!({"master": "main", "off": []}), "the old records are gone");
+        // The same field changed in both windows is still refused.
+        let mut three = config.clone();
+        three.settings_share.master = "home".into();
+        assert!(crate::config::save_changes(&roots, &config, &three).is_err());
+    }
+
+    fn read_only(path: &Path, on: bool) {
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(on);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn an_account_that_could_not_be_written_is_behind_and_does_not_undo_the_change() {
+        let (_t, roots, config) = shared();
+        let [main, work, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+        let path = home.cli_dir.join("settings.json");
+        read_only(&path, true);
+        let saved = set(&roots, &config, Setting::Theme, Some(json!("light")));
+        // Home still holds the settings from before. That is no change of Home's: the next syncs
+        // must not take it for one and put the others back.
+        let again: Vec<Report> = (0..2).map(|_| sync_in_turn(&roots, &config, &config.settings_share)).collect();
+        let kept = (settings(&main)["theme"].clone(), settings(&work)["theme"].clone(), settings(&home));
+        read_only(&path, false);
+        assert!(saved.unwrap().then.failed.iter().any(|f| f.slug == "home" && f.part == Part::Settings));
+        assert_eq!(kept, (json!("light"), json!("light"), full()));
+        for report in &again {
+            assert_eq!(report.settings, None, "nothing went anywhere");
+            assert!(report.failed.iter().any(|f| f.slug == "home" && f.part == Part::Settings), "tried again");
+        }
+
+        // Writable again: Home gets what the others have.
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(report.settings, Some(("main".into(), vec!["home".into()])));
+        assert_eq!(settings(&home)["theme"], "light");
+        // And a change made in Home afterwards goes to the others as any change does.
+        let mut changed = settings(&home);
+        changed["effortLevel"] = json!("high");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&path, &changed.to_string());
+        assert_eq!(sync(&roots, &config, &config.settings_share).unwrap().settings.unwrap().0, "home");
+        assert_eq!(settings(&main), changed);
+    }
+
+    #[test]
+    fn a_change_made_in_an_account_that_is_behind_still_goes_to_the_others() {
+        let (_t, roots, config) = shared();
+        let [main, _, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+        let path = home.cli_dir.join("settings.json");
+        read_only(&path, true);
+        let saved = set(&roots, &config, Setting::Theme, Some(json!("light")));
+        read_only(&path, false);
+        saved.unwrap();
+        // `/effort` in Home before the next sync: its file is a change now, not the old copy.
+        let mut changed = full();
+        changed["effortLevel"] = json!("high");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&path, &changed.to_string());
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(report.settings.unwrap().0, "home");
+        assert_eq!(settings(&main), changed);
+    }
+
+    #[test]
+    fn a_claude_json_that_could_not_be_written_is_behind_and_does_not_undo_the_preference() {
+        let (_t, roots, config) = shared();
+        let [main, work, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+        let file = |account: &Account| crate::accounts::claude_json(&roots, account);
+        let pref = |account: &Account| read_json(&file(account)).unwrap()["verbose"].clone();
+        for account in [&main, &work, &home] {
+            put(&file(account), r#"{"verbose":false,"numStartups":1}"#);
+        }
+        sync(&roots, &config, &config.settings_share).unwrap();
+        read_only(&file(&home), true);
+        let saved = set(&roots, &config, Setting::Verbose, Some(json!(true)));
+        let again: Vec<Report> = (0..2).map(|_| sync_in_turn(&roots, &config, &config.settings_share)).collect();
+        let kept = (pref(&main), pref(&work), pref(&home));
+        read_only(&file(&home), false);
+        assert!(saved.unwrap().then.failed.iter().any(|f| f.slug == "home" && f.part == Part::Prefs));
+        assert_eq!(kept, (json!(true), json!(true), json!(false)), "Home's old value did not come back");
+        for report in &again {
+            assert!(report.failed.iter().any(|f| f.slug == "home" && f.part == Part::Prefs), "tried again");
+        }
+        sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(pref(&home), json!(true));
+        assert_eq!(read_json(&file(&home)).unwrap()["numStartups"], 1, "nothing else of the file changed");
+        // Turned off in Home afterwards: off everywhere, as any change.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&file(&home), r#"{"verbose":false,"numStartups":1}"#);
+        sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(pref(&main), json!(false));
     }
 }

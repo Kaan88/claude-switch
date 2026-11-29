@@ -700,14 +700,10 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
         ACT_LINK => {
             if let Err(e) = st.source.share_apply(&a) {
                 st.error("Not every link was made", e.to_string());
-            } else {
-                st.add_memory_dirs(false);
             }
             st.dialog = Some(accounts(st, now));
         }
         ACT_MASTER | ACT_SHARE => {
-            // A run planned with the old master or sharing must not write with it.
-            st.stop_memory_dirs();
             let share = &mut st.config.settings_share;
             if act == ACT_MASTER {
                 share.master = a.slug.clone();
@@ -725,8 +721,6 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
                 Ok(_) => {}
                 Err(e) => st.error("Not every account's settings were brought in line", e.to_string()),
             }
-            // The file a linked account reads its settings from may have changed.
-            st.add_memory_dirs(true);
             st.dialog = Some(accounts(st, now));
         }
         ACT_REFRESH_USAGE => {
@@ -760,84 +754,6 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
 fn settings_master(config: &claude_switch_core::Config) -> &str {
     let chosen = &config.settings_share.master;
     if config.accounts.iter().any(|a| &a.slug == chosen) { chosen } else { "main" }
-}
-
-impl AppState {
-    /// "Memory without asking" (Settings › Claude Code): the folder linked accounts' `projects`
-    /// point to is added once to each settings file that needs it (`memory_dirs`), on a worker.
-    /// `quick` (at start and after a sharing change) looks at no file when every one is recorded.
-    pub(crate) fn add_memory_dirs(&mut self, quick: bool) {
-        if !self.config.settings_share.memory_dirs {
-            return;
-        }
-        if self.memory_dirs_job.is_some() {
-            self.memory_dirs_again = Some(self.memory_dirs_again.map_or(quick, |q| q && quick));
-            return;
-        }
-        let (source, config) = (self.source.clone(), self.config.clone());
-        let job = mdshared_app::job::Job::start(self.wake_fn(), move |cancel, _| {
-            source.add_memory_dirs(&config, quick, &|| cancel.cancelled())
-        });
-        self.memory_dirs_job = job.ok().map(|job| (job, self.memory_dirs_clears));
-    }
-
-    /// Before the master, the sharing or the setting changes: a running run stops before its next
-    /// write (it checks in the sync turn, so a write it began finishes with both syncs), and the
-    /// run that follows uses the new plan.
-    pub(crate) fn stop_memory_dirs(&mut self) {
-        if let Some((job, _)) = &self.memory_dirs_job {
-            job.cancel();
-            self.memory_dirs_again = Some(false);
-        }
-    }
-
-    /// The setting turned on: every file left as the user's to fix, or failed, and every folder
-    /// noted as taken out by hand, is looked at again.
-    pub(crate) fn retry_memory_dirs(&mut self) {
-        self.stop_memory_dirs();
-        claude_switch_core::memory_dirs::retry(&mut self.config.settings_share);
-        self.memory_dirs_clears += 1;
-        self.save_config();
-        self.add_memory_dirs(false);
-    }
-
-    /// Takes a finished run: says what it did and keeps its records, so no file is written twice.
-    pub(crate) fn take_memory_dirs(&mut self, now: Instant) -> bool {
-        let Some((job, clears)) = self.memory_dirs_job.take_if(|(job, _)| !job.running()) else { return false };
-        let run = job.take().unwrap_or_default();
-        for added in &run.added {
-            let files: Vec<String> = added.files.iter().map(|p| p.display().to_string()).collect();
-            let text = format!(
-                "Memory without asking: {} was added to {}, so Claude Code in linked accounts no longer asks \
-                 before memory writes. Remove it there by hand if you don't want it.",
-                added.dir,
-                files.join(", ")
-            );
-            self.toast(text, now);
-        }
-        for note in &run.notices {
-            self.toast(note.clone(), now);
-        }
-        // Faults and removals found before the user cleared them are not kept: that file is being
-        // looked at again.
-        let current = clears == self.memory_dirs_clears;
-        let marks: Vec<_> = run.marks.into_iter().filter(|m| current || m.fault.is_none()).collect();
-        let removed: Vec<_> = run.removed.into_iter().filter(|_| current).collect();
-        if !marks.is_empty() || !removed.is_empty() {
-            let share = &mut self.config.settings_share;
-            for mark in marks {
-                claude_switch_core::memory_dirs::record(&mut share.memory_marks, mark);
-            }
-            for dir in removed {
-                claude_switch_core::memory_dirs::note_removed(&mut share.memory_removed, dir);
-            }
-            self.save_config();
-        }
-        if let Some(quick) = self.memory_dirs_again.take() {
-            self.add_memory_dirs(quick);
-        }
-        true
-    }
 }
 
 /// After an account was added, renamed or removed: save, tell the bridge, read again.

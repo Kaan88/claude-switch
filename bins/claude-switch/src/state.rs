@@ -225,11 +225,6 @@ pub struct AppState {
     pub workers: crate::workers_tab::WorkersTab,
     pub last_account: Option<(String, String)>,
     pub scan_job: Option<Job<Scan>>,
-    /// "Memory without asking" on a worker (`dialogs::add_memory_dirs`), a run asked for while
-    /// one runs (true: the quick one), and the count of fault clears it must not undo.
-    pub memory_dirs_job: Option<(Job<claude_switch_core::memory_dirs::Run>, u32)>,
-    pub memory_dirs_again: Option<bool>,
-    pub memory_dirs_clears: u32,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
     pub scanned: bool,
@@ -356,9 +351,6 @@ impl AppState {
             workers: Default::default(),
             last_account: None,
             scan_job: None,
-            memory_dirs_job: None,
-            memory_dirs_again: None,
-            memory_dirs_clears: 0,
             running_job: None,
             running_ids: HashSet::new(),
             scanned: false,
@@ -519,7 +511,6 @@ impl AppState {
         changed |= self.take_conversation_search();
         changed |= self.take_related();
         changed |= self.take_folder_check();
-        changed |= self.take_memory_dirs(Instant::now());
         let selected = self.selected_session().map(|s| s.file.clone());
         self.take_naming_job() | self.take_meaning_job() | self.session_size.take(selected.as_deref()) | changed
     }

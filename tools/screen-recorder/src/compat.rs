@@ -85,6 +85,9 @@ pub struct Script {
     pub args: Vec<String>,
     /// More variables for `claude` (`#: env NAME=value`, one per line).
     pub env: Vec<(String, String)>,
+    /// `#: memory-root`: `claude` is told where its memory is, as Claude Switch tells a further
+    /// account whose `projects` folder is a link (see `memory_root`).
+    pub memory_root: bool,
     pub cols: u16,
     pub rows: u16,
     /// About how long it takes, for the time left.
@@ -107,6 +110,7 @@ fn scripts(dir: &Path) -> Result<Vec<Script>, String> {
             name: file.file_stem().unwrap().to_string_lossy().into_owned(),
             args: Vec::new(),
             env: Vec::new(),
+            memory_root: false,
             cols: 100,
             rows: 40,
             seconds: 45,
@@ -118,6 +122,7 @@ fn scripts(dir: &Path) -> Result<Vec<Script>, String> {
             match key {
                 "args" => script.args = value.split_whitespace().map(|a| a.replace("{scripts}", &folder)).collect(),
                 "seconds" => script.seconds = number("#: seconds N")?,
+                "memory-root" if value.trim().is_empty() => script.memory_root = true,
                 "env" => script.env.push(script_variable(value.trim()).ok_or(format!(
                     "{}: `#: env NAME=value`, NAME in capitals and not CLAUDE_CONFIG_DIR or ANTHROPIC_*",
                     file.display()
@@ -281,6 +286,49 @@ pub fn mmss(time: Duration) -> String {
 /// letter or digit becomes `-`.
 fn project_name(work: &Path) -> String {
     work.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// The variable Claude Switch sets for a session of a further account whose `projects` folder is a
+/// link to the first account's (`core::launch::MEMORY_VAR`): Claude Code then keeps a project's
+/// memory in `<its value>/projects/<project>/memory`. It is internal to Claude Code, so the script
+/// `memory-write` checks that it still works.
+const MEMORY_VAR: &str = "CLAUDE_CODE_REMOTE_MEMORY_DIR";
+
+/// For `#: memory-root`: the folder `claude` is told its memory is under, and in a few words
+/// which one. With an account whose `projects` is a link to the first account's, it is the folder
+/// Claude Switch names (its own rule, through the check's test program `cli_memory_root`), so the
+/// memory is the real one of the scratch project and goes with it. With any other account (the
+/// first, one with a `projects` folder of its own, an API key) it is a `.claude` folder in the
+/// scratch folder: the same thing as far as Claude Code sees, a memory folder outside the work
+/// folder, under a `.claude` folder, that is not in its config folder.
+fn memory_root(
+    setup: &Setup,
+    helper: Option<&Helper>,
+    out: &Path,
+    stop: &Arc<AtomicBool>,
+) -> Result<(PathBuf, &'static str), String> {
+    let config = setup.env.iter().find(|(name, _)| name == "CLAUDE_CONFIG_DIR").map(|(_, value)| PathBuf::from(value));
+    if let (Some(helper), Some(config)) = (helper, config) {
+        let linked = crate::record::linked_memory_root(helper, &config, out, stop.clone())
+            .map_err(|why| format!("memory-root: {why}"))?;
+        if let Some(root) = linked {
+            return Ok((root, "the account's projects folder is a link: the folder Claude Switch names"));
+        }
+    }
+    let root = setup.scratch.join("memory-root").join(".claude");
+    std::fs::create_dir_all(root.join("projects")).map_err(|e| format!("{}: {e}", root.display()))?;
+    // As it is on disk and spelled plainly: Claude Code compares paths as text.
+    let real = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    Ok((plain_path(&real), "a scratch folder: the account's projects folder is not a link"))
+}
+
+/// Windows' long-path prefix, which `canonicalize` gives and other programs do not spell.
+const LONG_PATH: &str = r"\\?\";
+
+/// A canonical path without Windows' long-path prefix.
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    PathBuf::from(text.strip_prefix(LONG_PATH).unwrap_or(&text))
 }
 
 fn local_data() -> PathBuf {
@@ -606,7 +654,29 @@ fn run_script(setup: &Setup, run: &Run, i: usize) {
     }
     let mut args = vec!["--model".to_owned(), setup.options.model.clone()];
     args.extend(script.args.iter().cloned());
-    let env: Vec<(String, String)> = setup.env.iter().chain(&script.env).cloned().collect();
+    let mut env: Vec<(String, String)> = setup.env.iter().chain(&script.env).cloned().collect();
+    // The app's own code for a branch: its test program, which never sees the key.
+    let remove = std::iter::once("ANTHROPIC_API_KEY".to_owned()).chain(setup.options.api_key_env.clone()).collect();
+    let helper = lock(&run.shared).check.clone().map(|program| Helper { program, remove });
+    let memory = if script.memory_root {
+        match memory_root(setup, helper.as_ref(), &dir, &run.stop) {
+            Ok((root, how)) => {
+                say(run, format!("          {name}: memory under {} ({how})", root.display()));
+                let project = project_name(&setup.work);
+                let memory = root.join("projects").join(&project).join("memory");
+                // What an earlier script or attempt of this run left: only ever the scratch work
+                // folder's memory, since the folder named may be a real account's.
+                if project.ends_with("-cs-compat-work") {
+                    let _ = std::fs::remove_dir_all(&memory);
+                }
+                env.push((MEMORY_VAR.to_owned(), root.to_string_lossy().into_owned()));
+                Some(memory)
+            }
+            Err(why) => return finish(Status::Error(why), Vec::new(), String::new()),
+        }
+    } else {
+        None
+    };
     let launch = Launch {
         program: "claude",
         cwd: &setup.work,
@@ -624,9 +694,8 @@ fn run_script(setup: &Setup, run: &Run, i: usize) {
     recorder.stop = Some(run.stop.clone());
     recorder.live = Some(run.live.clone());
     recorder.project = Some(setup.project.clone());
-    // The app's own code for a branch: its test program, which never sees the key.
-    let remove = std::iter::once("ANTHROPIC_API_KEY".to_owned()).chain(setup.options.api_key_env.clone()).collect();
-    recorder.helper = lock(&run.shared).check.clone().map(|program| Helper { program, remove });
+    recorder.memory = memory;
+    recorder.helper = helper;
     let note = match recorder.run(&script.body) {
         Ok(()) => String::new(),
         Err(Abort::Stopped) => return finish(Status::Skipped("stopped".to_owned()), Vec::new(), String::new()),
@@ -1101,6 +1170,32 @@ mod tests {
         let deny = all.iter().find(|s| s.name == "deny").expect("deny");
         let settings = deny.args.last().expect("its settings file");
         assert!(Path::new(settings).is_file(), "{settings}");
+        // Only the script about memory is told where memory is, and it looks at what was written.
+        let told: Vec<&str> = all.iter().filter(|s| s.memory_root).map(|s| s.name.as_str()).collect();
+        assert_eq!(told, ["memory-write"]);
+        for script in &all {
+            let looks = script.body.lines().any(|l| l.starts_with("memfiles "));
+            assert_eq!(looks, script.memory_root, "{}: memfiles needs `#: memory-root`", script.name);
+        }
+    }
+
+    #[test]
+    fn without_a_linked_account_memory_goes_to_a_claude_folder_in_the_scratch_folder() {
+        let scratch = std::env::temp_dir().join(format!("cs-recorder-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let mut setup = api_setup("CS_RECORDER_TEST_KEY");
+        setup.scratch = scratch.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        // No test program (and so no account to ask about): the scratch folder.
+        let (root, how) = memory_root(&setup, None, &scratch, &stop).unwrap();
+        assert!(how.starts_with("a scratch folder"));
+        assert!(root.join("projects").is_dir());
+        assert!(root.ends_with(Path::new("memory-root").join(".claude")), "{}", root.display());
+        let text = root.to_string_lossy();
+        assert!(!text.starts_with(LONG_PATH), "plainly spelled: {text}");
+        assert_eq!(plain_path(Path::new(r"\\?\C:\x\.claude")), Path::new(r"C:\x\.claude"));
+        assert_eq!(plain_path(Path::new(r"C:\x\.claude")), Path::new(r"C:\x\.claude"));
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
@@ -1197,6 +1292,7 @@ mod tests {
             body: String::new(),
             args: Vec::new(),
             env: Vec::new(),
+            memory_root: false,
             cols: 100,
             rows: 40,
             seconds: 1,

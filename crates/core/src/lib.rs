@@ -29,7 +29,6 @@ pub mod grouping;
 pub mod launch;
 pub mod marks;
 pub mod meaning;
-pub mod memory_dirs;
 mod merge;
 pub mod naming;
 mod prompt_clean;

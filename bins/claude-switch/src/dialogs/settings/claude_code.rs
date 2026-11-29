@@ -13,7 +13,6 @@ pub(super) const SET_THEME: u32 = 143;
 pub(super) const SET_CHROME: u32 = 144;
 pub(super) const SET_COMPACT: u32 = 145;
 pub(super) const SET_VERBOSE: u32 = 146;
-pub(super) const SET_LINKS: u32 = 147;
 
 const CHOICES: [(u32, Setting); 4] = [
     (SET_MODEL, Setting::Model),
@@ -29,7 +28,7 @@ const SWITCHES: [(u32, Setting, bool); 3] = [
 ];
 
 pub(super) fn owns(id: u32) -> bool {
-    (SET_MODEL..=SET_LINKS).contains(&id)
+    (SET_MODEL..=SET_VERBOSE).contains(&id)
 }
 
 /// A choice's options, labels with the value each saves (`None`: the key is removed, so Claude
@@ -98,33 +97,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         let row = Row::toggle(id, label, on);
         rows.push(if id == SET_CHROME { row.help("These three apply to new sessions.") } else { row });
     }
-    // A further account's projects folder is a link to the first account's, and Claude Code asks
-    // before every memory write through it. On: Switch adds the linked folder once to
-    // permissions.additionalDirectories. Off: nothing more is added; entries stay until removed by
-    // hand.
-    rows.push(Row::header("Accounts"));
-    let on = st.config.settings_share.memory_dirs;
-    rows.push(
-        Row::toggle(SET_LINKS, "Memory without asking", on)
-            .help("Added once to each settings file; off removes nothing. Off and on tries again."),
-    );
     rows
 }
 
 /// A change on the page: saved in the master and shared, then the page is read again.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
-    if let (SET_LINKS, Value::Bool(on)) = (id, &value) {
-        st.config.settings_share.memory_dirs = *on;
-        if *on {
-            // Off and on again: files left as the user's to fix are tried again.
-            st.retry_memory_dirs();
-        } else {
-            st.stop_memory_dirs();
-            st.save_config();
-        }
-        refresh(st);
-        return;
-    }
     let change = match value {
         Value::Choice(i) => CHOICES.iter().find(|(c, _)| *c == id).and_then(|&(_, setting)| {
             let (list, _) = options(st, setting);
