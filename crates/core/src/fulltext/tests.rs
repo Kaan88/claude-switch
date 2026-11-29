@@ -166,6 +166,14 @@ fn a_dotted_capital_i_is_found_by_a_plain_i_and_highlighted_whole() {
             assert_eq!(hit.line[hit.matches[0].clone()].to_lowercase().replace('\u{307}', ""), "istanbul");
         }
     }
+    // A decomposed `I` + U+0307 at the match's end is highlighted with its dot.
+    let mut hit = None;
+    Query::new("gezi")
+        .unwrap()
+        .scan(body("GEZI\u{307} plan").as_bytes(), || false, |h| hit = Some(h.shown[0].clone()))
+        .unwrap();
+    let hit = hit.unwrap();
+    assert_eq!(&hit.line[hit.matches[0].clone()], "GEZI\u{307}");
 }
 
 #[test]

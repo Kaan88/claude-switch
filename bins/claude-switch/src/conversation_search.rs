@@ -47,8 +47,11 @@ impl Search {
 
     pub fn status(&self, query: &str, visible: usize) -> String {
         let (_, words) = crate::list::search::conversation_split(query);
-        if words.is_empty() {
+        if query.trim().is_empty() {
             "Type to search prompts and replies".into()
+        } else if words.is_empty() {
+            // Only filters so far (`in:cornell`): they pick the sessions, a word is still missing.
+            "Add a word to look for in these sessions".into()
         } else if self.due.is_some() || self.worker.is_some() {
             format!("Searching\u{2026}  {visible} found")
         } else if self.failed {
@@ -283,7 +286,15 @@ mod tests {
         app.search.set_text(&format!("in:{folder}"));
         app.restart_conversation_search(now);
         assert!(!app.start_conversation_search(now + PAUSE), "filters alone look for nothing");
-        assert_eq!(app.conversation_search.status(app.search.text(), 0), "Type to search prompts and replies");
+        assert_eq!(app.conversation_search.status(app.search.text(), 0), "Add a word to look for in these sessions");
+        assert_eq!(app.conversation_search.status("", 0), "Type to search prompts and replies");
+        // `key: value` with nothing else to look for: the value is what is looked for.
+        assert_eq!(found(&mut app, "name: splitter"), all);
+        assert_eq!(found(&mut app, "branch: splitter"), all);
+        assert!(app.conversation_search.status("name: splitter", 0) != "Add a word to look for in these sessions");
+        // With another word, the spaced form is a filter again.
+        assert!(found(&mut app, "folder: no-such-folder splitter").is_empty());
+        assert_eq!(found(&mut app, &format!("in: {folder} splitter")), narrowed);
     }
 
     #[test]

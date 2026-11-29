@@ -90,6 +90,23 @@ struct Token<'a> {
     word_at: usize,
     value: &'a str,
     phrase: bool,
+    /// A `"phrase` whose closing quote is not typed yet: it runs to the end of the text.
+    open: bool,
+}
+
+/// Quotes and brackets a word is wrapped in (`'turkish'`, `` `parser` ``, `“draft”`, `(draft)`):
+/// not part of what is looked for.
+const WRAPPERS: &[char] =
+    &['"', '\'', '`', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{AB}', '\u{BB}', '(', ')', '[', ']', '{', '}'];
+
+/// A typed word without the quotes or brackets around it and the sentence punctuation after it
+/// ("parser.", "plan B,"), unless nothing would be left.
+fn bare_word(word: &str) -> &str {
+    let word = word.trim_matches(WRAPPERS);
+    match word.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim_end_matches(WRAPPERS) {
+        "" => word,
+        bare => bare,
+    }
 }
 
 /// The field filter `text` begins with (`title:`), and the key's length with its colon.
@@ -122,14 +139,14 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
             }
         }
         let body = &text[start..];
-        let (value, phrase, used) = if let Some(after) = body.strip_prefix('"') {
+        let (value, phrase, open, used) = if let Some(after) = body.strip_prefix('"') {
             let end = after.find('"').unwrap_or(after.len());
-            (&after[..end], true, 1 + end + usize::from(end < after.len()))
+            (&after[..end], true, end == after.len(), 1 + end + usize::from(end < after.len()))
         } else {
             let end = body.find(char::is_whitespace).unwrap_or(body.len());
-            (body[..end].trim_matches('"'), false, end)
+            (bare_word(&body[..end]), false, false, end)
         };
-        out.push(Token { field, key, word_at: start, value, phrase });
+        out.push(Token { field, key, word_at: start, value, phrase, open });
         at = start + used;
     }
     out
@@ -210,10 +227,18 @@ pub fn prefix_plain(text: &str, field: Field) -> String {
     out
 }
 
+/// The text ends inside a `"phrase` whose closing quote is not typed yet.
+pub fn open_quote(text: &str) -> bool {
+    tokens(text).last().is_some_and(|t| t.open)
+}
+
 /// In conversations: the words that pick sessions (title, name, folder, branch), and the rest,
-/// which are what to look for inside them (a `prompt:` word among them).
+/// which are what to look for inside them (a `prompt:` word among them). A word given to a filter
+/// across a space (`name: code-review`) stays a word to look for when nothing else would be
+/// left to look for, as it was before that form took a word.
 pub fn conversation_split(text: &str) -> (Query, String) {
     let mut filters = Vec::new();
+    let mut spaced = Vec::new();
     let mut words = Vec::new();
     for t in tokens(text) {
         let value = fold(t.value);
@@ -221,9 +246,19 @@ pub fn conversation_split(text: &str) -> (Query, String) {
             continue;
         }
         match t.field {
-            Some(f) if f.picks_sessions() => filters.push(Term { field: t.field, text: value, phrase: t.phrase }),
+            Some(f) if f.picks_sessions() => {
+                spaced.push(t.word_at > t.key.end);
+                filters.push(Term { field: t.field, text: value, phrase: t.phrase });
+            }
             _ => words.push(value),
         }
+    }
+    if words.is_empty() && spaced.contains(&true) {
+        let mut kept = Vec::new();
+        for (term, spaced) in filters.into_iter().zip(spaced) {
+            if spaced { words.push(term.text) } else { kept.push(term) }
+        }
+        filters = kept;
     }
     (Query { raw: String::new(), terms: filters }, words.join(" "))
 }
@@ -277,23 +312,41 @@ fn fold(text: &str) -> String {
     folded(text.trim()).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
 }
 
-/// `c` begins a word after `prev` and before `next`: after a separator or the start, a lower to
-/// upper case change, or a letter to digit change (as the toolkit's fuzzy matcher sees words),
-/// or the last capital of a run of capitals that a lower-case letter follows ("Server" in
-/// "HTTPServer").
-fn word_start(prev: Option<char>, c: char, next: Option<char>) -> bool {
+/// `rest` begins a word after `prev`: after a separator or the start, a lower to upper case
+/// change, or a letter to digit change (as the toolkit's fuzzy matcher sees words), or at the
+/// last capital of a run of capitals that lower-case letters follow ("Server" in "HTTPServer"),
+/// but not one a plural's lone "s" follows ("PDFs", "APIs").
+fn word_start(prev: Option<char>, rest: &str) -> bool {
+    let mut ahead = rest.chars();
+    let Some(c) = ahead.next() else { return false };
+    let (next, after) = (ahead.next(), ahead.next());
+    let plural = next == Some('s') && !after.is_some_and(char::is_lowercase);
     c.is_alphanumeric()
         && prev.is_none_or(|p| {
             !p.is_alphanumeric()
                 || (p.is_lowercase() && c.is_uppercase())
                 || (p.is_alphabetic() && c.is_numeric())
-                || (p.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase))
+                || (p.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase) && !plural)
         })
 }
 
+/// A path's start that a search word may begin with (`~/.claude`, `./src`, `../foo`): the
+/// sessions' paths are absolute, so the word is looked for without it.
+fn without_path_start(low: &str) -> &str {
+    let mut word = low;
+    while let Some(rest) = ["~/", "~\\", "./", ".\\", "../", "..\\"].iter().find_map(|p| word.strip_prefix(p)) {
+        word = rest;
+    }
+    if word.is_empty() { low } else { word }
+}
+
+/// A word that begins with one of these, or with a symbol or emoji, matches as written.
+const LITERAL_START: &str = ".#-@$~/+";
+
 fn starts_with_folded(text: &str, low: &str) -> bool {
     let mut t = folded(text);
-    low.chars().all(|c| t.next().is_some_and(|d| d == c || (c == ' ' && d.is_whitespace())))
+    let slash = |c: char| c == '/' || c == '\\';
+    low.chars().all(|c| t.next().is_some_and(|d| d == c || (c == ' ' && d.is_whitespace()) || (slash(c) && slash(d))))
 }
 
 /// `low`'s letters and digits run on from the start of `text` through the next words, the
@@ -324,22 +377,21 @@ fn joined_words(text: &str, low: &str) -> bool {
 }
 
 /// A word of `text` (or a camelCase part of one) begins with `low`, or with consecutive words
-/// (see [`joined_words`]). A word that does not begin with a letter or digit (`.env`, `#42`,
-/// `--resume`, an emoji) matches as written, anywhere.
+/// (see [`joined_words`]). A word that begins with `. # - @ $ ~ / +` (`.env`, `#42`,
+/// `--resume`), a symbol or an emoji matches as written, anywhere, after a path's start such as
+/// `~/` is dropped; other punctuation in front (`_private`) reaches the letters after it.
 fn word_match(text: &str, low: &str) -> bool {
-    if !low.starts_with(char::is_alphanumeric) {
+    let low = without_path_start(low);
+    if low.starts_with(|c: char| !c.is_alphanumeric() && (LITERAL_START.contains(c) || !c.is_ascii())) {
         return phrase_match(text, low);
     }
     let mut prev = None;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let next = chars.peek().map(|&(_, n)| n);
-        if word_start(prev, c, next) && (starts_with_folded(&text[i..], low) || joined_words(&text[i..], low)) {
-            return true;
-        }
+    text.char_indices().any(|(i, c)| {
+        let rest = &text[i..];
+        let hit = word_start(prev, rest) && (starts_with_folded(rest, low) || joined_words(rest, low));
         prev = Some(c);
-    }
-    false
+        hit
+    })
 }
 
 /// `low` appears anywhere in `text`, case and runs of whitespace aside.
@@ -356,7 +408,10 @@ fn fuzzy_match(text: &str, word: &str) -> bool {
     }
     let Some(m) = fuzzy::score(word, text) else { return false };
     let chars: Vec<char> = text.chars().take(fuzzy::MAX_CANDIDATE).collect();
-    let begins = |j: usize| word_start(j.checked_sub(1).map(|p| chars[p]), chars[j], chars.get(j + 1).copied());
+    let begins = |j: usize| {
+        let rest: String = chars[j..].iter().take(3).collect();
+        word_start(j.checked_sub(1).map(|p| chars[p]), &rest)
+    };
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for &at in &m.positions {
         let at = at as usize;
@@ -630,6 +685,76 @@ mod tests {
         assert!(word_match("fix the parser", "parser."), "trailing punctuation still drops");
         let f = fields(None, "Ship 🚀 today", "", "a");
         assert!(Query::parse("🚀").score(&f).is_some() && Query::parse("🎉").score(&f).is_none());
+    }
+
+    #[test]
+    fn plural_acronyms_stay_one_word() {
+        assert!(!word_match("Merge the PDFs", "fs") && !word_match("Call the APIs", "is"));
+        assert!(!word_match("Fix the IDs list", "ds"));
+        assert!(word_match("Merge the PDFs", "pdfs") && word_match("Call the APIs", "api"));
+        assert!(word_match("HTTPServer", "server") && word_match("XMLParser", "parser"));
+        assert!(word_match("HTTPSession", "session"), "an s that starts a longer word still splits");
+        assert!(!fuzzy_match("PDFs", "fs"), "in a label too");
+    }
+
+    #[test]
+    fn quoted_or_bracketed_words_are_found_by_their_letters() {
+        let f = fields(None, "Turkish subtitle draft for the parser", "", "a");
+        let hit = |q: &str| Query::parse(q).score(&f).is_some();
+        for q in [
+            "'turkish'",
+            "`parser`",
+            "\u{201C}turkish\u{201D}",
+            "\u{2018}draft\u{2019}",
+            "(draft)",
+            "[draft]",
+            "{draft}",
+            "'turkish subtitle'",
+            "title:'turkish'",
+            "(draft).",
+            "\u{AB}draft\u{BB}",
+        ] {
+            assert!(hit(q), "{q}");
+        }
+        assert!(!hit("'caustica'") && !hit("(caustica)"));
+        assert_eq!(Query::parse("'turkish subtitle'").terms.len(), 2, "two words, both must match");
+        assert!(is_blank("()") && is_blank("''"));
+        // Sentence punctuation after a word, even a single letter, is dropped.
+        let plan = fields(None, "Ship plan B", "", "a");
+        assert!(Query::parse("b.").score(&plan).is_some() && Query::parse("B,").score(&plan).is_some());
+        assert!(Query::parse("c++").score(&plan).is_none(), "but not a + or #");
+    }
+
+    #[test]
+    fn path_starts_reach_the_path() {
+        let f = Fields { path: "C:\\Users\\me\\.claude\\projects", ..fields(None, "x", "", "projects") };
+        let hit = |q: &str| Query::parse(q).score(&f).is_some();
+        assert!(hit("~/.claude") && hit("~/.claude/projects") && hit("in:~/.claude"));
+        let src = Fields { path: "C:\\work\\app\\src", ..fields(None, "x", "", "src") };
+        assert!(Query::parse("./src").score(&src).is_some() && Query::parse("../app").score(&src).is_some());
+        assert!(Query::parse("../../app/src").score(&src).is_some());
+        assert!(Query::parse("~/.cargo").score(&f).is_none());
+        assert!(word_match("C:\\work\\app", "work/app"), "either slash");
+    }
+
+    #[test]
+    fn conversations_keep_a_spaced_filter_word_when_nothing_else_is_looked_for() {
+        use Field::*;
+        let (filters, words) = conversation_split("name: code-review");
+        assert!(filters.terms.is_empty() && words == "code-review");
+        assert_eq!(conversation_split("title: Foo").1, "foo");
+        let (filters, words) = conversation_split("branch: main caustica");
+        assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Branch), "main", false)], "caustica"));
+        let (filters, words) = conversation_split("in:cornell");
+        assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Folder), "cornell", false)], ""), "no space");
+        let (filters, words) = conversation_split("in:cornell name: parser");
+        assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Folder), "cornell", false)], "parser"));
+    }
+
+    #[test]
+    fn an_unclosed_quote_is_seen() {
+        assert!(open_quote("caustica \"two wor") && open_quote("\"") && open_quote("a \"b c "));
+        assert!(!open_quote("\"two words\"") && !open_quote("a\"b") && !open_quote("caustica"));
     }
 
     #[test]

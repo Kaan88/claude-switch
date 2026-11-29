@@ -53,7 +53,9 @@ impl AppState {
         let text = self.search.text().to_owned();
         let rewritten = match field {
             Some(f) if conversations && !search::has_prefix(&text, true) => {
-                format!("{} {}", text.trim_end(), f.key())
+                // An unclosed `"phrase` is closed first, or it would swallow the prefix.
+                let close = if search::open_quote(&text) { "\"" } else { "" };
+                format!("{}{close} {}", text.trim_end(), f.key())
             }
             _ => search::retarget(&text, conversations, field),
         };
@@ -280,6 +282,20 @@ mod tests {
         st.pick_field(Some(Field::Folder));
         typed(&mut st, "title:a name:b c");
         assert_eq!(st.lit_field(), None);
+    }
+
+    #[test]
+    fn a_chip_picked_after_an_unclosed_quote_closes_it_first() {
+        let mut st = demo();
+        typed(&mut st, "x");
+        st.toggle_conversation_search(std::time::Instant::now());
+        typed(&mut st, "caustica \"two wor");
+        st.pick_field(Some(Field::Folder));
+        assert_eq!(st.search.text(), "caustica \"two wor\" in:");
+        assert_eq!(st.lit_field(), Some(Some(Field::Folder)), "the prefix is a filter, not part of the phrase");
+        typed(&mut st, "caustica \"two words\"");
+        st.pick_field(Some(Field::Branch));
+        assert_eq!(st.search.text(), "caustica \"two words\" branch:");
     }
 
     #[test]

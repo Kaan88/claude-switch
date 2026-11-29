@@ -216,7 +216,12 @@ impl Query {
         for word in &self.0 {
             for (start, part) in folded_excerpt.match_indices(word) {
                 let a = offsets.partition_point(|&(pos, _)| pos <= start) - 1;
-                let b = offsets.partition_point(|&(pos, _)| pos < start + part.len());
+                let mut b = offsets.partition_point(|&(pos, _)| pos < start + part.len());
+                // A char that folded to nothing right after the match (the dot of a decomposed
+                // `I` + U+0307) belongs to it.
+                while b + 1 < offsets.len() && offsets[b + 1].0 == offsets[b].0 {
+                    b += 1;
+                }
                 ranges.push(offsets[a].1..offsets[b].1);
             }
         }

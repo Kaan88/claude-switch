@@ -1358,10 +1358,14 @@ bounded transcript tail.
 The search splits into words and `"quoted phrases"`; every word must match somewhere in the
 session, case aside (Unicode case folding). Long texts (the original title, the last prompt and
 the path) match a word only where one of their words, or a camelCase part of one, begins with it
-("server" in "HTTPServer" too), or begins a run of whole words with the separators dropped
-("turkishsub" for "Turkish subtitle"; a one-letter word does not join, and a search word with a
-single letter or digit, such as `c++`, is never taken as such a run). A search word that does not
-begin with a letter or digit (`.env`, `#42`, `--resume`, an emoji) matches as written, anywhere.
+("server" in "HTTPServer" too, but not "s" in "PDFs" or "APIs"), or begins a run of whole words
+with the separators dropped ("turkishsub" for "Turkish subtitle"; a one-letter word does not
+join, and a search word with a single letter or digit, such as `c++`, is never taken as such a
+run). Quotes and brackets around a typed word (`'turkish'`, `` `parser` ``, curly quotes,
+`(draft)`) and sentence punctuation after it (`parser.`, `B,`) are not looked for. A search word
+that then begins with `. # - @ $ ~ / +`, a symbol or an emoji (`.env`, `#42`, `--resume`) matches
+as written, anywhere, after a path's start (`~/`, `./`, `../`) is dropped and with either slash
+matching either; other punctuation in front (`_private`) reaches the letters after it.
 Short labels (the local name, the folder name, the branch, the
 topic and, where the list groups by project, the project name) take those and also the toolkit's
 fuzzy match, but only one whose runs of consecutive matched letters each begin a word or are at
@@ -1451,9 +1455,11 @@ the field, or switching modes cancels the scan; there is no persistent index.
 The search takes the list's `title:`, `name:`, `folder:`/`in:` and `branch:` filters to pick which
 sessions are scanned, matched as in the list; the other words (a `prompt:` word among them, since
 the conversation holds the prompts) are the terms, so `in:cornell caustica` scans only sessions in
-a folder matching "cornell" for "caustica". Filters with no other word scan nothing. The field
+a folder matching "cornell" for "caustica". Filters with no other word scan nothing and the status
+asks for a word, except that a word given to a filter across a space (`name: code-review`) is
+then looked for instead, as before that form took a word. The field
 chips show here too without Prompt: one lights when the filters all name its field, picking it
-rewrites them (mixed ones too), picking one with no filter typed adds its prefix at the end for the value to type,
+rewrites them (mixed ones too), picking one with no filter typed adds its prefix at the end for the value to type (closing an open `"` first),
 and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
 text, but only a folder limit carries over as a filter: a Folder chip picked in the list becomes
 the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` stays. Any other

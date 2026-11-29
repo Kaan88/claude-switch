@@ -12,7 +12,11 @@
   with plain words, also with a space after the colon (`title: turkish`). The search box's
   tooltip lists them.
 - A search word that starts with punctuation or is an emoji (`.env`, `#42`, `--resume`) matches
-  as written; `c++` no longer finds every word starting with "c"; "server" finds "HTTPServer".
+  as written, and `~/.claude` or `./src` finds the path; `c++` no longer finds every word
+  starting with "c"; "server" finds "HTTPServer", while "fs" does not find "PDFs". Quotes and
+  brackets around a word (`'turkish'`, `(draft)`) and a full stop or comma after it are ignored.
+- In conversations, `name: code-review` with nothing else typed looks for "code-review", and
+  filters alone ask for a word to look for.
 - When the search finds nothing, **Search in conversations** (or Enter) looks for the same text
   in prompts and replies.
 - While you search, a row of chips (All, Title, Name, Folder, Prompt, Branch) limits the words
