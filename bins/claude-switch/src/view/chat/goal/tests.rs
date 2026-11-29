@@ -900,6 +900,8 @@ fn resuming_an_mcp_pause_bypasses_the_open_ids_in_both_send_gates_but_not_new_jo
     tick(&mut f, goal::BACKGROUND_WAIT);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
     f.tab().pane.as_mut().unwrap().model.mcp_tasks.push(mcp_task(9, "k-open-on-resume"));
+    // The transcript has gone on past both tasks' calls by the time the user resumes.
+    answer(&mut f, 50, "Both tasks are still running.");
     let id = f.tab().id;
     f.app.toggle_goal(id);
     reminded(&mut f);
@@ -1020,5 +1022,43 @@ fn a_carried_goal_in_a_new_tab_waits_at_idle_for_the_handover_prompt() {
     prompt(&mut f, 10, "This is the handover.");
     answer(&mut f, 100, "I read the handover.");
     idle(&mut f);
+    reminded(&mut f);
+}
+
+#[test]
+fn an_echo_cut_short_by_terminal_input_never_counts_even_once_its_notice_has_cleared() {
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    f.tab().pane.as_mut().unwrap().note_terminal_input();
+    assert!(!f.chat().goal_echo_pending() && f.chat().error.is_some());
+    // The input is clean and quiet again before the goal looks: the recovery notice clears.
+    idle(&mut f);
+    f.pass(SECOND * 5);
+    assert!(f.chat().error.is_none(), "the race: nothing in the box says the reminder failed");
+    let now = f.now;
+    f.app.goal_tick(now, true);
+    assert!(f.writes().is_empty());
+    assert_eq!((goal(&mut f).status, goal(&mut f).total), (Status::Paused(Paused::Failed), 0));
+}
+
+#[test]
+fn only_mcp_tasks_started_since_the_goal_was_set_hold_it_and_one_resume_is_enough() {
+    // A task from before the goal (before a `/resume`) that never reported does not hold it.
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-before")];
+    answer(&mut f, 50, "Started a job.");
+    set(&mut f);
+    reminded(&mut f);
+    // A goal read back after a restart: one Resume skips what is still open.
+    let mut f = live();
+    let id = f.tab().id;
+    f.app.marks.set_goal(OLD, GOAL);
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-before")];
+    answer(&mut f, 50, "Started a job.");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Restored));
+    f.app.toggle_goal(id);
     reminded(&mut f);
 }

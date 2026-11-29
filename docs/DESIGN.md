@@ -1080,19 +1080,30 @@ and anything else that keeps the input from reading idle.
 ten minutes. If the shell is still running then, Switch sends the reminder once the usual gate
 allows it; a server left running must not hold the goal for good. A subagent still listed as
 running after the wait pauses the goal instead, since the agent may ask for permission. Switch
-also holds reminders while any MCP background task is open. The result of a recorded MCP call
-names the task it moved to the background, and a notification with that task ID closes it
-regardless of status (a recorded stop also closes it). The ten-minute wait starts when MCP work
-first holds a reminder and restarts whenever the set of open tasks being waited on changes.
-On timeout Switch pauses with a note instead of prompting Claude to poll; Resume skips the task
-IDs still open at that moment for this goal in this session. New tasks still hold it. If a
-notification starts a turn, Switch waits for that turn to end before it sends.
+also holds reminders while an MCP background task of the goal's is open. The result of a
+recorded MCP call names the task it moved to the background, and a notification with that task
+ID closes it regardless of status (a recorded stop also closes it). Only tasks whose call is
+recorded at or past where the transcript ended when the goal was set or last resumed are the
+goal's (in a handover's new session, all of its tasks): a task started before a `/resume`, by a
+process that is gone, or one the user resumed past never holds it, however long it stays open
+without a notification. That point is always at or after the current Claude Code process
+attached, since a goal lives in one tab, a tab runs one process, and a goal opened again comes
+back paused until Resume moves the point. A wake from WAITING moves where answers are read
+from, not this point. The ten-minute wait starts when MCP work first holds a reminder and
+restarts whenever the set of open tasks being waited on changes. On timeout Switch pauses with a
+note instead of prompting Claude to poll; any Resume (from that pause or any other, including a
+goal read back after a restart) skips the tasks still open then. Tasks started later still hold
+it. If a notification starts a turn, Switch waits for that turn to end before it sends.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
 line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
 permission prompt nor a new turn gets the Enter. The box is locked only while the send is staged.
-If nothing was typed, Switch drops the draft and tries again later. If the paste or echo fails,
+If nothing was typed, Switch drops the draft and tries again later. The staging records what
+became of the paste (entered, withdrawn after a delivery, or not entered) where it ends, and the
+goal counts a reminder only when Enter went on its echo, never from what the box shows: an echo
+cut short by terminal input whose notice has already cleared still pauses the goal instead of
+being counted. If the paste or echo fails,
 Switch clears the box and withdraws its paste with Ctrl+U when the same session's input is
 visible, at rest and still shows the exact reminder or the same marker seen during echo.
 A failed paste write is withdrawn by exact text only. If a delivery interrupted the echo and
@@ -1108,23 +1119,42 @@ for a missing turn end.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
 
-- **GOAL MET**, **GOAL BLOCKED** or **GOAL WAITING** in the last text Claude wrote in the turn that ended (not
-  what it wrote before more work: "GOAL BLOCKED on the fixture, let me look…" in the middle of
-  a turn that went on says nothing; within that text the last eligible phrase wins). Only text written
-  since the goal was set or resumed counts, so Resume, "Take goal up again" or a new goal is not
-  undone by the turn before. The phrase counts only in capitals at the start of a line, Markdown
-  marks aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`, `1. GOAL MET`, an emoji before
-  it): never inside a sentence, a quotation mark, a block quote, a table row starting with `|`,
-  or a code block (four spaces make one only outside a list). Adjacent lines or list items that
-  name different statuses are treated as a restatement, not as answers. The phrase can
-  stand alone or be followed by a reason (`GOAL BLOCKED (need access)`, `GOAL WAITING for a report`,
-  `GOAL MET — all tests pass`). Bare GOAL MET requires a separator before a reason; closing
-  Markdown marks suffice. Questions and wording about the phrase do not count. Directly after
-  it, words such as "should", "isn't" or "criteria" make a description; after a colon or dash,
-  only "if", "when", "once", "unless", "would" or "means" do (except "once" can give the end of a
-  WAITING reason). A period or exclamation mark can start a new sentence about the work. A BLOCKED
-  reason shows on the chip's line (the rest of the line, else the next line, at most 200 characters plus an
-  ellipsis if cut).
+- **GOAL MET**, **GOAL BLOCKED** or **GOAL WAITING** in the last text Claude wrote in the turn
+  that ended (not what it wrote before more work: "GOAL BLOCKED on the fixture, let me look…" in
+  the middle of a turn that went on says nothing). Only text written since the goal was set or
+  resumed counts, so Resume, "Take goal up again" or a new goal is not undone by the turn
+  before. Code blocks (fenced, or four spaces outside a list) and block quotes are left out
+  entirely. Then two rules, meant to be read without a word list per punctuation mark:
+
+  1. *At the start of a line.* A line that starts with the phrase in capitals counts, list and
+     Markdown marks or an emoji before it aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`,
+     `1. GOAL MET`, `✅ GOAL MET`, a line indented under a list item), never one inside a
+     sentence, a quotation mark or a table row starting with `|`. What decides is what follows
+     the phrase, closing Markdown marks and spaces aside. Nothing, or punctuation and a reason,
+     counts (`GOAL BLOCKED: would need admin rights`, `GOAL BLOCKED (need access)`, `GOAL
+     WAITING — once the build finishes`). A `?` before any word is a question. Directly a word
+     such as is, means, would, should, can, could, will, was, are, isn't, doesn't, does, may,
+     must, vs, criteria, to, at, as, when, if, once, unless, and, or makes a sentence about the
+     phrase (`GOAL MET means done`, `` `GOAL MET` would end the reminders ``, `GOAL BLOCKED if
+     I need you`). Any other word directly after it is a reason (`GOAL BLOCKED due to…`, `GOAL
+     WAITING for a report`). GOAL MET is held to more, since a wrong MET deletes the goal: a
+     word directly after it must start with a capital or a digit (`**GOAL MET** All tests
+     pass`, not `` `GOAL MET` ends the reminders ``), and after a colon, dash or bracket (not a
+     full stop) if, when, once, unless, would or means still make it a condition (`GOAL MET —
+     when the tests pass`). Of several lines that count, the last wins.
+  2. *One phrase only.* If the text names two or more different phrases anywhere (one line or
+     several: a list, a table, paragraphs, inline code or quotation marks), it restates the
+     instruction and says nothing, whatever its lines look like. One exception: a BLOCKED or
+     WAITING line still counts when it names no other phrase itself and no other phrase starts
+     a line or sits in a table ("I will say GOAL MET when it is done." followed by a line
+     "GOAL BLOCKED: no key"). GOAL MET has no exception.
+
+  The costs are deliberately uneven. A single-phrase conditional such as `GOAL BLOCKED (if I
+  need you)` or `GOAL BLOCKED: if I need you` reads as blocked: a pause costs one click on
+  Resume, while a missed one keeps reminders coming. An answer that changes its mind ("GOAL
+  BLOCKED…" then "GOAL MET") says nothing, and the next reminder asks again. A BLOCKED reason
+  shows on the chip's line (the rest of the line, else the next line, at most 200 characters
+  plus an ellipsis if cut).
   The phrases are read before the limit and even before the first reminder after a handover
   (which tells the new chat the phrases). Nothing overrules BLOCKED: only the user's Resume
   starts the reminders again. A wrong match costs one click.

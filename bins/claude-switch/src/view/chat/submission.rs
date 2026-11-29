@@ -13,8 +13,8 @@ use crate::{state::AppState, tabs::Tab};
 pub(super) use report::CliReport;
 use report::local_reports;
 use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
-pub(super) use stages::CommandResult;
 pub(super) use stages::Staging;
+pub(super) use stages::{CommandResult, GoalOutcome};
 use stages::{
     CommandWait, Completion, EchoWait, EnterOnly, GoalPaste, LinesWait, Owned, OwnedStep, Recovery, Sent, Stamp,
     Takeback, can_confirm, can_withdraw, recovery_ready, shown_exactly, shows_sent,
@@ -246,6 +246,7 @@ impl Chat {
             });
             if owned.goal.is_some() {
                 self.error = Some(GOAL_LEFT);
+                self.staging.goal_outcome = Some(GoalOutcome::Failed);
             }
         }
         let echo = self.staging.echo.take_if(|wait| !keep_rename || !wait.rename);
@@ -275,6 +276,9 @@ impl Chat {
                 if goal {
                     self.editor.set(String::new());
                     self.editor.clear_history();
+                    // Not entered. Said here, not read later from the box: a cleared recovery
+                    // notice must not make it look sent.
+                    self.staging.goal_outcome = Some(GoalOutcome::Failed);
                 }
                 self.staging.recovery =
                     Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..wait.stamp }, !wait.images.is_empty()));
@@ -331,8 +335,8 @@ impl Chat {
         self.staging.owned.as_ref().and_then(|owned| owned.goal.as_ref()).is_some_and(|paste| paste.retry_on_clean)
     }
 
-    pub(super) fn take_goal_recovered(&mut self) -> bool {
-        std::mem::take(&mut self.staging.goal_recovered)
+    pub(super) fn take_goal_outcome(&mut self) -> Option<GoalOutcome> {
+        self.staging.goal_outcome.take()
     }
 
     /// An ended process or a dropped rename must not leave an owned command blocking Chat.
@@ -861,6 +865,7 @@ impl AppState {
                         if let Some(paste) = wait.goal {
                             let chat = &mut tab.pane.as_mut().unwrap().chat;
                             if entered {
+                                chat.staging.goal_outcome = Some(GoalOutcome::Entered);
                                 tab.goal_sending = end;
                                 let sent = chat.staging.sent.last_mut().unwrap();
                                 sent.goal = true;
@@ -1350,8 +1355,9 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             chat.staging.result = Some(result);
         }
         if goal {
-            chat.staging.goal_recovered = retry_on_clean && result == CommandResult::Withdrawn;
-            if chat.staging.goal_recovered {
+            let recovered = retry_on_clean && result == CommandResult::Withdrawn;
+            chat.staging.goal_outcome = Some(if recovered { GoalOutcome::Recovered } else { GoalOutcome::Failed });
+            if recovered {
                 chat.error = None;
             } else {
                 chat.refused(if result == CommandResult::Withdrawn { GOAL_WITHDRAWN } else { GOAL_LEFT }, None);
@@ -1788,7 +1794,7 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         retry_on_clean: false,
     });
     if goal.is_some() {
-        tab.pane.as_mut().unwrap().chat.staging.goal_recovered = false;
+        tab.pane.as_mut().unwrap().chat.staging.goal_outcome = None;
     }
     let picture = !images.is_empty();
     let expected = std::str::from_utf8(paste)

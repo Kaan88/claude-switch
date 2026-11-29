@@ -11,7 +11,7 @@ use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus, Pri
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
 
-use super::submission::{self, Intent};
+use super::submission::{self, GoalOutcome, Intent};
 use super::{Control, MenuMode, Reason};
 use crate::dialogs::{self, NameFor};
 use crate::state::{AppState, MenuKind, Target};
@@ -280,12 +280,18 @@ pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
     pane.model.agents.iter().any(|agent| pane.model.agent_status(agent).state == State::Running)
 }
 
-fn open_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = &str> {
-    pane.model.mcp_tasks.iter().filter(|task| task.status == McpStatus::Running).map(|task| task.id.as_str())
+/// The MCP background tasks still open: their IDs and where the calls that started them are
+/// recorded (the goal only waits for tasks started since it was set or resumed).
+fn open_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
+    pane.model
+        .mcp_tasks
+        .iter()
+        .filter(|task| task.status == McpStatus::Running)
+        .map(|task| (task.id.as_str(), task.tool.offset))
 }
 
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
-    open_mcp(pane).any(|id| !goal.ignores_mcp(id))
+    open_mcp(pane).any(|(_, start)| goal.holds_mcp(start))
 }
 
 impl Tab {
@@ -353,15 +359,18 @@ impl AppState {
                 return Step::Wait;
             }
             tab.goal_sending = None;
-            if chat.take_goal_recovered() {
-                // A delivery won the input. The unsent reminder does not count, and the
-                // normal turn/gate checks decide when to stage it again.
-                return Step::Changed;
-            }
-            if chat.error.is_none() && chat.editor.text.is_empty() && !chat.goal_withdrawing() {
-                goal.sent(end);
-            } else if goal.active() {
-                goal.failed();
+            match chat.take_goal_outcome() {
+                Some(GoalOutcome::Entered) => goal.sent(end),
+                // A delivery won the input. The unsent reminder does not count, and the normal
+                // turn and gate checks decide when to stage it again.
+                Some(GoalOutcome::Recovered) => {}
+                // Not entered, or nothing says it was (a withdrawal still on its way): never
+                // counted from what the box happens to show.
+                Some(GoalOutcome::Failed) | None => {
+                    if goal.active() {
+                        goal.failed();
+                    }
+                }
             }
             return Step::Changed;
         }
@@ -459,7 +468,7 @@ impl AppState {
         Self::chat_send(tab, now, false);
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.echo_first = false;
-        if chat.error.is_none() && chat.editor.text.is_empty() {
+        if chat.demo && chat.error.is_none() && chat.editor.text.is_empty() {
             // The demo has no CLI to show it.
             tab.goal.as_mut().unwrap().sent(end);
             return true;
@@ -545,8 +554,7 @@ impl AppState {
         }
         // A met goal was forgotten on disk: taken up again, it is kept again.
         let met = goal.status == Status::Met;
-        let open = pane.model.agent.is_none().then(|| open_mcp(pane).collect::<Vec<_>>());
-        goal.resume(transcript_end(pane), open.as_deref());
+        goal.resume(transcript_end(pane));
         let (session, text) = (goal.session.clone(), goal.text.clone());
         if met {
             self.goal_persist(&session, Some(&text));

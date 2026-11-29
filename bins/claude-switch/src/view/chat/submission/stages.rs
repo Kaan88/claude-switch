@@ -78,6 +78,20 @@ pub(super) enum OwnedStep {
     Withdraw { presses: u8 },
 }
 
+/// What became of a goal reminder Chat pasted. Only `Entered` counts it as sent: an outcome the
+/// staging did not record (an echo cut short by terminal input, say) is never inferred from the
+/// box's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::view::chat) enum GoalOutcome {
+    /// Enter went on its fresh echo.
+    Entered,
+    /// Not entered: a delivery won the input and the reminder was taken off it again. It does not
+    /// count, and the goal tries again when the gate allows.
+    Recovered,
+    /// Not entered, and maybe left on the input, or no longer followed.
+    Failed,
+}
+
 /// What became of the last command Chat typed on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::view::chat) enum CommandResult {
@@ -195,7 +209,9 @@ pub(in crate::view::chat) struct Staging {
     pub(super) command: Option<CommandWait>,
     /// A command Chat typed on its own, followed until Claude Code took it or it is withdrawn.
     pub(super) owned: Option<Owned>,
-    pub(super) goal_recovered: bool,
+    /// What became of the goal reminder Chat last pasted, set where its staging ends and taken
+    /// by the goal (`None` while it is on its way, or when nothing says it went).
+    pub(super) goal_outcome: Option<GoalOutcome>,
     /// A command whose following ended while the input could not be read (taken for run): should
     /// the input later show exactly its line at rest, the box says so.
     pub(super) unseen: Option<String>,
