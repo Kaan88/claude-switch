@@ -895,6 +895,28 @@ mod tests {
     }
 
     #[test]
+    fn an_echo_wait_that_times_out_on_other_text_keeps_no_exact_reading() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+        assert!(tick(&mut f, SECOND));
+        f.writes();
+        // Its echo was read while the window was paused, then the input changed in the terminal.
+        input_holds(&mut f, "/rename Notes");
+        let now = f.now;
+        f.app.progress_chat_tabs(now, false);
+        input_holds(&mut f, "something else");
+        // The wait times out on that other text, and a key ends the following at once.
+        f.now += SECOND * 30;
+        let now = f.now;
+        f.app.progress_chat_tabs(now, true);
+        f.tab().pane.as_mut().unwrap().note_terminal_input();
+        tick(&mut f, SECOND);
+        assert!(f.tab().cli_rename.is_none() && f.writes().is_empty());
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_UNSURE), "the input read now is not the rename");
+        assert!(f.chat().error.is_none());
+    }
+
+    #[test]
     fn names_that_do_not_read_back_cell_by_cell_are_never_typed() {
         for name in [
             "Cafe\u{301} notes",

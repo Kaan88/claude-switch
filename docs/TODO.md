@@ -167,6 +167,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   a turn was working). Check a hidden tab, recent typing in both terminal layouts,
   bounded take-back, composer notices, and the warning dot clearing after the next turn even
   after the 30-second dedicated watch has stopped.
+- Record the narrow layouts of /permissions › Recently blocked in the next compatibility run
+  (below about 60 columns, unrecorded so far): the tab row cut or wrapped, the note wrapped, and
+  the footer wrapped after either `·`, with and without the input box below. The reader's rules
+  for them (DESIGN.md, the blocked list in "Chat over the terminal") come from hand-laid
+  screens only.
 - In a live account with a long-context opt-in, check that a 500K configured window on a model
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short

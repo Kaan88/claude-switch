@@ -68,6 +68,9 @@ pub enum Reason {
     Approval,
     /// A CLI menu or dialog the card in the conversation shows.
     Menu,
+    /// A line like the blocked-calls list's footer is just above the input, and nothing tells
+    /// whether it is the list's or quoted (`question::screens::BlockedSeen::Undecided`).
+    BlockedFooter,
 }
 
 impl Reason {
@@ -83,6 +86,18 @@ impl Reason {
             Self::QuestionTerminal => "Answer Claude's question in the terminal.",
             Self::Approval => "Answer Claude's request above.",
             Self::Menu => "Choose in Claude Code's menu above, or open the terminal.",
+            Self::BlockedFooter => {
+                "A line like the blocked-calls list's footer is just above Claude Code's input, perhaps \
+                 quoted in a reply. If no list is open, send from the terminal."
+            }
+        }
+    }
+
+    /// Why keys are held for what the screen shows of the blocked-calls list.
+    fn blocked(seen: question::screens::BlockedSeen) -> Self {
+        match seen {
+            question::screens::BlockedSeen::Dialog => Self::Menu,
+            question::screens::BlockedSeen::Undecided => Self::BlockedFooter,
         }
     }
 }
@@ -517,8 +532,8 @@ impl Chat {
         }
         // This menu owns Enter and Esc even with a normal-looking input box underneath, or
         // while the transcript reports a running turn. Stop must not act on that turn here.
-        if question::screens::blocked_dialog(&term.screen) {
-            return (Gate::Check, Some(Reason::Menu));
+        if let Some(seen) = question::screens::blocked_seen(&term.screen) {
+            return (Gate::Check, Some(Reason::blocked(seen)));
         }
         // A question card answers its own menu, whatever its words.
         let question_card =

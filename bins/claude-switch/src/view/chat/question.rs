@@ -51,6 +51,9 @@ const CHANGED: &str = "The prompt changed in the terminal. Check the terminal.";
 const ESC_MARKS: &str = "Chat did not press Esc: a line offering \"Esc to approve\" (or retry) blocked calls \
     is on screen, from Claude Code's list of blocked calls or quoted in the conversation. Press Esc in the \
     terminal if that is what you mean.";
+/// A generic card's key refused because a row reads like the blocked list's footer.
+const FOOTER_KEYS: &str = "Chat did not press the key: a line like the blocked-calls list's footer is on \
+    screen, perhaps quoted in a reply, and a key there could mark a call. Use the terminal.";
 const NOT_TYPED: &str = "The text did not appear in the terminal's prompt; Enter was not pressed. Check the terminal.";
 const NO_COMMENT: &str = "The terminal did not open its comment field; nothing was typed. Check the terminal.";
 const NOT_CLOSED: &str = "The answer was sent, but the prompt is still open. Check the terminal.";
@@ -1103,6 +1106,10 @@ fn write(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
     }
     if bytes == ESC && screens::esc_may_apply_marks(&tab.term.screen) {
         return Err(ESC_MARKS);
+    }
+    // Enter or a choice on the list would mark a call: only its own card sends keys there.
+    if screens::blocked_footer_shown(&tab.term.screen) {
+        return Err(FOOTER_KEYS);
     }
     write_key(tab, bytes)
 }

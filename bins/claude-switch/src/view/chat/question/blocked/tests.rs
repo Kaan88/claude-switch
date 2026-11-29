@@ -553,3 +553,171 @@ fn rules_inside_a_calls_preview_are_no_evidence_of_conversation() {
     assert!(screens::blocked_dialog(&screen));
     assert!(crate::view::chat::submission::screen::menu(&screen));
 }
+
+/// The list with a marked call on a 50-column terminal and no input box under it, the tab row cut
+/// at the edge, and the note, the call and the footer wrapped (laid out by hand; not recorded).
+const NARROW_MARKED: &str = "cursor 15 26
+@size 50 20
+@modes paste
+
+──────────────────────────────────────────────────
+  Permissions \x1b[0;1;7m Recently blocked \x1b[0m  Allow   Ask
+
+  Commands auto mode recently blocked. Approving
+  adds no rule.
+
+  ❯ 1. ✔ Run shell command  Auto mode:
+       [Destructive or Unwanted Actions]
+     Esc will approve 1 blocked call
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   │ git push --force origin main
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+  r to retry · Enter to approve ·
+  Esc to approve 1 blocked
+
+
+
+
+";
+
+#[test]
+fn a_wrapped_footer_without_an_input_box_is_the_list_and_gets_keys_only_from_its_card() {
+    // Narrow, whole and with its tab row and note in scrollback, the footer wrapped after either
+    // `·` (after the first, the bottom row reads as a footer by itself): the card does not read
+    // that layout, and nothing else sends a key.
+    let two = "  r to retry · Enter to approve ·
+  Esc to approve 1 blocked
+";
+    assert!(NARROW_MARKED.contains(two));
+    let early = NARROW_MARKED.replace(
+        two,
+        "  r to retry ·
+  Enter to approve · Esc to approve 1 blocked
+",
+    );
+    for fixture in [NARROW_MARKED.to_owned(), scrolled(NARROW_MARKED, 6), scrolled(&early, 6)] {
+        let screen = recorded(&fixture);
+        assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{fixture}");
+        assert!(screens::esc_may_apply_marks(&screen), "{fixture}");
+        let mut f = Live::new();
+        f.turn();
+        f.show(&fixture);
+        assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+        for key in [ENTER, b"1".as_slice(), ESC] {
+            assert!(write(f.tab(), key).is_err(), "no generic card key");
+            assert!(crate::view::chat::submission::write(f.tab(), key, "").is_err(), "no composer key");
+        }
+        f.send("later");
+        let now = f.now;
+        AppState::chat_stop(f.tab(), now);
+        f.pass(prompt::SEEN);
+        f.click(Hit::Approve);
+        f.click(Hit::Escape);
+        assert!(f.writes().is_empty());
+    }
+    // The recorded list with its footer wrapped the same way: its own card still acts.
+    let footer = "r to retry · Enter to approve · Esc to approve 1 blocked\x1b[0m\n\n";
+    assert!(BLOCKED_ONE_APPROVED.contains(footer));
+    let wrapped =
+        BLOCKED_ONE_APPROVED.replace(footer, "r to retry · Enter to approve ·\x1b[0m\n  Esc to approve 1 blocked\n");
+    let mut f = Live::new();
+    f.show(&wrapped);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    for key in [ENTER, ESC] {
+        assert!(write(f.tab(), key).is_err(), "no generic card key");
+    }
+    let shown = list(&mut f);
+    assert_eq!(shown.marks, [Mark::Approve]);
+    assert_eq!(shown.esc_label(), "Approve 1 blocked");
+    f.paint(1000.0, 900.0);
+    f.pass(prompt::SEEN);
+    assert!(f.click(Hit::ApplyBlocked));
+    assert_eq!(f.writes(), [ESC.to_vec()]);
+}
+
+#[test]
+fn a_generic_card_key_waits_while_a_quoted_footer_is_on_screen() {
+    let mut f = Live::new();
+    let screen = quoted_above_input(["● The dialog's footer reads:", "  r to retry · Enter to approve · Esc to close"]);
+    assert!(!screens::blocked_dialog(&screen), "conversation: Chat still sends");
+    f.tab().term.screen = screen;
+    for key in [ENTER, b"2".as_slice()] {
+        assert_eq!(write(f.tab(), key), Err(FOOTER_KEYS));
+    }
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_reply_quoting_the_footer_is_conversation_without_the_users_prompt_on_screen() {
+    use crate::view::chat::submission::screen::{clean_prompt, menu};
+    let reply =
+        quoted_without_prompt(["● The dialog's footer reads:", "  r to retry · Enter to approve · Esc to close"]);
+    let result = quoted_without_prompt(["  ⎿  r to retry · Enter to approve · Esc to close", ""]);
+    // A single dashed rule higher up (in a reply) is no call's preview to look past.
+    let mut ruled =
+        quoted_without_prompt(["● The dialog's footer reads:", "  r to retry · Enter to approve · Esc to close"]);
+    ruled.feed(format!("\x1b[5;1H  {}\x1b[25;3H", "╌".repeat(40)).as_bytes());
+    for (name, screen) in [("reply", &reply), ("result", &result), ("one rule", &ruled)] {
+        assert_eq!(screens::blocked_seen(screen), None, "{name}");
+        assert!(!menu(screen) && clean_prompt(screen), "{name}: Chat still sends");
+    }
+}
+
+#[test]
+fn a_footer_line_that_cannot_be_placed_holds_chat_with_a_word_of_its_own() {
+    let screen = quoted_without_prompt(["  The footer reads", "  r to retry · Enter to approve · Esc to close"]);
+    assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Undecided));
+    let mut f = Live::new();
+    let now = f.now;
+    f.tab().term.screen = screen.clone();
+    f.chat().output_on(now, true, false, &screen);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::BlockedFooter)));
+    f.send("later");
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(Reason::BlockedFooter.label()));
+    assert!(Reason::BlockedFooter.label().contains("send from the terminal"));
+    assert_eq!(crate::view::chat::submission::write(f.tab(), ENTER, ""), Err(Reason::BlockedFooter.label()));
+}
+
+/// [`NARROW`] with its tab row cut before Deny, or wrapped onto the row under it.
+fn narrow_tabs() -> [(&'static str, String); 2] {
+    let tabs = "  Permissions \x1b[0;1;7m Recently blocked \x1b[0m  Allow   Ask   Deny   Auto\n\n";
+    let cut = "  Permissions \x1b[0;1;7m Recently blocked \x1b[0m  Allow   Ask\n\n";
+    let wrapped = "  Permissions \x1b[0;1;7m Recently blocked \x1b[0m  Allow   Ask\n  Deny   Auto\n";
+    assert!(NARROW.contains(tabs));
+    [("cut", NARROW.replace(tabs, cut)), ("wrapped", NARROW.replace(tabs, wrapped))]
+}
+
+#[test]
+fn a_list_whose_tab_row_is_cut_or_wrapped_still_holds_every_chat_key() {
+    for (name, fixture) in narrow_tabs() {
+        let screen = recorded(&fixture);
+        assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{name}");
+        let mut f = Live::new();
+        f.turn();
+        f.draw(&fixture);
+        assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)), "{name}");
+        f.send("later");
+        let now = f.now;
+        AppState::chat_send(f.tab(), now, true);
+        AppState::chat_stop(f.tab(), now);
+        assert!(f.writes().is_empty(), "{name}: no send, no Esc");
+        // Mid-redraw, the tab row and its wrapped note alone still hold every key.
+        let mut redraw = recorded(&fixture);
+        for row in 9..=24 {
+            redraw.feed(format!("\x1b[{row};1H\x1b[2K").as_bytes());
+        }
+        assert!(screens::blocked_dialog(&redraw), "{name}");
+    }
+}
+
+#[test]
+fn without_its_tab_row_the_lists_own_top_rule_is_no_conversation() {
+    // A cut tab row it does not know, too: the scan stops at the dialog's full-width top rule.
+    let fixture =
+        NARROW.replace("  Permissions \x1b[0;1;7m Recently blocked \x1b[0m", "  Permiss\x1b[0;1;7m Recently b\x1b[0m");
+    let screen = recorded(&fixture);
+    assert!(screens::blocked_dialog(&screen));
+    assert!(crate::view::chat::submission::screen::menu(&screen));
+}

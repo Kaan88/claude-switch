@@ -674,7 +674,7 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
         return None;
     }
     let lines: Vec<String> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
-    if let Some(footer) = blocked_footer(screen, &lines) {
+    if let Some((footer, BlockedSeen::Dialog)) = blocked_footer(screen, &lines) {
         // A partial list is for reading only. In particular a generic Close button must
         // never deliver Esc to a screen that may apply marks.
         let top = panel_top(screen, &lines, footer);
@@ -884,90 +884,141 @@ fn dashed_rule(line: &str) -> bool {
 /// or the working line Claude Code draws over its input. Never more than a couple.
 const BLOCKED_GAP: usize = 2;
 
+/// What a footer-like row of the blocked list above a visible input box is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::view::chat) enum BlockedSeen {
+    /// The list itself: its tab row or its own rows are right above the footer.
+    Dialog,
+    /// Nothing tells: the list's rows may be in scrollback, or the line is quoted in a reply.
+    /// Every key is held all the same, with a word of its own.
+    Undecided,
+}
+
 /// Unlike other menus, Recently blocked can leave the input box and agent list visible below
 /// its footer. Look just above that box (skipping a row or two Claude Code may draw there, and
 /// the rows a wrapped footer takes), never inside it or among its status rows. Ordinary output
 /// right above the input can quote the footer (an answer about this dialog; `clean` drops its
-/// indent and `>`): such a footer is passed over only on positive evidence that it is
-/// conversation text ([`quoted_footer`]).
-fn blocked_footer(screen: &Screen, lines: &[String]) -> Option<usize> {
+/// indent and `>`): that is told apart by [`footer_seen`]. With no input box, the footer at the
+/// bottom of the screen, wrapped or not, is the dialog's.
+fn blocked_footer(screen: &Screen, lines: &[String]) -> Option<(usize, BlockedSeen)> {
     let Some((top, _)) = input_box(screen) else {
         let footer = footer_row(screen, lines)?;
-        if blocked_hint(&lines[footer]) {
-            return Some(footer);
-        }
-        // The footer's last row; its first ends in `·` a row or two above.
-        let first = (footer.saturating_sub(FOOTER_ROWS - 1)..footer)
-            .find(|&row| lines[row].ends_with('·') && blocked_hint(&hint_from(lines, row)))?;
-        return Some(first);
+        // The footer's first row: a wrapped one ends in `·`, and `footer_row` may give either.
+        let first =
+            (footer.saturating_sub(FOOTER_ROWS - 1)..=footer).find(|&row| blocked_hint(&hint_from(lines, row)))?;
+        return Some((first, BlockedSeen::Dialog));
     };
     let footer = (0..top)
         .rev()
         .filter(|&row| !lines[row].is_empty())
         .take(BLOCKED_GAP + FOOTER_ROWS)
         .find(|&row| blocked_hint(&hint_from(lines, row)))?;
-    (!quoted_footer(screen, lines, footer)).then_some(footer)
+    footer_seen(screen, lines, footer).map(|seen| (footer, seen))
 }
 
-/// The tab row of the /permissions dialog: "Permissions  Recently blocked   Allow   Ask   Deny …".
-fn permission_tabs(text: &str) -> bool {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words.first() == Some(&"Permissions") && words.contains(&"Allow") && words.contains(&"Deny")
+/// The tab row of the /permissions dialog: "Permissions  Recently blocked   Allow   Ask   Deny …",
+/// or on a narrow terminal its start, cut or wrapped, with Recently blocked highlighted.
+fn permission_tabs(screen: &Screen, lines: &[String], row: usize) -> bool {
+    let words: Vec<&str> = lines[row].split_whitespace().collect();
+    words.first() == Some(&"Permissions")
+        && (words.contains(&"Allow") && words.contains(&"Deny") || selected(screen, row) == BLOCKED_TAB)
 }
 
-/// The footer-like row at `footer` is conversation text, by positive evidence only. The dialog
-/// fails closed: its top (tab row, note) can be in scrollback when the list is taller than the
-/// screen, its note wraps on a narrow terminal, and a call may show no preview, yet Esc there
-/// applies the marks. With no evidence either way it is the dialog. Evidence: an input mark or a
-/// solid rule between the footer and the tab row (or the top of the screen), neither of which the
-/// dialog draws outside a call's preview (the rows between its two dashed rules, each drawn
-/// after a `│`, which `clean` drops); or a visible tab row with another tab selected.
-fn quoted_footer(screen: &Screen, lines: &[String], footer: usize) -> bool {
-    let tabs = (0..footer).rev().find(|&row| permission_tabs(&lines[row]));
+/// The row is drawn by the conversation, never by the blocked list outside a call's preview: an
+/// input mark (the user's earlier prompt), Claude's `●` or a result's `⎿`.
+fn conversation_row(screen: &Screen, row: usize) -> bool {
+    let raw = screen.row_text(row);
+    let text = raw.trim_start();
+    text.starts_with(['●', '⎿']) || crate::view::chat::submission::screen::marks_input(screen, row)
+}
+
+/// The rows of the highlighted call's preview over `footer`: those between the two dashed rules
+/// nearest it (an earlier rule alone, in a reply, says nothing).
+fn preview_rows(screen: &Screen, footer: usize) -> std::ops::Range<usize> {
+    let mut rules = (0..footer).rev().filter(|&row| dashed_rule(&screen.row_text(row)));
+    match (rules.next(), rules.next()) {
+        (Some(close), Some(open)) => open..close + 1,
+        _ => footer..footer,
+    }
+}
+
+/// A row of the list's own: a call ("n. ✘ …", highlighted or not), the line under the calls
+/// ("Esc will approve 1 blocked call"), a preview's dashed rule, or the note.
+fn list_row(screen: &Screen, line: &str, row: usize) -> bool {
+    let call = numbered(line).is_some_and(|(_, rest)| rest.starts_with(BLOCKED_MARKS));
+    call || line.starts_with(BLOCKED_PENDING) || dashed_rule(&screen.row_text(row)) || line == BLOCKED_NOTE
+}
+
+/// What the footer-like row at `footer` is, or `None` for conversation text. Conversation only on
+/// positive evidence: a row only the conversation draws (an input mark, `●`, `⎿`), or a solid
+/// rule, between the footer and the list's tab row, outside the call's preview (the rows between
+/// the two dashed rules nearest the footer, and any row drawn after a `│`, which `clean` drops);
+/// or a tab row with another tab selected. With no tab row on screen (a list taller than the
+/// screen, a tab row cut on a narrow terminal and not recognised) the search stops at the nearest
+/// full-width solid rule, which is the dialog's own top as often as the conversation's. The
+/// dialog: its tab row, or one of its own rows nearest the footer. Else it cannot be told, and
+/// fails closed.
+fn footer_seen(screen: &Screen, lines: &[String], footer: usize) -> Option<BlockedSeen> {
+    let tabs = (0..footer).rev().find(|&row| permission_tabs(screen, lines, row));
     if tabs.is_some_and(|row| selected(screen, row) != BLOCKED_TAB) {
-        return true;
+        return None;
     }
-    let mut preview = false;
-    let start = tabs.map_or(0, |row| row + 1);
-    for (row, line) in lines.iter().enumerate().take(footer).skip(start) {
-        let raw = screen.row_text(row);
-        if dashed_rule(&raw) {
-            preview = !preview;
-            continue;
-        }
-        if preview || raw.trim_start().starts_with('│') {
-            continue;
-        }
-        if solid_rule(line) || crate::view::chat::submission::screen::marks_input(screen, row) {
-            return true;
-        }
+    let full =
+        |row: usize| solid_rule(&lines[row]) && screen.row_text(row).trim_end().chars().count() + 1 >= screen.cols();
+    let start = tabs.map_or_else(|| (0..footer).rev().find(|&row| full(row)).map_or(0, |row| row + 1), |row| row + 1);
+    let preview = preview_rows(screen, footer);
+    let outside = |row: &usize| !preview.contains(row) && !screen.row_text(*row).trim_start().starts_with('│');
+    if (start..footer).filter(outside).any(|row| solid_rule(&lines[row]) || conversation_row(screen, row)) {
+        return None;
     }
-    false
+    if tabs.is_some() {
+        return Some(BlockedSeen::Dialog);
+    }
+    let nearest =
+        (0..footer).rev().find(|&row| !lines[row].is_empty() && !screen.row_text(row).trim_start().starts_with('│'));
+    Some(if nearest.is_some_and(|row| list_row(screen, &lines[row], row)) {
+        BlockedSeen::Dialog
+    } else {
+        BlockedSeen::Undecided
+    })
 }
 
-/// The dialog's note under its tab row at `tabs`, its rows joined: a narrow terminal wraps it.
+/// The dialog's note under its tab row at `tabs`, its rows joined: a narrow terminal wraps it,
+/// and the tab row itself, cut or wrapped, can take a row or two above it.
 fn blocked_note_under(lines: &[String], tabs: usize) -> bool {
-    let rows: Vec<&str> = lines[tabs + 1..]
-        .iter()
-        .skip_while(|line| line.is_empty())
-        .take_while(|line| !line.is_empty())
-        .map(String::as_str)
-        .collect();
+    let Some(start) = (tabs + 1..lines.len().min(tabs + 5)).find(|&row| lines[row].starts_with("Commands ")) else {
+        return false;
+    };
+    let rows: Vec<&str> = lines[start..].iter().take_while(|line| !line.is_empty()).map(String::as_str).collect();
     let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     rows.len() <= 3 && squash(&rows.join(" ")) == BLOCKED_NOTE
 }
 
-/// A safety interlock independent of parsing the choices, drawing the card or enabling menus.
-pub(in crate::view::chat) fn blocked_dialog(screen: &Screen) -> bool {
+/// What of the blocked list a screen shows, for the interlocks: `None` when nothing does.
+pub(in crate::view::chat) fn blocked_seen(screen: &Screen) -> Option<BlockedSeen> {
     let lines: Vec<_> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
-    if blocked_footer(screen, &lines).is_some() {
-        return true;
+    if let Some((_, seen)) = blocked_footer(screen, &lines) {
+        return Some(seen);
     }
     // During a redraw the selected tab and its note can be visible before the footer. They
     // establish the interlock, but never suffice to drive the card.
-    lines.iter().enumerate().any(|(row, line)| {
-        line.starts_with("Permissions ") && selected(screen, row) == BLOCKED_TAB && blocked_note_under(&lines, row)
-    })
+    let tabs = lines.iter().enumerate().any(|(row, line)| {
+        line.starts_with("Permissions") && selected(screen, row) == BLOCKED_TAB && blocked_note_under(&lines, row)
+    });
+    tabs.then_some(BlockedSeen::Dialog)
+}
+
+/// A safety interlock independent of parsing the choices, drawing the card or enabling menus.
+pub(in crate::view::chat) fn blocked_dialog(screen: &Screen) -> bool {
+    blocked_seen(screen).is_some()
+}
+
+/// Some row on screen reads like the list's footer, wrapped or not, whoever drew it: generic card
+/// keys (a choice, Enter) never go then, as Enter on a call marks it. Only the list's own card,
+/// which checks what it painted against the screen, sends keys there.
+pub(in crate::view::chat) fn blocked_footer_shown(screen: &Screen) -> bool {
+    let lines: Vec<_> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
+    (0..lines.len()).any(|row| blocked_hint(&hint_from(&lines, row)))
 }
 
 /// Some row on screen reads like the list's footer offering Esc to apply marks ("Esc to approve
@@ -1027,7 +1078,7 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     }
     let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
     let lines: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
-    let footer = blocked_footer(screen, &lines)?;
+    let (footer, BlockedSeen::Dialog) = blocked_footer(screen, &lines)? else { return None };
     let esc = hint_from(&lines, footer).split(" · ").find_map(|hint| hint.strip_prefix("Esc to "))?.to_owned();
     let top = (0..footer).rev().find(|&row| {
         let text = screen.row_text(row);

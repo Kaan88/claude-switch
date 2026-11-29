@@ -802,6 +802,7 @@ impl AppState {
                 let shows =
                     if wait.rename { screen::rename_echo(screen, &wait.line) } else { shown_exactly(tab, &wait.line) };
                 let (clean, hidden) = (clean_prompt(screen), prompt(screen).is_none());
+                let readable = !hidden || screen::shows_some_input(screen);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.echo.take().unwrap();
                 match result {
@@ -827,7 +828,14 @@ impl AppState {
                             was_resting: false,
                             rename: wait.rename,
                             rows: Vec::new(),
-                            read: if wait.rename && shows { Reading::Exact } else { wait.read },
+                            // What the input shows now; an input it cannot read keeps the last reading.
+                            read: if shows {
+                                Reading::Exact
+                            } else if readable {
+                                Reading::Other
+                            } else {
+                                wait.read
+                            },
                         });
                         if !wait.rename {
                             chat.error = None;
@@ -1810,8 +1818,8 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
 
 pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), &'static str> {
     // No composer key, staged or otherwise, belongs to the approval/retry dialog.
-    if super::question::screens::blocked_dialog(&tab.term.screen) {
-        return Err(Reason::Menu.label());
+    if let Some(seen) = super::question::screens::blocked_seen(&tab.term.screen) {
+        return Err(Reason::blocked(seen).label());
     }
     if bytes == b"\x1b" && super::question::screens::esc_may_apply_marks(&tab.term.screen) {
         return Err(STOP_MARKS);

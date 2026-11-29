@@ -1494,9 +1494,9 @@ before repeating a key, and counts time only while the input can be read at rest
 allows keys. If the line clears, Switch tries the rename again (at most three attempts).
 If terminal input takes over, the process ends, or the session changes, Switch releases the
 stage and never clears anyone else's text. Switch keeps what it last read of the input on every
-step (its exact line, its first rows, or neither; an input it cannot read keeps the reading
-before), and a key in the terminal ends the stage with that: before the echo showed, it is
-neither. If it could not confirm or complete the rename, the
+step, the end of its wait for the echo included (its exact line, its first rows, or neither; an
+input it cannot read keeps the reading before), and a key in the terminal ends the stage with
+that: before the echo showed, it is neither. If it could not confirm or complete the rename, the
 tab dot and tooltip report it until the next turn ends, without changing the composer's notices,
 except when Switch's text was the last thing read on the input: that holds every send from Chat,
 so the composer says so too. Its exact line: press Enter on it in the terminal or clear it. Only
@@ -1901,16 +1901,26 @@ like a prompt is left to the terminal (drawer, notice). The list of calls auto m
 Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
 Its footer can sit just above a still-visible input box and background-agent list, with at most
 two other rows between (a notification, the working line). Below about 58 columns the footer
-wraps after a `·`; such rows are read joined. There a footer is passed over as conversation text
-(an answer quoting it) only on positive evidence: an input mark or a solid rule between it and the
-dialog's tab row (or the top of the screen), outside a call's preview (the rows between its two
-dashed rules, drawn after a `│`), or a visible tab row with another tab selected. With no
-evidence either way it is the dialog: a list taller than the screen puts its tab row and note into
-scrollback, a narrow terminal wraps the note (read with its rows joined), and a call may show no
-preview. Stop, Chat's generic Escape and every other Esc Chat writes on its own also refuse while
-any row offers "Esc to approve" or "Esc to retry" in that footer's form, even quoted; the notice
-says such a line is on screen, perhaps quoted, and to press Esc in the terminal if meant. In
-either layout the live footer blocks ordinary Chat sends and Stop, even when the card cannot read
+wraps after a `·`; such rows are read joined, also at the bottom of a screen with no input box,
+where the footer is always the dialog's. Above an input box a footer is passed over as
+conversation text (an answer quoting it) only on positive evidence: a row only the conversation
+draws (an input mark, Claude's `●`, a result's `⎿`) or a solid rule between it and the dialog's
+tab row, outside the highlighted call's preview (the rows between the two dashed rules nearest
+the footer, and any row drawn after a `│`), or a visible tab row with another tab selected. The
+tab row is "Permissions" with Allow and Deny, or, cut or wrapped on a narrow terminal, with
+Recently blocked highlighted; with none on screen the search stops at the nearest full-width
+solid rule, which may be the dialog's own top. Without such evidence it is the dialog when its tab
+row shows or when the nearest row above the footer is one of its own (a numbered `✘`/`✔` call,
+"Esc will …", a dashed rule, the note): a list taller than the screen puts its tab row and note
+into scrollback, and a narrow terminal wraps the tab row and note (read with their rows joined).
+Otherwise it cannot be told, and Chat still holds every key, with a notice of its own: a line like
+the list's footer is just above the input, perhaps quoted, and to send from the terminal if no
+list is open. A generic card (a question or a permission prompt) presses no key while any row
+reads like that footer, wrapped or not; only the list's own card, which checks what it painted
+against the screen, sends keys then. Stop, Chat's generic Escape and every other Esc Chat writes
+on its own also refuse while any row offers "Esc to approve" or "Esc to retry" in that footer's
+form, even quoted; the notice says such a line is on screen, perhaps quoted, and to press Esc in
+the terminal if meant. In either layout the live footer blocks ordinary Chat sends and Stop, even when the card cannot read
 the choices or is disabled.
 
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it

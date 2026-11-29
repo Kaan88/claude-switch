@@ -13,9 +13,11 @@
   wider than a row) is not typed.
 - Chat reads **Recently blocked** even with the CLI input box and agent list below it (or a
   notification between), with its top scrolled off or on a narrow terminal; an answer that quotes
-  the dialog's footer under an earlier prompt no longer blocks Chat. Stop and Chat's Escape
+  the dialog's footer under an earlier prompt or in Claude's reply no longer blocks Chat. A
+  footer-like line Chat cannot place holds sends with a notice of its own. Stop and Chat's Escape
   shortcut cannot apply approval marks, and refuse with a reason while a footer offering to apply
-  them is on screen, even wrapped or quoted; use the explicitly labelled button.
+  them is on screen, even wrapped or quoted; use the explicitly labelled button. Question and
+  permission cards press no key while such a footer is on screen.
 
 ## 0.1.8 (2026-11-29)
 
