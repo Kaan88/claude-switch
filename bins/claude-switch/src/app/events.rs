@@ -306,6 +306,7 @@ impl App for AppState {
                     | self.take_desktop_job(cx.now())
                     | self.take_compact_jobs()
                     | self.take_background_handovers()
+                    | self.autosave_collect(cx.now())
                     | self.take_opencode_job(cx.now())
                     | crate::dialogs::take_claude_code_jobs(self);
                 let changed = changed | self.open_finished_handover(cx.now());

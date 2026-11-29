@@ -84,6 +84,8 @@ fn mismatch_keeps_the_pinned_pane_but_removes_routing_and_seen_identity() {
     assert!(tab.apply_live_identity(Some(B)));
     assert!(tab.attention.transcript().is_none());
     assert!(tab.resume_id.is_none());
+    // The saved tabs keep the conversation the tab last had verified until B is verified.
+    assert_eq!(tab.last_verified.as_deref(), Some(s.id.as_str()));
     assert!(tab.needs_identity());
     assert_eq!(tab.pane.as_ref().unwrap().pinned_id(), Some(s.id.as_str()));
     assert!(st.tabs.by_session(&s.id, |_| true).is_none());

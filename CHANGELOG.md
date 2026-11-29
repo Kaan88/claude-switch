@@ -6,8 +6,15 @@
   not only when it closes. After a frozen PC or a crash it reopens the tabs you had open, not
   those of the run before. A save happens shortly after something changes (a tab opened, closed,
   moved or split, a new session after `/clear`, a handover or a fork, Chat turned on or off, the
-  window moved) and writes only when something did change. A second window still never replaces
-  the first window's tabs, and an offer or restore still under way is not overwritten.
+  window moved) and writes only when something did change. The writing happens beside the
+  window, so a slow disk does not make it stutter. A second window still never replaces the
+  first window's tabs and does not write `window.ini` while it runs. Tabs offered for reopening,
+  or still being reopened, stay saved beside the tabs you open meanwhile. After `/clear`
+  or `/fork` a tab stays saved as its last conversation until the new one exists. A second
+  window whose first window crashed takes its place within about 10 seconds and saves from then
+  on. When another window replaced the saved tabs, an info bar says this window no longer saves
+  its own, with a button to save them anyway. A failed save is tried again less and less often
+  and reported again after it once worked.
 
 ## 0.1.8 (2026-11-29)
 

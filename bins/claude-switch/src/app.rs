@@ -78,6 +78,7 @@ impl AppState {
     }
 
     pub(crate) fn write_window(&mut self) -> Result<(), claude_switch_core::Refusal> {
+        self.autosave_drain();
         let text = self.window_text();
         winfile::save_text(self.source.window_file().as_deref(), &text)?;
         self.autosave.window_written(text);
@@ -187,6 +188,7 @@ impl AppState {
             Target::UndoHide => self.undo_hidden(now),
             Target::InfoClose => self.info = None,
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
+            Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
                 self.info = None;
                 let job = u64::from(id - crate::handover_jobs::INFO_RETRY);

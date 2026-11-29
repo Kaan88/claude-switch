@@ -53,6 +53,9 @@ pub struct Tab {
     pub cwd: Option<PathBuf>,
     /// A resume argument or a live record matched to this tab's process, not a pane guess.
     pub resume_id: Option<String>,
+    /// The last id `resume_id` held: after `/clear` or `/fork` the new session is not verified
+    /// until its transcript exists, and the saved tabs keep this one until then (`rows`).
+    pub last_verified: Option<String>,
     pub term: Term,
     pub pane: Option<crate::view::Pane>,
     pub attention: crate::attention::TabAttention,
@@ -92,6 +95,9 @@ impl Tab {
         let changed = self.session.as_deref() != current || self.resume_id.as_deref() != verified;
         if changed {
             self.session = current.map(str::to_owned);
+            if let Some(old) = self.resume_id.take() {
+                self.last_verified = Some(old);
+            }
             self.resume_id = verified.map(str::to_owned);
             self.attention.clear_transcript();
         }
@@ -220,6 +226,7 @@ impl Tabs {
             in_place: None,
             color,
             resume_id: session.clone(),
+            last_verified: None,
             session,
             account,
             signing_in: false,

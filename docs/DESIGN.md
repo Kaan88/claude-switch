@@ -1440,17 +1440,40 @@ The snapshot and `window.ini` are also kept current while the window runs, so a 
 killed process reopens the tabs of that run, not those of the run before
 (`resume_tabs_autosave.rs`). An event that can change them (input, a finished background job such
 as the running poll that learns a tab's session after `/clear`, a handover or a fork, a window
-move) asks for a check 1.5 s later; a burst of changes is one check. A slow check every 10 s
-catches what came another way. A check encodes what would be saved and writes only when that
-differs from what this window last wrote, so an idle window writes nothing. It does not scan
-processes: the five-second running poll keeps each tab's identity, and a running tab whose live
-record is missing for the moment keeps the id it was opened with or last verified as, so a save
-in that gap does not drop it. Each write uses the same rules as the exit: a second window writes
-nothing, Never writes `[]`, an offer not yet answered or a restore still under way is not replaced
-by the tabs open so far, and the write replaces the file only if it still holds what this window
-last read or wrote (temporary file, flush, rename; the written text becomes the next baseline).
-A refused or failed write is reported once and tried again on the next check; the exit still
-does its own write and process scan.
+move) asks for a check 1.5 s later. This is a throttle, not a debounce: a check already due is
+not moved back by later events, so continuous activity gives at most one check every 1.5 s. A
+slow check every 10 s catches what came another way. A check encodes what would be saved and
+writes only when that differs from what this window last wrote, so an idle window writes nothing.
+It does not scan processes: the five-second running poll keeps each tab's identity, and a
+running tab whose live record is missing for the moment keeps the id it was opened with or last
+verified as, so a save in that gap does not drop it. After `/clear` or `/fork` the tab's new
+session counts as verified only once its transcript exists; until then the tab is saved as the
+session it last had verified (`Tab::last_verified`), a conversation the user had in that tab, so
+a crash in that gap reopens that conversation rather than losing the tab.
+
+The writes themselves (temporary file, flush to disk, rename) run on a thread of their own, one
+write at a time, so a busy disk never holds up a frame; the UI thread only builds and compares
+the text. A check while a write is under way waits for it, and the write's result is applied
+before the next one is planned (the written text is the next baseline). The exit and dismissing
+the offer write synchronously as before and first wait for a write still under way, so the exit's
+write is the last one.
+
+Each write uses the same rules as the exit, with these differences. A second window writes no
+tabs and no `window.ini` while it runs (the settings in that file are the first window's; its own
+exit still writes, as before). Never writes `[]`. While the offer is not yet answered, and while
+a restore is under way, the file holds the tabs open now and, beside them, the offered or still
+to come ones, each session once, so neither the offer nor a tab opened meanwhile is lost. The
+write replaces the file only if it still holds what this window last read or wrote. When another
+window replaced it, this window writes no tabs for the rest of the run and an info bar says so,
+coming back whenever the bar is free, until **Save this window's tabs** makes the file as it now
+is the baseline and saves this window's tabs over it. Any other failed write is reported once,
+tried again after 10 s, then after a wait that doubles up to 5 minutes, and reported again only
+after a write has succeeded in between.
+
+A second window whose first window ended without closing (a crash) tries every 10 s to claim the
+handover channel. Once it has it, it is the first window: it serves handovers, saves its tabs
+and `window.ini`, and keeps the saved tabs of the window that ended beside its own.
+
 Restoration uses the normal resume warning, process scan
 and launch reservation, always targets embedded tabs, ignores a stale saved folder in favor of
 the indexed one, and reports skipped entries together.

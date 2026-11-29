@@ -4,23 +4,85 @@
 //!
 //! Nothing is written on a timer by itself: an event that may have changed what is saved (input,
 //! a finished job such as the poll that learns a tab's session, a window move) asks for a check
-//! [`SETTLE`] later, and a slow check every [`SAFETY`] catches whatever came another way. A check
-//! encodes what would be saved and writes only when that differs from what this window last
-//! wrote. It never scans processes: the running poll (every five seconds) already keeps each
-//! tab's session id current, and a running tab whose live record is missing for the moment
-//! keeps the id it was opened with (`rows`).
+//! [`SETTLE`] later, and a slow check every [`SAFETY`] catches whatever came another way. This is
+//! a throttle, not a debounce: a check already due is not pushed back by later events, so during
+//! continuous activity there is at most one check every [`SETTLE`]. A check encodes what would be
+//! saved and writes only when that differs from what this window last wrote. It never scans
+//! processes: the running poll (every five seconds) already keeps each tab's session id current,
+//! and a running tab whose live record is missing for the moment keeps the id it was opened with
+//! or last verified as (`rows`).
+//!
+//! The write itself (a temporary file, a flush to disk and a rename) runs on a thread of its own,
+//! one at a time, so a busy disk never stalls a frame; the UI thread only compares text. The next
+//! check waits until the write before it has ended and its result is applied (the written text is
+//! the next baseline). Every synchronous write (the exit, dismissing the offer) first waits for a
+//! write still under way ([`AppState::autosave_drain`]), so the order of writes and the conflict
+//! check stay those of a single thread.
 
+use std::path::PathBuf;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use claude_switch_core::Refusal;
+use mdshared_ui::infobar::{InfoBar, Severity};
 
-use super::{RestoreTabs, encode, path, rows};
+use super::{Entry, RestoreTabs, decode, encode, path, rows};
 use crate::state::AppState;
 
 /// How long after a change the check runs: a burst of changes (a drag, a restore) is one write.
 pub const SETTLE: Duration = Duration::from_millis(1500);
-/// The slow check, for changes no event announced.
+/// The slow check, for changes no event announced; also how often a second window tries to
+/// claim the handover channel (its first window may have ended without closing).
 pub const SAFETY: Duration = Duration::from_secs(10);
+/// A write that failed is tried again after this, doubled after each failure up to
+/// [`BACKOFF_MAX`].
+const BACKOFF: Duration = Duration::from_secs(10);
+const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// The info bar's action that makes this window's tabs the saved ones after a conflict.
+pub const TAKE_OVER: u32 = 0x4700_0000;
+pub(crate) const BLOCKED_TITLE: &str = "Terminal tabs are not being saved";
+
+/// One file's write as planned on the UI thread and done on the writer's.
+struct Planned {
+    file: PathBuf,
+    text: String,
+    /// The saved tabs: replaced only if the file still holds this (`None`: no file).
+    baseline: Option<String>,
+}
+
+type Outcome = Option<(String, Result<(), Refusal>)>;
+
+#[derive(Default)]
+struct Done {
+    tabs: Outcome,
+    window: Outcome,
+}
+
+/// Retries of one file after a failed write.
+#[derive(Default)]
+struct Retry {
+    reported: bool,
+    failures: u32,
+    at: Option<Instant>,
+}
+
+impl Retry {
+    fn waiting(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| at > now)
+    }
+
+    /// True when this failure is to be reported (the first since the last success).
+    fn failed(&mut self, now: Instant) -> bool {
+        let wait = BACKOFF.saturating_mul(1 << self.failures.min(5)).min(BACKOFF_MAX);
+        self.failures += 1;
+        self.at = Some(now + wait);
+        !std::mem::replace(&mut self.reported, true)
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
 
 #[derive(Default)]
 pub struct Autosave {
@@ -28,13 +90,60 @@ pub struct Autosave {
     pub due: Option<Instant>,
     /// window.ini as this window last read or wrote it.
     window: Option<String>,
-    tabs_reported: bool,
-    window_reported: bool,
+    tabs_retry: Retry,
+    window_retry: Retry,
+    /// The write under way on the writer thread.
+    writing: Option<JoinHandle<Done>>,
+    /// Another window replaced the saved tabs: this one writes none until the user takes over.
+    pub(crate) blocked: bool,
+    /// Saved rows this window keeps beside its own tabs: those of a first window that ended
+    /// without closing, once this second window took its place.
+    carried: Vec<Entry>,
+    /// When a second window next tries to claim the handover channel.
+    next_claim: Option<Instant>,
+    /// Writes run on the calling thread (tests).
+    #[cfg(test)]
+    pub(crate) inline: bool,
 }
 
 impl Autosave {
     pub fn window_written(&mut self, text: String) {
         self.window = Some(text);
+    }
+}
+
+/// The handover channel, when this window could claim it: `Some` with its listener (`None` in
+/// tests, which never touch the real channel), `None` while another window holds it.
+#[cfg(not(test))]
+fn claim_channel() -> Option<Option<crate::handover_pipe::Listener>> {
+    match crate::handover_pipe::claim() {
+        crate::handover_pipe::Claim::Mine(listener) => Some(Some(listener)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test's stand-in for a channel no other window holds.
+    pub(crate) static CHANNEL_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn claim_channel() -> Option<Option<crate::handover_pipe::Listener>> {
+    CHANNEL_FREE.with(std::cell::Cell::get).then_some(None)
+}
+
+fn run(tabs: Option<Planned>, window: Option<Planned>) -> Done {
+    Done {
+        tabs: tabs.map(|p| {
+            let baseline = p.baseline.as_deref().map(str::as_bytes);
+            let result = claude_switch_core::replace_if_unchanged(&p.file, baseline, p.text.as_bytes());
+            (p.text, result)
+        }),
+        window: window.map(|p| {
+            let result = crate::winfile::save_text(Some(&p.file), &p.text);
+            (p.text, result)
+        }),
     }
 }
 
@@ -59,7 +168,7 @@ impl AppState {
         }
     }
 
-    /// Runs the check when it is due. True when an error was shown (the window redraws).
+    /// Runs the check when it is due. True when something was shown (the window redraws).
     pub fn autosave_tick(&mut self, now: Instant) -> bool {
         if self.autosave.due.is_none_or(|due| due > now) {
             return false;
@@ -69,248 +178,238 @@ impl AppState {
         if self.quit {
             return false;
         }
-        let mut shown = false;
-        if let Err(error) = self.autosave_tabs()
-            && !std::mem::replace(&mut self.autosave.tabs_reported, true)
-        {
-            self.error("Could not save terminal tabs", format!("{error} Trying again while Switch runs."));
-            shown = true;
+        let mut shown = self.autosave_collect(now);
+        if self.autosave.writing.is_some() {
+            // The write before has not ended: check again soon.
+            self.autosave.due = Some(now + SETTLE);
+            return shown;
         }
-        if let Err(error) = self.autosave_window()
-            && !std::mem::replace(&mut self.autosave.window_reported, true)
-        {
-            self.error("Could not save window settings", format!("{error} Trying again while Switch runs."));
-            shown = true;
+        self.autosave_claim(now);
+        let tabs = self.tabs_plan(now);
+        let window = self.window_plan(now);
+        if tabs.is_some() || window.is_some() {
+            #[cfg(test)]
+            let inline = self.autosave.inline;
+            #[cfg(not(test))]
+            let inline = false;
+            if inline {
+                shown |= self.autosave_apply(run(tabs, window), now);
+            } else {
+                let wake = self.wake_fn();
+                let spawned = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+                    let done = run(tabs, window);
+                    wake();
+                    done
+                });
+                match spawned {
+                    Ok(handle) => self.autosave.writing = Some(handle),
+                    // No thread: the next check tries again.
+                    Err(_) => self.autosave.due = Some(now + SETTLE),
+                }
+            }
+        }
+        shown | self.autosave_hint()
+    }
+
+    /// Applies a write that has ended. True when something was shown.
+    pub fn autosave_collect(&mut self, now: Instant) -> bool {
+        if !self.autosave.writing.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
+        }
+        let done = self.autosave.writing.take().map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+        self.autosave_apply(done, now) | self.autosave_hint()
+    }
+
+    /// Waits for a write still under way and applies it, before a synchronous write.
+    pub fn autosave_drain(&mut self) {
+        if let Some(handle) = self.autosave.writing.take() {
+            let done = handle.join().unwrap_or_default();
+            self.autosave_apply(done, Instant::now());
+        }
+    }
+
+    fn autosave_apply(&mut self, done: Done, now: Instant) -> bool {
+        let mut shown = false;
+        match done.tabs {
+            Some((text, Ok(()))) => {
+                self.restore.set_baseline(text);
+                self.autosave.tabs_retry.succeeded();
+            }
+            // The file holds what another window wrote: refused, never overwritten.
+            Some((_, Err(Refusal::Invalid(_)))) => self.autosave.blocked = true,
+            // Reported once until a write succeeds again.
+            Some((_, Err(error))) if self.autosave.tabs_retry.failed(now) => {
+                self.error("Could not save terminal tabs", format!("{error} Trying again while Switch runs."));
+                shown = true;
+            }
+            Some((_, Err(_))) | None => {}
+        }
+        match done.window {
+            Some((text, Ok(()))) => {
+                self.autosave.window = Some(text);
+                self.autosave.window_retry.succeeded();
+            }
+            Some((_, Err(error))) if self.autosave.window_retry.failed(now) => {
+                self.error("Could not save window settings", format!("{error} Trying again while Switch runs."));
+                shown = true;
+            }
+            Some((_, Err(_))) | None => {}
         }
         shown
+    }
+
+    /// While the saved tabs are blocked, the info bar says so; it comes back whenever the bar is
+    /// free, until this window takes over or closes. True when it was shown.
+    fn autosave_hint(&mut self) -> bool {
+        if !self.autosave.blocked || self.info.is_some() {
+            return false;
+        }
+        self.info = Some(
+            InfoBar::new(
+                Severity::Warning,
+                BLOCKED_TITLE,
+                String::from(
+                    "Another Switch window replaced the saved tabs, so this window no longer saves its own while \
+                     it runs.",
+                ),
+            )
+            .action(TAKE_OVER, "Save this window's tabs"),
+        );
+        true
+    }
+
+    /// The hint's action: the file as it is now becomes the baseline, and this window's tabs are
+    /// written over it at the next check.
+    pub fn autosave_take_over(&mut self, now: Instant) {
+        self.autosave_drain();
+        self.info = None;
+        if let Some(file) = path(&self.source)
+            && let Err(error) = self.restore.load_snapshot(&file)
+        {
+            self.error("Could not read saved terminal tabs", error.to_string());
+            return;
+        }
+        self.autosave.blocked = false;
+        self.autosave.tabs_retry.succeeded();
+        self.autosave.due = Some(now);
+    }
+
+    /// A second window whose first window ended without closing (a crash) takes its place: it
+    /// claims the handover channel, at most every [`SAFETY`], and then saves as a first window,
+    /// keeping the first window's saved tabs beside its own.
+    fn autosave_claim(&mut self, now: Instant) {
+        if !self.restore.second_window || self.source.is_demo() || self.autosave.next_claim.is_some_and(|at| at > now) {
+            return;
+        }
+        self.autosave.next_claim = Some(now + SAFETY);
+        let Some(listener) = claim_channel() else { return };
+        if let Some(listener) = listener {
+            self.compact.listener = Some(listener);
+            self.serve_handovers();
+        }
+        self.inherit_tab_restore();
+        if !self.restore.second_window {
+            self.autosave.carried = self.restore.baseline.as_deref().map(decode).map(Vec::from).unwrap_or_default();
+        }
     }
 
     /// The saved tabs as they would be written now; `None` when this window must not write them.
     fn tabs_to_save(&self) -> Option<String> {
         // A second window never replaces the first window's tabs; an unreadable file is kept.
-        if self.restore.second_window || self.restore.save_failed {
+        if self.restore.second_window || self.restore.save_failed || self.autosave.blocked {
             return None;
         }
         if self.win_file.restore_tabs == RestoreTabs::Never {
             return Some("[]".into());
         }
-        // Offered or being reopened: the open tabs are only part of the saved ones.
-        if !self.restore.pending.is_empty() || self.restore.waiting.is_some() {
-            return None;
-        }
-        let rows = rows(&self.tabs, true);
-        if rows.is_empty() && self.restore.inherited {
-            return None;
-        }
-        Some(encode(rows))
+        // Offered and not yet answered, or being reopened: what is still to come stays saved
+        // beside the tabs open now, so neither the offer nor a new tab is lost.
+        let extra = self.restore.pending.iter().chain(&self.restore.waiting).chain(&self.autosave.carried);
+        Some(encode(union(rows(&self.tabs, true), extra)))
     }
 
-    /// Writes the saved tabs if they changed. True when written.
-    pub(crate) fn autosave_tabs(&mut self) -> Result<bool, Refusal> {
-        let Some(file) = path(&self.source) else { return Ok(false) };
-        let Some(text) = self.tabs_to_save() else { return Ok(false) };
-        let unchanged = match &self.restore.baseline {
+    fn tabs_plan(&mut self, now: Instant) -> Option<Planned> {
+        if self.autosave.tabs_retry.waiting(now) {
+            return None;
+        }
+        let file = path(&self.source)?;
+        let text = self.tabs_to_save()?;
+        let baseline = self.restore.baseline.clone();
+        let unchanged = match &baseline {
             Some(baseline) => *baseline == text,
             // No file yet and nothing to save: nothing to write either.
             None => text == "[]",
         };
-        if unchanged {
-            return Ok(false);
-        }
-        self.restore.write(&file, text)?;
-        Ok(true)
+        (!unchanged).then_some(Planned { file, text, baseline })
     }
 
-    /// Writes window.ini if it changed. True when written.
-    pub(crate) fn autosave_window(&mut self) -> Result<bool, Refusal> {
-        if self.source.window_file().is_none() || self.restore.window_save_failed {
-            return Ok(false);
+    fn window_plan(&mut self, now: Instant) -> Option<Planned> {
+        // A second window writes no window.ini while it runs: the settings in it are the first
+        // window's, and this one's would replace them (its exit still writes, as before).
+        if self.restore.second_window || self.restore.window_save_failed || self.autosave.window_retry.waiting(now) {
+            return None;
         }
+        let file = self.source.window_file()?;
         let text = self.window_text();
-        if self.autosave.window.as_ref() == Some(&text) {
-            return Ok(false);
-        }
-        self.write_window()?;
-        Ok(true)
+        (self.autosave.window.as_ref() != Some(&text)).then_some(Planned { file, text, baseline: None })
+    }
+
+    /// Plans and writes the saved tabs now, on this thread. True when written.
+    #[cfg(test)]
+    pub(crate) fn autosave_tabs(&mut self) -> Result<bool, Refusal> {
+        let now = Instant::now();
+        let planned = self.tabs_plan(now);
+        let done = run(planned, None);
+        let out = outcome(&done.tabs);
+        self.autosave_apply(done, now);
+        out
+    }
+
+    /// Plans and writes window.ini now, on this thread. True when written.
+    #[cfg(test)]
+    pub(crate) fn autosave_window(&mut self) -> Result<bool, Refusal> {
+        let now = Instant::now();
+        let planned = self.window_plan(now);
+        let done = run(None, planned);
+        let out = outcome(&done.window);
+        self.autosave_apply(done, now);
+        out
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::{Entry, decode};
-    use super::*;
-    use crate::source::Source;
-    use crate::tabs::NewTab;
-    use crate::term::Term;
-
-    const A: &str = "11111111-0000-0000-0000-000000000000";
-    const B: &str = "22222222-0000-0000-0000-000000000000";
-
-    struct Fixture {
-        _scratch: crate::testing::Scratch,
-        app: AppState,
-        file: std::path::PathBuf,
-    }
-
-    fn fixture(name: &str) -> Fixture {
-        let scratch = crate::testing::Scratch::new(name);
-        let root = scratch.to_path_buf();
-        let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root });
-        let file = path(&disk).unwrap();
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let mut app = AppState::new(Source::Demo, None, Default::default());
-        app.source = disk;
-        app.restore.load_snapshot(&file).unwrap();
-        Fixture { _scratch: scratch, app, file }
-    }
-
-    fn open_tab(app: &mut AppState, id: &str) -> u64 {
-        let new = NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
-        let tab = app.tabs.open(new, Term::empty((8, 4)));
-        let t = app.tabs.get_mut(tab).unwrap();
-        t.resume_id = Some(id.into());
-        t.cwd = Some(std::env::temp_dir());
-        tab
-    }
-
-    fn saved(file: &std::path::Path) -> Vec<String> {
-        decode(&std::fs::read_to_string(file).unwrap()).into_iter().map(|e| e.id).collect()
-    }
-
-    #[test]
-    fn a_change_is_written_after_the_settle_time_and_the_exit_save_still_succeeds() {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-change");
-        let now = Instant::now();
-        app.autosave_start(now);
-        open_tab(&mut app, A);
-        app.win_file.w += 10.0;
-        app.autosave_soon(now);
-        assert!(!app.autosave_tick(now + SETTLE / 2));
-        assert!(!file.exists(), "not before the settle time");
-        assert!(!app.autosave_tick(now + SETTLE));
-        assert_eq!(saved(&file), [A]);
-        assert_eq!(app.autosave.due, Some(now + SETTLE + SAFETY), "the slow check follows");
-        // The slow check alone picks up a change no event announced.
-        open_tab(&mut app, B);
-        app.autosave_tick(now + SETTLE + SAFETY);
-        assert_eq!(saved(&file), [A, B]);
-        // window.ini followed too, and the exit's own save is not refused by the earlier writes.
-        assert!(app.source.window_file().unwrap().is_file());
-        app.tabs.list.remove(0);
-        app.save_tab_restore().unwrap();
-        assert_eq!(saved(&file), [B]);
-    }
-
-    #[test]
-    fn nothing_is_written_when_nothing_changed() {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-same");
-        // No file and no tabs: nothing to write.
-        assert!(!app.autosave_tabs().unwrap());
-        assert!(!file.exists());
-        open_tab(&mut app, A);
-        assert!(app.autosave_tabs().unwrap());
-        assert!(!app.autosave_tabs().unwrap(), "the same snapshot is not written again");
-        assert!(app.autosave_window().unwrap());
-        assert!(!app.autosave_window().unwrap());
-        app.win_file.w += 10.0;
-        assert!(app.autosave_window().unwrap(), "a new size is written");
-        assert!(!app.autosave_window().unwrap());
-    }
-
-    #[test]
-    fn a_second_window_writes_no_tabs() {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-second");
-        let first = super::super::encode([Entry {
-            id: A.into(),
-            account: "main".into(),
-            cwd: "C:/a".into(),
-            active: true,
-            chat: None,
-            opencode: false,
-            panes: None,
-        }]);
-        std::fs::write(&file, &first).unwrap();
-        app.restore.load_snapshot(&file).unwrap();
-        app.restore.second_window = true;
-        open_tab(&mut app, B);
-        assert!(!app.autosave_tabs().unwrap());
-        app.tabs.list.clear();
-        assert!(!app.autosave_tabs().unwrap());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
-    }
-
-    #[test]
-    fn a_snapshot_another_window_wrote_is_refused_not_overwritten() {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-conflict");
-        open_tab(&mut app, A);
-        assert!(app.autosave_tabs().unwrap());
-        let other = r#"[{"id":"33333333-0000-0000-0000-000000000000","account":"main","folder":"C:/c","active":true}]"#;
-        std::fs::write(&file, other).unwrap();
-        open_tab(&mut app, B);
-        assert!(app.autosave_tabs().is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
-        // Reported once, then retried quietly.
-        let now = Instant::now();
-        app.autosave.due = Some(now);
-        assert!(app.autosave_tick(now));
-        app.info = None;
-        app.autosave.due = Some(now);
-        assert!(!app.autosave_tick(now));
-        assert!(app.info.is_none());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
-    }
-
-    #[test]
-    fn a_restore_in_progress_is_not_replaced_by_the_tabs_open_so_far() {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-restore");
-        let row = |id: &str| Entry {
-            id: id.into(),
-            account: "main".into(),
-            cwd: "C:/a".into(),
-            active: false,
-            chat: None,
-            opencode: false,
-            panes: None,
-        };
-        let text = super::super::encode([row(A), row(B)]);
-        std::fs::write(&file, &text).unwrap();
-        app.restore.load_snapshot(&file).unwrap();
-        app.restore.pending = decode(&text);
-        // Offered and not yet answered, or with A reopened and B still to come.
-        assert!(!app.autosave_tabs().unwrap());
-        open_tab(&mut app, A);
-        app.restore.pending.pop_front();
-        assert!(!app.autosave_tabs().unwrap());
-        app.restore.waiting = app.restore.pending.pop_front();
-        assert!(!app.autosave_tabs().unwrap());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-        // Finished: the open tabs are saved again.
-        app.restore.waiting = None;
-        assert!(app.autosave_tabs().unwrap());
-        assert_eq!(saved(&file), [A]);
-    }
-
-    #[test]
-    fn never_clears_the_saved_tabs_once() {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-never");
-        open_tab(&mut app, A);
-        assert!(app.autosave_tabs().unwrap());
-        app.win_file.restore_tabs = RestoreTabs::Never;
-        assert!(app.autosave_tabs().unwrap());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
-        assert!(!app.autosave_tabs().unwrap());
-    }
-
-    #[test]
-    fn a_tab_whose_program_is_not_running_keeps_no_launched_id() {
-        let mut tabs = crate::tabs::Tabs::default();
-        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) };
-        let tab = tabs.open(new, Term::empty((8, 4)));
-        let t = tabs.get_mut(tab).unwrap();
-        t.cwd = Some(std::env::temp_dir());
-        t.resume_id = None;
-        // Not running (no program): no claim to keep, as at exit.
-        assert!(rows(&tabs, true).is_empty());
-        assert!(rows(&tabs, false).is_empty());
+fn outcome(done: &Outcome) -> Result<bool, Refusal> {
+    match done {
+        None => Ok(false),
+        Some((_, Ok(()))) => Ok(true),
+        Some((_, Err(e))) => Err(Refusal::Invalid(e.to_string())),
     }
 }
+
+/// The open tabs' rows, then each further row whose session is not among them (an OpenCode row
+/// always). At most one row stays active: an open tab's, when one is.
+fn union<'a>(mut rows: Vec<Entry>, extra: impl Iterator<Item = &'a Entry>) -> Vec<Entry> {
+    let mut ids: std::collections::HashSet<String> =
+        rows.iter().filter(|r| !r.opencode).map(|r| r.id.to_ascii_lowercase()).collect();
+    let mut active = rows.iter().any(|r| r.active);
+    for row in extra {
+        if !row.opencode && !ids.insert(row.id.to_ascii_lowercase()) {
+            continue;
+        }
+        let mut row = row.clone();
+        row.active &= !active;
+        active |= row.active;
+        rows.push(row);
+    }
+    rows
+}
+
+impl super::Restore {
+    fn set_baseline(&mut self, text: String) {
+        self.baseline = Some(text);
+    }
+}
+
+#[cfg(test)]
+#[path = "resume_tabs_autosave_tests.rs"]
+mod tests;

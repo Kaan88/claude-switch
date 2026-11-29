@@ -25,7 +25,7 @@ mod drawing;
 mod ownership;
 #[path = "resume_tabs_process.rs"]
 mod process;
-pub use autosave::Autosave;
+pub use autosave::{Autosave, TAKE_OVER};
 pub use drawing::draw_toasts;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,10 +137,12 @@ fn snapshot(tabs: &Tabs) -> Vec<Entry> {
 /// The tabs to save. `launched`: a running tab whose live record is missing for the moment (the
 /// CLI has not written it yet, or is between sessions) keeps the id it was opened with or last
 /// verified as (`Tab::session`, never a guess), so a save while it runs does not drop the tab.
+/// After `/clear` or `/fork` the new session is verified only once its transcript exists; until
+/// then the tab keeps the session it last had verified (`Tab::last_verified`), a conversation the
+/// user had in that tab, rather than dropping out of the file.
 fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
     let entry = |t: &crate::tabs::Tab| {
-        let kept = t.session.as_ref().filter(|_| launched && t.term.running());
-        let id = t.resume_id.as_ref().or(kept).filter(|id| valid_id(id))?.clone();
+        let id = saved_id(t, launched && t.term.running())?.clone();
         let account = t.account.clone()?;
         let cwd = t.cwd.clone()?;
         Some(Entry {
@@ -170,6 +172,13 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             t.opencode || (t.active || active.as_ref() != Some(&key)) && ids.insert(key)
         })
         .collect()
+}
+
+/// The id a tab is saved under: its verified id, else while its program runs (`running`) the
+/// id it was opened with or last verified as.
+fn saved_id(t: &crate::tabs::Tab, running: bool) -> Option<&String> {
+    let kept = t.session.as_ref().or(t.last_verified.as_ref()).filter(|_| running);
+    t.resume_id.as_ref().or(kept).filter(|id| valid_id(id))
 }
 
 /// Never use the session pane's heuristic guess to restore a transcript.
@@ -319,6 +328,7 @@ impl AppState {
     }
 
     pub fn save_tab_restore(&mut self) -> Result<(), Refusal> {
+        self.autosave_drain();
         // The saved tabs are the first window's: a second one neither restores nor replaces them
         // while the first runs, so they survive whichever window closes first.
         if self.restore.second_window {
@@ -352,6 +362,7 @@ impl AppState {
     /// is the last one: its tabs become the saved ones, over whatever the first window left. With
     /// no tabs of its own it leaves the first window's (`save_tab_restore`).
     pub fn inherit_tab_restore(&mut self) {
+        self.autosave_drain();
         let Some(file) = path(&self.source) else { return };
         // The snapshot as the first window left it; unreadable: stay a second window, write nothing.
         if self.restore.second_window && self.restore.load_snapshot(&file).is_ok() {
@@ -361,6 +372,7 @@ impl AppState {
     }
 
     pub fn dismiss_tab_restore(&mut self) {
+        self.autosave_drain();
         let baseline = self.restore.baseline.take();
         let (second_window, inherited) = (self.restore.second_window, self.restore.inherited);
         self.restore = Restore { baseline, second_window, inherited, ..Restore::default() };
