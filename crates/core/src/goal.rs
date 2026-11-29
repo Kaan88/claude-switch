@@ -6,7 +6,7 @@
 //! `/goal` and its hooks are never used.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -288,8 +288,9 @@ pub struct Goal {
     reply: Option<(u64, u64, u64)>,
     /// Which turn end built-in background work is holding a reminder for, and since when.
     background: Option<(u64, Instant)>,
-    /// The open MCP tasks being waited on, and since when the set last changed.
-    mcp_wait: Option<(BTreeSet<(String, u64)>, Instant)>,
+    /// The open MCP tasks (ID, start) being waited on, each since it first held a reminder: one
+    /// stuck task times out on its own clock while others start and report.
+    mcp_wait: BTreeMap<(String, u64), Instant>,
     /// Only MCP tasks whose start is recorded at or past this offset hold a reminder. Set to where
     /// the current Claude Code process attached to the session (0 in a handover's new session),
     /// so a task started by a process that is gone, before a `/resume`, never holds it, while one
@@ -305,6 +306,9 @@ pub struct Goal {
     mcp_skipped: BTreeSet<(String, u64)>,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
+    /// The last reminder was absorbed by Claude Code as a queued message into another turn and
+    /// sent again once instead of pausing as lost; cleared when a reminder's own turn is seen.
+    requeued: bool,
 }
 
 /// What the window knows when it asks whether a reminder may go.
@@ -329,7 +333,8 @@ pub struct Facts<'a> {
     /// The handover prompt has been recorded; only then can its first turn be missing an end.
     pub handover_started: bool,
     /// The turn that ended is the session's first, started by the handover's own first message
-    /// ([`Goal::handover_prompt`]) and by nothing else.
+    /// ([`Goal::handover_prompt`]) and by nothing else. Slash commands typed at rest after it
+    /// (Switch's `/rename`, `/model`) and their output may follow; `signal` is then that turn's.
     pub handover_turn: bool,
     /// What Claude's answers of the turn that ended say about the goal.
     pub signal: Option<Signal>,
@@ -338,6 +343,13 @@ pub struct Facts<'a> {
     /// The turn that ended was started by this goal's reminder for its current text, recorded
     /// at or past the goal's start. Only such a turn (or a handover's first) gives a status.
     pub reminder_answer: bool,
+    /// The newest reminder's turn ended before a delivery started the turn read now: the
+    /// reminder's offset (it must be [`nudge_prompt`](Self::nudge_prompt)), its turn's end, and
+    /// that turn's status, read from its final text under the same rules as `signal`.
+    pub earlier_signal: Option<(u64, u64, Signal)>,
+    /// The newest reminder for this goal's current text that Claude Code recorded as a queued
+    /// message (handed to a running turn, so it started none of its own).
+    pub queued_nudge: Option<u64>,
     pub reminder_end: Option<u64>,
     pub reminder_history_unknown: bool,
     /// A background shell of the session is still running.
@@ -392,11 +404,12 @@ impl Goal {
             sent: None,
             reply: None,
             background: None,
-            mcp_wait: None,
+            mcp_wait: BTreeMap::new(),
             mcp_from: mcp_from.min(end),
             mcp_timed_out: BTreeSet::new(),
             mcp_skipped: BTreeSet::new(),
             lost: None,
+            requeued: false,
         })
     }
 
@@ -424,12 +437,13 @@ impl Goal {
             sent: None,
             reply: None,
             background: None,
-            mcp_wait: None,
+            mcp_wait: BTreeMap::new(),
             // A new conversation: every task in it is the goal's.
             mcp_from: 0,
             mcp_timed_out: BTreeSet::new(),
             mcp_skipped: BTreeSet::new(),
             lost: None,
+            requeued: false,
         })
     }
 
@@ -445,14 +459,14 @@ impl Goal {
         }
     }
 
-    /// The offset from which Claude's answers are read for goal signals: what was
-    /// said before the goal was set or resumed is not about it. `None` after a handover, whose
-    /// first turn already knows the phrases.
     /// The handover's first message, while its first turn may still give a status.
     pub fn handover_prompt(&self) -> Option<&str> {
         self.handover.as_deref().filter(|_| self.floor.is_none())
     }
 
+    /// The offset from which Claude's answers are read for goal signals: what was
+    /// said before the goal was set or resumed is not about it. `None` after a handover, whose
+    /// first turn already knows the phrases.
     pub fn answers_from(&self) -> Option<u64> {
         match self.status {
             Status::Waiting(end) => Some(end.saturating_add(1).max(self.floor.unwrap_or(0))),
@@ -491,8 +505,9 @@ impl Goal {
         self.sent = None;
         self.reply = None;
         self.background = None;
-        self.mcp_wait = None;
+        self.mcp_wait.clear();
         self.lost = None;
+        self.requeued = false;
     }
 
     /// Whether the open MCP task `id`, whose start is recorded at `start`, holds this goal's
@@ -527,7 +542,7 @@ impl Goal {
         self.reply = None;
         self.hold = None;
         self.background = None;
-        self.mcp_wait = None;
+        self.mcp_wait.clear();
         self.lost = None;
         self.floor.get_or_insert(end);
     }
@@ -614,19 +629,31 @@ impl Goal {
         // A skipped task seen closed is forgotten.
         self.mcp_skipped.retain(|(id, at)| !f.mcp_closed.iter().any(|(closed, start)| closed == id && start == at));
         let mcp: BTreeSet<(&str, u64)> = f.mcp.iter().copied().filter(|(id, at)| self.holds_mcp(id, *at)).collect();
-        if mcp.is_empty() {
-            self.mcp_wait = None;
-        } else if let Some((previous, since)) = &mut self.mcp_wait
-            && !previous.iter().map(|(id, at)| (id.as_str(), *at)).eq(mcp.iter().copied())
-        {
-            *previous = mcp.iter().map(|(id, at)| ((*id).to_owned(), *at)).collect();
-            *since = now;
-        }
+        // Each task keeps its own clock: one that no longer holds is dropped, the others' go on.
+        self.mcp_wait.retain(|(id, at), _| mcp.contains(&(id.as_str(), *at)));
         if let (Some(sent), Some(prompt), Some(end)) = (self.sent, f.nudge_prompt, f.reminder_end)
             && sent <= prompt
             && prompt < end
         {
             self.reply = Some((f.generation, prompt, end));
+            self.requeued = false;
+        }
+        // The reminder's own turn ended with a status, but a delivery started another turn before
+        // it was read: the same rules as for a turn that ended last (the reminder for this text,
+        // entered by Switch since the goal was set, edited or resumed, started it; the window took
+        // its final text up to its own end, before the delivery). Never in a WAITING sleep, whose
+        // answer is behind the floor.
+        if let Some((prompt, end, signal)) = &f.earlier_signal
+            && self.status == Status::Active
+            && f.nudge_prompt == Some(*prompt)
+            && self.sent.is_some_and(|sent| sent <= *prompt)
+            && self.answers_from().is_some_and(|from| *prompt >= from)
+            && *prompt < *end
+        {
+            self.accept_signal(signal, *end, true);
+            if !self.active() {
+                return Step::Wait;
+            }
         }
         if let Status::Waiting(end) = self.status {
             if f.wake.is_none_or(|at| at <= end) {
@@ -660,6 +687,19 @@ impl Goal {
                 self.hold = Some(WAIT_RECORD);
                 let since = *self.lost.get_or_insert(now);
                 if now.saturating_duration_since(since) >= RECORD_WAIT {
+                    // Claude Code took the reminder as a queued message into a turn something
+                    // else started, and that turn is over: it is sent again, once in a row, rather
+                    // than pausing. That turn gives no status (its prompt is not the reminder).
+                    let absorbed = self.sent.zip(f.queued_nudge).zip(f.ended).is_some_and(|((sent, queued), end)| {
+                        sent <= queued && queued < end && self.answers_from().is_some_and(|from| queued >= from)
+                    });
+                    if absorbed && !self.requeued {
+                        self.requeued = true;
+                        self.sent = None;
+                        self.lost = None;
+                        self.hold = None;
+                        return Step::Wait;
+                    }
                     self.status = Status::Paused(Paused::Lost);
                     self.hold = None;
                 }
@@ -694,11 +734,15 @@ impl Goal {
             return Step::Wait;
         }
         if !mcp.is_empty() {
-            let (open, since) = self
-                .mcp_wait
-                .get_or_insert_with(|| (mcp.into_iter().map(|(id, at)| (id.to_owned(), at)).collect(), now));
-            if now.saturating_duration_since(*since) >= BACKGROUND_WAIT {
-                self.mcp_timed_out = open.clone();
+            for (id, at) in mcp {
+                self.mcp_wait.entry((id.to_owned(), at)).or_insert(now);
+            }
+            let over = |since: &Instant| now.saturating_duration_since(*since) >= BACKGROUND_WAIT;
+            let timed_out: BTreeSet<_> =
+                self.mcp_wait.iter().filter(|(_, since)| over(since)).map(|(task, _)| task.clone()).collect();
+            if !timed_out.is_empty() {
+                // Resume skips exactly these; a task still within its wait holds it again.
+                self.mcp_timed_out = timed_out;
                 self.status = Status::Paused(Paused::Mcp);
             } else {
                 self.hold = Some(WAIT_MCP);
@@ -1397,23 +1441,190 @@ mod tests {
     }
 
     #[test]
-    fn mcp_hold_restarts_when_a_task_starts_or_reports_even_during_another_turn() {
+    fn each_mcp_task_times_out_on_its_own_clock_while_others_come_and_go() {
         let now = Instant::now();
         let minute = Duration::from_secs(60);
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
+        f.mcp = &[("stuck", 110)];
+        g.step(&f, now);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        // Other tasks start and report, during a turn and after it: the stuck one's clock goes on.
+        f.ended = None;
+        f.mcp = &[("b", 160), ("stuck", 110)];
+        g.step(&f, now + minute * 3);
+        f.ended = Some(200);
+        g.step(&f, now + minute * 4);
+        f.mcp = &[("stuck", 110), ("c", 210)];
+        assert_eq!(g.step(&f, now + minute * 9), Step::Wait);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        assert_eq!(g.step(&f, now + minute * 10), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        // Resume skips the stuck one only: the newer task, still within its wait, holds it.
+        g.resume(220, None);
+        assert!(!g.holds_mcp("stuck", 110) && g.holds_mcp("c", 210));
+        assert_eq!(g.step(&f, now + minute * 10), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        // A task with the same ID and another start is another task, with its own ten minutes.
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
         f.mcp = &[("a", 110)];
         g.step(&f, now);
-        f.ended = None;
-        f.mcp = &[("b", 160), ("a", 110)];
-        g.step(&f, now + minute * 8);
-        f.ended = Some(200);
-        f.mcp = &[("b", 160)];
+        f.mcp = &[("a", 120)];
         g.step(&f, now + minute * 9);
-        assert_eq!(g.step(&f, now + minute * 10), Step::Wait);
-        assert_eq!(g.hold, Some(WAIT_MCP));
+        assert_eq!(g.step(&f, now + minute * 10), Step::Wait, "another task: its own ten minutes");
         assert_eq!(g.step(&f, now + minute * 19), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
+    }
+
+    #[test]
+    fn a_reminders_status_read_after_a_delivery_counts_only_for_the_current_reminder() {
+        let now = Instant::now();
+        // The reminder at 151 ended at 200 with BLOCKED; a task notification started a turn at 250
+        // before the goal read it. The turn read now is the notification's.
+        let setup = || {
+            let (mut g, mut f) = (goal(), facts());
+            assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+            f.wake = Some(250);
+            (g, f)
+        };
+        for (signal, status) in [
+            (Signal::Met, Status::Met),
+            (Signal::Blocked("need the API key".into()), Status::Paused(Paused::Blocked("need the API key".into()))),
+        ] {
+            let (mut g, mut f) = setup();
+            f.earlier_signal = Some((151, 200, signal.clone()));
+            assert_eq!(g.step(&f, now), Step::Changed, "{signal:?}, the notification's turn still running");
+            assert_eq!(g.status, status);
+        }
+        // WAITING: asleep at the reminder's end, woken at once by the delivery after it, and the
+        // reminder in a row is refunded; the next reminder goes once the delivery's turn ends.
+        let (mut g, mut f) = setup();
+        f.earlier_signal = Some((151, 200, Signal::Waiting));
+        f.ended = Some(300);
+        assert_eq!(g.step(&f, now), Step::Send);
+        assert_eq!((g.nudges, g.answers_from()), (0, Some(201)));
+        // Never from a reminder that is not the newest one recorded, nor one recorded before the
+        // last reminder went (an older wording's or a stale one), nor with no reminder recorded,
+        // nor with the end before the reminder.
+        for (nudge, earlier) in
+            [(Some(151), (140, 200)), (Some(160), (151, 200)), (None, (151, 200)), (Some(151), (151, 140))]
+        {
+            let (mut g, mut f) = setup();
+            f.nudge_prompt = nudge;
+            f.earlier_signal = Some((earlier.0, earlier.1, Signal::Met));
+            g.step(&f, now);
+            assert_eq!(g.status, Status::Active, "{nudge:?} {earlier:?}");
+        }
+        let (mut g, mut f) = setup();
+        g.sent(170);
+        f.earlier_signal = Some((151, 200, Signal::Met));
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Active, "a reminder sent after it");
+        // Switch entered none since the goal was set: the user typed the reminder's words.
+        let mut g = goal();
+        let mut f = facts();
+        f.nudge_prompt = Some(151);
+        f.earlier_signal = Some((151, 200, Signal::Met));
+        f.ended = Some(300);
+        assert_eq!(g.step(&f, now), Step::Send);
+        assert_eq!(g.status, Status::Active);
+        // Recorded before the goal's start.
+        let mut g = Goal::new("Make the tile cache tests pass", S, 160, 160).unwrap();
+        g.sent(150);
+        let mut f = facts();
+        f.nudge_prompt = Some(151);
+        f.earlier_signal = Some((151, 200, Signal::Met));
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Active, "recorded before the goal's start");
+        // Edited after the reminder went: the new goal has entered no reminder of its own yet.
+        let (old, mut f) = setup();
+        let mut g = Goal::new("Fix test A, then B", S, 160, 160).unwrap().replacing(&old);
+        f.earlier_signal = Some((151, 200, Signal::Met));
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Active, "a reminder for the wording before the edit");
+        // Resumed after it: the same.
+        let (mut g, mut f) = setup();
+        g.pause();
+        g.resume(260, None);
+        f.earlier_signal = Some((151, 200, Signal::Met));
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Active, "a reminder from before Resume");
+        // Asleep in WAITING: the answer behind the floor is never applied again.
+        let (mut g, mut f) = setup();
+        f.earlier_signal = Some((151, 200, Signal::Waiting));
+        f.wake = None;
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Waiting(200));
+        f.earlier_signal = Some((151, 200, Signal::Met));
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Waiting(200));
+    }
+
+    #[test]
+    fn a_reminder_claude_code_only_queued_into_another_turn_is_sent_again_once() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        // A notification's turn took the reminder as a queued message at 151 and ended at 300;
+        // no reminder of its own is recorded.
+        f.nudge_prompt = None;
+        f.queued_nudge = Some(151);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.idle = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_RECORD));
+        // After the minute's wait it is sent again rather than pausing, and that turn's MET is
+        // not taken (the reminder did not start it).
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
+        assert!(g.active());
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
+        g.sent(301);
+        assert_eq!((g.nudges, g.status.clone()), (2, Status::Active));
+        // Absorbed again, in a row: now it pauses as lost.
+        f.queued_nudge = Some(301);
+        f.ended = Some(400);
+        g.step(&f, now + RECORD_WAIT);
+        g.step(&f, now + RECORD_WAIT * 2);
+        assert_eq!(g.status, Status::Paused(Paused::Lost));
+        // Not when the queued reminder is older than the last one sent, or no turn ended after it.
+        for (queued, ended) in [(140, Some(300)), (151, Some(151)), (151, None)] {
+            let (mut g, mut f) = (goal(), facts());
+            assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+            f.nudge_prompt = None;
+            f.queued_nudge = Some(queued);
+            f.ended = ended;
+            f.idle = true;
+            g.step(&f, now);
+            g.step(&f, now + RECORD_WAIT);
+            assert_eq!(g.status, Status::Paused(Paused::Lost), "{queued} {ended:?}");
+        }
+        // A reminder's own turn seen in between allows it once more.
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.nudge_prompt = None;
+        f.queued_nudge = Some(151);
+        f.ended = Some(300);
+        f.idle = true;
+        g.step(&f, now);
+        g.step(&f, now + RECORD_WAIT);
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
+        g.sent(301);
+        f.queued_nudge = None;
+        f.nudge_prompt = Some(302);
+        f.reminder_end = Some(350);
+        f.ended = Some(350);
+        f.reminder_answer = true;
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
+        g.sent(351);
+        f.nudge_prompt = None;
+        f.reminder_answer = false;
+        f.queued_nudge = Some(352);
+        f.ended = Some(400);
+        g.step(&f, now + RECORD_WAIT);
+        g.step(&f, now + RECORD_WAIT * 2);
+        assert!(g.active(), "sent again: the turn before was the reminder's own");
     }
 
     #[test]

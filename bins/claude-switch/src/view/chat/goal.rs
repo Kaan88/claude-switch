@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use claude_switch_core::goal::{self, Facts, Goal, Paused, Signal, Status, Step};
-use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus, PriorTurn};
+use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus, NoticeKind, PriorTurn};
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
 
@@ -211,19 +211,34 @@ struct Read {
     wake: Option<u64>,
     reminder_answer: bool,
     handover_turn: bool,
+    earlier_signal: Option<(u64, u64, Signal)>,
+    queued_nudge: Option<u64>,
     reminder_end: Option<u64>,
     reminder_history_unknown: bool,
+}
+
+/// A slash command's own record or its local output (`/rename`, `/model`, `/effort` typed at
+/// rest): no message and no turn of Claude's.
+fn local_command(kind: &ItemKind) -> bool {
+    match kind {
+        ItemKind::Prompt { text, synthetic: false, queued: false, .. } => text.trim_start().starts_with('/'),
+        ItemKind::Tool { id, name, .. } => id.starts_with("local:") && name != "Shell",
+        _ => false,
+    }
 }
 
 fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     let info = &pane.model.chat;
     let items = &pane.model.items;
-    let (mut user_prompt, mut nudge_prompt) = (None, None);
+    let (mut user_prompt, mut nudge_prompt, mut queued_nudge) = (None, None, None);
     if let Some(from) = goal.judged_from() {
         for (id, item) in items.range(ItemId { offset: from, block: 0 }..).rev() {
             let ItemKind::Prompt { text, synthetic: false, queued, .. } = &item.kind else { continue };
             if goal::is_nudge_for(text, &goal.text) {
-                if !queued {
+                // A queued reminder was handed to a turn something else started: it started none.
+                if *queued {
+                    queued_nudge.get_or_insert(id.offset);
+                } else {
                     nudge_prompt.get_or_insert(id.offset);
                 }
             } else if !goal::is_nudge(text) && !text.trim_start().starts_with('/') {
@@ -277,27 +292,43 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     // The handover's own first turn: the turn that ended was started by the session's first and
     // only message, which is the handover's, and by no delivery. Not a notification's turn or one
     // the user started, which may be the first the goal sees (in a subagent's view, say).
-    let handover_turn = goal.handover_prompt().is_some_and(|sent| {
+    // A slash command typed at rest after that turn (Switch's own `/rename` after a handover in
+    // place, a quick `/model`) is no message and no turn: its record and output do not move the
+    // turn's end. That end is the last record that is not such a command, with no prompt of any
+    // kind between the first message and it (a command that started a turn of its own has one).
+    let handover_end = goal.handover_prompt().filter(|_| info.delivery.is_none()).and_then(|sent| {
         let mut prompts = items.iter().filter_map(|(id, item)| match &item.kind {
             ItemKind::Prompt { text, synthetic: false, .. } if !text.trim_start().starts_with('/') => {
                 Some((id.offset, text))
             }
             _ => None,
         });
-        let first = prompts.next();
-        info.delivery.is_none()
-            && boundary == info.prompt
-            && first.is_some_and(|(at, text)| Some(at) == info.prompt && goal::same_prompt(text, sent))
-            && prompts.next().is_none()
+        let (first, text) = prompts.next()?;
+        if !goal::same_prompt(text, sent) || prompts.next().is_some() {
+            return None;
+        }
+        let (end, _) = items.iter().rev().find(|(_, item)| !local_command(&item.kind))?;
+        let end = end.offset;
+        let prompt_inside =
+            range(first.saturating_add(1), end).any(|(_, item)| matches!(item.kind, ItemKind::Prompt { .. }));
+        // The newest prompt Claude Code counted is that first message, or a command after its end.
+        let newest = info.prompt.is_some_and(|at| {
+            at == first
+                || at > end && items.get(&ItemId { offset: at, block: 0 }).is_some_and(|i| local_command(&i.kind))
+        });
+        (end > first && !prompt_inside && newest).then_some((first, end))
     });
-    let own_turn = handover_turn
-        || goal.answers_from().is_some_and(|from| reminder_answer && nudge_prompt.is_some_and(|at| at >= from));
-    let signal = info
-        .latest
-        .filter(|(latest, _)| own_turn && *latest >= turn)
-        .and(ended)
-        .and_then(|end| final_text(turn, end))
-        .and_then(|text| goal::signal(text));
+    let handover_turn = handover_end.is_some();
+    let own_turn = goal.answers_from().is_some_and(|from| reminder_answer && nudge_prompt.is_some_and(|at| at >= from));
+    let signal = match handover_end {
+        Some((first, end)) => ended.and_then(|_| final_text(first.saturating_add(1), end)),
+        None => info
+            .latest
+            .filter(|(latest, _)| own_turn && *latest >= turn)
+            .and(ended)
+            .and_then(|end| final_text(turn, end)),
+    }
+    .and_then(|text| goal::signal(text));
     // A later local command's output is not a wake. Nor is an answer to another Switch
     // reminder started after we went to sleep (e.g. one that was recorded late).
     let switch_turn = match (&goal.status, info.prompt) {
@@ -318,6 +349,28 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             remembered
         }
     });
+    // The reminder's turn ended with a status before a delivery started the turn read now (a
+    // task notification while a subagent's view was open, say): its own final text, up to its
+    // own end, read only when that end is on record (not remembered or guessed), the reminder is
+    // the goal's own for its current text at or past where answers count, no other prompt sits
+    // inside the turn, and nothing but a delivery's own records follow its end (no Stop hook
+    // continuation, tool, thought, Esc or other answer). The core checks the reminder against
+    // what Switch entered.
+    let earlier_signal = over_before_delivery
+        .filter(|(at, _)| goal.answers_from().is_some_and(|from| *at >= from))
+        .and_then(|(at, next)| match info.turn_end_before(at, next) {
+            PriorTurn::Ended(end) => Some((at, next, end)),
+            _ => None,
+        })
+        .filter(|(at, next, end)| {
+            !range(at.saturating_add(1), *end).any(|(_, item)| matches!(item.kind, ItemKind::Prompt { .. }))
+                && !items
+                    .range(ItemId { offset: end.saturating_add(1), block: 0 }..ItemId { offset: *next, block: 0 })
+                    .any(|(_, item)| {
+                        !matches!(item.kind, ItemKind::Notice { kind: NoticeKind::Recap | NoticeKind::Memory, .. })
+                    })
+        })
+        .and_then(|(at, _, end)| Some((at, end, goal::signal(final_text(at.saturating_add(1), end)?)?)));
     if over_before_delivery.is_some() && prior_end.is_none() {
         // The delivery's end cannot substitute for the end of an interrupted reminder.
         nudge_prompt = None;
@@ -333,6 +386,8 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         wake,
         reminder_answer,
         handover_turn,
+        earlier_signal,
+        queued_nudge,
         reminder_end,
         reminder_history_unknown,
     }
@@ -469,6 +524,8 @@ impl AppState {
             facts.wake = read.wake;
             facts.reminder_answer = read.reminder_answer;
             facts.handover_turn = read.handover_turn;
+            facts.earlier_signal = read.earlier_signal;
+            facts.queued_nudge = read.queued_nudge;
             facts.reminder_end = read.reminder_end;
             facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);

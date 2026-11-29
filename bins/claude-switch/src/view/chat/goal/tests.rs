@@ -919,14 +919,14 @@ fn resuming_an_mcp_pause_bypasses_the_timed_out_ids_in_both_send_gates_but_not_n
 }
 
 #[test]
-fn a_reminders_answer_seen_only_after_a_peer_turn_started_gives_no_status() {
+fn a_reminders_waiting_seen_only_after_a_peer_turn_started_still_counts() {
     use claude_switch_core::transcript::Reader;
     use serde_json::json;
 
     // The reminder's turn ended with WAITING, but a peer's message started a turn before Switch
-    // read it: the turn that ended last is the peer's, which gives no status. Its end lets the
-    // next reminder go (a missed status costs one reminder; nothing is ever read from a turn
-    // the reminder did not start).
+    // read it. The reminder's own final text, up to its own end, still counts: the goal sleeps,
+    // the peer's message wakes it, and the reminder in a row is refunded. The peer's turn's MET
+    // is not read (the reminder did not start it); its end lets the next reminder go.
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
@@ -948,7 +948,7 @@ fn a_reminders_answer_seen_only_after_a_peer_turn_started_gives_no_status() {
     model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
     idle(&mut f);
     reminded(&mut f);
-    assert_eq!((goal(&mut f).status, goal(&mut f).nudges, goal(&mut f).total), (Status::Active, 2, 2));
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges, goal(&mut f).total), (Status::Active, 1, 2));
 }
 
 #[test]
@@ -1456,4 +1456,188 @@ fn the_reminder_typed_by_the_user_before_switch_sent_one_gives_no_status() {
     tick(&mut f, SECOND);
     assert_ne!(goal(&mut f).status, Status::Met);
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+/// The model reads `rows` as Claude Code wrote them.
+fn transcript(f: &mut Live, name: &str, rows: &[serde_json::Value]) {
+    use claude_switch_core::transcript::Reader;
+    let root = crate::testing::Scratch::created(name);
+    let path = root.join("session.jsonl");
+    std::fs::write(&path, rows.iter().map(|row| row.to_string() + "\n").collect::<String>()).unwrap();
+    let reader = Reader::open(&path, 64 * 1024).unwrap();
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.chat = reader.chat();
+    model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+}
+
+mod rows {
+    use serde_json::{Value, json};
+
+    pub fn user(text: &str) -> Value {
+        json!({"type":"user","message":{"content":text}})
+    }
+    pub fn text(text: &str) -> Value {
+        json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":text}]}})
+    }
+    pub fn peer() -> Value {
+        json!({"type":"user","isMeta":true,"turnOrigin":"peer",
+            "origin":{"kind":"peer","name":"worker","body":"The key is in the vault."},"message":{"content":"Peer envelope"}})
+    }
+    pub fn stop_hook() -> Value {
+        json!({"type":"user","isMeta":true,"message":{"content":"Stop hook feedback:\n[hook]: run the tests"}})
+    }
+    pub fn tool_use() -> Value {
+        json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+            {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}})
+    }
+    pub fn command(name: &str, args: &str) -> Value {
+        user(&format!("<command-name>{name}</command-name>\n<command-args>{args}</command-args>"))
+    }
+    pub fn stdout(text: &str) -> Value {
+        user(&format!("<local-command-stdout>{text}</local-command-stdout>"))
+    }
+}
+
+#[test]
+fn a_reminders_status_read_after_a_delivery_started_another_turn_still_counts() {
+    // The reminder's turn ended with BLOCKED; a peer's message started a turn before Switch read
+    // it (a subagent's view was open, say). That turn still runs: the BLOCKED is the goal's.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let reminder = rows::user(&goal::nudge(GOAL));
+    transcript(
+        &mut f,
+        "goal-earlier",
+        &[reminder, rows::text("GOAL STATUS: BLOCKED - need the API key"), rows::peer()],
+    );
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Blocked("need the API key".into())));
+    assert!(f.writes().is_empty(), "no reminder to a Claude waiting for the user");
+    // MET, with the peer's turn already over and saying something else.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let reminder = rows::user(&goal::nudge(GOAL));
+    let rows = [reminder, rows::text("All green.\n\nGOAL STATUS: MET"), rows::peer(), rows::text("Noted.")];
+    transcript(&mut f, "goal-earlier-met", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
+}
+
+#[test]
+fn a_status_before_a_delivery_counts_only_from_the_current_reminders_own_final_text() {
+    let unmoved = |f: &mut Live, what: &str| {
+        assert!(goal(f).active(), "{what}");
+        assert!(f.app.marks.goal(OLD).is_some(), "{what}");
+    };
+    // A Stop hook continued the turn after the status (a tool ran), then a peer's turn began.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let reminder = rows::user(&goal::nudge(GOAL));
+    let rows = [reminder, rows::text("GOAL STATUS: MET"), rows::stop_hook(), rows::tool_use(), rows::peer()];
+    transcript(&mut f, "goal-earlier-hook", &rows);
+    tick(&mut f, SECOND);
+    unmoved(&mut f, "a Stop hook went on after the status");
+    // A reminder for an older wording (recorded late, after an edit) whose turn said MET.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Fix test A, then B");
+    let reminder = rows::user(&goal::nudge(GOAL));
+    transcript(&mut f, "goal-earlier-old", &[reminder, rows::text("GOAL STATUS: MET"), rows::peer()]);
+    tick(&mut f, SECOND);
+    unmoved(&mut f, "the reminder before the edit");
+    // The user typed the reminder's words before Switch sent one; its turn said MET.
+    let mut f = live();
+    f.chat().editor.set("my draft".into());
+    set(&mut f);
+    tick(&mut f, SECOND);
+    let reminder = rows::user(&goal::nudge(GOAL));
+    transcript(&mut f, "goal-earlier-typed", &[reminder, rows::text("GOAL STATUS: MET"), rows::peer()]);
+    tick(&mut f, SECOND);
+    unmoved(&mut f, "typed by the user");
+    // A turn the reminder started that a delivery cut off with no end of its own.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let reminder = rows::user(&goal::nudge(GOAL));
+    transcript(&mut f, "goal-earlier-cut", &[reminder, rows::tool_use(), rows::peer(), rows::text("GOAL STATUS: MET")]);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_ne!(goal(&mut f).status, Status::Met, "the reminder's turn had no end before the delivery");
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+#[test]
+fn a_handovers_first_turn_still_counts_when_a_rename_or_a_quick_command_was_recorded_first() {
+    for commands in [
+        vec![rows::command("/rename", "tile cache"), rows::stdout("Session renamed to: tile cache")],
+        vec![rows::command("/model", "opus"), rows::stdout("Set model to Opus"), rows::command("/effort", "high")],
+    ] {
+        let mut f = live();
+        set(&mut f);
+        handed_over(&mut f, Some(&told(GOAL)));
+        let mut all = vec![rows::user(HANDOVER), rows::text("Done from the handover.\n\nGOAL STATUS: MET")];
+        all.extend(commands.iter().cloned());
+        all.push(rows::stdout("Set effort level to high"));
+        transcript(&mut f, "goal-handover-rename", &all);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(goal(&mut f).status, Status::Met, "{commands:?}");
+    }
+    // A command that started a turn of its own after the handover's: that turn is not the
+    // handover's, whatever it ends with.
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    let rows = [
+        rows::user(HANDOVER),
+        rows::text("I read the handover."),
+        rows::command("/review", ""),
+        rows::text("GOAL STATUS: MET"),
+    ];
+    transcript(&mut f, "goal-handover-review", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    // The handover's turn went on after its status (a Stop hook), then the rename.
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    let rows = [
+        rows::user(HANDOVER),
+        rows::text("GOAL STATUS: MET"),
+        rows::stop_hook(),
+        rows::text("The tests still fail."),
+        rows::command("/rename", "tile cache"),
+        rows::stdout("Session renamed to: tile cache"),
+    ];
+    transcript(&mut f, "goal-handover-hook", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+}
+
+#[test]
+fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of_pausing() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    // A task notification's turn was running: Claude Code handed the reminder to it as a queued
+    // message, and that turn ended with MET (about the notification, not started by the reminder).
+    f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(100);
+    let queued = ItemKind::Prompt { text: goal::nudge(GOAL), pictures: Vec::new(), synthetic: false, queued: true };
+    record(&mut f, 120, queued);
+    answer(&mut f, 200, "The task is done.\n\nGOAL STATUS: MET");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).hold, Some("waiting for a turn end on record"));
+    tick(&mut f, goal::RECORD_WAIT);
+    assert!(goal(&mut f).active(), "not paused as lost, and not met");
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 2);
 }

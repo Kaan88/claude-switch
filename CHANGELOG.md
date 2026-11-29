@@ -14,15 +14,21 @@
   starts on its own; it doesn't use the streak limit, but still counts toward the total. MCP
   tasks started since Claude Code attached to the session (including by the turn running when
   the goal was set, or by a turn of your own before Resume) hold reminders until they report;
-  older ones, such as a task from before a `/resume` that never reported, do not. Ten minutes
-  with no change in the open tasks pauses the goal; Resume from that pause skips the tasks it
-  timed out on (a task started while it was paused still holds it), and editing the goal keeps
-  them skipped. Resume of a goal read back after a restart waits only for tasks started since
+  older ones, such as a task from before a `/resume` that never reported, do not. A task that
+  has held the goal for ten minutes pauses it, each on its own clock, so other tasks starting
+  and reporting do not keep a stuck one waiting; Resume from that pause skips the tasks it
+  timed out on (a task started while it was paused, or still within its ten minutes, holds it
+  again), and editing the goal keeps them skipped. Resume of a goal read back after a restart waits only for tasks started since
   Claude Code attached to the session. A status line counts only from a turn that a reminder
   Switch entered for the goal's current wording started, or from a handover's own first turn when
   the handover named the goal in that same wording, and only as that turn's final text: never
   from a turn you, a task notification or another session started (nor from the reminder's words
-  sent by hand), never from a thought, and not when a tool call or anything else followed it. A still-running subagent also
+  sent by hand), never from a thought, and not when a tool call or anything else followed it.
+  A reminder's status is still read when a task notification or another session's message
+  started the next turn before Switch looked, from the reminder's own turn only. A handover's
+  first-turn status still counts when Switch's `/rename` or a quick `/model` was recorded after
+  it. A reminder Claude Code took as a queued message into another turn is sent once more
+  instead of pausing the goal. A still-running subagent also
   pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
   minutes, then the reminder goes when the normal send gate allows it.
   The goal never interrupts a question, permission card, draft or handover, follows the session

@@ -1113,9 +1113,10 @@ offsets are the main session's file only: with a subagent's conversation open, a
 resumed only when that file can be measured (the model then holds the agent's records). A
 handover in place carries the goal only once the tab has followed the new session, and following
 replaces the model, so the old session's open tasks are gone by the new session's first step.
-The ten-minute wait starts when MCP work first holds a reminder and restarts whenever the set of
-open tasks being waited on changes. On timeout Switch pauses with a note instead of prompting
-Claude to poll. Tasks started later still hold it. If a notification starts a turn, Switch waits
+Each task has its own ten-minute wait, from when it first holds a reminder (matched by ID and
+start), so one stuck task times out on time while others start and report around it. When any
+task's wait is over Switch pauses with a note instead of prompting Claude to poll; Resume then
+skips the tasks whose wait was over, and a task still within its wait holds the goal again. Tasks started later still hold it. If a notification starts a turn, Switch waits
 for that turn to end before it sends.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
@@ -1137,7 +1138,12 @@ the goal with a notice.
 If there's no eligible turn end on record, before or after the first reminder, Switch shows a
 hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. It pauses
 after a minute of that idle state (for example, after Esc or a swallowed Enter), not while a turn
-is visibly running. A carried goal waiting for the handover's first prompt is not yet waiting
+is visibly running. One case sends again instead: Claude Code took the reminder as a queued
+message (a `queued_command` record) into a turn something else started, such as a task
+notification's, and that turn has ended. The reminder then started no turn of its own, so after
+the same minute it is sent once more; that turn gives no status, since the reminder did not start
+it. This happens once in a row: absorbed again before a reminder's own turn is seen, the goal
+pauses as before. A carried goal waiting for the handover's first prompt is not yet waiting
 for a missing turn end.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
@@ -1157,9 +1163,16 @@ for a missing turn end.
   text means the turn has no status, so "All green. GOAL STATUS: MET", then a commit whose hook
   fails, then a thinking-only end is not MET. A thinking block's text never counts as said: in
   Claude Code's "updates" thinking display it is shown as an answer line, and the reader marks it
-  as a thought. Switch no longer reads a reminder's answer once a later turn has started (a
-  notification right after it): that turn's end gives no status and the next reminder asks
-  again. A missed status costs one reminder. What is guaranteed: a status is taken only from a
+  as a thought. A later turn's end never gives a status, but the reminder's own answer still
+  does when a delivery (a task notification, a peer's message) started the next turn before
+  Switch read it, which can be minutes while a subagent's conversation is open or the tab is
+  being carried. Switch then reads the reminder's turn up to its own end and nothing later, only
+  when all of these hold: that end, before the delivery, is on record (not guessed or
+  remembered); the reminder is the newest one recorded for the goal's current text; Switch
+  entered a reminder at or before it since the goal was set, edited or resumed; no other prompt
+  sits inside that turn; and nothing follows its end before the delivery (a Stop hook continuing
+  the turn, a tool call, an Esc or another answer means no status). The final-text rules apply
+  unchanged. A missed status still costs one reminder. What is guaranteed: a status is taken only from a
   turn that a reminder Switch entered for the goal's current text started, or from the
   handover's own first turn when the handover named the goal in its current text; and only from
   that turn's final, non-thought text, read by the strict line rule below.
@@ -1170,7 +1183,12 @@ for a missing turn end.
   the first message it sends, when the handover continues; a goal edited while the handover was
   written, reviewed or waiting, or set after it was written, gets no exception); and the turn
   that ended is the session's first, started by that very message and nothing else (no
-  delivery, no other message before or after it). The first turn the goal sees can be another
+  delivery, no other message before or after it). A slash command typed at rest after that turn
+  ended (Switch's own `/rename` after a handover in place, a quick `/model` or `/effort`) is no
+  message: its record and its output do not move the turn's end, so the status is still read
+  from the handover turn's final text. A command that starts a turn of its own (a custom command
+  such as `/review`), or anything else between the first message and that text, means no
+  status. The first turn the goal sees can be another
   one: a subagent's view may have been open, or the tab not yet verified, while the handover's
   turn ended and a notification or a message typed in the terminal started the next. Such a
   turn gives no status; its end sets where the user's messages count from, and the first
