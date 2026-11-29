@@ -1,8 +1,10 @@
 //! The session list: group headings and session rows, laid out by
 //! `sections::Sections` so only the rows in view are drawn. Also the relative times.
 
+pub mod field_chips;
 pub mod grouping;
 pub mod model;
+pub mod search;
 
 use claude_switch_core::grouping::Mode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +22,11 @@ use crate::state::{AppState, Focus, Msg, Target};
 use model::Filter;
 
 const CONTROLS_H: f32 = 101.0;
+
+/// The controls' height: the field chips add a row while the search box has text.
+fn controls_h(st: &AppState) -> f32 {
+    CONTROLS_H + if st.field_chips_shown() { field_chips::ROW_H } else { 0.0 }
+}
 
 fn control_rects(r: Rect) -> (Rect, Rect, Rect) {
     (
@@ -84,9 +91,10 @@ pub fn draw_with(
     p.fill(area, pal.pane);
     controls(st, p, area);
     // Background handovers, between the filter chips and the list; no room when there are none.
-    let strip = Rect::new(area.x, area.y + CONTROLS_H, area.w, st.compact.jobs.height());
+    let controls = controls_h(st);
+    let strip = Rect::new(area.x, area.y + controls, area.w, st.compact.jobs.height());
     moving.extend(crate::handover_jobs::draw_strip(st, p, strip, now, Some(&mut *anim)));
-    let top = CONTROLS_H + strip.h;
+    let top = controls + strip.h;
     let area = Rect::new(area.x, area.y + top, area.w, (area.h - top).max(0.0));
     st.list_area = area;
     st.list_scroll_track = None;
@@ -97,14 +105,17 @@ pub fn draw_with(
         return moving;
     }
     if st.groups.is_empty() {
-        let text = if !st.scanned {
-            "Reading the sessions\u{2026}"
-        } else if st.search.is_empty() && st.filter == Filter::All {
-            "No sessions to show."
-        } else {
-            "No sessions match this view."
-        };
+        let text = empty_list_text(st);
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
+        if st.offers_conversation_search() {
+            let target = Target::SearchInConversations;
+            let label = "Search in conversations";
+            let w = (p.measure(Face::Ui, 13.0, label) + 32.0).min(area.w - 24.0).max(0.0);
+            let button = Rect::new(area.cx() - w / 2.0, area.y + 72.0, w, 28.0);
+            let (hover, pressed) = (st.hover == Some(target), st.pressed == Some(target));
+            mdshared_ui::overlay::draw_dialog_button(p, &pal, button, label, false, hover, pressed);
+            st.hits.push((button, target));
+        }
         return moving;
     }
     let old = p.clip(area);
@@ -140,7 +151,8 @@ pub fn draw_with(
 
 fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
     let pal = *st.pal();
-    p.fill(Rect::new(r.x, r.y, r.w, CONTROLS_H), pal.bar);
+    let height = controls_h(st);
+    p.fill(Rect::new(r.x, r.y, r.w, height), pal.bar);
     let (seg, grouping, menu) = control_rects(r);
     let target = Target::ArchiveMenu;
     let label = if st.filter == Filter::Archived && !st.archive_picks.is_empty() {
@@ -232,7 +244,10 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
         st.hits.push((rect, target));
         x += (width + gap) * scale;
     }
-    p.fill(Rect::new(r.x, r.y + CONTROLS_H - p.px(), r.w, p.px()), pal.line);
+    if st.field_chips_shown() {
+        field_chips::draw(st, p, r, r.y + CONTROLS_H - 1.0);
+    }
+    p.fill(Rect::new(r.x, r.y + height - p.px(), r.w, p.px()), pal.line);
 }
 
 pub fn draw_undo(st: &mut AppState, p: &mut Painter, window: Rect) {
@@ -382,8 +397,8 @@ fn row(
     let mut x = x;
     st.hits.push((r, Target::Entry(i)));
     if grouping && let Some(&count) = st.grouping.earlier.get(&si) {
-        let search = !st.search.text().trim().is_empty();
-        let expanded = search || st.thread_key(si).is_some_and(|key| st.grouping.expanded.contains(&key));
+        let searching = !search::is_blank(st.search.text());
+        let expanded = searching || st.thread_key(si).is_some_and(|key| st.grouping.expanded.contains(&key));
         let label = format!("{count} earlier");
         let target = Target::ThreadToggle(si);
         glyph::draw_disclosure(p, x + 5.0, line3, 9.0, f32::from(u8::from(expanded)), pal.muted);
@@ -396,7 +411,7 @@ fn row(
             if st.hover == Some(target) { pal.accent } else { pal.text },
             95.0,
         );
-        if !search {
+        if !searching {
             st.hits.push((Rect::new(x - 4.0, line3 - 9.0, label_w + 23.0, 20.0), target));
         }
         x += label_w + 25.0;
@@ -459,7 +474,7 @@ pub fn key(st: &mut AppState, k: &mdshared_ui::keys::KeyName) -> bool {
     if matches!(k, KeyName::Left | KeyName::Right)
         && st.list_mode() == Mode::Threads
         && !st.conversation_search.on
-        && st.search.text().trim().is_empty()
+        && search::is_blank(st.search.text())
         && let Some(i) = st.selected.as_ref().and_then(|id| st.by_id.get(id)).copied()
         && st.grouping.earlier.contains_key(&i)
         && let Some(key) = st.thread_key(i)
@@ -511,9 +526,32 @@ pub fn click(st: &mut AppState, entry: usize) {
     }
 }
 
+/// What the list says when it has no rows. A search with no word yet (`in:`) is no search.
+fn empty_list_text(st: &AppState) -> &'static str {
+    if !st.scanned {
+        "Reading the sessions\u{2026}"
+    } else if search::is_blank(st.search.text()) && st.filter == Filter::All {
+        "No sessions to show."
+    } else {
+        "No sessions match this view."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_list_with_a_filter_waiting_for_its_word_reads_as_no_search() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        st.scanned = true;
+        for blank in ["", "in:", "title:\"\""] {
+            st.search.set_text(blank);
+            assert_eq!(empty_list_text(&st), "No sessions to show.", "{blank}");
+        }
+        st.search.set_text("in:x");
+        assert_eq!(empty_list_text(&st), "No sessions match this view.");
+    }
 
     #[test]
     fn times_read_as_a_person_says_them() {
@@ -530,6 +568,84 @@ mod tests {
         assert_eq!(ago_at(late + 40 * 86_400_000, late, 180), "2025-11-27");
         assert_eq!(ago(now, 0), "unknown");
         assert_eq!(ago(0, 5), "just now");
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_offers_to_look_in_conversations_with_the_same_text() {
+        use mdshared_text::bitmap::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        let mut s = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        s.apply_scan(crate::demo::scan(&s.config));
+        let drawn = |s: &mut AppState| {
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(400, 400));
+            s.hits.clear();
+            draw_in(
+                s,
+                &mut Animator::new(),
+                &mut Painter::new(&mut bmp, &mut gfx, 1.0),
+                Rect::new(0.0, 0.0, 400.0, 400.0),
+            );
+            s.hits.iter().any(|(r, t)| *t == Target::SearchInConversations && r.w > 100.0)
+        };
+        s.search.set_text("splitter");
+        s.rebuild_view();
+        assert!(!s.groups.is_empty() && !s.offers_conversation_search() && !drawn(&mut s));
+        // Scattered letters of a long prompt no longer count as a match.
+        s.search.set_text("caustica");
+        s.rebuild_view();
+        assert!(s.groups.is_empty() && s.offers_conversation_search() && drawn(&mut s));
+        s.toggle_conversation_search(std::time::Instant::now());
+        assert!(s.conversation_search.on && !s.offers_conversation_search());
+        assert_eq!(s.search.text(), "caustica");
+        s.toggle_conversation_search(std::time::Instant::now());
+        s.search.clear();
+        s.filter = Filter::Pinned;
+        s.rebuild_view();
+        assert!(!s.offers_conversation_search(), "only for a search");
+        let tip = crate::topbar::tip_of(Target::Search).unwrap();
+        assert!(["title:", "name:", "folder:", "in:", "prompt:", "branch:"].iter().all(|f| tip.contains(f)));
+    }
+
+    #[test]
+    fn field_chips_show_only_while_searching_fit_a_narrow_column_and_drop_prompt_in_conversations() {
+        use crate::list::search::Field;
+        use mdshared_text::bitmap::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        let mut s = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        s.apply_scan(crate::demo::scan(&s.config));
+        let area = Rect::new(0.0, 0.0, 240.0, 400.0);
+        let chips = |s: &mut AppState| {
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(240, 400));
+            s.hits.clear();
+            draw_in(s, &mut Animator::new(), &mut Painter::new(&mut bmp, &mut gfx, 1.0), area);
+            let found: Vec<_> = s
+                .hits
+                .iter()
+                .filter_map(|(r, t)| match t {
+                    Target::SearchField(f) => Some((*r, *f)),
+                    _ => None,
+                })
+                .collect();
+            (found, s.list_area.y)
+        };
+        let (none, top) = chips(&mut s);
+        assert!(none.is_empty() && top == CONTROLS_H, "the list stays as it is without a search");
+        s.search.set_text("splitter");
+        s.after_search();
+        let (row, top) = chips(&mut s);
+        assert_eq!(
+            row.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [None].into_iter().chain(Field::ALL.map(Some)).collect::<Vec<_>>()
+        );
+        assert_eq!(top, CONTROLS_H + field_chips::ROW_H);
+        for (r, _) in &row {
+            assert!(r.x >= area.x + 12.0 - 0.5 && r.right() <= area.right() - 12.0 + 0.5, "{r:?}");
+            assert!(r.y >= CONTROLS_H - 2.0 && r.bottom() < top);
+        }
+        s.toggle_conversation_search(std::time::Instant::now());
+        let (row, _) = chips(&mut s);
+        assert_eq!(row.len(), 5);
+        assert!(row.iter().all(|c| c.1 != Some(Field::Prompt)));
     }
 
     #[test]

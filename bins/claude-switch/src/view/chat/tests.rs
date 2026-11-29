@@ -135,13 +135,13 @@ fn direct_input_watermark_uses_cached_discovery_path_without_rereading_head() {
     };
     let app = AppState::new(Source::Demo, None, Default::default());
     let mut pane = app.new_session_pane(source, root.clone());
-    assert!(pane.update_identity(Some(id)));
+    assert!(pane.update_identity(Some(id), false));
     let conflicting = b"{\"cwd\":\"different\"}\n";
     std::fs::write(&file, conflicting).unwrap();
     assert!(pane.transcript_source.find_file().is_none(), "fresh discovery would reread and reject the changed head");
     pane.note_terminal_input();
     assert_eq!(pane.chat.input_floor, Some(conflicting.len() as u64));
-    pane.update_identity(None);
+    pane.update_identity(None, false);
     pane.note_terminal_input();
     assert_eq!(pane.chat.input_floor, Some(u64::MAX));
     std::fs::remove_dir_all(root).unwrap();
@@ -782,7 +782,16 @@ fn the_menu_offers_undo_and_redo_and_a_sent_message_clears_the_history() {
     let labels = menu.items.iter().map(|i| (i.label.as_str(), i.enabled)).collect::<Vec<_>>();
     assert_eq!(
         labels,
-        [("Undo", true), ("Redo", false), ("Cut", false), ("Copy", false), ("Paste", true), ("Select all", true)]
+        [
+            ("Undo", true),
+            ("Redo", false),
+            ("Cut", false),
+            ("Copy", false),
+            ("Paste", true),
+            ("Select all", true),
+            // The goal Switch keeps for the session is set from here too (`goal`).
+            ("Set goal…", true)
+        ]
     );
     let tab = app.tabs.shown_mut().unwrap();
     let now = Instant::now();
@@ -1020,7 +1029,7 @@ fn a_branch_is_cut_only_where_a_turn_ended_and_never_in_a_subagents_transcript()
     let at = |offset| ItemId { offset, block: 0 };
     let prompt =
         |text: &str, queued| ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued };
-    let answer = |text: &str| ItemKind::Assistant { markdown: text.into() };
+    let answer = |text: &str| ItemKind::Assistant { thought: false, markdown: text.into() };
     pane.model.items = [
         (at(10), prompt("first", false)),
         (at(20), answer("working on it")),
@@ -1129,4 +1138,42 @@ fn the_chat_layout_takes_the_keyboard_to_claudes_pane_and_back() {
     assert!(!app.set_shown_tab_chat(true), "no change");
     assert!(app.set_shown_tab_chat(false));
     assert_eq!(app.tabs.get(tab).unwrap().focused_pane(), 1, "the shell pane has it again");
+}
+
+#[test]
+fn a_queued_send_is_saved_as_its_draft_text_and_a_restored_draft_is_never_sent() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let now = Instant::now();
+    let tab = app.tabs.shown_mut().unwrap();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    assert_eq!(chat.draft(), None, "an empty box has no draft");
+    chat.editor.insert("Keep this");
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\notes.md")));
+    chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(7)));
+    AppState::chat_send(tab, now, false);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.queue.is_some(), "held behind the uncertain prompt");
+    // Saved as a draft: the text and the file, not the queue, not the picture in memory.
+    let draft = chat.draft().unwrap();
+    assert_eq!(draft, Draft { text: "Keep this".into(), files: vec![PathBuf::from(r"C:\notes.md")], shell: false });
+
+    // Reopened in another window: shown in the box, nothing queued, nothing written.
+    let mut other = demo();
+    let tab = other.tabs.shown_mut().unwrap();
+    tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone());
+    for _ in 0..3 {
+        AppState::advance_submission(tab, now, true);
+    }
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.editor.text, "Keep this");
+    assert!(chat.queue.is_none() && chat.writes.is_empty() && !chat.locked());
+    assert_eq!(chat.draft(), Some(draft));
+
+    // A box that already holds something keeps it.
+    let tab = other.tabs.shown_mut().unwrap();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.restore_draft(Draft { text: "Other".into(), files: vec![], shell: true });
+    assert_eq!(chat.editor.text, "Keep this");
+    assert!(!chat.shell_mode);
 }

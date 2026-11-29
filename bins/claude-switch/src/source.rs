@@ -227,7 +227,7 @@ impl Source {
         c: &Config,
         s: claude_switch_core::settings_sync::Setting,
         value: Option<serde_json::Value>,
-    ) -> Result<claude_switch_core::settings_sync::Report, Refusal> {
+    ) -> Result<claude_switch_core::settings_sync::Saved, Refusal> {
         match self {
             Source::Real(roots) => claude_switch_core::settings_sync::set(roots, c, s, value),
             Source::Demo => Ok(Default::default()),

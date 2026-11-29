@@ -59,6 +59,114 @@ with queued messages and Send now (Claude Code's Ctrl+X Ctrl+S). Still to do:
   renderer has no setting to leave it out.
 - Not updated: the README's screenshots, this file's Chat items.
 
+## Review later: CPU and memory (2026-11-29, for 0.1.10)
+
+Nothing here is built. Found while 0.1.9 was being reviewed; to be reviewed by the owner before
+any work starts.
+
+**Switch's own CPU.** Sampled 5 minutes (read-only, every 15 s, build 0.1.8 + goal branch, 6 tabs):
+about 8 % of one core on average (1.4 to 20.7 %), almost all on the UI thread; workers under 0.1 s
+per 15 s; private memory flat at 263 to 269 MB; handles about 900, threads 30 to 39, stable. Code
+analysis (cc-opus, read-only) names the causes, most likely first:
+- Every frame runs all per-tab ticks inside layout (`app_draw.rs:38` → `layout_session_view` →
+  `session_tick` → `chat_input_tick`, about 8 full-screen text scans per tab), and the draw path
+  requests the next full redraw itself (`app/events.rs:380-381`, `view/chat/input.rs:229-255`,
+  `view/mod.rs:497/527/534`); `_damage` is ignored, so every frame repaints everything. Fix: run
+  the ticks from wakes and timers, cache each tab's screen text by the screen's change counter,
+  never request a redraw from inside `draw` (keep `pump_terms` before any send).
+- `goal_tick` runs per frame, not once a second, and `context_full` → `auto_handover_reached`
+  reads and parses the account's `settings.json` on the UI thread (`auto_handover.rs:209,
+  316-320`). Fix: its own 1 s deadline; cache `Limits` per account by mtime.
+- `sync_usage_setting` reads the app's settings file every frame and wake (`app_draw.rs:12`,
+  `events.rs:185`, `config/coordination.rs:38-39`). Fix: check mtime first.
+- A title change (Claude Code's spinner) rebuilds the session list while it shows
+  (`termapp.rs:307-310, 712-718`); `pump_terms` hashes every row of each tab with output. Fix:
+  compare titles without the spinner glyph; rate-limit the rebuild.
+- The shown tab's transcript poll (every 500 ms and per output burst) re-reads every subagent's
+  `.meta.json` (`core/src/transcript.rs:414-474`). Fix: skip when the folder mtime and lengths are
+  unchanged.
+- Stats for the selected session re-read the whole transcript from byte 0 whenever it grew
+  (`core/src/stats.rs:60-70`, every 5 s via `poll_running` → `session_marks.rs:112-113`); on a
+  120–167 MB transcript 0.5–1.5 s per pass, and a pass over 5 s is cancelled and restarted. Did not
+  show in the sample (the selected session did not change), may matter at other times. Fix: only
+  while the details panel shows, at most every 30–60 s, then incremental by offset.
+- Smaller: `attention_tick` and the tray sync on every event; `poll_running` clones the session map
+  every 5 s.
+
+**Switch's own memory** (not leaking): 10,000 scrollback lines per terminal (`term.rs:18`, about
+25 MB per full terminal at 160 columns); a 48 MB decoded-picture cache per model
+(`view/model.rs:345`); conversation items held twice (worker `View` and UI `Model`) and never
+trimmed. Options: less scrollback, one shared picture cache, drop the model of a tab hidden for a
+long time.
+
+**Claude Code processes' memory** (the real cost). Measured 2026-11-29 (private bytes): 6 tab CLIs
+714–964 MB each (about 5.1 GB), 8 headless `claude -p` workers 448–663 MB each (about 4.6 GB, all
+live jobs), one opencode bridge per tab about 65 MB, Switch 265 MB. About 450 MB is the floor of any
+`claude.exe`; only fewer live processes save much. Ideas from cc-fable (high, docs and code only,
+nothing measured by it), best first:
+1. Sleep idle tabs: end the CLI after N idle minutes and restart with `--resume` on focus or send;
+   0.7–0.95 GB per tab. Never while a turn, background agents, shells or MCP jobs, a question, an
+   active goal, a handover, or terminal typing is open, and also not with state that lives only in
+   the process: `/loop` and cron wakeups, Monitor watches, "allow for this session" permissions,
+   `/add-dir` folders, an unsent draft in the CLI. Also trigger on size (an idle tab above about
+   900 MB).
+2. Lower the bridge's `OPENCODE_MAX_CONCURRENT` (10, machine-wide, `server.mjs:194`) to 4 or 5, or
+   admit a job only when enough memory is free; about 2.2 GB less at peak.
+3. Same-account jobs as in-session subagents instead of worker processes: about 0.5 GB per job
+   (likely, not stated in the docs).
+4. Freeze idle tabs: suspend, then trim the working set; frees 0.7–0.9 GB of physical RAM per tab,
+   not commit; instant resume. Risks: suspended while holding the `.claude.json` lock, MCP children
+   see a silent peer. Untested: trim one idle tab by hand and watch it regrow.
+5. One shared MCP bridge for all tabs (a small stdio shim per tab to one node bridge over a named
+   pipe; the bridge reads the account from its environment, `server.mjs:171-172`): about 325 MB.
+6. `BUN_OPTIONS=--smol` (and other Bun GC knobs): 0–100 MB per process, reports disagree; A/B one
+   worker job.
+7. Not worth it: lighter worker flags (under 30 MB; `--bare` breaks subscription login); a job-object
+   memory limit (Bun does not shrink, the process dies; only a fuse against runaway leaks).
+For a heap breakdown: `/heapdump` in an old and a fresh tab (it contains the conversation and
+credentials; keep it local).
+
+**The bridge** (separate project): nine jobs show "running" for 1 to 2.5 days with no output and no
+process, eight of them with their owner session gone (`opencode_list`, 2026-11-29); the bridge
+detects "owner GONE" but does not close the job by itself.
+
+## Left from the 0.1.9 reviews (for later)
+
+Found in the reviews of 0.1.9 and left on purpose; none is a regression.
+
+- **Search**
+  - In conversations, the Name chip lights for a fallback word.
+  - The "Add a word" text shows when no filter is in effect.
+  - `/` and `\` are not treated as the same In conversations.
+  - "ses" matches "OSes".
+- **Crash safety**
+  - L1: a claim whose read fails strands a window as a second window.
+  - L2: a draft is lost when its row fails to reopen.
+  - L3: the exit save can turn a session tab into a new-conversation row.
+  - L4: an in-place handover's staged prompt counts as the tab's draft.
+  - L5: ended tabs never leave the running save.
+  - L6: files left aside are not offered while the tabs file is unreadable.
+  - Weak tests: `restore_fresh` in the demo, `mark_unopened` in `continue_in_place`, and the
+    `finish_exit` wiring.
+- **Handover pin**
+  - The "ghost pin" when a new tab never writes its session.
+  - A misleading "pinned" notice after a failed in-place save.
+  - b6f0588 had no second review.
+- **Goal**
+  - A slash command typed during the reminder's turn costs one reminder.
+  - Two deliveries before the read cost one reminder.
+  - A pending ScheduleWakeup holds nothing.
+  - Background-task holds can last up to ten minutes.
+  - The fixes in 76da506 had no second review.
+- **Blocked list:** 14dcaa5 had no second review. The layouts still to record are already listed
+  in this file.
+- **Accounts**
+  - The compat script's `project_name(work)` is untested against an 8.3-style `%TEMP%` path.
+  - Not yet run: the `memory-write` and `symlink-write` recordings, and the in-app memory save as
+    a further account.
+- **Handover:** the "Handover waiting" bar, the tab mark and the close confirmations were never
+  opened in the running app.
+
 ## Completed follow-ups
 
 - The Sessions details show the conversation with the shared view, read-only, in a region that
@@ -96,6 +204,35 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Defects noticed
 
+- Try the goal kept by Switch in the running app (2026-11-29, DESIGN.md "A goal kept by Switch":
+  built and tested over the recorded screens and model items, the chip's pictures looked at, never
+  run against Claude Code). In order: set a goal at an idle prompt (tab menu and the message box's
+  menu) and see the reminder go as one message and its turn start; let two turns end and read
+  "Goal · 2 of 5" on the chip and the tab's ring and tooltip; have Claude end with `GOAL STATUS: MET`,
+  and with `GOAL STATUS: BLOCKED - <why>`, and check how it really writes the line (bold, a
+  heading, an emoji first, something after it) against `goal::signal`; check that it does not
+  end with the line just because the reminder names it; reach the limit; send a message of your own, press Stop, type in the terminal, and
+  Resume; leave a question card and a permission card open over an ended turn; open a subagent's
+  conversation; a background agent and a background shell still running when the turn ends (the
+  ten-minute hold, and that Claude Code's own turn on their report is followed by one reminder,
+  not two; a subagent still listed running after the ten minutes pauses the goal); a hidden tab;
+  the terminal layout. The reminder is entered only once the input line shows it: check that
+  Claude Code 2.1.332 shows the pasted line as typed text (not a paste marker) within five
+  seconds, also when it wraps; and that a swallowed Enter ends in "the last reminder started no
+  turn that ended" after Chat's own take-back, with the reminder back in the message box. Then the handovers: in place (the goal's section
+  in the review text, the tab frozen, `/rename` first, then reminder 1 in the new session), a new
+  tab, the automatic one with the context past its point ("the context is full" on the chip, then
+  the handover, then the goal going on), and `/switch-compact`. Restart Switch with the tab
+  restored: the goal is back paused. Not recorded and to be recorded with `recorder compat`:
+  whether `/btw` writes a prompt or an `end_turn` into the main transcript (the goal must send
+  nothing for it; if a side question's prompt is recorded as the user's, it pauses the goal, which
+  is harmless), and whether a task notification's record is ever read as a user prompt.
+  Known limits: the name dialog is one line of 420 px for up to 400 characters; the reminder
+  shows as an ordinary message of yours in the conversation and in Ctrl+R; a reminder whose
+  record does not read like what was sent (it should not happen for one line) leaves the goal
+  waiting until Pause and Resume; a goal on a session with no other mark is never pruned from
+  `marks.json` (its entry has no file path); in the demo the reminder is "sent" to the synthetic
+  screen like any demo message.
 - Try Resume in the desktop app as a further account (fixed 2026-11-28, review finding 5: it was real,
   `claude --desktop --resume` opens a `claude:` link that Windows hands to the first account's
   desktop app; a further account now starts its own desktop app with `--user-data-dir` and the link,
@@ -158,6 +295,22 @@ as the second account, Windows Terminal, the desktop hand-over.
   at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
   The second review also checked Esc on a wrapped single-question footer at 42 columns and
   that a remembered reply doesn't hide new text with the same opening words.
+- **A further account asked at every memory write; Chat showed no card for it** (owner,
+  2026-11-29) — done on `fix/account-dirs-019`: a session of a further account whose `projects`
+  is a link to the first account's is started with `CLAUDE_CODE_REMOTE_MEMORY_DIR` naming the
+  first account's CLI folder (DESIGN, "Memory without asking"; the owner tried the variable by
+  hand, no prompt). The earlier step that added the folder to `permissions.additionalDirectories`
+  did not stop the prompt and is removed; an entry it or the owner added is still in the settings
+  files and is the owner's to take out. A prompt taller than a closed drawer's terminal gets rows
+  once to be drawn whole, its "via a symlink" warning marked; that prompt is rebuilt from the
+  owner's description (`perm_write_symlink.txt`), still unrecorded. Still to run, each needs a
+  signed-in profile or an API key: `recorder compat` scripts `memory-write` (never recorded: does
+  the model write the file with the Write tool at once, does the turn end at the input, is the
+  file under the named folder) and `symlink-write` (does Claude Code draw the prompt whole again
+  after the terminal grows, and does the terminal view's scrollback then hold the conversation
+  twice?). And in the app: open a new tab, resume one and restore tabs as a further account and
+  save a memory in each, no prompt; a subagent with user-scope memory in a further account now
+  uses the first account's `agent-memory` folder.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
@@ -167,6 +320,26 @@ as the second account, Windows Terminal, the desktop hand-over.
   a turn was working). Check a hidden tab, recent typing in both terminal layouts,
   bounded take-back, composer notices, and the warning dot clearing after the next turn even
   after the 30-second dedicated watch has stopped.
+- Record the narrow layouts of /permissions › Recently blocked in the next compatibility run
+  (below about 60 columns, unrecorded so far), at least at about 40 and 26 columns, marked and
+  not: the tab row cut or wrapped, the note wrapped, and the footer word-wrapped by Ink (mid-hint,
+  e.g. "… · Enter to" / "approve · Esc to close"), with and without the input box below. The
+  reader's rules for them (DESIGN.md, the blocked list in "Chat over the terminal") come from
+  screens laid out by hand for every width from 20 to 60 columns, not from recordings. Also
+  record it mid-turn with the spinner running, todos expanded and a queued message under it (what
+  sits between its footer and the input box; up to eight rows are allowed), and with a call whose
+  command does not fit ("This row can't be approved here", the footer without `r` and Enter).
+  The states read only from the dialog's code in the 2.1.332 program need a recording too, each
+  marked and not: the keys on the tab row (Up from the first call: the footer "↓ to navigate ·
+  ←/→ to switch · Esc to …" and the selected tab on a colour), the footer for the moment after one
+  Ctrl+C ("Press Ctrl-C again to close"), another tab (Allow) while a call is marked ("… Esc to
+  approve 1 blocked"), more than ten calls or a short terminal (`↑`/`↓` in front of the first and
+  last call shown, the row counting the hidden ones), a reason long enough to wrap, a command of
+  more than eight lines ("… +n lines (ctrl+o to see more)"), a call whose input cannot be read
+  (the line inside the preview's box), "Marks cleared: terminal shrank." over the note, the tab
+  row wrapped below 80 columns, and screen-reader mode. The list's card does not read a list with
+  hidden calls or a wrapped reason (it shows the read-only panel and the terminal is used): decide
+  after the recording whether it should.
 - In a live account with a long-context opt-in, check that a 500K configured window on a model
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short

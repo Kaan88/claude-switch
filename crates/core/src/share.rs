@@ -6,7 +6,7 @@
 use crate::util::{io_refusal, publish_new, read_json};
 use crate::{Account, Refusal, Roots};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The names shared by link, in order: `projects`, `skills`, `agents`, `plugins`, `mcp-servers`
 /// (folders), `CLAUDE.md`, `keybindings.json` (files). `settings.json` is not among them: Claude
@@ -113,6 +113,56 @@ pub fn status(roots: &Roots, account: &Account) -> Vec<ShareState> {
             },
         })
         .collect()
+}
+
+/// Where Claude Code as `account` should keep its memory: the first account's CLI folder as it is
+/// on disk, when the account's `projects` is a link to the `projects` folder in it. `None` for
+/// the first account and for an account whose `projects` is its own or leads elsewhere.
+///
+/// Claude Code keeps a project's memory in `projects/<project>/memory` of its config folder.
+/// Through the link that is a file outside the working folders, under a `.claude` folder, so it
+/// asks before every write. Told this folder instead ([`crate::launch`] sets it for a session),
+/// it names the same files without the link and writes them as the first account does.
+pub fn memory_root(roots: &Roots, account: &Account) -> Option<PathBuf> {
+    if account.primary {
+        return None;
+    }
+    linked_memory_root(&roots.primary_cli_dir(), &account.cli_dir)
+}
+
+/// [`memory_root`] for the CLI folder `cli_dir` beside the first account's (`primary`).
+pub fn linked_memory_root(primary: &Path, cli_dir: &Path) -> Option<PathBuf> {
+    let link = cli_dir.join("projects");
+    let metadata = std::fs::symlink_metadata(&link).ok()?;
+    if !(metadata.file_type().is_symlink() || crate::util::reparse(&metadata)) {
+        return None;
+    }
+    // Claude Code adds `projects` to the folder it is given and compares paths as text, so the
+    // real folder must be exactly that: no link on the way, nothing spelled another way.
+    let root = std::fs::canonicalize(primary).ok()?;
+    if std::fs::canonicalize(&link).ok()? != root.join("projects") {
+        return None;
+    }
+    plain_path(&root)
+}
+
+/// A canonical path as programs spell it, without Windows' long-path prefix. `None` for a path
+/// that is not on a drive letter (a network share), which Claude Code does not take as a memory
+/// folder, and for one that is not Unicode.
+fn plain_path(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    path.to_str()?;
+    let mut parts = path.components();
+    let mut out = match parts.next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+            _ => return None,
+        },
+        root @ Component::RootDir => PathBuf::from(root.as_os_str()),
+        _ => return None,
+    };
+    out.extend(parts);
+    Some(out)
 }
 
 /// Makes a directory junction `link` pointing at `target`.
@@ -370,6 +420,94 @@ mod tests {
             std::fs::canonicalize(work.cli_dir.join("skills")).unwrap(),
             std::fs::canonicalize(&elsewhere).unwrap()
         );
+    }
+
+    #[test]
+    fn the_memory_folder_is_the_first_accounts_only_through_a_link_to_its_own_projects() {
+        let t = TempDir::new("sh-memory");
+        let roots = t.roots();
+        let p = roots.primary_cli_dir();
+        put(&p.join("projects").join("C--x").join("s.jsonl"), "{}");
+        let main = crate::config::load(&roots).accounts.remove(0);
+        let work = further(&roots, "work", "Work");
+        assert_eq!(memory_root(&roots, &work), None, "nothing is linked yet");
+        apply(&roots, &work).unwrap();
+        let root = memory_root(&roots, &work).expect("linked");
+        // The real folder, spelled as programs spell it: Claude Code compares paths as text.
+        assert!(!root.to_string_lossy().starts_with(r"\\?\"), "{}", root.display());
+        assert_eq!(std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(&p).unwrap());
+        assert_eq!(plain_path(&std::fs::canonicalize(&p).unwrap()), Some(root.clone()));
+        assert_eq!(memory_root(&roots, &main), None, "never the first account");
+
+        // Projects of its own (a real folder): nothing to say.
+        let home = further(&roots, "home", "Home");
+        put(&home.cli_dir.join("projects").join("C--y").join("s.jsonl"), "{}");
+        assert_eq!(memory_root(&roots, &home), None);
+
+        // A link that leads somewhere else is not the first account's.
+        let elsewhere = t.0.join("elsewhere").join("projects");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let other = further(&roots, "other", "Other");
+        std::fs::create_dir_all(&other.cli_dir).unwrap();
+        make_junction(&other.cli_dir.join("projects"), &elsewhere).unwrap();
+        assert_eq!(memory_root(&roots, &other), None);
+
+        // A symbolic link counts as a junction does: to the first account's `projects` it is
+        // linked, to another folder it is not. Making one needs a right not every user has, so
+        // this part is skipped where Windows refuses.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            let sym = further(&roots, "sym", "Sym");
+            std::fs::create_dir_all(&sym.cli_dir).unwrap();
+            if symlink_dir(p.join("projects"), sym.cli_dir.join("projects")).is_ok() {
+                assert_eq!(memory_root(&roots, &sym), Some(root.clone()), "a symbolic link");
+                let away = further(&roots, "away", "Away");
+                std::fs::create_dir_all(&away.cli_dir).unwrap();
+                symlink_dir(&elsewhere, away.cli_dir.join("projects")).unwrap();
+                assert_eq!(memory_root(&roots, &away), None, "a symbolic link to another folder");
+            } else {
+                eprintln!("symbolic links cannot be made here: that part was skipped");
+            }
+        }
+
+        // The first account's whole folder moved behind a link: the real one is named.
+        let moved = TempDir::new("sh-memory-moved");
+        let roots = moved.roots();
+        let real = moved.0.join("real").join(".claude");
+        std::fs::create_dir_all(real.join("projects")).unwrap();
+        std::fs::create_dir_all(&roots.home).unwrap();
+        make_junction(&roots.primary_cli_dir(), &real).unwrap();
+        let work = further(&roots, "work", "Work");
+        apply(&roots, &work).unwrap();
+        let root = memory_root(&roots, &work).expect("linked");
+        assert_eq!(Some(root), plain_path(&std::fs::canonicalize(&real).unwrap()));
+
+        // Only the first account's `projects` moved behind a link: its real parent is not the
+        // first account's folder, so nothing is said and Claude Code keeps asking.
+        let split = TempDir::new("sh-memory-split");
+        let roots = split.roots();
+        let store = split.0.join("store").join("projects");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(roots.primary_cli_dir()).unwrap();
+        make_junction(&roots.primary_cli_dir().join("projects"), &store).unwrap();
+        let work = further(&roots, "work", "Work");
+        apply(&roots, &work).unwrap();
+        assert_eq!(status(&roots, &work)[0], ShareState { name: "projects", state: LinkState::Linked });
+        assert_eq!(memory_root(&roots, &work), None);
+    }
+
+    #[test]
+    fn a_plain_path_has_a_drive_letter_and_no_long_path_prefix() {
+        assert_eq!(plain_path(Path::new("relative")), None);
+        #[cfg(windows)]
+        {
+            let plain = |text: &str| plain_path(Path::new(text)).map(|p| p.to_string_lossy().into_owned());
+            assert_eq!(plain(r"\\?\C:\Users\x\.claude").as_deref(), Some(r"C:\Users\x\.claude"));
+            assert_eq!(plain(r"C:\Users\x\.claude").as_deref(), Some(r"C:\Users\x\.claude"));
+            assert_eq!(plain(r"\\?\UNC\server\share\.claude"), None, "a network share");
+            assert_eq!(plain(r"\\server\share\.claude"), None);
+        }
     }
 
     #[test]

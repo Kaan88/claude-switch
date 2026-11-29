@@ -4,7 +4,7 @@
 //! (`view::chat::in_place`). The new session is linked as the old one's continuation and the old
 //! one is marked handed over. Every step has a deadline; a step that does not happen in time
 //! stops the handover with its reason. The handover file is kept either way.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::Session;
@@ -40,14 +40,132 @@ pub struct InPlace {
     /// The transcript's length when the handover was made: a prompt recorded at or past it means
     /// the user sent something since, and the handover no longer covers the session.
     pub basis: u64,
+    /// An unattended summary is still in memory until the tab can take `/clear`.
+    pub(crate) pending_auto: Option<PendingAuto>,
+    /// An automatic summary once saved: the session's transcript as the summary saw it. Every
+    /// try of `/clear` checks it, since a refused one leaves the job waiting for the gate.
+    pub(crate) auto_basis: Option<(PathBuf, crate::auto_handover::Stamp)>,
     pub stage: Stage,
     pub since: Instant,
     /// The handover dialog's "Delete the original session afterwards": once the first message
     /// is taken and the tab follows the new session, the old one is deleted (`delete`).
     pub delete_original: bool,
+    /// The goal the handover's document names (`goal::handover_goal`): only that wording's goal
+    /// may take a status from the new session's first turn.
+    pub goal: Option<String>,
+    /// Tells this job's own `/clear` in the gate from any other (`ClearGuard`).
+    pub(crate) token: u64,
+    pub(crate) seen: Seen,
+    /// The new session was linked when the tab followed it (`in_place_link`): its id, and the
+    /// session the old one was marked handed over to before, for taking the link back.
+    pub linked: Option<(String, Option<String>)>,
+}
+
+/// What a job's steps have seen so far.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    /// The gate wrote the Enter of the handover's own first message: only that ends the job as
+    /// handed over, never a box that is merely empty again (a cancelled send, text removed).
+    pub entered: bool,
+    /// Since when the step has not been able to run: the window took no writes (minimized, a
+    /// dialog or menu over it) or, once `/clear` ran, the tab was not in front. That time does
+    /// not count against the step's deadline.
+    pub held: Option<Instant>,
+    /// When the gate last refused this job's `/clear` with a notice it does not retry by itself
+    /// (the session could not be checked): the step tries again, but not every tick.
+    pub refused: Option<Instant>,
+    /// That last refusal was the gate's own check of the session right before writing.
+    pub unchecked: bool,
+    /// Another handover was in progress in another tab when this one started. Handovers go one
+    /// at a time: this tab is shown, and its clock starts, once it is first in line.
+    pub queued: bool,
+    /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on.
+    pub noted: bool,
+    /// The same is still to be said through the tray, once (the window may be minimized).
+    pub alert: bool,
+}
+
+/// The title of the notice for a handover held after its `/clear`.
+pub(crate) const HELD_TITLE: &str = "Handover waiting";
+/// The same on its tab's mark.
+pub(crate) const HELD_TIP: &str =
+    "Handover waiting · The conversation was cleared; show this tab in the Chat view to send the handover";
+
+/// A fresh job token.
+pub(crate) fn token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An automatic summary of `file` as it was at `stamp`, not yet saved.
+#[derive(Debug)]
+pub(crate) struct PendingAuto {
+    pub file: PathBuf,
+    pub stamp: crate::auto_handover::Stamp,
+    pub text: String,
+}
+
+impl PendingAuto {
+    /// The session's transcript is as the summary saw it.
+    pub(crate) fn current(&self) -> bool {
+        crate::auto_handover::covers(&self.file, self.stamp)
+    }
+
+    /// The same, telling a change from a record still being written.
+    pub(crate) fn cover(&self) -> crate::auto_handover::Cover {
+        crate::auto_handover::coverage(&self.file, self.stamp)
+    }
+}
+
+/// The first message as the Chat gate takes it: line breaks as LF. A handover edited or read
+/// from a file can carry CRLF, which `validate_prompt` allows and the gate's paste refuses.
+fn sendable(prompt: String) -> String {
+    if prompt.contains('\r') { prompt.replace("\r\n", "\n").replace('\r', "\n") } else { prompt }
 }
 
 impl InPlace {
+    /// Whether `text`, as the gate enters it, is this job's own first message.
+    pub(crate) fn is_prompt(&self, text: &str) -> bool {
+        self.stage == Stage::Sending && !self.prompt.is_empty() && text == self.prompt
+    }
+
+    /// The step could not run at `now` (`held`), or can again: time held is added to the deadline.
+    pub(crate) fn hold(&mut self, held: bool, now: Instant) {
+        match (held, self.seen.held) {
+            (true, None) => self.seen.held = Some(now),
+            (false, Some(since)) => {
+                self.since += now.saturating_duration_since(since);
+                self.seen.held = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// What closing its tab or the window does to this handover, for the confirmation.
+    pub(crate) fn close_note(&self) -> String {
+        if self.saved.as_os_str().is_empty() {
+            return "An automatic handover has not started in its tab yet. Its summary is not saved and is lost."
+                .into();
+        }
+        let saved = self.saved.display();
+        if self.stage == Stage::Clear {
+            format!("A handover has not started in its tab yet. It stays saved at {saved}.")
+        } else {
+            format!(
+                "A tab's conversation was cleared and its handover has not been sent. It stays saved at {saved}; open it from the old session's Handovers list."
+            )
+        }
+    }
+
+    pub(crate) fn save_auto(&mut self, roots: &claude_switch_core::Roots) -> Result<(), String> {
+        let Some(PendingAuto { file, stamp, text }) = self.pending_auto.take() else { return Ok(()) };
+        self.auto_basis = Some((file, stamp));
+        self.saved = claude_switch_core::compact::save(roots, &self.from_session, &text)
+            .map_err(|e| format!("the handover could not be saved: {e}"))?;
+        self.prompt = sendable(crate::compact_open::first_prompt(&text, &self.saved)?);
+        Ok(())
+    }
+
     pub fn deadline(&self) -> Instant {
         self.since
             + match self.stage {
@@ -69,10 +187,18 @@ impl InPlace {
 }
 
 pub fn failure_text(reason: &str, saved: &std::path::Path) -> String {
+    if saved.as_os_str().is_empty() {
+        return format!("Stopped because {reason}. No handover was saved and nothing was sent.");
+    }
     format!(
         "Stopped because {reason}. Nothing else was sent. The handover is saved at {}; open it from the session's Handovers list.",
         saved.display()
     )
+}
+
+enum Message<'a> {
+    Saved(PathBuf, &'a str),
+    Automatic(crate::auto_handover::Stamp, &'a str),
 }
 
 impl AppState {
@@ -104,19 +230,62 @@ impl AppState {
         text: &str,
         (saved, basis): (PathBuf, u64),
     ) -> Result<(), String> {
+        self.begin_in_place(tab, session, (from, name), basis, Message::Saved(saved, text))
+    }
+
+    pub(crate) fn continue_auto_in_place(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        names: (String, String),
+        text: &str,
+        basis: u64,
+        stamp: crate::auto_handover::Stamp,
+    ) -> Result<(), String> {
+        self.begin_in_place(tab, session, names, basis, Message::Automatic(stamp, text))
+    }
+
+    fn begin_in_place(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        (from, name): (String, String),
+        basis: u64,
+        message: Message<'_>,
+    ) -> Result<(), String> {
         // The handover itself up to the same 15,000 characters as a new process's first message
         // (`recorder compat`'s `long-paste` checks that Claude Code shows such a paste within the
         // gate's echo wait); a longer one would be slow to show, so that the wait could end after
         // `/clear` already ran: the new session reads it from its file instead (in manual mode
         // Claude Code may ask first; the Chat gate can approve exactly that Read once).
-        let prompt = crate::compact_open::first_prompt(text, &saved)?;
+        let (saved, prompt, pending_auto, text) = match message {
+            Message::Saved(file, text) => {
+                let prompt = sendable(crate::compact_open::first_prompt(text, &file)?);
+                (file, prompt, None, text)
+            }
+            Message::Automatic(stamp, text) => {
+                // Checked now, as a saved one is: never `/clear` for a message that cannot be sent.
+                crate::compact_open::validate_prompt(text)?;
+                let pending = PendingAuto { file: session.file.clone(), stamp, text: text.to_owned() };
+                (PathBuf::new(), String::new(), Some(pending), text)
+            }
+        };
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
         }
         if self.recheck_tab_identity(tab).as_deref() != Some(session.id.as_str()) {
             return Err("The tab no longer runs this session, or it could not be verified.".into());
         }
+        // One at a time: a handover in another tab keeps the front until it has ended (taking
+        // it from one whose `/clear` already ran would leave that session cleared and waiting).
+        let queued = self.tabs.list.iter().any(|t| t.id != tab && t.in_place.is_some());
         let Some(t) = self.tabs.get_mut(tab) else { return Err("The tab was closed.".into()) };
+        // Kept already, and from here until the first message is taken (or the handover stops
+        // with a notice) marked as not yet opened: a crash in between offers it at the next
+        // start instead of leaving it unmentioned among the kept ones.
+        if let crate::source::Source::Real(roots) = &self.source {
+            claude_switch_core::compact::mark_unopened(roots, &saved);
+        }
         t.in_place = Some(InPlace {
             from_session: session.id.clone(),
             from_name: from,
@@ -126,13 +295,22 @@ impl AppState {
             file_prompt: crate::compact_open::uses_file(text),
             cwd: session.cwd.clone(),
             basis,
+            pending_auto,
+            auto_basis: None,
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
+            goal: claude_switch_core::goal::handover_goal(text),
+            token: token(),
+            seen: Seen { queued, ..Seen::default() },
+            linked: None,
         });
-        self.show_tab(tab);
-        // Chat for this tab only; the saved default for new tabs stays as it was.
-        self.set_shown_tab_chat(true);
+        if queued {
+            let text = "Another handover is continuing in its tab. This one follows in its own tab right after.";
+            self.toast(text.into(), Instant::now());
+            return Ok(());
+        }
+        self.show_in_place_tab(tab);
         self.toast(
             "Continuing here: Claude Code clears the conversation, then gets the handover.".into(),
             Instant::now(),
@@ -140,37 +318,135 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
-        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
-        // An automatic handover that stopped here asks next time (compaction is still off).
-        self.auto_ask_again(tab, &job.from_session);
-        self.warn("The handover did not continue here", failure_text(reason, &job.saved));
+    /// Brings the tab of a starting handover to the front, in the Chat view.
+    pub(crate) fn show_in_place_tab(&mut self, tab: u64) {
+        self.show_tab(tab);
+        // Chat for this tab only; the saved default for new tabs stays as it was.
+        self.set_shown_tab_chat(true);
     }
 
-    /// The first message was taken: link the new session as the old one's continuation.
-    pub(crate) fn in_place_done(&mut self, tab: u64, new: &str) {
-        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+    /// What closing the window does to handovers continuing in tabs (`tab`: that tab's only).
+    pub(crate) fn in_place_close_notes(&self, tab: Option<u64>) -> Vec<String> {
+        let tabs = self.tabs.list.iter().filter(|t| tab.is_none_or(|id| t.id == id));
+        tabs.filter_map(|t| t.in_place.as_ref()).map(InPlace::close_note).collect()
+    }
+
+    /// The handover's kept file is no longer one to offer at the next start: it was delivered,
+    /// or it stopped and the notice names the file.
+    fn in_place_settled(&self, job: &InPlace) {
+        if let crate::source::Source::Real(roots) = &self.source {
+            claude_switch_core::compact::mark_opened(roots, &job.saved);
+        }
+    }
+
+    pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
+        let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        self.in_place_settled(&job);
+        // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
+        // as if never made, and so does the `/rename` waiting for its first turn.
+        if let Some((new, earlier)) = &job.linked {
+            self.marks.forget(new);
+            match earlier {
+                Some(to) => _ = self.marks.set_handed_over_to(&job.from_session, to),
+                None => self.marks.clear_handed_over_to(&job.from_session),
+            }
+            self.save_marks();
+            if let Some(t) = self.tabs.get_mut(tab)
+                && t.cli_rename.as_ref().is_some_and(|r| r.after_handover && r.session.eq_ignore_ascii_case(new))
+            {
+                t.cli_rename = None;
+                t.cli_rename_status = None;
+            }
+            self.rebuild_view();
+        }
+        // An automatic handover that stopped here asks next time (compaction is still off).
+        self.auto_ask_again(tab, &job.from_session);
+        let mut reason = reason.to_owned();
+        // A summary still in memory was paid for: keep it while it still covers the session.
+        if let Some(pending) = &job.pending_auto {
+            if !pending.current() {
+                reason.push_str(", and the session changed after the summary was made, so it was not kept");
+            } else if let crate::source::Source::Real(roots) = &self.source
+                && let Err(why) = job.save_auto(roots)
+            {
+                reason = format!("{reason}, and {why}");
+            }
+        }
+        self.warn("The handover did not continue here", failure_text(&reason, &job.saved));
+    }
+
+    /// The tab followed Claude Code to the new session after `/clear`: the new session is linked
+    /// as the old one's continuation and named, and its `/rename` waits for its first turn, now
+    /// rather than once the first message is taken, so a crash in between keeps the chain (the
+    /// links are saved in marks.json, the `/rename` with the saved tabs). A handover that stops
+    /// before it goes on takes them back (`in_place_failed`).
+    pub(crate) fn in_place_link(&mut self, tab: u64, new: &str) {
+        let Some(job) = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()) else { return };
+        if job.linked.is_some() {
+            return;
+        }
+        let earlier = self.marks.handed_over_to(&job.from_session).map(str::to_owned);
+        let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
+        self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
+        if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+            job.linked = Some((new.to_owned(), earlier));
+        }
+    }
+
+    /// Marks `new` as the continuation of `from`, named `name`, saves marks.json, and queues
+    /// Claude Code's own `/rename` for the new session's first turn (once). With `move_pin`
+    /// (the handover is done) a pin of `from` moves to `new` in the same save.
+    fn link_continuation(&mut self, tab: u64, new: &str, (from, from_name, name): (&str, &str, &str), move_pin: bool) {
         let account = self.tabs.get(tab).and_then(|t| t.account.clone());
+        let cwd = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).map(|j| j.cwd.clone());
         let file = account
             .as_deref()
             .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-            .map(|a| crate::view::handover_transcript(&a.cli_dir, &job.cwd, new));
-        self.marks.set_handover_from(new, &job.from_name);
-        self.marks.set_parent(new, &job.from_session);
-        self.marks.set_handed_over_to(&job.from_session, new);
-        if let Some(file) = &file {
-            self.marks.rename(new, file, &job.name);
+            .zip(cwd)
+            .map(|(a, cwd)| crate::view::handover_transcript(&a.cli_dir, &cwd, new));
+        // The pin is judged as saved, not as this window last saw it: another window may have
+        // pinned or unpinned the old session since. A file that cannot be read is reported by
+        // the save below as well.
+        if move_pin && let Err(e) = self.refresh_marks() {
+            self.error("Could not save session marks", e);
         }
-        // The session is already continued: nothing would set these links again, so a failed
-        // save keeps them and tries again (and any later save writes them).
+        self.marks.set_handover_from(new, from_name);
+        self.marks.set_parent(new, from);
+        self.marks.set_handed_over_to(from, new);
+        if let Some(file) = &file {
+            self.marks.rename(new, file, name);
+        }
+        // A pinned session's pin moves to its continuation, whether or not the old one is
+        // deleted: with the link, never without it, and in the same save (the file never has
+        // the pin on neither session). Only when the handover is done: a link made earlier
+        // (`in_place_link`) that is taken back has moved no pin.
+        if move_pin && self.marks.handed_over_to(from).is_some_and(|to| to.eq_ignore_ascii_case(new)) {
+            self.move_pin(from, new, file.as_deref().unwrap_or(Path::new("")));
+        }
+        // The session is continued: nothing would set these links again, so a failed save keeps
+        // them and tries again (and any later save writes them).
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
         self.save_marks();
         // Claude Code's own name follows (item 39): `/rename` at the next idle prompt, through the
         // Chat view's slash gate, once the first message has gone.
-        if let Some(t) = self.tabs.get_mut(tab) {
-            t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, job.name.clone()));
+        if let Some(t) = self.tabs.get_mut(tab)
+            && !t.cli_rename.as_ref().is_some_and(|r| r.session.eq_ignore_ascii_case(new))
+        {
+            t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, name));
             t.cli_rename_status = Some("Waiting for the handover's first turn.");
         }
+    }
+
+    /// The first message was taken: link the new session as the old one's continuation.
+    pub(crate) fn in_place_done(&mut self, tab: u64, new: &str) {
+        let Some(job) = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()) else { return };
+        let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
+        self.link_continuation(tab, new, (&from_session, &from_name, &name), true);
+        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        // The goal Switch keeps for the old session goes on in the new one, counter at nought.
+        let told = claude_switch_core::goal::Handover { goal: job.goal.clone(), prompt: job.prompt.clone() };
+        self.carry_goal(&job.from_session, new, tab, Some(&told));
+        self.in_place_settled(&job);
         self.rebuild_view();
         self.toast("Handed over: this tab continues from the summary.".into(), Instant::now());
         if job.delete_original {
@@ -199,6 +475,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_automatic_summary_is_saved_only_when_prepared_for_clear() {
+        let folder = crate::testing::Scratch::created("auto-save-before-clear");
+        let roots = claude_switch_core::Roots { home: folder.join("home"), appdata: folder.join("appdata") };
+        let snapshot = folder.join("transcript.jsonl");
+        std::fs::write(&snapshot, "{}\n").unwrap();
+        let now = Instant::now();
+        let text = format!("## Goal\n\n{}", "Keep the evidence. ".repeat(1000));
+        let mut job = InPlace {
+            from_session: "old".into(),
+            from_name: "Old".into(),
+            name: "Old".into(),
+            prompt: String::new(),
+            saved: PathBuf::new(),
+            file_prompt: true,
+            cwd: folder.to_path_buf(),
+            basis: 0,
+            pending_auto: Some(PendingAuto {
+                file: snapshot.clone(),
+                stamp: crate::auto_handover::stamp(&snapshot).unwrap(),
+                text: text.clone(),
+            }),
+            auto_basis: None,
+            stage: Stage::Clear,
+            since: now,
+            delete_original: false,
+            goal: None,
+            token: token(),
+            seen: Seen::default(),
+            linked: None,
+        };
+        assert!(claude_switch_core::compact::list(&roots, "old").unwrap().is_empty());
+        assert!(!failure_text("the prompt was busy", &job.saved).contains("is saved at"));
+        job.save_auto(&roots).unwrap();
+        assert_eq!(std::fs::read_to_string(&job.saved).unwrap(), text);
+        assert!(job.prompt.starts_with("Read the handover file"));
+        job.save_auto(&roots).unwrap();
+        assert_eq!(claude_switch_core::compact::list(&roots, "old").unwrap(), [job.saved]);
+    }
+
+    #[test]
     fn each_step_has_its_own_deadline_and_reason() {
         let now = Instant::now();
         let mut job = InPlace {
@@ -210,9 +526,15 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
+            pending_auto: None,
+            auto_basis: None,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
+            goal: None,
+            token: token(),
+            seen: Seen::default(),
+            linked: None,
         };
         assert_eq!(job.deadline(), now + CLEAR_WAIT);
         job.stage = Stage::Follow;
@@ -276,9 +598,15 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
+            pending_auto: None,
+            auto_basis: None,
             stage: Stage::Sending,
             since: now,
             delete_original: false,
+            goal: None,
+            token: token(),
+            seen: Seen::default(),
+            linked: None,
         });
         st.in_place_done(tab, new);
         assert!(st.info.is_some(), "the failure is reported");
@@ -299,6 +627,56 @@ mod tests {
         assert_eq!((disk.handed_over_to(old), disk.parent(new)), (Some(new), Some(old)));
         assert_eq!(disk.handover_from(new), Some("Old"));
         assert!(std::fs::read_to_string(&file).unwrap().contains("otherWindow"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_handover_continuing_in_place_stays_marked_unopened_until_it_is_delivered_or_stops() {
+        use crate::{source::Source, tabs::NewTab, term::Term};
+        use claude_switch_core::{Roots, compact};
+        let scratch = crate::testing::Scratch::new("cs-in-place-unopened");
+        let root = scratch.to_path_buf();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let (old, new) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let blank = NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+        let tab = st.tabs.open(blank, Term::empty((8, 4)));
+        let start = |st: &mut AppState, text: &str| {
+            // As `continue_in_place` leaves it: kept, marked, and the tab's job names the file.
+            let saved = compact::save(&roots, old, text).unwrap();
+            compact::mark_unopened(&roots, &saved);
+            st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
+                from_session: old.into(),
+                from_name: "Old".into(),
+                name: "Old · continued".into(),
+                prompt: text.into(),
+                saved: saved.clone(),
+                file_prompt: false,
+                cwd: PathBuf::from("."),
+                basis: 0,
+                pending_auto: None,
+                auto_basis: None,
+                stage: Stage::Sending,
+                since: Instant::now(),
+                delete_original: false,
+                linked: None,
+                goal: None,
+                token: crate::handover_in_place::token(),
+                seen: Default::default(),
+            });
+            saved
+        };
+        // A crash now (nothing below runs) finds it at the next start.
+        let first = start(&mut st, "## Goal\n\nFirst.");
+        assert_eq!(compact::unopened(&roots).unwrap(), [(old.to_owned(), first.clone())]);
+        // The first message was taken: delivered, kept, no longer offered.
+        st.in_place_done(tab, new);
+        assert!(compact::unopened(&roots).unwrap().is_empty() && first.is_file());
+        // One that stops says where the file is and is not offered again either.
+        let second = start(&mut st, "## Goal\n\nSecond.");
+        assert_eq!(compact::unopened(&roots).unwrap(), [(old.to_owned(), second.clone())]);
+        st.in_place_failed(tab, "it did");
+        assert!(compact::unopened(&roots).unwrap().is_empty() && second.is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 

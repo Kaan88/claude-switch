@@ -70,25 +70,31 @@ pub fn write(source: &Path, old_id: &str, new_id: &str, cut: Cut) -> io::Result<
 }
 
 /// Gives the written temporary copy its own name without replacing anything: a hard link (which
-/// fails when the name exists), or where the volume has none, a file created new and filled.
+/// fails when the name exists), or where the volume has none, the finished temporary copy moved
+/// to that name (a move that fails when the name exists). Either way the transcript's own name
+/// appears whole or not at all: a crash midway leaves only the `.part` copy, which `sweep` removes.
 fn place(temporary: &Path, target: &Path, link: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     match link(temporary, target) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        Err(_) => {
-            let mut out = OpenOptions::new().write(true).create_new(true).open(target)?;
-            let filled = (|| {
-                io::copy(&mut File::open(temporary)?, &mut out)?;
-                out.sync_all()
-            })();
-            if filled.is_err() {
-                // Created here a moment ago: ours to remove.
-                drop(out);
-                let _ = std::fs::remove_file(target);
-            }
-            filled
-        }
+        Err(_) => move_new(temporary, target),
     }
+}
+
+/// Renames `from` to `to`, failing when `to` exists.
+#[cfg(windows)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    crate::util::publish_without_replacing(from, to)
+}
+
+/// Renames `from` to `to`, failing when `to` exists (checked just before: the platform's rename
+/// would replace it; Switch runs on Windows, where the move itself refuses).
+#[cfg(not(windows))]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
 }
 
 /// Removes temporary copies (`<uuid>.jsonl.part`, the names only a branch writes) older than `age`
@@ -268,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn without_hard_links_the_copy_is_created_new_and_still_never_replaces_a_file() {
+    fn without_hard_links_the_finished_copy_is_moved_and_still_never_replaces_a_file() {
         let dir = std::env::temp_dir().join(format!("cs-branch-place-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -277,8 +283,11 @@ mod tests {
         let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
         place(&temporary, &target, unsupported).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"copied\n");
+        assert!(!temporary.exists(), "moved whole, not filled in place");
+        std::fs::write(&temporary, b"second\n").unwrap();
         assert!(place(&temporary, &target, unsupported).is_err(), "never over a file");
         assert_eq!(std::fs::read(&target).unwrap(), b"copied\n");
+        assert!(temporary.exists(), "left for the caller to remove, or for the sweep");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

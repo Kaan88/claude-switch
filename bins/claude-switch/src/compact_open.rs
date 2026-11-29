@@ -17,8 +17,12 @@ pub struct NewHandover {
     pub account: String,
     pub from: String,
     pub parent: String,
-    name: String,
-    expected_marks: Option<Marks>,
+    pub(crate) name: String,
+    /// Where the new session's transcript will be: the pin moved to it names this file.
+    pub(crate) pin_file: PathBuf,
+    pub(crate) expected_marks: Option<Marks>,
+    /// The goal its document names and its first message (`goal::Handover`).
+    pub handover: claude_switch_core::goal::Handover,
 }
 
 impl NewHandover {
@@ -145,6 +149,10 @@ pub(crate) fn session_id() -> Result<String, String> {
     Ok(out)
 }
 
+fn selected_dir(config: &Config, account: &str) -> Result<PathBuf, String> {
+    Ok(claude_switch_core::account(config, account).map_err(|e| e.to_string())?.cli_dir.clone())
+}
+
 pub fn prepare(
     roots: &Roots,
     config: &Config,
@@ -154,18 +162,35 @@ pub fn prepare(
     text: &str,
     saved: &Path,
 ) -> Result<NewHandover, String> {
+    let program = compact_runner::native_program("claude")
+        .ok_or("A native claude.exe on PATH is required to pass a multiline prompt safely.");
+    prepare_with(roots, config, session, (from, name), account, (text, saved), program)
+}
+
+/// [`prepare`] with the `claude` program found (or not) by the caller.
+fn prepare_with(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    (from, name): (String, &str),
+    account: &str,
+    (text, saved): (&str, &Path),
+    program: Result<PathBuf, &str>,
+) -> Result<NewHandover, String> {
     let id = session_id()?;
+    let pin_file = crate::view::handover_transcript(&selected_dir(config, account)?, &session.cwd, &id);
     let mut args = first_args(&id, text, saved)?;
     let name = add_name(&mut args, name)?;
     if !session.cwd.is_dir() {
         return Err("The original session folder is not available.".into());
     }
-    let program = compact_runner::native_program("claude")
-        .ok_or("A native claude.exe on PATH is required to pass a multiline prompt safely.")?;
+    let program = program?;
     let selected = claude_switch_core::account(config, account).map_err(|e| e.to_string())?;
     if !accounts::status(roots, selected).cli_logged_in {
         return Err(format!("Sign in to Claude Code as {} first.", selected.name));
     }
+    // The account's new session, with the handover's program and arguments. Its environment stays
+    // as the core made it: the account's folder and, for a linked account, where its memory is.
     let mut launch = launch::new_session(roots, config, account, App::Cli, &session.cwd).map_err(|e| e.to_string())?;
     launch.program = program;
     launch.args = args;
@@ -177,13 +202,17 @@ pub fn prepare(
         from,
         parent: session.id.clone(),
         name,
+        pin_file,
         expected_marks: None,
+        handover: claude_switch_core::goal::Handover::new(text, first_prompt(text, saved)?),
     })
 }
 
 impl AppState {
     pub fn open_handover_tab(&mut self, request: NewHandover) -> Result<(), String> {
         let Source::Real(roots) = &self.source else { return Ok(()) };
+        let roots = roots.clone();
+        let roots = &roots;
         claude_switch_core::account(&self.config, &request.account).map_err(|e| e.to_string())?;
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
@@ -191,17 +220,23 @@ impl AppState {
         if request.expected_marks.as_ref().is_some_and(|marks| !marks.unchanged(roots)) {
             return Err("Session names changed while opening the handover. Refresh and try again.".into());
         }
+        // The pin is judged as saved, not as this window last saw it: another window may have
+        // pinned or unpinned the session since.
+        self.refresh_marks()?;
         // Persist under the exact UUID, never infer it from file creation time.
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&request.parent).map(str::to_owned);
+        let pinned = self.marks.pinned(&request.parent);
         if !self.marks.set_handover_from(&request.id, &request.from)
             || !self.marks.set_parent(&request.id, &request.parent)
             || !self.marks.set_handover_launch_name(&request.id, &request.name, claude_switch_core::usage::now_ms())
             || !self.marks.set_handed_over_to(&request.parent, &request.id)
+            || (pinned && !self.move_pin(&request.parent, &request.id, &request.pin_file))
         {
             self.marks = old;
             return Err("Could not record the new session's provenance.".into());
         }
+        // One save for the links and the pin: the file never has the pin on neither session.
         if let Err(e) = self.marks.save(roots) {
             self.marks = old;
             return Err(e.to_string());
@@ -212,23 +247,76 @@ impl AppState {
         {
             self.tabs.place_after(tab, source);
         }
+        if let Ok(tab) = result {
+            // The goal Switch keeps for the old session goes on in the new tab.
+            self.carry_goal(&request.parent, &request.id, tab, Some(&request.handover));
+        }
         if result.is_err() {
-            // Roll back only the mark we added. The original session was never touched.
-            self.marks.clear_handover_from(&request.id);
-            self.marks.clear_parent(&request.id);
-            self.marks.clear_handover_launch_name(&request.id);
-            // An earlier handover of the same session keeps its mark.
-            match &earlier {
-                Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
-                None => self.marks.clear_handed_over_to(&request.parent),
-            }
-            self.save_marks();
+            self.undo_handover_tab(&request, &old, earlier.as_deref(), pinned);
+        } else if pinned {
+            self.rebuild_view();
         }
         result.map(drop).map_err(|_| "Could not start Claude Code in a terminal tab.".into())
+    }
+
+    /// The new tab did not start: only what `open_handover_tab` added is taken back, each mark by
+    /// itself (the save may have brought in another window's changes, which stay). `before` is
+    /// the marks before the links were set, `earlier` the session `parent` was handed over to
+    /// then, `pinned` whether its pin was moved.
+    pub(crate) fn undo_handover_tab(
+        &mut self,
+        request: &NewHandover,
+        before: &Marks,
+        earlier: Option<&str>,
+        pinned: bool,
+    ) {
+        // The new session never started: its entry (links, reserved name, the pin and the file
+        // noted with it) is as it was, which is none for a new id.
+        self.marks.restore_entry(&request.id, before);
+        // An earlier handover of the same session keeps its mark.
+        match earlier {
+            Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
+            None => self.marks.clear_handed_over_to(&request.parent),
+        }
+        // The pin goes back to the session it came from.
+        if pinned {
+            let file = self.by_id.get(&request.parent).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
+            self.marks.pin(&request.parent, &file, true);
+        }
+        // Until this is saved the file has the pin on a session that does not exist: a save that
+        // fails is tried again, and the exit saves it.
+        self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
+        self.save_marks();
     }
 }
 
 impl AppState {
+    /// Takes in what another window saved to marks.json since this window last read or wrote it
+    /// (`Marks::refresh`). Nothing in the demo or while the file is read-only here.
+    pub(crate) fn refresh_marks(&mut self) -> Result<(), String> {
+        match &self.source {
+            Source::Real(roots) if !self.marks_read_only => self.marks.refresh(roots).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    /// A handover of a pinned session: the pin moves to the new session (the old one is unpinned,
+    /// so it may be deleted). Nothing when `old` is not pinned, or is `new` itself. True when
+    /// `new` now holds the pin. Only the marks in memory change; the caller saves them with the
+    /// handover's links, in one save.
+    pub(crate) fn move_pin(&mut self, old: &str, new: &str, new_file: &Path) -> bool {
+        if old.eq_ignore_ascii_case(new) || !self.marks.pinned(old) {
+            return false;
+        }
+        // Pinned already (by the user, while the handover ran): that pin stays as it is.
+        if !self.marks.pinned(new) && !self.marks.pin(new, new_file, true) {
+            return false;
+        }
+        let old_file = self.by_id.get(old).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
+        self.marks.pin(old, &old_file, false);
+        true
+    }
+
     /// Lets a later `claude-switch compact --open` of this user open its tab here.
     pub fn serve_handovers(&mut self) {
         if let Some(reason) = self.compact.listen_failed.take() {
@@ -315,6 +403,59 @@ mod tests {
 
     mod fixture {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/opencode/tests/support/mod.rs"));
+    }
+
+    #[test]
+    fn a_handovers_new_session_keeps_the_accounts_environment_under_its_own_program_and_arguments() {
+        use claude_switch_core::launch::MEMORY_VAR;
+        let scratch = crate::testing::Scratch::new("cs-handover-env");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.primary_cli_dir().join("projects")).unwrap();
+        let mut config = claude_switch_core::config::load(&roots);
+        let work = accounts::add(&roots, &mut config, "Work").unwrap();
+        for account in &config.accounts {
+            std::fs::create_dir_all(&account.cli_dir).unwrap();
+            std::fs::write(account.cli_dir.join(".credentials.json"), "{}").unwrap();
+            let signed_in = r#"{"oauthAccount":{"emailAddress":"someone@example.com"}}"#;
+            std::fs::write(accounts::claude_json(&roots, account), signed_in).unwrap();
+        }
+        let folder = scratch.join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut session = crate::demo::scan(&config).sessions[0].clone();
+        session.cwd = folder.clone();
+        let saved = scratch.join("handover.md");
+        let program = scratch.join("claude.exe");
+        let prepared = |account: &str| {
+            let names = ("Source".to_owned(), "Source · continued");
+            prepare_with(&roots, &config, &session, names, account, ("## Handover", &saved), Ok(program.clone()))
+                .unwrap()
+                .with_agent(Some("reviewer"))
+                .unwrap()
+                .launch
+        };
+
+        // A further account whose `projects` is a link: the handover's own program and arguments,
+        // and the environment of the account's new session, with where its memory is.
+        let launch = prepared(&work.slug);
+        assert_eq!(launch.program, program);
+        assert!(launch.args.iter().any(|a| a == "--session-id") && launch.args.iter().any(|a| a == "reviewer"));
+        assert_eq!(launch.label, "Source · continued");
+        let core = launch::new_session(&roots, &config, &work.slug, App::Cli, &folder).unwrap();
+        assert_eq!(launch.env, core.env);
+        assert_eq!(launch.env_remove, core.env_remove);
+        let memory = launch.env.get(MEMORY_VAR).expect("told where its memory is");
+        let same = |a: &Path, b: &Path| std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap();
+        assert!(same(Path::new(memory), &roots.primary_cli_dir()), "{memory}");
+        assert!(same(Path::new(&launch.env["CLAUDE_CONFIG_DIR"]), &work.cli_dir));
+
+        // The first account's handover is told nothing.
+        let first = config.accounts.iter().find(|a| a.primary).unwrap().slug.clone();
+        assert!(prepared(&first).env.is_empty());
+
+        // Without a native claude.exe nothing is prepared.
+        let names = ("Source".to_owned(), "Source · continued");
+        let refused = prepare_with(&roots, &config, &session, names, &work.slug, ("## Handover", &saved), Err("none"));
+        assert_eq!(refused.err().as_deref(), Some("none"));
     }
 
     #[test]
@@ -444,7 +585,9 @@ mod tests {
             from: "Source name".into(),
             name: "Source name · continued".into(),
             account,
+            pin_file: root.join("new.jsonl"),
             expected_marks: None,
+            handover: claude_switch_core::goal::Handover::new("", String::new()),
         };
         assert!(st.open_handover_tab(request).unwrap_err().contains("Could not start"));
         let marks = Marks::load(&roots).unwrap();

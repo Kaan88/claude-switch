@@ -27,10 +27,16 @@ pub fn strip_button(
 impl AppState {
     pub fn layout_chat(&mut self, area: Rect) -> Rect {
         let reading = crate::view::Reading::from_key(&self.win_file.chat_reading);
+        // A tab whose drawer was never dragged takes the height last dragged (window.ini).
+        let saved_drawer = self.win_file.chat_drawer;
         // The display scale, as the terminal's cells were last measured for it.
         let scale = self.metrics.map_or(1.0, |m| m.scale());
+        // The goal Switch keeps for the session has its chip in the row the running shells' has.
+        let limit = self.config.chat.goal_nudges;
+        let goal = self.tabs.shown().and_then(|t| t.goal.as_ref()).map(|goal| super::goal::line(goal, limit));
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return Rect::default() };
         let chat = &mut pane.chat;
+        chat.goal_line = goal;
         chat.shell_count = pane.model.running_shells();
         // The panel opens when it has a first section to show and closes when none is left,
         // unless the user opened or closed it. Its lists are brought up to date only while it
@@ -40,7 +46,7 @@ impl AppState {
         if !chat.side_hidden {
             chat.details.refresh_all(&pane.model, &pane.cwd);
         }
-        let running = chat.shell_count != 0;
+        let running = chat.shell_count != 0 || chat.goal_line.is_some();
         let reveal = matches!(chat.side, Side::Shells | Side::Outputs);
         let (panel, drawer, chips, notice) = (
             !chat.side_hidden,
@@ -61,7 +67,7 @@ impl AppState {
             area,
             panel,
             drawer,
-            chat.drawer_height,
+            chat.drawer_height.or(saved_drawer),
             chips,
             notice,
             running,

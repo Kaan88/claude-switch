@@ -10,11 +10,15 @@
 //! the user sent nothing since the handover was made. With a new tab chosen it opens the new
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{self, AutoHandover};
-use claude_switch_core::transcript::{ChatPhase as Phase, Reader};
+use claude_switch_core::transcript::{
+    BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader,
+};
 use claude_switch_core::{Roots, Session};
 use mdshared_app::job::Job;
 use mdshared_ui::host::Cx;
@@ -25,6 +29,11 @@ use crate::state::{AppState, Msg};
 pub const ENV: (&str, &str) = ("DISABLE_AUTO_COMPACT", "1");
 const POLL: Duration = Duration::from_secs(5);
 const TAIL: usize = 512 * 1024;
+const BACKGROUND_SCAN: Duration = Duration::from_secs(3);
+const BACKGROUND_WAIT: Duration = Duration::from_secs(120);
+/// Summaries made and then dropped because the session changed meanwhile (a `/loop`, late task
+/// notifications): after this many retries, ask with the dialog instead of paying for more.
+pub(crate) const AUTO_RETRIES: u8 = 2;
 /// The context window when nothing says otherwise, and the long-context one.
 const WINDOW: u64 = 200_000;
 const LONG_WINDOW: u64 = 1_000_000;
@@ -37,16 +46,22 @@ pub const CLAUDE_PERCENT: u8 = 95;
 pub struct TabAuto {
     /// Started with Claude Code's own compaction off; only these tabs are watched.
     pub managed: bool,
-    stamp: u64,
+    stamp: Option<Stamp>,
+    background: Option<Waiting>,
+    attachment: Option<Attachment>,
+    attachment_epoch: u64,
+    background_cursor: BackgroundCursor,
     /// Asked or handed over for this session; never again for it.
     pub done: Option<String>,
     /// An automatic handover failed here: ask with the dialog from now on.
     pub ask: bool,
+    /// Summaries made for a session and then dropped because it changed before `/clear`.
+    retries: Option<(String, u8)>,
 }
 
 #[derive(Default)]
 pub struct Watcher {
-    job: Option<Job<Vec<Sample>>>,
+    job: Option<Job<Vec<(PathBuf, Sample, Limits)>>>,
     next: Option<Instant>,
     making: Option<Making>,
 }
@@ -56,17 +71,559 @@ struct Making {
     session: Session,
     from: String,
     account: String,
-    job: Job<Result<(String, u64), String>>,
+    stamp: Stamp,
+    job: Job<Result<Option<(String, u64)>, String>>,
+    /// Finished while the tab's identity was being rechecked: held since then.
+    held: Option<Instant>,
+}
+
+/// How long a finished summary waits for its tab's identity to settle.
+const IDENTITY_HOLD: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Stamp(std::time::SystemTime, u64);
+
+pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some(Stamp(meta.modified().ok()?, meta.len()))
+}
+
+/// Records Claude Code appends to a transcript that do not change the conversation, also while
+/// it is idle (the owner's transcripts show them after the last turn: cost, titles, the last
+/// prompt, hook and turn summaries, the away summary, snapshots, context attachments).
+const BOOKKEEPING: &[&str] = &[
+    "cost-state",
+    "last-prompt",
+    "data-flow-records",
+    "data-flow-incomplete",
+    "atis-latch",
+    "session-owner",
+    "mode",
+    "permission-mode",
+    "tools-used",
+    "custom-title",
+    "ai-title",
+    "agent-name",
+    "summary",
+    "file-history-snapshot",
+    "pr-link",
+    "artifact-comment-monitor",
+    "artifact-autoreact-ledger",
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "derived-from",
+    "relocated",
+    "frame-link",
+    "bridge-session",
+];
+const BOOKKEEPING_SYSTEM: &[&str] =
+    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
+/// More appended than this since a summary is not read through; it counts as a change.
+const COVER_READ: u64 = 8 * 1024 * 1024;
+
+/// Whether `file` still holds no more conversation than a summary made at `stamp` covered: it is
+/// unchanged, or only bookkeeping records were appended after the summary's offset. Anything
+/// else counts as a change: a shorter file, the same size with a new modification time (it was
+/// rewritten), a record not yet complete, one that does not parse, a user or assistant record, a
+/// queued item, a compaction, a queued command, a kind Switch does not know.
+///
+/// The UI checks this several times a tick: what was read for a (file, summary) is remembered,
+/// so each appended byte is parsed once, and a change, once found, stays one. A shrink or a
+/// rewrite at the same size is caught only when a check lands between it and the next growth:
+/// one that grew back meanwhile is read from the last offset as if it had only grown.
+pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
+    coverage(file, sampled) == Cover::Yes
+}
+
+/// As `covers`, telling a change from a record still being written at the end of the file
+/// (`Unsettled`): that one is a change for now only, so a caller that would stop for good on it
+/// (or drop a paid summary) looks again a moment later instead.
+pub(crate) fn coverage(file: &std::path::Path, sampled: Stamp) -> Cover {
+    let Some(now) = stamp(file) else { return Cover::Changed };
+    let mut again = || {
+        std::thread::sleep(PARTIAL_PAUSE);
+        stamp(file)
+    };
+    with_covers(|read| read.check(file, sampled, now, &mut again)).unwrap_or(Cover::Changed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cover {
+    Yes,
+    /// Conversation was added, or the file was cut or written again: for good.
+    Changed,
+    /// The file ends in a record not yet complete: not covered now, read again once it is.
+    Unsettled,
+}
+
+/// A record caught while Claude Code is still writing it is looked at again this many times, a
+/// moment apart, before the check answers "changed" for now: every caller acts on that answer at
+/// once (it drops a paid summary, or stops a handover for good), and a record is written in far
+/// less than this. Once per state of the file, so a transcript left ending mid-record costs one
+/// wait, not one a check.
+/// How long a finished summary waits for a record still being written at the transcript's end.
+const UNSETTLED_HOLD: Duration = Duration::from_secs(5);
+const UNSETTLED_LOOK: Duration = Duration::from_secs(1);
+const PARTIAL_TRIES: u32 = 4;
+const PARTIAL_PAUSE: Duration = Duration::from_millis(10);
+
+impl Covers {
+    /// `again`: waits a moment and stats the file anew, for a record still being written.
+    fn check(
+        &mut self,
+        file: &std::path::Path,
+        sampled: Stamp,
+        mut now: Stamp,
+        again: &mut dyn FnMut() -> Option<Stamp>,
+    ) -> Cover {
+        let read = self;
+        let key = (file.to_owned(), sampled);
+        read.clock += 1;
+        let clock = read.clock;
+        let (last, still) = match read.entries.get_mut(&key) {
+            Some(entry) => {
+                entry.used = clock;
+                (entry.last, entry.still)
+            }
+            None => (sampled, true),
+        };
+        if !still {
+            return Cover::Changed;
+        }
+        if now == last {
+            return Cover::Yes;
+        }
+        // Not grown since the last read (shorter, or as long but written again), or grown past what
+        // is read through: a change for good.
+        let mut tries = 0;
+        let ok = loop {
+            if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
+                break false;
+            }
+            if let Some(ok) = appended_bookkeeping(file, last.1, now.1) {
+                break ok;
+            }
+            // A record still being written (or bytes that could not be read): a change for now,
+            // read again once complete. Wait a moment for it first, once per state of the file.
+            let state = (file.to_owned(), now);
+            if tries == PARTIAL_TRIES || read.waited.as_ref() == Some(&state) {
+                read.waited = Some(state);
+                return Cover::Unsettled;
+            }
+            tries += 1;
+            let Some(next) = again() else { return Cover::Changed };
+            now = next;
+        };
+        read.entries.insert(key, Covered { last: now, still: ok, used: clock });
+        // Summaries still in use are checked every tick, so the least recently checked go first.
+        while read.entries.len() > COVERS_KEPT {
+            let Some(oldest) = read.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            read.entries.remove(&oldest);
+        }
+        if ok { Cover::Yes } else { Cover::Changed }
+    }
+}
+
+/// What `covers` read per (transcript, summary).
+#[derive(Default)]
+struct Covers {
+    entries: std::collections::HashMap<(PathBuf, Stamp), Covered>,
+    /// Counts checks: the order entries were last used in.
+    clock: u64,
+    /// The file state last waited for in vain (it still ended mid-record): not waited for again.
+    waited: Option<(PathBuf, Stamp)>,
+}
+
+struct Covered {
+    /// The file as last read through.
+    last: Stamp,
+    /// Whether it still covers the summary (false for good).
+    still: bool,
+    used: u64,
+}
+
+/// More (transcript, summary) pairs than are ever in use at once.
+const COVERS_KEPT: usize = 64;
+
+#[cfg(not(test))]
+fn with_covers<R>(f: impl FnOnce(&mut Covers) -> R) -> Option<R> {
+    static COVERS: Mutex<Option<Covers>> = Mutex::new(None);
+    Some(f(COVERS.lock().ok()?.get_or_insert_with(Covers::default)))
+}
+
+/// Per test thread, so that one test's evictions do not reach another's entries.
+#[cfg(test)]
+fn with_covers<R>(f: impl FnOnce(&mut Covers) -> R) -> Option<R> {
+    thread_local!(static COVERS: std::cell::RefCell<Covers> = std::cell::RefCell::default());
+    Some(COVERS.with(|read| f(&mut read.borrow_mut())))
+}
+
+/// Forgets what `covers` read for summaries no longer in use: only those in `live` (made, held,
+/// or waiting for their `/clear`) can still be checked.
+pub(crate) fn forget_covers_except(live: &[(PathBuf, Stamp)]) {
+    with_covers(|read| read.entries.retain(|(file, stamp), _| live.iter().any(|(f, s)| f == file && s == stamp)));
+}
+
+/// Whether the complete records in `file` from `from` to `to` are bookkeeping only; `None` while
+/// the last one is not complete (or the bytes cannot be read).
+fn appended_bookkeeping(file: &std::path::Path, from: u64, to: u64) -> Option<bool> {
+    use std::io::{Read as _, Seek as _};
+    let mut handle = std::fs::File::open(file).ok()?;
+    let mut bytes = Vec::new();
+    handle.seek(std::io::SeekFrom::Start(from)).ok()?;
+    handle.take(to - from).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != to - from || bytes.last() != Some(&b'\n') {
+        return None;
+    }
+    Some(bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| {
+            let kind = record["type"].as_str().unwrap_or_default();
+            match kind {
+                "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
+                "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
+                "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
+                _ => BOOKKEEPING.contains(&kind),
+            }
+        })
+    }))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Background {
+    Unchecked,
+    Scanning,
+    Clear,
+    Open(BackgroundWork),
+    Unreadable,
+}
+
+impl Background {
+    fn why(self) -> Option<&'static str> {
+        match self {
+            Self::Scanning => Some("Switch is still checking the transcript for background work"),
+            Self::Open(BackgroundWork::Agent) => Some("a background subagent is still running"),
+            Self::Open(BackgroundWork::Shell) => Some("a background shell is still running"),
+            Self::Open(BackgroundWork::Mcp) => Some("an MCP background task is still running"),
+            Self::Open(BackgroundWork::Workflow) => Some("a background workflow is still running"),
+            Self::Open(BackgroundWork::Task) => Some("a background task is still running"),
+            Self::Unreadable => Some("Switch could not verify that background work has ended"),
+            _ => None,
+        }
+    }
+}
+
+type BackgroundCursor = Arc<Mutex<Cursor>>;
+
+/// The scan of one attachment. When the tab's process leaves a session for another (`/clear`,
+/// `/resume`, an in-place handover), the work it launched keeps running and reports into the
+/// next one: the transcripts left behind are read to their end first, oldest first, and what is
+/// still open there carries over. The list is flat (a later switch takes over the pending
+/// entries) and the worker settles it on every poll, so it stays short.
+#[derive(Default)]
+pub(crate) struct Cursor {
+    watch: Option<BackgroundWatch>,
+    lefts: VecDeque<Left>,
+    /// The open work of the left transcripts read so far.
+    carry: BackgroundCarry,
+    /// A left transcript could not be read: this attachment cannot be verified.
+    uncertain: bool,
+}
+
+enum Left {
+    /// The previous attachment's cursor, busy in the worker at the switch: taken over later.
+    Cursor(BackgroundCursor),
+    /// A left transcript. Its watch is opened at the switch, so that a later delete (Switch's
+    /// own, after an in-place handover) does not stop it from being read to the end. `ready`:
+    /// the watch already started from the work carried before it. `partial`: how far it was read
+    /// and since when, while its last record has been seen still being written with no progress.
+    Transcript {
+        file: PathBuf,
+        floor: u64,
+        watch: Option<Box<BackgroundWatch>>,
+        ready: bool,
+        partial: Option<(u64, Instant)>,
+    },
+}
+
+/// How long a left transcript may end in a record still being written before it counts as lost.
+/// Claude Code writes a record at once; one left half written this long was cut off.
+const PARTIAL_GRACE: Duration = Duration::from_secs(20);
+
+impl Cursor {
+    /// The cursor for a session the same process went on to from `left`.
+    fn following(previous: &BackgroundCursor, left: &Attachment) -> Self {
+        let mut next = Cursor::default();
+        let mut taken = None;
+        match previous.try_lock() {
+            Ok(mut old) => {
+                next.carry = std::mem::take(&mut old.carry);
+                next.lefts = std::mem::take(&mut old.lefts);
+                // Work from a transcript that was lost may still run and report here too.
+                next.uncertain = old.uncertain;
+                taken = old.watch.take();
+            }
+            Err(_) => next.lefts.push_back(Left::Cursor(previous.clone())),
+        }
+        if let Some(file) = &left.file {
+            let taken = taken.filter(|watch| watch.matches(file, left.floor)).map(Box::new);
+            let ready = taken.is_some();
+            let watch = taken.or_else(|| BackgroundWatch::new(file, left.floor).ok().map(Box::new));
+            next.lefts.push_back(Left::Transcript {
+                file: file.clone(),
+                floor: left.floor,
+                watch,
+                ready,
+                partial: None,
+            });
+        }
+        // The worker settles the list on every poll; only switches faster than that pile up.
+        // Beyond the cap the oldest is dropped unread, so this attachment cannot be verified.
+        while next.lefts.len() > MAX_LEFTS {
+            next.lefts.pop_front();
+            next.uncertain = true;
+        }
+        next
+    }
+
+    /// A left entry could not be read to its end: what it launched is unknown and may still run
+    /// and report into this session and every later one of the process.
+    fn lost_front(&mut self) {
+        self.uncertain = true;
+        self.lefts.pop_front();
+    }
+
+    /// Reads the left transcripts to their end. `Some(Scanning)` while that is not done.
+    fn settle(&mut self, yield_now: &dyn Fn() -> bool) -> Option<Background> {
+        while let Some(front) = self.lefts.front_mut() {
+            match front {
+                Left::Cursor(previous) => {
+                    let previous = previous.clone();
+                    self.lefts.pop_front();
+                    let Ok(mut old) = previous.lock() else {
+                        self.uncertain = true; // Its entries are unknown.
+                        continue;
+                    };
+                    // It was first in line, so its carry is where this one starts.
+                    self.carry = std::mem::take(&mut old.carry);
+                    self.uncertain |= old.uncertain;
+                    let watch = old.watch.take();
+                    if let (Some(watch), Some(Left::Transcript { file, floor, watch: slot, ready, .. })) =
+                        (watch, self.lefts.front_mut())
+                        && !*ready
+                        && watch.matches(file, *floor)
+                    {
+                        *slot = Some(Box::new(watch));
+                        *ready = true;
+                    }
+                    for left in std::mem::take(&mut old.lefts).into_iter().rev() {
+                        self.lefts.push_front(left);
+                    }
+                }
+                Left::Transcript { file, floor, watch, ready, partial } => {
+                    if watch.is_none() {
+                        *watch = BackgroundWatch::new(file, *floor).ok().map(Box::new);
+                    }
+                    let Some(watch) = watch else {
+                        self.lost_front();
+                        continue;
+                    };
+                    if !std::mem::replace(ready, true) {
+                        watch.inherit(self.carry.clone());
+                    }
+                    let polled = watch.poll(yield_now);
+                    if matches!(polled, Ok(BackgroundProgress::Partial)) {
+                        // The last record is still being written: read it again on the next poll.
+                        // Only one with no progress for the whole grace counts as lost; a record
+                        // read further since the last poll (or another one) starts it again.
+                        let offset = watch.offset();
+                        if partial.is_none_or(|(at, _)| at != offset) {
+                            *partial = Some((offset, Instant::now()));
+                        }
+                        if partial.is_some_and(|(_, since)| since.elapsed() < PARTIAL_GRACE) {
+                            return Some(Background::Scanning);
+                        }
+                    }
+                    let read = match polled {
+                        Ok(BackgroundProgress::Scanning) => return Some(Background::Scanning),
+                        Ok(BackgroundProgress::Ready(_)) => true,
+                        // Keep what it read; the rest of that transcript is unknown.
+                        Ok(BackgroundProgress::Partial) | Err(_) => false,
+                    };
+                    self.carry = watch.carry();
+                    if read {
+                        self.lefts.pop_front();
+                    } else {
+                        self.lost_front();
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The most left transcripts an attachment keeps pending (each holds an open file).
+const MAX_LEFTS: usize = 4;
+
+/// Settles the left transcripts only, on every poll and whatever the tab's mode, so their files
+/// close soon and a due scan finds them read.
+fn settle_background(cursor: &BackgroundCursor, yield_now: &dyn Fn() -> bool) {
+    if let Ok(mut cursor) = cursor.lock() {
+        cursor.settle(yield_now);
+    }
+}
+
+fn scan_background(
+    cursor: &BackgroundCursor,
+    file: &std::path::Path,
+    floor: u64,
+    yield_now: &dyn Fn() -> bool,
+) -> Background {
+    let Ok(mut cursor) = cursor.lock() else { return Background::Unreadable };
+    if let Some(scanning) = cursor.settle(yield_now) {
+        return scanning;
+    }
+    if cursor.watch.as_ref().is_none_or(|watch| !watch.matches(file, floor)) {
+        let Ok(watch) = BackgroundWatch::carrying(file, floor, cursor.carry.clone()) else {
+            return Background::Unreadable;
+        };
+        cursor.watch = Some(watch);
+    }
+    let polled = cursor.watch.as_mut().unwrap().poll(yield_now);
+    match polled {
+        Err(_) => Background::Unreadable,
+        // The current transcript's last record is still being written: checked again next scan.
+        Ok(BackgroundProgress::Scanning | BackgroundProgress::Partial) => Background::Scanning,
+        Ok(_) if cursor.uncertain => Background::Unreadable,
+        Ok(BackgroundProgress::Ready(Some(work))) => Background::Open(work),
+        Ok(BackgroundProgress::Ready(None)) => Background::Clear,
+    }
+}
+
+/// The session a tab's process is attached to: where its background scan starts, and its
+/// transcript once verified (what a later switch carries from).
+struct Attachment {
+    session: String,
+    floor: u64,
+    file: Option<PathBuf>,
+}
+
+struct Waiting {
+    session: String,
+    why: &'static str,
+    until: Instant,
+    paused: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackgroundGate {
+    Clear,
+    Wait,
+    Paused(&'static str),
+}
+
+impl TabAuto {
+    /// Attaches the tab to `session`, with its verified transcript `file` once known. `follows`:
+    /// the same process went on from the attached session (`/clear`, `/resume`, an in-place
+    /// handover), so the work it launched there carries into this attachment.
+    pub(crate) fn attach(
+        &mut self,
+        session: &str,
+        floor: impl FnOnce() -> u64,
+        file: Option<&std::path::Path>,
+        follows: bool,
+    ) {
+        if let Some(at) = self.attachment.as_mut().filter(|at| at.session == session) {
+            if let Some(file) = file {
+                at.file = Some(file.to_owned());
+            }
+            return;
+        }
+        let cursor = match &self.attachment {
+            Some(left) if follows => Cursor::following(&self.background_cursor, left),
+            _ => Cursor::default(),
+        };
+        let file = file.map(ToOwned::to_owned);
+        self.attachment = Some(Attachment { session: session.to_owned(), floor: floor(), file });
+        self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
+        self.stamp = None;
+        self.background = None;
+        // An in-flight poll for the session we left must not update the new cursor.
+        self.background_cursor = Arc::new(Mutex::new(cursor));
+    }
+
+    /// Left transcripts still to be read (a busy cursor is the worker's, already on it).
+    fn settling(&self) -> bool {
+        self.background_cursor.try_lock().is_ok_and(|cursor| !cursor.lefts.is_empty())
+    }
+
+    /// The left transcripts still to be read, for tests.
+    #[cfg(test)]
+    pub(crate) fn carries_from(&self) -> Vec<PathBuf> {
+        let cursor = self.background_cursor.lock().unwrap();
+        cursor
+            .lefts
+            .iter()
+            .filter_map(|left| match left {
+                Left::Transcript { file, .. } => Some(file.clone()),
+                Left::Cursor(_) => None,
+            })
+            .collect()
+    }
+
+    fn floor(&self, session: &str) -> u64 {
+        self.attachment.as_ref().filter(|at| at.session == session).map_or(0, |at| at.floor)
+    }
+
+    pub fn background_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
+        self.background
+            .as_ref()
+            .filter(|w| Some(w.session.as_str()) == session)
+            .map(|w| (if w.paused { "Automatic handover paused" } else { "Automatic handover waiting" }, w.why))
+    }
+
+    /// Never age a task into "finished". At the deadline tell the user once, then keep watching
+    /// for a change without repeatedly checking an unchanged transcript or consuming the handover.
+    fn wait_for_background(&mut self, session: &str, background: Background, now: Instant) -> BackgroundGate {
+        if matches!(background, Background::Unchecked) {
+            self.stamp = None;
+            return BackgroundGate::Wait;
+        }
+        if matches!(background, Background::Scanning) {
+            self.stamp = None;
+        }
+        let Some(why) = background.why() else {
+            self.background = None;
+            return BackgroundGate::Clear;
+        };
+        if self.background_status(Some(session)).is_none() {
+            self.background =
+                Some(Waiting { session: session.to_owned(), why, until: now + BACKGROUND_WAIT, paused: false });
+        }
+        let waiting = self.background.as_mut().unwrap();
+        waiting.why = why;
+        if now >= waiting.until && !std::mem::replace(&mut waiting.paused, true) {
+            BackgroundGate::Paused(why)
+        } else {
+            BackgroundGate::Wait
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Sample {
     tab: u64,
     session: String,
-    stamp: u64,
+    stamp: Stamp,
     context: u64,
     model: Option<String>,
     ended: bool,
+    background: Background,
+    attachment_epoch: u64,
 }
 
 /// Whether the model runs with a 1M window without a `[1m]` suffix (Claude Code's model docs:
@@ -237,15 +794,24 @@ fn due(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> Option
 }
 
 fn read(file: &std::path::Path) -> Option<(u64, Option<String>, bool)> {
-    let chat = Reader::open(file, TAIL).ok()?.chat();
+    let chat = Reader::chat_tail(file, TAIL).ok()?;
     let ended = chat.pending.is_none() && chat.latest.is_some_and(|(_, phase)| phase == Phase::EndTurn);
     Some((chat.context?, chat.model, ended))
+}
+
+/// The tab's program runs (a demo pane stands for one, as in the in-place steps).
+fn runs(tab: &crate::tabs::Tab) -> bool {
+    tab.term.running() || tab.pane.as_ref().is_some_and(|pane| pane.chat.is_demo())
 }
 
 /// A tab whose current session is watched: started with compaction off, running, verified, and
 /// not yet asked or handed over for this session.
 fn watching(tab: &crate::tabs::Tab) -> bool {
-    tab.auto.managed && tab.term.running() && tab.resume_id.is_some() && tab.auto.done != tab.resume_id
+    tab.auto.managed
+        && tab.term.running()
+        && tab.resume_id.is_some()
+        && tab.auto.done != tab.resume_id
+        && tab.in_place.is_none()
 }
 
 impl AppState {
@@ -258,16 +824,48 @@ impl AppState {
         on
     }
 
+    /// Every automatic summary that can still be checked against its transcript: the one being
+    /// made or held, and each in-place job's (unsaved, saved, or guarding its `/clear`).
+    fn summaries_in_use(&self) -> Vec<(PathBuf, Stamp)> {
+        let mut live: Vec<_> =
+            self.compact.auto.making.iter().map(|making| (making.session.file.clone(), making.stamp)).collect();
+        for tab in &self.tabs.list {
+            if let Some(job) = &tab.in_place {
+                live.extend(job.pending_auto.iter().map(|pending| (pending.file.clone(), pending.stamp)));
+                live.extend(job.auto_basis.clone());
+            }
+            if let Some(pane) = &tab.pane {
+                live.extend(pane.chat.job_clear_basis());
+            }
+        }
+        live
+    }
+
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
-        self.take_auto_samples();
-        self.take_auto_handover();
+        if self.take_auto_samples(now) {
+            cx.request_redraw_all();
+        }
+        if let Some(at) = self.take_auto_handover(now) {
+            cx.wake_at(at);
+        }
+        forget_covers_except(&self.summaries_in_use());
         // Tabs started with compaction off stay watched even after the setting goes Off.
         let watched = self.tabs.list.iter().any(watching);
-        if !watched || self.source.is_demo() {
+        let settling: Vec<_> = self
+            .tabs
+            .list
+            .iter()
+            .filter(|t| t.auto.managed && t.auto.settling())
+            .map(|t| t.auto.background_cursor.clone())
+            .collect();
+        if !watched && settling.is_empty() || self.source.is_demo() {
             return;
         }
         if self.compact.auto.job.is_none() && self.compact.auto.next.is_none_or(|at| at <= now) {
+            let prefs = self.config.compact.clone();
+            let can_auto = prefs.auto == AutoHandover::Automatic
+                && compact::provider(&prefs.model).is_some_and(|provider| prefs.consents.contains(provider));
             let watch: Vec<_> = self
                 .tabs
                 .list
@@ -275,21 +873,60 @@ impl AppState {
                 .filter(|t| watching(t))
                 .filter_map(|t| {
                     let file = t.pane.as_ref()?.verified_transcript()?.to_owned();
-                    Some((t.id, t.resume_id.clone()?, file, t.auto.stamp))
+                    let session = t.resume_id.clone()?;
+                    let elapsed =
+                        t.auto.background.as_ref().is_some_and(|w| w.session == session && !w.paused && w.until <= now);
+                    let old = if elapsed { None } else { t.auto.stamp };
+                    let cli_dir = t
+                        .account
+                        .as_deref()
+                        .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+                        .map(|a| a.cli_dir.clone());
+                    let background =
+                        (can_auto && !t.auto.ask).then(|| (t.auto.background_cursor.clone(), t.auto.floor(&session)));
+                    Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch))
                 })
                 .collect();
             self.compact.auto.next = Some(now + POLL);
             self.compact.auto.job = Job::start(self.wake_fn(), move |cancel, _| {
+                // Left transcripts first, for every managed tab (Automatic or not, watched or
+                // not): they are read once and their files closed.
+                for cursor in &settling {
+                    let until = Instant::now() + BACKGROUND_SCAN;
+                    settle_background(cursor, &|| cancel.cancelled() || Instant::now() >= until);
+                }
                 watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
-                    .filter_map(|(tab, session, file, old): (u64, String, PathBuf, u64)| {
-                        let stamp = claude_switch_core::modified_ms(&file);
-                        if stamp == 0 || stamp == old {
+                    .filter_map(|(tab, session, file, old, cli_dir, background, attachment_epoch)| {
+                        let sampled = stamp(&file)?;
+                        if Some(sampled) == old {
                             return None;
                         }
                         let (context, model, ended) = read(&file)?;
-                        Some(Sample { tab, session, stamp, context, model, ended })
+                        let mut sample = Sample {
+                            tab,
+                            session,
+                            stamp: sampled,
+                            context,
+                            model,
+                            ended,
+                            background: Background::Unchecked,
+                            attachment_epoch,
+                        };
+                        let limits = cli_dir
+                            .as_deref()
+                            .map(|dir| account_limits(dir, sample.model.as_deref()))
+                            .unwrap_or_default();
+                        if let Some((cursor, floor)) = background
+                            && due(&sample, &prefs, &limits).is_some()
+                        {
+                            let until = Instant::now() + BACKGROUND_SCAN;
+                            sample.background = scan_background(&cursor, &file, floor, &|| {
+                                cancel.cancelled() || Instant::now() >= until
+                            });
+                        }
+                        (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
                     .collect()
             })
@@ -300,59 +937,119 @@ impl AppState {
         }
     }
 
-    fn take_auto_samples(&mut self) {
-        if !self.compact.auto.job.as_ref().is_some_and(|job| !job.running()) {
-            return;
+    /// An automatic handover for this tab is being written.
+    pub(crate) fn auto_handover_making(&self, tab: u64) -> bool {
+        self.compact.auto.making.as_ref().is_some_and(|making| making.tab == tab)
+    }
+
+    /// Whether a tab started with Claude Code's compaction off has reached the handover point,
+    /// by the context size (and model) its Chat view last read. Such a tab has nothing else to
+    /// keep its context in bounds, so nothing Switch sends by itself (a goal's reminder) goes
+    /// past it: the handover, asked for or automatic, comes first, whatever was already asked.
+    pub(crate) fn auto_handover_reached(&self, tab: &crate::tabs::Tab, context: u64, model: Option<&str>) -> bool {
+        if !tab.auto.managed || tab.term.ended.is_some() {
+            return false;
         }
+        let limits = tab
+            .account
+            .as_deref()
+            .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+            .map(|a| account_limits(&a.cli_dir, model))
+            .unwrap_or_default();
+        let window = window(model, context, &limits);
+        context >= threshold(window, self.config.compact.auto_percent, limits.percent)
+    }
+
+    fn take_auto_samples(&mut self, now: Instant) -> bool {
+        if !self.compact.auto.job.as_ref().is_some_and(|job| !job.running()) {
+            return false;
+        }
+        let mut changed = false;
         let samples = self.compact.auto.job.take().and_then(|job| job.take()).unwrap_or_default();
-        for sample in samples {
+        for (file, sample, limits) in samples {
+            let automatic = self.auto_can_run(sample.tab);
             let Some(tab) = self.tabs.get_mut(sample.tab) else { continue };
-            if tab.resume_id.as_deref() != Some(sample.session.as_str()) {
+            if !watching(tab)
+                || tab.resume_id.as_deref() != Some(sample.session.as_str())
+                || tab.auto.attachment_epoch != sample.attachment_epoch
+                || tab.pane.as_ref().and_then(|p| p.verified_transcript()) != Some(file.as_path())
+                || stamp(&file) != Some(sample.stamp)
+            {
                 continue;
             }
-            tab.auto.stamp = sample.stamp;
-            let limits = tab
-                .account
-                .as_deref()
-                .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-                .map(|a| account_limits(&a.cli_dir, sample.model.as_deref()))
-                .unwrap_or_default();
+            let status = tab.auto.background_status(Some(&sample.session));
+            tab.auto.stamp = Some(sample.stamp);
             if let Some(percent) = due(&sample, &self.config.compact, &limits) {
-                self.auto_handover_due(sample.tab, &sample.session, percent);
+                let decide = if automatic {
+                    tab.auto.wait_for_background(&sample.session, sample.background, now)
+                } else {
+                    tab.auto.background = None;
+                    BackgroundGate::Clear
+                };
+                changed |= status != tab.auto.background_status(Some(&sample.session));
+                match decide {
+                    BackgroundGate::Clear => {
+                        self.auto_handover_due(sample.tab, &sample.session, percent);
+                        changed = true;
+                    }
+                    BackgroundGate::Paused(why) => self.toast(
+                        format!("Automatic handover paused: {why}. Use Compact and open… to continue manually."),
+                        now,
+                    ),
+                    BackgroundGate::Wait => {}
+                }
+            } else {
+                changed |= tab.auto.background.take().is_some();
             }
         }
+        changed
+    }
+
+    fn wants_auto(&self, tab: u64) -> bool {
+        self.config.compact.auto == AutoHandover::Automatic && self.tabs.get(tab).is_some_and(|t| !t.auto.ask)
+    }
+
+    fn auto_can_run(&self, tab: u64) -> bool {
+        self.wants_auto(tab)
+            && compact::provider(&self.config.compact.model)
+                .is_some_and(|provider| self.config.compact.consents.contains(provider))
     }
 
     fn auto_handover_due(&mut self, tab: u64, session: &str, percent: u8) {
-        let automatic =
-            self.config.compact.auto == AutoHandover::Automatic && self.tabs.get(tab).is_some_and(|t| !t.auto.ask);
-        if self.compact.auto.making.is_some() || !automatic && (self.dialog.is_some() || !self.nothing_over()) {
+        let wanted = self.wants_auto(tab);
+        let automatic = self.auto_can_run(tab);
+        let manual = self.compact.jobs.of(session).is_some()
+            || matches!(&self.dialog, Some(crate::dialogs::Dialog::Compact(d)) if d.session_id() == session);
+        if self.compact.auto.making.is_some() || manual || !automatic && (self.dialog.is_some() || !self.nothing_over())
+        {
             // Read it again at the next poll, even if the transcript does not change meanwhile.
             if let Some(t) = self.tabs.get_mut(tab) {
-                t.auto.stamp = 0;
+                t.auto.stamp = None;
             }
             return;
         }
-        let Some(t) = self.tabs.get(tab) else { return };
-        let Some(account) = t.account.clone() else { return };
-        let Some(source) = self.by_id.get(session).and_then(|&i| self.sessions.get(i)).cloned() else { return };
-        let ready = compact::provider(&self.config.compact.model)
-            .is_some_and(|provider| self.config.compact.consents.contains(provider));
-        if let Some(t) = self.tabs.get_mut(tab) {
-            t.auto.done = Some(session.to_owned());
-        }
-        if automatic && ready {
-            self.start_auto_handover(tab, source, account, percent);
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        let Some((account, source)) =
+            t.account.clone().zip(self.by_id.get(session).and_then(|&i| self.sessions.get(i)).cloned())
+        else {
+            t.auto.stamp = None;
+            return;
+        };
+        t.auto.done = Some(session.to_owned());
+        t.auto.background = None;
+        if automatic {
+            let Some(sampled) = t.auto.stamp else { return self.auto_retry(tab, session) };
+            self.start_auto_handover(tab, source, account, percent, sampled);
         } else {
             self.ask_tab_compact(tab, Some(&account));
-            let why = if automatic { " Approve a summary model once to let it run by itself." } else { "" };
+            let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
             self.compact_notice(format!(
                 "The context is at {percent}% of its window. Make a handover to continue in a new chat.{why}"
             ));
         }
     }
 
-    fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8) {
+    fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8, sampled: Stamp) {
         let Source::Real(roots) = &self.source else { return };
         let roots: Roots = roots.clone();
         let program = match crate::compact_runner::opencode() {
@@ -364,16 +1061,26 @@ impl AppState {
         let data_session = session.clone();
         let name = from.clone();
         let prefs = self.config.compact.clone();
+        let goal = self.marks.goal(&session.id).map(str::to_owned);
         let job = Job::start(self.wake_fn(), move |cancel, _| {
+            let file = data_session.file.clone();
+            if stamp(&file) != Some(sampled) {
+                return Ok(None);
+            }
             let data = compact::Handover::read_cancel(data_session, name, || cancel.cancelled())
-                .map_err(|e| format!("Could not read the transcript: {e}"))?;
+                .map_err(|e| format!("Could not read the transcript: {e}"))?
+                .with_goal(goal.as_deref());
+            if data.basis() != sampled.1 || stamp(&file) != Some(sampled) {
+                return Ok(None);
+            }
             let focus = data.chosen_focus(&prefs).1;
             crate::compact_runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled())
-                .map(|text| (text, data.basis()))
+                .map(|text| Some((text, data.basis())))
         });
         match job {
             Ok(job) => {
-                self.compact.auto.making = Some(Making { tab, session, from, account, job });
+                self.compact.auto.making =
+                    Some(Making { tab, session, from, account, stamp: sampled, job, held: None });
                 self.toast(format!("Context at {percent}%: making a handover for a new chat…"), Instant::now());
             }
             Err(_) => self.auto_failed(tab, &session.id, "Could not start the handover worker."),
@@ -395,21 +1102,84 @@ impl AppState {
         if let Some(t) = self.tabs.get_mut(tab)
             && t.auto.done.as_deref() == Some(session)
         {
-            t.auto.done = None;
-            t.auto.stamp = 0;
             t.auto.ask = true;
+        }
+        self.auto_retry(tab, session);
+    }
+
+    /// A finished summary was dropped because the session changed: try again, a bounded number
+    /// of times for the session, then ask. True when it retries.
+    pub(crate) fn auto_retry_changed(&mut self, tab: u64, session: &str) -> bool {
+        let Some(t) = self.tabs.get_mut(tab) else { return false };
+        let tries = match &mut t.auto.retries {
+            Some((of, tries)) if of == session => {
+                *tries += 1;
+                *tries
+            }
+            other => {
+                *other = Some((session.to_owned(), 1));
+                1
+            }
+        };
+        if tries > AUTO_RETRIES {
+            self.auto_failed(
+                tab,
+                session,
+                &format!("The session kept changing while its summary was made ({tries} summaries were dropped)."),
+            );
+            return false;
+        }
+        self.auto_retry(tab, session);
+        true
+    }
+
+    pub(crate) fn auto_retry(&mut self, tab: u64, session: &str) {
+        if let Some(t) = self.tabs.get_mut(tab)
+            && t.auto.done.as_deref() == Some(session)
+        {
+            t.auto.done = None;
+            t.auto.stamp = None;
         }
     }
 
-    fn take_auto_handover(&mut self) {
-        if !self.compact.auto.making.as_ref().is_some_and(|m| !m.job.running()) {
-            return;
+    /// The finished automatic summary, if any. While its tab's identity is being rechecked (the
+    /// tab has no session ID meanwhile) it is held, up to [`IDENTITY_HOLD`]: the time to look again.
+    pub(crate) fn take_auto_handover(&mut self, now: Instant) -> Option<Instant> {
+        let making = self.compact.auto.making.as_mut().filter(|m| !m.job.running())?;
+        let unverified = self.tabs.get(making.tab).is_some_and(|t| {
+            runs(t) && t.in_place.is_none() && t.pane.as_ref().is_some_and(|p| p.chat.identity_unverified)
+        });
+        // A record Claude Code is still writing is no change yet: the paid summary waits a few
+        // seconds for it rather than being dropped (and counted as a retry) on that one look.
+        let unsettled = coverage(&making.session.file, making.stamp) == Cover::Unsettled;
+        if unverified || unsettled {
+            let since = *making.held.get_or_insert(now);
+            let (hold, look) = if unverified { (IDENTITY_HOLD, POLL) } else { (UNSETTLED_HOLD, UNSETTLED_LOOK) };
+            if now < since + hold {
+                return Some((now + look).min(since + hold));
+            }
         }
-        let Some(Making { tab, session, from, account, job }) = self.compact.auto.making.take() else { return };
-        let result = job
-            .take()
-            .unwrap_or_else(|| Err("The handover worker stopped.".into()))
-            .and_then(|(text, basis)| self.open_auto_handover(&session, &from, &account, &text, basis));
+        let Making { tab, session, from, account, stamp: sampled, job, .. } = self.compact.auto.making.take()?;
+        let result = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
+        let result = match result {
+            // Nothing was summarized yet: sample again at no cost.
+            Ok(None) => {
+                self.auto_retry(tab, &session.id);
+                return None;
+            }
+            Ok(Some(_)) if !covers(&session.file, sampled) => {
+                self.auto_retry_changed(tab, &session.id);
+                return None;
+            }
+            Ok(Some((text, basis))) => match self.auto_blocked(tab, &session.id) {
+                Some(why) => {
+                    self.auto_kept(tab, &session.id, why, &text);
+                    return None;
+                }
+                None => self.open_auto_handover(&session, &from, &account, &text, basis, sampled),
+            },
+            Err(why) => Err(why),
+        };
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -417,6 +1187,89 @@ impl AppState {
             }
             Err(e) => self.auto_failed(tab, &session.id, &e),
         }
+        None
+    }
+
+    /// A finished automatic summary of `session` (as at `sampled`) for `tab`, for tests.
+    #[cfg(test)]
+    pub(crate) fn finished_auto_summary(&mut self, tab: u64, session: Session, text: &str, sampled: Stamp) {
+        let text = text.to_owned();
+        let job = Job::start(|| {}, move |_, _| Ok(Some((text, 0)))).unwrap();
+        while job.running() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (from, account) = (session.title.clone(), "main".to_owned());
+        self.compact.auto.making = Some(Making { tab, session, from, account, stamp: sampled, job, held: None });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_summary_pending(&self) -> bool {
+        self.compact.auto.making.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_retries(&self, tab: u64) -> u8 {
+        self.tabs.get(tab).and_then(|t| t.auto.retries.as_ref()).map_or(0, |(_, n)| *n)
+    }
+
+    /// Continues in place, or, if that cannot start (the tab's identity recheck failed, marks
+    /// are read-only, the tab closed), keeps the paid summary while it covers the session.
+    pub(crate) fn auto_in_place_or_keep(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        names: (String, String),
+        text: &str,
+        (basis, sampled): (u64, Stamp),
+    ) {
+        if let Err(why) = self.continue_auto_in_place(tab, session, names, text, basis, sampled) {
+            let why = format!("it could not continue in that tab ({})", why.trim_end_matches('.'));
+            if covers(&session.file, sampled) {
+                self.auto_kept(tab, &session.id, &why, text);
+            } else {
+                self.auto_failed(tab, &session.id, &format!("{why}, and the session changed since the summary."));
+            }
+        }
+    }
+
+    /// The left-transcript cursors the worker would settle now, for tests.
+    #[cfg(test)]
+    pub(crate) fn settling_tabs(&self) -> usize {
+        self.tabs.list.iter().filter(|t| t.auto.managed && t.auto.settling()).count()
+    }
+
+    /// Why a finished summary of an unchanged session cannot go on in its tab, if it cannot.
+    fn auto_blocked(&self, tab: u64, session: &str) -> Option<&'static str> {
+        let Some(t) = self.tabs.get(tab) else { return Some("the tab was closed") };
+        if !runs(t) {
+            Some("the tab's program ended")
+        } else if t.pane.as_ref().is_some_and(|p| p.chat.identity_unverified) {
+            Some("the tab's session could not be verified")
+        } else if t.resume_id.as_deref() != Some(session) {
+            Some("the tab went on to another session")
+        } else if t.in_place.is_some() {
+            Some("another handover is continuing in that tab")
+        } else {
+            None
+        }
+    }
+
+    /// A paid summary that still covers its session but cannot go on: saved, named, and the tab
+    /// asks next time.
+    fn auto_kept(&mut self, tab: u64, session: &str, why: &str, text: &str) {
+        self.auto_ask_again(tab, session);
+        let saved = match &self.source {
+            Source::Real(roots) => compact::save(roots, session, text).map_err(|e| e.to_string()),
+            _ => Err("there is no handover folder".into()),
+        };
+        let text = match saved {
+            Ok(file) => crate::handover_in_place::failure_text(why, &file),
+            Err(e) => crate::handover_in_place::failure_text(
+                &format!("{why}, and the handover could not be saved: {e}"),
+                std::path::Path::new(""),
+            ),
+        };
+        self.warn("Automatic handover did not continue", text);
     }
 
     fn open_auto_handover(
@@ -426,18 +1279,19 @@ impl AppState {
         account: &str,
         text: &str,
         basis: u64,
+        sampled: Stamp,
     ) -> Result<bool, String> {
         let Source::Real(roots) = &self.source else { return Err("Demo".into()) };
         let roots = roots.clone();
         crate::compact_open::validate_prompt(text)?;
-        let saved =
-            compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
         let name = crate::compact_open::names::suggest(from);
         // In place by default: the same tab and process continue (`handover_in_place`).
         if let Some(tab) = self.in_place_target(&session.id, Some(account)) {
-            self.continue_in_place(tab, session, (from.to_owned(), name), text, (saved, basis))?;
+            self.auto_in_place_or_keep(tab, session, (from.to_owned(), name), text, (basis, sampled));
             return Ok(true);
         }
+        let saved =
+            compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
         let agent = self.config.compact.default_agent.clone().filter(|default| {
             let found = claude_switch_core::account(&self.config, account)
                 .map(|target| crate::compact_dialog::agents::discover(&roots, target, &session.cwd, || false))
@@ -506,7 +1360,16 @@ mod tests {
     }
 
     fn sample(context: u64, ended: bool) -> Sample {
-        Sample { tab: 1, session: "s".into(), stamp: 1, context, model: Some("claude-opus".into()), ended }
+        Sample {
+            tab: 1,
+            session: "s".into(),
+            stamp: Stamp(std::time::UNIX_EPOCH, 1),
+            context,
+            model: Some("claude-opus".into()),
+            ended,
+            background: Background::Unchecked,
+            attachment_epoch: 0,
+        }
     }
 
     #[test]
@@ -555,6 +1418,519 @@ mod tests {
             Some(95),
             "a tab started with compaction off still asks"
         );
+    }
+
+    #[test]
+    fn background_wait_pauses_once_at_the_deadline_without_consuming_the_handover() {
+        let mut auto = TabAuto::default();
+        let now = Instant::now();
+        let mcp = Background::Open(BackgroundWork::Mcp);
+        let shell = Background::Open(BackgroundWork::Shell);
+        assert_eq!(auto.wait_for_background("old", mcp, now), BackgroundGate::Wait);
+        assert_eq!(auto.background_status(Some("old")), Some(("Automatic handover waiting", mcp.why().unwrap())));
+        assert_eq!(auto.background_status(Some("next")), None);
+        assert_eq!(auto.done, None);
+
+        let almost = now + BACKGROUND_WAIT - Duration::from_secs(1);
+        assert_eq!(auto.wait_for_background("old", shell, almost), BackgroundGate::Wait);
+        let until = now + BACKGROUND_WAIT;
+        assert_eq!(auto.wait_for_background("old", shell, until), BackgroundGate::Paused(shell.why().unwrap()));
+        assert_eq!(auto.background_status(Some("old")), Some(("Automatic handover paused", shell.why().unwrap())));
+        assert_eq!(auto.wait_for_background("old", shell, until + POLL), BackgroundGate::Wait, "no repeat notice");
+        assert_eq!(
+            auto.wait_for_background("old", Background::Clear, until + POLL * 2),
+            BackgroundGate::Clear,
+            "a late notification still allows automatic handover"
+        );
+        assert_eq!(auto.background_status(Some("old")), None);
+        assert_eq!(auto.done, None);
+    }
+
+    #[test]
+    fn a_tab_preserves_its_prelaunch_offset_and_discards_the_previous_sessions_cursor() {
+        let mut auto = TabAuto::default();
+        auto.attach("old", || 123, None, false);
+        let cursor = auto.background_cursor.clone();
+        let old_epoch = auto.attachment_epoch;
+        let file = std::path::Path::new("C:/nowhere/old.jsonl");
+        auto.attach("old", || panic!("rechecking identity must not advance the launch boundary"), Some(file), true);
+        assert_eq!(auto.floor("old"), 123);
+        assert_eq!(auto.attachment.as_ref().unwrap().file.as_deref(), Some(file), "the file comes with the floor");
+        assert!(Arc::ptr_eq(&auto.background_cursor, &cursor));
+        auto.attach("new", || 987, None, false);
+        assert!(auto.carries_from().is_empty(), "another process: nothing carried");
+        assert_eq!((auto.floor("new"), auto.floor("old")), (987, 0));
+        assert!(!Arc::ptr_eq(&auto.background_cursor, &cursor));
+        assert_ne!(auto.attachment_epoch, old_epoch);
+    }
+
+    fn launch(tool: &str, agent: &str) -> String {
+        use serde_json::json;
+        [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":tool,"name":"Agent",
+                "input":{"run_in_background":true}}]}}),
+            json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":agent},
+                "message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":"Async agent launched"}]}}),
+        ]
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect()
+    }
+
+    fn done(agent: &str, tool: &str) -> String {
+        let text = format!(
+            "<task-notification>\n<task-id>{agent}</task-id>\n<tool-use-id>{tool}</tool-use-id>\n<status>completed</status>\n</task-notification>"
+        );
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":text}})
+        )
+    }
+
+    fn append(file: &std::path::Path, text: &str) {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn background_work_left_running_by_a_clear_holds_the_session_that_follows() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry");
+        let [a, b, c] = ["a", "b", "c"].map(|name| folder.join(format!("{name}.jsonl")));
+        std::fs::write(&a, launch("toolu_a", "agent-a")).unwrap();
+        std::fs::write(&b, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        // A was never scanned (it stayed under the threshold) before /clear.
+        auto.attach("b", || 0, None, true);
+        assert_eq!(auto.carries_from(), std::slice::from_ref(&a));
+        auto.attach("b", || 0, Some(&b), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| true), Background::Scanning), "A first");
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        assert!(auto.carries_from().is_empty(), "read once, then carried");
+
+        // Another /clear: what is still open carries again, and the reports close it there.
+        append(&b, &(launch("toolu_b", "agent-b") + &done("agent-a", "toolu_a")));
+        std::fs::write(&c, "").unwrap();
+        auto.attach("c", || 0, Some(&c), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&c, &done("agent-b", "toolu_b"));
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear));
+    }
+
+    #[test]
+    fn several_clears_stay_one_flat_list_that_the_worker_settles_and_a_lost_file_blocks_the_rest_of_the_process() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry-flat");
+        let files: Vec<_> = (0..5).map(|n| folder.join(format!("s{n}.jsonl"))).collect();
+        std::fs::write(&files[0], launch("toolu_0", "agent-0")).unwrap();
+        for file in &files[1..] {
+            std::fs::write(file, "").unwrap();
+        }
+        let mut auto = TabAuto::default();
+        auto.attach("s0", || 0, Some(&files[0]), false);
+        // Several /clears under the threshold: no scan in between, the list stays flat.
+        for (n, file) in files.iter().enumerate().skip(1).take(3) {
+            auto.attach(&format!("s{n}"), || 0, Some(file), true);
+        }
+        assert_eq!(auto.carries_from(), files[..3]);
+        // The worker reads them on its polls even before the session is due.
+        assert!(auto.settling());
+        settle_background(&auto.background_cursor, &|| false);
+        assert!(!auto.settling() && auto.carries_from().is_empty());
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &files[3], 0, &|| false), Background::Open(BackgroundWork::Agent)));
+
+        // Switch deletes the left transcript after an in-place handover: it was opened at the
+        // switch, so it is still read to its end.
+        append(&files[3], &launch("toolu_3", "agent-3"));
+        auto.attach("s4", || 0, Some(&files[4]), true);
+        std::fs::remove_file(&files[3]).unwrap();
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &files[4], 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&files[4], &(done("agent-0", "toolu_0") + &done("agent-3", "toolu_3")));
+        assert!(matches!(scan_background(&cursor, &files[4], 0, &|| false), Background::Clear));
+
+        // A left transcript gone before the switch: what it launched is unknown and may report
+        // into every later session of the process, so they all stay unverified.
+        let (gone, next, last) = (folder.join("gone.jsonl"), folder.join("next.jsonl"), folder.join("last.jsonl"));
+        std::fs::write(&next, launch("toolu_n", "agent-n")).unwrap();
+        std::fs::write(&last, "").unwrap();
+        auto.attach("gone", || 0, Some(&gone), false);
+        auto.attach("next", || 0, Some(&next), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &next, 0, &|| false), Background::Unreadable));
+        auto.attach("last", || 0, Some(&last), true);
+        let cursor = auto.background_cursor.clone();
+        append(&last, &done("agent-n", "toolu_n"));
+        assert!(matches!(scan_background(&cursor, &last, 0, &|| false), Background::Unreadable), "still unknown");
+        // Only a new process starts afresh.
+        let fresh = folder.join("fresh.jsonl");
+        std::fs::write(&fresh, "").unwrap();
+        auto.attach("fresh", || 0, Some(&fresh), false);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &fresh, 0, &|| false), Background::Clear));
+    }
+
+    #[test]
+    fn a_cursor_busy_in_the_worker_at_the_switch_is_taken_over_later_with_its_progress() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry-busy");
+        let (a, b, c) = (folder.join("a.jsonl"), folder.join("b.jsonl"), folder.join("c.jsonl"));
+        std::fs::write(&a, launch("toolu_a", "agent-a")).unwrap();
+        std::fs::write(&b, launch("toolu_b", "agent-b")).unwrap();
+        std::fs::write(&c, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        auto.attach("b", || 0, Some(&b), true);
+        let busy = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&busy, &b, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&b, &done("agent-a", "toolu_a"));
+        {
+            let _held = busy.lock().unwrap(); // A poll for B is in flight at the switch.
+            auto.attach("c", || 0, Some(&c), true);
+        }
+        assert!(auto.settling());
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&c, &done("agent-b", "toolu_b"));
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear), "B's own and A's closed");
+    }
+
+    #[test]
+    fn only_conversation_appended_after_a_summary_counts_as_a_change() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers");
+        let file = folder.join("s.jsonl");
+        let reset = || {
+            std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
+            stamp(&file).unwrap()
+        };
+        let sampled = reset();
+        assert!(covers(&file, sampled), "unchanged");
+        // What the owner's transcripts show Claude Code appending while idle.
+        for record in [
+            r#"{"type":"last-prompt","lastPrompt":"x"}"#,
+            r#"{"type":"cost-state","costUSD":1}"#,
+            r#"{"type":"system","subtype":"stop_hook_summary"}"#,
+            r#"{"type":"system","subtype":"turn_duration"}"#,
+            r#"{"type":"system","subtype":"away_summary","content":"While you were away"}"#,
+            r#"{"type":"custom-title","customTitle":"t"}"#,
+            r#"{"type":"file-history-snapshot","snapshot":{}}"#,
+            r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#,
+            r#"{"type":"queue-operation","operation":"remove"}"#,
+        ] {
+            append(&file, &format!("{record}\n"));
+            assert!(covers(&file, sampled), "{record}");
+        }
+        // Read incrementally per (file, summary): another summary of the same file has its own
+        // offset, and a change, once seen, stays one.
+        let later = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"user\",\"message\":{\"content\":\"next\"}}\n");
+        assert!(!covers(&file, sampled) && !covers(&file, later));
+        append(&file, "{\"type\":\"last-prompt\"}\n");
+        assert!(!covers(&file, sampled), "still a change");
+        let latest = stamp(&file).unwrap();
+        assert!(covers(&file, latest));
+        for record in [
+            r#"{"type":"user","message":{"content":"next"}}"#,
+            r#"{"type":"assistant","message":{"content":"more"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>"}"#,
+            r#"{"type":"system","subtype":"compact_boundary"}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"x"}}"#,
+            r#"{"type":"something-new"}"#,
+            r#"{"no":"type"}"#,
+            "not json",
+        ] {
+            let sampled = reset();
+            append(&file, &format!("{{\"type\":\"last-prompt\"}}\n{record}\n"));
+            assert!(!covers(&file, sampled), "{record}");
+        }
+        let sampled = reset();
+        append(&file, "{\"type\":\"last-prompt\"");
+        assert!(!covers(&file, sampled), "a record still being written");
+        let sampled = reset();
+        std::fs::write(&file, "").unwrap();
+        assert!(!covers(&file, sampled), "shorter");
+        std::fs::remove_file(&file).unwrap();
+        assert!(!covers(&file, sampled), "gone");
+    }
+
+    #[test]
+    fn a_record_caught_half_written_is_looked_at_again_before_it_counts_as_a_change() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers-partial");
+        let file = folder.join("s.jsonl");
+        std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
+        let sampled = stamp(&file).unwrap();
+        // Claude Code is in the middle of writing a bookkeeping record when the check lands:
+        // every caller acts on "changed" at once (a paid summary is dropped, a handover stops).
+        append(&file, "{\"type\":\"last-prompt\"");
+        let mut read = Covers::default();
+        let mut looks = 0;
+        let mut finish = || {
+            looks += 1;
+            append(&file, ",\"lastPrompt\":\"x\"}\n");
+            stamp(&file)
+        };
+        let looked = read.check(&file, sampled, stamp(&file).unwrap(), &mut finish);
+        assert_eq!(looked, Cover::Yes, "complete a moment later");
+        assert_eq!(looks, 1);
+
+        // Conversation is still a change, however it was caught.
+        append(&file, "{\"type\":\"user\"");
+        let mut finish = || {
+            append(&file, ",\"message\":{\"content\":\"next\"}}\n");
+            stamp(&file)
+        };
+        assert_eq!(read.check(&file, sampled, stamp(&file).unwrap(), &mut finish), Cover::Changed);
+
+        // A file left ending mid-record (a crash) is waited for once, not at every check.
+        std::fs::write(&file, "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n").unwrap();
+        let sampled = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"last-prompt\"");
+        let now = stamp(&file).unwrap();
+        let mut read = Covers::default();
+        let mut looks = 0;
+        let mut same = || {
+            looks += 1;
+            stamp(&file)
+        };
+        assert_eq!(read.check(&file, sampled, now, &mut same), Cover::Unsettled, "a change for now only");
+        assert_eq!(read.check(&file, sampled, now, &mut same), Cover::Unsettled);
+        assert_eq!(looks, PARTIAL_TRIES, "the second check does not wait again");
+        // Read again once the record is complete.
+        append(&file, "}\n");
+        assert_eq!(read.check(&file, sampled, stamp(&file).unwrap(), &mut || unreachable!()), Cover::Yes);
+    }
+
+    #[test]
+    fn a_left_transcript_ending_in_a_record_still_being_written_is_read_again_not_lost() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry-partial");
+        let [a, b] = ["a", "b"].map(|name| folder.join(format!("{name}.jsonl")));
+        let half = "{\"type\":\"system\",\"subtype\":\"turn_dura";
+        std::fs::write(&a, launch("toolu_a", "agent-a") + half).unwrap();
+        std::fs::write(&b, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        auto.attach("b", || 0, Some(&b), true);
+        let cursor = auto.background_cursor.clone();
+        // Claude Code is still writing A's last record: still checking, not lost.
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        append(&a, "tion\"}\n");
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&b, &done("agent-a", "toolu_a"));
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Clear), "verified, not lost");
+        // A later session of the process is not marked unverified either.
+        let c = folder.join("c.jsonl");
+        std::fs::write(&c, "").unwrap();
+        auto.attach("c", || 0, Some(&c), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear));
+
+        // A record that never completes within the grace: then the file counts as lost.
+        std::fs::write(&a, launch("toolu_a", "agent-a") + half).unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        auto.attach("b", || 0, Some(&b), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        let expire = || {
+            for left in &mut cursor.lock().unwrap().lefts {
+                if let Left::Transcript { partial: Some((_, since)), .. } = left {
+                    *since = Instant::now().checked_sub(PARTIAL_GRACE).unwrap();
+                }
+            }
+        };
+        // Read further since the last poll (the record grew, or another began): the grace starts
+        // again, so two half-written states 20 seconds apart are not a lost file.
+        expire();
+        append(&a, "tion\"}\n{\"type\":\"last-pro");
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        // No progress for the whole grace: lost.
+        expire();
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Unreadable));
+        assert!(auto.carries_from().is_empty() && cursor.lock().unwrap().uncertain);
+    }
+
+    #[test]
+    fn a_stored_change_is_kept_while_its_summary_is_in_use_and_forgotten_once_it_ends() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers-kept");
+        let file = folder.join("s.jsonl");
+        let base = "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n";
+        let bookkeeping = "{\"type\":\"last-prompt\"}\n";
+        std::fs::write(&file, base).unwrap();
+        let sampled = stamp(&file).unwrap();
+        append(&file, bookkeeping);
+        assert!(covers(&file, sampled));
+        std::fs::write(&file, "").unwrap();
+        assert!(!covers(&file, sampled), "shrank: stored");
+        // Many more summaries than are kept are checked meanwhile; this one is checked every tick
+        // too, as a summary in use is.
+        for n in 0..(COVERS_KEPT + 10) {
+            let other = folder.join(format!("o{n}.jsonl"));
+            std::fs::write(&other, base).unwrap();
+            let at = stamp(&other).unwrap();
+            append(&other, bookkeeping);
+            assert!(covers(&other, at));
+            assert!(!covers(&file, sampled));
+        }
+        // Grown back to what was read, ending in bookkeeping: still the change it was.
+        std::fs::write(&file, format!("{base}{bookkeeping}")).unwrap();
+        assert!(!covers(&file, sampled), "not forgotten while in use");
+        forget_covers_except(&[(file.clone(), sampled)]);
+        assert!(!covers(&file, sampled), "kept while its summary is in use");
+        // Its summary ended: forgotten (a summary not in use is never checked again).
+        forget_covers_except(&[]);
+        assert!(covers(&file, sampled), "read afresh from the summary's offset");
+    }
+
+    #[test]
+    fn a_rewrite_of_the_same_size_or_a_shrink_is_a_change_for_good() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers-rewrite");
+        let file = folder.join("s.jsonl");
+        let touch = |at: std::time::SystemTime| {
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        };
+        let base = "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n";
+        let later = |stamp: Stamp| stamp.0 + Duration::from_secs(5);
+
+        // The same size with a new modification time, nothing read for it yet: rewritten.
+        std::fs::write(&file, base).unwrap();
+        let sampled = stamp(&file).unwrap();
+        std::fs::write(&file, base.replace("done", "gone")).unwrap();
+        touch(later(sampled));
+        assert_eq!(stamp(&file).unwrap().1, sampled.1);
+        assert!(!covers(&file, sampled), "rewritten in place");
+        std::fs::write(&file, base).unwrap();
+        touch(sampled.0);
+        assert!(!covers(&file, sampled), "still a change, though it looks as sampled again");
+
+        // The same, after bookkeeping was read: rewritten since that read.
+        std::fs::write(&file, base).unwrap();
+        touch(sampled.0 - Duration::from_secs(60));
+        let sampled = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"last-prompt\"}\n");
+        assert!(covers(&file, sampled));
+        let read = stamp(&file).unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("done", "gone")).unwrap();
+        touch(later(read));
+        assert!(!covers(&file, sampled), "the same size as read, written again");
+
+        // A shrink is stored: growing back past the old offset with bookkeeping does not cover.
+        std::fs::write(&file, base).unwrap();
+        touch(sampled.0 - Duration::from_secs(120));
+        let sampled = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"last-prompt\"}\n");
+        assert!(covers(&file, sampled));
+        let through = stamp(&file).unwrap().1 as usize;
+        std::fs::write(&file, "").unwrap();
+        assert!(!covers(&file, sampled), "shorter");
+        // A new conversation exactly as long as what was read, then a bookkeeping record.
+        let empty = "{\"type\":\"user\",\"message\":{\"content\":\"\"}}\n".len();
+        let user = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n", "x".repeat(through - empty));
+        assert_eq!(user.len(), through);
+        std::fs::write(&file, format!("{user}{{\"type\":\"last-prompt\"}}\n")).unwrap();
+        assert!(!covers(&file, sampled), "grown again after a shrink");
+    }
+
+    #[test]
+    fn left_transcripts_settle_in_any_mode_stay_few_and_a_lost_one_leaves_the_rest_unverified() {
+        use crate::{tabs::NewTab, term::Term};
+        let folder = crate::testing::Scratch::created("cs-auto-carry-cap");
+        let files: Vec<_> = (0..8).map(|n| folder.join(format!("s{n}.jsonl"))).collect();
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        // A managed tab in Ask first (no automatic handover): its left transcripts are still settled.
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.config.compact.auto = AutoHandover::Ask;
+        let new = NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
+        auto.managed = true;
+        auto.attach("s0", || 0, Some(&files[0]), false);
+        auto.attach("s1", || 0, Some(&files[1]), true);
+        assert_eq!(st.settling_tabs(), 1, "whatever the mode, watched or not");
+        let cursor = st.tabs.get(tab).unwrap().auto.background_cursor.clone();
+        settle_background(&cursor, &|| false);
+        assert_eq!(st.settling_tabs(), 0, "read once; its file closed");
+
+        // Switches faster than the worker: at most MAX_LEFTS pending, and the attachment that
+        // lost the oldest cannot be verified.
+        let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
+        for (n, file) in files.iter().enumerate().skip(2) {
+            auto.attach(&format!("s{n}"), || 0, Some(file), true);
+        }
+        assert_eq!(auto.carries_from().len(), MAX_LEFTS);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &files[7], 0, &|| false), Background::Unreadable));
+
+        // A lost entry anywhere in the list, not only the last: this attachment is unverified.
+        let (gone, kept, now) = (folder.join("gone.jsonl"), folder.join("kept.jsonl"), folder.join("now.jsonl"));
+        std::fs::write(&kept, "").unwrap();
+        std::fs::write(&now, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("gone", || 0, Some(&gone), false);
+        auto.attach("kept", || 0, Some(&kept), true);
+        auto.attach("now", || 0, Some(&now), true);
+        assert_eq!(auto.carries_from(), [gone.clone(), kept.clone()].as_slice());
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Unreadable));
+        // And after the next switch too, once the list is read.
+        let later = folder.join("later.jsonl");
+        std::fs::write(&later, "").unwrap();
+        auto.attach("later", || 0, Some(&later), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &later, 0, &|| false), Background::Unreadable));
+        // The lost one last.
+        let mut auto = TabAuto::default();
+        auto.attach("kept", || 0, Some(&kept), false);
+        auto.attach("gone", || 0, Some(&gone), true);
+        auto.attach("now", || 0, Some(&now), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Unreadable));
+    }
+
+    #[test]
+    fn dropped_summaries_retry_a_bounded_number_of_times_then_ask() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        for retry in 1..=AUTO_RETRIES {
+            st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
+            assert!(st.auto_retry_changed(tab, "s"), "retry {retry}");
+            let auto = &st.tabs.get(tab).unwrap().auto;
+            assert!(auto.done.is_none() && !auto.ask);
+        }
+        st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
+        assert!(!st.auto_retry_changed(tab, "s"));
+        assert!(st.tabs.get(tab).unwrap().auto.ask, "asks with the dialog from now on");
+        assert!(st.info.as_ref().is_some_and(|i| i.message().contains("kept changing")));
+        // Another session starts counting afresh.
+        st.tabs.get_mut(tab).unwrap().auto = TabAuto { done: Some("t".into()), ..TabAuto::default() };
+        assert!(st.auto_retry_changed(tab, "t"));
+    }
+
+    #[test]
+    fn a_manual_handover_blocks_an_automatic_one_without_consuming_its_trigger() {
+        use crate::{dialogs::Dialog, tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
+        auto.stamp = Some(Stamp(std::time::UNIX_EPOCH, 1));
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.model = "fake/model".into();
+        st.config.compact.consents.insert("fake".into());
+        st.ask_tab_compact(tab, Some("main"));
+        assert!(matches!(st.dialog, Some(Dialog::Compact(_))));
+        st.auto_handover_due(tab, &session, 96);
+        assert!(st.tabs.get(tab).unwrap().auto.stamp.is_none(), "recheck unchanged transcripts too");
+        assert!(st.tabs.get(tab).unwrap().auto.done.is_none());
+        assert!(st.compact.auto.making.is_none(), "never started a worker");
     }
 
     #[test]

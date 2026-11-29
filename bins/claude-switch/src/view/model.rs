@@ -22,9 +22,12 @@ use super::{
     documents::{self, Document},
     outputs::{self, Output},
 };
-use claude_switch_core::transcript::{BackgroundShell, McpTask, ShellStatus};
+use claude_switch_core::transcript::{BackgroundShell, Launched, McpTask, ShellStatus};
 
 const CHUNK: usize = 256 * 1024;
+/// Large API request records can otherwise push an in-place handover's first prompt out of
+/// the initial tail before the Read tool call arrives.
+const HANDOVER_CHUNK: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub enum Source {
@@ -206,6 +209,7 @@ struct Update {
     outputs: Vec<(ItemId, Vec<Output>)>,
     shells: Option<Vec<BackgroundShell>>,
     mcp_tasks: Option<Vec<McpTask>>,
+    launched: Option<Vec<Launched>>,
     /// The writes of turns a rewind replaced, with their files, whenever the items are shown afresh.
     replaced: Option<Vec<(ItemId, Item, Files)>>,
 }
@@ -243,6 +247,8 @@ pub struct Model {
     pub(super) output_list: Vec<Output>,
     pub(super) shells: Vec<BackgroundShell>,
     pub(super) mcp_tasks: Vec<McpTask>,
+    /// The agents and workflows moved to the background, as the transcript records them.
+    pub(super) launched: Vec<Launched>,
     shell_logs: ShellLogs,
     pub(super) shell_tails: BTreeMap<ItemId, Option<Vec<String>>>,
     tail_requested: BTreeSet<ItemId>,
@@ -260,12 +266,18 @@ pub struct Model {
 
 impl Model {
     pub fn new(source: Source, cwd: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        Self::after(source, cwd, 0, wake)
+        Self::after(source, cwd, 0, false, wake)
     }
 
     /// A reader whose generations continue after `generation`, so state keyed to an earlier
     /// reader's generation (selection, shells, recall) cannot match this one.
-    pub fn after(source: Source, cwd: PathBuf, generation: u64, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn after(
+        source: Source,
+        cwd: PathBuf,
+        generation: u64,
+        handover: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let temp = if matches!(source, Source::Demo(_)) { cwd.clone() } else { std::env::temp_dir() };
         let shell_logs = ShellLogs::new(&temp, &cwd);
         let worker_logs = shell_logs.clone();
@@ -277,6 +289,7 @@ impl Model {
             let mut worker = Worker {
                 source,
                 cwd,
+                initial_bytes: if handover { HANDOVER_CHUNK } else { CHUNK },
                 root: None,
                 child: None,
                 session: None,
@@ -285,6 +298,7 @@ impl Model {
                 refs: Default::default(),
                 shells: Default::default(),
                 mcp_tasks: Default::default(),
+                launched: Default::default(),
                 shell_logs: worker_logs,
             };
             let mut error = None;
@@ -333,6 +347,7 @@ impl Model {
             output_list: Vec::new(),
             shells: Vec::new(),
             mcp_tasks: Vec::new(),
+            launched: Vec::new(),
             shell_logs,
             shell_tails: Default::default(),
             tail_requested: Default::default(),
@@ -381,6 +396,9 @@ impl Model {
                     }
                     if let Some(tasks) = u.mcp_tasks {
                         self.mcp_tasks = tasks;
+                    }
+                    if let Some(launched) = u.launched {
+                        self.launched = launched;
                     }
                     if let Some(replaced) = u.replaced {
                         self.replaced = replaced;
@@ -475,6 +493,13 @@ impl Model {
         self.session.as_deref()
     }
 
+    /// Tests: the reader named its session, so the window's tick takes the transcript's word
+    /// (`Chat::observe`) as for a live tab.
+    #[cfg(test)]
+    pub(in crate::view) fn name_session(&mut self, id: &str) {
+        self.session = Some(id.to_owned());
+    }
+
     /// Where a branch at the message `item` cuts the transcript ([`branch_cut`]); `None` in a
     /// subagent's transcript, whose items are not the session's.
     pub fn branch_cut(&self, item: ItemId) -> Option<claude_switch_core::branch::Cut> {
@@ -559,6 +584,7 @@ impl Model {
 struct Worker {
     source: Source,
     cwd: PathBuf,
+    initial_bytes: usize,
     root: Option<Reader>,
     child: Option<(String, Reader)>,
     session: Option<String>,
@@ -567,6 +593,7 @@ struct Worker {
     refs: file_refs::FileRefs,
     shells: Vec<BackgroundShell>,
     mcp_tasks: Vec<McpTask>,
+    launched: Vec<Launched>,
     shell_logs: ShellLogs,
 }
 
@@ -579,7 +606,7 @@ fn refs(item: &Item) -> &[Picture] {
 
 fn named_paths(item: &Item) -> Vec<String> {
     match &item.kind {
-        ItemKind::Assistant { markdown } => super::preview::markdown_names(markdown),
+        ItemKind::Assistant { markdown, .. } => super::preview::markdown_names(markdown),
         ItemKind::Prompt { text, .. } | ItemKind::Notice { text, .. } => {
             links::detect(text).into_iter().map(|(_, name)| name).collect()
         }
@@ -608,7 +635,8 @@ impl Worker {
                     path
                 }
             };
-            self.root = Some(Reader::open(&path, CHUNK)?);
+            self.root = Some(Reader::open_with_initial(&path, self.initial_bytes, CHUNK)?);
+            self.initial_bytes = CHUNK;
             self.session = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
             reset = true;
             lists.reset = true;
@@ -745,6 +773,11 @@ impl Worker {
                 self.mcp_tasks.clone_from(&tasks);
                 u.mcp_tasks = Some(tasks);
             }
+            let launched = reader.launched();
+            if rebuild || self.launched != launched {
+                self.launched.clone_from(&launched);
+                u.launched = Some(launched);
+            }
         }
         Ok((rebuild
             || earlier_request
@@ -753,6 +786,7 @@ impl Worker {
             || !u.files.is_empty()
             || u.shells.is_some()
             || u.mcp_tasks.is_some()
+            || u.launched.is_some()
             || u.tasks.is_some()
             || u.agents.is_some())
         .then(|| Event::Update(Box::new(u))))
@@ -831,7 +865,7 @@ mod tests {
             tool(None),
             tool(Some("scout".into())),
             tool(None),
-            ItemKind::Assistant { markdown: "Done".into() },
+            ItemKind::Assistant { thought: false, markdown: "Done".into() },
             tool(None),
         ]
         .into_iter()
@@ -953,7 +987,7 @@ mod tests {
                 .values()
                 .filter_map(|item| match &item.kind {
                     ItemKind::Prompt { text, .. } => Some(format!("> {text}")),
-                    ItemKind::Assistant { markdown } => Some(markdown.clone()),
+                    ItemKind::Assistant { markdown, .. } => Some(markdown.clone()),
                     _ => None,
                 })
                 .collect()

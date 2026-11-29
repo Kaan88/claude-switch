@@ -2,6 +2,213 @@
 
 ## Unreleased
 
+## 0.1.9 (2026-11-29)
+
+- **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session
+  from the tab's menu or the message box's right-click menu. After each turn of the main session
+  Chat sends a short reminder to continue toward it, and the tab and Chat show "Goal · 2 of 5".
+  - The reminder asks Claude to end its reply, when one applies, with a status line on its own as
+    the very last line: `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or `GOAL STATUS:
+    WAITING - <what for>`. Only that last line is read, so instructions repeated back, recaps,
+    lists and negations elsewhere in the reply never count, and MET counts only with nothing
+    after it. It counts only from a turn a reminder for the goal's current wording started (or a
+    handover's own first turn, when the handover named the goal in that wording), never from a
+    turn you, a task notification or another session started, nor from a thought, and not when a
+    tool call or anything else followed it. It is taken once the screen has rested for two
+    seconds and nothing of the turn (a blocking Stop hook's feedback) followed it; if the screen
+    never settles, the goal pauses after a minute and says why.
+  - The goal stops after five reminders in a row (Settings › Chat) or fifteen in all across
+    handovers, and when you send a message or press Stop. WAITING holds reminders until a turn
+    starts on its own and counts toward the total, not the streak. A Stop hook that stopped
+    Claude pauses the goal with the hook's reason, shown as its own line in Chat.
+  - All background work holds the reminders: MCP tasks, workflows, background agents (also those
+    the terminal's list does not show) and shells, including a command Claude Code moved to the
+    background itself and PowerShell ones (also listed in the Details panel). Work started
+    since Claude Code attached to the session counts; older work, such as a task from before a
+    `/resume` that never reported, does not. A task that has held the goal for ten minutes
+    pauses it, each on its own clock; Resume skips the tasks it timed out on. A still-running
+    subagent also pauses it after ten minutes, and a running background shell holds a reminder
+    for up to ten minutes, then the reminder goes when the send gate allows it.
+  - A turn Claude Code starts by itself (a wake-up it scheduled, a continuation after a usage
+    limit) is never read as the reminder's answer: it wakes a waiting goal, and its end lets the
+    next reminder go. A reminder Claude Code took as a queued message into another turn is sent
+    once more instead of pausing the goal.
+  - The goal never interrupts a question, permission card, draft or handover, follows the session
+    through Switch's handover, and comes back paused after a restart.
+- Chat sends at an idle prompt whose last tool call was cut off, as in a tab restored after the
+  app closed while a command was running; it no longer stops with "Claude Code may be waiting
+  for your answer in the terminal". A command, a message of several lines or one with a picture
+  goes there too, also when the screen is caught half drawn between the paste and Enter. A
+  permission prompt, a question, a menu or the "Recently blocked" list still stops Chat, as does
+  any screen that does not show Claude Code's input box. In the first moment after Chat first
+  sees such a call, a message or command waits instead of going at once.
+- Sessions search no longer matches letters scattered through a long prompt or title, so a word
+  that no session is about finds nothing. Prompts, titles and paths match whole words or word
+  starts; names, folders, branches and topics also match runs of letters. Every word must match,
+  and `"a phrase"` matches as written. Results rank the exact name or title first, then words in
+  the name or title, then the folder, then the prompt, newest first among equals. The quick
+  switcher uses the same search.
+  - Words that start with punctuation or are an emoji (`.env`, `#42`, `--resume`) match as
+    written; `~/.claude` or `./src` finds the path; `c++` no longer finds every word starting with
+    "c"; "server" finds "HTTPServer", while "fs" does not find "PDFs"; "istanbul" finds
+    "İstanbul". Quotes and brackets around a word and a full stop or comma after it are ignored.
+  - Filters `title:`, `name:`, `folder:` (or `in:`), `prompt:` and `branch:` combine with plain
+    words, also with a space after the colon (`title: turkish`); the search box's tooltip lists
+    them. A filter with nothing typed after it yet shows the list as an empty search does.
+  - A row of chips (All, Title, Name, Folder, Prompt, Branch) limits the words to one field.
+    Typing a prefix lights its chip and picking a chip rewrites the prefixes, mixed ones too.
+    Alt+Left and Alt+Right switch chips from the search box; All clears every prefix.
+  - When the search finds nothing, **Search in conversations** (or Enter) looks for the same text
+    in prompts and replies. **In conversations** (Ctrl+Shift+F) takes `title:`, `name:`,
+    `folder:` (or `in:`) and `branch:` to choose which sessions to search, and has the same
+    chips without Prompt. `in:cornell caustica` looks for "caustica" only in sessions in a
+    "cornell" folder; `name: code-review` alone looks for "code-review". When you switch from the
+    list, a folder filter carries over; other chips and filters turn back into plain words.
+- The `/rename` after an in-place handover is never left on the input.
+  - It waits for the handover's own first turn to close (a completed turn, Esc, or an API error
+    such as a usage limit), or else 30 seconds of an idle input. The `/clear` record at the head
+    of the new session is not that first message.
+  - Switch enters a late exact echo, or takes back only its own line and retries, even with
+    background agents visible. A name too long for one input row is read as Claude Code wraps
+    it, and what is left of it after a take-back that clears one row is taken back too. A
+    rename left on the input is said in Chat with what to do, until the input no longer shows it,
+    also when a key in the terminal ends the take-back. A name that could not be read back
+    (combining marks, emoji variants, skin tones or flags; across rows, repeated or unusual spaces
+    or a part without spaces wider than a row) is not typed.
+- Chat holds **Recently blocked** at any width: even with the CLI input box and agent list below
+  it (or a notification between), with its top scrolled off, or on a narrow terminal where
+  Claude Code wraps its footer mid-hint, also while a call cannot be marked there. An answer that
+  quotes the dialog's footer under an earlier prompt or in Claude's reply no longer blocks Chat,
+  and a footer-like line Chat cannot place holds sends with a notice of its own.
+  - It is also held in the states Claude Code draws differently: with the keys on its tab row, for
+    the moment after one Ctrl+C, on another tab of the dialog while marks wait there for Esc, with
+    more calls than fit, with a long command, and with a footer in words Chat does not know.
+  - Stop and Chat's Escape shortcut cannot apply approval marks, and refuse with a reason while a
+    footer offering to apply them (or the line "Esc will approve …") is on screen, even wrapped or
+    quoted; use the explicitly labelled button. Question and permission cards press no key while
+    such a footer is where the list's would be. The goal proposal's card keeps its choices, and
+    blocked calls are never offered as plain choices.
+- **Handovers** are safer.
+  - They retry unreadable parts and merges once, allow honest `unknown` fields along the way, and
+    stop before saving or continuing if the final summary is empty. A summary with only one
+    usable field says so, and one whose fields only say there is nothing ("None", "Nothing
+    yet.", "No open items.", "(none)", a dash) counts as empty and is not handed over; a field
+    the model answers as a list is kept. A summary followed by a quoted partial object keeps the
+    fuller answer, and stray control characters no longer fail a finished summary.
+  - An in-place handover no longer runs out of time while Switch cannot act: a minimized window
+    or an open dialog, or (after `/clear`) the tab being behind another, no longer counts against
+    its deadlines, nor does it for the automatic Yes for the handover's Read. Text Switch typed
+    is no longer given up on after five seconds in those cases either.
+  - A handover waiting after `/clear` for its tab to be shown says so (a bar, a mark on the tab,
+    a tray notice). Handovers in several tabs go one at a time. Closing a tab or the window says
+    what becomes of a handover still continuing there. No handover is lost after `/clear`: Switch
+    waits for a record still being written, and a session check that cannot be read once is
+    tried again a second later.
+  - A handover counts as sent only when Switch has entered that very message; cancelling the
+    queued handover and emptying the box no longer marks the old session handed over (or deletes
+    it). If the handover's Enter could not be written, Press Enter finishes that handover and it
+    is never pasted a second time; a cancelled send stops at once and says so. A handover with
+    Windows line breaks is sent after `/clear`, and a notice left in the message box no longer
+    holds the next handover until its deadline.
+  - A handover's `/clear` still in flight when the handover stops, or when you have typed or left
+    something in the box, is taken back, never entered; one not taken after its Enter stops the
+    handover at once, and the handover goes only into the session `/clear` started. A `/clear`
+    you type is never held by it. One whose Enter could not be written is taken back off the
+    input (or you are told it is still there, or that it may have run), and typing in the
+    terminal while it waits stops the handover with that reason.
+  - Long in-place handovers can give the one-time Yes on Claude Code's two-choice Read prompt for
+    the exact saved Windows path, even when the path is very long or Claude Code records `/clear`
+    before the first message.
+  - A handover that continues in the same tab links the new session to the old one, and queues
+    its `/rename`, as soon as the tab follows Claude Code to the new session; a pending
+    `/rename` is saved with the tab and sent again after reopening. A handover that stops leaves
+    the links as they were. It stays marked as not opened until its first message is taken, so a
+    crash in between offers it again at the next start, and one that another Switch window still
+    has is not offered a second time. A written handover is saved as soon as it arrives and
+    shows under the session's **Handovers…** at once; ✕ deletes that copy, and after a crash it
+    waits in the Sessions column with **Review** and ✕. Nothing is opened or sent by itself.
+- **Automatic handover** waits for background agents, shells, MCP tasks, workflows and other
+  asynchronously launched tasks, also work launched before a `/clear` (or `/resume`) in the same
+  tab that still reports into the new session. The tab says why it is waiting, and Switch offers a
+  manual handover after two minutes without dropping the automatic one when the work finishes. It
+  tracks resumed agents, automatic shell moves and confirmed task stops, and checks only new
+  records since the current terminal attachment. Earlier transcripts are read once and their files
+  closed; work from one that cannot be read keeps later sessions of that process unverified.
+  - Retrying because the session changed before `/clear` leaves no unused saved revisions; such
+    retries stop after two for a session, then Switch asks. A tab whose identity is being
+    rechecked waits instead of retrying.
+  - One that cannot go on keeps its summary as a saved handover (and names it) while the session
+    is unchanged. Bookkeeping Claude Code writes while idle no longer counts as a change, but a
+    transcript seen shorter or rewritten at the same size does.
+- A **pinned original** can be deleted by the handover dialog's delete box, and the pin moves to
+  the new session once the handover has succeeded (the old one is unpinned, deleted or not). A
+  failed or stopped handover changes no pin and deletes nothing. Into OpenCode a pinned original
+  is kept. A pin set or removed in another window just before counts, a new session you pinned
+  yourself keeps its pin, and a new tab that fails to start leaves no trace of the session in
+  `marks.json`.
+- **Crash safety.** Switch keeps the saved terminal tabs and the window's place and size up to
+  date while it runs, not only when it closes. After a frozen PC or a crash it reopens the tabs
+  you had open, not those of the run before. A save happens shortly after something changes and
+  writes only when something did; the writing happens beside the window, so a slow disk does not
+  make it stutter. A second window never replaces the first window's tabs and does not write
+  `window.ini` while it runs; if another window replaced the saved tabs, an info bar says this
+  one no longer saves its own, with a button to save them anyway. A failed save is tried again
+  less and less often and reported again after it once worked.
+  - Chat's message box keeps what you typed, and the files attached to it, with the saved tabs.
+    A reopened tab gets its draft back in the box, never sent by itself, and a message that was
+    waiting to be sent comes back as a draft. Files that are gone are left out and a very long
+    draft is shortened or left out. A new conversation whose first message you were still
+    writing comes back as a new session in the same folder with the draft in the box.
+  - Tabs whose program has just ended (when Windows shuts down, OpenCode tabs, tabs just after
+    `/clear`) stay saved. After `/clear` or `/fork` a tab stays saved as its last conversation
+    until the new one exists. A second window keeps its tabs in a file of its own, so they are
+    not lost when the PC freezes or Switch crashes; the next start offers them together with the
+    first window's. Closing a second window normally still does not keep its tabs. A second
+    window whose first window crashed takes its place within about 10 seconds; one closed within
+    seconds of that crash keeps the first window's tabs beside its own.
+  - An offer to reopen tabs that you did not answer is kept, with the tabs of a first window
+    that crashed while a second one took its place, until you reopen or dismiss them. It does not
+    grow when you keep ignoring it: a tab is offered once however often it was saved, a session
+    that no longer exists leaves the offer, and a tab passed over in three runs is not offered
+    again. The tabs open when Switch last ended are always all offered.
+  - If the saved tabs cannot be read at the start (another program holds the file), Switch tries
+    again by itself, never writes over them, and shows a lasting bar with **Try again**. A close
+    that failed to save no longer stops the saving for the rest of the run. The window's size is
+    saved after a resize alone, a save is flushed to disk so a power cut right after it does not
+    bring the older file back, and temporary files a crash left in Switch's own folder (older than
+    ten minutes) are removed. A branch made on a drive without hard links can no longer leave a
+    half-written transcript behind.
+  - Folded folders in the Sessions list and the Chat drawer's height are remembered between runs.
+- Further accounts no longer ask before every memory write. Claude Code asked because their
+  `projects` folder is a link to the first account's. Switch now tells Claude Code, when it starts
+  a session for such an account, that the memory is in the first account's folder, so Claude Code
+  writes without asking. Sessions already open ask until they are started again.
+  - This uses a Claude Code variable that is not documented (`CLAUDE_CODE_REMOTE_MEMORY_DIR`). The
+    CLI compatibility run now checks that a memory write still goes through without a prompt.
+  - Subagents that keep memory for the user share the first account's `agent-memory` folder too.
+  - An account with a `projects` folder of its own, and the first account, are started as before.
+    Switch adds nothing to `permissions.additionalDirectories`; one you added by hand is no longer
+    needed, and Switch leaves it.
+- Settings shared between accounts are safer.
+  - A missing or empty `settings.json` in a sharing account, the master's included, is filled with
+    the shared settings; it can no longer replace every account's settings with almost nothing.
+    A file from an account that had none at the last sync, such as one Claude Code just made, no
+    longer replaces the shared settings.
+  - Saving on the Claude Code page, and on its Advanced page, first brings in another account's
+    unsynced change instead of overwriting it, and says so. It waits while another account's
+    settings cannot be read; a read-only file in some other account no longer stops the save, and
+    the accounts it did not reach are named.
+  - An account whose settings could not be written, such as a read-only file, gets them at the
+    next sync; before, its old settings came back to every account and undid the change. If you
+    change a setting there meanwhile, both changes are kept, and where both changed the same
+    setting that account's newer value stays.
+  - A `settings.json` or `.claude.json` that starts with a byte-order mark is shared, and keeps
+    its mark.
+- Chat shows a permission request taller than the terminal, such as creating a memory file, as a
+  card; before, it said "Answer the permission question in the terminal." While the terminal is
+  hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude
+  Code's "This will modify … via a symlink" warning is highlighted in the card.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible

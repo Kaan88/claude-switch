@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use claude_switch_core::transcript::ItemKind;
 
+use super::Chat;
+use crate::auto_handover::Cover;
 use crate::handover_in_place::Stage;
 use crate::state::AppState;
 use crate::tabs::Tab;
@@ -17,6 +19,25 @@ const STALE: &str = "a message was sent in this session after the handover was m
 /// The gate refuses every send while Claude Code draws its full-screen view; waiting cannot help.
 const FULLSCREEN: &str = "Claude Code draws its full-screen view in this tab, where Chat cannot send \
     (type /tui default there, or set Where it continues to A new tab)";
+
+/// A saved automatic handover whose session changed before `/clear` ran: clearing would lose it.
+const SAVED_CHANGED: &str = "the old session changed after the handover was saved";
+
+/// The tab's session could not be verified until the deadline: `/clear` was never sent.
+const UNVERIFIED: &str = "the tab's session could not be verified before /clear";
+
+/// The message box held the user's draft, or a send of theirs, until the deadline.
+const BOX_BUSY: &str = "the message box held a draft or a send in progress, so /clear was not sent";
+
+/// The gate no longer holds the handover's first message and never entered it.
+const SEND_CANCELLED: &str = "the handover's send was cancelled before Switch entered it";
+
+/// How long a job is held after its `/clear` before it says so.
+const HELD_NOTE: Duration = Duration::from_secs(5);
+
+/// The tab was behind another, or showed its terminal, until the deadline: Chat types only in
+/// the tab in front, so `/clear` was never sent.
+const NOT_IN_FRONT: &str = "the tab was not in front in the Chat view, so /clear was not sent";
 
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
@@ -31,41 +52,108 @@ pub(super) struct FirstRead {
     prompt: String,
     epoch: u64,
     due: Instant,
+    /// Since when the window has taken no writes: that time is added to `due`.
+    held: Option<Instant>,
+    blocker: &'static str,
+}
+
+/// The message the gate is about to enter (the box's text) is the tab's in-place handover's own
+/// first message, sent by its step.
+pub(super) fn own_first_message(tab: &Tab) -> bool {
+    let text = tab.pane.as_ref().map(|pane| pane.chat.editor.text.as_str());
+    tab.in_place.as_ref().zip(text).is_some_and(|(job, text)| job.is_prompt(text))
 }
 
 impl FirstRead {
-    pub(super) fn submitted(tab: &Tab, text: &str) -> Option<Self> {
+    /// For the handover's own first message (`own_first_message`), as its Enter goes.
+    pub(super) fn submitted(tab: &Tab) -> Option<Self> {
         let h = tab.in_place.as_ref()?;
-        let pane = tab.pane.as_ref()?;
-        if !h.file_prompt
-            || !matches!(h.stage, Stage::Prompt | Stage::Sending)
-            || text != h.prompt
-            || pane.chat.first_sent
-            || pane.model.chat.prompt.is_some()
-        {
+        if !h.file_prompt || h.stage != Stage::Sending {
             return None;
         }
+        let pane = tab.pane.as_ref()?;
+        if pane.chat.first_sent
+            || pane.model.has_earlier
+            || pane.model.agent.is_some()
+            || pane.model.chat.prompt.is_some_and(|at| Some(at) != pane.model.chat.local_clear)
+            || real_prompts(&pane.model).next().is_some()
+        {
+            read_gave_up(&h.saved, "the handover would not be the first message");
+            return None;
+        }
+        let Some(session) = followed(pane, tab.resume_id.as_deref(), &h.from_session) else {
+            read_gave_up(&h.saved, "the tab had not followed /clear to the new session");
+            return None;
+        };
+        let Ok(saved) = std::path::absolute(&h.saved) else {
+            read_gave_up(&h.saved, "the file path could not be resolved");
+            return None;
+        };
         Some(Self {
-            session: followed(pane, tab.resume_id.as_deref(), &h.from_session)?,
-            saved: std::path::absolute(&h.saved).ok()?,
-            prompt: text.to_owned(),
+            session,
+            saved,
+            prompt: h.prompt.clone(),
             epoch: pane.chat.output_epoch,
             due: Instant::now() + READ_WAIT,
+            held: None,
+            blocker: "the submitted first message was not yet recorded",
         })
     }
 
     fn is_first_prompt(&self, model: &crate::view::model::Model) -> bool {
-        let mut prompts = model.items.values().filter_map(|item| match &item.kind {
-            ItemKind::Prompt { text, synthetic: false, queued: false, .. } => Some(text),
+        let mut prompts = real_prompts(model);
+        !model.has_earlier
+            && model.agent.is_none()
+            && prompts.next().is_some_and(|(at, text)| Some(at) == model.chat.prompt && text == self.prompt)
+            && prompts.next().is_none()
+    }
+}
+
+/// `/clear` itself can already be in the new transcript, before any model turn. Skip only a
+/// single leading record with the CLI's local command envelope, not a user message that says it.
+fn real_prompts(model: &crate::view::model::Model) -> impl Iterator<Item = (u64, &str)> {
+    let mut prompts = model
+        .items
+        .iter()
+        .filter_map(|(id, item)| match &item.kind {
+            ItemKind::Prompt { text, synthetic: false, queued: false, .. } => Some((id.offset, text.as_str())),
             _ => None,
-        });
-        prompts.next().is_some_and(|first| first == &self.prompt) && prompts.next().is_none()
+        })
+        .peekable();
+    if prompts.peek().is_some_and(|&(at, text)| Some(at) == model.chat.local_clear && text == "/clear") {
+        prompts.next();
+    }
+    prompts
+}
+
+pub(super) fn read_gave_up(saved: &std::path::Path, why: &str) {
+    let name = saved.file_name().unwrap_or_default();
+    let line = format!("Claude Switch: automatic handover Read gave up for {name:?}: {why}\n");
+    #[cfg(windows)]
+    {
+        let line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        // SAFETY: the UTF-16 string is NUL-terminated and lives through the call.
+        unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(line.as_ptr()) };
+    }
+    #[cfg(not(windows))]
+    eprint!("{line}");
+}
+
+impl super::Chat {
+    pub(super) fn drop_handover_read(&mut self, why: &str) {
+        if let Some(read) = self.handover_read.take() {
+            read_gave_up(&read.saved, why);
+        }
     }
 }
 
 enum Step {
     Wait,
     Fail(&'static str),
+    SaveFailed(String),
+    RetryAuto,
+    /// The tab followed the CLI to this new session: link it now (`in_place_link`).
+    Followed(String),
     Done(String),
 }
 
@@ -74,25 +162,60 @@ impl AppState {
         let mut candidates = Vec::new();
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.pane else { continue };
+            // A minimized window or a dialog over it takes no writes: that time does not count
+            // against the wait, so the Yes still goes once the window is back (every check below
+            // is made again then).
+            match pane.chat.handover_read.as_mut() {
+                Some(read) if !may_write => read.held = read.held.or(Some(now)),
+                Some(read) => {
+                    if let Some(since) = read.held.take() {
+                        read.due += now.saturating_duration_since(since);
+                    }
+                }
+                None => {}
+            }
             let Some(read) = pane.chat.handover_read.as_ref() else { continue };
             let first_prompt = read.is_first_prompt(&pane.model);
-            if now >= read.due && pane.model.chat.prompt.is_none()
-                || tab.term.ended.is_some()
-                || pane.pinned_id() != Some(read.session.as_str())
-                || pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
-                || pane.model.chat.prompt.is_some() && !first_prompt
-            {
-                pane.chat.handover_read = None;
+            let ended = pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn);
+            let abandon = if tab.term.ended.is_some() {
+                Some("the tab's program ended")
+            } else if pane.pinned_id() != Some(read.session.as_str()) {
+                Some("the tab no longer shows the handover session")
+            } else if pane.model.has_earlier {
+                Some("the first message was outside the transcript read limit")
+            } else if real_prompts(&pane.model).next().is_some() && !first_prompt {
+                Some("the transcript did not show this handover as its first message")
+            } else if first_prompt && ended {
+                Some("the first turn ended")
+            } else {
+                None
+            };
+            if let Some(why) = abandon {
+                pane.chat.drop_handover_read(why);
                 continue;
             }
-            if may_write
-                && pane.chat.output_epoch != read.epoch
-                && first_prompt
-                && pane.chat.quiet(now)
-                && pane.chat.question_notice().is_none()
-                && super::question::handover_read_shown(&pane.model, &tab.term.screen, &read.saved)
-            {
-                candidates.push((tab.id, read.session.clone()));
+            let blocker = if !may_write {
+                "the window did not allow writes"
+            } else if !first_prompt {
+                "the submitted first message was not yet recorded"
+            } else if pane.chat.output_epoch == read.epoch || !pane.chat.quiet(now) {
+                "the terminal had not drawn a fresh, quiet screen"
+            } else if pane.chat.question_notice().is_some() {
+                "another answer was in progress"
+            } else {
+                match super::question::handover_read_blocker(&pane.model, &tab.term.screen, &read.saved) {
+                    Some(why) => why,
+                    None if now < read.due => {
+                        candidates.push((tab.id, read.session.clone()));
+                        "the live session or permission could not be rechecked"
+                    }
+                    None => read.blocker,
+                }
+            };
+            if may_write && now >= read.due {
+                pane.chat.drop_handover_read(blocker);
+            } else {
+                pane.chat.handover_read.as_mut().unwrap().blocker = blocker;
             }
         }
         let mut changed = false;
@@ -114,15 +237,59 @@ impl AppState {
         changed
     }
 
-    /// One step for every tab with an in-place handover. True when something changed.
+    /// As `in_place_tick_in`, in a window that takes writes.
+    #[cfg(test)]
     pub(super) fn in_place_tick(&mut self, now: Instant) -> bool {
+        self.in_place_tick_in(now, true)
+    }
+
+    /// One step for every tab with an in-place handover. True when something changed.
+    /// `may_write`: the window takes writes (not minimized, no dialog or menu over it).
+    pub(super) fn in_place_tick_in(&mut self, now: Instant, may_write: bool) -> bool {
+        // A job's /clear still in the gate's hands checks the job itself before its Enter, so a
+        // job that ends needs nothing here: its line is taken back off, never entered.
+        for tab in self.tabs.list.iter_mut().filter(|t| t.in_place.is_none()) {
+            if let Some(pane) = tab.pane.as_mut() {
+                pane.chat.end_job_clear();
+            }
+        }
         let ids: Vec<u64> = self.tabs.list.iter().filter(|t| t.in_place.is_some()).map(|t| t.id).collect();
         let mut changed = false;
+        let mut held = Vec::new();
         for id in ids {
-            match self.in_place_step(id, now) {
+            if self.in_place_queued(id, now) {
+                continue;
+            }
+            if self.in_place_held(id, now, may_write) {
+                changed |= self.in_place_note_held(id, now);
+                held.push(id);
+                continue;
+            }
+            let step = self.in_place_step(id, now);
+            match step {
                 Step::Wait => {}
                 Step::Fail(reason) => {
+                    self.unqueue_handover(id);
                     self.in_place_failed(id, reason);
+                    changed = true;
+                }
+                Step::SaveFailed(reason) => {
+                    self.in_place_failed(id, &reason);
+                    changed = true;
+                }
+                Step::RetryAuto => {
+                    if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
+                        if self.auto_retry_changed(id, &job.from_session) {
+                            self.toast(
+                                "Automatic handover will retry: the old session changed before /clear.".into(),
+                                now,
+                            );
+                        }
+                        changed = true;
+                    }
+                }
+                Step::Followed(new) => {
+                    self.in_place_link(id, &new);
                     changed = true;
                 }
                 Step::Done(new) => {
@@ -131,7 +298,100 @@ impl AppState {
                 }
             }
         }
+        self.in_place_clear_held_notice(&held) | changed
+    }
+
+    /// A handover that started while another was in progress waits its turn (`Seen::queued`):
+    /// true while it does. First in line, its tab comes to the front and its clock starts.
+    fn in_place_queued(&mut self, id: u64, now: Instant) -> bool {
+        let demo = self.source.is_demo();
+        let Some(tab) = self.tabs.get(id) else { return false };
+        let Some(job) = tab.in_place.as_ref().filter(|job| job.seen.queued) else { return false };
+        let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
+        if !tab.term.running() && !simulated {
+            return false; // Its step stops it at once.
+        }
+        let token = job.token;
+        let ahead = |other: &crate::handover_in_place::InPlace| !other.seen.queued || other.token < token;
+        let waits = self.tabs.list.iter().any(|t| t.id != id && t.in_place.as_ref().is_some_and(ahead));
+        let Some(job) = self.tabs.get_mut(id).and_then(|tab| tab.in_place.as_mut()) else { return false };
+        job.hold(waits, now);
+        if !waits {
+            job.seen.queued = false;
+            self.show_in_place_tab(id);
+        }
+        waits
+    }
+
+    /// A job held after its `/clear` for more than a moment says so, lastingly: the session is
+    /// cleared and nothing goes on until the tab is shown again (in the bar, on the tab's mark,
+    /// and once through the tray). True when the notice went up now.
+    fn in_place_note_held(&mut self, id: u64, now: Instant) -> bool {
+        let Some(job) = self.tabs.get_mut(id).and_then(|tab| tab.in_place.as_mut()) else { return false };
+        let long = job.seen.held.is_some_and(|since| now.saturating_duration_since(since) >= HELD_NOTE);
+        if job.stage == Stage::Clear || job.seen.noted || !long {
+            return false;
+        }
+        (job.seen.noted, job.seen.alert) = (true, true);
+        let text = format!(
+            "The conversation of \"{}\" was cleared and its handover has not been sent yet. Show its tab in the Chat view, with no dialog or menu open: the handover is sent by itself then. Until then it is saved at {}.",
+            job.from_name,
+            job.saved.display()
+        );
+        self.warn(crate::handover_in_place::HELD_TITLE, text);
+        true
+    }
+
+    /// The notice of `in_place_note_held` goes once no job is held that way any more.
+    fn in_place_clear_held_notice(&mut self, held: &[u64]) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs.list {
+            if let Some(job) = tab.in_place.as_mut().filter(|job| job.seen.noted)
+                && !held.contains(&tab.id)
+            {
+                (job.seen.noted, job.seen.alert) = (false, false);
+                changed = true;
+            }
+        }
+        let noted = self.tabs.list.iter().any(|tab| tab.handover_waiting().is_some());
+        if !noted && self.info.as_ref().is_some_and(|bar| bar.title() == crate::handover_in_place::HELD_TITLE) {
+            self.info = None;
+            changed = true;
+        }
         changed
+    }
+
+    /// Whether the job's step cannot run now, for a reason that is not Claude Code's: the window
+    /// takes no writes (minimized, a dialog or menu over it), or, once `/clear` has run, the tab is
+    /// behind another or shows its terminal (Chat types only in the tab in front). That time does
+    /// not count against the step's deadline: a handover whose `/clear` already ran still goes
+    /// once the tab is back, rather than leaving the session cleared without it. Before `/clear`
+    /// a tab not in front still stops at the deadline (the session is untouched then). An ended
+    /// program is never held: its step stops the job at once.
+    fn in_place_held(&mut self, id: u64, now: Instant, may_write: bool) -> bool {
+        let shown = self.tabs.active == Some(id);
+        let demo = self.source.is_demo();
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        let chat = tab.pane.as_ref().map(|pane| &pane.chat);
+        let simulated = demo || chat.is_some_and(|chat| chat.demo);
+        let behind = chat.is_some_and(|chat| !shown || !chat.enabled);
+        let running = tab.term.running() || simulated;
+        let Some(job) = tab.in_place.as_mut() else { return false };
+        let held = running && (!may_write || job.stage == Stage::Prompt && behind);
+        job.hold(held, now);
+        held
+    }
+
+    /// A handover that stops while its first message still waits in the gate's queue (behind text
+    /// on the CLI input, say) must not go by itself later, after the notice said nothing else
+    /// was sent: it leaves the queue and stays in the box.
+    fn unqueue_handover(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if own_first_message(tab)
+            && let Some(pane) = tab.pane.as_mut()
+        {
+            pane.chat.queue = None;
+        }
     }
 
     /// Whether an in-place handover waits (the tick then polls).
@@ -145,55 +405,143 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
         let Some(job) = &tab.in_place else { return Step::Wait };
         // Demo tabs run no program; their Chat view simulates the writes.
-        if !tab.term.running() && !demo {
+        let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
+        if !tab.term.running() && !simulated {
             return Step::Fail("the tab's program ended");
         }
+        let unverified = tab.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified);
         if now >= job.deadline() {
-            return Step::Fail(job.timeout_reason());
+            let chat = tab.pane.as_ref().map(|pane| &pane.chat);
+            let behind = !shown || chat.is_some_and(|chat| !chat.enabled);
+            // What this job itself last met, never a notice someone else left in the box.
+            let busy = chat.is_some_and(|chat| chat.has_draft() || chat.locked());
+            // Its own Enter went (done below), or the user is asked to press it: no deadline.
+            let sending = job.stage == Stage::Sending;
+            let waits_enter = sending && (job.seen.entered || chat.is_some_and(Chat::enter_only));
+            if !waits_enter {
+                return Step::Fail(match job.stage {
+                    Stage::Clear if unverified || job.seen.unchecked => UNVERIFIED,
+                    Stage::Clear if behind => NOT_IN_FRONT,
+                    Stage::Clear if busy => BOX_BUSY,
+                    _ => job.timeout_reason(),
+                });
+            }
         }
-        let (stage, from) = (job.stage, job.from_session.clone());
+        let (stage, from, entered) = (job.stage, job.from_session.clone(), job.seen.entered);
         let current = tab.resume_id.clone();
         let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
         match stage {
             Stage::Clear => {
+                if unverified {
+                    // The identity is being rechecked (the tab has no session ID meanwhile): no
+                    // /clear, no new summary; the deadline says why if it stays so.
+                    return Step::Wait;
+                }
                 if current.as_deref() != Some(from.as_str()) {
                     return Step::Fail("the tab started another session before /clear");
                 }
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
                 }
+                // A record Claude Code is still writing is no change yet: the step looks again
+                // next tick rather than dropping the summary or stopping for good.
+                let auto = job.pending_auto.as_ref().map(|pending| pending.cover());
+                match auto {
+                    Some(Cover::Changed) => return Step::RetryAuto,
+                    Some(Cover::Unsettled) => return Step::Wait,
+                    _ => {}
+                }
+                match job.auto_basis.as_ref().map(|(file, stamp)| crate::auto_handover::coverage(file, *stamp)) {
+                    // Saved, but /clear was refused and the session has moved on since (a task
+                    // result the model answered, say): clearing now would lose that.
+                    Some(Cover::Changed) => return Step::Fail(SAVED_CHANGED),
+                    Some(Cover::Unsettled) => return Step::Wait,
+                    _ => {}
+                }
                 if pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
                     return Step::Fail(STALE);
                 }
-                if !shown || !pane.chat.enabled || pane.chat.locked() || pane.chat.error.is_some() {
-                    return Step::Wait; // The gate's own retry clears a refusal once the prompt is idle.
+                // A refusal the gate retries by itself clears once the prompt is idle. Any other
+                // notice in the box (an earlier handover's, a taken-back command's, a session
+                // check that could not be read) is not waited for: nothing would ever clear it,
+                // and the gate checks the screen again for this /clear anyway.
+                if !shown || !pane.chat.enabled || pane.chat.locked() || pane.chat.gate_retries() {
+                    return Step::Wait;
                 }
                 if pane.chat.has_draft() {
                     // A draft would become the cleared session's first message: never /clear under
                     // it; wait for it to go (the deadline says why if it stays).
                     return Step::Wait;
                 }
+                if job.seen.refused.is_some_and(|at| now < at + FOLLOW_POLL) {
+                    return Step::Wait; // Refused a moment ago (the session check): not every tick.
+                }
+                if auto.is_some() {
+                    if !Self::in_place_clear_ready(tab, now) {
+                        return Step::Wait;
+                    }
+                    let crate::source::Source::Real(roots) = &self.source else {
+                        return Step::Fail("there is no handover folder");
+                    };
+                    let job = tab.in_place.as_mut().unwrap();
+                    if let Err(why) = job.save_auto(roots) {
+                        return Step::SaveFailed(why);
+                    }
+                    match job.auto_basis.as_ref().map(|(file, stamp)| crate::auto_handover::coverage(file, *stamp)) {
+                        Some(Cover::Changed) => return Step::Fail("the old session changed while saving the handover"),
+                        // Saved now; the next tick checks it again before /clear.
+                        Some(Cover::Unsettled) => return Step::Wait,
+                        _ => {}
+                    }
+                }
+                // The gate checks it again in the tick that types /clear and in the one of its Enter.
+                let job = tab.in_place.as_ref().unwrap();
+                let guard = super::ClearGuard { job: job.token, basis: job.auto_basis.clone() };
+                if let Some(pane) = tab.pane.as_mut() {
+                    pane.chat.clear_guard = Some(guard);
+                    pane.chat.clear_withheld = None;
+                }
                 self.chat_confirm_slash(now, id, Some(from), "/clear", false);
                 let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
-                if tab.pane.as_ref().is_some_and(|p| p.chat.error.is_none())
-                    && let Some(job) = &mut tab.in_place
-                {
-                    job.stage = Stage::Follow;
-                    job.since = now;
+                let withheld = tab.pane.as_mut().and_then(|pane| {
+                    pane.chat.clear_guard = None; // For that call only.
+                    pane.chat.clear_withheld.take()
+                });
+                if let Some(why) = withheld {
+                    return Step::Fail(why);
                 }
+                let error = tab.pane.as_ref().and_then(|p| p.chat.error);
+                let refused = error.is_some();
+                if let Some(job) = &mut tab.in_place {
+                    job.seen.unchecked = error == Some(Self::SLASH_SESSION_CHANGED);
+                    if refused {
+                        job.seen.refused = Some(now);
+                    } else {
+                        job.stage = Stage::Follow;
+                        job.since = now;
+                    }
+                }
+                // A refusal (new output since the check, say) waits for the gate's own retry, as
+                // for a manual handover; one without a retry (the session could not be checked)
+                // is tried again by this step. The saved file is named if the deadline passes.
                 Step::Wait
             }
             Stage::Follow => {
-                if pane.chat.error.is_some() {
-                    // The gate refused or interrupted /clear (its notice says why).
-                    return Step::Fail("Claude Code did not take /clear");
+                // The gate withheld this job's /clear before its Enter (the session changed) or
+                // could not enter it. Any other notice in the box (a refused command of the
+                // user's, say) is not about it: once /clear has run, stopping would leave the
+                // session cleared with no handover; the deadline covers a /clear never taken.
+                if let Some(why) = tab.pane.as_mut().and_then(|pane| pane.chat.clear_withheld.take()) {
+                    return Step::Fail(why);
                 }
+                let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
                 match followed(pane, current.as_deref(), &from) {
-                    Some(_) => {
+                    Some(new) => {
                         if let Some(job) = &mut tab.in_place {
                             job.stage = Stage::Prompt;
                             job.since = now;
                         }
+                        return Step::Followed(new);
                     }
                     _ => {
                         // Read the CLI's live record sooner than the usual poll.
@@ -207,14 +555,43 @@ impl AppState {
                 let Some(new) = followed(pane, current.as_deref(), &from) else {
                     return Step::Fail("the tab went back to the old session");
                 };
+                if stage == Stage::Prompt {
+                    // Only the new session /clear started takes the handover: not one the user
+                    // went on to meanwhile (`/resume`), which already holds a conversation.
+                    let model = &pane.model;
+                    if model.loaded && (model.has_earlier || real_prompts(model).next().is_some()) {
+                        return Step::Fail("the tab went on to a session that already holds messages");
+                    }
+                    let started = pane
+                        .continued
+                        .as_ref()
+                        .is_some_and(|(id, old)| id.eq_ignore_ascii_case(&new) && old.eq_ignore_ascii_case(&from));
+                    if !started && !model.loaded {
+                        return Step::Wait; // Read it first; the deadline says why if it stays unread.
+                    }
+                }
                 if stage == Stage::Sending {
                     let chat = &pane.chat;
+                    // Done only once the gate wrote the Enter of this very message: a box that
+                    // is merely empty again (the queued send cancelled, its text removed) is no
+                    // handover, and must not mark the old session handed over (or delete it).
+                    if entered {
+                        return Step::Done(new);
+                    }
+                    if chat.enter_only() {
+                        // Its Enter could not be written and the text is on Claude Code's input:
+                        // the box offers Press Enter. That Enter is this job's own (it ends the
+                        // job as handed over), so nothing is ever sent a second time; no
+                        // deadline runs while the user is asked.
+                        return Step::Wait;
+                    }
                     if chat.error.is_some() {
                         // The draft stays in the box for the gate's own recovery.
                         return Step::Fail("Claude Code did not take the handover as its first message");
                     }
-                    if !chat.locked() && chat.editor.text.is_empty() {
-                        return Step::Done(new);
+                    if !chat.locked() {
+                        // The queued or staged send was cancelled: nothing is on its way.
+                        return Step::Fail(SEND_CANCELLED);
                     }
                     return Step::Wait;
                 }
@@ -222,28 +599,38 @@ impl AppState {
                 if chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
                 }
-                if !shown || !chat.enabled || chat.locked() || chat.error.is_some() {
+                // As before /clear: only a refusal the gate retries is waited for. A notice
+                // nothing clears would otherwise hold the handover until its deadline, with the
+                // session already cleared.
+                if !shown || !chat.enabled || chat.locked() || chat.gate_retries() {
                     return Step::Wait;
                 }
                 if chat.has_draft() {
                     return Step::Wait; // Never replace the user's draft; the deadline says why.
                 }
                 let prompt = tab.in_place.as_ref().map(|j| j.prompt.clone()).unwrap_or_default();
+                // Only the send initiated here (including its staged Enter) can arm a Read.
+                let job = tab.in_place.as_mut().unwrap();
+                job.stage = Stage::Sending;
                 let pane = tab.pane.as_mut().unwrap();
                 pane.chat.editor.set(prompt);
                 Self::chat_send(tab, now, false);
+                let entered = tab.in_place.as_ref().is_some_and(|job| job.seen.entered);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
-                if chat.error.is_none() && chat.editor.text.is_empty() {
+                if entered && chat.error.is_none() && chat.editor.text.is_empty() {
                     return Step::Done(new);
                 }
-                if chat.error.is_none() && chat.locked() {
+                if chat.error.is_none() && chat.locked() || chat.enter_only() {
                     // Taken: the gate stages it (or queues it behind a turn) and enters it itself.
+                    // Or it is on Claude Code's input and only its Enter could not be written:
+                    // the job stays with it (the text stays in the box, with Press Enter), never
+                    // back to a second send.
                     if let Some(job) = &mut tab.in_place {
-                        job.stage = Stage::Sending;
                         job.since = now;
                     }
                     return Step::Wait;
                 }
+                tab.in_place.as_mut().unwrap().stage = Stage::Prompt;
                 chat.editor.set(String::new()); // Refused: leave the box as it was.
                 Step::Wait
             }
@@ -277,9 +664,15 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("C:/"),
             basis: u64::MAX,
+            pending_auto: None,
+            auto_basis: None,
             stage,
             since,
             delete_original: false,
+            goal: None,
+            token: crate::handover_in_place::token(),
+            seen: Default::default(),
+            linked: None,
         }
     }
 
@@ -374,6 +767,28 @@ mod tests {
     }
 
     #[test]
+    fn an_early_link_is_taken_back_when_the_handover_stops_before_it_goes_on() {
+        let mut r = Real::new("unlink");
+        let now = Instant::now();
+        let earlier = "cccccccc-0000-4000-8000-000000000003";
+        r.st.marks.set_handed_over_to(OLD, earlier);
+        let mut follow = job(Stage::Follow, now);
+        follow.from_session = OLD.into();
+        follow.cwd = r.root.clone();
+        r.tab().in_place = Some(follow);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        // The first message is never taken: the deadline stops it, and the links go back.
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::PROMPT_WAIT));
+        assert!(r.tab().in_place.is_none());
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(earlier), "the earlier handover's mark is back");
+        assert_eq!(r.st.marks.parent(NEW), None);
+        assert!(r.tab().cli_rename.is_none(), "no /rename for a session the handover never reached");
+    }
+
+    #[test]
     fn clear_then_follow_then_the_handover_as_first_message_all_through_the_gate() {
         let mut r = Real::new("flow");
         let now = Instant::now();
@@ -399,6 +814,12 @@ mod tests {
         assert!(tab.pane.as_ref().unwrap().chat.awaiting_transcript);
         r.st.in_place_tick(now);
         assert_eq!(r.stage(), Some(Stage::Prompt));
+        // Linked and named as soon as the new id is known, before the first message, so a crash
+        // from here on keeps the chain; the `/rename` waits for the first turn.
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        assert_eq!(r.st.marks.parent(NEW), Some(OLD));
+        let rename = r.tab().cli_rename.clone().unwrap();
+        assert!(rename.after_handover && rename.session == NEW && !rename.sent);
 
         // A draft of the user's own is never replaced.
         r.chat().editor.set("A draft of mine".into());
@@ -444,12 +865,13 @@ mod tests {
         r.tab().apply_live_identity(Some(NEW));
         assert_eq!(r.tab().session.as_deref(), Some(NEW));
         r.chat().last_output = Some(now - super::super::QUIET);
-        // Not before Chat has read the new session's own first prompt: until then its first
-        // turn reads as an idle input to the gate.
+        // Not before Chat has read a completion: even after the first prompt is recorded the
+        // CLI may still look idle before it draws the working line.
         assert!(!r.st.send_cli_rename(now));
         assert!(r.chat().writes.is_empty());
         let model = &mut r.tab().pane.as_mut().unwrap().model;
         (model.loaded, model.chat.prompt) = (true, Some(1));
+        model.chat.latest = Some((2, super::super::ChatPhase::EndTurn));
         let sent = r.st.send_cli_rename(now);
         let error = r.chat().error;
         assert!(sent, "{error:?}");
@@ -511,6 +933,74 @@ mod tests {
 
     const HANDOVER_PATH: &str = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md";
 
+    #[test]
+    fn first_read_accepts_the_reconstructed_two_choice_box_with_a_verbatim_drive_path() {
+        use serde_json::json;
+
+        const SAVED: &str = r"\\?\C:\Users\user1\AppData\Roaming\claude-switch\handover\aaaaaaaa-0000-4000-8000-000000000001-01795914157162215000.md";
+        for clear_seen_before_send in [true, false] {
+            let mut r = Real::new("read-verbatim");
+            let now = Instant::now();
+            let mut handover = job(Stage::Follow, now);
+            handover.from_session = OLD.into();
+            handover.saved = SAVED.into();
+            handover.file_prompt = true;
+            handover.prompt = crate::compact_open::first_prompt(&"long ".repeat(4000), &handover.saved).unwrap();
+            let file = crate::view::handover_transcript(&r.root, &r.root, NEW);
+            let clear = json!({"type":"user","cwd":r.root,"message":{"role":"user","content":
+                "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"}});
+            let initial = format!("{clear}\n");
+            if clear_seen_before_send {
+                Real::transcript_at(&r.root, NEW);
+                std::fs::write(&file, &initial).unwrap();
+            }
+            let snapshot = |r: &mut Real| {
+                let model = &mut r.tab().pane.as_mut().unwrap().model;
+                model.poll();
+                let until = Instant::now() + Duration::from_secs(3);
+                while !model.collect() {
+                    assert!(Instant::now() < until, "transcript update");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(model.error.is_none(), "{:?}", model.error);
+            };
+            let first = json!({"type":"user","cwd":r.root,"message":{"role":"user","content":handover.prompt}});
+            let request = json!({"type":"api-request-blob","data":"x".repeat(270 * 1024)});
+            let call = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+                {"type":"tool_use","id":"one-read","name":"Read","input":{"file_path":SAVED}}]}});
+            r.tab().in_place = Some(handover);
+            r.tab().apply_live_identity(Some(NEW));
+            if clear_seen_before_send {
+                snapshot(&mut r);
+                assert_eq!(r.tab().pane.as_ref().unwrap().model.chat.local_clear, Some(0));
+            }
+            r.chat().last_output = Some(now - super::super::QUIET);
+            r.st.in_place_tick(now); // Follow -> Prompt.
+            assert!(r.st.in_place_tick(now));
+            assert!(r.chat().handover_read.is_some(), "a local /clear is not an earlier message");
+            std::fs::write(&file, format!("{initial}{first}\n{request}\n{call}\n")).unwrap();
+            r.tab().apply_live_identity(Some(NEW));
+            snapshot(&mut r);
+            assert!(!r.tab().pane.as_ref().unwrap().model.has_earlier, "the initial read kept the first message");
+
+            let mut screen = mdshared_term::Screen::new(150, 12, 0);
+            let dash = "╌".repeat(149);
+            screen.feed(
+                format!(
+                    " Read file\r\n{dash}\r\n Read({SAVED})\r\n{dash}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend"
+                )
+                .as_bytes(),
+            );
+            r.tab().term.screen = screen;
+            r.chat().output(now, true, false);
+            r.chat().writes.clear();
+            let settled = now + super::super::QUIET;
+            assert!(r.st.handover_reads_tick(settled, true));
+            assert_eq!(r.chat().writes, [b"\r".to_vec()]);
+            assert!(!r.st.handover_reads_tick(settled, true));
+        }
+    }
+
     fn prepared_read(tag: &str, saved: &str) -> (Real, Instant) {
         use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, recorded};
         use claude_switch_core::transcript::{Item, ItemId};
@@ -543,6 +1033,17 @@ mod tests {
         r.chat().output(now, true, false);
         r.chat().writes.clear();
         (r, now + super::super::QUIET)
+    }
+
+    #[test]
+    fn a_saved_file_under_a_long_path_still_arms_the_automatic_yes() {
+        // The gate reports the message it entered cut to 400 characters; the file request for a
+        // long path is longer, and compared that way it never armed the Yes.
+        let saved = format!(r"C:\Users\user1\{}h.md", r"a-long-folder-name\".repeat(24));
+        let (mut r, _) = prepared_read("read-long-path", &saved);
+        let read = r.chat().handover_read.clone().unwrap();
+        assert!(read.prompt.chars().count() > 400 && read.prompt.contains("a-long-folder-name"));
+        assert!(r.tab().in_place.is_none(), "and the handover is done");
     }
 
     fn set_pending_read(r: &mut Real, path: &str) {
@@ -671,13 +1172,944 @@ mod tests {
     }
 
     #[test]
+    fn an_automatic_handover_resamples_activity_after_its_snapshot_without_sending_clear() {
+        use std::io::Write as _;
+
+        let mut r = Real::new("auto-resample");
+        let now = Instant::now();
+        let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+        let mut job = job(Stage::Clear, now);
+        job.from_session = OLD.into();
+        job.saved = PathBuf::new();
+        job.pending_auto = Some(crate::handover_in_place::PendingAuto {
+            file: file.clone(),
+            stamp: crate::auto_handover::stamp(&file).unwrap(),
+            text: "A good summary.".into(),
+        });
+        r.tab().in_place = Some(job);
+        r.tab().auto.done = Some(OLD.into());
+        // Activity need not be a human prompt: an older turn can deliver a result or a task.
+        let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        writeln!(file, r#"{{"type":"system","subtype":"task_notification","status":"completed","task_id":"task1"}}"#)
+            .unwrap();
+        r.chat().last_output = Some(now - super::super::QUIET);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.chat().writes.is_empty());
+        assert!(r.tab().in_place.is_none() && r.tab().auto.done.is_none());
+        assert!(!r.tab().auto.ask, "resume automatic watching, not a permanent downgrade");
+    }
+
+    impl Real {
+        /// An automatic job with its summary still in memory, saved under a real handover folder.
+        fn auto(name: &str, now: Instant) -> (Self, PathBuf) {
+            let mut r = Self::new(name);
+            let roots = claude_switch_core::Roots { home: r.root.join("home"), appdata: r.root.join("appdata") };
+            r.st.source = Source::Real(roots);
+            let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+            let mut job = job(Stage::Clear, now);
+            job.from_session = OLD.into();
+            job.saved = PathBuf::new();
+            job.prompt = String::new();
+            job.pending_auto = Some(crate::handover_in_place::PendingAuto {
+                file: file.clone(),
+                stamp: crate::auto_handover::stamp(&file).unwrap(),
+                text: "## Goal\n\nA good summary.".into(),
+            });
+            r.tab().in_place = Some(job);
+            r.tab().auto.done = Some(OLD.into());
+            r.chat().last_output = Some(now - super::super::QUIET);
+            (r, file)
+        }
+
+        fn notice(&self) -> String {
+            self.st.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default()
+        }
+
+        fn saved(&self) -> Vec<PathBuf> {
+            let crate::source::Source::Real(roots) = &self.st.source else { return Vec::new() };
+            claude_switch_core::compact::list(roots, OLD).unwrap_or_default()
+        }
+    }
+
+    fn append(file: &std::path::Path) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        writeln!(file, r#"{{"type":"system","subtype":"task_notification","status":"completed","task_id":"t"}}"#)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_automatic_handover_keeps_its_summary_while_it_still_covers_the_session() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-fail-keep", now);
+        gate_refuses(&mut r);
+        assert!(!r.st.in_place_tick(now), "a menu holds the /clear");
+        assert!(r.saved().is_empty(), "still in memory while it waits");
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT));
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1, "the paid summary is kept");
+        assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), "## Goal\n\nA good summary.");
+        let notice = r.notice();
+        assert!(notice.contains("is saved at") && notice.contains(&saved[0].display().to_string()), "{notice}");
+        assert!(r.chat().writes.is_empty());
+        assert!(r.tab().auto.ask, "asks next time");
+
+        // Once the session has moved on, the summary no longer covers it: not kept, and said so.
+        let (mut r, file) = Real::auto("auto-fail-stale", now);
+        gate_refuses(&mut r);
+        r.tab().in_place.as_mut().unwrap().since = now - crate::handover_in_place::CLEAR_WAIT;
+        append(&file);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.saved().is_empty());
+        let notice = r.notice();
+        assert!(notice.contains("changed after the summary was made") && notice.contains("No handover was saved"));
+    }
+
+    #[test]
+    fn an_automatic_handover_waits_out_a_refusal_after_saving_like_a_manual_one() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-refused", now);
+        // The gate refuses /clear right before writing (here: the tab's session record moved).
+        r.tab().session = Some("someone-else".into());
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.chat().writes.is_empty());
+        assert!(r.chat().error.is_some(), "the gate said why");
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1, "saved right before /clear");
+        let job = r.tab().in_place.as_ref().unwrap();
+        assert_eq!((job.stage, job.pending_auto.is_none(), &job.saved), (Stage::Clear, true, &saved[0]));
+        assert!(job.prompt.contains("A good summary."));
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(1)), "still waiting for the gate's retry");
+        assert!(r.tab().in_place.is_some());
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT), "the deadline stops it");
+        assert!(r.notice().contains(&saved[0].display().to_string()), "and names the saved file");
+        assert_eq!(r.saved().len(), 1, "no second revision");
+    }
+
+    #[test]
+    fn an_unverified_tab_waits_and_session_changes_retry_a_bounded_number_of_times() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-unverified", now);
+        // The live record goes missing for a moment: the tab loses its session ID while the
+        // identity is rechecked. The session's own file changed, but no new summary yet.
+        r.tab().apply_live_identity(None);
+        assert_eq!(r.tab().resume_id, None);
+        assert!(r.tab().pane.as_ref().unwrap().chat.identity_unverified);
+        append(&file);
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_some() && r.tab().auto.done.is_some(), "waits, does not retry or fail");
+        assert!(!r.tab().auto.ask);
+        assert!(r.chat().writes.is_empty());
+        assert!(r.tab().apply_live_identity(Some(OLD)));
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none() && r.tab().auto.done.is_none(), "now the change retries");
+        assert!(!r.tab().auto.ask);
+
+        for retry in 2..=crate::auto_handover::AUTO_RETRIES + 1 {
+            let (stamp, text) = (crate::auto_handover::stamp(&file).unwrap(), "## Goal\n\nAgain.".to_owned());
+            let mut next = job(Stage::Clear, now);
+            next.from_session = OLD.into();
+            next.saved = PathBuf::new();
+            next.pending_auto = Some(crate::handover_in_place::PendingAuto { file: file.clone(), stamp, text });
+            r.tab().in_place = Some(next);
+            r.tab().auto.done = Some(OLD.into());
+            append(&file);
+            assert!(r.st.in_place_tick(now));
+            assert!(r.tab().in_place.is_none());
+            let asks = retry > crate::auto_handover::AUTO_RETRIES;
+            assert_eq!(r.tab().auto.ask, asks, "retry {retry}");
+        }
+        assert!(r.notice().contains("kept changing"), "{}", r.notice());
+        assert!(r.saved().is_empty(), "dropped summaries leave no revisions");
+    }
+
+    #[test]
+    fn following_a_clear_in_the_same_process_carries_the_left_sessions_background_watch() {
+        let mut r = Real::new("carry-follow");
+        let old = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+        r.tab().auto.managed = true;
+        r.tab().apply_live_identity(Some(OLD));
+        assert!(r.tab().auto.carries_from().is_empty(), "the first attachment carries nothing");
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        assert_eq!(r.tab().auto.carries_from(), [old], "the process left OLD; its work goes on");
+    }
+
+    #[test]
+    fn a_saved_handover_whose_clear_was_refused_stops_if_the_session_changes_meanwhile() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-refused-changed", now);
+        r.tab().session = Some("someone-else".into());
+        assert!(!r.st.in_place_tick(now), "refused, waiting for the gate");
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1);
+        // The model answers a task notification meanwhile: not a human prompt, but a change.
+        append(&file);
+        r.chat().error = None;
+        r.tab().session = Some(OLD.into());
+        assert!(r.st.in_place_tick(now + Duration::from_secs(1)));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.chat().writes.is_empty(), "never /clear");
+        let notice = r.notice();
+        assert!(notice.contains("changed after the handover was saved"), "{notice}");
+        assert!(notice.contains(&saved[0].display().to_string()), "names the file");
+        assert_eq!(r.saved().len(), 1);
+    }
+
+    #[test]
+    fn an_identity_that_stays_unverified_stops_at_the_deadline_with_the_summary_kept() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-unverified-deadline", now);
+        r.tab().apply_live_identity(None);
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(10)));
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT));
+        let notice = r.notice();
+        assert!(notice.contains("could not be verified before /clear"), "{notice}");
+        assert_eq!(r.saved().len(), 1, "the session did not change: the summary is kept");
+        assert!(r.chat().writes.is_empty());
+    }
+
+    fn session_of(r: &mut Real, file: &std::path::Path) -> claude_switch_core::Session {
+        let mut session = crate::demo::scan(&r.st.config).sessions.into_iter().next().unwrap();
+        (session.id, session.file, session.cwd) = (OLD.into(), file.to_owned(), r.root.clone());
+        session
+    }
+
+    #[test]
+    fn a_finished_summary_waits_for_the_identity_and_is_kept_when_it_cannot_go_on() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-making", now);
+        r.tab().in_place = None;
+        let session = session_of(&mut r, &file);
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        let id = r.id;
+
+        // Finished while the tab's identity is rechecked: held, not dropped or counted.
+        r.tab().apply_live_identity(None);
+        r.st.finished_auto_summary(id, session.clone(), "## Goal\n\nHeld summary.", stamp);
+        assert!(r.st.take_auto_handover(now).is_some());
+        assert!(r.st.take_auto_handover(now + Duration::from_secs(60)).is_some());
+        assert!(r.st.auto_summary_pending() && r.saved().is_empty());
+        // The identity never settles: at the end of the hold it is saved and named.
+        assert_eq!(r.st.take_auto_handover(now + Duration::from_secs(90)), None);
+        assert!(!r.st.auto_summary_pending());
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1);
+        assert!(r.notice().contains("could not be verified") && r.notice().contains(&saved[0].display().to_string()));
+        assert_eq!(r.st.auto_retries(id), 0, "no retry for an unchanged session");
+        assert!(r.tab().auto.ask);
+
+        // The tab closed (here: moved on) with the session unchanged: saved and named, too.
+        r.tab().apply_live_identity(Some(OLD));
+        r.tab().resume_id = Some("another".into());
+        r.st.finished_auto_summary(id, session.clone(), "## Goal\n\nSecond.", stamp);
+        assert_eq!(r.st.take_auto_handover(now), None);
+        assert_eq!(r.saved().len(), 2);
+        assert!(r.notice().contains("went on to another session"));
+        assert_eq!(r.st.auto_retries(id), 0);
+
+        // Only an actual change drops it, and counts.
+        append(&file);
+        r.st.finished_auto_summary(id, session, "## Goal\n\nStale.", stamp);
+        assert_eq!(r.st.take_auto_handover(now), None);
+        assert_eq!(r.saved().len(), 2, "a stale summary is not kept");
+        assert_eq!(r.st.auto_retries(id), 1);
+    }
+
+    #[test]
+    fn a_clear_the_gate_withheld_before_its_enter_stops_the_handover_naming_the_saved_file() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-guard-tripped", now);
+        let crate::source::Source::Real(roots) = &r.st.source else { unreachable!() };
+        let roots = roots.clone();
+        let job = r.tab().in_place.as_mut().unwrap();
+        job.save_auto(&roots).unwrap();
+        job.stage = Stage::Follow;
+        let saved = job.saved.clone();
+        r.chat().error = Some("Cancel the queued or pending send before running a command.");
+        assert!(!r.st.in_place_tick(now), "another command's refusal is not about /clear: it waits");
+        assert!(r.tab().in_place.is_some());
+        assert!(crate::auto_handover::covers(&file, crate::auto_handover::stamp(&file).unwrap()));
+        r.chat().clear_withheld = Some(super::super::submission::WITHHELD_CHANGED);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none() && r.chat().clear_withheld.is_none());
+        let notice = r.notice();
+        assert!(notice.contains("changed after the handover was saved"), "{notice}");
+        assert!(notice.contains(&saved.display().to_string()));
+    }
+
+    fn note(file: &std::path::Path, record: &str) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        writeln!(f, "{record}").unwrap();
+    }
+
+    #[test]
+    fn an_automatic_in_place_start_that_fails_its_recheck_keeps_the_paid_summary() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-start-fails", now);
+        r.tab().in_place = None;
+        let session = session_of(&mut r, &file);
+        let sampled = crate::auto_handover::stamp(&file).unwrap();
+        let id = r.id;
+        let names = ("Old".to_owned(), "Old · continued".to_owned());
+        // Claude Code wrote bookkeeping since the summary, which still covers the session. The
+        // identity recheck at the start fails (here: the tab's program is not running).
+        note(&file, r#"{"type":"last-prompt","lastPrompt":"x"}"#);
+        note(&file, r#"{"type":"cost-state","costUSD":1}"#);
+        r.st.auto_in_place_or_keep(id, &session, names.clone(), "## Goal\n\nKept.", (0, sampled));
+        assert!(r.tab().in_place.is_none());
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1, "saved, not lost");
+        let notice = r.notice();
+        assert!(notice.contains("could not continue in that tab"), "{notice}");
+        assert!(notice.contains(&saved[0].display().to_string()));
+        assert!(r.tab().auto.ask);
+        // A conversation record since the summary: not kept.
+        let stale = crate::auto_handover::stamp(&file).unwrap();
+        append(&file);
+        r.st.auto_in_place_or_keep(id, &session, names, "## Goal\n\nStale.", (0, stale));
+        assert_eq!(r.saved().len(), 1);
+        assert!(r.notice().contains("the session changed since the summary"), "{}", r.notice());
+    }
+
+    #[test]
+    fn bookkeeping_written_while_idle_does_not_resample_an_automatic_handover() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-bookkeeping", now);
+        note(&file, r#"{"type":"last-prompt","lastPrompt":"x"}"#);
+        note(&file, r#"{"type":"system","subtype":"away_summary","content":"While you were away"}"#);
+        gate_refuses(&mut r);
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.tab().in_place.as_ref().is_some_and(|job| job.pending_auto.is_some()), "not retried");
+        assert!(r.tab().auto.done.is_some());
+    }
+
+    #[test]
+    fn the_handover_goes_only_into_the_new_session_clear_started_not_one_resumed_meanwhile() {
+        let mut r = Real::new("resumed-meanwhile");
+        let now = Instant::now();
+        // The user went on to an existing conversation (`/resume`) after /clear was entered.
+        let other = Real::transcript_at(&r.root, NEW);
+        std::fs::write(
+            &other,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"user","cwd":r.root,"message":{"role":"user","content":"An old question"}}),
+                serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"An answer"}]}})
+            ),
+        )
+        .unwrap();
+        let mut job = job(Stage::Prompt, now);
+        job.from_session = OLD.into();
+        r.tab().in_place = Some(job);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        assert!(r.tab().pane.as_ref().unwrap().continued.is_none(), "an existing transcript");
+        // Not read yet: it waits rather than sending into it.
+        r.tab().pane.as_mut().unwrap().model.loaded = false;
+        assert!(!r.st.in_place_tick(now));
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+        assert!(r.chat().writes.is_empty());
+        // Read: it holds messages, so the handover stops without a word sent into it.
+        let pane = r.tab().pane.as_mut().unwrap();
+        for _ in 0..400 {
+            pane.model.poll();
+            pane.model.collect();
+            if pane.model.loaded && pane.model.chat.prompt.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.model.loaded && real_prompts(&pane.model).next().is_some());
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.chat().writes.is_empty() && r.chat().editor.text.is_empty());
+        assert!(r.notice().contains("already holds messages"), "{}", r.notice());
+    }
+
+    /// A refusal as the gate leaves it: the notice, and its own retry of the check.
+    fn gate_refuses(r: &mut Real) {
+        let chat = r.chat();
+        chat.error = Some(super::super::Reason::Menu.label());
+        chat.retry = Some(super::super::submission::Intent::Slash);
+    }
+
+    #[test]
+    fn a_notice_nothing_clears_does_not_hold_the_clear_or_the_handover_until_the_deadline() {
+        // What an earlier handover that stopped leaves in the box (so does a command taken back,
+        // or a session check that could not be read): no retry of the gate's ever clears it.
+        // Before, the next handover waited on it for 90 seconds and then stopped, saying the
+        // prompt had not become idle; after /clear, the session stayed cleared with no handover.
+        let mut r = Real::new("stale-notice");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.chat().error = Some(super::super::submission::CLEAR_STOPPED);
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
+        assert_eq!(r.stage(), Some(Stage::Follow));
+        assert!(r.chat().error.is_none(), "the command replaced the old notice");
+
+        // The same after /clear: the handover still goes as the new session's first message.
+        let mut r = Real::new("stale-notice-after-clear");
+        r.tab().apply_live_identity(Some(NEW));
+        let mut second = job(Stage::Prompt, now);
+        second.from_session = OLD.into();
+        r.tab().in_place = Some(second);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.chat().error = Some(super::super::submission::CLEAR_STOPPED);
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Sending));
+        assert!(String::from_utf8_lossy(&r.chat().writes[0]).contains("## Goal"));
+
+        // A refusal the gate checks again by itself is still waited for, in both steps.
+        for stage in [Stage::Clear, Stage::Prompt] {
+            let mut r = Real::new("gate-retry");
+            if stage == Stage::Prompt {
+                r.tab().apply_live_identity(Some(NEW));
+            }
+            let mut held = job(stage, now);
+            held.from_session = OLD.into();
+            r.tab().in_place = Some(held);
+            r.chat().last_output = Some(now - super::super::QUIET);
+            gate_refuses(&mut r);
+            assert!(!r.st.in_place_tick(now));
+            assert!(r.chat().writes.is_empty() && r.stage() == Some(stage));
+        }
+    }
+
+    #[test]
+    fn a_session_check_that_could_not_be_read_once_is_tried_again_not_left_to_the_deadline() {
+        let mut r = Real::new("recheck-once");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        // The gate's recheck right before writing does not see the session (its records were
+        // being written): it refuses with a notice that has no retry of its own.
+        r.tab().session = None;
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.chat().writes.is_empty() && r.chat().error.is_some());
+        assert_eq!(r.stage(), Some(Stage::Clear));
+        // Not tried every tick, but a second later it is read: /clear goes, not never.
+        r.tab().session = Some(OLD.into());
+        assert!(!r.st.in_place_tick(now + Duration::from_millis(250)));
+        assert!(r.chat().writes.is_empty());
+        r.st.in_place_tick(now + FOLLOW_POLL);
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
+        assert_eq!(r.stage(), Some(Stage::Follow));
+
+        // A check that never passes stops at the deadline, saying so (not that the prompt was busy).
+        let mut r = Real::new("recheck-never");
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.tab().session = None;
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT));
+        assert!(r.chat().writes.is_empty() && r.tab().in_place.is_none());
+        assert!(r.notice().contains("could not be verified"), "{}", r.notice());
+    }
+
+    #[test]
+    fn a_window_that_takes_no_writes_holds_the_handover_without_using_up_its_deadline() {
+        use crate::handover_in_place::{CLEAR_WAIT, PROMPT_WAIT};
+        // Minimized (or a dialog over it) when the handover is ready: nothing is typed, and the
+        // wait for the prompt does not run out meanwhile.
+        let mut r = Real::new("held-clear");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        assert!(!r.st.in_place_tick_in(now, false));
+        let back = now + CLEAR_WAIT * 40;
+        assert!(!r.st.in_place_tick_in(back, false), "an hour later it still waits");
+        assert!(r.chat().writes.is_empty() && r.stage() == Some(Stage::Clear));
+        r.chat().last_output = Some(back - super::super::QUIET);
+        r.st.in_place_tick_in(back, true);
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()), "back: it goes on");
+        assert_eq!(r.stage(), Some(Stage::Follow));
+
+        // The clock goes on from where it stopped: ten seconds were used before the window was
+        // minimized, so the step has the rest of its ninety once the window is back, no more.
+        let mut r = Real::new("held-clock");
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        gate_refuses(&mut r);
+        let used = Duration::from_secs(10);
+        assert!(!r.st.in_place_tick_in(now + used, false));
+        assert!(!r.st.in_place_tick_in(back, true), "back, and the gate still refuses: it waits");
+        assert_eq!(r.tab().in_place.as_ref().unwrap().since, back - used);
+        assert!(!r.st.in_place_tick_in(back + CLEAR_WAIT - used - Duration::from_millis(1), true));
+        assert!(r.st.in_place_tick_in(back + CLEAR_WAIT - used, true), "its own deadline still ends it");
+        assert!(r.tab().in_place.is_none() && r.chat().writes.is_empty());
+
+        // After /clear the same, and also while the tab is behind another: the session is
+        // cleared, so the handover must still go once the tab is back, not stop at a deadline.
+        for behind in [false, true] {
+            let mut r = Real::new("held-prompt");
+            r.tab().apply_live_identity(Some(NEW));
+            let mut second = job(Stage::Prompt, now);
+            second.from_session = OLD.into();
+            r.tab().in_place = Some(second);
+            let id = r.id;
+            if behind {
+                r.st.tabs.active = None;
+            }
+            assert!(!r.st.in_place_tick_in(now, behind));
+            let back = now + PROMPT_WAIT * 60;
+            r.st.in_place_tick_in(back, behind);
+            assert!(r.chat().writes.is_empty() && r.stage() == Some(Stage::Prompt), "behind: {behind}");
+            r.st.tabs.active = Some(id);
+            r.chat().last_output = Some(back - super::super::QUIET);
+            r.st.in_place_tick_in(back, true);
+            assert_eq!(r.stage(), Some(Stage::Sending), "behind: {behind}");
+            assert!(String::from_utf8_lossy(&r.chat().writes[0]).contains("## Goal"));
+        }
+
+        // Before /clear, a tab left behind another still stops at the deadline (the session is
+        // untouched), and the notice says that, not that the prompt was busy.
+        let mut r = Real::new("behind-clear");
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        r.st.tabs.active = None;
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.st.in_place_tick(now + CLEAR_WAIT));
+        assert!(r.chat().writes.is_empty() && r.tab().in_place.is_none());
+        assert!(r.notice().contains("was not in front"), "{}", r.notice());
+
+        // An ended program is never held: the job stops at once, whatever the window does.
+        let (mut r, _file) = Real::auto("held-ended", now);
+        r.chat().demo = false;
+        assert!(r.st.in_place_tick_in(now, false));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.notice().contains("program ended"), "{}", r.notice());
+    }
+
+    #[test]
+    fn only_the_gates_own_enter_ends_the_handover_as_handed_over() {
+        // The handover waits in the gate (queued behind text on the CLI input, say); the user
+        // cancels that send and empties the box. Before, the empty box alone read as "sent":
+        // the old session was marked handed over (and deleted, when that was asked for) with no
+        // handover in the new one.
+        let mut r = Real::new("not-entered");
+        let now = Instant::now();
+        r.tab().apply_live_identity(Some(NEW));
+        let mut sending = job(Stage::Sending, now);
+        sending.from_session = OLD.into();
+        sending.delete_original = true;
+        r.tab().in_place = Some(sending);
+        assert!(r.chat().editor.text.is_empty() && !r.chat().locked());
+        // Nothing is on its way any more: it stops now, saying so (not a minute later, saying
+        // that Claude Code did not show the handover).
+        assert!(r.st.in_place_tick(now), "an empty box is not a handover");
+        assert!(r.tab().in_place.is_none() && r.tab().cli_rename.is_none());
+        assert_eq!(r.st.marks.handed_over_to(OLD), None, "never marked handed over");
+        assert!(r.notice().contains("send was cancelled"), "{}", r.notice());
+
+        // A handover still queued when its job stops leaves the queue and stays in the box: it
+        // must not go by itself after the notice said nothing else was sent.
+        let mut r = Real::new("unqueued");
+        r.tab().apply_live_identity(Some(NEW));
+        let mut queued = job(Stage::Sending, now);
+        queued.from_session = OLD.into();
+        let prompt = queued.prompt.clone();
+        r.tab().in_place = Some(queued);
+        r.chat().editor.set(prompt.clone());
+        let generation = r.tab().pane.as_ref().unwrap().model.chat.generation;
+        r.chat().queue_draft(generation);
+        assert!(r.chat().locked());
+        assert!(!r.st.in_place_tick(now), "queued: it waits");
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::PROMPT_WAIT));
+        assert!(r.tab().in_place.is_none());
+        assert!(!r.chat().locked(), "no longer queued");
+        assert_eq!(r.chat().editor.text, prompt, "the text stays for the user");
+        assert!(r.chat().writes.is_empty());
+    }
+
+    #[test]
+    fn a_handover_with_windows_line_breaks_is_sent_not_refused_after_clear() {
+        // CRLF passes the prompt's own validation but not the gate's paste: before, /clear ran
+        // and the handover was then refused ("unsupported control characters") until the
+        // deadline, the session left cleared.
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions[0].clone();
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(session.id.clone()), account: None };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        st.tabs.get_mut(tab).unwrap().resume_id = Some(session.id.clone());
+        let names = ("Old".to_owned(), "Old".to_owned());
+        let text = "## Goal\r\n\r\nKeep going.\rNext line.\r\n";
+        st.continue_in_place(tab, &session, names, text, (PathBuf::from("C:/handover/a-1.md"), 0)).unwrap();
+        let prompt = st.tabs.get(tab).unwrap().in_place.as_ref().unwrap().prompt.clone();
+        assert_eq!(prompt, "## Goal\n\nKeep going.\nNext line.\n");
+        assert!(super::super::submission::send_bytes(&[], &prompt).is_some(), "the gate takes it");
+        assert!(super::super::submission::send_bytes(&[], text).is_none(), "as it would not the original");
+
+        // Through the gate: sent as the first message, and done.
+        let mut r = Real::new("crlf");
+        let now = Instant::now();
+        r.tab().apply_live_identity(Some(NEW));
+        let mut job = job(Stage::Prompt, now);
+        (job.from_session, job.prompt) = (OLD.into(), prompt);
+        r.tab().in_place = Some(job);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Sending));
+        r.settle(now);
+        assert!(r.chat().writes.iter().any(|w| w == b"\r"), "{:?}", r.chat().error);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none() && r.tab().cli_rename.is_some(), "handed over");
+    }
+
+    #[test]
+    fn the_automatic_yes_waits_out_a_window_that_takes_no_writes_and_gives_up_only_with_one_that_does() {
+        // The window is minimized while Claude Code asks: no key goes, but the two minutes do
+        // not run out meanwhile, and the Yes still goes when the window is back.
+        let (mut r, settled) = prepared_read("read-held", HANDOVER_PATH);
+        set_pending_read(&mut r, HANDOVER_PATH);
+        let long = settled + READ_WAIT * 30;
+        assert!(!r.st.handover_reads_tick(settled, false));
+        assert!(!r.st.handover_reads_tick(long, false), "an hour later, still no key");
+        assert!(r.chat().handover_read.is_some(), "and still armed");
+        assert!(r.chat().writes.is_empty());
+        assert!(r.st.handover_reads_tick(long + Duration::from_secs(1), true));
+        assert_eq!(r.chat().writes, [b"\r".to_vec()]);
+
+        // With a window that does take writes, a prompt that never matches ends the wait.
+        let (mut r, settled) = prepared_read("read-gave-up", HANDOVER_PATH);
+        assert!(!r.st.handover_reads_tick(settled + READ_WAIT + Duration::from_secs(1), true));
+        assert!(r.chat().handover_read.is_none() && r.chat().writes.is_empty());
+    }
+
+    /// Text appended as it is: a record Claude Code is in the middle of writing has no line end.
+    fn write_raw(file: &std::path::Path, text: &str) {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    const OTHER: &str = "cccccccc-0000-4000-8000-000000000003";
+
+    impl Real {
+        /// A second tab like the first, running `session`, behind it.
+        fn second(&mut self, session: &str) -> u64 {
+            let file = Self::transcript_at(&self.root, session);
+            let mut pane = self.st.new_session_pane(crate::view::model::Source::File(file), self.root.clone());
+            (pane.chat.demo, pane.chat.demo_progress, pane.chat.enabled) = (true, true, true);
+            let mut term = Term::empty((80, 12));
+            term.feed("\x1b[?2004h❯ ".as_bytes());
+            let tab = NewTab { label: "u".into(), color: [0; 3], session: None, account: None };
+            let id = self.st.tabs.open(tab, term);
+            let tab = self.st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            assert!(tab.apply_live_identity(Some(session)));
+            self.st.tabs.active = Some(self.id);
+            id
+        }
+    }
+
+    #[test]
+    fn a_handover_held_after_clear_says_so_until_its_tab_is_back() {
+        use crate::handover_in_place::{HELD_TITLE, PROMPT_WAIT};
+        // The session is cleared and the user went to another tab (or minimized the window, or
+        // left a dialog open): the handover waits without a deadline, so it has to say so.
+        for behind in [false, true] {
+            let mut r = Real::new("held-notice");
+            let now = Instant::now();
+            r.tab().apply_live_identity(Some(NEW));
+            let mut job = job(Stage::Prompt, now);
+            job.from_session = OLD.into();
+            r.tab().in_place = Some(job);
+            let id = r.id;
+            if behind {
+                r.st.tabs.active = None;
+            }
+            assert!(!r.st.in_place_tick_in(now, behind));
+            assert!(!r.st.in_place_tick_in(now + HELD_NOTE - Duration::from_millis(1), behind));
+            assert!(r.tab().handover_waiting().is_none() && r.st.info.is_none(), "a moment is not said");
+            assert!(r.st.in_place_tick_in(now + HELD_NOTE, behind), "held for longer: the notice goes up");
+            let bar = r.st.info.as_ref().unwrap();
+            assert_eq!(bar.title(), HELD_TITLE);
+            let notice = r.notice();
+            assert!(notice.contains("was cleared") && notice.contains("Show its tab"), "{notice}");
+            assert!(notice.contains("old-1.md"), "it names the saved file: {notice}");
+            assert!(r.tab().handover_waiting().is_some(), "and the tab is marked");
+            assert!(r.tab().in_place.as_ref().unwrap().seen.alert, "the tray says it once, too");
+            // Said once; an hour later it still waits, with the notice up and nothing typed.
+            let back = now + PROMPT_WAIT * 60;
+            assert!(!r.st.in_place_tick_in(back, behind));
+            assert!(r.chat().writes.is_empty() && r.stage() == Some(Stage::Prompt));
+            assert!(r.st.info.is_some());
+            // Back in front: the handover goes, and the notice and the mark go with it.
+            r.st.tabs.active = Some(id);
+            r.chat().last_output = Some(back - super::super::QUIET);
+            assert!(r.st.in_place_tick_in(back, true));
+            assert_eq!(r.stage(), Some(Stage::Sending), "behind: {behind}");
+            assert!(r.st.info.is_none() && r.tab().handover_waiting().is_none());
+        }
+
+        // Before /clear nothing is lost by waiting, and nothing is said.
+        let mut r = Real::new("held-notice-clear");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        assert!(!r.st.in_place_tick_in(now, false));
+        assert!(!r.st.in_place_tick_in(now + HELD_NOTE * 100, false));
+        assert!(r.st.info.is_none() && r.tab().handover_waiting().is_none());
+
+        // The notice of a job that ends while held (its tab's program ended) gives way to the
+        // reason it stopped, and a notice of somebody else's is never taken down.
+        let (mut r, _file) = Real::auto("held-notice-ended", now);
+        r.tab().in_place.as_mut().unwrap().stage = Stage::Follow;
+        assert!(!r.st.in_place_tick_in(now, false));
+        assert!(r.st.in_place_tick_in(now + HELD_NOTE, false));
+        r.chat().demo = false;
+        assert!(r.st.in_place_tick_in(now + HELD_NOTE, false));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.notice().contains("program ended"), "{}", r.notice());
+        assert!(!r.st.in_place_tick_in(now + HELD_NOTE, true));
+        assert!(r.notice().contains("program ended"), "still there: {}", r.notice());
+    }
+
+    #[test]
+    fn handovers_go_one_at_a_time_and_a_second_one_never_takes_the_front_from_the_first() {
+        // Starting: the first takes the front; the second waits behind it.
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let sessions = [st.sessions[0].clone(), st.sessions[1].clone()];
+        let tabs = sessions.clone().map(|session| {
+            let new = NewTab { label: "t".into(), color: [0; 3], session: Some(session.id.clone()), account: None };
+            let tab = st.tabs.open(new, Term::empty((8, 4)));
+            st.tabs.get_mut(tab).unwrap().resume_id = Some(session.id);
+            tab
+        });
+        let names = || ("Old".to_owned(), "Old".to_owned());
+        let saved = || (PathBuf::from("C:/handover/a-1.md"), 0);
+        st.continue_in_place(tabs[0], &sessions[0], names(), "## Goal", saved()).unwrap();
+        assert_eq!(st.tabs.active, Some(tabs[0]));
+        st.continue_in_place(tabs[1], &sessions[1], names(), "## Goal", saved()).unwrap();
+        assert_eq!(st.tabs.active, Some(tabs[0]), "the front stays with the handover in progress");
+        let queued = |st: &AppState, tab| st.tabs.get(tab).unwrap().in_place.as_ref().unwrap().seen.queued;
+        assert!(!queued(&st, tabs[0]) && queued(&st, tabs[1]));
+        assert!(st.toasts.find(|t| t.contains("follows in its own tab")).is_some());
+
+        // Waiting: the first is past /clear and waits on the gate; the second neither takes the
+        // front nor uses up its own time.
+        let mut r = Real::new("queue");
+        let now = Instant::now();
+        r.tab().apply_live_identity(Some(NEW));
+        let mut first = job(Stage::Prompt, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        gate_refuses(&mut r);
+        let (a, b) = (r.id, r.second(OTHER));
+        let mut next = job(Stage::Clear, now);
+        next.from_session = OTHER.into();
+        next.seen.queued = true;
+        r.st.tabs.get_mut(b).unwrap().in_place = Some(next);
+        let wait = Duration::from_secs(30);
+        for at in [now, now + wait] {
+            assert!(!r.st.in_place_tick(at));
+            assert_eq!(r.st.tabs.active, Some(a));
+            let tab = r.st.tabs.get(b).unwrap();
+            assert!(tab.in_place.as_ref().is_some_and(|job| job.seen.queued && job.stage == Stage::Clear));
+            assert!(tab.pane.as_ref().unwrap().chat.writes.is_empty());
+        }
+        // The first has ended: the second comes to the front, with its whole time ahead of it.
+        r.tab().in_place = None;
+        let later = now + wait;
+        r.st.tabs.get_mut(b).unwrap().pane.as_mut().unwrap().chat.last_output = Some(later - super::super::QUIET);
+        r.st.in_place_tick(later);
+        assert_eq!(r.st.tabs.active, Some(b), "its turn: its tab is shown");
+        let tab = r.st.tabs.get(b).unwrap();
+        let job = tab.in_place.as_ref().unwrap();
+        assert!(!job.seen.queued && job.stage == Stage::Follow, "and its /clear goes: {:?}", job.stage);
+        assert_eq!(tab.pane.as_ref().unwrap().chat.writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
+    }
+
+    #[test]
+    fn closing_the_tab_or_the_window_says_what_becomes_of_a_handover_continuing_there() {
+        let mut r = Real::new("close-note");
+        let now = Instant::now();
+        assert!(r.st.in_place_close_notes(None).is_empty());
+        assert_eq!(r.st.handover_close_note(), None);
+        // Before /clear: nothing was cleared, the file stays.
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        let note = r.st.handover_close_note().unwrap();
+        assert!(note.contains("has not started") && note.contains("old-1.md"), "{note}");
+        // After /clear: the session is cleared and the handover not in it.
+        r.tab().in_place.as_mut().unwrap().stage = Stage::Prompt;
+        let id = r.id;
+        let note = r.st.in_place_close_notes(Some(id)).join(" ");
+        assert!(note.contains("was cleared") && note.contains("has not been sent"), "{note}");
+        assert!(note.contains("old-1.md") && note.contains("Handovers list"), "{note}");
+        assert!(r.st.in_place_close_notes(Some(id + 1)).is_empty(), "another tab's close says nothing of it");
+        assert!(!r.st.ask_quit(), "the window asks first");
+        let Some(crate::dialogs::Dialog::Confirm { text, .. }) = &r.st.dialog else { panic!("a confirmation") };
+        assert!(text.contains("was cleared") && text.contains("old-1.md"), "{text}");
+        // An automatic summary still in memory is lost with the window: said, too.
+        let (r, _file) = Real::auto("close-note-auto", now);
+        let note = r.st.handover_close_note().unwrap();
+        assert!(note.contains("not saved and is lost"), "{note}");
+    }
+
+    #[test]
+    fn a_failed_enter_of_the_handover_waits_for_press_enter_and_never_sends_it_twice() {
+        // The paste went and its Enter could not be written: the handover is on Claude Code's
+        // input. Before, the job went back a step with the box emptied, the user's Press Enter
+        // was not counted as the job's own, and the handover was then pasted and sent again.
+        // One line goes with its Enter in the same call; several lines wait for the input to
+        // show them first.
+        for prompt in [
+            "## Goal: one line",
+            "## Goal
+
+Continue.",
+        ] {
+            a_failed_enter(prompt);
+        }
+    }
+
+    fn a_failed_enter(prompt: &str) {
+        let mut r = Real::new("enter-failed");
+        let now = Instant::now();
+        r.tab().apply_live_identity(Some(NEW));
+        let mut job = job(Stage::Prompt, now);
+        (job.from_session, job.prompt) = (OLD.into(), prompt.into());
+        r.tab().in_place = Some(job);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.chat().fail_enter_once = true;
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert!(!r.st.in_place_tick(now));
+        let pastes =
+            |r: &mut Real| r.chat().writes.iter().filter(|w| String::from_utf8_lossy(w).contains("## Goal")).count();
+        assert_eq!(pastes(&mut r), 1);
+        assert_eq!(r.stage(), Some(Stage::Sending), "the job stays with the text on the input");
+        assert!(r.chat().enter_only() && r.chat().error.is_some(), "the box offers Press Enter");
+        assert_eq!(r.chat().editor.text, prompt, "and keeps the text");
+        // However long the user takes: no second paste, and no deadline while they are asked.
+        let mut later = now;
+        for seconds in [1, 30, 600] {
+            later = now + Duration::from_secs(seconds);
+            r.settle(later);
+            assert!(!r.st.in_place_tick(later));
+        }
+        assert_eq!(pastes(&mut r), 1);
+        assert!(r.tab().in_place.is_some());
+        // Press Enter: that Enter is the job's own, so the handover is done, sent once.
+        let enters = |r: &mut Real| r.chat().writes.iter().filter(|w| *w == b"\r").count();
+        let before = enters(&mut r);
+        if !prompt.contains('\n') {
+            // Claude Code's input shows the pasted line (the fixture's echo is its transcript).
+            r.tab().term = Term::empty((80, 12));
+            r.tab().term.feed(format!("\x1b[?2004h\u{276f} {prompt}").as_bytes());
+        }
+        AppState::retry_enter(r.tab(), later);
+        assert_eq!(enters(&mut r), before + 1, "{prompt:?}: {:?}", r.chat().error);
+        assert!(r.st.in_place_tick(later));
+        let notice = r.notice();
+        assert!(r.tab().in_place.is_none() && r.tab().cli_rename.is_some(), "handed over: {prompt:?} {notice}");
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        r.settle(later);
+        r.st.in_place_tick(later);
+        assert_eq!(pastes(&mut r), 1, "never pasted again");
+    }
+
+    #[test]
+    fn a_record_still_being_written_holds_an_automatic_handover_instead_of_dropping_its_summary() {
+        // In the job's own step, before /clear.
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-unsettled", now);
+        let id = r.id;
+        write_raw(&file, r#"{"type":"last-prompt""#);
+        assert!(!r.st.in_place_tick(now));
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(1)));
+        assert!(r.tab().in_place.as_ref().is_some_and(|job| job.pending_auto.is_some()), "kept, not retried");
+        assert!(r.chat().writes.is_empty() && r.saved().is_empty());
+        assert_eq!(r.st.auto_retries(id), 0);
+        write_raw(&file, ",\"lastPrompt\":\"x\"}\n");
+        // Complete, and bookkeeping only: the step goes on (it saves right before /clear; this
+        // fixture's gate then refuses the command itself, as in the tests above).
+        r.st.in_place_tick(now + Duration::from_secs(2));
+        assert_eq!(r.saved().len(), 1, "complete: it goes on");
+        assert!(r.tab().in_place.as_ref().is_some_and(|job| job.pending_auto.is_none()));
+        assert_eq!(r.st.auto_retries(id), 0);
+
+        // When the summary has just finished.
+        let (mut r, file) = Real::auto("making-unsettled", now);
+        r.tab().in_place = None;
+        let session = session_of(&mut r, &file);
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        write_raw(&file, r#"{"type":"last-prompt""#);
+        r.st.finished_auto_summary(id, session, "## Goal\n\nHeld summary.", stamp);
+        assert!(r.st.take_auto_handover(now).is_some_and(|again| again <= now + Duration::from_secs(1)));
+        assert!(r.st.auto_summary_pending(), "held for the record, not dropped");
+        assert_eq!(r.st.auto_retries(id), 0);
+        write_raw(&file, "}\n");
+        // Complete: taken as a summary of an unchanged session (this fixture cannot start in
+        // place, so it is kept and named), never as one the session moved past.
+        assert_eq!(r.st.take_auto_handover(now + Duration::from_secs(1)), None);
+        assert!(!r.st.auto_summary_pending());
+        assert_eq!(r.saved().len(), 1, "{}", r.notice());
+        assert_eq!(r.st.auto_retries(id), 0);
+
+        // A record that never completes is a change after all, a few seconds on.
+        let (mut r, file) = Real::auto("making-never", now);
+        r.tab().in_place = None;
+        let session = session_of(&mut r, &file);
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        write_raw(&file, r#"{"type":"last-prompt""#);
+        r.st.finished_auto_summary(
+            id,
+            session,
+            "## Goal
+
+Stale.",
+            stamp,
+        );
+        assert!(r.st.take_auto_handover(now).is_some());
+        assert_eq!(r.st.take_auto_handover(now + Duration::from_secs(5)), None);
+        assert!(!r.st.auto_summary_pending() && r.saved().is_empty());
+        assert_eq!(r.st.auto_retries(id), 1);
+    }
+
+    #[test]
+    fn a_clear_stage_timeout_names_what_this_job_met_not_a_notice_left_in_the_box() {
+        use crate::handover_in_place::CLEAR_WAIT;
+        // A notice from the user's own command says the session changed; the handover is held up
+        // by their draft. The reason is the draft, not a session that "could not be verified".
+        let mut r = Real::new("stale-notice-reason");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        r.tab().in_place = Some(first);
+        r.chat().error = Some(AppState::SLASH_SESSION_CHANGED);
+        r.chat().editor.set("my own draft".into());
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.st.in_place_tick(now + CLEAR_WAIT));
+        assert!(r.chat().writes.is_empty() && r.tab().in_place.is_none());
+        let notice = r.notice();
+        assert!(notice.contains("held a draft") && !notice.contains("could not be verified"), "{notice}");
+        assert_eq!(r.chat().editor.text, "my own draft");
+    }
+
+    #[test]
     fn a_cli_menu_holds_the_clear_until_it_is_closed() {
         let mut r = Real::new("menu");
         let now = Instant::now();
         let mut first = job(Stage::Clear, now);
         first.from_session = OLD.into();
         r.tab().in_place = Some(first);
-        r.chat().error = Some(super::super::Reason::Menu.label());
+        gate_refuses(&mut r);
         assert!(!r.st.in_place_tick(now));
         assert_eq!(r.stage(), Some(Stage::Clear), "waits for the gate's own retry");
         assert!(r.chat().writes.is_empty());

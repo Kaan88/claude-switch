@@ -18,7 +18,10 @@ const EARLIER_PROMPTS: usize = 3;
 mod active;
 mod background;
 mod chat;
-pub use background::{BackgroundShell, McpStatus, McpTask, ResultDetails, ShellStatus};
+pub use background::{
+    BackgroundCarry, BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, LaunchKind, Launched,
+    McpStatus, McpTask, ResultDetails, ShellStatus,
+};
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
@@ -27,7 +30,7 @@ mod local;
 pub use local::escape_len;
 mod native_tasks;
 mod notices;
-pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, Question, QuestionOption, ToolCard};
+pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, ToolCard};
 mod tail;
 use decode::*;
 pub(crate) use decode::{LineKind, line_kind};
@@ -70,8 +73,12 @@ pub enum NoticeKind {
     HookMessage,
     /// A hook refused the prompt.
     PromptBlocked,
-    /// A Stop or SubagentStop hook kept Claude working.
+    /// A Stop or SubagentStop hook's feedback ("Stop hook feedback:"): a blocking hook sent
+    /// Claude back to work.
     StopHook,
+    /// A Stop hook stopped Claude (`continue: false`; the summary's `preventedContinuation`),
+    /// with its `stopReason`.
+    HookStopped,
     Memory,
     /// The session recap shown on returning to the terminal.
     Recap,
@@ -96,6 +103,10 @@ pub enum ItemKind {
     },
     Assistant {
         markdown: String,
+        /// A thinking block's text, shown as an answer line when Claude Code shows thinking as
+        /// updates. What Claude thought, not what it said: never read as the turn's answer (a
+        /// goal's status line).
+        thought: bool,
     },
     Tool {
         id: String,
@@ -216,7 +227,23 @@ impl Reader {
     /// Open a session (or an agent transcript). The initial transcript read is bounded by `chunk_bytes`.
     /// A zero bound is allowed; historical loads have their own budget.
     pub fn open(path: impl AsRef<Path>, chunk_bytes: usize) -> io::Result<Self> {
-        let path = path.as_ref();
+        Self::open_with_initial(path, chunk_bytes, chunk_bytes)
+    }
+
+    /// A larger first read need not increase the budget after a replacement or reset.
+    pub fn open_with_initial(path: impl AsRef<Path>, initial_bytes: usize, chunk_bytes: usize) -> io::Result<Self> {
+        let mut reader = Self::open_transcript(path.as_ref(), initial_bytes)?;
+        reader.tail.chunk = chunk_bytes;
+        reader.refresh_agents(&mut Changes::default())?;
+        Ok(reader)
+    }
+
+    /// Only the bounded main transcript tail, with no subagent or sidecar reads.
+    pub fn chat_tail(path: &Path, chunk_bytes: usize) -> io::Result<ChatInfo> {
+        Ok(Self::open_transcript(path, chunk_bytes)?.chat())
+    }
+
+    fn open_transcript(path: &Path, chunk_bytes: usize) -> io::Result<Self> {
         let is_agent = path.parent().and_then(Path::file_name).is_some_and(|name| name == "subagents");
         let subagent_dir = (!is_agent).then(|| path.with_extension("").join("subagents"));
         let mut reader = Self {
@@ -226,7 +253,6 @@ impl Reader {
             subagent_dir,
         };
         reader.initial(&mut Changes::default())?;
-        reader.refresh_agents(&mut Changes::default())?;
         Ok(reader)
     }
 
@@ -251,6 +277,14 @@ impl Reader {
         tasks
     }
 
+    /// The agents and workflows a call's result moved to the background; as for shells, one from
+    /// a replaced turn only while nothing says it is over.
+    pub fn launched(&self) -> Vec<Launched> {
+        let mut launched = self.view.background.launched();
+        launched.retain(|t| t.open || !self.view.active.hides(t.at.offset));
+        launched
+    }
+
     pub fn result_details(&self, id: ItemId) -> Option<&ResultDetails> {
         let ItemKind::Tool { id: tool, .. } = &self.item(id)?.kind else { return None };
         self.view.results.get(tool).map(|(_, r)| &r.details)
@@ -269,6 +303,9 @@ impl Reader {
             });
         }
         info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
+        info.closed_at = info.closed_at.filter(|&at| !self.view.active.hides(at));
+        info.delivery = info.delivery.filter(|at| !self.view.active.hides(*at));
+        info.boundaries.retain(|at, _| !self.view.active.hides(*at));
         info.pending =
             self.items().rev().take_while(|(id, _)| info.prompt.is_none_or(|prompt| id.offset > prompt)).find_map(
                 |(id, item)| matches!(item.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id.offset),
@@ -607,6 +644,26 @@ impl View {
         let background = matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
             && self.background.notification(id(0), &value, task_payload);
         changes.background_changed |= background;
+        // Unlike a queued attachment or a transcript-only copy, this delivery starts a turn.
+        // Track its boundary without making it a composer prompt or gate signal. So do the
+        // other turns nobody typed: a wake-up Claude scheduled, Claude Code's own continuation
+        // (a usage limit that reset, a sleep, a restart) and a host's or its own notice. Their
+        // records are mostly Claude Code's own (`isMeta`) and show nothing, but each starts a
+        // turn that is not the answer to the prompt before it. 2.1.332's bundle names scheduled,
+        // task_notification, auto_continuation, peer, host_synthetic and system as the turn
+        // origins that are not the user's. `turnOrigin` is on a turn's first record, and on the
+        // summary of a compaction made inside the turn, which starts none.
+        let starts_turn = match value["turnOrigin"].as_str() {
+            Some("peer" | "task_notification") => incoming_user,
+            Some("scheduled" | "auto_continuation" | "host_synthetic" | "system") => {
+                kind == LineKind::User && !flag(&value, "isCompactSummary")
+            }
+            _ => false,
+        };
+        if starts_turn && !flag(&value, "queueTranscriptOnly") {
+            self.chat.delivery = self.chat.delivery.max(Some(offset));
+            self.chat.boundary(offset, chat::TurnBoundary::Delivery);
+        }
         if let Some((kind, text)) = notice {
             self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
             return;
@@ -657,6 +714,10 @@ impl View {
         if flag(&value, "isCompactSummary") || flag(&value, "isApiErrorMessage") {
             self.chat.observe(offset, ChatPhase::Unknown);
             let kind = if flag(&value, "isCompactSummary") { NoticeKind::Compaction } else { NoticeKind::ApiError };
+            if kind == NoticeKind::ApiError {
+                // The turn is over: Claude Code waits at its input with the error shown.
+                self.chat.close(offset);
+            }
             let text = [content, &value["content"], &value["message"], &value["error"], &value["error"]["message"]]
                 .into_iter()
                 .map(message_text)
@@ -729,11 +790,20 @@ impl View {
                     self.add(id(0), timestamp, ItemKind::Notice { kind: NoticeKind::Interrupted, text }, changes);
                     if texts.is_empty() && pictures.is_empty() {
                         self.chat.observe(offset, ChatPhase::Active);
+                        // Nothing typed with the Esc: the turn is over (a new prompt moves `latest`).
+                        self.chat.close(offset);
                     }
                 }
                 if !texts.is_empty() || !pictures.is_empty() {
                     let synthetic = flag(&value, "isMeta");
                     if !synthetic {
+                        if let Some(raw) = content.as_str()
+                            && raw.trim_start().starts_with("<command-name>/clear</command-name>")
+                            && let Some((_, args)) = raw.split_once("<command-args>")
+                            && args.split_once("</command-args>").is_some_and(|(args, _)| args.trim().is_empty())
+                        {
+                            self.chat.local_clear = Some(self.chat.local_clear.map_or(offset, |old| old.max(offset)));
+                        }
                         self.chat.prompt = Some(self.chat.prompt.map_or(offset, |old| old.max(offset)));
                         self.chat.observe(offset, ChatPhase::Active);
                     }
@@ -758,6 +828,15 @@ impl View {
                         result.patch = chat::patch(structured);
                     }
                     if self.results.get(tool).is_none_or(|(previous, _)| *previous < at) {
+                        // The command was moved to the background while it ran: the notice is
+                        // in the result's own text, after what the command had printed.
+                        let moved = (result.state == ToolState::Ok && structured["backgroundTaskId"].is_string())
+                            .then(|| blocks(content).find(|block| block["type"] == "tool_result"))
+                            .flatten()
+                            .and_then(|block| background::moved(&block["content"], structured));
+                        if let Some(start) = moved {
+                            self.background.moved(tool, start);
+                        }
                         self.background.result(tool, at, &result.details, structured, result.state == ToolState::Ok);
                         if let Some(end) = self.background.agent_result(tool, &result.lines, structured, result.state) {
                             self.agent_results.insert(tool.into(), (at, end));
@@ -779,8 +858,16 @@ impl View {
                     _ => ChatPhase::Unknown,
                 };
                 self.chat.observe(offset, phase);
+                if phase == ChatPhase::EndTurn {
+                    self.chat.boundary(offset, chat::TurnBoundary::AssistantEnd);
+                }
                 if let Some(markdown) = content.as_str().filter(|s| !s.is_empty()) {
-                    self.add(id(0), timestamp, ItemKind::Assistant { markdown: markdown.into() }, changes);
+                    self.add(
+                        id(0),
+                        timestamp,
+                        ItemKind::Assistant { thought: false, markdown: markdown.into() },
+                        changes,
+                    );
                 }
                 // With thinking shown as updates, Claude Code shows a thinking block's text as an answer
                 // line ("· summary"): it is what Claude says to the user, often the only answer to a
@@ -789,14 +876,19 @@ impl View {
                 for (i, block) in blocks(content).enumerate() {
                     if let Some(text) = notices::thought(block) {
                         let kind = if updates {
-                            ItemKind::Assistant { markdown: text }
+                            ItemKind::Assistant { thought: true, markdown: text }
                         } else {
                             ItemKind::Notice { kind: NoticeKind::Thought, text }
                         };
                         self.add(id(i), timestamp, kind, changes);
                     } else if block["type"] == "text" {
                         if let Some(text) = block["text"].as_str().filter(|s| !s.is_empty()) {
-                            self.add(id(i), timestamp, ItemKind::Assistant { markdown: text.into() }, changes);
+                            self.add(
+                                id(i),
+                                timestamp,
+                                ItemKind::Assistant { thought: false, markdown: text.into() },
+                                changes,
+                            );
                         }
                     } else if let Some((tool, name, input)) = tool_use(block) {
                         let item = ItemKind::Tool {

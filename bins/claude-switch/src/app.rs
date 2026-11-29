@@ -57,6 +57,7 @@ impl AppState {
             self.toasts.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
+            self.autosave.due,
             self.usage_warnings.next,
             self.usage.popup.due,
             self.usage.cache_retry_at().filter(|_| self.config.show_usage),
@@ -77,12 +78,28 @@ impl AppState {
     }
 
     pub(crate) fn write_window(&mut self) -> Result<(), claude_switch_core::Refusal> {
+        self.autosave_drain();
+        let text = self.window_text();
+        winfile::save_text(self.source.window_file().as_deref(), &text)?;
+        self.autosave.window_written(text);
+        Ok(())
+    }
+
+    /// window.ini as it would be written now (the splitters' places taken in first).
+    pub(crate) fn window_text(&mut self) -> String {
         self.win_file.split = self.splitter.to_setting();
         self.win_file.session_split = self.session_view.splitter.to_setting();
         let panel = self.session_view.markdown;
         (self.win_file.markdown_split, self.win_file.markdown_reading) =
             (panel.split.to_setting(), panel.reading.key().to_owned());
-        winfile::save(self.source.window_file().as_deref(), &self.win_file)
+        // The folded folders, and the Chat drawer's height as last dragged in the shown tab.
+        let mut collapsed: Vec<String> = self.collapsed.iter().cloned().collect();
+        collapsed.sort_unstable();
+        self.win_file.collapsed = collapsed;
+        if let Some(height) = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|p| p.chat.drawer_height()) {
+            self.win_file.chat_drawer = Some(height);
+        }
+        winfile::to_text(&self.win_file)
     }
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target, x: f32) {
@@ -176,8 +193,12 @@ impl AppState {
                 }
             }
             Target::UndoHide => self.undo_hidden(now),
+            Target::SearchInConversations => self.toggle_conversation_search(now),
+            Target::SearchField(field) => self.pick_field(field),
             Target::InfoClose => self.info = None,
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
+            Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
+            Target::Info(crate::resume_tabs::REREAD) => self.autosave_reread(now, true),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
                 self.info = None;
                 let job = u64::from(id - crate::handover_jobs::INFO_RETRY);
@@ -190,6 +211,7 @@ impl AppState {
     }
 
     pub(crate) fn after_search(&mut self) {
+        self.forget_empty_scope();
         if self.conversation_search.on {
             self.restart_conversation_search(std::time::Instant::now());
         }
@@ -381,6 +403,10 @@ impl AppState {
                     self.after_search();
                 }
                 KeyName::Escape => self.focus = Focus::List,
+                KeyName::Enter if self.offers_conversation_search() => self.toggle_conversation_search(now),
+                KeyName::Left | KeyName::Right if mods.alt && !mods.ctrl && self.step_field(name == KeyName::Right) => {
+                    self.key_used = true;
+                }
                 KeyName::Enter => self.command(now, actions::OPEN_LAST, None),
                 KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown => {
                     list::key(self, &name);

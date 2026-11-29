@@ -13,6 +13,9 @@ use serde_json::Value;
 use super::incoming::{field, result};
 use super::{AgentEnd, ItemId, ToolState, chat};
 
+mod watch;
+pub use watch::{BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellStatus {
     Running,
@@ -37,6 +40,8 @@ pub enum McpStatus {
     Completed,
     Failed,
     Stopped,
+    /// A notification arrived without a recognized outcome.
+    Reported,
 }
 
 /// A background MCP task as the transcript records it.
@@ -56,6 +61,31 @@ pub struct McpTask {
     /// The notification's summary and result, when it ended with one (at most 64 KiB).
     pub summary: Option<String>,
     pub result: Option<String>,
+}
+
+/// What a tool call's result moved to the background (`toolUseResult.status: "async_launched"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchKind {
+    /// An Agent call that runs in the background (also one Ctrl+B moved there).
+    Agent,
+    /// A Workflow call.
+    Workflow,
+}
+
+/// A background agent or workflow as the transcript records it: started by its call's result,
+/// over once a `<task-notification>` or a stop names its task id. Claude Code 2.1.332 writes
+/// `{status: "async_launched", agentId, isAsync, …}` for an agent (the notification's task id is
+/// the agent's id) and `{status: "async_launched", taskId, taskType: "local_workflow", runId, …}`
+/// for a workflow; a TaskStop's result is `{task_id, task_type, message, command}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launched {
+    /// The result that named it.
+    pub at: ItemId,
+    /// Claude Code's task id.
+    pub id: String,
+    pub kind: LaunchKind,
+    /// Nothing has named it since: it may still run.
+    pub open: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,7 +113,10 @@ fn saved_path(line: &str) -> Option<&str> {
 
 #[derive(Default)]
 pub(super) struct Background {
-    launches: BTreeMap<String, (ItemId, String, Option<i64>)>,
+    /// Shell calls by tool use id: their row, command, start time and whether they asked to run
+    /// in the background. One that did not is kept only until its result shows it stayed in
+    /// the foreground.
+    launches: BTreeMap<String, (ItemId, String, Option<i64>, bool)>,
     starts: BTreeMap<String, Start>,
     status: BTreeMap<String, (ItemId, ShellStatus, Option<i64>)>,
     observers: BTreeMap<String, (String, bool)>,
@@ -91,14 +124,28 @@ pub(super) struct Background {
     /// MCP tool calls by tool use id: their row and start time.
     mcp_calls: BTreeMap<String, (ItemId, Option<i64>)>,
     /// MCP tasks started, by task id: the call's row, start time, server task id and name.
-    mcp_starts: BTreeMap<String, (ItemId, Option<i64>, String, String)>,
+    mcp_starts: BTreeMap<String, McpStart>,
     /// How each MCP task ended, by task id.
     mcp_ends: BTreeMap<String, McpEnd>,
+    /// Even an unlabeled notification closes a matching MCP task. Retain just its status and
+    /// position so it can match a start loaded later from an earlier page.
+    notifications: BTreeMap<String, McpEnd>,
+    /// Agents and workflows a call's result moved to the background, by task id: the result's
+    /// row and what it is.
+    launched: BTreeMap<String, (ItemId, LaunchKind)>,
     /// Agent (or Task) calls by tool use id: whether they asked to run in the background.
     agent_calls: BTreeMap<String, bool>,
     /// The newest `<task-notification>` status by task id. A background agent's task id is its
     /// agent id (the `agent-<id>.jsonl` file's).
     agent_ends: BTreeMap<String, (ItemId, AgentEnd)>,
+}
+
+struct McpStart {
+    tool: ItemId,
+    at: ItemId,
+    time: Option<i64>,
+    job: String,
+    name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,9 +161,12 @@ struct McpEnd {
 const MCP_RESULT_MAX: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Start {
+pub(super) struct Start {
     id: String,
     output: String,
+    /// The id is the one in the record's structured result, which Claude Code writes: not a
+    /// line the command may have printed itself.
+    sure: bool,
 }
 
 pub(super) fn bounded_text(content: &Value) -> String {
@@ -129,9 +179,17 @@ pub(super) fn bounded_text(content: &Value) -> String {
         }
         let raw = &raw[..raw.floor_char_boundary(raw.len().min(cap - 1))];
         let start = raw.trim_start();
-        if !["Command running in background", "Stopped task ", "<retrieval_status>", "<task_id>", "MCP tool \""]
-            .iter()
-            .any(|prefix| start.starts_with(prefix))
+        if ![
+            "Command running in background",
+            "Command was moved to the background",
+            "Stopped task ",
+            "Successfully stopped task: ",
+            "<retrieval_status>",
+            "<task_id>",
+            "MCP tool \"",
+        ]
+        .iter()
+        .any(|prefix| start.starts_with(prefix))
             && ![b"https://".as_slice(), b"http://"]
                 .into_iter()
                 .any(|scheme| raw.as_bytes().windows(scheme.len()).any(|window| window.eq_ignore_ascii_case(scheme)))
@@ -155,12 +213,12 @@ impl Background {
         if matches!(name, "Agent" | "Task") {
             self.agent_calls.insert(tool.into(), input["run_in_background"] == true);
         }
-        if name == "Bash"
-            && input["run_in_background"].as_bool() == Some(true)
+        if matches!(name, "Bash" | "PowerShell")
             && let Some(command) = input["command"].as_str()
         {
-            self.launches
-                .insert(tool.into(), (item, command.chars().take(240).collect(), timestamp.and_then(chat::clock_ms)));
+            let asked = input["run_in_background"].as_bool() == Some(true);
+            let command = command.chars().take(240).collect();
+            self.launches.insert(tool.into(), (item, command, timestamp.and_then(chat::clock_ms), asked));
         }
         if matches!(name, "TaskOutput" | "TaskStop" | "KillShell" | "BashOutput")
             && let Some(id) = input["task_id"].as_str().or_else(|| input["shell_id"].as_str()).filter(|id| valid_id(id))
@@ -170,18 +228,47 @@ impl Background {
         }
     }
 
+    /// A shell call's result says Claude Code moved the command to the background ([`moved`]).
+    pub(super) fn moved(&mut self, tool: &str, start: Start) {
+        self.starts.insert(tool.into(), start);
+    }
+
     pub(super) fn result(&mut self, tool: &str, at: ItemId, details: &ResultDetails, structured: &Value, ok: bool) {
         // A text match is anchored to the Bash tool's own startup result, never assistant prose.
         if ok && let Some(start) = start(&details.text, structured) {
             self.starts.insert(tool.into(), start);
         }
-        if ok && let Some((name, job, id)) = mcp_start(&details.text) {
-            let (item, start) = self
-                .mcp_calls
-                .get(tool)
-                .copied()
-                .unwrap_or((at, details.timestamp.as_deref().and_then(chat::clock_ms)));
-            self.mcp_starts.insert(id.into(), (item, start, job.into(), name.into()));
+        // A shell call that neither asked for the background nor was moved there is over.
+        if !self.starts.contains_key(tool) && self.launches.get(tool).is_some_and(|(_, _, _, asked)| !asked) {
+            self.launches.remove(tool);
+        }
+        if ok
+            && let Some(&(item, start)) = self.mcp_calls.get(tool)
+            && let Some((name, job, id)) = mcp_start(&details.text)
+            && self.mcp_starts.get(id).is_none_or(|old| old.at < at)
+        {
+            self.mcp_starts
+                .insert(id.into(), McpStart { tool: item, at, time: start, job: job.into(), name: name.into() });
+        }
+        if ok && structured["status"] == "async_launched" {
+            let task = match structured["taskType"].as_str() {
+                Some("local_workflow") => structured["taskId"].as_str().map(|id| (id, LaunchKind::Workflow)),
+                None => structured["agentId"].as_str().map(|id| (id, LaunchKind::Agent)),
+                Some(_) => None,
+            };
+            if let Some((id, kind)) = task.filter(|(id, _)| valid_id(id))
+                && self.launched.get(id).is_none_or(|(old, _)| *old < at)
+            {
+                self.launched.insert(id.into(), (at, kind));
+            }
+        }
+        // A stop of any background task names it (`task_id`, `task_type`): it is over, as after
+        // a notification.
+        if ok
+            && structured["task_type"].is_string()
+            && let Some(id) = structured["task_id"].as_str().filter(|id| valid_id(id))
+        {
+            self.note_notification(at, id, Some("stopped"), details.timestamp.as_deref());
         }
         // A stop of an MCP task: the structured result says so, or a stop named a known task.
         let stopped = if structured["task_type"] == "mcp_task" {
@@ -297,6 +384,11 @@ impl Background {
             let origin = if value["type"] == "attachment" { &attachment["origin"] } else { &value["origin"] };
             if let Some((id, end)) = mcp_notification(at, raw, origin, time) {
                 self.mcp_end(id, end);
+            } else if let Some(header) = raw.strip_prefix("<task-notification>") {
+                let header = header.split_once("<result>").map_or(header, |(before, _)| before);
+                if let Some(id) = field(header, "task-id").filter(|id| valid_id(id)) {
+                    self.note_notification(at, id, field(header, "status"), time);
+                }
             }
             return true;
         }
@@ -312,9 +404,20 @@ impl Background {
             if let Some((id, status)) = task.zip(value["status"].as_str()) {
                 self.note_agent(at, id, status);
             }
+            if let Some(id) = task.filter(|id| valid_id(id)) {
+                self.note_notification(at, id, value["status"].as_str(), time);
+            }
             return true;
         }
         false
+    }
+
+    fn note_notification(&mut self, at: ItemId, id: &str, status: Option<&str>, time: Option<&str>) {
+        if self.notifications.get(id).is_none_or(|old| old.at < at) {
+            let status = mcp_status(status);
+            let time = time.and_then(chat::clock_ms);
+            self.notifications.insert(id.into(), McpEnd { at, status, time, summary: None, result: None });
+        }
     }
 
     fn mcp_end(&mut self, id: String, end: McpEnd) {
@@ -333,15 +436,19 @@ impl Background {
         let mut tasks: Vec<McpTask> = self
             .mcp_starts
             .iter()
-            .map(|(id, (tool, start_ms, job, name))| {
-                let end = self.mcp_ends.get(id).filter(|end| end.at > *tool);
+            .map(|(id, start)| {
+                let end = self
+                    .mcp_ends
+                    .get(id)
+                    .filter(|end| end.at > start.at)
+                    .or_else(|| self.notifications.get(id).filter(|end| end.at > start.at));
                 McpTask {
-                    tool: *tool,
+                    tool: start.tool,
                     id: id.clone(),
-                    job: job.clone(),
-                    name: name.clone(),
+                    job: start.job.clone(),
+                    name: start.name.clone(),
                     status: end.map_or(McpStatus::Running, |e| e.status),
-                    start_ms: *start_ms,
+                    start_ms: start.time,
                     end_ms: end.and_then(|e| e.time),
                     summary: end.and_then(|e| e.summary.clone()),
                     result: end.and_then(|e| e.result.clone()),
@@ -352,10 +459,25 @@ impl Background {
         tasks
     }
 
+    /// The agents and workflows moved to the background, in transcript order.
+    pub(super) fn launched(&self) -> Vec<Launched> {
+        let mut launched: Vec<Launched> = self
+            .launched
+            .iter()
+            .map(|(id, &(at, kind))| {
+                let open = self.notifications.get(id).is_none_or(|end| end.at <= at);
+                Launched { at, id: id.clone(), kind, open }
+            })
+            .collect();
+        launched.sort_unstable_by_key(|task| task.at);
+        launched
+    }
+
     pub(super) fn shells(&self) -> Vec<BackgroundShell> {
         let mut unique = BTreeMap::<&str, BackgroundShell>::new();
-        for (tool, (item, command, start_ms)) in &self.launches {
-            let Some(start) = self.starts.get(tool) else { continue };
+        for (tool, (item, command, start_ms, asked)) in &self.launches {
+            // A call that did not ask for the background is there only by Claude Code's word.
+            let Some(start) = self.starts.get(tool).filter(|start| *asked || start.sure) else { continue };
             let (status, end_ms) = self
                 .status
                 .get(&start.id)
@@ -387,19 +509,81 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn start(text: &str, structured: &Value) -> Option<Start> {
-    let pair = structured["backgroundTaskId"]
-        .as_str()
-        .zip(structured["outputFile"].as_str().or_else(|| structured["outputPath"].as_str()));
+    let task = structured["backgroundTaskId"].as_str();
+    let pair = task.zip(structured["outputFile"].as_str().or_else(|| structured["outputPath"].as_str()));
     let (id, output) = pair.or_else(|| {
         let rest = text.trim_start().strip_prefix("Command running in background with ID: ")?;
         let (id, output) = rest.split_once(". Output is being written to: ")?;
+        Some((id, output))
+    })?;
+    started(id, output, task == Some(id))
+}
+
+/// A shell command Claude Code moved to the background while it ran: its time ran out, a
+/// message arrived for Claude, or the user pressed Ctrl+B (2.1.332: "Command did not complete
+/// within its 120s timeout and was moved to the background (ID: b1). Output is being written
+/// to: ...", "Command was moved to the background (ID: b1) so that a message ... Output is
+/// being written to: ...", "Command was manually backgrounded by user with ID: b1. Output is
+/// being written to: ..."). The notice follows whatever the command had printed, so it is found
+/// by the task id of the record's structured result, which the command can neither know nor
+/// write.
+pub(super) fn moved(content: &Value, structured: &Value) -> Option<Start> {
+    let id = structured["backgroundTaskId"].as_str().filter(|id| valid_id(id))?;
+    let marks = [format!("(ID: {id})"), format!("with ID: {id}. ")];
+    chat::result_text(content).take(32).find_map(|text| {
+        let at = marks.iter().filter_map(|mark| text.rfind(mark.as_str())).max()?;
+        let (_, output) = text[at..].split_once("Output is being written to: ")?;
+        started(id, output, true)
+    })
+}
+
+/// The task and the file its output goes to, from what follows "Output is being written to: ".
+fn started(id: &str, output: &str, sure: bool) -> Option<Start> {
+    let output = output.lines().next()?;
+    let output = output.split_once(". You will be notified when it completes").map_or(output, |(p, _)| p);
+    let output = output.trim().strip_prefix('`').and_then(|p| p.strip_suffix('`')).unwrap_or(output.trim());
+    let output = output.strip_suffix('.').unwrap_or(output);
+    (valid_id(id) && (1..=4096).contains(&output.len()) && !output.chars().any(char::is_control)).then(|| Start {
+        id: id.into(),
+        output: output.into(),
+        sure,
+    })
+}
+
+/// What a watch of the main transcript needs of a started task: its id, even when the output file
+/// is not named or the notice is Claude Code's "moved to the background" one.
+fn start_tolerant(text: &str, structured: &Value) -> Option<Start> {
+    let text = text.trim_start();
+    let from_text = || {
+        let (id, output) = if let Some(rest) = text.strip_prefix("Command running in background with ID: ") {
+            rest.split_once(". Output is being written to: ")?
+        } else {
+            let (id, rest) = text.strip_prefix("Command was moved to the background (ID: ")?.split_once(')')?;
+            (id, rest.split_once("Output is being written to: ")?.1)
+        };
         let output = output.lines().next()?;
         let output = output.split_once(". You will be notified when it completes").map_or(output, |(p, _)| p);
         Some((id, output))
-    })?;
-    let output = output.trim().strip_prefix('`').and_then(|p| p.strip_suffix('`')).unwrap_or(output.trim());
-    (valid_id(id) && (1..=4096).contains(&output.len()) && !output.chars().any(char::is_control))
-        .then(|| Start { id: id.into(), output: output.into() })
+    };
+    let parsed = from_text();
+    let id = structured["backgroundTaskId"].as_str().or(parsed.map(|(id, _)| id)).filter(|id| valid_id(id))?;
+    let output = structured["outputFile"]
+        .as_str()
+        .or_else(|| structured["outputPath"].as_str())
+        .or_else(|| parsed.filter(|(named, _)| *named == id).map(|(_, path)| path))
+        .unwrap_or_default()
+        .trim();
+    let output = output.strip_prefix('`').and_then(|p| p.strip_suffix('`')).unwrap_or(output);
+    let output = if output.len() <= 4096 && !output.chars().any(char::is_control) { output } else { "" };
+    let sure = structured["backgroundTaskId"].as_str() == Some(id);
+    Some(Start { id: id.into(), output: output.into(), sure })
+}
+
+fn agent_waiting(summary: Option<&str>) -> bool {
+    summary.is_some_and(|line| {
+        let line = line.trim().trim_end_matches('.');
+        line.starts_with("Agent \"") && line.ends_with("\" is waiting on its own background work")
+    })
 }
 
 /// `MCP tool "server/tool" started server-side task JOB. It was moved to the background as task
@@ -417,21 +601,26 @@ fn mcp_start(text: &str) -> Option<(&str, &str, &str)> {
 /// A `<task-notification>` of an MCP task: by its origin (`taskKind: mcp-task`) or its summary
 /// ("MCP task JOB (server/tool) completed.").
 fn mcp_notification(at: ItemId, raw: &str, origin: &Value, time: Option<&str>) -> Option<(String, McpEnd)> {
-    let id = field(raw, "task-id").filter(|id| valid_id(id))?;
-    let summary = field(raw, "summary");
+    let header = raw.split_once("<result>").map_or(raw, |(before, _)| before);
+    let id = field(header, "task-id").filter(|id| valid_id(id))?;
+    let summary = field(header, "summary");
     if origin["taskKind"] != "mcp-task" && !summary.is_some_and(|s| s.starts_with("MCP task ")) {
         return None;
     }
-    let status = match field(raw, "status")? {
-        "completed" | "finished" => McpStatus::Completed,
-        "failed" | "error" => McpStatus::Failed,
-        "stopped" | "killed" | "cancelled" | "canceled" => McpStatus::Stopped,
-        _ => return None,
-    };
+    let status = mcp_status(field(header, "status"));
     // The result is the notification's last part and may itself hold any text.
     let result = result(raw).map(|rest| rest[..rest.floor_char_boundary(MCP_RESULT_MAX)].to_owned());
     let summary = summary.map(|s| s.chars().take(400).collect());
     Some((id.into(), McpEnd { at, status, time: time.and_then(chat::clock_ms), summary, result }))
+}
+
+fn mcp_status(status: Option<&str>) -> McpStatus {
+    match status {
+        Some("completed" | "finished") => McpStatus::Completed,
+        Some("failed" | "error") => McpStatus::Failed,
+        Some("stopped" | "killed" | "cancelled" | "canceled") => McpStatus::Stopped,
+        _ => McpStatus::Reported,
+    }
 }
 
 fn status_xml(text: &str) -> Option<(&str, ShellStatus)> {
@@ -451,15 +640,28 @@ fn status_xml(text: &str) -> Option<(&str, ShellStatus)> {
 
 fn status(raw: &str, code: Option<i32>) -> Option<ShellStatus> {
     match raw {
-        "completed" | "failed" | "finished" => Some(ShellStatus::Finished(code)),
+        "completed" | "failed" | "finished" | "error" => Some(ShellStatus::Finished(code)),
         "stopped" | "killed" | "cancelled" | "canceled" => Some(ShellStatus::Killed),
         _ => None,
     }
 }
 
 fn stopped_task(text: &str, id: &str) -> bool {
-    text.strip_prefix("Stopped task ")
-        .is_some_and(|s| s == id || s.strip_prefix(id).is_some_and(|suffix| suffix.starts_with([' ', '.', ':'])))
+    ["Stopped task ", "Successfully stopped task: ", "Task "].into_iter().any(|prefix| {
+        let Some(rest) = text.trim_start().strip_prefix(prefix).and_then(|s| s.strip_prefix(id)) else { return false };
+        if prefix == "Task " { rest == " is stopped." } else { rest.is_empty() || rest.starts_with([' ', '.', ':']) }
+    })
+}
+
+/// Called only for a successful TaskStop / KillShell result, bound to its requested task.
+fn stopped_id(text: &str, structured: &Value, id: &str) -> bool {
+    let matches = |value: &Value| value["task_id"] == id && value["task_type"].as_str().is_some_and(|s| !s.is_empty());
+    matches(structured)
+        || stopped_task(text, id)
+        || (text.trim_start().starts_with('{')
+            && serde_json::from_str::<Value>(text).is_ok_and(|value| {
+                matches(&value) || value["message"].as_str().is_some_and(|message| stopped_task(message, id))
+            }))
 }
 
 #[cfg(test)]
@@ -501,7 +703,7 @@ mod tests {
             result("good", "b1"),
             tool("unflagged", "Bash", false),
             result("unflagged", "b2"),
-            tool("other", "PowerShell", true),
+            tool("other", "Write", true),
             result("other", "b3"),
             tool("started", "Bash", true),
         ];
@@ -603,5 +805,270 @@ mod tests {
         reader.poll().unwrap();
         let failed = reader.mcp_tasks().into_iter().find(|t| t.id == "kfixture2").unwrap();
         assert_eq!((failed.status, failed.result.as_deref()), (McpStatus::Failed, Some("boom")));
+    }
+
+    #[test]
+    fn an_unlabeled_or_unknown_status_notification_closes_only_its_matching_mcp_start() {
+        let dir = TempDir::new("background-mcp-notifications");
+        let path = dir.0.join("session.jsonl");
+        let start = |tool: &str, id| {
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":[
+                {"type":"text","text":format!("MCP tool \"opencode/opencode_run\" started server-side task job_demo. It was moved to the background as task {id} and keeps running on the server.")}
+            ]}]}})
+        };
+        let notice = |id, status| {
+            json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+                "message":{"content":format!("<task-notification><task-id>{id}</task-id><status>{status}</status></task-notification>")}})
+        };
+        let rows = |values: Vec<Value>| values.into_iter().map(|row| row.to_string() + "\n").collect::<String>();
+        let call = |id: &str, name: &str| {
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":id,"name":name,"input":{}}
+            ]}})
+        };
+        put(
+            &path,
+            &rows(vec![
+                notice("kone", "completed"),
+                call("one", "mcp__opencode__opencode_run"),
+                start("one", "kone"),
+                call("two", "mcp__opencode__opencode_run"),
+                start("two", "ktwo"),
+                call("grep", "Bash"),
+                start("grep", "kfixture"),
+                start("unknown", "kunpaired"),
+            ]),
+        );
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        assert_eq!(reader.mcp_tasks().len(), 2, "the same text from Bash or an unpaired result opens nothing");
+        assert!(
+            reader.mcp_tasks().iter().all(|task| task.status == McpStatus::Running),
+            "old report, before the start"
+        );
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        let before = reader.chat().latest;
+        write!(file, "{}", rows(vec![notice("other", "failed"), notice("kone", "unexpected")])).unwrap();
+        assert!(reader.poll().unwrap().background_changed);
+        let [running, done] = reader.mcp_tasks().try_into().unwrap();
+        assert_eq!((running.id.as_str(), running.status), ("ktwo", McpStatus::Running));
+        assert_eq!((done.id.as_str(), done.status), ("kone", McpStatus::Reported));
+        assert_eq!(reader.chat().latest, before, "a delivery leaves the composer's gate signal alone");
+        assert!(reader.chat().delivery.is_some(), "no summary needed to start a delivery turn");
+        assert_eq!(reader.chat().prompt, None, "the new turn is not a human prompt");
+    }
+
+    #[test]
+    fn background_agents_and_workflows_are_open_from_their_launch_until_a_notification_or_a_stop() {
+        let dir = TempDir::new("background-launched");
+        let path = dir.0.join("session.jsonl");
+        let call = |id: &str, name: &str| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":{}}]}});
+        // As Claude Code 2.1.332 records them: the launch in the result's `toolUseResult`.
+        let result = |tool: &str, structured: Value| {
+            json!({"type":"user","toolUseResult":structured,"message":{"content":[
+                {"type":"tool_result","tool_use_id":tool,"content":[{"type":"text","text":"Running in the background."}]}
+            ]}})
+        };
+        let agent = |tool: &str, id: &str| {
+            result(tool, json!({"status":"async_launched","agentId":id,"isAsync":true,"canReadOutputFile":true}))
+        };
+        let workflow = |tool: &str, id: &str| {
+            result(tool, json!({"status":"async_launched","taskId":id,"taskType":"local_workflow","runId":"wf_1"}))
+        };
+        let notice = |id: &str| {
+            json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+                "message":{"content":format!("<task-notification>\n<task-id>{id}</task-id>\n<tool-use-id>t</tool-use-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>")}})
+        };
+        let queued = |id: &str| {
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification",
+                "prompt":format!("<task-notification>\n<task-id>{id}</task-id>\n<status>failed</status>\n</task-notification>")}})
+        };
+        let stop = |tool: &str, id: &str| {
+            result(
+                tool,
+                json!({"message":format!("Successfully stopped task: {id}"),"task_id":id,
+                    "task_type":"local_workflow","command":"review"}),
+            )
+        };
+        let rows = |values: Vec<Value>| values.into_iter().map(|row| row.to_string() + "\n").collect::<String>();
+        put(
+            &path,
+            &rows(vec![
+                // A report recorded before the launch says nothing about it.
+                notice("aone"),
+                call("t1", "Agent"),
+                agent("t1", "aone"),
+                call("t2", "Agent"),
+                agent("t2", "atwo"),
+                call("t3", "Workflow"),
+                workflow("t3", "wone"),
+                call("t4", "Workflow"),
+                workflow("t4", "wtwo"),
+                // A foreground agent's result, a shell's and an unknown kind open nothing.
+                call("t5", "Agent"),
+                result("t5", json!({"status":"completed","agentId":"athree"})),
+                call("t6", "Bash"),
+                result("t6", json!({"backgroundTaskId":"bshell","outputFile":"C:/tmp/out"})),
+                call("t7", "Monitor"),
+                result("t7", json!({"status":"async_launched","taskId":"mone","taskType":"monitor_ws"})),
+            ]),
+        );
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        let open = |reader: &Reader| {
+            reader.launched().into_iter().filter(|t| t.open).map(|t| (t.id, t.kind)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            open(&reader),
+            [
+                ("aone".to_owned(), LaunchKind::Agent),
+                ("atwo".to_owned(), LaunchKind::Agent),
+                ("wone".to_owned(), LaunchKind::Workflow),
+                ("wtwo".to_owned(), LaunchKind::Workflow)
+            ]
+        );
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        // A report that starts a turn, one handed into a running turn, and a stop.
+        let more = vec![notice("aone"), queued("wone"), call("t8", "TaskStop"), stop("t8", "wtwo")];
+        write!(file, "{}", rows(more)).unwrap();
+        assert!(reader.poll().unwrap().background_changed);
+        assert_eq!(open(&reader), [("atwo".to_owned(), LaunchKind::Agent)]);
+        assert_eq!(reader.launched().len(), 4, "the reported ones are kept, closed");
+    }
+
+    #[test]
+    fn a_turn_claude_code_starts_by_itself_is_a_delivery_and_a_typed_prompt_is_not() {
+        use crate::transcript::PriorTurn;
+        let dir = TempDir::new("background-turn-origins");
+        let path = dir.0.join("session.jsonl");
+        let rows = |values: Vec<Value>| values.into_iter().map(|row| row.to_string() + "\n").collect::<String>();
+        let answer = json!({"type":"assistant","message":{"stop_reason":"end_turn",
+            "content":[{"type":"text","text":"Done."}]}});
+        let hello = json!({"type":"user","turnOrigin":"human","message":{"content":"Hello"}});
+        put(&path, &rows(vec![hello, answer.clone()]));
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        assert_eq!(reader.chat().delivery, None, "the user's own prompt");
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        // As Claude Code 2.1.332 writes a wake-up Claude scheduled, its own continuation and a
+        // notice of its own: records of its own that show nothing and start a turn.
+        for (origin, meta, text) in [
+            ("scheduled", true, "Check the build."),
+            ("auto_continuation", true, "Your claude.ai usage limit has reset. Continue the task you were working on."),
+            ("system", true, "[Cross-session idle notice] another session is idle"),
+            ("host_synthetic", false, "<system-reminder>The session moved.</system-reminder>"),
+        ] {
+            let before = reader.chat();
+            let wake = json!({"type":"user","isMeta":meta,"turnOrigin":origin,"message":{"content":text}});
+            write!(file, "{}", rows(vec![wake])).unwrap();
+            reader.poll().unwrap();
+            let after = reader.chat();
+            assert!(after.delivery > before.delivery, "{origin}");
+            assert!(after.delivery > after.latest.map(|(at, _)| at), "{origin}: the turn before it is not the newest");
+            assert_eq!(after.prompt, before.prompt, "{origin}: not a prompt of the user's");
+            let start = after.delivery.unwrap();
+            write!(file, "{}", rows(vec![answer.clone()])).unwrap();
+            reader.poll().unwrap();
+            let end = reader.chat().latest.unwrap().0;
+            assert_eq!(reader.chat().turn_end_before(start, end + 1), PriorTurn::Ended(end), "{origin}");
+            // The turn before it ended before the delivery, not with the delivery's answer.
+            let prior = before.latest.unwrap().0;
+            assert_eq!(reader.chat().turn_end_before(prior - 1, end + 1), PriorTurn::Ended(prior), "{origin}");
+        }
+        // Claude Code's other records of its own (a Stop hook's feedback) start no turn, nor does
+        // the summary of a compaction made inside such a turn, which carries the turn's origin.
+        let before = reader.chat().delivery;
+        let feedback = json!({"type":"user","isMeta":true,"message":{"content":"Stop hook feedback: run the tests"}});
+        let summary = json!({"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,
+            "turnOrigin":"scheduled","message":{"content":"This session is being continued from a previous conversation."}});
+        write!(file, "{}", rows(vec![feedback, summary])).unwrap();
+        reader.poll().unwrap();
+        assert_eq!(reader.chat().delivery, before);
+    }
+
+    #[test]
+    fn a_powershell_launch_and_a_command_moved_to_the_background_while_it_ran_are_background_shells() {
+        let dir = TempDir::new("background-moved");
+        let path = dir.0.join("session.jsonl");
+        let call = |id: &str, name: &str, input: Value| json!({"type":"assistant","message":{"content":[{"id":id,"type":"tool_use","name":name,"input":input}]}});
+        let result = |id: &str, structured: Value, text: String| {
+            json!({"type":"user","toolUseResult":structured,
+                "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":text}]}})
+        };
+        let tail = "You will be notified when it completes. It is running now: do not start a second copy while \
+                    it runs.\nSession cwd remains C:\\work";
+        // As Claude Code 2.1.332 writes them.
+        let asked = |task: &str| {
+            format!(
+                "Command running in background with ID: {task}. Output is being written to: C:\\tmp\\{task}.output. {tail}"
+            )
+        };
+        let timed_out = |task: &str| {
+            format!(
+                "Compiling fixture v0.1.0\nCommand did not complete within its 120s timeout and was moved to the \
+                 background (ID: {task}). Output is being written to: C:\\tmp\\{task}.output. {tail}"
+            )
+        };
+        let for_a_message = |task: &str| {
+            format!(
+                "Command was moved to the background (ID: {task}) so that a message that arrived while it was \
+                 running can reach you; it was not interrupted. Output is being written to: C:\\tmp\\{task}.output. {tail}"
+            )
+        };
+        let by_user = |task: &str| {
+            format!(
+                "Command was manually backgrounded by user with ID: {task}. Output is being written to: C:\\tmp\\{task}.output."
+            )
+        };
+        let run = json!({"command":"cargo test","run_in_background":true});
+        let plain = json!({"command":"cargo test"});
+        let entries = [
+            call("t1", "PowerShell", run),
+            result("t1", json!({"backgroundTaskId":"b1"}), asked("b1")),
+            call("t2", "Bash", plain.clone()),
+            result("t2", json!({"backgroundTaskId":"b2","timedOutAfterMs":120_000}), timed_out("b2")),
+            call("t3", "PowerShell", plain.clone()),
+            result("t3", json!({"backgroundTaskId":"b3","backgroundedToDeliverMessage":true}), for_a_message("b3")),
+            call("t4", "Bash", plain.clone()),
+            result("t4", json!({"backgroundTaskId":"b4","backgroundedByUser":true}), by_user("b4")),
+            // A command that only printed such a notice ran in the foreground: Claude Code's own
+            // record of the result names no task, or another one.
+            call("t5", "Bash", plain.clone()),
+            result("t5", json!({"stdout":"x","interrupted":false}), timed_out("b5")),
+            call("t6", "Bash", plain.clone()),
+            result("t6", json!({"stdout":"x","interrupted":false}), asked("b6")),
+            call("t7", "Bash", plain.clone()),
+            result("t7", json!({"backgroundTaskId":"b7"}), timed_out("b9") + "\nall done"),
+            // An ordinary command that ended.
+            call("t8", "Bash", plain),
+            result("t8", json!({"stdout":"ok","interrupted":false}), "ok".into()),
+        ];
+        put(&path, &format!("{}\n", entries.map(|v| v.to_string()).join("\n")));
+        let mut reader = Reader::open(&path, 1024 * 1024).unwrap();
+        let shells = reader.background_shells();
+        let mut found = shells.iter().map(|s| (s.id.as_str(), s.output.as_str(), s.status)).collect::<Vec<_>>();
+        found.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(
+            found,
+            [
+                ("b1", r"C:\tmp\b1.output", ShellStatus::Running),
+                ("b2", r"C:\tmp\b2.output", ShellStatus::Running),
+                ("b3", r"C:\tmp\b3.output", ShellStatus::Running),
+                ("b4", r"C:\tmp\b4.output", ShellStatus::Running),
+            ]
+        );
+        // Each ends by its notification like any other.
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        for id in ["b2", "b3"] {
+            let notice = json!({"type":"user","isMeta":true,"message":{"content":format!(
+                "<task-notification><task-id>{id}</task-id><status>completed</status><summary>Command ended (exit code 0)</summary></task-notification>")}});
+            writeln!(file, "{notice}").unwrap();
+        }
+        assert!(reader.poll().unwrap().background_changed);
+        let running = reader
+            .background_shells()
+            .into_iter()
+            .filter(|s| s.status == ShellStatus::Running)
+            .map(|s| s.id)
+            .collect::<Vec<_>>();
+        assert_eq!(running.len(), 2);
+        assert!(running.contains(&"b1".to_owned()) && running.contains(&"b4".to_owned()));
     }
 }

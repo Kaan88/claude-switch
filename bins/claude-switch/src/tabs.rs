@@ -44,6 +44,11 @@ pub struct Tab {
     pub auto: crate::auto_handover::TabAuto,
     /// A handover continuing in this tab (`handover_in_place`).
     pub in_place: Option<crate::handover_in_place::InPlace>,
+    /// The goal Switch keeps for the session this tab runs (`view::chat::goal`).
+    pub goal: Option<claude_switch_core::goal::Goal>,
+    /// A reminder for the goal is on the CLI's input, waiting to be seen there before Enter:
+    /// where the transcript ended when it was typed, and the transcript's generation.
+    pub(crate) goal_sending: Option<(u64, u64)>,
     pub color: [u8; 3],
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
@@ -53,6 +58,9 @@ pub struct Tab {
     pub cwd: Option<PathBuf>,
     /// A resume argument or a live record matched to this tab's process, not a pane guess.
     pub resume_id: Option<String>,
+    /// The last id `resume_id` held: after `/clear` or `/fork` the new session is not verified
+    /// until its transcript exists, and the saved tabs keep this one until then (`rows`).
+    pub last_verified: Option<String>,
     pub term: Term,
     pub pane: Option<crate::view::Pane>,
     pub attention: crate::attention::TabAttention,
@@ -77,13 +85,31 @@ impl Tab {
         self.apply_identity(found)
     }
 
+    /// A handover whose `/clear` ran is held here until the tab is shown again: its mark's text.
+    pub(crate) fn handover_waiting(&self) -> Option<&'static str> {
+        self.in_place.as_ref().filter(|job| job.seen.noted).map(|_| crate::handover_in_place::HELD_TIP)
+    }
+
     /// As [`apply_live_identity`](Self::apply_live_identity), for an id the pane itself followed.
     fn apply_identity(&mut self, found: Option<&str>) -> bool {
         let Some(pane) = &mut self.pane else { return false };
         // A record still naming the session the transcript left stands for the one it went on in.
         let went_on = pane.live_session(found);
         let found = went_on.as_deref().or(found);
-        let pane_changed = pane.update_identity(found);
+        let was_pinned = pane.pinned_id().is_some();
+        let handover = self
+            .in_place
+            .as_ref()
+            .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
+        let pane_changed = pane.update_identity(found, handover);
+        if self.auto.managed
+            && !pane.chat.identity_unverified
+            && let Some(id) = pane.pinned_id()
+        {
+            let floor = || if !was_pinned || handover { 0 } else { pane.launch_transcript_offset() };
+            // A pane already pinned follows the same process on: the work it launched goes on.
+            self.auto.attach(id, floor, pane.verified_transcript(), was_pinned);
+        }
         // A session awaiting its first transcript is not yet one to route, mark or resume.
         let verified = found.filter(|_| !pane.chat.identity_unverified && !pane.chat.awaiting_transcript);
         // An absent PID record must not permit a duplicate resume of an already open tab.
@@ -92,6 +118,9 @@ impl Tab {
         let changed = self.session.as_deref() != current || self.resume_id.as_deref() != verified;
         if changed {
             self.session = current.map(str::to_owned);
+            if let Some(old) = self.resume_id.take() {
+                self.last_verified = Some(old);
+            }
             self.resume_id = verified.map(str::to_owned);
             self.attention.clear_transcript();
         }
@@ -133,11 +162,21 @@ pub struct CliRename {
     pub sent: bool,
     /// An in-place handover must not mistake the gap before the first turn for an idle session.
     pub after_handover: bool,
+    /// Since when the handover's new session has shown an idle, quiet input without a record
+    /// that closed its first turn (`view::chat::rename`'s fallback).
+    pub idle_since: Option<std::time::Instant>,
 }
 
 impl CliRename {
     pub fn new(session: impl Into<String>, name: impl Into<String>) -> Self {
-        Self { session: session.into(), name: name.into(), tries: 0, sent: false, after_handover: false }
+        Self {
+            session: session.into(),
+            name: name.into(),
+            tries: 0,
+            sent: false,
+            after_handover: false,
+            idle_since: None,
+        }
     }
 
     pub fn after_handover(session: impl Into<String>, name: impl Into<String>) -> Self {
@@ -218,8 +257,11 @@ impl Tabs {
             cli_rename_notice_floor: None,
             auto: Default::default(),
             in_place: None,
+            goal: None,
+            goal_sending: None,
             color,
             resume_id: session.clone(),
+            last_verified: None,
             session,
             account,
             signing_in: false,
@@ -459,9 +501,29 @@ pub fn draw(
             let warn = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 8.0, 7.0, 7.0, 7.0), 3.5, warn);
         }
-        if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.cli_rename_status.is_some()) {
+        if tw >= 28.0
+            && tabs.get(*id).is_some_and(|t| {
+                t.cli_rename_status.is_some()
+                    || t.handover_waiting().is_some()
+                    || t.auto.background_status(t.resume_id.as_deref()).is_some()
+            })
+        {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 19.0, 7.0, 6.0, 6.0), 3.0, ink);
+        }
+        // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
+        // is paused or met (the tooltip has the counter and the goal).
+        if tw >= 40.0
+            && let Some(goal) = tabs.get(*id).and_then(|t| t.goal.as_ref())
+        {
+            let ink = if goal.active() { pal.accent } else { pal.muted };
+            let ink = mdshared_ui::tokens::legible(ink, under, 3.0);
+            let ring = Rect::new(x + 28.0, 6.0, 8.0, 8.0);
+            p.rbox(ring, 4.0, ink);
+            p.rbox(ring.inset(1.5), 2.5, under);
+            if goal.active() {
+                p.rbox(ring.inset(3.0), 1.0, ink);
+            }
         }
         let tab = Rect::new(drawn.tab.x, drawn.tab.y + top, drawn.tab.w, drawn.tab.h);
         hits.push((tab, Target::Tab(*id)));

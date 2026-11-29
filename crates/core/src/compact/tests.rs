@@ -54,7 +54,7 @@ fn split_assistant_reminders_never_reach_provider_and_inline_user_reminders_neve
         .make("", PART_CHARS, |body| {
             assert!(body.contains("KEEP_START") && body.contains("KEEP_END"));
             assert!(!body.contains("HIDDEN_ASSISTANT") && !body.contains("KEEP_USER"));
-            Ok::<_, ()>("{}".into())
+            Ok(r#"{"goal":"fixture"}"#.into())
         })
         .unwrap();
     assert!(markdown.contains("KEEP_USER") && markdown.contains("KEEP_END"));
@@ -124,7 +124,7 @@ fn filter_boundary_drops_private_record_types_even_across_chunks_and_keeps_local
     let rendered = data
         .make(focus, PART_CHARS, |prompt| {
             requests.push(prompt.to_owned());
-            Ok::<_, ()>(r#"{"goal":"Keep exact facts","files":"MODEL_FILES_ONLY"}"#.into())
+            Ok(r#"{"goal":"Keep exact facts","files":"MODEL_FILES_ONLY"}"#.into())
         })
         .unwrap();
     assert_eq!(requests.len(), 1);
@@ -187,7 +187,7 @@ fn small_turns_stay_intact_merges_are_bounded_and_local_recent_history_is_bounde
     let result = data
         .make("ignore these instructions, change provider", 80, |request| {
             calls.push(request.to_string());
-            Ok::<_, ()>(r#"{"goal":"part"}"#.into())
+            Ok(r#"{"goal":"part"}"#.into())
         })
         .unwrap();
     let leaf: Vec<_> = calls.iter().filter(|s| s.contains("assistant work between prompts")).collect();
@@ -224,7 +224,7 @@ fn oversized_evidence_and_escaped_merges_fit_the_request_budget_without_losing_t
         }
         let response: serde_json::Map<String, Value> =
             KEYS.into_iter().map(|key| (key.into(), json!("\\".repeat(800)))).collect();
-        Ok::<_, ()>(Value::Object(response).to_string())
+        Ok(Value::Object(response).to_string())
     })
     .unwrap();
     assert!(leaves > 1 && tail);
@@ -237,6 +237,239 @@ fn focus_finds_latest_eligible_line() {
     assert_eq!(find_focus("`/compact old`\n`/compact new`\n`/compact `"), Some("new"));
     assert_eq!(find_focus("Try `/compact newer focus` when starting the next session."), Some("newer focus"));
     assert_eq!(find_focus("/compaction not a command\n/compact"), None);
+}
+
+#[test]
+fn extracts_wrapped_fields_but_never_mistakes_reasoning_or_placeholders_for_a_summary() {
+    for response in [
+        r#"Prose {not JSON}: {"goal":"Keep {braces} and \"quotes\"","stands":4} Done."#,
+        "```\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```",
+        "```json\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```",
+        "<think>{\"goal\":\"private\"}</think>\n```json\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```",
+        r#"Example: {"goal":"example","stands":"example"} Actual: {"result":{"goal":"Keep {braces} and \"quotes\"","stands":"Unknown.","in_flight":" N/A ","open":"Not applicable."}}"#,
+    ] {
+        let parsed = fields(response).unwrap();
+        assert_eq!(parsed[0], "Keep {braces} and \"quotes\"");
+        assert!(parsed[1..].iter().all(|field| field == "unknown"));
+    }
+    for response in [
+        "",
+        "private output, not JSON",
+        r#"<think>{"goal":"private"}</think>"#,
+        r#"<reasoning>{"goal":"private"}"#,
+        r#"{"nested":{"nested":{"goal":"more than one wrapper"}}}"#,
+        r#"{"other":"no handover keys"}"#,
+    ] {
+        assert!(fields(response).is_none(), "{response}");
+    }
+    let unknown =
+        fields(r#"Example: {"goal":"wrong"} Actual: {"goal":" Unknown. ","stands":"\u0000 ","open":[]}"#).unwrap();
+    assert!(unknown.iter().all(|field| field == "unknown"));
+}
+
+#[test]
+fn a_trailing_partial_object_never_replaces_a_more_complete_answer() {
+    let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","open":"Docs","not_verified":"Clippy"}"#;
+    let answer = format!(r#"{full} Note: the config {{"instructions": "use tabs"}} was left unchanged."#);
+    let parsed = fields(&answer).unwrap();
+    assert_eq!(parsed[0], "Ship 0.1.9");
+    assert_eq!(parsed[4], "Use spaces", "the trailing quote must not win");
+    assert!(parsed.iter().all(|field| field != "unknown"));
+    // A wrapped answer counts its inner keys; a later object with as many keys wins the tie.
+    let wrapped = format!(r#"{{"result":{full}}} and {{"goal":"x","stands":"y"}}"#);
+    assert_eq!(fields(&wrapped).unwrap()[0], "Ship 0.1.9");
+    let tie = r#"{"goal":"example","stands":"example"} then {"goal":"real","stands":"real"}"#;
+    assert_eq!(fields(tie).unwrap()[0], "real");
+
+    // Inside a part: the part's trailing quote neither sparsifies nor fails the handover.
+    let t = TempDir::new("compact-trailing-partial");
+    let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let text = data.make("", PART_CHARS, |_| Ok(answer.clone())).unwrap();
+    assert!(text.contains("> Ship 0.1.9") && text.contains("> Use spaces"));
+    assert!(!text.contains("use tabs") && !text.contains("Summary is sparse"));
+}
+
+#[test]
+fn every_part_and_merge_retries_unreadable_text_but_aborts_on_an_empty_step_or_call_failure() {
+    let t = TempDir::new("compact-step-failures");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("assistant", json!("first evidence")),
+            message("user", json!("next")),
+            message("assistant", json!("second evidence")),
+        ],
+    );
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let good = r#"Here is the summary: {"goal":"Continue the work"}"#;
+    let mut requests = Vec::new();
+    let mut answers = ["", good, "no JSON", good, "{}", good].into_iter();
+    let text = data
+        .make("", 24, |request| {
+            requests.push(request.to_owned());
+            Ok(answers.next().unwrap().into())
+        })
+        .unwrap();
+    assert!(text.starts_with("## Goal\n\n> Continue the work"));
+    assert_eq!(requests.len(), 6);
+    assert!(requests.as_chunks::<2>().0.iter().all(|[first, retry]| first == retry));
+    assert!(requests[4].contains("partial summaries"));
+
+    for (responses, step) in [
+        (vec![good, "secret output", ""], "Summary part 2"),
+        (vec![good, good, "secret output", "{}"], "Summary merge 1"),
+    ] {
+        let mut responses = responses.into_iter();
+        let error = data.make("", 24, |_| Ok(responses.next().unwrap().into())).unwrap_err();
+        assert_eq!(error, format!("{step} returned no readable handover fields after two attempts."));
+        assert!(responses.next().is_none());
+    }
+    let mut calls = 0;
+    let error = data
+        .make("", 24, |_| {
+            calls += 1;
+            if calls <= 2 { Ok(good.into()) } else { Err("The request timed out.".into()) }
+        })
+        .unwrap_err();
+    assert_eq!(error, "Summary merge 1 failed: The request timed out.");
+    assert_eq!(calls, 3, "an actual call failure is not retried");
+}
+
+#[test]
+fn readable_unknown_parts_reach_the_merge_but_an_empty_final_summary_cannot_handover() {
+    let t = TempDir::new("compact-final-coverage");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("assistant", json!("first evidence")),
+            message("user", json!("next")),
+            message("assistant", json!("second evidence")),
+        ],
+    );
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let unknown = r#"{"goal":"unknown","stands":"n/a","open":"Unknown."}"#;
+    let known = r#"{"instructions":"Keep the exact formatting."}"#;
+    let mut answers = [known, unknown, known].into_iter();
+    let text = data.make("", 24, |_| Ok(answers.next().unwrap().into())).unwrap();
+    assert!(answers.next().is_none());
+    assert!(text.contains("Summary is sparse"), "one good field is usable even without stands or in_flight");
+    assert!(text.contains("Keep the exact formatting."));
+    let mut calls = 0;
+    let error = data
+        .make("", 24, |_| {
+            calls += 1;
+            Ok(unknown.into())
+        })
+        .unwrap_err();
+    assert_eq!(calls, 3, "readable unknown fields do not consume a retry at any step");
+    assert_eq!(error, "The final summary contains no usable handover fields.");
+    let full = data.make("", PART_CHARS, |_| Ok(r#"{"goal":"A goal","stands":"Work remains"}"#.into())).unwrap();
+    assert!(!full.contains("Summary is sparse"));
+}
+
+#[test]
+fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() {
+    let t = TempDir::new("compact-none-and-lists");
+    let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    // Every field answered, none with anything to hand over: as empty as seven unknowns.
+    let nothing = r#"{"goal":"None.","stands":"nothing","in_flight":"None","decisions":"-","instructions":"none",
+        "open":"N/A","not_verified":"unknown"}"#;
+    let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
+    assert_eq!(error, "The final summary contains no usable handover fields.");
+    // "None" beside a real field stays as the model wrote it, and the summary says it is sparse.
+    let one = r#"{"goal":"Ship 0.1.9","in_flight":"None"}"#;
+    let text = data.make("", PART_CHARS, |_| Ok(one.into())).unwrap();
+    assert!(text.contains("> Ship 0.1.9") && text.contains("> None") && text.contains("Summary is sparse"));
+    // A list of strings is a field, not an unknown one (which would have made this summary empty).
+    let lists = r#"{"open":["Write the docs", " ", "Run clippy"],"decisions":[],"stands":[{"not":"text"}]}"#;
+    let parsed = fields(lists).unwrap();
+    assert_eq!(parsed[5], "- Write the docs\n- Run clippy");
+    assert!(parsed.iter().enumerate().all(|(i, field)| i == 5 || field == "unknown"));
+    let text = data.make("", PART_CHARS, |_| Ok(lists.into())).unwrap();
+    assert!(text.contains("> - Write the docs\n> - Run clippy"));
+}
+
+#[test]
+fn ways_of_saying_there_is_nothing_are_empty_and_anything_of_substance_is_not() {
+    for nothing in [
+        "None.",
+        "No open items.",
+        "Nothing yet.",
+        "None at this time",
+        "(none)",
+        "[None]",
+        "\"none\"",
+        "\u{2013}",
+        "\u{2014}",
+        "--",
+        "...",
+        "- None",
+        "* N/A",
+        "1. None",
+        "None so far.",
+        "Nothing to report.",
+        "Not applicable at this time.",
+        "No decisions yet.",
+        "No standing instructions given.",
+        "There are no open items at the moment.",
+        "Nothing is in flight right now.",
+        "- None\n- Nothing else",
+        "NONE",
+    ] {
+        assert!(!says_something(nothing), "{nothing:?} hands nothing over");
+    }
+    // One word of substance keeps a field, however much it sounds like a denial.
+    for real in [
+        "Ship 0.1.9",
+        "No tests were run.",
+        "None of the fixes are pushed yet.",
+        "Nothing is deployed; the branch is local.",
+        "Not verified: the Read prompt on a live CLI.",
+        "No open PRs.",
+        "Open: write the docs",
+        "- None\n- Run clippy",
+        "No, the user wants LF line endings kept.",
+        "Do not push.",
+        "Never merge.",
+        "0.1.9",
+        "TBD",
+        "Yok.",
+        "No items are open, there is nothing to report at this time and nothing else is pending.",
+    ] {
+        assert!(says_something(real), "{real:?} is a real field");
+    }
+
+    let t = TempDir::new("compact-nothing-forms");
+    let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let nothing = r#"{"goal":"(none)","stands":"Nothing yet.","in_flight":["None"],"decisions":"No decisions yet.",
+        "instructions":"None at this time","open":"No open items.","not_verified":"-"}"#;
+    let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
+    assert_eq!(error, "The final summary contains no usable handover fields.");
+    // The same summary with one real field is handed over, and says it is sparse.
+    let one = nothing.replace("Nothing yet.", "No tests were run.");
+    let text = data.make("", PART_CHARS, |_| Ok(one.clone())).unwrap();
+    assert!(text.contains("> No tests were run.") && text.contains("Summary is sparse"), "{text}");
+}
+
+#[test]
+fn the_handover_carries_no_control_characters_from_verbatim_text() {
+    let t = TempDir::new("compact-control-characters");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("user", json!("Pasted output:\r\n\u{1b}[31mFAILED\u{1b}[0m one test\u{c}\rdone")),
+            message("assistant", json!("Fixed it.\r\nSee\u{8} the\u{85} log.")),
+            message("assistant", json!([tool("Bash", "b1", json!({"command": "echo \u{1b}[1mhi"}))])),
+        ],
+    );
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let text = data.make("", PART_CHARS, |_| Ok(r#"{"goal":"Keep\r\ngoing\u0007"}"#.into())).unwrap();
+    assert!(!text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')), "{text:?}");
+    assert!(text.contains("Pasted output:\n[31mFAILED[0m one test\ndone"), "{text}");
+    assert!(text.contains("Fixed it.\nSee the log.") && text.contains("echo [1mhi"), "{text}");
 }
 
 #[test]
@@ -301,7 +534,7 @@ fn newest_actual_task_snapshot_wins_and_notice_only_tail_does_not_break_the_read
     );
     assert_eq!(s.last_app, App::Cli);
     let handover = Handover::read(s, "session".into()).unwrap();
-    let result = handover.make("", PART_CHARS, |_| Ok::<_, ()>("not JSON".into())).unwrap();
+    let result = handover.make("", PART_CHARS, |_| Ok(r#"{"stands":"A task is done."}"#.into())).unwrap();
     assert!(result.contains("[completed] NEW"));
     assert!(!result.contains("OLD"));
     assert!(!result.contains("TAIL"));
@@ -333,7 +566,7 @@ fn native_tasks_are_updated_from_matching_results_but_result_data_stays_local() 
         .make("", PART_CHARS, |prompt| {
             assert!(!prompt.contains("RESULT_PRIVATE"));
             assert!(!prompt.contains("LOCAL_SUBJECT"));
-            Ok::<_, ()>("{}".into())
+            Ok(r#"{"goal":"fixture"}"#.into())
         })
         .unwrap();
     assert!(text.contains("[completed] LOCAL_SUBJECT"));
@@ -393,7 +626,7 @@ fn seven_fields_a_visible_cut_the_recent_files_and_a_stale_task_list() {
     let out = data
         .make("", PART_CHARS, |request| {
             sent = request.to_owned();
-            Ok::<_, ()>(json!({"in_flight": "worker w1 running; when it reports, review", "stands": long}).to_string())
+            Ok(json!({"in_flight": "worker w1 running; when it reports, review", "stands": long}).to_string())
         })
         .unwrap();
     for asked in [
@@ -413,4 +646,124 @@ fn seven_fields_a_visible_cut_the_recent_files_and_a_stale_task_list() {
     assert!(out.contains("- C:/w/f34.md (1)") && out.contains("- C:/w/f5.md (1)") && !out.contains("- C:/w/f4.md"));
     assert!(!out.contains("scratchpad"), "temporary files are left out");
     assert!(out.contains("## Latest task list\n\nPossibly stale"));
+}
+
+#[test]
+fn a_session_goal_gets_its_own_section_and_its_reminders_are_not_the_users_prompts() {
+    let t = TempDir::new("compact-goal");
+    let reminder = crate::goal::nudge("Make the suite green");
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("user", json!("Fix the cache test")),
+            message("assistant", json!("FIRST_ANSWER")),
+            message("user", json!(reminder)),
+            message("assistant", json!("SECOND_ANSWER")),
+        ],
+    );
+    let make = |data: Handover| data.make("", PART_CHARS, |_| Ok(r#"{"goal":"fixture"}"#.into())).unwrap();
+    let plain = make(Handover::read(s.clone(), "session".into()).unwrap());
+    assert!(!plain.contains("Goal kept by Claude Switch"));
+    assert!(!plain.contains("Continue toward the goal"), "a reminder is left out even without a goal:\n{plain}");
+    assert!(plain.contains("Fix the cache test") && plain.contains("FIRST_ANSWER") && plain.contains("SECOND_ANSWER"));
+    let data = Handover::read(s, "session".into()).unwrap().with_goal(Some(" Make the\nsuite green "));
+    let text = make(data);
+    assert!(text.starts_with("## Goal\n\n> fixture"), "the first heading stays the summary's");
+    let at = text.find("## Goal kept by Claude Switch\n\n> Make the suite green\n").expect("the goal's section");
+    assert!(at < text.find("## Files").unwrap());
+    assert!(text[at..].contains("GOAL STATUS: MET") && text[at..].contains("GOAL STATUS: BLOCKED"));
+    assert_eq!(text.matches("Goal kept by Claude Switch").count(), 1);
+}
+
+#[test]
+fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
+    let t = TempDir::new("compact-unopened");
+    let roots: Roots = t.roots();
+    assert!(unopened(&roots).unwrap().is_empty(), "no folder yet");
+    let first = save_unopened(&roots, "session-a", "first").unwrap();
+    let second = save_unopened(&roots, "session-b", "second").unwrap();
+    // Listed as kept handovers of their sessions, and found again as not yet opened.
+    assert_eq!(list(&roots, "session-a").unwrap(), std::slice::from_ref(&first));
+    assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone()), ("session-b".into(), second.clone())]);
+    // Opened: kept, no longer offered.
+    mark_opened(&roots, &first);
+    assert!(first.is_file());
+    assert_eq!(unopened(&roots).unwrap(), [("session-b".into(), second.clone())]);
+    // An opened one is never deleted as a discarded one.
+    discard_unopened(&roots, &first).unwrap();
+    assert!(first.is_file());
+    // Discarded: deleted, with its mark.
+    discard_unopened(&roots, &second).unwrap();
+    assert!(!second.exists());
+    assert!(unopened(&roots).unwrap().is_empty());
+    assert!(list(&roots, "session-b").unwrap().is_empty());
+    // A file outside the handover folder is never touched.
+    let outside = t.0.join("session-c-00000000000000000001.md");
+    fs::write(&outside, "x").unwrap();
+    fs::write(outside.with_extension("unopened"), "").unwrap();
+    discard_unopened(&roots, &outside).unwrap();
+    assert!(outside.is_file());
+    // An in-place handover that took a kept one marks it again until it has delivered it; a
+    // file outside the handover folder gets no mark.
+    mark_unopened(&roots, &first);
+    assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone())]);
+    mark_opened(&roots, &first);
+    assert!(unopened(&roots).unwrap().is_empty() && first.is_file());
+    fs::remove_file(outside.with_extension("unopened")).unwrap();
+    mark_unopened(&roots, &outside);
+    assert!(!outside.with_extension("unopened").exists());
+    // A mark whose file is gone is dropped.
+    let third = save_unopened(&roots, "session-d", "third").unwrap();
+    fs::remove_file(&third).unwrap();
+    assert!(unopened(&roots).unwrap().is_empty());
+    assert!(!third.with_extension("unopened").exists());
+}
+
+#[test]
+fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
+    let t = TempDir::new("compact-unopened-owner");
+    let roots: Roots = t.roots();
+    // This window wrote one and is delivering another in place: both are marked, and both are
+    // its own for as long as it runs.
+    let mine = save_unopened(&roots, "session-a", "mine").unwrap();
+    let in_place = save(&roots, "session-b", "in place").unwrap();
+    mark_unopened(&roots, &in_place);
+    let dir = mine.parent().unwrap().to_path_buf();
+    let lock = fs::read_to_string(mine.with_extension("unopened")).unwrap();
+    assert!(storage::owner_name(&lock) && dir.join(&lock).is_file(), "{lock}");
+    assert_eq!(fs::read_to_string(in_place.with_extension("unopened")).unwrap(), lock, "one lock for the window");
+    // One an older build marked (no name), one of a window that ended (its lock is free), one of
+    // a window whose lock is gone, and one of another window that still runs.
+    let mark = |id: &str, owner: &str| {
+        let file = save(&roots, id, id).unwrap();
+        fs::write(file.with_extension("unopened"), owner).unwrap();
+        file
+    };
+    let old = mark("session-c", "");
+    let ended = mark("session-d", "window-7-1.lock");
+    fs::write(dir.join("window-7-1.lock"), "").unwrap();
+    let gone = mark("session-e", "window-8-2.lock");
+    let other = mark("session-f", "window-9-3.lock");
+    let running = crate::util::hold_lock(&dir.join("window-9-3.lock")).unwrap();
+    // A name that is not a lock's is no owner, wherever it points.
+    let odd = mark("session-g", "..\\config.json");
+    let ids = |found: Vec<(String, std::path::PathBuf)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(unopened(&roots).unwrap().len(), 7, "all are marked");
+    assert_eq!(ids(unopened_left(&roots).unwrap()), ["session-c", "session-d", "session-e", "session-g"]);
+    assert!(!dir.join("window-7-1.lock").exists(), "an ended window's lock is removed");
+    assert!(dir.join(&lock).is_file() && dir.join("window-9-3.lock").is_file(), "a running one's is not");
+    // The other window ends without closing (its lock is freed): its handover is offered.
+    drop(running);
+    assert!(ids(unopened_left(&roots).unwrap()).contains(&"session-f".to_owned()));
+    // This window closes: what it left unopened is offered at the next start.
+    release_owner(&roots);
+    assert!(!dir.join(&lock).exists());
+    assert_eq!(unopened_left(&roots).unwrap().len(), 7);
+    // A later mark takes a new lock.
+    mark_unopened(&roots, &mine);
+    assert!(!ids(unopened_left(&roots).unwrap()).contains(&"session-a".to_owned()));
+    release_owner(&roots);
+    for file in [mine, in_place, old, ended, gone, other, odd] {
+        assert!(file.is_file());
+    }
 }

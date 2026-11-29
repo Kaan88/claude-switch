@@ -1574,3 +1574,433 @@ fn stop_sends_no_esc_while_an_agent_shows_or_the_agent_list_has_the_keys() {
     assert_eq!(stop(AGENT_MESSAGE_LIST, false), (vec![], Some(STOP_LIST_KEYS)), "the list has the keys");
     assert_eq!(stop(WORKING_TOOL, false).0, [b"\x1b".to_vec()], "the main turn alone: Stop goes");
 }
+
+/// An in-place handover job on the fixture's tab, waiting in `stage`.
+fn handover_job(f: &mut Live, stage: crate::handover_in_place::Stage) -> u64 {
+    let token = crate::handover_in_place::token();
+    f.tab().in_place = Some(crate::handover_in_place::InPlace {
+        from_session: "old".into(),
+        from_name: "Old".into(),
+        name: "Old · continued".into(),
+        prompt: "## Goal".into(),
+        saved: std::path::PathBuf::from("C:/handover/old-1.md"),
+        file_prompt: false,
+        cwd: std::path::PathBuf::from("C:/"),
+        basis: u64::MAX,
+        pending_auto: None,
+        auto_basis: None,
+        stage,
+        since: f.now,
+        delete_original: false,
+        goal: None,
+        token,
+        seen: Default::default(),
+        linked: None,
+    });
+    token
+}
+
+/// The job's own /clear, as its step sends it: with its guard, for this call only.
+fn job_clear(f: &mut Live, token: u64, file: &std::path::Path) {
+    let stamp = crate::auto_handover::stamp(file).unwrap();
+    f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: Some((file.to_owned(), stamp)) });
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    f.chat().clear_guard = None;
+}
+
+fn append(file: &std::path::Path, record: &str) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    writeln!(file, "{record}").unwrap();
+}
+
+const NOTIFICATION: &str = r#"{"type":"user","message":{"content":"<task-notification><task-id>t</task-id><status>completed</status></task-notification>"}}"#;
+const BOOKKEEPING: &str = r#"{"type":"last-prompt","lastPrompt":"x"}
+{"type":"system","subtype":"turn_duration","durationMs":5}
+{"type":"cost-state","costUSD":1}"#;
+
+/// Time passes with the CLI showing `input` on its prompt; what Chat wrote meanwhile.
+fn settle_with(f: &mut Live, input: &str) -> Vec<Vec<u8>> {
+    let mut writes = Vec::new();
+    for _ in 0..4 {
+        input_holds(f, if writes.iter().any(|w: &Vec<u8>| w == b"\x15") { "" } else { input });
+        f.pass(SECOND);
+        writes.extend(f.writes());
+    }
+    writes
+}
+
+#[test]
+fn a_handovers_clear_is_entered_only_while_its_job_waits_and_its_session_is_covered() {
+    use crate::handover_in_place::Stage;
+    let scratch = crate::testing::Scratch::created("cs-clear-guard");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    let entered = |writes: &[Vec<u8>]| writes.iter().any(|w| w == b"\r");
+
+    // Never held for the gate's own quiet-prompt wait: refused, the job's step tries again.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    let token = handover_job(&mut f, Stage::Clear);
+    job_clear(&mut f, token, &file);
+    assert!(f.chat().staging.command.is_none() && f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(NO_QUIET_PROMPT));
+    f.pass(COMMAND_WAIT);
+    assert!(f.writes().is_empty());
+
+    // Typed; Claude Code only appends bookkeeping meanwhile: still covered, entered.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+    append(&file, BOOKKEEPING);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+
+    // Typed; then a task result arrives before the Enter: no Enter, the line comes off.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+    append(&file, NOTIFICATION);
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!entered(&writes) && writes.iter().any(|w| w == b"\x15"), "{writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_CHANGED));
+}
+
+#[test]
+fn a_clear_in_flight_when_its_handover_stops_is_taken_back_not_entered() {
+    use crate::handover_in_place::{FOLLOW_WAIT, Stage};
+    let scratch = crate::testing::Scratch::created("cs-clear-stopped");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    // The review's sequence: the job's /clear typed, the job in Follow, the user submits /model
+    // from the box. Refused (a command is in flight), it stays in the box: entering /clear now
+    // would clear the session under the user's text, so it is taken back and the handover stops.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+    let now = f.now;
+    f.chat().editor.set("/model".into());
+    AppState::submit_slash(f.tab(), now, "/model", true);
+    assert_eq!(f.chat().error, Some("Cancel the queued or pending send before running a command."));
+    assert!(!f.app.in_place_tick(now), "that refusal alone does not stop it");
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "never entered under the user's text: {writes:?}");
+    assert!(writes.iter().any(|w| w == b"\x15"), "the line comes off: {writes:?}");
+    assert_eq!(f.chat().editor.text, "/model", "the user's text stays");
+    let now = f.now;
+    assert!(f.app.in_place_tick(now), "the handover stops, saying why");
+    assert!(f.tab().in_place.is_none());
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("something was typed or left in the box"), "{notice}");
+
+    // Typed in the terminal before the Enter: the gate lets go of the line; the job stops.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.writes();
+    f.tab().pane.as_mut().unwrap().note_terminal_input();
+    let writes = settle_with(&mut f, "/clear x");
+    assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_TERMINAL), "the user's typing, not a refusal");
+    assert!(f.chat().job_clear.is_none());
+    let now = f.now;
+    assert!(f.app.in_place_tick(now), "the handover stops, saying why");
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("you typed in the terminal") && notice.contains("if your own Enter ran it"), "{notice}");
+    assert!(!notice.contains("did not take"), "{notice}");
+
+    // Same, but the handover stops (here its deadline) before the echo: never entered.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/model", true);
+    assert!(f.app.in_place_tick(now + FOLLOW_WAIT), "stops");
+    assert!(f.tab().in_place.is_none());
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("Nothing else was sent"), "{notice}");
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "the old session is never cleared: {writes:?}");
+    assert!(writes.iter().any(|w| w == b"\x15"), "the line comes off: {writes:?}");
+    // A later job (another token) does not adopt the old one's /clear either.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.writes();
+    handover_job(&mut f, Stage::Clear);
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+}
+
+#[test]
+fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written() {
+    use crate::handover_in_place::Stage;
+    use std::io::Write as _;
+    let scratch = crate::testing::Scratch::created("cs-clear-held");
+    let file = scratch.join("old.jsonl");
+    let raw = |text: &str| {
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(text.as_bytes()).unwrap();
+    };
+    let typed = |file: &std::path::Path| {
+        std::fs::write(file, "{}\n").unwrap();
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(SECOND);
+        let token = handover_job(&mut f, Stage::Follow);
+        job_clear(&mut f, token, file);
+        assert_eq!(f.writes(), [b"/clear".to_vec()]);
+        f
+    };
+
+    // The window is minimized right after the keys, for an hour: the five seconds Claude Code
+    // has to show the line do not pass meanwhile, and its Enter goes once the window is back.
+    let mut f = typed(&file);
+    let now = f.now;
+    f.app.progress_chat_tabs(now, false);
+    f.now += SECOND * 3600;
+    let now = f.now;
+    f.app.progress_chat_tabs(now, false);
+    assert!(f.chat().error.is_none() && f.chat().job_clear.is_some(), "not given up");
+    assert!(f.writes().is_empty() && f.chat().clear_withheld.is_none());
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+
+    // The last check before the Enter lands while Claude Code writes a record: no change yet.
+    // The Enter waits for the record instead of the handover stopping for good.
+    let mut f = typed(&file);
+    raw(r#"{"type":"last-prompt""#);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert!(f.writes().is_empty(), "no Enter while the record is incomplete");
+    assert!(f.chat().job_clear.is_some() && f.chat().clear_withheld.is_none(), "and not given up");
+    raw("}\n");
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "bookkeeping, once complete: entered");
+
+    // The record turns out to be conversation: withheld, as any change.
+    let mut f = typed(&file);
+    raw(r#"{"type":"user""#);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert!(f.chat().clear_withheld.is_none() && f.writes().is_empty());
+    raw(",\"message\":{\"content\":\"next\"}}\n");
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_CHANGED));
+
+    // Before the keys: nothing is typed and nothing is given up; the step tries again.
+    std::fs::write(&file, "{}\n").unwrap();
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    let stamp = crate::auto_handover::stamp(&file).unwrap();
+    raw(r#"{"type":"last-prompt""#);
+    f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: Some((file.clone(), stamp)) });
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", false);
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(CLEAR_UNSETTLED));
+    assert!(f.chat().clear_withheld.is_none() && f.chat().job_clear.is_none());
+}
+
+#[test]
+fn a_handovers_clear_not_taken_after_its_enter_stops_it_and_a_stopped_jobs_clear_is_never_retried() {
+    use crate::handover_in_place::Stage;
+    let scratch = crate::testing::Scratch::created("cs-clear-after-enter");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    // The Enter could not be written: no Press Enter for it; exactly its line comes off the
+    // input again (Ctrl+U at rest), and the job stops saying so.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.writes();
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "the Enter that failed");
+    assert_ne!(f.chat().error, Some(ENTER_ONLY));
+    assert!(f.chat().staging.retry.is_none() && f.chat().clear_withheld.is_none());
+    let writes = settle_with(&mut f, "/clear");
+    assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+    assert!(writes.iter().any(|w| w == b"\x15"), "the line comes off: {writes:?}");
+    assert_eq!(f.chat().staging.result, Some(CommandResult::Withdrawn));
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_ENTER_FAILED));
+    assert!(f.chat().job_clear.is_none());
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    assert!(f.tab().in_place.is_none());
+    f.writes();
+    AppState::retry_enter(f.tab(), now);
+    assert!(f.writes().is_empty(), "no Enter for a stopped handover's /clear");
+
+    // Same, but the input no longer reads exactly /clear (the user added to it): never cleared;
+    // the user is told that /clear is still on the input.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.writes();
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "the Enter that failed");
+    let mut writes = Vec::new();
+    for _ in 0..4 {
+        input_holds(&mut f, "/clear and more");
+        f.pass(SECOND);
+        writes.extend(f.writes());
+    }
+    assert!(writes.is_empty(), "nothing typed over the user's text: {writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_CLEAR_LEFT));
+    assert_eq!(f.chat().error, Some(CLEAR_LEFT));
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("still on the CLI input"), "{notice}");
+
+    // Entered, but Claude Code did not take it (the line stays): taken off, and the job stops at
+    // once instead of waiting to follow a session the user might go on to meanwhile.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.writes();
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(f.chat().job_clear.is_some(), "followed after its Enter");
+    f.pass(SECOND * 4);
+    let writes = settle_with(&mut f, "/clear");
+    assert!(writes.iter().any(|w| w == b"\x15"), "{writes:?}");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_TAKEN));
+    let now = f.now;
+    assert!(f.app.in_place_tick(now), "stops");
+    assert!(f.tab().in_place.is_none());
+
+    // Taken: nothing withheld; the tracking ends.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    input_holds(&mut f, "");
+    f.pass(SECOND);
+    assert_eq!(f.chat().staging.result, Some(CommandResult::Taken));
+    assert!(f.chat().job_clear.is_none() && f.chat().clear_withheld.is_none());
+}
+
+#[test]
+fn terminal_input_while_a_handovers_clear_is_taken_back_and_an_enter_that_may_have_gone_say_what_happened() {
+    use crate::handover_in_place::Stage;
+    let scratch = crate::testing::Scratch::created("cs-clear-terminal-reasons");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    let withdrawing = |f: &mut Live| {
+        f.chat().staging.owned.as_ref().is_some_and(|owned| matches!(owned.step, OwnedStep::Withdraw { .. }))
+    };
+
+    // Entered, not taken, being taken back off: the user types. Switch did enter it, so the
+    // reason says it was not taken and may still be on the input.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"/clear".to_vec(), b"\r".to_vec()]);
+    f.pass(SECOND * 4);
+    assert!(withdrawing(&mut f));
+    f.tab().pane.as_mut().unwrap().note_terminal_input();
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_TERMINAL_NOT_TAKEN));
+    assert!(!WITHHELD_TERMINAL_NOT_TAKEN.contains("did not enter"));
+
+    // The Enter could not be written, the line is being taken back off: the user types.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    assert!(withdrawing(&mut f));
+    f.tab().pane.as_mut().unwrap().note_terminal_input();
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_TERMINAL_ENTER_FAILED));
+    assert!(WITHHELD_TERMINAL_ENTER_FAILED.contains("may still be on the CLI input"));
+    settle_with(&mut f, "/clear");
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("may still be on the CLI input"), "{notice}");
+
+    // The Enter reported a failure, yet the input is empty before any Ctrl+U: it may have run.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    f.writes();
+    input_holds(&mut f, "");
+    f.pass(SECOND);
+    assert!(!f.writes().iter().any(|w| w == b"\x15"), "nothing to take off");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_ENTER_UNSURE));
+    assert_eq!(f.chat().error, Some(CLEAR_MAY_HAVE_RUN));
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("/clear may have run") && !notice.contains("taken off"), "{notice}");
+}
+
+#[test]
+fn the_users_own_clear_is_never_held_by_a_handovers_guard() {
+    use crate::handover_in_place::Stage;
+    let scratch = crate::testing::Scratch::created("cs-clear-own");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    // A handover waits in that tab; the user types /clear in the box on a prompt still settling.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    handover_job(&mut f, Stage::Clear);
+    append(&file, NOTIFICATION);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/clear", true);
+    assert!(f.chat().staging.command.is_some() && f.chat().error.is_none(), "the usual wait, no refusal");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"/clear".to_vec()]);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "entered: it is the user's");
+    assert_eq!(f.chat().clear_withheld, None);
+}

@@ -213,15 +213,180 @@ pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
         }
         export(&path, text)?;
         for old in list(roots, id)?.into_iter().filter(|p| p != &path).skip(19) {
-            if let Err(e) = fs::remove_file(old)
+            if let Err(e) = fs::remove_file(&old)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 return Err(e);
             }
+            let _ = fs::remove_file(old.with_extension(UNOPENED));
         }
         return Ok(path);
     }
     Err(io::Error::other(format!("Could not allocate a handover in {}", Path::display(&dir))))
+}
+
+/// The extension of the empty file beside a kept handover that was written and not yet opened
+/// (`<id>-<stamp>.unopened`): such a handover is offered again at the next start.
+const UNOPENED: &str = "unopened";
+
+/// The session id of a kept handover's file, when `path` is one in this app's handover folder.
+fn kept_id(roots: &Roots, path: &Path) -> Option<String> {
+    let dir = directory(roots, false).ok()?;
+    if path.parent() != Some(dir.as_path()) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?.strip_suffix(".md")?;
+    let (id, stamp) = name.rsplit_once('-')?;
+    (valid_id(id) && stamp.len() == 20 && stamp.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_owned())
+}
+
+/// A mark names the window that wrote it, by the lock file that window holds in the handover
+/// folder for as long as it runs (`window-<process id>-<time>.lock`). A handover whose window
+/// still runs is that window's to offer: it waits in its strip, or is being delivered in place
+/// there ([`unopened_left`]). A mark without a name (an older build's) belongs to no window.
+const OWNER_PREFIX: &str = "window-";
+const OWNER_SUFFIX: &str = ".lock";
+
+pub(super) fn owner_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(OWNER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(OWNER_SUFFIX))
+        .and_then(|middle| middle.split_once('-'))
+        .is_some_and(|(pid, time)| digits(pid) && digits(time))
+}
+
+/// The locks this process holds, one for each handover folder it marked in (tests use several).
+static OWNERS: std::sync::Mutex<Vec<(PathBuf, String, fs::File)>> = std::sync::Mutex::new(Vec::new());
+
+/// The name of this process's lock in `dir`, made and taken at its first mark there.
+fn owner(dir: &Path) -> Option<String> {
+    let mut owners = OWNERS.lock().ok()?;
+    if let Some((_, name, _)) = owners.iter().find(|(held, ..)| held == dir) {
+        return Some(name.clone());
+    }
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let name = format!("{OWNER_PREFIX}{}-{time}{OWNER_SUFFIX}", std::process::id());
+    let lock = crate::util::hold_lock(&dir.join(&name))?;
+    owners.push((dir.to_owned(), name.clone(), lock));
+    Some(name)
+}
+
+/// The window closes (or, in a test, stands for one that ended): its lock goes, so the handovers
+/// it left unopened are offered at the next start.
+pub fn release_owner(roots: &Roots) {
+    let Ok(dir) = directory(roots, false) else { return };
+    let Ok(mut owners) = OWNERS.lock() else { return };
+    if let Some(at) = owners.iter().position(|(held, ..)| *held == dir) {
+        let (dir, name, lock) = owners.swap_remove(at);
+        // Removed while still held, as `remove_free_lock` does.
+        let _ = fs::remove_file(dir.join(name));
+        drop(lock);
+    }
+}
+
+/// Writes the mark beside the kept handover at `path`, naming this window. The mark counts even
+/// when the name could not be written (it then belongs to no window).
+fn write_mark(path: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut marker =
+        fs::OpenOptions::new().write(true).create(true).truncate(true).open(path.with_extension(UNOPENED))?;
+    if let Some(owner) = path.parent().and_then(owner) {
+        let _ = marker.write_all(owner.as_bytes());
+    }
+    // Flushing the mark makes the file system write its log: the handover's own file, renamed
+    // into place a moment ago, and the mark are then both on disk (best effort).
+    let _ = marker.sync_all();
+    Ok(())
+}
+
+/// Saves a handover the moment it is written, marked as not yet opened, so a crash before it is
+/// opened or kept loses nothing: [`unopened`] finds it again. Returns its file.
+pub fn save_unopened(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
+    let path = save(roots, id, text)?;
+    write_mark(&path)?;
+    Ok(path)
+}
+
+/// Marks the kept handover at `path` as not yet opened again: an in-place handover took it and
+/// has not delivered it yet, so a crash before it does offers it at the next start.
+pub fn mark_unopened(roots: &Roots, path: &Path) {
+    if kept_id(roots, path).is_some() {
+        let _ = write_mark(path);
+    }
+}
+
+/// The handover at `path` was opened or kept: it is no longer offered at the next start.
+pub fn mark_opened(roots: &Roots, path: &Path) {
+    if kept_id(roots, path).is_some() {
+        let _ = fs::remove_file(path.with_extension(UNOPENED));
+    }
+}
+
+/// Deletes a handover saved by [`save_unopened`] and never opened (its review was discarded).
+/// Only a file of this app's handover folder that is still marked unopened is deleted.
+pub fn discard_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
+    let marker = path.with_extension(UNOPENED);
+    if kept_id(roots, path).is_none() || !marker.is_file() {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    match fs::remove_file(marker) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Handovers written and never opened or discarded (a crash, or a window closed with them
+/// waiting): (session id, file), oldest first. A mark whose file is gone is removed.
+pub fn unopened(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
+    let dir = match directory(roots, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let marker = entry?.path();
+        if marker.extension().and_then(|e| e.to_str()) != Some(UNOPENED) {
+            continue;
+        }
+        let file = marker.with_extension("md");
+        match kept_id(roots, &file) {
+            Some(id) if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && !reparse(&m)) => {
+                found.push((id, file));
+            }
+            Some(_) => _ = fs::remove_file(&marker),
+            None => {}
+        }
+    }
+    let stamp = |file: &Path| file.file_stem().and_then(|s| s.to_str()?.rsplit_once('-')).map(|(_, s)| s.to_owned());
+    found.sort_unstable_by_key(|(_, file)| stamp(file));
+    Ok(found)
+}
+
+/// [`unopened`] without the handovers whose window still runs (this one's own included): what
+/// windows that have ended left behind, for a starting window to offer. The locks of ended
+/// windows are removed.
+pub fn unopened_left(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = unopened(roots)?;
+    let Ok(dir) = directory(roots, false) else { return Ok(found) };
+    let owner_runs = |file: &Path| {
+        crate::util::read_bounded(&file.with_extension(UNOPENED), 128)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|name| name.trim().to_owned())
+            .is_some_and(|name| owner_name(&name) && crate::util::lock_held(&dir.join(name)))
+    };
+    found.retain(|(_, file)| !owner_runs(file));
+    for entry in fs::read_dir(&dir)?.flatten() {
+        if entry.file_name().to_str().is_some_and(owner_name) {
+            crate::util::remove_free_lock(&entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// Publish a new Markdown file atomically; never replace any existing path.

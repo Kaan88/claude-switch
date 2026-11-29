@@ -574,6 +574,39 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             st.progress_chat_tabs(later, true);
             (demo, st, later)
         }
+        "goal" | "goal-waiting" | "goal-paused" | "goal-blocked" | "goal-met" => {
+            // The goal Switch keeps for the session: its chip with the counter, Pause or Resume,
+            // and the goal itself, in the row over the toolbar.
+            use claude_switch_core::goal::{Goal, Paused, Status};
+            let demo = Transcript::new_showcase(Some(BENCH)).unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            let later = if state == "goal" {
+                shots::running(&mut st, id, WORKING_LINE);
+                let later = shots::show(&mut st, id, WORKING, now);
+                shots::running(&mut st, id, WORKING_LINE);
+                later
+            } else {
+                shots::show(&mut st, id, shots::IDLE, now)
+            };
+            let text = "Make the eviction benchmark at least as fast as before the worker thread, with the \
+                        numbers in the notes";
+            let mut goal = Goal::new(text, "demo-session", 0, 0).unwrap();
+            goal.nudges = 2;
+            match state {
+                "goal-waiting" => goal.hold = Some("waiting while the message box holds a draft"),
+                "goal-paused" => goal.status = Status::Paused(Paused::User),
+                "goal-blocked" => {
+                    goal.status = Status::Paused(Paused::Blocked("the baseline file from last week is gone".into()));
+                }
+                "goal-met" => goal.status = Status::Met,
+                _ => {}
+            }
+            if state == "goal-waiting" {
+                pane(&mut st, id).chat.editor.set("Before you go on: is the old baseline still there?".into());
+            }
+            shots::tab(&mut st, id).goal = Some(goal);
+            (demo, st, later)
+        }
         other => panic!("no such state: {other}"),
     };
     let bmp = shots::settled_at(&mut st, later, size);
@@ -627,6 +660,11 @@ fn chat_shots() {
         "scale-200",
         "custom-theme",
         "incoming",
+        "goal",
+        "goal-waiting",
+        "goal-paused",
+        "goal-blocked",
+        "goal-met",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {

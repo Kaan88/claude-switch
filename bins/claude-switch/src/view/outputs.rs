@@ -198,7 +198,7 @@ pub(super) fn collect(id: ItemId, item: &Item, result: Option<&ResultDetails>, f
     let time = from_result.or(item.timestamp.as_deref()).and_then(|s| s.get(11..19)).unwrap_or("");
     let at = from_result.or(item.timestamp.as_deref()).and_then(timestamp_ms);
     let mut out = match &item.kind {
-        ItemKind::Assistant { markdown } => urls(markdown, time),
+        ItemKind::Assistant { markdown, .. } => urls(markdown, time),
         ItemKind::Tool { .. } => result.map_or_else(Vec::new, |r| urls(&r.text, time)),
         _ => Vec::new(),
     };
@@ -338,7 +338,7 @@ mod tests {
         let id = |offset| ItemId { offset, block: 0 };
         let item = |at: &str, markdown: &str| Item {
             timestamp: Some(format!("2026-11-26T{at}Z")),
-            kind: ItemKind::Assistant { markdown: markdown.into() },
+            kind: ItemKind::Assistant { thought: false, markdown: markdown.into() },
         };
         let older = item("12:00:05", "[Old title](https://example.test/output)");
         let other = item("12:00:07", "https://example.test/other");

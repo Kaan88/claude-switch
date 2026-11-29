@@ -164,3 +164,80 @@ fn a_session_named_by_its_id_comes_first_and_is_found_when_hidden() {
     st.rebuild_view();
     assert!(st.groups.iter().flat_map(|g| &g.rows).all(|&r| r != i));
 }
+
+#[test]
+fn the_list_search_ranks_within_groups_takes_filters_and_puts_meaning_last() {
+    let mut st = demo();
+    st.config.sessions_mode = Mode::Projects;
+    st.config.group_by_folder = true;
+    let shown = |st: &mut AppState, q: &str| {
+        st.search.set_text(q);
+        st.rebuild_view();
+        st.groups.iter().flat_map(|g| g.rows.clone()).collect::<Vec<_>>()
+    };
+    // Three sessions of one folder: the oldest has the word in its title, the newest only in its
+    // prompt, the middle one in a long prompt only as scattered letters.
+    let folder = st.sessions[0].cwd.clone();
+    let mut same: Vec<usize> = (0..st.sessions.len())
+        .filter(|&i| st.sessions[i].cwd == folder && st.list_session_visible(&st.sessions[i], false))
+        .collect();
+    same.sort_by_key(|&i| std::cmp::Reverse(st.sessions[i].last_active_ms));
+    let (newest, middle, oldest) = (same[0], same[1], same[2]);
+    st.sessions[oldest].title = "Quokka export".into();
+    st.sessions[newest].last_prompt = "please look at the quokka export".into();
+    st.sessions[middle].last_prompt = format!("{} quiet output, kind kites, a", "x ".repeat(300));
+    let rows = shown(&mut st, "quokka");
+    assert_eq!(rows, [oldest, newest], "the title first, though older; no scattered letters");
+    assert_eq!(shown(&mut st, "title:quokka"), [oldest]);
+    assert_eq!(shown(&mut st, "prompt:quokka"), [newest]);
+    assert_eq!(shown(&mut st, "quokka prompt:look"), [newest]);
+    assert!(shown(&mut st, "caustica").is_empty());
+    // Search by meaning finds a session the words do not, after them, and not under a filter.
+    st.config.meaning.enabled = true;
+    let digest = claude_switch_core::meaning::Digest {
+        basis: 1,
+        active_ms: u64::MAX,
+        engine: "claude".into(),
+        summary: "Marsupial data export".into(),
+        keywords: vec!["quokka".into()],
+        subject: None,
+    };
+    st.meaning.cache.digests.insert(st.sessions[middle].id.clone(), digest);
+    assert_eq!(shown(&mut st, "quokka"), [oldest, newest, middle]);
+    assert_eq!(shown(&mut st, "title:quokka"), [oldest]);
+    // Threads come in match order, a thread's own rows newest first.
+    st.config.sessions_mode = Mode::Threads;
+    shown(&mut st, "quokka");
+    for g in &st.groups {
+        assert!(g.rows.windows(2).all(|w| st.sessions[w[0]].last_active_ms >= st.sessions[w[1]].last_active_ms));
+    }
+}
+
+#[test]
+fn a_filter_waiting_for_its_word_lists_like_an_empty_search() {
+    for mode in [Mode::Threads, Mode::Projects] {
+        let mut st = demo();
+        st.config.sessions_mode = mode;
+        let view = |st: &mut AppState, text: &str| {
+            st.search.set_text(text);
+            st.after_search();
+            let groups: Vec<_> = st.groups.iter().map(|g| (g.key.clone(), g.rows.clone())).collect();
+            let collapsed: Vec<_> = (0..st.groups.len()).map(|k| st.sections.is_collapsed(k)).collect();
+            (groups, collapsed)
+        };
+        view(&mut st, "");
+        if mode == Mode::Projects {
+            let key = st.groups.iter().map(|g| g.key.clone()).find(|k| !k.starts_with("thread:")).unwrap();
+            st.collapsed.insert(key);
+        }
+        let empty = view(&mut st, "");
+        assert_eq!(empty.1.contains(&true), mode == Mode::Projects, "{mode:?}: a folded group");
+        assert!(empty.0.iter().flat_map(|(_, rows)| rows).all(|&i| !st.is_archived(&st.sessions[i])));
+        if mode == Mode::Threads {
+            assert!(!st.grouping.earlier.is_empty(), "threads are folded to their newest row");
+        }
+        for blank in ["in:", "title:", "branch:", "title:\"\"", "\"", "in: title:"] {
+            assert_eq!(view(&mut st, blank), empty, "{mode:?} {blank}");
+        }
+    }
+}

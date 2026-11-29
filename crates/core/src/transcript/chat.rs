@@ -1,5 +1,23 @@
 //! Bounded Chat metadata taken from decoded transcript records, not the terminal screen.
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Keep enough recent boundaries to distinguish a reminder's answer from a delivery that races
+/// the next Chat poll. No extra transcript read is needed.
+const TURN_BOUNDARIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnBoundary {
+    Delivery,
+    AssistantEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorTurn {
+    Ended(u64),
+    Missing,
+    Evicted,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -13,6 +31,12 @@ pub struct ChatInfo {
     pub generation: u64,
     pub latest: Option<(u64, Phase)>,
     pub prompt: Option<u64>,
+    /// The newest incoming delivery that starts its own turn, not a prompt the user typed.
+    pub delivery: Option<u64>,
+    pub(super) boundaries: BTreeMap<u64, TurnBoundary>,
+    boundaries_evicted_through: Option<u64>,
+    /// The transcript's local `/clear` command, which Claude Code can write into the new session.
+    pub local_clear: Option<u64>,
     pub pending: Option<u64>,
     pub model: Option<String>,
     pub context: Option<u64>,
@@ -29,6 +53,9 @@ pub struct ChatInfo {
     /// The session Claude Code says this conversation goes on in (a `continued-in` record after the
     /// newest message: `/fork` moves the terminal to a new session that way).
     pub continued_in: Option<String>,
+    /// The newest record that closed a turn without `end_turn`: Claude Code's interrupt notice
+    /// (Esc) or an API error (a usage limit, an overloaded server). See [`turn_closed`](Self::turn_closed).
+    pub closed_at: Option<u64>,
     usage_at: Option<u64>,
     compacted_at: Option<u64>,
     /// A slash command typed while the CLI was at rest: its record's offset, until its output.
@@ -36,8 +63,45 @@ pub struct ChatInfo {
 }
 
 impl ChatInfo {
+    /// The last end record after a prompt but before the next delivery or the given turn start.
+    /// Claude Code can put `end_turn` on both the thinking and the text of one response.
+    pub fn turn_end_before(&self, prompt: u64, next: u64) -> PriorTurn {
+        if next <= prompt {
+            return PriorTurn::Missing;
+        }
+        if self.boundaries_evicted_through.is_some_and(|at| at > prompt) {
+            return PriorTurn::Evicted;
+        }
+        self.boundaries
+            .range((std::ops::Bound::Excluded(prompt), std::ops::Bound::Excluded(next)))
+            .take_while(|(_, kind)| **kind == TurnBoundary::AssistantEnd)
+            .map(|(&at, _)| at)
+            .last()
+            .map_or(PriorTurn::Missing, PriorTurn::Ended)
+    }
+
+    pub(super) fn boundary(&mut self, at: u64, kind: TurnBoundary) {
+        self.boundaries.insert(at, kind);
+        if self.boundaries.len() > TURN_BOUNDARIES
+            && let Some((at, _)) = self.boundaries.pop_first()
+        {
+            self.boundaries_evicted_through = self.boundaries_evicted_through.max(Some(at));
+        }
+    }
+
     pub fn usage_offset(&self) -> Option<u64> {
         self.usage_at
+    }
+
+    /// The newest record ends a turn: `end_turn`, or an interrupt or API error notice that
+    /// nothing came after. Compaction and an answer block without a stop reason do not.
+    pub fn turn_closed(&self) -> bool {
+        self.latest.is_some_and(|(at, phase)| phase == Phase::EndTurn || self.closed_at == Some(at))
+    }
+
+    /// A record that ends the turn with Claude Code's notice rather than `end_turn`.
+    pub(super) fn close(&mut self, at: u64) {
+        self.closed_at = Some(self.closed_at.map_or(at, |old| old.max(at)));
     }
 
     pub(super) fn observe(&mut self, at: u64, phase: Phase) {

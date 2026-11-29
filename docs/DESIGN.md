@@ -101,8 +101,10 @@ The first account is the one that exists: CLI folder `%USERPROFILE%\.claude`, de
 A further account **shares** with the first, so nothing has to be kept in step by hand:
 
 - linked into its CLI folder (directory junctions or hard links):
-  `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`, `settings.json`,
+  `projects` (transcripts and memory), `skills`, `agents`, `plugins`, `mcp-servers`,
   `CLAUDE.md`, `keybindings.json`;
+- copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
+  (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
 - the first account's `mcpServers` seeds a missing secondary `.claude.json`; existing Claude-owned
   files are never overwritten, since Claude doesn't participate in the app's locks;
 - never shared: `.credentials.json`, `oauthAccount`, `sessions`.
@@ -110,6 +112,118 @@ A further account **shares** with the first, so nothing has to be kept in step b
 A hard-linked file stops being a link when a program saves it by writing a temporary file and renaming
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
 as conflicts rather than risking loss of a concurrent edit.
+
+**The settings sync never spreads an empty file.** A sharing account's `settings.json` that is
+missing, empty or white space only has no settings of its own: it never wins, and it is filled with
+the winner's copy, or else with the settings as last synced (`settings-sync.json`), before anything
+else. The sync also notes which accounts had settings (`present`); a copy from an account that had
+none at the last sync (one that just joined, or a file Claude Code made from nothing) is not a
+change of the shared settings, so it is replaced by them (backed up) rather than replacing everyone's.
+A file that is not valid JSON is read once more a moment later (Claude Code may have been saving it)
+and then left alone, as before; that account keeps its place, so its next copy is still a change. A
+UTF-8 byte-order mark is read past and kept when the file is written back.
+
+**A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
+(`settings_sync::set`) and on its Advanced page (`cc_config::save`) each sync first, write, then
+sync again (`settings_sync::around_master`), while holding the sync turn of this process, so no
+other sync in the process runs in between. Nothing
+is written when that could still lose another account's change (`unsafe_to_write`): a sharing
+account's file could not be read just now, the first sync could not write the master, or the
+master's `settings.json` is still missing or empty while another account has settings. Any other
+failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
+change: it is saved, shared where it can be, and the accounts it did not reach are named.
+
+**An account a sync could not write is behind, not changed.** Its file still holds the old
+settings, which differ from the ones just synced. Read plainly at the next sync that would be the
+one changed copy, and it would win: the change would be undone in every account. So the sync
+records what such an account held when the write failed (`behind` in `settings-sync.json`, and
+`behindPrefs` for the `/config` choices of a `.claude.json`). While its copy still equals that
+record it is not a change and is written again. The record stays while the account is not
+brought in line: also over a sync that could not read its file, or found no `.claude.json`. It
+goes when the account leaves the sharing.
+
+Once the account holds something else, that is a change made on top of its old settings. It is
+joined with the change the account missed (`join_behind`, a three-way merge: the record is the
+base), so both survive: each side keeps what only it changed, down to the entries of a setting
+that is an object (`permissions.allow`, `env.NAME`, a hook event). Where both changed the same
+setting, the account's value stays, as the newer edit, and the sync's report names the account
+and the setting (`kept`). The joined settings then go to every account as any change does, the
+account itself included. A `/config` choice in `.claude.json` is one value, so there the
+account's new value simply wins.
+
+A `.claude.json` is written only for the keys the sync changed, so a failure there never
+rewrites the others, and the report names a preference only for the files that were written. A
+byte-order mark at its start is read past and kept, as in `settings.json`.
+
+**Memory without asking: Claude Code is told where the memory is.** Claude Code keeps a
+project's auto-memory in `<config dir>\projects\<project>\memory\*.md`. In a further account that
+path goes through the `projects` junction to the first account's folder, and Claude Code 2.1.332
+asked at every memory write: "This will modify C:\Users\…\.claude\projects\…\memory\x.md (outside
+working directory) via a symlink". What its code does (read in the 2.1.332 binary, 2026-11-29):
+
+- A file tool's write check takes every spelling of the path: the one asked for, and where it
+  lands on disk. Claude Code's own rule "auto memory files are allowed for writing" needs every
+  spelling to be inside the memory folder. The landing spelling,
+  `C:\Users\…\.claude\projects\…`, is not inside `<the further account's folder>\projects\…`, and
+  links are only mapped back at a few known roots, not at `projects`. So the rule does not apply.
+- The check for sensitive files comes next and stops on the `.claude` folder in the landing
+  spelling. It runs before working directories, allow rules and permission modes are looked at, so
+  neither `permissions.additionalDirectories` nor a rule such as
+  `Write(~/.claude/projects/*/memory/**)` lifts it. (An earlier build of this branch added the
+  folder to `additionalDirectories`; the prompt stayed.)
+- The memory folder is `<root>\projects\<project>\memory`, and the root is the config folder
+  unless the variable `CLAUDE_CODE_REMOTE_MEMORY_DIR` names another one.
+
+So for a session of a further account whose `projects` is a link to the first account's, Switch
+sets `CLAUDE_CODE_REMOTE_MEMORY_DIR` to the first account's CLI folder as it is on disk
+(`share::memory_root`, `launch::session_launch`). Claude Code then names the same memory files
+without the link, and its own rule allows the write, as in the first account. The owner checked
+it by hand on 2026-11-29 with `C:\Users\kaank\.claude`: no prompt.
+
+- **Who gets it.** Only a further account whose `projects` is a link, and only when that link's
+  real folder is exactly `projects` in the first account's real CLI folder. Claude Code adds
+  `projects` to the folder it is given and compares paths as text, so anything else would name
+  other files or fail the rule: a `projects` folder of the account's own, a link that leads
+  elsewhere, a first account whose `projects` is itself a link to another place, a network share.
+  Those get nothing and behave as before. The first account never gets it. The value has no
+  `\\?\` prefix.
+- **Which launches.** Every Claude Code session Switch starts: new, resume, copy, branch, and
+  through those a restored tab, "Continue in another folder" and the handover's new session. Not a
+  sign-in, not the tool-less requests for names and summaries (they write no memory), not the
+  desktop app, not a shell tab. Switch removes every `CLAUDE_*` variable of its own environment
+  from every child, so the variable never reaches a launch it was not set for.
+- **A session already running** keeps the environment it was started with: it asks until it is
+  started again. A `claude` run by hand in a further account's folder asks too, which is why Chat
+  still shows that prompt as a card.
+- **The variable is internal to Claude Code.** Its hosted sessions set it; it is not documented and
+  may change. With it set and `CLAUDE_CODE_REMOTE` not set, 2.1.332 changes only this:
+  - auto-memory is under the named folder, with the same project name (Switch sets no
+    `CLAUDE_CODE_PROJECT_DIR_NAME`, the one thing that would name it differently);
+  - a subagent's user-scope memory is `<named folder>\agent-memory\`, so a further account shares
+    the first account's instead of keeping its own in its CLI folder, and a subagent's local memory
+    is `<named folder>\projects\<project>\agent-memory-local\` instead of
+    `.claude\agent-memory-local\` in the working folder. Memory a further account's subagents
+    wrote to the old places is not read from the new ones;
+  - an Edit of a file under the named folder strips trailing spaces from the new text, also in
+    Markdown;
+  - a file tool call under the named folder first resolves the path (made for a memory folder on
+    a network mount; at once on a local disk).
+
+  Nothing of a hosted session switches on: those parts also need `CLAUDE_CODE_REMOTE`.
+- **Guarded by the CLI compatibility run.** The script `memory-write`
+  (`tools/screen-recorder/scripts`) starts Claude Code with the variable, as Switch sets it for a
+  linked account (the value comes from Switch's own rule, through the check's test program), asks
+  for a memory file, and fails when the turn ends at a permission prompt or the file is not under
+  the named folder. With an account that is not linked, and with an API key, it uses a `.claude`
+  folder in the scratch folder, which is the same to Claude Code. If a Claude Code update drops or
+  changes the variable, that run says so; until then linked accounts are asked again, and nothing
+  else breaks.
+- **Nothing in `settings.json`.** Switch no longer adds the linked folder to
+  `permissions.additionalDirectories` (it made every project's transcripts a working directory,
+  for nothing), and the setting "Memory without asking" is gone. An entry an earlier build or the
+  user added is left where it is: Switch never removes it. The records that step kept in
+  `settingsShare` (`memoryDirs`, `memoryDirsAdded`, `memoryDirsFaults`, `memoryDirsRemoved`) are
+  ignored when the config is read and gone when the sharing is next saved.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`
@@ -201,8 +315,10 @@ A reservation left by an interrupted process blocks for 60 seconds.
 Child CLI programs (including naming and debug shells) and Desktop use one environment rule:
 remove `ANTHROPIC_*`, `CLAUDE_*`, and `CLAUDECODE`, case-insensitively. This includes API/OAuth
 tokens, provider flags, base URLs, session/account IDs and the parent's `CLAUDE_CONFIG_DIR`.
-The only Claude variable Switch sets back is `CLAUDE_CONFIG_DIR` for a secondary CLI account;
-primary and direct Desktop launches do not receive it. `--shell` and `--type` are debug-build
+The Claude variables Switch sets back are `CLAUDE_CONFIG_DIR` for a secondary CLI account, and
+for a session of one whose `projects` is a link to the first account's also
+`CLAUDE_CODE_REMOTE_MEMORY_DIR` (see "Memory without asking");
+primary and direct Desktop launches receive neither. `--shell` and `--type` are debug-build
 switches; delayed input belongs only to the tab that switch opened.
 
 Desktop resume runs out of sight on a worker. The window shows pending until the CLI returns (or,
@@ -572,8 +688,10 @@ session's). Claude Code 2.1.332 cannot resume a session up to a message interact
 thread: the transcript Chat reads (its own file, which must be the one the Sessions list names
 for the session, compared as resolved paths: a further account reads it through its `projects`
 junction) up to the cut, under a temporary name and then linked to `<new id>.jsonl` beside the
-original, or on a volume without hard links created new there and filled; neither ever replaces
-a file, a temporary name someone else holds is left alone, and temporary copies older than ten
+original, or on a volume without hard links the finished temporary copy moved to that name (a
+move that fails when the name exists), so the transcript's name appears whole or not at all and a
+crash midway leaves only the temporary copy; neither ever replaces a file, a temporary name
+someone else holds is left alone, and temporary copies older than ten
 minutes that a failed branch left are swept; each record's own `sessionId` is set to the new id, in
 place where it has the usual `"sessionId":"<id>"` form, else by reading the record. A cut that is
 not at a line's start is refused. Then `claude --resume <new id>` (`launch::branch`). The original
@@ -600,7 +718,8 @@ synthetic records). Anything else stays hidden rather than shown wrongly:
 | Answer to an incoming delivery | ordinary `assistant` records with `message.content` text blocks, including text before tool calls (`stop_reason: "tool_use"`) and the reply ending the turn (`"end_turn"`); their `parentUuid` links through the delivery or intervening conversation records. The reader shows complete records as they reach the file; the terminal can show text before the transcript has it |
 | Hook error | `system` `stop_hook_summary` with `hookErrors` (strings); an `attachment` `hook_non_blocking_error` (`hookName`, `stderr`) except for Stop hooks, whose summary already lists it |
 | Hook | an `attachment` `hook_system_message` (`hookName`, `content`), the hook's `systemMessage` |
-| Stop hook feedback | Claude Code's own user record starting "Stop hook feedback:"; a summary with `preventedContinuation` |
+| Stop hook feedback | Claude Code's own user record starting "Stop hook feedback:" (a blocking hook sent Claude back to work) |
+| Stopped by a Stop hook | `system` `stop_hook_summary` with `preventedContinuation: true`: the hook's `continue: false` stopped Claude, with its `stopReason` (else Claude Code's "Stop hook prevented continuation"); checked against Claude Code 2.1.332's own code, which writes the summary with the hook's stop and then ends the turn |
 | Memory | an `attachment` `nested_memory`: "Loaded" and its `displayPath` |
 | Recap | `system` `away_summary` with `content` |
 | Notice | `system` `informational` at `level: "warning"` (such as the Stop-hook block cap) |
@@ -688,14 +807,31 @@ parts one at a time, prefers turn boundaries and splits oversized turns. Adjacen
 merge in bounded stages. Model replies supply only seven Markdown
 fields (goal, where it stands, in flight and promised, decisions, standing instructions, open
 items, not verified); the application renders the headings and all local evidence independently.
-Invalid or missing summary fields say `unknown`. The fixed prompt asks for at most 800 characters
+Switch skips leading reasoning blocks and reads complete JSON objects with a summary key,
+including inside a code fence, surrounding prose, or one enclosing object. The object with the
+most of the seven keys is the answer, the later one on a tie: an illustrative object before the
+answer loses to it, and an object quoted after it with fewer keys (a config's `{"instructions":
+…}`, say) never replaces it. Missing, invalid and
+placeholder values such as `Unknown.` and `n/a` become `unknown`. A readable part or merge can be
+all unknown. An empty reply or one without a readable summary object gets one retry; if it still
+has none, or the call fails, Switch names that part or merge. A final summary with no usable
+fields also fails, and so does one whose fields say only that there is nothing (`None`,
+`Nothing yet.`, `No open items.`, `(none)`, a dash, a list of those). A line counts as saying
+nothing when it is at most eight words, has a denying word (no, none, nothing, not, n/a, …) and
+otherwise only words that go with one (open, items, yet, at this time, so far, currently, …);
+one word of substance keeps the field, so a real summary is not refused. A field answered as a list of strings is read as a Markdown list rather than
+dropped. Neither failure renders an answer, previews or saves a handover, opens a chat,
+or sends `/clear`. The finished handover has line breaks as LF and no other control characters
+(verbatim prompts and commands can carry them): the first message's own check and the Chat
+gate's paste refuse those, and a refusal after `/clear` would leave the session cleared. A final summary with just one usable field gets a coverage notice (no specific
+field is required). The fixed prompt asks for at most 800 characters
 a field; a longer one is cut at the last line break before 1,500 characters and ends with a
 visible `[cut]`. It tells the summarizer that it sees assistant text and tool categories only,
 that the user's prompts are appended verbatim afterwards, and never to infer that a permission
 was given or a rule lifted; it defines "instructions" as the user's rules still in force (no
 tasks or next steps), and "in flight" as jobs, workers and reviews still running or unread with
 id, worktree, branch and state and what was promised for when one reports. When partial
-summaries disagree the later wins, and items a later part shows done are dropped. The Files
+summaries disagree the later wins, unless it says unknown, and items a later part shows done are dropped. The Files
 section leaves out paths in temporary and scratch folders and keeps the 30 most recently edited
 (saying how many older ones were left out); the task list is marked possibly stale.
 
@@ -913,11 +1049,40 @@ acting on it (✕ discards it). More than two fold into one line ("3 handovers �
 1 ready · 1 failed") with **Show**/**Hide**. The session's details pane has the same entry beside
 **Handovers…**. A failure while a terminal tab is shown also puts up the error bar with **Retry**.
 
+A written handover is saved the moment it arrives, before its review opens, in the same folder and
+under the same name as a kept one (`compact::save_unopened`), with an empty `<name>.unopened`
+file beside it while it has not been opened. It is therefore listed under the session's
+**Handovers…** at once, and the model's work survives a crash. Open and In OpenCode keep that same
+file when the text was not edited (an edited text is kept as a new file and the arrival copy is
+deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the strip, or going
+back to the setup and closing the dialog; a handover written again replaces the unopened copy of
+the one before. Only a file of the handover folder that still has its mark is deleted.
+
+A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
+to take `/clear`, follow Claude Code to the new session and get the text as its first message. Its
+kept file therefore stays marked (or is marked, for an automatic handover) until that first message
+is taken, or until the handover stops with its notice, which names the file. A crash in between
+leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
+among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`).
+
+A mark names the window that wrote it: its text is the name of a lock file in the handover folder
+(`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose
+window still runs is that window's to offer, in its strip or in the tab that is delivering it, so
+a window that starts meanwhile and becomes the first one does not offer it too
+(`compact::unopened_left`). Closing the window removes its lock, and Windows frees it when the
+process ends any other way; the handovers it left are then offered at the next start, and the
+locks of ended windows are removed there. A mark without a name (an older build's) is offered as
+before.
+
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is
-canceled, and a written one that was not opened is lost, since previewing does not save a handover
-(only Open, In OpenCode and Save as… write the file). An open review is moved to the strip before
-the confirmation, so it is still there when you stay. Nothing about them survives a restart.
+canceled, and a written one that was not opened is kept and offered again next time. An open
+review is moved to the strip before the confirmation, so it is still there when you stay. After
+the first scan of the next start (a first window only), each handover still marked unopened whose
+session is indexed comes back into the strip as **Handover ready** with **Review** and ✕, as a
+review closed without acting on it, and a toast says so. Nothing is opened, sent or cleared by
+itself; Review shows it, ✕ deletes it. A handover whose session is no longer indexed stays under
+the folder's files only.
 
 ### Automatic handover instead of compaction
 
@@ -967,7 +1132,127 @@ that account and folder have it. It needs that provider's consent already record
 asks first and says so. Either way it happens once per session in a tab. If an automatic
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
-from then on instead of trying by itself. By default the handover
+from then on instead of trying by itself. Before summarizing unattended, Switch checks for
+background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
+launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
+in the verified main transcript, including launches that have fallen out of the context tail.
+It starts at the transcript's pre-launch length for a known resume, at attachment for a session
+followed in the terminal, or at zero for a fresh session. Launches before this boundary belonged to an earlier attachment and are not replayed.
+The worker scans incrementally (up to 2 GiB per transcript, 48 MiB per record), yielding between
+records when its three-second slice expires. It keeps the byte cursor and open tasks for the
+next poll, including when a dialog or another summary delays handover. A replaced transcript
+starts a conservative fresh scan (from the work carried over from a left session, if any).
+
+When the tab's process leaves a session for another (`/clear`, `/resume`, an in-place
+handover), its background work keeps running and reports into the new session: the owner's
+transcripts show shells, agents and MCP tasks launched before a `/clear` notifying the session
+after it, and Claude Code reporting a shell that outlived its process as stopped. So each
+attachment records its verified transcript with its boundary, and the new attachment first reads
+the left transcripts to their end (each from its own boundary, oldest first) and starts with
+what is still open there. The left transcript is opened at the switch, or its scan taken over
+with the progress made so far, so a delete afterwards (Switch's own, after an in-place handover)
+does not stop it being read. The worker reads them on every poll for every tab started with
+compaction off (in any handover mode, due or not, verified or not, before sampling it),
+so each is read once and its file closed. Several switches before that keep one flat list of at
+most four; one dropped beyond that makes the newest attachment unverified. A left transcript
+that cannot be opened (gone before the switch) or read to its end, wherever it is in the list,
+leaves what it launched unknown. One that ends in a record Claude Code is still writing (no final
+newline yet) is not lost: it counts as still being checked and is read again on the next poll,
+and only 20 seconds without any progress make it lost (a record that grew, or a new one begun,
+since the last poll starts the 20 seconds again). For a lost one, that work may still report into every later session of the
+process, so this attachment and every later one in that process count as unverified, and their
+automatic handover pauses after the wait below and offers the manual command. A new process
+carries nothing and starts verified.
+
+A matching terminal notification or task result closes a background job. A system
+`task_notification` record that names no call closes only a run that began before it (by the
+records' times), so a report about an earlier run leaves a run revived by **SendMessage** open;
+without times it closes the run. An agent launch with no structured result counts when it ran
+in the background or its first text block starts with Claude Code's exact "Async agent launched
+successfully." and names the agent on an `agentId:` line in that same block; a foreground
+answer that only starts like it is not a launch. A successful
+**TaskStop** closes the named task even without a notification. Shell calls moved automatically
+by Claude Code count as background work even without an output path. A "completed" notification
+saying an agent is waiting on its own background work leaves it open; a successful **SendMessage**
+that resumes an agent starts a new run. The tab shows what Switch is waiting for, and
+a new eligible poll resumes automatic handover when the work is closed. It waits up to two minutes
+while over the threshold, then marks the handover paused and offers the manual command if work is
+still open or couldn't be checked. An unchanged transcript is checked again at the deadline but
+not repeatedly rescanned after that. Watching for changes remains on, so a late notification can
+still unblock unattended handover.
+If the transcript changes before the summary request, before opening, or while waiting to send
+automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. The check
+uses the session's own transcript file. Once a summary is made, a change means conversation
+past the summary's offset: Claude Code appends bookkeeping while idle (the owner's transcripts
+show cost, last-prompt, title, hook and turn-duration, away-summary, snapshot and context
+records after the last turn), and those alone do not count. A user or assistant record, a
+queued item, a compaction, a queued command, an incomplete or unreadable record (looked at
+again up to four times, 10 ms apart; a file left ending mid-record is waited for once, not at
+every check), a kind Switch
+does not know, a shorter file, a file of the same size with a new modification time (written
+again), or more than 8 MiB appended all count as a change
+(`file-history-delta` and `permission_retry` records among them: the owner's transcripts never
+show them after a turn, and a permission retry carries text Claude hears at the next prompt).
+A record still being written at the end of the file is a change for now only, and nothing
+is decided on it: a finished summary waits up to five seconds for it, the in-place step looks
+again next tick, a `/clear` not yet typed is not typed, and one already typed waits with its
+Enter (until its echo wait ends, which then counts as a change).
+What was read is remembered per transcript and summary (the size and modification time read
+through), so each appended byte is parsed once, and a change once found stays one: a file seen
+shorter, or seen at the same size with a new modification time, never counts as covered again,
+even if it then grows with bookkeeping only. Such a rewrite is caught only when a check lands
+between it and the next growth; the summary is checked every tick while it is in use, so the
+gap is short. What was read is kept for every summary still in use (being made, held, unsaved
+or saved in an in-place job, or guarding its `/clear`) and dropped once it is not; beyond 64
+pairs, the least recently checked go first. While the tab's identity is being rechecked (the tab has
+no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
+the step's deadline (whose notice then says the session could not be verified), and a summary
+that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
+session changed counts: after two such retries for a session (three paid summaries), Switch
+stops trying by itself, says so and asks with the dialog from then on. A finished summary of an
+unchanged session that cannot go on (the tab closed or went on to another session, its program
+ended, its identity did not settle, another handover is continuing there) is saved and named,
+and that tab asks next time; it does not count as a retry. So is one whose in-place start fails
+(the tab's identity recheck, marks that cannot be written). Automatic in-place handovers stay in memory until the slash gate is ready, so those
+retries leave no saved revisions. If the transcript changes during the save itself, Switch keeps
+the revision for recovery but does not send `/clear`. If the gate refuses `/clear` after the
+save (new output since its check, say), the automatic handover waits for the gate's own retry
+up to the step's deadline, as a manual one does, but checks before every try that the session's
+transcript is still as the saved summary saw it; if not (the model answered a task result, say),
+it stops, naming the saved file, without `/clear`. Every in-place handover hands its own
+`/clear` to the gate with a guard for that one write (a `/clear` the user types has none). The
+gate checks it in the tick of each write that could run the command, typing the line and its
+Enter after the echo: the same job must still be waiting for its `/clear`, and an automatic
+one's summary must still cover the session. Before the Enter the box must also hold nothing of
+the user's (a draft, a picture, a queued message) and nothing may have been typed in the terminal
+or sent from the box since the line's keys: a `/clear` then would leave the user's text to land
+in an empty session with no handover, as the step's own rule against clearing under a draft
+says. It never holds a guarded `/clear` for its own quiet-prompt wait (the handover's step tries
+again instead). A failed check before the Enter takes the typed line back off (only that exact
+line, at rest) and stops the handover with the reason; if the handover has stopped meanwhile (a
+deadline, say), its `/clear` is never entered. Chat stays locked while the `/clear` is in the
+gate's hands, so what the gate records next is about it: after the Enter, a `/clear` withdrawn,
+left on the input, or interrupted with nothing in flight stops the handover at once (rather than waiting to follow while the user might go on to another
+session). If the Enter itself could not be written, the line is never left for a later press
+of Enter: the gate takes it back off the same way (Ctrl+U, only while the input shows exactly
+`/clear` at rest), and the handover stops saying so; if it cannot (the input shows other text,
+say), the box and the handover's notice say that `/clear` is still on the CLI input. If the input
+is found empty before any Ctrl+U, the Enter may have gone after all: the handover stops saying
+that `/clear` may have run. Typing in the terminal while the handover's `/clear` is not yet
+taken lets go of it, and the handover stops saying that the user typed in the terminal, not that
+Claude Code refused it: before its Enter, that Switch did not enter it; while Switch was taking
+it back off (Claude Code did not take it, or its Enter could not be written), that it may still
+be on the CLI input; either way, that if the user's own Enter ran `/clear`, the session was
+cleared without the handover. Only after its Enter does another notice in the box (a command of the user's refused
+meanwhile) not stop it, since stopping once `/clear` ran would leave the session cleared without
+the handover. The handover is sent only into the session that `/clear` started: one that had no
+transcript when the tab followed it, or one read and found to hold no message of its own; a
+session the user went on to meanwhile (`/resume`) that holds messages stops it, and one not read
+yet is waited for. When an automatic in-place handover stops for
+any other reason while its summary is still in memory (a deadline, an ended program, the
+full-screen view, the tab not in front), Switch saves it if the session's transcript is still
+as the summary saw it and names the file; otherwise the notice says the session changed and
+nothing is kept. By default the handover
 continues in place in that tab (below); only with a new tab chosen does the new chat open beside
 the old tab. The new chat is linked, not forked: it carries the handover provenance
 (`handoverFrom`, `parentSessionId`), so it shows as a continuation in the list and Threads, and
@@ -996,38 +1281,431 @@ dialog's, the automatic one's and `compact --open`'s, which passes it in its req
 prompt recorded at or past that offset means the user sent something since, so it stops with that
 reason before clearing. It also waits while the composer holds a draft or a picture, or anything
 is queued or staging, and never clears under them; if they stay past the deadline it stops, the
-session uncleared. At an idle prompt it then sends `/clear` with the gate's slash command path (up
+session uncleared. A refusal the gate checks again by itself (a menu, new output) is waited for;
+any other notice in the box (an earlier handover's, a command taken back) is not, since nothing
+would clear it. If the gate's own re-read of the session right before writing cannot be made, the
+step tries again a second later, and a check that never passes stops at the deadline saying the
+session could not be verified. At an idle prompt it then sends `/clear` with the gate's slash command path (up
 to 90 seconds for the prompt to become idle), waits until the tab has followed
 the CLI to the new session that `/clear` starts (the same following as for any `/clear`; the
 running records are read every second meanwhile, up to 30 seconds; the new session counts as
-followed once the pane is pinned to it and awaits its transcript, which the CLI writes only with
-the first message), then puts the handover in the empty composer and sends it with the
+followed once the pane is pinned to it, even if the CLI has yet to write its transcript),
+then puts the handover in the empty composer and sends it with the
 composer's own send as that new chat's first message, so its checks, refusals and staging apply:
 a handover of several lines is entered by the gate once the input line shows it, and a staging
 the gate gives up on stops the handover with the draft left for the gate's recovery (up to 60
-seconds). A draft in the composer is never replaced. Up to the same 15,000 UTF-16 units as a new
+seconds). A draft in the composer is never replaced. The handover counts as sent only once the
+gate has written the Enter of that very message: a box that is merely empty again (the queued
+send cancelled, its text removed) marks nothing as handed over and deletes nothing: a send that was cancelled stops the handover at once, saying so. A handover still queued when its job stops leaves the queue and stays in
+the box. If the paste went and only its Enter could not be written, the job stays with it: the
+box keeps the text and offers Press Enter, that Enter counts as the job's own (the handover is
+then done and linked), no deadline runs while the user is asked, and nothing is pasted twice. Line breaks in the first message are LF (CRLF from an edited or saved handover would
+pass the prompt's check and be refused by the gate's paste after `/clear`).
+
+Time during which Switch cannot act does not count against a step's deadline: while the window
+takes no writes (minimized, a dialog or menu over it), in every step, and, once `/clear` has run,
+while the tab is behind another or shows its terminal. The handover then goes on when the tab is
+back, rather than leaving the session cleared without it. Before `/clear` a tab left behind
+another still stops at the deadline (the session is untouched), and the notice says the tab was
+not in front. An ended program stops the job at once in every case.
+
+A job held this way after `/clear` for more than five seconds says so until it goes on: a
+"Handover waiting" bar that names the saved file, a mark on its tab with the same text, and one
+tray notice (a click shows the tab), since the session is cleared and nothing happens until the
+tab is shown in the Chat view with no dialog or menu open. Handovers continue one at a time: one
+that starts while another is in progress in another tab does not take the front; its tab is
+shown, and its clock starts, once the other has ended. Closing a tab or the window with a
+handover still continuing there says in the confirmation what becomes of it (the saved file
+stays and is named; an automatic summary still in memory is lost). After a crash nothing offers
+it again: the saved file is in the old session's Handovers list. Up to the same 15,000 UTF-16 units as a new
 tab's first message the handover goes whole, pasted on the input (script `long-paste` of
 `recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
 wait); above it the first message asks the session to read the saved file, as for a new tab, since
 a longer paste could be slow to show and the wait would end after `/clear` already ran. The
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
-Read, once. It requires the full prompt and the exact absolute drive path (Windows slash,
-verbatim prefix and ordinal case differences aside). The transcript must show a lone pending Read
+Read, once. The new transcript can start with the CLI's own local `/clear` command record; that
+is not the first model message. For file-based in-place handovers the new pane reads up to 2 MiB
+on its first open so API-request records do not push the first prompt out of the normal tail;
+later reopens use the normal 256 KiB. Approval requires the full permission prompt and exact
+absolute drive path (Windows slash, verbatim prefix and ordinal case
+differences aside). The transcript must show a lone pending Read
 whose `file_path` is that exact file, with no subagent that could be asking. If the transcript has
 not caught up yet, Switch waits; it never approves from the screen alone. For a path split over
 rows, Switch removes one margin cell from each continuation and ignores terminal padding. It does
 not infer spaces, require full rows, or use terminal wrap flags, which can survive a redraw.
+The recorded **Read file** prompt has a solid divider above its title. A reconstructed test also
+covers an unrecorded variant without that divider: it requires the exact title directly above
+the opening dashed rule, a matching closing rule, the exact question, Yes/No choices and footer.
 Switch never adds an allow rule or agrees to keep allowing outside reads. Before Enter it rechecks
 the screen, the turn and the pending call. A card answer, Escape or a terminal key cancels
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
-is left to the user. When the message is taken, the
-new session gets the handover provenance and continuation name, and the old one is marked handed
-over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
-name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
-a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws its
-full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and the notice names the saved
-handover file, which is kept either way.
+is left to the user. The automatic Read waits at most two minutes (time in which the window
+takes no writes not counted) and reports why it gave up
+to the Windows debugger, naming only the saved file's basename. It is armed by the gate's Enter
+of the job's own first message, compared in full (the gate's own report of what it entered is
+cut to 400 characters, which a file request for a long path exceeds). As soon as the tab has followed Claude Code to the new session (its id is
+known, before the first message), the new session gets the handover provenance and continuation
+name, the old one is marked handed over, and marks.json is saved; the `/rename <continuation
+name>` is queued then too. So a crash between `/clear` and the first message, or before the
+message is confirmed, keeps the chain. The `/rename` waits for the new session's first turn to close, then
+for an idle prompt, and goes through the same slash gate (which re-checks the session right before
+writing), so Claude Code's own name follows as for a tab rename. A pending `/rename` is saved with
+the tab in `terminal-tabs.json` (`rename`) once the tab is saved as that session, and a reopened
+tab queues it again; it is never sent before the gate allows it. A step that does not happen in
+time, a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws
+its full-screen view (where Chat cannot send) stops it with the reason; the early links are then
+taken back (the old session's earlier handed-over mark is restored) and the queued `/rename`
+dropped, so a stopped handover leaves the marks as before; nothing else is sent, and the notice
+names the saved handover file, which is kept either way (an automatic summary still in memory is saved then, while the session is unchanged; see above).
+
+## A goal kept by Switch
+
+A softer stand-in for Claude Code's own `/goal` (2.1.332), which the owner found too insistent
+("agents can't stop it at all"): that goal is enforced by a built-in Stop hook that sends Claude
+back after every turn, fires in `/btw` side chats too, and is cleared when Switch hands a session
+over (a new session; reason `resume_swap`). Switch keeps its own goal instead (decided
+2026-11-29). It never types `/goal`, sets no hook and writes nothing outside its own state; the
+only thing Claude Code sees is an ordinary message. The rules are in `crates/core/src/goal.rs`
+(no window, no files), the window's side in `view/chat/goal.rs`.
+
+**What it is.** One line of text (white space folded, control characters dropped, at most 400
+characters) for one session. It is set from the tab's menu (**Set goal…**), from the message
+box's right-click menu, or edited from its chip; no keyboard shortcut. A blank text clears it.
+Setting or editing starts it running with the counter at nought. It needs a session the tab is
+verified to run (or the new chat the tab followed Claude Code to, before its first message).
+
+**The reminder.** When a turn of the main session has ended, Switch sends one line through the
+composer's own send, so the gate's every check applies and Switch never writes to the terminal
+itself:
+
+    Continue toward the goal: <goal>. When the goal is met, you are blocked or need me, or you
+    are only waiting for background work or someone else, end your reply with exactly one status
+    line, alone and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or
+    GOAL STATUS: WAITING - <what for>. Without that line, or with anything after it, Claude
+    Switch reminds you again.
+
+It is ASCII on purpose (a plain `-` before the reason), since the gate waits for its echo on the
+CLI's input. Reminders in the wordings Switch used before (which asked for a line starting with
+GOAL MET, GOAL BLOCKED or GOAL WAITING) are still recognized as Switch's own, never the user's.
+
+"Ended" is read from the transcript (the newest record is an `end_turn` with no call pending)
+and "may send" from the gate ("What counts as ready": the screen's idle, quiet input, no card,
+menu or permission prompt). After the first reminder the next one needs more than an idle
+screen: the reminder Switch sent must be on record (a prompt that reads the same, spacing aside,
+at or past where the transcript ended when it went) and the turn's end must come after it. A
+command's output or an old turn end alone therefore cannot release another reminder. Task
+notifications and peer messages that start turns are tracked separately from prompts the user
+typed: their completion cannot stand in for an interrupted reminder's turn end. So are the other
+turns nobody typed: a wake-up Claude scheduled (ScheduleWakeup, a scheduled task), Claude Code's
+own continuation (a usage limit that reset, a sleep, a restart) and a host's or its own notice.
+Claude Code 2.1.332 marks a turn's first record with `turnOrigin` (and the summary of a
+compaction made inside the turn, which is left out), and its bundle names
+`scheduled`, `task_notification`, `auto_continuation`, `peer`, `host_synthetic` and `system` as
+the origins that are not the user's; most of these records are Claude Code's own (`isMeta`) and
+show nothing in the conversation. Each is a turn boundary like a delivery, so the turn it starts
+is never read as the answer to the reminder before it, it wakes a waiting goal, and its end lets
+the next reminder go. One that is recorded as a plain message (seen from the desktop app only)
+still reads as a message of the user's and pauses the goal. A goal remembers
+its verified reminder end while a draft or another gate holds it. If the end fell out of recent
+history before it could be verified, the goal pauses with that explanation rather than assuming
+the reminder was interrupted. A goal set at an idle prompt reminds at once; set while a turn
+runs, after that turn; in a new chat with nothing in it, the reminder is the first message.
+
+**What holds a reminder back** (the goal's line says which): a dialog over the window or a
+minimized window; a handover of the session being written, waiting for review or continuing in
+the tab; the handover's `/rename` still to go; the tab showing the terminal instead of Chat; a
+question, permission or menu card, or an answer on its way; a draft, attachment or shell mode in
+the message box (the box is never filled over a draft, and nothing is typed beside it); a held
+or staged send, a command in flight or messages waiting in Claude Code's queue; keys typed in
+the terminal within the last three seconds; a subagent's conversation open in the view (the box
+then sends to that agent and the model holds its records: nothing is read or sent until ‹ Back);
+and anything else that keeps the input from reading idle.
+
+**Background work.** After a turn ends, a running background shell holds the reminder for up to
+ten minutes. If the shell is still running then, Switch sends the reminder once the usual gate
+allows it; a server left running must not hold the goal for good. A background shell is a
+`Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
+while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
+one the user sent there with Ctrl+B (a long build or test run most often gets there the first
+way, and Claude then ends its turn to wait for it). A subagent still listed as
+running after the wait pauses the goal instead, since the agent may ask for permission. Switch
+also holds reminders while an MCP background task of the goal's is open. The result of a
+recorded MCP call names the task it moved to the background, and a notification with that task
+ID closes it regardless of status (a recorded stop also closes it). A task is the goal's when its
+call is recorded at or past the goal's MCP point. A new goal takes that point from where the
+current Claude Code process attached to the session (the transcript's length when the tab first
+verified it, where a `/clear` or `/resume` in the same process found it, 0 for a new chat); when
+that is not known yet, from the start of a turn still running, else the transcript's end. So a
+task started by the turn running when the goal is set or edited, or by an earlier turn of this
+process, holds it, while one a process that is gone started (before a `/resume`) never does,
+however long it stays open without a notification. In a handover's new session the point is 0.
+It moves forward only on Resume of a goal read back after a restart (to where the current
+process attached, else the transcript's end). Resume from the MCP pause below skips exactly the
+task IDs the goal timed out on, so a task the user started while the goal was paused still holds
+it. Any other Resume skips nothing: a task the user's own turn started just before Resume still
+holds the reminder, and the submission gate still withdraws a reminder staged while it runs.
+Editing the goal (or setting another for the same session) keeps the skipped tasks, and the
+ones the goal had paused for if it was paused for MCP, so a stuck task does not hold every new
+wording of the goal for another ten minutes. The edited goal's MCP point is its own (where the
+process attached), never the old goal's. Tasks are matched by ID and start together, and a
+skipped task is forgotten once it is seen closed (reported, failed or stopped). Merely dropping
+out of the list does not count: a transcript read again from a later point (the reader keeps a
+bounded slice) may no longer hold a running task's start, and it would otherwise hold the goal
+again for ten minutes when it comes back. A wake from WAITING moves where answers are read from, not this point. The
+offsets are the main session's file only: with a subagent's conversation open, a goal is set or
+resumed only when that file can be measured (the model then holds the agent's records). A
+handover in place carries the goal only once the tab has followed the new session, and following
+replaces the model, so the old session's open tasks are gone by the new session's first step.
+Each task has its own ten-minute wait, from when it first holds a reminder (matched by ID and
+start), so one stuck task times out on time while others start and report around it. When any
+task's wait is over Switch pauses with a note instead of prompting Claude to poll; Resume then
+skips the tasks whose wait was over, and a task still within its wait holds the goal again with
+the time it has already waited (an edit of the goal keeps those times as well), so Resume or an
+edit never gives a task a fresh ten minutes. Tasks started later still hold it. If a notification starts a turn, Switch waits
+for that turn to end before it sends.
+
+Workflows and background agents hold a reminder the same way, by the same rules and clocks as an
+MCP task (its point, the ten-minute wait of its own, the pause, what Resume and an edit skip).
+The transcript records the launch in the call's result (`toolUseResult.status:
+"async_launched"`, with `taskId` and `taskType: "local_workflow"` for a workflow, `agentId` for
+an agent, also one Ctrl+B moved to the background), and the task is open until a
+`<task-notification>` names its task id, whether it starts a turn or is handed into a running
+one, or a TaskStop's result does (`task_id`, `task_type`). In the owner's transcripts of
+2.1.330 to 2.1.332 every workflow was closed by one of the two, and 478 of 491 background agents
+by a notification; the rest were cut off with their session. For an agent the terminal's list
+and the agent's own files are asked first: one the list shows running is held as a running
+subagent (above, with its pause), one that ended is over, and only an agent neither says
+anything about is held from the transcript. The terminal's list does not show a workflow, and
+cannot always be read. Monitors and wake-ups Claude scheduled hold nothing: a monitor may never
+end, and for a wake-up the reminder's WAITING is the answer. The goal's line then says "waiting
+for background tasks to report", and the pause "a background task has not reported; Resume stops
+waiting for it".
+
+**How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
+turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
+line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
+permission prompt nor a new turn gets the Enter. The box is locked only while the send is staged.
+If nothing was typed, Switch drops the draft and tries again later. The staging records what
+became of the paste (entered, withdrawn after a delivery, or not entered) where it ends, and the
+goal counts a reminder only when Enter went on its echo, never from what the box shows: an echo
+cut short by terminal input whose notice has already cleared still pauses the goal instead of
+being counted. If the paste or echo fails,
+Switch clears the box and withdraws its paste with Ctrl+U when the same session's input is
+visible, at rest and still shows the exact reminder or the same marker seen during echo.
+A failed paste write is withdrawn by exact text only. If a delivery interrupted the echo and
+the input clears, the goal stays active and the unsent reminder does not count; the usual gate
+decides when it can try again. Other send failures or an input it could not safely clear pause
+the goal with a notice.
+
+The offsets the goal keeps (where it was set, edited or resumed, where the last reminder went)
+belong to one reading of the transcript, its generation. When the transcript is read again from
+scratch (a new generation, after the file was rewritten), they mean nothing: the goal then counts
+from the new end as if resumed there, the last reminder is treated as gone, so its turn gives no
+status and the reminder is sent again, and a WAITING goal wakes on anything recorded after that
+end.
+
+If there's no eligible turn end on record, before or after the first reminder, Switch shows a
+hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. It pauses
+after a minute of that idle state (for example, after Esc or a swallowed Enter), not while a turn
+is visibly running. One case sends again instead: Claude Code took the reminder as a queued
+message (a `queued_command` record) into a turn something else started, such as a task
+notification's, and that turn has ended. The reminder then started no turn of its own, so after
+the same minute it is sent once more; that turn gives no status, since the reminder did not start
+it. This happens once in a row: absorbed again before a reminder's own turn is seen, the goal
+pauses as before. A carried goal waiting for the handover's first prompt is not yet waiting
+for a missing turn end.
+
+**How it stops by itself.** Each is a state of its own, shown on the chip:
+
+- **A status line** as the very last non-empty line of the last text Claude wrote in the turn
+  that ended (not what it wrote before more work: a status line in the middle of a turn that went
+  on says nothing). Whose turn it is decides first, simply and strictly: outside a handover's
+  first turn, a status counts only from a turn whose own starting prompt is this goal's reminder
+  for its current text, recorded at or after the goal's start (where it was set, edited or
+  resumed), and only once Switch itself entered such a reminder since then. Reminders are told
+  apart by their text alone, so a copy of the reminder's words typed by hand cannot be told from
+  Switch's own: before Switch has entered a reminder since the goal was set, edited or resumed,
+  such a copy gives no status, but once Switch has entered one, a hand-typed copy recorded after
+  it reads as that reminder. A turn the user, a task notification, a peer message, a reminder for an older
+  wording or anything else started never gives a status, whatever it ends with; its end only lets
+  the next reminder go. So an edit while a reminder is held, a new goal after a met one, or an
+  edit racing an old reminder's record cannot be met by words about what was asked before. The
+  core applies the same rule to what the window reads. And the status line must be that turn's
+  final record: a tool call, a thought, another answer or any later record of the turn after the
+  text means the turn has no status: a Stop hook's feedback (a blocking hook sent Claude back),
+  an Esc, a prompt or delivery, any notice but those below. What may follow without taking the
+  status away: a slash command typed at rest and its output, a session recap, a loaded memory
+  file, and a hook's error or `systemMessage` that did not send Claude back (a Stop hook whose
+  only fault is a non-blocking error must not keep a goal from ever being met). This holds for the
+  reminder's turn, the handover's first turn and a reminder's turn read past a delivery alike.
+  Claude Code 2.1.332 records `/model` and `/effort` typed at rest as a prompt of their own, so
+  the newest prompt is then the command and not the reminder (typed in the two seconds a status
+  waits for the screen, this used to cost the status). The reminder's turn is still the one
+  read, up to its own end, when that end is on record before the first such command, no prompt
+  of any kind sits inside the turn, no delivery came after the reminder, and nothing follows the
+  end but such commands, their output and the records above. A command that started a turn of
+  its own (its answer follows it) gives no status, nor does a turn a command was typed into
+  while it still ran: its end is not on record before the command (one more reminder). A Stop
+  hook's stop is found the same way when only such commands follow it.
+  And a status is taken only once the CLI's screen has rested, with no turn, card, output or
+  keys, for two seconds, from the records read at that moment: a blocking Stop hook may run for a
+  while after the turn's last record before it writes anything. Until then the goal sends
+  nothing and its line says what keeps the screen from settling (a bell, a session that could not
+  be verified, a full-screen view, a send on its way, a turn still showing as running). If it has
+  not settled after a minute, the goal pauses with that reason instead of waiting for ever. A tab
+  that shows the terminal instead of Chat lets a turn end's bell go as Chat does (when the input
+  is idle, or with the next record), so its goal can still settle. A turn read past a delivery
+  needs no rest: the delivery's own turn shows the reminder's turn, hooks included, was over.
+
+  Known limit: an asynchronous Stop hook (`async: true`, which can wake Claude again by exiting
+  with code 2) runs after the turn has ended, and nothing of it shows in the transcript or on
+  the screen until it wakes Claude. A status taken meanwhile stands; the woken turn is one
+  Switch did not start, so it gives no status of its own.
+
+  A Stop hook that stopped Claude (`continue: false`, recorded as the Stop hooks' summary with
+  `preventedContinuation`; Claude Code 2.1.332 writes that summary and then ends the turn) ended
+  the work: the goal neither reads a status from that turn nor sends Claude back. It pauses, and
+  its line names the hook's `stopReason` (Claude Code's own "Stop hook prevented continuation"
+  when the hook gave none).
+
+  So "All green. GOAL STATUS: MET", then a commit whose hook
+  fails, then a thinking-only end is not MET. A thinking block's text never counts as said: in
+  Claude Code's "updates" thinking display it is shown as an answer line, and the reader marks it
+  as a thought. A later turn's end never gives a status, but the reminder's own answer still
+  does when a delivery (a task notification, a peer's message) started the next turn before
+  Switch read it, which can be minutes while a subagent's conversation is open or the tab is
+  being carried. Switch then reads the reminder's turn up to its own end and nothing later, only
+  when all of these hold: that end, before the delivery, is on record (not guessed or
+  remembered); the reminder is the newest one recorded for the goal's current text; Switch
+  entered a reminder at or before it since the goal was set, edited or resumed; no other prompt
+  sits inside that turn; and nothing follows its end before the delivery (a Stop hook continuing
+  the turn, a tool call, an Esc or another answer means no status). The final-text rules apply
+  unchanged. This path needs no rest of the screen: a delivery that started a turn of its own
+  shows the reminder's turn, hooks included, was over. A missed status still costs one reminder. What is guaranteed: a status is taken only from a
+  turn that a reminder Switch entered for the goal's current text started, or from the
+  handover's own first turn when the handover named the goal in its current text; and only from
+  that turn's final, non-thought text, read by the strict line rule below.
+
+  The handover's first turn is the one exception, as the handover's document tells the new
+  session the goal and the status line. It applies only when all of these hold: the handover's
+  goal section names the goal's current text (Switch records the goal the document names, and
+  the first message it sends, when the handover continues; a goal edited while the handover was
+  written, reviewed or waiting, or set after it was written, gets no exception); and the turn
+  that ended is the session's first, started by that very message and nothing else (no
+  delivery, no other message before or after it). A slash command typed at rest after that turn
+  ended (Switch's own `/rename` after a handover in place, a quick `/model` or `/effort`) is no
+  message: its record and its output do not move the turn's end, so the status is still read
+  from the handover turn's final text. A command that starts a turn of its own (a custom command
+  such as `/review`), or anything else between the first message and that text, means no
+  status. The first turn the goal sees can be another
+  one: a subagent's view may have been open, or the tab not yet verified, while the handover's
+  turn ended and a notification or a message typed in the terminal started the next. Such a
+  turn gives no status; its end sets where the user's messages count from, and the first
+  reminder goes.
+
+  Four rounds of reading GOAL
+  MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
+  lists, negations, conditionals), so the protocol itself is now strict and the reader small:
+
+  - Only the last non-empty line is read, and only if it is outside a code block (fenced, or
+    indented by four spaces or a tab) and not a block quote. A fence closes only on a line of
+    nothing but its own character, at least as many (a "```text" line inside it is its text),
+    and a text line right after a `>` line continues the quotation until a blank line. No other line of the reply is ever
+    read: instructions repeated back, recaps ("Last time I wrote: GOAL STATUS: MET"),
+    checklists, headings and negations anywhere else cannot trigger anything, and a status line
+    followed by any other line says nothing.
+  - The line is `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or `GOAL STATUS: WAITING -
+    <what for>`, keyword and value in any case and spacing aside. It may be wrapped in `**…**`,
+    `_…_` or single backticks, whole or around `GOAL STATUS: <value>` (`**GOAL STATUS:
+    BLOCKED** - no key`), and may end in spaces. Before the reason the separator is `-`, `—`, `–`
+    or `:`. BLOCKED needs a reason (shown on the chip's line, at most 200 characters plus an
+    ellipsis); WAITING may have one. A question mark inside a BLOCKED reason is fine: Claude
+    often asks the user which way to go.
+  - MET counts only with nothing after it but a full stop or exclamation mark. Anything else
+    (`GOAL STATUS: MET — not yet`, `MET when…`, `MET?`, `NOT MET`, `METRICS`), a list marker,
+    heading mark, emoji, quotation mark or word before `GOAL`, or any other value says nothing.
+
+  Nothing read is one more reminder, bounded by the limits below, so a status line Claude got
+  slightly wrong costs a reminder, never the goal. A reply whose last line is a whole BLOCKED or
+  WAITING line pauses or waits even if the lines above restate the protocol; that is the cheap
+  mistake (one click on Resume).
+  The status line is read before the limit and even before the first reminder after a handover
+  (which tells the new chat the protocol). Nothing overrules BLOCKED: only the user's Resume
+  starts the reminders again. A wrong match costs one click.
+- **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
+  reminder, such as a task notification or message from another session. WAITING is read from
+  the reminder's turn; the wake is any turn Switch did not start, and what that turn says is not
+  read. The new turn must end before another reminder can go. A reminder answered with WAITING doesn't count toward the
+  streak, but it still counts toward the total cap. The user can still take over, pause, or edit
+  the goal; a handover starts a new conversation.
+- **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
+  `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
+- **The limit in all**: a handover starts the count in a row again, so a goal that is never met
+  would otherwise be handed on for ever. After three times the limit in all (15 by default)
+  since the goal was set or last resumed, handovers included, it pauses ("Goal paused · 15 in
+  all"). Resume starts both counts again.
+- **The user takes over**: a prompt of the user's own on record after the goal was set (typed in
+  Chat or in the terminal, also one handed into a running turn), Send in Chat with a draft, or
+  Stop. A slash command is no message (the `/rename` Switch sends after a handover, a chip's
+  `/model`), nor is a reminder of Switch's for an earlier wording of the goal. Typing alone only
+  holds the reminder, as above; sending pauses.
+- **Resume** (one click on the chip's row, or the menus) starts again from where the transcript
+  ends now, with the counter at nought; it also takes a met goal up again. **Pause** is the same
+  pause by hand.
+
+**Main session only.** The reminder is typed only into the main session's idle input, in the tab
+whose session is the goal's. Before every send the tab's live records are read again, as for a
+`/rename`. A `/btw` side chat has no turn end after a reminder on record in the main transcript
+and draws over the input, so it gets nothing (not recorded yet: TODO). A tab whose session
+changed underneath (`/clear`, `/resume`, `/fork` by hand) loses the goal at once and nothing is
+sent into the other session; the goal stays with its session.
+
+**Where it is kept, and restarts.** The text is kept per session in `marks.json`
+(`sessions.<id>.goal`), with the session's name and its handover links: the goal belongs to a
+session, not to a tab, and the saved tab list holds identifiers only. Whether it runs, its
+counter and what it waits for are the window's and are not saved. So a session that is opened
+again (Switch restarted with its tabs restored, the session resumed later, a tab that went back
+to it) has its goal back **paused**, until Resume: a window never sends into a session it was
+not told to in this run, least of all into several restored tabs at once. A met goal is
+forgotten on disk (the tab still shows "Goal met" until it is cleared); Clear forgets it. While
+`marks.json` is read-only in a window nothing is saved, but the window's own copy changes all
+the same, so a goal cleared or carried there does not come back paused in that run.
+
+**Through a handover.** The goal follows its session only through Switch's own handover. The
+handover's Markdown gets a section `## Goal kept by Claude Switch` (after the summary, whose
+first heading stays `## Goal`) with the goal and the status line protocol, in the reminder's own
+words, from every route: the dialog,
+the automatic handover and `compact` on the command line read the goal from `marks.json`. The
+reminders themselves are left out of the handover's "User prompts" (their work stays with the
+turn before). When the handover continues, in place or in a new tab, the goal is set again on
+the new session with the counter at nought and removed from the old one (tab and `marks.json`):
+running stays running, paused stays paused, a met goal is not carried; with no tab that had it
+(a handover from the list or the command line) it arrives paused; a goal set in the tab for
+its new session while the handover ran is left alone. While a handover in place has
+the tab the goal is frozen, and the tab moving to the new session does not count as another
+session underneath. The new session's first prompt is the handover, not the user taking over:
+the user's messages count from its first ended turn, after which the `/rename` goes, then the
+first reminder. A handover in place that fails after `/clear` leaves the tab without the goal
+(the old session keeps it).
+
+**The automatic handover goes first.** Both wait for an ended turn, and a reminder sent the
+moment a turn ends would leave the handover's watcher (every 5 seconds) no ended turn to see. In
+a tab started with Claude Code's compaction off, the goal therefore checks the handover's own
+threshold itself, from the context size Chat already reads, before every reminder: at or past
+it, no reminder goes ("the context is full: make a handover to continue") whatever the handover
+setting says now and whether or not it already asked for this session, since such a tab has
+nothing else to keep its context in bounds. The handover then finds the turn ended, and the goal
+goes on in the new session. The counter in a row starts again with each handover, so an
+automatic handover does not end a goal; the limit in all (above) bounds it across handovers.
+
+**What shows.** Chat: in the row over the toolbar (the running shells' row), a chip "Goal · 2 of
+5" (reminders counted toward the limit; "Goal · waiting", "Goal paused", "Goal paused · 5 of 5",
+"Goal blocked", "Goal met"), **Pause** or **Resume** beside it, then what it waits for or why it stopped and the goal
+itself, cut at the row's end. The chip opens a menu: Edit goal…, Pause or Resume, Clear goal.
+The tab has a small ring (the accent while it runs, grey otherwise) whose tooltip is the same
+line; the tab's menu has the same three entries. A tab with a running goal is read while hidden
+too: its transcript and its goal once a second (`goal::POLL`).
 
 ## Pictures into the CLI
 
@@ -1352,12 +2030,63 @@ are not resolved separately. See [Session organization](#session-organization) f
 Only the visible rows and sticky heading are drawn. Mode and Show hidden are config preferences.
 
 Rows show the latest `last-prompt` record (`lastPrompt`) or real user message found in the
-bounded transcript tail. Search and the quick switcher match the local name, original title,
-last prompt and folder, and a session id: the whole id or a prefix of at least eight hex digits,
-alone, or after `--resume` in a pasted line (`claude --resume <id>`), which ranks that session
-first; in the Sessions list it goes into a first group, "Session id", also when hidden, archived or
-a worker's (with the All or Hidden filter), its row showing that state as usual; the switcher orders by fuzzy match quality, then recency. Opening from
-it uses the existing resume checks, and Ctrl+Enter opens the other-account menu.
+bounded transcript tail.
+
+**Search** (the box above the list, `list/search.rs`) and the quick switcher share one matcher.
+The search splits into words and `"quoted phrases"`; every word must match somewhere in the
+session, case aside (Unicode case folding). Long texts (the original title, the last prompt and
+the path) match a word only where one of their words, or a camelCase part of one, begins with it
+("server" in "HTTPServer" too, but not "s" in "PDFs" or "APIs"), or begins a run of whole words
+with the separators dropped ("turkishsub" for "Turkish subtitle"; a one-letter word does not
+join, and a search word with a single letter or digit, such as `c++`, is never taken as such a
+run). Quotes and brackets around a typed word (`'turkish'`, `` `parser` ``, curly quotes,
+`(draft)`) and sentence punctuation after it (`parser.`, `B,`) are not looked for. A search word
+that then begins with `. # - @ $ ~ / +`, a symbol or an emoji (`.env`, `#42`, `--resume`) matches
+as written, anywhere, after a path's start (`~/`, `./`, `../`) is dropped and with either slash
+matching either; so does a word with no letter or digit at all (`&` in "R & D", `=>`); other
+punctuation in front (`_private`) reaches the letters after it.
+Short labels (the local name, the folder name, the branch, the
+topic and, where the list groups by project, the project name) take those and also the toolkit's
+fuzzy match, but only one whose runs of consecutive matched letters each begin a word or are at
+least three letters long ("tdk" for "turkish-dub-kit", "claudeswitch" for "claude-switch"), so
+letters scattered through a long text never count. A phrase matches as a substring, runs of
+whitespace as one space. A word or phrase may be limited to a field: `title:` (the local name or
+the original title), `name:` (the local name only), `folder:` or `in:` (the folder name or path),
+`prompt:` (the last prompt), `branch:`; keys in any case, combinable with plain words
+(`turkish prompt:"fix the parser"`). A space after the colon is allowed (`title: turkish`): the
+next word is the filter's unless it is a filter itself. A filter with nothing after it is ignored, and an unknown
+`key:` is an ordinary word. A search with no word left (`in:` before its first letter, `title:""`,
+a lone `"`) is no search: the list and the quick switcher show what an empty box shows, archived
+sessions left out, threads and groups folded as before. Lowercasing `İ` gives `i` and a combining
+dot; the dot is dropped, so "istanbul" finds "İstanbul" and "İSTANBUL". The last prompt is read
+only for a word that matched nothing else. The box's tooltip lists the filters.
+
+While the box has text, a row of field chips (All, Title, Name, Folder, Prompt, Branch;
+`list/field_chips.rs`) shows under the filter chips, drawn and scaled to the column like them;
+the list moves down by the row and is unchanged without a search. A picked chip limits the words
+typed without a prefix to its field, as if each had its prefix. A typed prefix lights its chip
+when every word has that one prefix (`title:` alone counts while its word is being typed); picking
+a chip rewrites every typed prefix to its own, mixed ones too (Folder writes `in:`), and All drops
+every prefix, so the box and the chips agree and the picked chip lights; otherwise the picked chip
+stays lit. No chip is lit while the typed prefixes disagree with each other or with the picked chip
+(`prompt:x y` with Title picked), since no one chip then says where the words match; Alt+Left or
+Alt+Right then picks All, dropping them. Emptying the box forgets the chip.
+Alt+Left and Alt+Right in the box step through the chips; each chip has a tooltip naming its
+prefix.
+
+A session id is matched apart from the words: the whole id or a prefix of at least eight hex
+digits, alone, or after `--resume` in a pasted line (`claude --resume <id>`), which ranks that
+session first; in the Sessions list it goes into a first group, "Session id", also when hidden,
+archived or a worker's (with the All or Hidden filter), its row showing that state as usual.
+Matches rank by where each word matched, summed over the words: the whole local name or title
+first, then words of the name or title, a fuzzy name, the folder, branch, topic or project, the
+path, the prompt; recency breaks ties. The quick switcher lists in that order; the Sessions list
+keeps its groups (date, folder, project, thread or topic) and orders each group's rows that way
+(a thread's rows stay newest first; threads come in the order of their best match).
+Search by meaning adds sessions that matched no word after all of them, and stays out of a search
+with a filter. When the search finds nothing, the empty list offers **Search in conversations**
+(also Enter in the box), which opens In conversations with the same text. Opening from the
+switcher uses the existing resume checks, and Ctrl+Enter opens the other-account menu.
 
 The Waiting filter is a hint, not a process signal. A live session is waiting if its newest
 meaningful record is an assistant end-of-turn message, or assistant text without an explicit
@@ -1395,12 +2124,26 @@ uses the app's current account for Same, the next account for Other, or the conf
 
 ## Inside conversations
 
-**In conversations** (Ctrl+Shift+F in Sessions) is separate from title/folder search. After a
+**In conversations** (Ctrl+Shift+F in Sessions) is separate from the list's search. After a
 220 ms typing pause, the worker scans the indexed transcripts newest first. It searches case-insensitive
-literal terms in any order on one decoded text line, excluding metadata, sidechains, thinking, tool
+literal terms in any order on one decoded text line (the dot lowercasing `İ` leaves is dropped, as
+in the list, so "istanbul" finds "İstanbul"), excluding metadata, sidechains, thinking, tool
 outputs and pictures. It streams up to three highlighted excerpts per session and reports the remaining
 count when that file finishes. The list still honors visibility and status filters. Escape, clearing
-the field, or switching modes cancels the scan; there is no persistent index. The scanner reads in
+the field, or switching modes cancels the scan; there is no persistent index.
+The search takes the list's `title:`, `name:`, `folder:`/`in:` and `branch:` filters to pick which
+sessions are scanned, matched as in the list; the other words (a `prompt:` word among them, since
+the conversation holds the prompts) are the terms, so `in:cornell caustica` scans only sessions in
+a folder matching "cornell" for "caustica". Filters with no other word scan nothing and the status
+asks for a word, except that a word given to a filter across a space (`name: code-review`) is
+then looked for instead, as before that form took a word. The field
+chips show here too without Prompt: one lights when the filters all name its field, picking it
+rewrites them (mixed ones too), picking one with no filter typed adds its prefix at the end for the value to type (closing an open `"` first),
+and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
+text, but only a folder limit carries over as a filter: a Folder chip picked in the list becomes
+the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` stays. Any other
+chip, and a typed `title:`, `name:` or `branch:`, leaves its words plain, so they are what the
+conversations are searched for, as the button says. The scanner reads in
 64 KiB chunks, checks the top-level type before JSON parsing, and uses the transcript reader's
 48 MiB record cap. Incomplete and oversized records are skipped.
 
@@ -1427,14 +2170,127 @@ slugs, launch folders and active flags, in strip order. Shell and sign-in tabs n
 snapshot; neither local tab labels nor terminal contents are saved. For a new or forked tab,
 identity must match the PTY’s live CLI process (or its immediate npm shim child), account and
 folder. Ambiguous or unavailable identities are not guessed. Ask is the default; Always
-starts the batch after the first scan, Never clears the snapshot. The pending offer survives
-an exit with no replacement tabs. Only the window holding the handover channel restores and saves
-the snapshot; a second window started meanwhile neither restores it nor writes it on exit (its
-tabs are not saved), so the first window's tabs survive whichever window closes first. The one
-exception is a second window that closes after the first has gone: on exit it tries to claim the
-channel, and when it gets it (no other window holds it) it is the last window, re-reads the
-snapshot the first one left and replaces it with its own tabs. With no tabs of its own it leaves
-the first window's.
+starts the batch after the first scan, Never clears the snapshot. An offer that was not answered
+survives the exit: it is saved again beside the tabs open at the exit, each session once, until
+it is reopened or dismissed (closing with a new tab open does not answer it), or was ignored too
+often (below, "Keeping the offer small"). Only the window
+holding the handover channel restores and saves the snapshot; a second window started meanwhile
+neither restores it nor writes it on exit (its tabs are not kept when it is closed), so the first
+window's tabs survive whichever window closes first. The one exception is a second window that
+closes after the first has gone: on exit it tries to claim the channel, and when it gets it (no
+other window holds it) it is the last window, re-reads the snapshot the first one left and saves
+its own tabs with the first window's beside them, its own first. Whether the first window closed
+or ended without closing cannot be told from the channel, and the tabs of one that crashed a
+moment ago must not be written over, so they are kept either way (`inherit_tab_restore`, the same
+as when the second window runs on and takes the first one's place, below). With no tabs of its own
+it leaves the file as it is.
+
+The snapshot and `window.ini` are also kept current while the window runs, so a frozen PC or a
+killed process reopens the tabs of that run, not those of the run before
+(`resume_tabs_autosave.rs`). An event that can change them (input, a finished background job such
+as the running poll that learns a tab's session after `/clear`, a handover or a fork, a window
+move) asks for a check 1.5 s later. This is a throttle, not a debounce: a check already due is
+not moved back by later events, so continuous activity gives at most one check every 1.5 s. A
+slow check every 10 s catches what came another way. A check encodes what would be saved and
+writes only when that differs from what this window last wrote, so an idle window writes nothing.
+It does not scan processes: the five-second running poll keeps each tab's identity, and a
+tab whose live record is missing for the moment keeps the id it was opened with or last
+verified as, so a save in that gap does not drop it. After `/clear` or `/fork` the tab's new
+session counts as verified only once its transcript exists; until then the tab is saved as the
+session it last had verified (`Tab::last_verified`), a conversation the user had in that tab, so
+a crash in that gap reopens that conversation rather than losing the tab. A tab whose program has
+ended stays in these saves as it was while it ran, an OpenCode tab too, for as long as it is in
+the strip: when Windows shuts down or restarts it ends the programs in the tabs first, and a save
+in the moments before Switch itself is ended must not take those tabs for closed ones (the exit's
+own save, after its scan, still keeps only verified sessions and running OpenCode tabs). A resize
+sends no move event, so a check that is due first reads the window's place again (not while the
+window is minimized or hidden).
+
+A new conversation has no session to resume until its first message is written. Such a tab is
+saved, while the window runs and at the exit, when Chat's message box holds a draft (`"kind":
+"new"` with the account, the folder and the draft; no id, so an older build skips the row).
+Reopening it starts a new session in that folder as that account, as **New session** does, and
+puts the draft back in the box. Nothing is sent. Without a draft there is nothing to keep. A new
+conversation whose first message was just sent is saved once the running poll has verified its
+session (up to a few seconds later).
+
+The writes themselves (temporary file, flush to disk, rename) run on a thread of their own, one
+write at a time, so a busy disk never holds up a frame; the UI thread only builds and compares
+the text. A check while a write is under way waits for it, and the write's result is applied
+before the next one is planned (the written text is the next baseline). The exit and dismissing
+the offer write synchronously as before and first wait for a write still under way, so the exit's
+write is the last one. After the rename that puts the new tabs file in place, the file is flushed
+once more: that makes NTFS write its log, so the rename is on disk when the write returns and a
+power cut seconds later does not bring the file before back (best effort; the same is done for a
+handover saved on arrival).
+
+Each write uses the same rules as the exit, with these differences. A second window writes
+neither `terminal-tabs.json` nor `window.ini` while it runs (the settings in that file are the
+first window's; its own exit still writes, as before; its tabs go to a file of its own, below).
+Never writes `[]`. While the offer is not yet answered, and while
+a restore is under way, the file holds the tabs open now and, beside them, the offered or still
+to come ones, each session once, so neither the offer nor a tab opened meanwhile is lost. The
+write replaces the file only if it still holds what this window last read or wrote. When another
+window replaced it, this window writes no tabs for the rest of the run and an info bar says so,
+coming back whenever the bar is free, until **Save this window's tabs** makes the file as it now
+is the baseline and saves this window's tabs over it. Any other failed write is reported once,
+tried again after 10 s, then after a wait that doubles up to 5 minutes, and reported again only
+after a write has succeeded in between. A close that stopped at a failed save (the window stays
+open) does not end these saves; only the close itself is let through at the second try, as its
+message says.
+
+Saved tabs that cannot be read at the start (another program holds the file, or it is damaged) are
+never written over. The read is tried three times at the start, then again at every slow check;
+meanwhile the same info bar says that tabs are not being saved, with **Try again**. Once the file
+can be read, what it holds is offered (or reopened) as at the start and the window saves its tabs
+from then on. Until then the window keeps its tabs in a file of its own (next paragraph), which
+it leaves in place when it is closed, so the next start offers them.
+
+A window that does not write `terminal-tabs.json` (a second window, or a first one that is blocked
+or could not read the file) writes its tabs, by the same checks, to a file of its own beside it:
+`terminal-tabs-window-<process id>-<time>.json`, with a lock held on `<that name>.lock` for as
+long as the window lives (`resume_tabs_side.rs`). Closing a second window removes both, since a
+second window's tabs are not kept when it is closed. After a crash, a frozen PC or a Windows
+shutdown the file stays and Windows has released its lock. The next first window, at its start,
+takes the rows of every such file whose lock is free into what it offers to reopen, beside the
+first window's and each session once, and removes the file only once `terminal-tabs.json` holds
+those rows (or the offer was dismissed); a file whose lock is held belongs to a running window and
+is left alone. With Never, such files are only removed. Only names of that exact form in Switch's
+own folder are ever read or removed. A lock file found free and without its tabs file is removed;
+the lock is held while its name is removed, and a window that takes a lock looks its name up again
+afterwards and starts over when it is gone (`core::util::hold_lock`), so no window ends up
+holding a lock the others cannot find.
+
+A second window whose first window ended (a crash, or a normal close) tries every 10 s to claim
+the handover channel. Once it has it, it is the first window: it serves handovers, saves its tabs
+and `window.ini`, and keeps the saved tabs of the window that ended beside its own, also in the
+save of its own exit. One of those sessions opened in this window is this window's tab from then
+on (closing it takes it out of the file), and dismissing the offer or choosing Never drops them.
+
+**Keeping the offer small** (`resume_tabs_offer.rs`). Because an unanswered offer is saved again
+beside the tabs opened meanwhile, each run would add its tabs to the offer, and one Reopen would
+some day start dozens of programs. Four rules bound it. A row is one tab: the same session, an
+OpenCode tab in the same folder, or a new conversation with the same draft in the same folder is
+not kept a second time beside an open tab or an earlier row (two tabs that are open are always
+two rows). A row whose session no longer exists leaves the offer after a scan, unless the scan
+found no session at all (it may have failed) or the row holds a draft. Each row carries a count,
+`offered`, of the runs in which it was offered and left unanswered while other tabs were opened;
+it is written one higher in such a run, an open tab is written without it, and a row that reached
+3 is no longer offered and leaves the file at the next save. A run in which nothing was opened
+does not count: nothing grows then, and a start that crashed at once must not use the tabs up. At
+most 20 rows are offered; only rows ignored before are left out for that, the oldest first, so
+every tab that was open when a window last ended is always offered, however many there were.
+
+`window.ini` also keeps the Sessions list's folded folders (one `collapsed=` line each, by folder
+key) and the Chat drawer's height, saved by the same checks when they change; folders folded in
+one run start folded in the next.
+
+Every write of an app file goes through a temporary file beside it (`<name>.<process id>.<n>.tmp`)
+and a rename; a crash between the two leaves the temporary file. At startup, on a thread of its
+own, Switch removes such files from its own folder and the folders directly in it, only names of
+that exact form and only files not changed for ten minutes, so a write another window has under
+way is never touched (`core::util::sweep_app_temp`).
+
 Restoration uses the normal resume warning, process scan
 and launch reservation, always targets embedded tabs, ignores a stale saved folder in favor of
 the indexed one, and reports skipped entries together.
@@ -1449,20 +2305,62 @@ Claude Code's own name through `/rename <name>`. The slash gate runs this for ev
 layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
 running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
 terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
-says what it is waiting for. An in-place handover's rename also waits for evidence of the new
-session's first turn (its prompt or completion), without a deadline while waiting. A handover
+says what it is waiting for. An in-place handover's rename also waits for the new session's first
+turn to close: its newest transcript record is `end_turn`, Claude Code's interrupt notice (Esc,
+with nothing typed alongside), or an API error notice (a usage limit, an overloaded server;
+handovers often happen near limits). A compaction closes nothing. The first prompt can be
+recorded while the screen still looks idle, before the new turn draws its working line. Where no
+record closes the turn, the wait also ends once the new session has a record and its input has
+stayed idle and quiet, with no running call or busy title, for 30 seconds without a break; any
+break starts that stretch again. The `/clear` record Claude Code can write at the head of the new
+session is not that prompt: with only it recorded, the handover's turn has yet to start, and a
+name typed then could stay on the input (it neither starts nor counts toward that stretch). Either
+way the ordinary idle checks follow. A handover
 that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
 
-Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
-line at rest. Changing layouts, scrolling or cancelling a draft preserves only that rename's
-own stage. Drawer focus still holds other sends and card actions. If the rename was not entered,
-Switch waits for the same verified session's live input to show its exact line at rest, with no
-turn, menu or other interaction on screen, and takes it off with Ctrl+U. Take-back has a press
-limit, requires fresh output before repeating a key, and counts time only while the input can
-be read at rest. If the line clears, Switch tries the rename again (at most three attempts).
+Switch confirms a staged rename against the same verified session and newer output showing its
+exact line in the live input, not against the empty-input gate or a transcript prompt offset.
+A line too long for one row is read as Claude Code wraps it itself (not the terminal, whose wrap
+marks say nothing there): the mark and a space on the first row, a two-space indent on the
+others, and exactly one space dropped where each row breaks, each break where Claude Code
+would break (the next row's first word would not have fitted after it, so a draft of several
+lines does not read as a wrapped one). Where a row ends is only known within a few columns: the
+0.1.8 recording at 100 columns drew a row 95 wide and broke one that would have taken 101, so
+readers take a row as surely holding the terminal's width less five (text: less seven), and a
+break as genuine once the next word would pass that. A full last row may leave the cursor on an
+empty indented row; that is still the line. A name is never typed when it cannot be read back
+cell by cell: a mark that combines with the character before it (decomposed accents), a
+zero-width space or joiner, a variation selector (emoji forms), a skin tone, a flag's halves,
+tags, or a script whose letters take such marks as a rule (Hebrew and Arabic points, the Indic
+and Southeast Asian scripts). Nor is a line that cannot be read back across rows, unless it
+surely fits one row: one with repeated spaces or a space other than a plain one (no-break,
+ideographic), or with a part without spaces wider than a row, which Claude Code splits mid-run
+with nothing dropped. The tab then says to type `/rename` in the terminal instead. Any other
+input of several rows does not read back as the line, except its first rows exactly as last read
+there.
+It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
+A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
+line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft
+preserves only that rename's own stage. Drawer focus still holds other sends and card actions.
+If the rename was not entered, Switch waits for the same verified session's live input to show
+its exact line at rest, with no turn, menu or other interaction on screen, and takes it off
+with Ctrl+U. Whether Claude Code's Ctrl+U clears a wrapped input whole or only the cursor's row
+was not recorded (the recorder needs a signed-in profile), so both are handled: what is left, the
+line's first rows exactly as last read, is still Switch's and gets another press. Take-back has a
+press limit (three, plus one per row of a wrapped line beyond its first), requires fresh output
+before repeating a key, and counts time only while the input can be read at rest and the window
+allows keys. If the line clears, Switch tries the rename again (at most three attempts).
 If terminal input takes over, the process ends, or the session changes, Switch releases the
-stage and never clears anyone else's text. If it could not confirm or complete the rename, the
-tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
+stage and never clears anyone else's text. Switch keeps what it last read of the input on every
+step, the end of its wait for the echo included (its exact line, its first rows, or neither; an
+input it cannot read keeps the reading before), and a key in the terminal ends the stage with
+that: before the echo showed, it is neither. If it could not confirm or complete the rename, the
+tab dot and tooltip report it until the next turn ends, without changing the composer's notices,
+except when Switch's text was the last thing read on the input: that holds every send from Chat,
+so the composer says so too. Its exact line: press Enter on it in the terminal or clear it. Only
+its first rows: clear them, never Enter (that would set a cut name). Other text: the tab only
+says the name could not be confirmed. The composer's notice goes once the input at rest no
+longer shows Switch's text (empty or other text), or the process ends.
 Dedicated polling for that notice stops after 30 seconds; ordinary transcript updates still clear it.
 Other commands typed by Chat still follow their
 ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
@@ -1559,6 +2457,39 @@ the reason (a handover opened in a new tab from the session's own tab therefore 
 tab is closed and it is deleted by hand). `/switch-compact`, `compact --open` and automatic handover
 have no such option.
 
+**A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
+dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other
+(the pin is not one of them any more, because it has moved). When a handover of a pinned session
+succeeds, that is when the new session is linked to the old one (a new tab started, or, in place,
+the first message taken), the pin moves to the new session and the old one is unpinned, whether or
+not it is deleted. Its other marks and links stay. The early link of an in-place handover (made when the tab follows the new session, before the
+first message) moves no pin, so taking it back has none to put back. A new tab that fails to start puts the pin back
+with the other links; a handover that stops or is cancelled changes no pin and deletes nothing. A
+handover into OpenCode makes no new Claude session to pin, so a pinned original is kept there and
+the notice says it is pinned.
+
+The pin is never on neither session and never on both because of the move:
+
+- The move is part of the same save of `marks.json` as the links. The file is replaced in one
+  step, so it holds the pin on the old session or on the new one.
+- The pin moves only with the link. A handover that would end in the session it left links
+  nothing and moves nothing. A new session the user already pinned keeps that pin, and the old one
+  still loses its own.
+- Whether the old session is pinned is read from `marks.json` as saved at that moment
+  (`Marks::refresh`), not from what this window last saw: a pin set in another window moves too,
+  and a pin removed in another window is not given to the new session.
+- The delete comes after that save and checks the saved pin again. If the save failed (another
+  window was writing), the file still says the old session is pinned and it is kept with a notice;
+  the save is tried again.
+- When a new tab fails to start, the new session's whole entry is removed (it never existed) and
+  the old session gets back its pin and its earlier link, each mark by itself, so changes another
+  window saved in between stay. If that save fails, it is tried again and the exit saves it.
+
+Left as it is: a new tab counts as started once its terminal runs. If Claude Code then never
+writes the new session (the tab is closed at once, or Switch is killed between the save and the
+tab's start), the pin stays with the new session's id, which the list never shows, and the old one
+is unpinned, as its handover link says.
+
 ## Background notices and notification area
 
 An embedded Claude tab can ask for attention when it is not the focused window's selected
@@ -1619,8 +2550,20 @@ behaviors with synthetic data and start no child programs.
 
 Chat uses the same ConPTY and the same verified, incremental transcript reader as Session view.
 It adds no API, launch path, or second Claude client. The layout is saved per restorable tab,
-with the last explicitly selected layout as the new-tab default in `window.ini`. Drafts, attachment
-chips, and drawer state stay in memory only. The closed drawer keeps its previous PTY grid.
+with the last explicitly selected layout as the new-tab default in `window.ini`. The message box's
+draft is saved with the tab in `terminal-tabs.json` (`draft`: the text, the attached files' paths,
+and shell mode), through the same autosave as the tabs, and put back into the box of the reopened
+tab, only when that box is empty. It is never sent by itself, and a queued send is saved as its
+draft text, never as a send. Attached files that no longer exist are left out quietly; pictures
+from the clipboard live in memory only and are not saved. One draft is cut to 256 KiB and all
+drafts together take at most 2 MiB (a draft past that is left out), so a huge draft never brings
+the file near its 8 MiB limit or costs a tab with a session. A tab whose conversation has not
+started is saved for its draft alone and reopens as a new session with the draft in its box (see
+"Window placement and reopening terminal tabs"). A second window's drafts are in its own tabs file
+and survive a crash with it. The
+drawer's height as last dragged is kept in `window.ini` (`chat_drawer`) and is the height of a
+tab's drawer until it is dragged in that tab; the rest of the drawer state stays in memory. The
+closed drawer keeps its previous PTY grid.
 Terminal layout keeps its normal Session view and controls. F6 switches layouts only after the
 command palette is open; a focused terminal still receives its ordinary F6. Ctrl+Shift+E remains reserved by the window
 and toggles the drawer in Chat.
@@ -1634,8 +2577,9 @@ rows under the input, or the CLI's own spinner line right above it: never those 
 no recognized menu, question, permission prompt or alternate screen; bracketed-paste mode; and at least
 750 ms without terminal output or input. A message Chat just submitted must have shown first (newer
 output, or five seconds). The transcript only hints: it shows no completion for a resumed session,
-its last record after an Esc reads as a running turn, and a command or a key in the terminal leaves
-it stale. It still says a turn runs (a newer prompt with no end, a pending tool) while the screen
+its last record after an Esc reads as a running turn, a call cut off by the program's end stays
+pending in it until the next prompt (below, "A call that was cut off"), and a command or a key in
+the terminal leaves it stale. It still says a turn runs (a newer prompt with no end, a pending tool) while the screen
 does not show an input at rest, and a newly observed `end_turn` still makes a quiet demo or test
 screen ready. The OSC title is no protocol: explicit busy labels only veto a send. A successful
 write only means input was handed to the terminal, and there is still a race between observing the
@@ -1709,7 +2653,10 @@ attachments and no held draft: otherwise the message stays on the CLI input, wit
 or clear it in the terminal (which lets a held draft go, back to the box) and then send the draft.
 Text the user typed in the terminal is never cleared, and no text is cleared without a place to go.
 A minimized window, an open dialog or another blocking window overlay pauses automatic writes in
-every tab; stage deadlines still run. **Cancel** unlocks a held draft without sending. No path
+every tab. The five seconds Claude Code has to show a pasted message or a typed command on its
+input do not pass meanwhile (giving up would leave the text there), nor do an in-place handover's
+step deadlines and its automatic Read (see Continuing in place); the gate's other stage deadlines
+still run, and a managed `/rename` keeps its own rule. **Cancel** unlocks a held draft without sending. No path
 overrides a recognized permission question, a pending tool or a menu. Direct terminal input cancels a queued or staged send, and samples a
 transcript byte watermark before writing so a buffered earlier prompt cannot rearm Chat.
 
@@ -1732,6 +2679,53 @@ and never reaches the CLI that way). An automatically opened drawer closes on ob
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
 Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
 exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
+
+**A call that was cut off.** A call with no result in the transcript reads as pending, and a
+pending call may be a permission question. It is not one while Claude Code sits at its idle
+input: a call that runs shows the working line, and one that asks has no input box. Yet the
+transcript can show such a call for a long time. Claude Code 2.1.332 writes results for the open
+calls when a turn is interrupted with Esc (an error result for each, then its
+"[Request interrupted by user for tool use]" text: read from its code and from transcripts of an
+Esc at a permission prompt and at an MCP call; an Esc at a running command has not been recorded
+with its transcript). When the program ends while a call runs
+(the window closed, a crash, a reboot) nothing is written; on `--resume` it gives the call the
+result "[Tool call interrupted: the session ended before this call's result was recorded …]" and
+a "No response requested." answer in memory, draws "⎿  Interrupted · What should Claude do
+instead?" under the call (as after an Esc), and writes both to the transcript only with the next
+prompt. Until then every restored tab whose turn was cut off mid-call has a transcript that ends
+with the call (screen report of 2026-11-29). The idle input was ready all the same, but Chat's
+own first key unsettles the screen for a moment, and in that moment the gate fell back on the
+transcript: "Claude Code may be waiting for your answer in the terminal". A command was refused
+with those words, and a message of several lines or with a picture stopped between its paste and
+its Enter, leaving its text on the input.
+So Chat notes the call the screen showed to be over (`Chat::call_over`): the pending call, known
+for at least 750 ms, while the input read idle (quiet, visibly empty, no working line, no menu or
+prompt). That call then counts as not pending (`Chat::pending_call`) for the gate, for the
+checks before a send, a command, the override and a take-back, but only while the screen still
+shows the CLI's input box (`screen::at_input`: its rule, the mark under it and the rule that
+closes it, the cursor in it, empty or with text) and no working line. The box itself has to
+show: the cursor readers alone take an earlier prompt echoed in the conversation for the input,
+as above a permission prompt too tall for the terminal to show its footer, which no card reads
+(a boxed input of an older renderer has no such rules and is not taken for it either). A
+permission prompt, a question, a menu, the "Recently blocked" list or the alternate screen makes
+the transcript's word count again, so Chat stops as before, and so does any screen without that
+input box. A working line, a permission prompt, a question, a menu or the "Recently blocked"
+list (on the screen or as a card), another pending call, another transcript or a followed
+session drops the note: the call has to be seen over again at the idle input. The steps between
+a paste and its Enter (several lines, a picture, a command's echo) go by the note alone, since
+one frame caught half drawn must not end them with the text left on the input: each has its own
+checks (no prompt, question or menu, no working line, and the input showing exactly what Chat
+wrote before the next key), and a screen that stays unreadable for 750 ms reads as "may be
+waiting" and ends them as before. A call first seen less than 750 ms ago is not noted (it may
+still draw its prompt): at an idle input a draft is held and a command waits for that moment,
+rather than pasting ahead of an Enter that would be refused, and goes by itself once the call
+is noted; the override and a take-back are refused meanwhile. The shell manager's one key and
+the end of a rename notice read the call the same way; the automatic handover does not (its
+sample is read from the file by a worker, with no screen to go by, and it starts unattended).
+The conversation still shows the call as running until Claude Code writes its result.
+`screen::interrupted` (the "Interrupted ·" row above the input, used to release a draft held
+across a Stop) never matched Claude Code's row, which has a no-break space before the word; it
+does now. A screen report says whether the pending call counted as over.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is
@@ -1827,7 +2821,7 @@ compact summary record, Context reads "<postTokens> after compact" from the boun
 view's "Context now" does the same. Direct slash commands need a
 verified, quiet, visibly empty CLI prompt, no active turn or blocking interaction, and the same
 terminal mode checks as Send. Chat writes command text first, and only writes Enter after seeing
-the exact text on the live input row, within two seconds. Compact and Clear (including Clear aliases)
+the exact text on the live input row, within five seconds. Compact and Clear (including Clear aliases)
 ask for confirmation.
 **CLI menus.** Menus, pickers and dialogs used to stay in the drawer. The owner gave that up with
 item 42's reason ("give that up, otherwise all I see is that chat has stopped. convenience trumps").
@@ -1857,8 +2851,85 @@ positive screen shape (see Forms), so words in its question do not make it a per
 Otherwise, unless a transcript question card answers the menu, the gate treats it as a permission
 prompt: one Chat recognises gets a permission card (see Permission prompts), one that only looks
 like a prompt is left to the terminal (drawer, notice). The list of calls auto mode blocked
-(/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu either: Enter
-on a row approves that call, so it has a card of its own (see Denied permissions).
+(/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu of choices:
+Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
+Its footer can sit just above a still-visible input box and background-agent list, with other rows
+between (a notification; mid-turn the working line, its tip, todos, a queued message, none of them
+recorded under the list, so up to eight rows are allowed), or with no input box at the bottom of
+the screen, where it is always the dialog's. Claude Code draws one of three lines there (read from
+the dialog's code in the 2.1.332 program; only the first is recorded). With the keys in the list,
+the list's own hints: "↑/↓ to navigate" only while nothing is marked, "r to retry · Enter to
+approve" while the highlighted call can be marked here, then "Esc to close", "Esc to approve n
+blocked", "Esc to retry n blocked" or "Esc to tell Claude next prompt". With the keys on the tab row
+(Up from the first call), or on another tab of the dialog, the hints Claude Code gathers itself:
+other keys before the same Esc hint ("↓ to navigate · ←/→ to switch · Esc to approve 1 blocked";
+the Allow tab's "←/→ to switch · / to search · Enter to select · Esc to close" is recorded), or Esc
+alone when they do not fit. And for a moment after one Ctrl+C, "Press Ctrl-C again to close", which
+says nothing of Esc although Esc still applies the marks. Below about 58 columns Ink word-wraps the
+line at any space, mid-hint too. So the footer is read by its words: from a row, up to six rows are
+joined until they read as a whole footer (any hints of the shape "keys to do something", then one
+of the four Esc hints; or the Ctrl+C line), wherever the breaks fell, and only a footer that ends
+where the live one would (those rows above the input box, or the last rows of a screen without one)
+counts; higher up it is conversation, such as Claude showing a recorded screen. While the
+highlighted call cannot be marked here (its command does not fit: "This row can't be approved here:
+this terminal is too short to show it"; a withheld input; a refusal), and while the tab row has the
+keys, the footer has no `r` or Enter. It is still the list's when it offers Esc to approve, retry
+or tell Claude, words no other screen uses, or, offering only to close, when the list's own rows
+are right above it: past the highlighted call's preview (everything between its two dashed rules,
+up to 14 rows, where Claude Code also writes why a call cannot be marked), a numbered `✘`/`✔` call
+(with `↑` or `↓` in front when more calls are hidden that way), "Esc will …", the note, or a line
+saying a call cannot be marked, cut with `…` or not, within 24 rows (a reason wraps in its own
+column, onto many rows on a narrow terminal). A last line in words Chat does not know is taken for
+the list's too when it stands alone right under such a preview with the list's rows above it, so a
+footer a later Claude Code rewords still holds every key: as the dialog under its tab row, else
+with the notice for a line Chat cannot place (a reply that shows the list and goes on in prose has
+the same rows; under Claude's `●` it is conversation). Its card reads only a list whose footer
+offers `r` and
+Enter and whose every row it knows; any other is held all the same, through a plain panel without
+choices. A generic panel withholds choices and Esc for the list's own words ("Enter to approve",
+"Esc to approve", "approve n blocked"), not for others such as the goal proposal's "then approve",
+and whenever its numbered rows start with `✘` or `✔`, unless it is a question Claude asks: blocked
+calls are never plain choices. Above
+an input box a footer is passed over as conversation text (an answer quoting it) only on positive
+evidence: a row only the conversation draws (an input mark, Claude's `●`, a result's `⎿`) or a
+solid rule between it and the dialog's tab row, outside the highlighted call's preview (the rows
+between the two dashed rules nearest the footer, and any row drawn after a `│`), or a visible tab
+row with another tab selected, or with none highlighted, under a footer that only closes. Marks
+made in the list stay while the user looks at another tab, and Esc there applies them: a footer
+offering that under a highlighted other tab is the dialog too, and holds every key. The tab row is
+"Permissions" with Allow and Deny, on that row or the rows right under it (below 80 columns Claude
+Code wraps it tab by tab), or, cut, with Recently blocked highlighted, and with no full-width rule
+between it and the footer (a tab row quoted higher up, over a live list whose own tab row is cut
+past knowing, is not this list's); with none the search stops at the nearest full-width solid rule,
+which may be the dialog's own top. The highlighted tab is the one drawn inverse, or, while the tab
+row has the keys, on a background colour. Without such evidence it is the dialog when its tab
+row shows or when the nearest
+row above the footer is one of its own (a numbered `✘`/`✔` call, "Esc will …", a dashed rule, the
+note, a line saying a call cannot be marked): a list taller than the screen puts its tab row and
+note into scrollback, and a narrow terminal wraps the tab row and note (read with their rows
+joined). Otherwise it cannot be told (a long reply quoting the footer with its `●` scrolled off, or
+under a Markdown rule drawn full width), and Chat still holds every key, with a notice of its own:
+a line like the list's footer is just above the input, perhaps quoted, and Chat cannot tell which;
+if no list is open, send that message from the terminal, and Chat sends again once Claude's answer
+has pushed the line up. A generic card (a question or a permission prompt) presses no key while
+that footer, wrapped anywhere, is where the live one would be; only the list's own card, which
+checks what it painted against the screen, sends keys then. Stop, Chat's generic Escape and every
+other Esc Chat writes on its own also refuse while any rows anywhere offer "Esc to approve n
+blocked", "Esc to retry n blocked" or "Esc to tell Claude next prompt", wrapped at any space and
+even quoted, or while a row starts as the line under the list's calls does ("Esc will approve 1
+blocked call", "Esc will retry …", "Esc will tell Claude about …", cut with `…` or not), which
+shows whatever the footer says; the notice says such a line is on screen, perhaps quoted, and to
+press Esc in the terminal if meant. In either layout the live footer blocks ordinary Chat sends and
+Stop, even when the card cannot read the choices or is disabled. During a redraw, before the footer
+is there, the tab row with Recently blocked highlighted and the note under it hold every key (the
+note read until its rows say it whole: a line over it saying the marks were cleared takes the blank
+row between it and the calls). Tests lay the list out by hand for every width from 20 to 60
+columns, and as the dialog's code lays it out for every width from 24 to 100 (the tab row wrapped
+tab by tab, reasons wrapped in their column, more calls than are shown, a long command, the lines
+saying a call cannot be marked, each of the three footers, with and without the input box and a
+running turn's rows under it), and no other recorded screen is taken for the list. Of all those
+only the wide list with the keys in it is recorded; the rest is to be recorded (TODO.md). Not
+covered: a terminal under 24 columns with the tab row focused, where a tab's own name may wrap.
 
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it
 is answered or declined (checked with copies of the transcript while a question waited 30 s; a
@@ -2034,8 +3105,26 @@ question and choices; a prompt that changed gets no Enter, the step stops after 
 "The prompt changed in the terminal", and the card shows the new prompt, to be read again. Esc is
 written under the same check, without reading to the end. The gate reports such a prompt as it does
 the pending call's card: sends are refused with "Answer Claude's request above", the drawer stays
-closed and the working line reads "Waiting for your approval", also after the main turn's end. Left
-to the terminal: a prompt whose top rule is not on the screen (taller than the terminal: the card
+closed and the working line reads "Waiting for your approval", also after the main turn's end.
+
+A prompt taller than the terminal has its top rule above the screen. The drawer's terminal keeps
+the drawer's size while closed, and a Create file with a memory file's content (fifteen lines,
+wrapped to about 33 rows, 2026-11-29) outgrew it, so Chat sent the owner to the terminal. Now,
+while the drawer is closed, such a prompt gives the terminal 100 rows once, which nobody sees then,
+with the width kept so that nothing rewraps (`Chat::make_room`). Claude Code draws its screen again
+at the new size, with the whole prompt, and the card shows it under the same checks. For 1.5 s
+after the resize the card says it is making room and takes no choice, and the drawer stays closed.
+A prompt still cut after that is not grown for again: it goes to the terminal. The terminal keeps
+those rows while the drawer stays closed: each resize can make Claude Code draw its conversation
+again, which the terminal view's scrollback would then hold twice, so there is one resize per tall
+prompt and none back. The record of a grow goes with its prompt, and also when the terminal no
+longer has the size Chat gave it (the drawer or the terminal layout sized it since), so the next
+tall prompt grows it again. An open drawer sizes the terminal itself and is never grown. Claude Code's warning about where a file tool really writes ("This will modify
+<path> (outside working directory) via a symlink", from its first row to the row it ends on, with
+"via a symlink" taken in when it wraps onto a row of its own, above the file's rows,
+`screens::warning`) is drawn in the warning colour with a bar in the well's
+margin. The pending call's own card shows it in a part of its own above the other rows, never cut.
+Left to the terminal: a prompt whose top rule is still not on the screen (the card
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a
 decline with text (how the comment field draws was never recorded, and the transcript cannot
 confirm it for a call it does not hold). The pending call's own card stays as it was where it
@@ -2092,11 +3181,14 @@ to retry), plus the Esc button under the footer's own words ("Close", "Approve 1
 click on another call only moves the highlight (arrow keys, no Enter), so that its command shows
 before anything can be marked. A key that marks, and the Esc that applies marks, is written only
 for the list the card painted, row for row with its highlight and command, at least half a second
-ago, and while the screen still shows that list; Esc that only closes needs no wait. A command
-longer than eight rows or wider than the card is shown cut, with no button to mark that call. A
-list Chat cannot read (a call's row that wraps, a mark it does not know) shows as rows only, with
-Close while Esc just closes and Open terminal otherwise. The dialog's other tabs (Allow, Ask,
-Deny, Auto mode, Workspace) are read-only panels in Chat: changing a rule is the terminal's. While another card has the card's place (a question, a permission prompt, a menu), the
+ago, and while the screen still shows that list; Esc that only closes needs no wait. The whole
+list scrolls with the card. While Esc applies marks, only a click on that named button sends it,
+never Chat's generic Escape shortcut. A stale card action cannot give the terminal focus here.
+A preview longer than eight rows, wider than the card, or already cut by Claude Code is shown
+without a button to mark that call. A list Chat cannot read (a call's row that wraps, a mark it
+does not know) shows as read-only rows, including the footer, with Open terminal. The dialog's
+other tabs (Allow, Ask, Deny, Auto mode, Workspace) are read-only panels in Chat: changing a rule
+is the terminal's. While another card has the card's place (a question, a permission prompt, a menu), the
 count stays in view on a line of that card over what it asks, in the warning colour; the list comes
 back with the strip once that card is gone.
 
@@ -2421,8 +3513,14 @@ width, so neither the animation nor a ticking counter moves the line. Stop uses 
 fresh-turn safety checks as the composer and
 is inactive when those checks fail.
 
-**Shells** uses only background `Bash` inputs whose successful paired result names a task ID and
-output path. Later task notifications or matching successful status/stop tools determine the
+**Shells** uses only `Bash` and `PowerShell` calls whose successful paired result names a task ID
+and output path: one that asked to run in the background ("Command running in background with
+ID: ..."), and one Claude Code moved there while it ran ("Command did not complete within its
+120s timeout and was moved to the background (ID: ...)", "Command was moved to the background
+(ID: ...) so that a message ...", "Command was manually backgrounded by user with ID: ...";
+2.1.332). For a call that did not ask, the task ID must be the `backgroundTaskId` of the
+record's structured result, and the notice is looked for by that ID after whatever the command
+printed: a command that only prints such a line is no background shell. Later task notifications or matching successful status/stop tools determine the
 finished state and exit code; a missing terminal record does not prove a shell stopped. The
 visible expanded rows read at most the final 16 KiB through the reader worker and the fixed-volume,
 no-reparse open, showing at most eight lines. Only a result's exact `<task-id>.output` under
@@ -2602,7 +3700,7 @@ readable prompt, or one the model left out while answering others, is kept as a 
 (fingerprint, activity and model, no summary): it is not sent or counted again until its prompts
 change or, for a left-out one, another model is chosen (an earlier real summary of it stays), and markers are
 never searched, asked over, counted as kept summaries or used for subjects. A missing or damaged file is an empty cache;
-**Forget** removes it. While the setting is on, the list's search also matches a session when
+**Forget** removes it. While the setting is on, the list's search (without a field filter) also matches a session, after the literal matches, when
 every meaningful word of the search (one may miss from three or more; stop words and simple
 suffixes ignored) begins a word of its summary, keywords or subject, locally; Details shows the
 summary as **About**; Topics appears once any summary has a subject and its **By meaning** button

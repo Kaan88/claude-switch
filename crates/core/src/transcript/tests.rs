@@ -122,7 +122,7 @@ fn filters_hidden_invalid_and_repeated_content_and_keeps_order() {
     assert!(matches!(&items[0].kind, ItemKind::Prompt { text, .. } if text == "/x"));
     assert_eq!(items[1].kind, ItemKind::Notice { kind: NoticeKind::Thought, text: "hide".into() });
     assert_eq!(items[2].timestamp.as_deref(), Some("2026-11-26T01:00:00Z"));
-    assert!(matches!(&items[2].kind, ItemKind::Assistant { markdown } if markdown == "**hi**\n  there"));
+    assert!(matches!(&items[2].kind, ItemKind::Assistant { markdown, .. } if markdown == "**hi**\n  there"));
     assert!(matches!(&items[3].kind, ItemKind::Prompt { text, .. } if text == "works"));
     assert_eq!(items[4].kind, ItemKind::Notice { kind: NoticeKind::Compaction, text: "one\ntwo".into() });
     assert_eq!(items[5].kind, ItemKind::Notice { kind: NoticeKind::ApiError, text: "unavailable".into() });
@@ -913,7 +913,10 @@ fn incoming_deliveries_and_their_answers_are_read_without_a_new_human_prompt() {
         let changes = reader.poll().unwrap();
         let id = *changes.added.first().expect("delivery has its own row");
         assert_eq!(reader.item(id).unwrap().kind, ItemKind::Notice { kind, text: text.into() }, "{delivery}");
-        assert_eq!(reader.chat(), before, "not a prompt or a gate signal");
+        let info = reader.chat();
+        assert_eq!((info.latest, info.prompt, info.pending), (before.latest, before.prompt, before.pending));
+        let starts_turn = matches!(delivery["turnOrigin"].as_str(), Some("peer" | "task_notification"));
+        assert_eq!(info.delivery, starts_turn.then_some(id.offset), "only an idle delivery starts a turn");
         let answer = record(json!({"type":"assistant","isSidechain":false,"uuid":"answer","parentUuid":"delivery",
             "version":"2.1.332","message":{"role":"assistant","stop_reason":"end_turn",
             "content":[{"type":"text","text":"I'll check the garden."}]}}));
@@ -922,7 +925,10 @@ fn incoming_deliveries_and_their_answers_are_read_without_a_new_human_prompt() {
         append(&path, "\n");
         let changes = reader.poll().unwrap();
         let id = *changes.added.first().expect("the reply appears on the next poll, no human prompt needed");
-        assert_eq!(reader.item(id).unwrap().kind, ItemKind::Assistant { markdown: "I'll check the garden.".into() });
+        assert_eq!(
+            reader.item(id).unwrap().kind,
+            ItemKind::Assistant { thought: false, markdown: "I'll check the garden.".into() }
+        );
         assert_eq!(reader.chat().latest, Some((id.offset, ChatPhase::EndTurn)));
         assert_eq!(reader.chat().prompt, before.prompt);
     }
@@ -960,7 +966,7 @@ fn an_agents_handback_supplies_one_report_row_and_its_mirror_only_sets_status() 
                     kind: NoticeKind::TaskNotification,
                     text: "Seedlings are ready.\nWater tomorrow.".into(),
                 },
-                ItemKind::Assistant { markdown: "Thanks for the report.".into() },
+                ItemKind::Assistant { thought: false, markdown: "Thanks for the report.".into() },
             ]
         );
         assert_eq!(reader.view.background.agent_end("a1"), Some(AgentEnd::Finished));
@@ -1013,7 +1019,7 @@ fn an_ordinary_idle_agent_message_has_a_named_row_before_the_reply() {
             items,
             [
                 ItemKind::Notice { kind: NoticeKind::PeerMessage, text: format!("{sender}: {body}") },
-                ItemKind::Assistant { markdown: "Thanks for the update.".into() },
+                ItemKind::Assistant { thought: false, markdown: "Thanks for the update.".into() },
             ]
         );
         assert_eq!(reader.chat().prompt, None);
@@ -1095,7 +1101,7 @@ fn thinking_shown_as_updates_is_an_answer_and_other_thinking_stays_a_thought() {
     assert_eq!(
         kinds,
         [
-            ItemKind::Assistant { markdown: "Encrypting the database would not protect it.".into() },
+            ItemKind::Assistant { thought: true, markdown: "Encrypting the database would not protect it.".into() },
             ItemKind::Notice { kind: NoticeKind::Thought, text: "a private thought".into() },
         ]
     );
@@ -1131,6 +1137,38 @@ fn claude_codes_record_of_an_esc_is_a_notice_and_no_prompt_of_the_users() {
     assert_eq!(notices, ["Request interrupted by user for tool use", "Request interrupted by user"]);
     // No new turn: the newest prompt is still the one typed.
     assert_eq!(reader.chat().prompt, Some(0));
+}
+
+#[test]
+fn a_turn_closes_with_end_turn_an_interrupt_or_an_api_error_but_not_a_compaction() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let user_text =
+        |text: &str| record(json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]}}));
+    let api_error = record(json!({"type":"assistant","isApiErrorMessage":true,
+        "message":{"role":"assistant","content":[{"type":"text","text":"Claude usage limit reached"}]}}));
+    let summary = record(json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}}));
+    let end_turn = record(json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+        "content":[{"type":"text","text":"done"}]}}));
+    fs::write(&path, prompt("first")).unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    assert!(!reader.chat().turn_closed(), "the first turn runs");
+    let mut step = |line: &str, closed: bool, why: &str| {
+        append(&path, line);
+        reader.poll().unwrap();
+        assert_eq!(reader.chat().turn_closed(), closed, "{why}");
+    };
+    step(&api_error, true, "a usage limit ends the turn");
+    step(&prompt("again"), false, "a new turn");
+    step(&user_text("[Request interrupted by user]"), true, "Esc ends the turn");
+    step(&prompt("third"), false, "a new turn");
+    step(&summary, false, "a compaction is no end of the turn");
+    step(&end_turn, true, "end_turn");
+    step(&prompt("fourth"), false, "a new turn");
+    // Esc with a message typed meanwhile starts that message's turn.
+    let esc_and_text = record(json!({"type":"user","message":{"role":"user","content":[
+        {"type":"text","text":"[Request interrupted by user]"},{"type":"text","text":"and now this"}]}}));
+    step(&esc_and_text, false, "the typed message runs");
 }
 
 #[test]
@@ -1205,7 +1243,7 @@ fn shown(reader: &Reader) -> Vec<String> {
         .items()
         .map(|(_, item)| match &item.kind {
             ItemKind::Prompt { text, .. } => format!("> {text}"),
-            ItemKind::Assistant { markdown } => markdown.clone(),
+            ItemKind::Assistant { markdown, .. } => markdown.clone(),
             ItemKind::Tool { name, .. } => name.clone(),
             ItemKind::Notice { text, .. } => format!("! {text}"),
         })
@@ -1244,4 +1282,24 @@ fn after_fork_the_tabs_transcript_goes_on_and_the_copy_shows_only_the_copied_tur
     let reader = Reader::open(&copy, 256 * 1024).unwrap();
     assert_eq!(shown(&reader), ["> Reply with just the word: alpha", "alpha"]);
     assert_eq!(reader.chat().continued_in, None);
+}
+#[test]
+fn an_enlarged_initial_read_returns_to_the_normal_tail_after_replacement() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let write = |what: &str| {
+        std::fs::write(
+            &path,
+            record(json!({"type":"user","message":{"content":what}}))
+                + &record(json!({"type":"api-request-blob","content":"x".repeat(512)}))
+                + &record(json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"done"}})),
+        )
+        .unwrap();
+    };
+    write("initial message");
+    let mut reader = Reader::open_with_initial(&path, 1024, 128).unwrap();
+    assert!(reader.chat().prompt.is_some() && !reader.has_earlier());
+    write("rewritten message");
+    assert!(reader.poll().unwrap().reset);
+    assert!(reader.chat().prompt.is_none() && reader.has_earlier());
 }

@@ -134,9 +134,13 @@ impl AppState {
         }
         l.program = crate::run::native_program(&l.program)?;
         let managed = pane.is_some() && !signing_in && self.auto_handover_env(&mut l);
+        let offset = if managed && session.is_some() { pane.as_ref().unwrap().launch_transcript_offset() } else { 0 };
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;
+            if managed && let Some(session) = session {
+                tab.auto.attach(session, || offset, None, false);
+            }
             tab.cwd = pane.as_ref().and(l.cwd.clone());
             tab.folder = l.cwd.clone();
             tab.pane = pane;
@@ -214,9 +218,11 @@ impl AppState {
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
         if tab.any_running() {
+            // A handover continuing in this tab ends with it: say what becomes of it.
+            let text = std::iter::once("The session ends.".to_owned()).chain(self.in_place_close_notes(Some(id)));
             self.dialog = Some(Dialog::Confirm {
                 title: "Close this tab?".into(),
-                text: "The session ends.".into(),
+                text: text.collect::<Vec<_>>().join(" "),
                 ok: "Close".into(),
                 then: Pending::CloseTab(id),
             });

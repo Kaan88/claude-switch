@@ -222,7 +222,8 @@ mod tests {
         // The conversation's links are not granted that path.
         let mut refs = FileRefs::default();
         let link = ItemId { offset: 9, block: 0 };
-        let answer = Item { kind: ItemKind::Assistant { markdown: format!("See `{path}`.") }, timestamp: None };
+        let answer =
+            Item { kind: ItemKind::Assistant { thought: false, markdown: format!("See `{path}`.") }, timestamp: None };
         refs.update(true, &[(link, answer)], &session, |_| Vec::new());
         assert!(refs.get(link).is_none_or(|files| files.is_empty()));
     }
@@ -269,7 +270,8 @@ mod tests {
         let mut refs = FileRefs::default();
         let id = ItemId { offset: 10, block: 0 };
         let path = "appears-later.md";
-        let item = Item { kind: ItemKind::Assistant { markdown: format!("Open `{path}`.") }, timestamp: None };
+        let item =
+            Item { kind: ItemKind::Assistant { thought: false, markdown: format!("Open `{path}`.") }, timestamp: None };
         assert!(refs.update(true, &[(id, item)], cwd, |_| Vec::new()).is_empty());
         std::fs::write(cwd.join(path), "# Present now").unwrap();
         let change = refs.update(false, &[], cwd, |_| Vec::new());
@@ -291,8 +293,10 @@ mod tests {
         let name = outside.to_str().unwrap();
         let other = other.to_str().unwrap();
         let id = |offset| ItemId { offset, block: 0 };
-        let prose =
-            Item { kind: ItemKind::Assistant { markdown: format!("Open `{name}` or `{other}`.") }, timestamp: None };
+        let prose = Item {
+            kind: ItemKind::Assistant { thought: false, markdown: format!("Open `{name}` or `{other}`.") },
+            timestamp: None,
+        };
         let tool = |name_of_tool: &str, state| Item {
             kind: ItemKind::Tool {
                 id: "tool".into(),
@@ -351,7 +355,10 @@ mod tests {
             timestamp: None,
         };
         let answer = Item {
-            kind: ItemKind::Assistant { markdown: "See `CHANGELOG.md` and `docs/CHANGELOG.md`.".into() },
+            kind: ItemKind::Assistant {
+                thought: false,
+                markdown: "See `CHANGELOG.md` and `docs/CHANGELOG.md`.".into(),
+            },
             timestamp: None,
         };
         let no_extra = |_| Vec::new();

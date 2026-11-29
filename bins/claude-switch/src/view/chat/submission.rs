@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::ChatInfo;
 
 use super::{Chat, ChatPhase, Chip, Drawer, Gate, Reason, clipboard};
+use crate::auto_handover::Cover;
 use crate::{state::AppState, tabs::Tab};
 pub(super) use report::CliReport;
 use report::local_reports;
 use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
-pub(super) use stages::CommandResult;
 pub(super) use stages::Staging;
+pub(super) use stages::{CommandResult, GoalOutcome};
 use stages::{
-    CommandWait, Completion, EchoWait, EnterOnly, LinesWait, Owned, OwnedStep, Recovery, Sent, Stamp, Takeback,
-    can_confirm, can_withdraw, recovery_ready, shown_exactly, shows_sent,
+    CommandWait, Completion, EchoWait, EnterOnly, GoalPaste, LinesWait, Owned, OwnedStep, Reading, Recovery, Sent,
+    Stamp, Takeback, can_confirm, can_withdraw, recovery_ready, rename_input, shown_exactly, shows_sent,
 };
 
 /// Claude Code reads the clipboard's picture through a helper process on Windows, which can take
@@ -45,10 +46,51 @@ const TAKEBACK_UNSURE: &str = "Stopped before Claude answered. Your message is b
      drawing: check that its input is empty before you send.";
 const IMAGE_KEY: &[u8] = b"\x1bv";
 pub(super) const CHECK: &str = "Open the terminal to check";
+/// A guarded `/clear` whose session changed since the handover was saved (`ClearGuard`).
+pub(super) const CLEAR_CHANGED: &str = "The session changed after the handover was saved, so /clear was not sent.";
+/// A guarded `/clear` whose handover stopped before its Enter.
+pub(super) const CLEAR_STOPPED: &str = "The handover stopped, so its /clear was not entered.";
+/// A guarded `/clear` with something of the user's in the box or typed since its keys.
+pub(super) const CLEAR_INPUT: &str =
+    "Something was typed or is waiting in the box, so the handover's /clear was not entered.";
+pub(crate) const WITHHELD_INPUT: &str = "something was typed or left in the box before /clear was entered";
+/// For the handover's step (`Chat::clear_withheld`).
+pub(crate) const WITHHELD_CHANGED: &str = "the old session changed after the handover was saved";
+/// The transcript ended in a record still being written when `/clear` was to be typed.
+pub(in crate::view::chat) const CLEAR_UNSETTLED: &str =
+    "Claude Code is still writing the session's last record. The handover's /clear waits for it.";
+pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
+/// Terminal input while the handover's `/clear` waited for its Enter: Switch let go of it.
+pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the handover's /clear waited for its \
+    Enter, so Switch did not enter it (if your own Enter ran it, the session was cleared without the handover)";
+/// Terminal input while Switch took back a `/clear` that Claude Code did not take after its Enter.
+pub(crate) const WITHHELD_TERMINAL_NOT_TAKEN: &str = "Claude Code did not take /clear after its Enter, and you \
+    typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI input (if your own \
+    Enter ran it, the session was cleared without the handover)";
+/// Terminal input while Switch took back a `/clear` whose Enter could not be written.
+pub(crate) const WITHHELD_TERMINAL_ENTER_FAILED: &str = "the Enter for /clear could not be written to the \
+    terminal, and you typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI \
+    input (if your own Enter ran it, the session was cleared without the handover)";
+/// The Enter of `/clear` reported a failure, yet the input was found empty before any Ctrl+U.
+pub(crate) const WITHHELD_ENTER_UNSURE: &str = "the Enter for /clear reported a failure, but the CLI input was \
+    then empty, so /clear may have run (if it did, the session was cleared without the handover)";
+pub(super) const CLEAR_MAY_HAVE_RUN: &str =
+    "The Enter for the handover's /clear reported a failure, but the input is empty: /clear may have run.";
+/// The Enter of the handover's `/clear` could not be written.
+pub(crate) const WITHHELD_ENTER_FAILED: &str =
+    "the Enter for /clear could not be written to the terminal, so /clear was taken off the input again";
+pub(crate) const WITHHELD_CLEAR_LEFT: &str =
+    "the Enter for /clear could not be written to the terminal, and /clear is still on the CLI input";
+/// In the box when the handover's `/clear` is left on the CLI input.
+pub(super) const CLEAR_LEFT: &str =
+    "The handover's /clear could not be entered and is still on the CLI input: clear it in the terminal.";
 pub(super) const NO_QUIET_PROMPT: &str = "No quiet, empty Claude Code prompt is visible. Check the terminal.";
 pub(super) const NOT_EMPTY: &str = "The CLI input line is not visibly empty. Wait or use the terminal.";
 pub(super) const INPUT_HAS_TEXT: &str =
     "The CLI input line already contains text or an attachment. Check the terminal.";
+/// Stop while a row offering Esc to apply the blocked calls' marks is on screen.
+pub(super) const STOP_MARKS: &str = "Claude Code may be showing its list of blocked calls, where Esc approves \
+    the marked calls. Chat does not press Esc there: stop or close the list in the terminal.";
 pub(super) const MENU_OPEN: &str = "Close the CLI menu in the terminal before sending.";
 pub(super) const ANSWER_LIKE: &str =
     "A message this short could answer a prompt of the running call: it waits for the call to end.";
@@ -72,6 +114,9 @@ pub(super) const COMMAND_INTERRUPTED: &str =
 const LINES_TIMEOUT: &str =
     "The message did not appear on the CLI input line, so Enter was not pressed. Check the terminal.";
 const LINES_INTERRUPTED: &str = "Message not submitted. Check the terminal for text left on its input line.";
+const GOAL_WITHDRAWING: &str = "Reminder not sent. Waiting to take it off Claude Code's input.";
+const GOAL_LEFT: &str = "Reminder not sent. Check the terminal for text left on its input line.";
+const GOAL_WITHDRAWN: &str = "Reminder not sent. Claude Code's input is clear.";
 const ENTER_ONLY: &str = "Input is already in the CLI. Use Press Enter to submit without pasting again.";
 const ENTER_WAIT: &str = "Staged input not confirmed. Check the terminal; Press Enter will not paste again.";
 const NO_PASTE: &str = "Bracketed paste is unavailable. Open the terminal to check.";
@@ -172,7 +217,7 @@ fn marker_text(ids: &[u32]) -> String {
     ids.iter().map(|id| format!("[Image #{id}]")).collect::<Vec<_>>().join(" ")
 }
 
-fn busy_title(title: &str) -> bool {
+pub(super) fn busy_title(title: &str) -> bool {
     matches!(title, "Claude Code — Working" | "Claude Code — Running")
 }
 
@@ -235,17 +280,24 @@ impl Chat {
         // A command Chat typed on its own is no longer followed (and never cleared): the input
         // may hold the user's own text now, or belong to another session.
         // After its Enter it most likely went; before (being withdrawn), it did not.
-        if let Some(owned) = self.staging.owned.take_if(|owned| !keep_rename || !owned.rename) {
+        if let Some(owned) = self.staging.owned.take_if(|owned| !keep_rename || !(owned.rename || owned.goal.is_some()))
+        {
             self.staging.result = Some(match owned.step {
                 OwnedStep::Entered => CommandResult::Unknown,
+                // A rename says what it left as last read: never "press Enter" on a cut line.
+                OwnedStep::Withdraw { .. } if owned.rename => owned.read.left(),
                 OwnedStep::Withdraw { .. } => CommandResult::Left,
             });
+            if owned.goal.is_some() {
+                self.error = Some(GOAL_LEFT);
+                self.staging.goal_outcome = Some(GoalOutcome::Failed);
+            }
         }
         let echo = self.staging.echo.take_if(|wait| !keep_rename || !wait.rename);
         let lines = self.staging.lines.take();
         let retry = self.staging.retry.take();
-        if echo.as_ref().is_some_and(|wait| wait.rename) {
-            self.staging.result = Some(CommandResult::Left);
+        if let Some(wait) = echo.as_ref().filter(|wait| wait.rename) {
+            self.staging.result = Some(wait.read.left());
         }
         self.staging.unseen = None;
         self.staging.sent.clear();
@@ -261,9 +313,21 @@ impl Chat {
             self.staging.recovery = Some(Recovery::Command(Stamp { epoch: self.output_epoch, ..wait.stamp }));
             self.error = Some(COMMAND_INTERRUPTED);
         } else if let Some(wait) = lines {
-            self.staging.recovery =
-                Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..wait.stamp }, !wait.images.is_empty()));
-            self.error = Some(LINES_INTERRUPTED);
+            let goal = wait.goal.is_some();
+            if let Some(paste) = wait.goal.filter(|_| keep_rename) {
+                self.withdraw_goal(wait.expected, wait.stamp, paste, Instant::now());
+            } else {
+                if goal {
+                    self.editor.set(String::new());
+                    self.editor.clear_history();
+                    // Not entered. Said here, not read later from the box: a cleared recovery
+                    // notice must not make it look sent.
+                    self.staging.goal_outcome = Some(GoalOutcome::Failed);
+                }
+                self.staging.recovery =
+                    Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..wait.stamp }, !wait.images.is_empty()));
+                self.error = Some(if goal { GOAL_LEFT } else { LINES_INTERRUPTED });
+            }
         } else if let Some(retry) = retry {
             self.staging.recovery =
                 Some(Recovery::Manual(Stamp { epoch: self.output_epoch, ..retry.stamp }, !retry.images.is_empty()));
@@ -277,6 +341,48 @@ impl Chat {
         if self.slash {
             self.cli_report.touched_terminal = true;
         }
+    }
+
+    pub(super) fn cancel_goal_echo(&mut self, now: Instant) {
+        if let Some(wait) = self.staging.lines.take_if(|wait| wait.goal.is_some()) {
+            self.withdraw_goal(wait.expected, wait.stamp, wait.goal.unwrap(), now);
+        }
+    }
+
+    fn withdraw_goal(&mut self, line: String, stamp: Stamp, paste: GoalPaste, now: Instant) {
+        self.editor.set(String::new());
+        self.editor.clear_history();
+        self.staging.owned = Some(Owned {
+            line,
+            stamp,
+            step: OwnedStep::Withdraw { presses: 0 },
+            epoch: stamp.epoch,
+            due: now,
+            last: now + OWNED_LIMIT,
+            seen: now,
+            was_resting: false,
+            rename: false,
+            rows: Vec::new(),
+            read: Reading::Other,
+            goal: Some(paste),
+        });
+        self.refused(GOAL_WITHDRAWING, None);
+    }
+
+    pub(super) fn goal_echo_pending(&self) -> bool {
+        self.staging.lines.as_ref().is_some_and(|wait| wait.goal.is_some())
+    }
+
+    pub(super) fn goal_withdrawing(&self) -> bool {
+        self.staging.owned.as_ref().is_some_and(|owned| owned.goal.is_some())
+    }
+
+    pub(super) fn goal_retry_pending(&self) -> bool {
+        self.staging.owned.as_ref().and_then(|owned| owned.goal.as_ref()).is_some_and(|paste| paste.retry_on_clean)
+    }
+
+    pub(super) fn take_goal_outcome(&mut self) -> Option<GoalOutcome> {
+        self.staging.goal_outcome.take()
     }
 
     /// An ended process or a dropped rename must not leave an owned command blocking Chat.
@@ -294,7 +400,7 @@ impl Chat {
             return;
         }
         self.interrupt_layout();
-        if self.staging.recovery.is_none() {
+        if self.staging.recovery.is_none() && !self.goal_withdrawing() {
             self.error = None;
         }
     }
@@ -409,24 +515,31 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
     // input: Claude Code waits for no answer (a permission question has no input box and is read
     // above), so the refusal says a turn runs, not that Claude Code may wait in the terminal.
     let call_running = gate == Gate::Running && chat.call_running(&tab.term, now);
+    // A call the screen showed to be over (interrupted, its result not written yet) holds nothing.
+    let pending = chat.pending_call(&pane.model.chat, &tab.term.screen).is_some();
     match intent {
-        Intent::Slash if pane.model.chat.pending.is_some() && call_running => Some(BUSY_CMD),
-        Intent::Interrupted if pane.model.chat.pending.is_some() => Some(Reason::Tool.label()),
+        Intent::Slash if pending && call_running => Some(BUSY_CMD),
+        // The idle input (the gate reads Ready from the screen) while the pending call has not
+        // been seen over yet: first seen under 750 ms ago, or since the last look at the screen
+        // (`Chat::settle`). It may still draw its prompt, and the checks before Enter would stop
+        // a message between its paste and its Enter, its text left on the CLI's input. The
+        // command or draft waits for that moment instead (`CommandWait`, a held draft).
+        Intent::Slash if pending && gate == Gate::Ready => Some(NO_QUIET_PROMPT),
+        Intent::Interrupted if pending => Some(Reason::Tool.label()),
         Intent::Interrupted if !idle_slash_prompt(&tab.term.screen, chat.quiet(now)) => Some(CHECK),
         Intent::Draft if gate != Gate::Ready => Some(CHECK),
+        Intent::Draft if pending => Some(CHECK),
         // A call the turn runs, which the screen shows running (its working line) and has for a
         // moment, waits for no answer: a message goes into Claude Code's queue as at any other
         // time of the turn. One just written may still ask for permission, and Override is for
         // an input no turn holds.
         // A prompt drawn the same instant would take a lone `1`, `2` or `y` as its answer.
-        Intent::Now if pane.model.chat.pending.is_some() && answer_like(&chat.editor.text) => Some(ANSWER_LIKE),
-        Intent::Now if pane.model.chat.pending.is_some() && !chat.call_running(&tab.term, now) => {
-            Some(Reason::Tool.label())
-        }
-        Intent::Override if pane.model.chat.pending.is_some() && !call_running => Some(Reason::Tool.label()),
+        Intent::Now if pending && answer_like(&chat.editor.text) => Some(ANSWER_LIKE),
+        Intent::Now if pending && !chat.call_running(&tab.term, now) => Some(Reason::Tool.label()),
+        Intent::Override if pending && !call_running => Some(Reason::Tool.label()),
         Intent::Override if gate == Gate::Running => Some("A turn is running. Use Queue to send after it ends."),
         Intent::Now if !chat.demo && !clean_prompt(&tab.term.screen) => Some(NOT_EMPTY),
-        Intent::Slash if pane.model.chat.pending.is_some() => Some(Reason::Tool.label()),
+        Intent::Slash if pending => Some(Reason::Tool.label()),
         // The transcript's running turn counts only while the screen shows one: a command's own
         // record stays the newest and Active when the turn before it had no `end_turn` (Claude
         // Code 2.1.332), while the CLI is plainly at rest. Over an idle input not yet quiet
@@ -468,7 +581,7 @@ fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clip
     // use Send now's checks rather than holding the draft until the whole turn ends.
     let young_call = intent == Intent::Draft
         && chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
-        && pane.model.chat.pending.is_some()
+        && chat.pending_call(&pane.model.chat, &tab.term.screen).is_some()
         && !chat.call_running(&tab.term, now)
         && !chat.shell_mode
         && clean_prompt(&tab.term.screen);
@@ -689,15 +802,21 @@ impl AppState {
             chat.refused(super::question::agent_send::STOP_LIST_KEYS, None);
             return;
         }
+        if super::question::screens::esc_may_apply_marks(screen) {
+            chat.refused(STOP_MARKS, None);
+            return;
+        }
         let stop = Stop {
             stamp,
             was_working: busy_title(&tab.program_title) || screen::working(&tab.term.screen),
             was_interrupted: screen::interrupted(&tab.term.screen),
         };
-        chat.handover_read = None;
+        super::question::disarm_handover_read(chat, "the user stopped the turn");
         chat.stopped = pane.model.chat.prompt.map(|p| (pane.model.chat.generation, p));
         match write(tab, b"\x1b", "Stopped") {
             Ok(()) => {
+                // Stopping a turn is the user taking over: a goal waits for Resume.
+                Self::goal_user_took_over(tab);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 chat.staging.stopped = true;
                 if let Some(queue) = &mut chat.queue {
@@ -714,6 +833,11 @@ impl AppState {
     }
 
     pub(super) fn advance_submission_in_tab(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
+        let changed = Self::advance_submission_steps(tab, now, may_write, may_rename);
+        settle_job_clear(tab) | changed
+    }
+
+    fn advance_submission_steps(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
         let drop_rename = tab.term.ended.is_some()
             || tab.cli_rename.as_ref().is_none_or(|job| tab.session.as_deref() != Some(job.session.as_str()));
         let dropped = drop_rename && tab.pane.as_mut().unwrap().chat.clear_managed_rename();
@@ -724,19 +848,53 @@ impl AppState {
         if advance_image(tab, now, may_write) {
             return true;
         }
+        tab.pane.as_mut().unwrap().chat.staging.hold_echo(now, may_write);
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if let Some(wait) = &mut chat.staging.lines
+            && chat.output_epoch != wait.stamp.epoch
+            && let Some(paste) = &mut wait.goal
+            && paste.marker.is_none()
+        {
+            paste.marker = screen::single_line_paste(&tab.term.screen);
+        }
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
         if let Some(wait) = &chat.staging.lines {
-            let result = if !can_confirm(tab, now, wait.stamp, wait.into_turn) {
+            let goal = wait.goal.is_some();
+            let delivery = pane.model.chat.delivery > wait.stamp.delivery;
+            // The screen may show the unsolicited turn before its delivery is on record.
+            let maybe_delivery = delivery
+                || screen::working(&tab.term.screen)
+                || pane.model.chat.latest.map(|(at, _)| at) > wait.stamp.latest.map(|(at, _)| at);
+            let marker = wait
+                .goal
+                .as_ref()
+                .and_then(|paste| paste.marker.as_ref())
+                .and_then(|seen| screen::single_line_paste(&tab.term.screen).filter(|current| current == seen));
+            let goal_interrupted = wait.goal.as_ref().is_some_and(|paste| {
+                !chat.enabled
+                    || pane.model.chat.latest != wait.stamp.latest
+                    || pane.model.chat.delivery != wait.stamp.delivery
+                    || !super::goal::matches_session(tab, &paste.session)
+                    || tab.goal.as_ref().is_none_or(|g| !g.active() || super::goal::mcp_holds(pane, g))
+                    || tab.in_place.is_some()
+                    || tab.cli_rename.is_some()
+                    || pane.model.agent.is_some()
+                    || super::goal::agents_running(pane)
+                    || super::question::screens::list_has_keys(&tab.term.screen)
+                    || super::question::screens::agent_shown(&tab.term.screen)
+                    || chat.question.cli_agent.is_some()
+            });
+            let result = if goal_interrupted || !can_confirm(tab, now, wait.stamp, wait.into_turn) {
                 Some(Err(LINES_INTERRUPTED))
-            } else if now >= wait.due {
+            } else if (may_write || goal) && now >= wait.due {
                 Some(Err(LINES_TIMEOUT))
             } else if may_write
                 && chat.output_epoch != wait.stamp.epoch
                 && if wait.shell {
                     super::shell::shows(&tab.term.screen, &wait.expected)
                 } else {
-                    shows_sent(tab, &wait.expected, &wait.images, wait.into_turn)
+                    shows_sent(tab, &wait.expected, &wait.images, wait.into_turn) || marker.is_some()
                 }
             {
                 Some(Ok(()))
@@ -747,33 +905,70 @@ impl AppState {
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.lines.take().unwrap();
                 match result {
+                    Err(_) if goal => {
+                        let mut paste = wait.goal.unwrap();
+                        paste.retry_on_clean = maybe_delivery;
+                        chat.withdraw_goal(wait.expected, wait.stamp, paste, now);
+                    }
                     Err(error) => {
                         let stamp = Stamp { epoch: chat.output_epoch, ..wait.stamp };
                         chat.staging.recovery = Some(Recovery::Manual(stamp, !wait.images.is_empty()));
                         chat.refused(error, None);
                     }
-                    Ok(()) => submit_enter(
-                        tab,
-                        EnterOnly {
+                    Ok(()) => {
+                        let input = EnterOnly {
                             stamp: wait.stamp,
                             expected: wait.expected,
                             completion: Completion::Message(wait.text),
                             images: wait.images,
                             into_turn: wait.into_turn,
-                        },
-                    ),
+                        };
+                        let end = goal.then(|| super::goal::transcript_mark(tab.pane.as_ref().unwrap()));
+                        let entered = submit_enter_kind(tab, input, false);
+                        if let Some(paste) = wait.goal {
+                            let chat = &mut tab.pane.as_mut().unwrap().chat;
+                            if entered {
+                                chat.staging.goal_outcome = Some(GoalOutcome::Entered);
+                                tab.goal_sending = end;
+                                let sent = chat.staging.sent.last_mut().unwrap();
+                                sent.goal = true;
+                                sent.paste_marker = marker;
+                            } else {
+                                let line = chat.staging.retry.take().unwrap().expected;
+                                chat.withdraw_goal(line, wait.stamp, paste, now);
+                            }
+                        }
+                    }
                 }
                 return true;
             }
         }
         if let Some(wait) = &chat.staging.echo {
-            let result = if !can_confirm(tab, now, wait.stamp, false) {
+            let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
+            // The handover's /clear with a record still being written at the transcript's end:
+            // no change yet. Its Enter waits for the record, tick by tick, rather than the
+            // handover stopping for good; the echo's own deadline still ends the wait.
+            // Read once a tick: whether its own job still waits for it, and what the session's
+            // transcript is to the summary now.
+            let guard = chat.job_clear.as_ref().map(|clear| (clear.guard.waits(job), clear.guard.cover()));
+            let unsettled = guard == Some((true, Cover::Unsettled));
+            let result = if wait.rename {
+                // A tick can see a transient redraw, stale transcript state or a paused window
+                // between the two keys. Check the actual echo before expiring this wait, even
+                // on a late tick. On timeout, keep ownership for checked take-back.
+                let echoed = chat.output_epoch != wait.stamp.epoch && screen::rename_echo(&tab.term.screen, &wait.line);
+                if may_rename && echoed && pane.model.chat.pending.is_none() && rename_input(tab) {
+                    Some(Ok(()))
+                } else if may_rename && now >= wait.due {
+                    Some(Err(COMMAND_TIMEOUT))
+                } else {
+                    None
+                }
+            } else if !can_confirm(tab, now, wait.stamp, false) {
                 Some(Err(COMMAND_INTERRUPTED))
-            } else if now >= wait.due {
-                Some(Err(COMMAND_TIMEOUT))
-            } else if (if wait.rename { may_rename } else { may_write })
-                && chat.output_epoch != wait.stamp.epoch
-                && shown_exactly(tab, &wait.line)
+            } else if may_write && now >= wait.due {
+                Some(Err(if unsettled { CLEAR_CHANGED } else { COMMAND_TIMEOUT }))
+            } else if may_write && !unsettled && chat.output_epoch != wait.stamp.epoch && shown_exactly(tab, &wait.line)
             {
                 Some(Ok(()))
             } else {
@@ -781,10 +976,35 @@ impl AppState {
             };
             if let Some(result) = result {
                 let screen = &tab.term.screen;
-                let (shows, clean, hidden) =
-                    (shown_exactly(tab, &wait.line), clean_prompt(screen), prompt(screen).is_none());
+                let shows =
+                    if wait.rename { screen::rename_echo(screen, &wait.line) } else { shown_exactly(tab, &wait.line) };
+                let (clean, hidden) = (clean_prompt(screen), prompt(screen).is_none());
+                let readable = !hidden || screen::shows_some_input(screen);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.echo.take().unwrap();
+                // The last check before the Enter that runs the handover's /clear, in this same
+                // tick: its own job still waits for it, the session is still covered, and nothing
+                // of the user's is in the box or was typed or sent since its keys (a /clear under
+                // it would leave the cleared session with the user's text and no handover).
+                let result = match (&result, &chat.job_clear) {
+                    (Ok(()), Some(_)) if guard != Some((true, Cover::Yes)) => {
+                        Err(if guard.is_some_and(|(waits, _)| waits) { CLEAR_CHANGED } else { CLEAR_STOPPED })
+                    }
+                    (Ok(()), Some(clear))
+                        if chat.has_draft() || chat.queue.is_some() || chat.input_since(clear.typed) =>
+                    {
+                        Err(CLEAR_INPUT)
+                    }
+                    _ => result,
+                };
+                if let (Err(error), Some(_)) = (&result, &chat.job_clear) {
+                    chat.clear_withheld = Some(match *error {
+                        CLEAR_CHANGED => WITHHELD_CHANGED,
+                        CLEAR_INPUT => WITHHELD_INPUT,
+                        _ => WITHHELD_NOT_TAKEN,
+                    });
+                    chat.job_clear = None;
+                }
                 match result {
                     // A command Chat typed on its own and did not enter: exactly its text comes off
                     // the input again, once the input can be read (a permission prompt drawn over
@@ -807,6 +1027,16 @@ impl AppState {
                             seen,
                             was_resting: false,
                             rename: wait.rename,
+                            rows: Vec::new(),
+                            // What the input shows now; an input it cannot read keeps the last reading.
+                            read: if shows {
+                                Reading::Exact
+                            } else if readable {
+                                Reading::Other
+                            } else {
+                                wait.read
+                            },
+                            goal: None,
                         });
                         if !wait.rename {
                             chat.error = None;
@@ -840,13 +1070,16 @@ impl AppState {
                             rename,
                         );
                         let chat = &mut tab.pane.as_mut().unwrap().chat;
+                        let job_failed = !entered && chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
                         if !from_editor && entered && chat.demo {
                             // No CLI behind the demo to let go of it.
                             chat.staging.result = Some(CommandResult::Taken);
-                        } else if !from_editor && (rename || entered) {
+                        } else if !from_editor && (rename || entered || job_failed) {
                             // A failed managed Enter is withdrawn and retried, never left in the
-                            // composer's manual Press Enter state.
-                            let retry = rename && !entered;
+                            // composer's manual Press Enter state. A handover's /clear whose Enter
+                            // failed is withdrawn the same way (exactly its line, at rest), never
+                            // left for a later Enter.
+                            let retry = !entered;
                             let (step, epoch, due) = if retry {
                                 (OwnedStep::Withdraw { presses: 0 }, chat.output_epoch.wrapping_sub(1), now)
                             } else {
@@ -854,14 +1087,36 @@ impl AppState {
                             };
                             let last = now + OWNED_LIMIT;
                             let seen = now;
-                            chat.staging.owned =
-                                Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename });
+                            chat.staging.owned = Some(Owned {
+                                line,
+                                stamp,
+                                step,
+                                epoch,
+                                due,
+                                last,
+                                seen,
+                                was_resting: false,
+                                rename,
+                                rows: Vec::new(),
+                                // Its exact echo was just confirmed.
+                                read: Reading::Exact,
+                                goal: None,
+                            });
                         }
                     }
                 }
                 return true;
             }
+            if wait.rename {
+                let screen = &tab.term.screen;
+                if prompt(screen).is_some() || screen::shows_some_input(screen) {
+                    let read = if screen::rename_echo(screen, &wait.line) { Reading::Exact } else { Reading::Other };
+                    tab.pane.as_mut().unwrap().chat.staging.echo.as_mut().unwrap().read = read;
+                }
+            }
         }
+        let pane = tab.pane.as_ref().unwrap();
+        let chat = &pane.chat;
         if chat.queue.as_ref().is_some_and(|q| q.awaiting && q.generation != pane.model.chat.generation)
             && !chat.awaiting_transcript
         {
@@ -954,6 +1209,11 @@ impl AppState {
         Self::submit_slash_kind(tab, now, line, from_editor, false);
     }
 
+    /// An automatic handover keeps its summary in memory until the slash gate is ready to stage.
+    pub(super) fn in_place_clear_ready(tab: &Tab, now: Instant) -> bool {
+        blocked(tab, now, Intent::Slash).is_none()
+    }
+
     pub(super) fn submit_rename(tab: &mut Tab, now: Instant, line: &str) {
         Self::submit_slash_kind(tab, now, line, false, true);
     }
@@ -973,6 +1233,7 @@ impl AppState {
             super::screen_report::save(tab, now, why);
         }
         let stamp = Stamp::at(tab);
+        let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
         if chat.locked() {
@@ -994,7 +1255,12 @@ impl AppState {
             }
             return;
         };
-        if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() {
+        // The handover's own /clear: only for this call (a /clear typed by the user has none).
+        // It is never deferred to the gate's own later tick: the handover's step tries again,
+        // with its checks, once the prompt is quiet.
+        let guard = if rename { None } else { chat.clear_guard.take() };
+        if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() && guard.is_none()
+        {
             // The prompt may only be settling (a turn just ended, a key just went): the command
             // waits a moment for it and runs by itself.
             chat.staging.command = Some(CommandWait { due: now + COMMAND_WAIT, line: line.to_owned(), from_editor });
@@ -1007,6 +1273,19 @@ impl AppState {
             if !rename {
                 chat.refused(error, Some(Intent::Slash));
             }
+            return;
+        }
+        if let Some(guard) = &guard
+            && !guard.holds(job)
+        {
+            if guard.unsettled(job) {
+                // A record still being written: nothing is typed, and the handover's step tries
+                // again (it is no change until the record is read).
+                chat.refused(CLEAR_UNSETTLED, None);
+                return;
+            }
+            chat.clear_withheld = Some(WITHHELD_CHANGED);
+            chat.refused(CLEAR_CHANGED, None);
             return;
         }
         pane.note_composer_input();
@@ -1024,6 +1303,9 @@ impl AppState {
                     seen: now,
                     was_resting: false,
                     rename,
+                    rows: Vec::new(),
+                    read: Reading::Other,
+                    goal: None,
                 });
             } else {
                 chat.staging.recovery = Some(Recovery::Command(stamp));
@@ -1038,13 +1320,34 @@ impl AppState {
             chat.retry = None;
             chat.staging.unseen = None;
         }
-        chat.staging.echo =
-            Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
+        // The live-record recheck before a managed rename can take time; do not spend its
+        // echo window before the command text has even gone to the PTY.
+        let started = if rename { now.max(Instant::now()) } else { now };
+        chat.staging.echo = Some(EchoWait {
+            stamp,
+            due: started + ECHO_TIMEOUT,
+            line: line.to_owned(),
+            from_editor,
+            rename,
+            read: Reading::Other,
+        });
+        if let Some(guard) = guard {
+            chat.job_clear = Some(super::JobClear { guard, typed: Instant::now(), enter_failed: false });
+            chat.staging.result = None;
+        }
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
         let chat = &tab.pane.as_ref().unwrap().chat;
         let Some(retry) = &chat.staging.retry else { return };
+        // A handover's /clear goes only while its own job still waits for it.
+        let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
+        if chat.job_clear.as_ref().is_some_and(|clear| !clear.guard.holds(job)) {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            (chat.staging.retry, chat.job_clear) = (None, None);
+            chat.refused(CLEAR_STOPPED, None);
+            return;
+        }
         if !can_confirm(tab, now, retry.stamp, retry.into_turn)
             || !shows_sent(tab, &retry.expected, &retry.images, false)
         {
@@ -1053,6 +1356,86 @@ impl AppState {
         }
         let retry = tab.pane.as_mut().unwrap().chat.staging.retry.take().unwrap();
         submit_enter(tab, retry);
+    }
+}
+
+/// What became of the handover's own `/clear`, once the gate recorded it: taken (or, after terminal
+/// input following its Enter, most likely taken) ends the tracking; withdrawn, left, or gone with
+/// nothing in flight (terminal input before its Enter) is a `/clear` not taken, for the step.
+fn settle_job_clear(tab: &mut Tab) -> bool {
+    let Some(pane) = tab.pane.as_mut() else { return false };
+    let chat = &mut pane.chat;
+    if chat.job_clear.is_none() {
+        return false;
+    }
+    let staging = &chat.staging;
+    let in_flight = staging.echo.is_some() || staging.owned.is_some() || staging.retry.is_some();
+    let enter_failed = chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
+    match staging.result {
+        Some(CommandResult::Taken | CommandResult::Unknown) => {}
+        Some(CommandResult::Withdrawn) if enter_failed => {
+            chat.clear_withheld.get_or_insert(WITHHELD_ENTER_FAILED);
+        }
+        Some(CommandResult::Left) if enter_failed => {
+            if chat.clear_withheld.is_none() {
+                chat.refused(CLEAR_LEFT, None);
+            }
+            chat.clear_withheld.get_or_insert(WITHHELD_CLEAR_LEFT);
+        }
+        Some(CommandResult::Withdrawn | CommandResult::Left | CommandResult::Partial | CommandResult::Other) => {
+            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+        }
+        None if !in_flight => {
+            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+        }
+        None => return false,
+    }
+    chat.job_clear = None;
+    true
+}
+
+impl Chat {
+    /// The box shows a refusal the gate checks again by itself (`retry`) and clears once it no
+    /// longer holds. Any other notice stays until the user acts: nothing to wait for.
+    pub(in crate::view::chat) fn gate_retries(&self) -> bool {
+        self.error.is_some() && self.retry.is_some()
+    }
+
+    /// Why the handover stops when the user types in the terminal now, while its own `/clear` is
+    /// typed and not taken: waiting for its echo or its Enter, or being taken back off the input
+    /// (after an Enter Claude Code did not take, or one that could not be written).
+    pub(in crate::view::chat) fn job_clear_terminal_reason(&self) -> Option<&'static str> {
+        let clear = self.job_clear.as_ref()?;
+        if self.staging.echo.is_some() || self.staging.retry.is_some() {
+            return Some(WITHHELD_TERMINAL);
+        }
+        let owned = self.staging.owned.as_ref()?;
+        matches!(owned.step, OwnedStep::Withdraw { .. }).then_some(if clear.enter_failed {
+            WITHHELD_TERMINAL_ENTER_FAILED
+        } else {
+            WITHHELD_TERMINAL_NOT_TAKEN
+        })
+    }
+
+    /// The summary the handover's own `/clear` is guarded by, while the gate has it.
+    pub(crate) fn job_clear_basis(
+        &self,
+    ) -> impl Iterator<Item = (std::path::PathBuf, crate::auto_handover::Stamp)> + '_ {
+        let guards = self.job_clear.as_ref().map(|clear| &clear.guard).into_iter().chain(self.clear_guard.as_ref());
+        guards.filter_map(|guard| guard.basis.clone())
+    }
+
+    /// The handover is over: a `/clear` of its still waiting for a press of Enter (after a failed
+    /// write) is dropped; one still in the gate's hands checks the job itself and is withheld.
+    pub(in crate::view::chat) fn end_job_clear(&mut self) {
+        self.clear_withheld = None;
+        if self.job_clear.is_none() || self.staging.echo.is_some() || self.staging.owned.is_some() {
+            return;
+        }
+        if self.staging.retry.take().is_some() {
+            self.refused(CLEAR_STOPPED, None);
+        }
+        self.job_clear = None;
     }
 }
 
@@ -1079,6 +1462,7 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         let Some(index) = chat.staging.sent.iter().position(|sent| {
             if sent.images.is_empty() {
                 shown_exactly(tab, &sent.expected)
+                    || sent.paste_marker.as_ref().is_some_and(|marker| prompt(screen).as_ref() == Some(marker))
             } else {
                 screen::shows_picture_input(screen, &sent.images, &sent.expected, sent.expected.contains('\n'))
             }
@@ -1137,6 +1521,20 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     }
     let chat = &tab.pane.as_ref().unwrap().chat;
     let Some(step) = &chat.staging.takeback else { return false };
+    let sent = &chat.staging.sent[step.index];
+    if sent.goal {
+        let pane = tab.pane.as_ref().unwrap();
+        let decision = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
+        let ours = shown_exactly(tab, &sent.expected)
+            || sent.paste_marker.as_ref().is_some_and(|marker| prompt(screen).as_ref() == Some(marker));
+        if !ours || decision.1.is_some() || decision.0 == Gate::Running {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            chat.staging.takeback = None;
+            chat.staging.sent.clear();
+            chat.refused(GOAL_LEFT, None);
+            return true;
+        }
+    }
     let input = prompt(screen).is_some() || screen::shows_some_input(screen);
     if step.presses >= TAKEBACK_KEYS || now >= step.due || screen::working(screen) || !input {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
@@ -1184,12 +1582,44 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let screen = &tab.term.screen;
     let fresh = chat.output_epoch != owned.epoch;
     let readable = prompt(screen).is_some();
-    let exactly = shown_exactly(tab, &owned.line);
+    let goal = owned.goal.is_some();
+    let retry_on_clean = owned.goal.as_ref().is_some_and(|paste| paste.retry_on_clean)
+        && pane.model.chat.delivery > owned.stamp.delivery;
+    let layout = if owned.rename { screen::rename_layout(screen, &owned.line) } else { None };
+    let exactly = if owned.rename {
+        layout.is_some()
+    } else {
+        shown_exactly(tab, &owned.line)
+            || owned
+                .goal
+                .as_ref()
+                .and_then(|paste| paste.marker.as_ref())
+                .is_some_and(|seen| screen::single_line_paste(screen).as_ref() == Some(seen))
+    };
+    // What a Ctrl+U that clears only the cursor's row leaves of a wrapped rename: still its own.
+    let prefix = owned.rename && !exactly && screen::rename_prefix(screen, &owned.rows);
     let resting = chat.screen_resting(&tab.term, now);
     let rename = owned.rename;
-    let at_rest = resting && (readable || exactly) && !busy_title(&tab.program_title);
-    if rename {
+    let at_rest = if rename {
+        may_write && resting && rename_input(tab)
+    } else {
+        goal && may_write && chat.enabled && resting && (readable || exactly) && !busy_title(&tab.program_title)
+    };
+    let managed = rename || goal;
+    if managed {
         let owned = tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap();
+        if let Some(rows) = layout {
+            owned.rows = rows;
+        }
+        if readable || screen::shows_some_input(&tab.term.screen) {
+            owned.read = if exactly {
+                Reading::Exact
+            } else if prefix {
+                Reading::FirstRows
+            } else {
+                Reading::Other
+            };
+        }
         if !at_rest || !owned.was_resting {
             owned.last += now.saturating_duration_since(owned.seen);
         }
@@ -1200,26 +1630,59 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let end = |tab: &mut Tab, result: CommandResult, notice: Option<&'static str>| {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.staging.owned = None;
-        chat.staging.result = Some(result);
-        if !rename && result != CommandResult::Taken {
+        // What a rename leaves, as last read: its exact line, its first rows, or neither.
+        let result = match result {
+            CommandResult::Left if rename && !exactly => {
+                if prefix {
+                    CommandResult::Partial
+                } else {
+                    CommandResult::Other
+                }
+            }
+            result => result,
+        };
+        if !goal {
+            chat.staging.result = Some(result);
+        }
+        if goal {
+            let recovered = retry_on_clean && result == CommandResult::Withdrawn;
+            chat.staging.goal_outcome = Some(if recovered { GoalOutcome::Recovered } else { GoalOutcome::Failed });
+            if recovered {
+                chat.error = None;
+            } else {
+                chat.refused(if result == CommandResult::Withdrawn { GOAL_WITHDRAWN } else { GOAL_LEFT }, None);
+            }
+        } else if !rename && result != CommandResult::Taken {
             // Nothing of it runs: the command's tracking would wait for an input that never
             // empties by itself.
             chat.slash = false;
             chat.cli_report.tracking = false;
         }
-        if let Some(notice) = notice.filter(|_| !rename) {
+        if let Some(notice) = notice.filter(|_| !managed) {
             chat.refused(notice, None);
         }
         true
     };
+    if owned.goal.as_ref().is_some_and(|paste| {
+        !super::goal::matches_session(tab, &paste.session)
+            || pane.model.chat.generation != owned.stamp.generation
+            || pane.chat.identity_unverified
+            || tab.term.ended.is_some()
+            || !(pane.chat.scripted() || tab.term.running())
+    }) {
+        return end(tab, CommandResult::Left, None);
+    }
     match owned.step {
         OwnedStep::Entered => {
             // One reading caught half way through a redraw is not enough: the input at rest, or
             // read empty.
-            if fresh && readable && !exactly && (resting || !owned.rename && clean_prompt(screen)) {
+            if fresh
+                && (rename && at_rest && clean_prompt(screen)
+                    || !rename && readable && !exactly && (resting || clean_prompt(screen)))
+            {
                 return end(tab, CommandResult::Taken, None);
             }
-            if rename && at_rest && now >= owned.last {
+            if rename && at_rest && fresh && !exactly {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
             if !owned.rename && now >= owned.last {
@@ -1234,7 +1697,7 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 tab.pane.as_mut().unwrap().chat.staging.unseen = Some(line);
                 return true;
             }
-            if now < owned.due || !(exactly && resting) {
+            if now < owned.due || !(exactly && if rename { at_rest } else { resting }) {
                 return false;
             }
             // Enter did not take: the line comes off again.
@@ -1250,9 +1713,9 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             // against the limit, so the line still comes off once the turn is over.
             let running = screen::working(screen)
                 || busy_title(&tab.program_title)
-                || !owned.rename && pane.model.chat.pending.is_some();
+                || !owned.rename && pane.chat.pending_call(&pane.model.chat, screen).is_some();
             if running {
-                if !rename {
+                if !managed {
                     let chat = &mut tab.pane.as_mut().unwrap().chat;
                     let owned = chat.staging.owned.as_mut().unwrap();
                     owned.last += now.saturating_duration_since(owned.seen);
@@ -1264,28 +1727,57 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             let pane = tab.pane.as_ref().unwrap();
             let chat = &pane.chat;
             let Some(owned) = &chat.staging.owned else { return false };
-            if clean_prompt(screen) && (fresh && (!owned.rename || resting) || !owned.rename && presses == 0) {
+            let own = exactly || prefix;
+            // A wrapped rename may take a press per row should Ctrl+U clear only the cursor's row.
+            let limit = if rename {
+                let extra = owned.rows.len().saturating_sub(1);
+                OWNED_PRESSES.saturating_add(u8::try_from(extra).unwrap_or(u8::MAX))
+            } else {
+                OWNED_PRESSES
+            };
+            if clean_prompt(screen)
+                && (rename && fresh && at_rest || goal && fresh && resting || !managed && (fresh || presses == 0))
+            {
+                // The handover's /clear whose Enter reported a failure, gone before any Ctrl+U:
+                // not taken off by Switch, so it may have run.
+                if presses == 0 && chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed) {
+                    tab.pane.as_mut().unwrap().chat.clear_withheld = Some(WITHHELD_ENTER_UNSURE);
+                    return end(tab, CommandResult::Withdrawn, Some(CLEAR_MAY_HAVE_RUN));
+                }
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
-            if !owned.rename && (now >= owned.last || presses >= OWNED_PRESSES) {
+            if !managed && (now >= owned.last || presses >= OWNED_PRESSES) {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if rename && at_rest && (now >= owned.last || presses >= OWNED_PRESSES && now >= owned.due) {
+            if rename && at_rest && (now >= owned.last && (!own || presses > 0) || presses >= limit && now >= owned.due)
+            {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if readable && !exactly && !clean_prompt(screen) && fresh && (!owned.rename || resting) {
+            if goal && at_rest && (now >= owned.last || presses >= OWNED_PRESSES && now >= owned.due) {
+                return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
+            }
+            // A rename too long for one row is read across its rows (`rename_layout`): any other
+            // input of several rows is neither its line nor what Ctrl+U left of it.
+            let shown = readable || rename && screen::shows_some_input(screen);
+            if shown && !own && !clean_prompt(screen) && fresh && (!managed || if rename { at_rest } else { resting }) {
                 // Someone else's text: never cleared.
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            // For this one local command, a stale pending call or prompt offset can lag behind
-            // a visible live input. It may not permit Enter, but it needn't prevent taking back
-            // our exact line in the same verified session with no interaction on screen.
-            let safe = if owned.rename {
-                pane.model.chat.generation == owned.stamp.generation
+            // A stale transcript call need not prevent taking back our own exact line, but a
+            // visible interaction, an unverified session or the agent list having the keys does.
+            let ready = if rename {
+                at_rest && presses < limit && now >= owned.due && (presses == 0 || fresh)
+            } else if goal {
+                // A goal's paste: the same checks, and the gate would let a key go.
+                fresh
+                    && presses < OWNED_PRESSES
+                    && now >= owned.due
+                    && may_write
+                    && exactly
+                    && resting
+                    && pane.model.chat.generation == owned.stamp.generation
                     && pane.model.error.is_none()
                     && !chat.identity_unverified
-                    && tab.resume_id.is_some()
-                    && tab.session == tab.resume_id
                     && tab.term.ended.is_none()
                     && (chat.scripted() || tab.term.running())
                     && screen.modes().bracketed_paste
@@ -1293,12 +1785,13 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                     && !super::question::screens::list_has_keys(screen)
                     && !super::question::screens::agent_shown(screen)
                     && chat.question.cli_agent.is_none()
+                    && chat.enabled
+                    && !screen::menu(screen)
+                    && chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).1.is_none()
             } else {
-                can_withdraw(tab, now, owned.stamp)
+                may_write && fresh && resting && can_withdraw(tab, now, owned.stamp)
             };
-            let ready =
-                if rename { presses < OWNED_PRESSES && now >= owned.due && (presses == 0 || fresh) } else { fresh };
-            if !may_write || !ready || !exactly || !resting || !safe {
+            if !ready || !own {
                 return false;
             }
             tab.pane.as_mut().unwrap().note_composer_input();
@@ -1347,6 +1840,11 @@ fn give_back(chat: &mut Chat, unsure: bool) {
     chat.staging.sent.clear();
     chat.staging.stopped = false;
     chat.queue = None;
+    if sent.goal {
+        chat.error = unsure.then_some(GOAL_LEFT);
+        chat.retry = None;
+        return;
+    }
     let text = match chat.editor.text.trim().is_empty() {
         true => sent.text,
         false => format!("{}\n\n{}", sent.text, chat.editor.text),
@@ -1609,6 +2107,15 @@ fn offer_clipboard_loss(chat: &mut Chat, stamp: Stamp, initial: Option<Initial>)
 
 fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, images: Vec<u32>, into_turn: bool) {
     let stamp = Stamp::at(tab);
+    let echo_first = std::mem::take(&mut tab.pane.as_mut().unwrap().chat.echo_first);
+    let goal = tab.goal.as_ref().filter(|_| echo_first).map(|goal| GoalPaste {
+        session: goal.session.clone(),
+        marker: None,
+        retry_on_clean: false,
+    });
+    if goal.is_some() {
+        tab.pane.as_mut().unwrap().chat.staging.goal_outcome = None;
+    }
     let picture = !images.is_empty();
     let expected = std::str::from_utf8(paste)
         .unwrap_or("")
@@ -1631,6 +2138,9 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.queue = None;
+        if let Some(paste) = goal.filter(|_| !chat.demo) {
+            return chat.withdraw_goal(expected, stamp, paste, now);
+        }
         chat.staging.recovery = Some(Recovery::Manual(stamp, picture));
         chat.refused(error, None);
         return;
@@ -1638,16 +2148,17 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     // Into a running turn, a permission prompt or a menu may be drawn between the paste and Enter
     // (its default is Yes): Enter goes only once the input line shows the text. So it does for
-    // several lines (or the CLI's paste marker). The demo has no CLI to show it.
+    // several lines (or the CLI's paste marker), and for a message Chat sends by itself, which
+    // nobody watches go (`echo_first`). The demo has no CLI to show it.
     let into_turn = into_turn && !chat.demo;
     let shell = chat.shell_mode && !chat.demo && matches!(completion, Completion::Message(_));
-    let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn);
+    let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn || echo_first);
     if expected.contains('\n') || needs_echo || shell {
         let Completion::Message(text) = completion else { unreachable!("commands are one line") };
         chat.error = None;
         chat.retry = None;
         let due = now + ECHO_TIMEOUT;
-        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, images, into_turn, shell });
+        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, images, into_turn, shell, goal });
         return;
     }
     submit_enter(tab, EnterOnly { stamp, expected, completion, images, into_turn });
@@ -1668,15 +2179,28 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         if !rename {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.queue = None;
-            chat.staging.retry = Some(input);
-            chat.refused(ENTER_ONLY, None);
+            let own_clear =
+                matches!(&input.completion, Completion::Command { line, from_editor: false } if line == "/clear");
+            if let Some(clear) = chat.job_clear.as_mut().filter(|_| own_clear) {
+                // The handover's /clear: no Press Enter for it later. The caller takes the line
+                // back off; `settle_job_clear` says what became of it.
+                clear.enter_failed = true;
+                chat.error = None;
+                chat.retry = None;
+            } else {
+                chat.staging.retry = Some(input);
+                chat.refused(ENTER_ONLY, None);
+            }
         }
         return false;
     }
-    let first_read = match &input.completion {
-        Completion::Message(text) if !input.into_turn => super::in_place::FirstRead::submitted(tab, text),
-        _ => None,
-    };
+    // The in-place handover's own first message, sent by its step: only this Enter ends its job
+    // as handed over, and only it can arm the one-time Read of its saved file.
+    let own = matches!(input.completion, Completion::Message(_)) && super::in_place::own_first_message(tab);
+    let first_read = if own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
+    if own && let Some(job) = &mut tab.in_place {
+        job.seen.entered = true;
+    }
     let pane = tab.pane.as_mut().unwrap();
     // Where the transcript ends now: Claude Code records the message only after this Enter.
     let floor = pane
@@ -1684,6 +2208,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)));
     let generation = pane.model.chat.generation;
     let chat = &mut pane.chat;
+    super::question::disarm_handover_read(chat, "another message or command was submitted");
     chat.handover_read = first_read;
     chat.note_sent();
     match input.completion {
@@ -1699,7 +2224,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
             if !input.into_turn {
                 chat.staging.sent.clear();
             }
-            chat.staging.sent.push(Sent { expected, text, images: input.images });
+            chat.staging.sent.push(Sent { expected, text, images: input.images, goal: false, paste_marker: None });
             chat.staging.stopped = false;
             chat.submitted();
         }
@@ -1729,10 +2254,20 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
 }
 
 pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), &'static str> {
+    // No composer key, staged or otherwise, belongs to the approval/retry dialog.
+    if let Some(seen) = super::question::screens::blocked_seen(&tab.term.screen) {
+        return Err(Reason::blocked(seen).label());
+    }
+    if bytes == b"\x1b" && super::question::screens::esc_may_apply_marks(&tab.term.screen) {
+        return Err(STOP_MARKS);
+    }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     #[cfg(test)]
     {
         chat.writes.push(bytes.to_vec());
+        if bytes.starts_with(b"\x1b[200~") && std::mem::take(&mut chat.fail_paste_once) {
+            return Err("Simulated paste write failure");
+        }
         if bytes == b"\r" && std::mem::take(&mut chat.fail_enter_once) {
             return Err("Simulated Enter write failure");
         }
@@ -1798,11 +2333,27 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
-    chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false });
+    let (rows, read) = (Vec::new(), Reading::Other);
+    chat.staging.owned = Some(Owned {
+        line,
+        stamp,
+        step,
+        epoch,
+        due,
+        last,
+        seen,
+        was_resting: false,
+        rename: false,
+        rows,
+        read,
+        goal: None,
+    });
 }
 
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod interrupted_call_tests;
 #[cfg(test)]
 pub(in crate::view::chat) mod ready_tests;
 #[cfg(test)]

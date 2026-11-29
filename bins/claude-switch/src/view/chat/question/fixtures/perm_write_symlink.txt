@@ -1,0 +1,28 @@
+cursor 31 0
+
+
+
+❯ Remember that workers use Opus only.
+
+● Write(..\..\.claude-accounts\second\cli\projects\C--work\memory\opus-only.md)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Create file
+ ..\..\.claude-accounts\second\cli\projects\C--work\memory\opus-only.md
+ This will modify C:\Users\user1\.claude\projects\C--work\memory\opus-only.md (outside working
+ directory) via a symlink
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 ---
+  2 name: opus-only
+  3 description: Workers run on Opus only
+  4 metadata:
+  5   type: feedback
+  6 ---
+  7
+  8 Workers use Opus; never Sonnet or Haiku.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create opus-only.md?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend

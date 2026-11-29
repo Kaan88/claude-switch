@@ -148,16 +148,33 @@ impl AppState {
             .and_then(|key| {
                 let text = match layer {
                     Layer::Base => {
-                        topbar::tip_of(key).map(Into::into).or_else(|| self.session_tip(key)).or_else(|| {
-                            let Target::Tab(id) = key else { return None };
-                            let tab = self.tabs.get(id)?;
-                            let status = tab.cli_rename_status?;
-                            Some(if tab.cli_rename.is_some() {
-                                format!("Claude Code name waiting · {status}")
-                            } else {
-                                status.to_owned()
-                            })
-                        })?
+                        // The search box's tip describes the list's search, not In conversations.
+                        let list_search = key != Target::Search || !self.conversation_search.on;
+                        let bar = topbar::tip_of(key).filter(|_| list_search);
+                        bar.map(Into::into)
+                            .or_else(|| self.field_chip_tip(key))
+                            .or_else(|| self.session_tip(key))
+                            .or_else(|| {
+                                let Target::Tab(id) = key else { return None };
+                                let tab = self.tabs.get(id)?;
+                                if let Some(waiting) = tab.handover_waiting() {
+                                    return Some(waiting.to_owned());
+                                }
+                                if let Some((status, why)) = tab.auto.background_status(tab.resume_id.as_deref()) {
+                                    return Some(format!("{status} · {why}"));
+                                }
+                                let limit = self.config.chat.goal_nudges;
+                                let goal = tab.goal.as_ref().map(|goal| crate::view::chat::goal::tab_tip(goal, limit));
+                                let status = tab.cli_rename_status.map(|status| {
+                                    if tab.cli_rename.is_some() {
+                                        format!("Claude Code name waiting · {status}")
+                                    } else {
+                                        status.to_owned()
+                                    }
+                                });
+                                // The rename's word first: it is the one that asks for something.
+                                status.or(goal)
+                            })?
                     }
                     Layer::Dialog => self.dialog_tip(key)?,
                     _ => return None,

@@ -4,6 +4,7 @@ mod commands;
 mod composer;
 mod editor;
 pub(crate) mod effort;
+pub(crate) mod goal;
 mod in_place;
 mod input;
 mod layout;
@@ -68,6 +69,9 @@ pub enum Reason {
     Approval,
     /// A CLI menu or dialog the card in the conversation shows.
     Menu,
+    /// A line like the blocked-calls list's footer is just above the input, and nothing tells
+    /// whether it is the list's or quoted (`question::screens::BlockedSeen::Undecided`).
+    BlockedFooter,
 }
 
 impl Reason {
@@ -83,6 +87,19 @@ impl Reason {
             Self::QuestionTerminal => "Answer Claude's question in the terminal.",
             Self::Approval => "Answer Claude's request above.",
             Self::Menu => "Choose in Claude Code's menu above, or open the terminal.",
+            Self::BlockedFooter => {
+                "A line like the blocked-calls list's footer is just above Claude Code's input, perhaps \
+                 quoted in a reply, and Chat cannot tell which. If no list is open, send this message from \
+                 the terminal; Chat sends again once Claude's answer has pushed that line up."
+            }
+        }
+    }
+
+    /// Why keys are held for what the screen shows of the blocked-calls list.
+    fn blocked(seen: question::screens::BlockedSeen) -> Self {
+        match seen {
+            question::screens::BlockedSeen::Dialog => Self::Menu,
+            question::screens::BlockedSeen::Undecided => Self::BlockedFooter,
         }
     }
 }
@@ -164,6 +181,13 @@ fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
     }
 }
 
+/// A closed drawer's terminal grown for a tall permission prompt (`Chat::make_room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    to: (usize, usize),
+    at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Drawer {
     #[default]
@@ -208,9 +232,64 @@ impl Chip {
     }
 }
 
+/// An in-place handover's own `/clear`, as its step hands it to the gate (for that one call):
+/// the job it belongs to and, for an automatic one, the old session's transcript as the saved
+/// summary saw it. The gate keeps it with that write (never with the line's text) and checks it
+/// in the same tick as each write that could run the command: typing the line, and its Enter.
+/// It holds only while that same job still waits for its `/clear` (Clear or Follow) and the
+/// summary still covers the session. A guarded `/clear` is never deferred to the gate's own
+/// later tick; a failed check writes nothing more and takes a typed line back off.
+#[derive(Clone)]
+pub(crate) struct ClearGuard {
+    pub job: u64,
+    pub basis: Option<(std::path::PathBuf, crate::auto_handover::Stamp)>,
+}
+
+impl ClearGuard {
+    /// Its own job still waits for this `/clear`. `job`: the tab's in-place job now, if any.
+    pub(super) fn waits(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        use crate::handover_in_place::Stage;
+        job.is_some_and(|(token, stage)| token == self.job && matches!(stage, Stage::Clear | Stage::Follow))
+    }
+
+    /// `job`: the tab's in-place job now, if any (its token and stage).
+    pub(super) fn holds(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        self.waits(job) && self.cover() == crate::auto_handover::Cover::Yes
+    }
+
+    /// Its own job still waits, and the session's transcript ends in a record still being
+    /// written: not a change yet, so this `/clear` is neither entered nor given up now.
+    pub(super) fn unsettled(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        self.waits(job) && self.cover() == crate::auto_handover::Cover::Unsettled
+    }
+
+    /// What the session's transcript is to the summary this `/clear` is guarded by.
+    pub(super) fn cover(&self) -> crate::auto_handover::Cover {
+        let cover = |(file, stamp): &(std::path::PathBuf, _)| crate::auto_handover::coverage(file, *stamp);
+        self.basis.as_ref().map_or(crate::auto_handover::Cover::Yes, cover)
+    }
+}
+
+/// The handover's own `/clear` in the gate's hands, from its keys until the gate records what
+/// became of it (taken, withdrawn, left, or interrupted with nothing in flight). Chat is locked
+/// meanwhile, so whatever the gate records then is about this `/clear`.
+pub(crate) struct JobClear {
+    pub guard: ClearGuard,
+    /// When its keys went: input of the user's after this withholds its Enter.
+    pub typed: Instant,
+    /// Its Enter could not be written: the line is being taken back off the input.
+    pub enter_failed: bool,
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub enabled: bool,
+    /// The handover's own `/clear` while the gate has it (`JobClear`).
+    pub(crate) job_clear: Option<JobClear>,
+    /// Set by an in-place handover's step for its own `/clear` call only (`ClearGuard`).
+    pub(crate) clear_guard: Option<ClearGuard>,
+    /// The gate withheld or could not enter a guarded `/clear`: why, for the handover's step.
+    pub(crate) clear_withheld: Option<&'static str>,
     pub(crate) identity_unverified: bool,
     /// The live record pinned a session whose transcript Claude Code has not written yet.
     pub(crate) awaiting_transcript: bool,
@@ -231,6 +310,9 @@ pub struct Chat {
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
     drawer: Drawer,
+    /// The closed drawer's terminal got more rows for the permission prompt on the screen
+    /// (`question::prompt`): the size it got, and when.
+    room: Option<Room>,
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,
@@ -272,6 +354,11 @@ pub struct Chat {
     clipboard_restore: clipboard::RestoreReport,
     clipboard_wake: Option<super::Wake>,
     staging: submission::Staging,
+    /// What the row over the toolbar shows for the tab's goal (`goal`), as last laid out.
+    goal_line: Option<goal::Line>,
+    /// The next message sent is one Chat sends by itself (a goal's reminder): Enter goes only
+    /// once the CLI's input line shows it. Taken by the send.
+    echo_first: bool,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,
@@ -284,6 +371,11 @@ pub struct Chat {
     next_floor: Option<u64>,
     stopped: Option<(u64, u64)>,
     pending: Option<(u64, Instant)>,
+    /// The transcript's pending call that the screen showed to be over: while it was the pending
+    /// one, the CLI's input was idle (`settle`). A call cut off by an Esc or by the end of the
+    /// program has no result in the transcript until Claude Code writes one, which for a session
+    /// that ended mid-call is only with the next prompt after it is resumed (2.1.332).
+    call_over: Option<u64>,
     bell: bool,
     slash: bool,
     last_output: Option<Instant>,
@@ -292,6 +384,9 @@ pub struct Chat {
     /// When the terminal last got input from the user or from Chat.
     last_input: Option<Instant>,
     last_terminal_input: Option<Instant>,
+    /// The `/rename` line a composer notice says is left on Claude Code's input (`rename`): the
+    /// notice goes once the input at rest no longer shows it.
+    rename_left: Option<String>,
     /// When this tab last saved a screen report (`screen_report`).
     last_report: Option<Instant>,
     /// A message or command Chat submitted: the output it was written after, and when.
@@ -305,6 +400,8 @@ pub struct Chat {
     writes: Vec<Vec<u8>>,
     #[cfg(test)]
     fail_enter_once: bool,
+    #[cfg(test)]
+    fail_paste_once: bool,
     #[cfg(test)]
     fail_clipboard_backup: bool,
     #[cfg(test)]
@@ -322,6 +419,55 @@ pub struct Chat {
 impl Chat {
     pub(super) fn set_clipboard_wake(&mut self, wake: super::Wake) {
         self.clipboard_wake = Some(wake);
+    }
+}
+
+/// What the message box holds that the user has not sent, as the saved tabs keep it: the text,
+/// the attached files (pictures from the clipboard live in memory only and are not kept) and
+/// whether the box is in shell mode. A queued send is kept as this draft text, never as a send.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+    pub shell: bool,
+}
+
+impl Chat {
+    /// The drawer's height as the user last dragged it in this tab.
+    pub fn drawer_height(&self) -> Option<f32> {
+        self.drawer_height
+    }
+
+    /// The box's draft, when it holds one.
+    pub fn draft(&self) -> Option<Draft> {
+        let files: Vec<PathBuf> = self
+            .chips
+            .iter()
+            .filter_map(|chip| match chip {
+                Chip::Path(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let text = &self.editor.text;
+        (!text.trim().is_empty() || !files.is_empty() || self.shell_mode).then(|| Draft {
+            text: text.clone(),
+            files,
+            shell: self.shell_mode,
+        })
+    }
+
+    /// Puts a saved draft back into an empty box. It is only shown there: nothing is queued or
+    /// sent, and the user sends it, or not, as any draft.
+    pub fn restore_draft(&mut self, draft: Draft) {
+        if self.has_draft() || self.locked() {
+            return;
+        }
+        self.editor.set(draft.text);
+        let end = self.editor.text.len();
+        self.editor.move_to(end, false);
+        self.chips = draft.files.into_iter().map(Chip::Path).collect();
+        self.chip_page = 0;
+        self.shell_mode = draft.shell;
     }
 }
 
@@ -373,8 +519,14 @@ impl Chat {
 
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.last_terminal_input = Some(Instant::now());
-        self.handover_read = None;
+        question::disarm_handover_read(self, "the user sent terminal input");
+        // The handover's /clear not entered yet is let go of: say that the user's typing stopped
+        // it (their own Enter may have run it), not that Claude Code refused it.
+        let terminal = self.job_clear_terminal_reason();
         self.interrupt_submission();
+        if let Some(why) = terminal {
+            self.clear_withheld = Some(why);
+        }
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).
         self.question.cli_agent = None;
@@ -386,6 +538,11 @@ impl Chat {
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.interrupt_staging_except_rename();
         self.watermark_input(info, end);
+    }
+
+    /// The user typed in the terminal or the composer sent keys after `at`.
+    pub(super) fn input_since(&self, at: Instant) -> bool {
+        self.last_terminal_input.is_some_and(|t| t > at) || self.last_input.is_some_and(|t| t > at)
     }
 
     /// A key went to the CLI that leaves the turn as it is.
@@ -438,12 +595,71 @@ impl Chat {
     }
 
     /// An idle input ends what was noted about the screen before it: a bell asked for nothing that
-    /// is still there, and the last message was not put back on the input.
-    pub(super) fn settle(&mut self, idle: bool) {
+    /// is still there, the last message was not put back on the input, and a call the transcript
+    /// has shown pending for a moment is over (a call that runs shows the working line, and one
+    /// that asks for permission has no input box). A working line (`working`) starts anew: what
+    /// pends then is the running turn's. So does anything that wants an answer (`asks`,
+    /// [`Chat::screen_asks`]): the call has to be seen over again at the idle input after it.
+    pub(super) fn settle(&mut self, idle: bool, working: bool, asks: bool, now: Instant) {
+        if working || asks {
+            self.call_over = None;
+        }
         if idle {
             self.bell = false;
             self.sent = None;
             self.forget_sent();
+            if !asks
+                && let Some((call, since)) = self.pending
+                && now.saturating_duration_since(since) >= QUIET
+            {
+                self.call_over = Some(call);
+            }
+        }
+    }
+
+    /// The screen shows something that wants an answer: a permission prompt, a question, a menu
+    /// or the "Recently blocked" list, as the screen has it or as Chat's card shows it.
+    pub(super) fn screen_asks(&self, screen: &mdshared_term::Screen) -> bool {
+        crate::attention::screen_permission_prompt(screen)
+            || question::screens::permission_like(screen)
+            || question::screens::form_waits(screen)
+            || submission::screen::menu(screen)
+            || self.question.menu.is_some()
+            || self.question.blocked_shown()
+    }
+
+    /// The call the transcript shows pending, unless the screen showed it to be over
+    /// ([`Chat::settle`]) and still shows the CLI's input box with no working line: a permission
+    /// prompt, a menu, a question or the alternate screen in its place, or a turn working, and
+    /// the transcript's word counts again.
+    pub(super) fn pending_call(&self, info: &ChatInfo, screen: &mdshared_term::Screen) -> Option<u64> {
+        info.pending.filter(|call| !(self.call_over == Some(*call) && submission::screen::at_input(screen)))
+    }
+
+    /// The transcript's pending call is the one the idle input showed to be over, whatever the
+    /// screen shows this instant. For the steps between a paste and its Enter, which have their
+    /// own checks of the screen: one frame caught half drawn must not end them.
+    pub(super) fn noted_over(&self, info: &ChatInfo) -> bool {
+        info.pending.is_some() && self.call_over == info.pending
+    }
+
+    /// The transcript's pending call is over, as the screen showed ([`Chat::pending_call`]).
+    pub(super) fn call_is_over(&self, info: &ChatInfo, screen: &mdshared_term::Screen) -> bool {
+        info.pending.is_some() && self.pending_call(info, screen).is_none()
+    }
+
+    /// For a tab that shows the terminal (Chat off) while a goal watches it: what the gate's stages
+    /// would do about a bell, without touching the drawer. An idle input lets it go, and a bell
+    /// noted as the reason is let go by the next record, as [`observe`](Self::observe) does.
+    pub(super) fn settle_hidden(&mut self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) {
+        let idle = self.screen_idle(term, now);
+        let asks = self.screen_asks(&term.screen);
+        self.settle(idle, submission::screen::working(&term.screen), asks, now);
+        let (_, reason) = self.decision(info, term, title, now);
+        match reason {
+            Some(Reason::Bell) => self.reason = Some(Reason::Bell),
+            _ if self.reason == Some(Reason::Bell) => self.reason = None,
+            _ => {}
         }
     }
 
@@ -451,10 +667,16 @@ impl Chat {
     /// the last output or input, and of the silence that makes a turn look stuck.
     pub(super) fn next_settle(&self, now: Instant) -> Option<Instant> {
         let after = |at: Option<Instant>, time: Duration| at.map(|at| at + time).filter(|at| *at > now);
-        [after(self.last_output, QUIET), after(self.last_input, QUIET), after(self.last_output, TOOL_WAIT)]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            after(self.last_output, QUIET),
+            after(self.last_input, QUIET),
+            after(self.last_output, TOOL_WAIT),
+            // A pending call counts as over at an idle input once it has been known this long.
+            after(self.pending.map(|(_, since)| since), QUIET),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Chat wrote Enter after a message or command.
@@ -488,6 +710,8 @@ impl Chat {
                     self.fresh = false;
                     self.require_prompt = Some(info.prompt);
                     self.pending = None;
+                    // Another transcript, or this one read again: its offsets are not the same calls.
+                    self.call_over = None;
                     self.input_floor = self.next_floor.take();
                 }
             }
@@ -502,6 +726,9 @@ impl Chat {
                 self.suppressed = None;
             }
         }
+        if self.call_over.is_some() && self.call_over != info.pending {
+            self.call_over = None;
+        }
     }
 
     fn decision(&self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) -> (Gate, Option<Reason>) {
@@ -511,6 +738,11 @@ impl Chat {
         }
         if term.ended.is_some() || !self.demo && !self.scripted() && !term.running() {
             return (Gate::Ended, Some(Reason::Ended));
+        }
+        // This menu owns Enter and Esc even with a normal-looking input box underneath, or
+        // while the transcript reports a running turn. Stop must not act on that turn here.
+        if let Some(seen) = question::screens::blocked_seen(&term.screen) {
+            return (Gate::Check, Some(Reason::blocked(seen)));
         }
         // A question card answers its own menu, whatever its words.
         let question_card =
@@ -530,6 +762,9 @@ impl Chat {
             // prompt Chat cannot read whole.
             let card = info.pending.is_some() && self.question.approval && self.question.answerable == info.pending;
             let card = card || self.question.prompt_answers() && permission;
+            // A prompt taller than the closed drawer's terminal: the terminal has just got more
+            // rows, and Claude Code draws it again whole in a moment. The drawer stays closed.
+            let card = card || permission && self.question.prompt_cut() && self.making_room(now);
             return (Gate::Check, Some(if card { Reason::Approval } else { Reason::Permission }));
         }
         if self.demo
@@ -544,10 +779,12 @@ impl Chat {
         // No transcript yet, so no turn has started and no old completion can mislead. The
         // composer still needs a quiet, visibly empty prompt (`submission::blocked`).
         let first = self.first_send_open(info);
+        // A call the screen showed to be over waits for nothing.
+        let pending = self.pending_call(info, &term.screen);
         let mut decision = assess(Signals {
             phase: if first { Some(ChatPhase::EndTurn) } else { info.latest.map(|(_, phase)| phase) },
             fresh: self.fresh || first,
-            pending_for: info.pending.map(|id| {
+            pending_for: pending.map(|id| {
                 self.pending
                     .filter(|(known, _)| *known == id)
                     .map_or(Duration::ZERO, |(_, at)| now.saturating_duration_since(at))
@@ -566,6 +803,7 @@ impl Chat {
         });
         if self.reason == Some(Reason::Tool)
             && self.pending.is_some()
+            && !self.call_is_over(info, &term.screen)
             && decision.1.is_none()
             && decision.0 != Gate::Ready
             && !(!self.demo && submission::screen::working(&term.screen))
@@ -594,13 +832,14 @@ impl Chat {
     /// The tab now follows another session of the same process: nothing staged carries over.
     /// `end` is the followed transcript's length then: only records after it count as new.
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
-        self.handover_read = None;
+        question::disarm_handover_read(self, "the tab followed another session");
         self.interrupt_submission();
         self.forget_queued();
         self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;
         self.pending = None;
+        self.call_over = None;
         self.watermark_input(info, Some(end));
         self.next_floor = Some(end);
     }
@@ -705,7 +944,8 @@ impl Chat {
             && !self.question.asks(model)
     }
 
-    pub(super) fn is_demo(&self) -> bool {
+    /// A demo pane: no program behind it; its writes are simulated.
+    pub(crate) fn is_demo(&self) -> bool {
         self.demo
     }
 

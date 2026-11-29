@@ -28,7 +28,7 @@ fn forgetting_consent_after_first_part_prevents_further_submission() {
             Ok(())
         })
         .unwrap();
-        Ok("{}".into())
+        Ok(r#"{"goal":"fixture"}"#.into())
     });
     assert_eq!(submitted, 1);
     assert!(result.unwrap_err().contains("consent is no longer recorded"));
@@ -51,6 +51,8 @@ fn machine_output_accepts_only_text_and_refuses_unexpected_tools_without_leaking
         "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\" second\"}}\n"
     );
     assert_eq!(answer(lines).unwrap(), "first second");
+    assert_eq!(answer_text("{\"type\":\"reasoning\"}").unwrap(), "", "handover can retry an empty reply");
+    assert!(answer("{\"type\":\"reasoning\"}").is_err(), "search still reports no text immediately");
     let with_tool = format!("{lines}{{\"type\":\"tool_use\",\"part\":{{\"output\":\"private\"}}}}");
     assert!(!answer(&with_tool).unwrap_err().contains("private"));
     assert!(answer("{\"type\":\"error\",\"error\":{\"message\":\"private\"}}").is_err());

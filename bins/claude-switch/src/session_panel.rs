@@ -13,6 +13,7 @@ use mdshared_ui::textfield::{FieldColors, FieldHit, TextField};
 use crate::actions::{OPEN_AS, OPEN_LAST};
 use crate::dialogs::{CANCEL, Dialog, Draw, FIELD, OK, Pending};
 use crate::list::model::{self, SessionFields};
+use crate::list::search;
 use crate::session_marks::folder_label;
 use crate::state::{AppState, Target};
 
@@ -47,11 +48,10 @@ impl Picker {
         let labels: Vec<_> = st.sessions.iter().map(folder_label).collect();
         self.hits = model::rank(
             query.trim(),
-            st.sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| st.searchable(s, !query.trim().is_empty()))
-                .map(|(i, s)| (i, SessionFields { name: st.marks.name(&s.id), session: s, folder: &labels[i] })),
+            st.sessions.iter().enumerate().filter(|(_, s)| st.searchable(s, !search::is_blank(query))).map(|(i, s)| {
+                let fields = SessionFields::new(s, st.marks.name(&s.id), &labels[i]);
+                (i, SessionFields { topic: st.marks.topic(&s.id), ..fields })
+            }),
         )
         .into_iter()
         .map(|i| {
@@ -377,7 +377,7 @@ impl Panel {
             }
             return;
         }
-        let searching = matches!(self.mode, Mode::Answer { .. }) || !self.field.text().trim().is_empty();
+        let searching = matches!(self.mode, Mode::Answer { .. }) || !search::is_blank(self.field.text());
         match &mut self.mode {
             Mode::Ask if id == OK => {
                 let question = self.field.text().to_owned();

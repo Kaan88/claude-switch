@@ -72,6 +72,9 @@ fn footer(line: &str) -> bool {
 }
 
 pub(in crate::view) fn menu(screen: &Screen) -> bool {
+    if crate::view::chat::question::screens::blocked_dialog(screen) {
+        return true;
+    }
     let cursor = screen.cursor().row;
     // Local menu footers are below or adjacent to the input; don't classify old transcript output.
     // With a menu open the CLI may park the cursor below it or in its corner, so a footer as the
@@ -230,10 +233,25 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
     })
 }
 
+/// The CLI's input box is on the screen with the cursor in it (empty or not) and no working line
+/// shows: no permission prompt, menu or alternate screen has its place, and no turn is seen
+/// running. The box itself has to show (its rule, the mark under it, the rule that closes it):
+/// the cursor readers alone also take an earlier prompt echoed in the conversation for the
+/// input, as above a permission prompt too tall for the terminal to show its footer.
+pub(in crate::view::chat) fn at_input(screen: &Screen) -> bool {
+    !working(screen)
+        && crate::view::chat::question::screens::input_box(screen).is_some()
+        && (prompt(screen).is_some() || shows_some_input(screen))
+}
+
+/// The row Claude Code draws under a call that was cut off, a few rows above the input:
+/// "⎿  Interrupted · What should Claude do instead?" (2.1.332 draws a no-break space before the
+/// word, which kept this from ever matching).
 pub(super) fn interrupted(screen: &Screen) -> bool {
     let row = screen.cursor().row;
-    (row.saturating_sub(5)..row)
-        .any(|i| screen.row_text(i).trim_start_matches([' ', '⎿', '✻', '✽', '·']).starts_with("Interrupted ·"))
+    (row.saturating_sub(5)..row).any(|i| {
+        screen.row_text(i).trim_start_matches([' ', '\u{a0}', '⎿', '✻', '✽', '·']).starts_with("Interrupted ·")
+    })
 }
 
 pub(in crate::view::chat) fn idle_slash_prompt(screen: &Screen, quiet: bool) -> bool {
@@ -279,6 +297,16 @@ const INPUT_ROWS: usize = 40;
 /// How Claude Code shows a long paste on its input line (to confirm in a live session).
 const PASTE_MARKER: &str = "[Pasted text #";
 
+/// A collapsed single-line paste, alone on the live input. This confirms a new paste only
+/// when the caller owned the empty input before it and no other input intervened.
+pub(super) fn single_line_paste(screen: &Screen) -> Option<String> {
+    let rows = input_rows(screen)?;
+    let [row] = rows.as_slice() else { return None };
+    let text = row.trim();
+    let number = text.strip_prefix(PASTE_MARKER)?.strip_suffix(']')?;
+    (!number.is_empty() && number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit())).then(|| text.to_owned())
+}
+
 /// The live input from its `❯` row down to the cursor row, without box edges.
 fn input_rows(screen: &Screen) -> Option<Vec<String>> {
     if screen.modes().alt_screen || crate::attention::screen_permission_prompt(screen) || menu(screen) {
@@ -308,6 +336,128 @@ pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> b
     let Some(rows) = input_rows(screen) else { return false };
     let squash = |s: &str| s.split_whitespace().collect::<String>();
     rows.len() > 1 && !squash(expected).is_empty() && squash(&rows.join(" ")) == squash(expected)
+}
+
+/// The input read as Claude Code lays out a single line of text: one row as `prompt` reads it,
+/// or the rows of a line too long for one. Claude Code wraps such a line itself, not the terminal
+/// (2.1.332, `PLAIN_LONG`), and the terminal's wrap marks say nothing there (the first row has
+/// none): it breaks at a space and drops it, and starts each later row with a two-space indent.
+/// Each row is returned without its mark or indent, in order. Only a row that is that layout's
+/// own reads: the first with the mark and one space, the others with exactly the indent, each
+/// row's text starting at once, and each break where Claude Code would break, the next row's
+/// first word not fitting after it (so a draft of several lines, `/rename Foo⏎bar`, does not
+/// read as `/rename Foo bar`). A full last row can leave the cursor on an empty indented row of
+/// its own: that row reads as empty. `None` when the input is not drawn so.
+pub(in crate::view::chat) fn line_rows(screen: &Screen) -> Option<Vec<String>> {
+    if let Some(text) = prompt(screen) {
+        return Some(vec![text]);
+    }
+    let rows = input_rows(screen).filter(|rows| rows.len() > 1)?;
+    let end = screen.cursor().row;
+    let start = end + 1 - rows.len();
+    // The input ends at the cursor: the box's closing rule is right under it.
+    if !screen.line(end + 1).is_some_and(|line| rule(line.cells())) {
+        return None;
+    }
+    let cols = screen.cols();
+    let (mut parts, mut widths, mut firsts) = (Vec::new(), Vec::new(), Vec::new());
+    for row in start..=end {
+        let cells = screen.line(row)?.cells();
+        let text: String = cells.iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
+        let text = text.trim_end();
+        if row == end && text.trim().is_empty() {
+            parts.push(String::new());
+            widths.push(0);
+            firsts.push(0);
+            continue;
+        }
+        let part = if row == start {
+            text.strip_prefix(prompt_mark).and_then(|input| input.strip_prefix([' ', '\u{a0}']))
+        } else {
+            text.strip_prefix("  ")
+        }?;
+        if part.is_empty() || part.starts_with(char::is_whitespace) {
+            return None;
+        }
+        // Columns the row takes, and those of its first word (a wide character takes two).
+        let width = cells.iter().rposition(|cell| cell.is_spacer() || !matches!(cell.ch, ' ' | '\u{a0}'));
+        widths.push(width.map_or(0, |at| at + 1));
+        firsts.push(mdshared_term::str_width(part.split(' ').next().unwrap_or_default()));
+        parts.push(part.to_owned());
+    }
+    // A break leaves no room on its row for a space and the next row's first word: the row would
+    // have grown past the narrowest width a row is known to take ([`INPUT_ROW_SLACK`]).
+    let row = cols.saturating_sub(INPUT_ROW_SLACK);
+    let breaks = (0..parts.len() - 1).all(|i| widths[i] + 1 + firsts[i + 1] > row);
+    breaks.then_some(parts)
+}
+
+/// The rows' text as one line: the dropped space at each break put back.
+fn joined(parts: &[String]) -> String {
+    let parts = parts.strip_suffix(&[String::new()]).unwrap_or(parts);
+    parts.join(" ")
+}
+
+/// A managed rename may be submitted or cleared without the user's intervention, so its echo
+/// must read back exactly ([`line_rows`]): never a whitespace-normalized match (which could
+/// confuse, for example, `My Project` and `MyProject`). A line with a run of spaces, or a space
+/// at either end, is ambiguous across rows and never matches there ([`rename_rows_readable`]).
+pub(in crate::view::chat) fn rename_echo(screen: &Screen, expected: &str) -> bool {
+    rename_layout(screen, expected).is_some()
+}
+
+/// The rows the rename's exact line takes on the input ([`rename_echo`]), the empty row a full
+/// last row can leave for the cursor left out.
+pub(super) fn rename_layout(screen: &Screen, expected: &str) -> Option<Vec<String>> {
+    let mut parts = line_rows(screen)?;
+    if parts.len() > 1 && !rename_rows_readable(expected) || joined(&parts) != expected {
+        return None;
+    }
+    if parts.len() > 1 && parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    Some(parts)
+}
+
+/// The input shows the first rows of the rename's line exactly as they were last read (`rows`),
+/// and no more: what is left when Ctrl+U clears only the row the cursor is on. Still Switch's own
+/// text, never anyone else's, so it may be taken back too.
+pub(super) fn rename_prefix(screen: &Screen, rows: &[String]) -> bool {
+    let Some(mut parts) = line_rows(screen) else { return false };
+    if parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    !parts.is_empty() && parts.len() < rows.len() && parts[..] == rows[..parts.len()]
+}
+
+/// The input shows `line` or its start up to a space between words, as Claude Code lays it out:
+/// what may be left of a rename's line after part of it was taken back.
+pub(in crate::view::chat) fn shows_rename_start(screen: &Screen, line: &str) -> bool {
+    let Some(parts) = line_rows(screen) else { return false };
+    let shown = joined(&parts);
+    !shown.is_empty() && (shown == line || line.strip_prefix(shown.as_str()).is_some_and(|rest| rest.starts_with(' ')))
+}
+
+/// `line` reads back unambiguously from Claude Code's own wrapping: single plain spaces between
+/// words, none at either end, and no other whitespace (where the CLI may break or not).
+pub(in crate::view::chat) fn rename_rows_readable(line: &str) -> bool {
+    !line.starts_with(' ')
+        && !line.ends_with(' ')
+        && !line.contains("  ")
+        && !line.chars().any(|c| c != ' ' && c.is_whitespace())
+}
+
+/// How many of the terminal's columns an input row is known to leave unused at most. Claude
+/// Code 2.1.332 at 100 columns (`PLAIN_LONG`) drew a row 95 columns wide (the indent and 93 of
+/// text) and broke one that would have taken 101: a row holds at least `cols - 5` columns, and
+/// where between that and `cols` the break goes is not recorded. Readers take the narrow end, so
+/// that Switch refuses a name rather than types one it may not read back.
+pub(in crate::view::chat) const INPUT_ROW_SLACK: usize = 5;
+
+/// The text a row of Claude Code's input surely holds: a row's known width ([`INPUT_ROW_SLACK`])
+/// less the mark and its space, or the later rows' two-space indent; `cols - 7`.
+pub(in crate::view::chat) fn input_text_width(cols: usize) -> usize {
+    cols.saturating_sub(INPUT_ROW_SLACK + 2)
 }
 
 /// The cursor is in the CLI's input, whatever it holds.
@@ -349,4 +499,36 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<String>();
     allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || squash(shown) == squash(expected)
+}
+
+/// Claude Code's input box holding `text` as it draws a line too long for one row (2.1.332,
+/// `PLAIN_LONG`): broken at a space that is dropped, later rows indented by two spaces, the
+/// cursor after the last character, each row at most the narrowest known row width
+/// ([`INPUT_ROW_SLACK`]). Bytes for a terminal `cols` wide.
+#[cfg(test)]
+pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Vec<u8> {
+    let mut words: Vec<String> = vec![String::new()];
+    for word in text.split(' ') {
+        let row = words.last_mut().unwrap();
+        if row.is_empty() {
+            row.push_str(word);
+        } else if 2 + row.chars().count() + 1 + word.chars().count() > cols - INPUT_ROW_SLACK {
+            words.push(word.to_owned());
+        } else {
+            row.push(' ');
+            row.push_str(word);
+        }
+    }
+    let rows: Vec<String> =
+        words.iter().enumerate().map(|(i, row)| format!("{}{row}", if i == 0 { "❯\u{a0}" } else { "  " })).collect();
+    let rule = "─".repeat(cols);
+    let mut out = format!("\x1b[?2004h\x1b[H\x1b[2J{rule}\r\n");
+    for row in &rows {
+        out.push_str(row);
+        out.push_str("\r\n");
+    }
+    out.push_str(&rule);
+    let last = rows.last().unwrap().chars().count();
+    out.push_str(&format!("\x1b[{};{}H", rows.len() + 1, last + 1));
+    out.into_bytes()
 }

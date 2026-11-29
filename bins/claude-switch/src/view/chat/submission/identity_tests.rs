@@ -252,6 +252,26 @@ fn a_message_of_several_lines_keeps_its_breaks_and_waits_for_the_input_line() {
 }
 
 #[test]
+fn a_pasted_message_is_not_given_up_while_the_window_takes_no_writes() {
+    // Pasted just before the window is minimized: Enter cannot go, and the five seconds for the
+    // input line to show the text do not pass meanwhile (the text would be left on the input).
+    let mut f = Fixture::new("lines-held", discover);
+    let root = f.root.clone();
+    f.transcript(A, &root);
+    f.tab().apply_live_identity(Some(A));
+    f.chat().demo_progress = true;
+    let now = Instant::now();
+    assert_eq!(f.send("first line\nsecond line", now), None);
+    f.chat().writes.clear();
+    AppState::advance_submission(f.tab(), now, false);
+    AppState::advance_submission(f.tab(), now + ECHO_TIMEOUT * 100, false);
+    assert!(f.chat().error.is_none() && f.chat().waiting().is_some() && f.chat().writes.is_empty());
+    assert!(AppState::advance_submission(f.tab(), now + ECHO_TIMEOUT * 100, true));
+    assert_eq!(f.chat().writes, [b"\r".to_vec()], "back: entered, not timed out");
+    assert!(f.chat().waiting().is_none() && f.chat().error.is_none());
+}
+
+#[test]
 fn a_message_of_numbered_lines_is_entered_once_the_input_shows_it() {
     // `❯ 1. fix a` under the input box's rule is the input, not a menu's highlighted choice: read
     // as a menu row, the echo never showed, and the text was left on the CLI's input.

@@ -1,0 +1,16 @@
+# What the check reads from scripts/memory-write.txt. The keys are explained in the README and in
+# bins/claude-switch/src/view/chat/question/screens/compat.rs.
+
+# The turn ended at the input: Claude Code did not ask before writing the memory file. A
+# permission prompt here (`kind = permission`) means it no longer takes the folder it was told as
+# its memory folder, and Claude Switch's linked accounts are asked at every memory write again.
+[saved]
+kind = idle
+send = yes
+working = no
+
+# The file is in the memory folder under the folder Claude Code was told
+# (`<folder>/projects/<project>/memory`), not under its config folder.
+[files]
+files = *compat-note.md*
+holds = compat ok

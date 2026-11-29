@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use super::super::question::screens;
 use super::{COMMAND_INTERRUPTED, Chat, IMAGE_INTERRUPTED, Tab, busy_title, clean_prompt, prompt, screen};
 
 #[derive(Clone, Copy)]
@@ -7,12 +8,20 @@ pub(super) struct Stamp {
     pub epoch: u64,
     pub(super) generation: u64,
     pub(super) prompt: Option<u64>,
+    pub(super) latest: Option<(u64, super::ChatPhase)>,
+    pub(super) delivery: Option<u64>,
 }
 
 impl Stamp {
     pub fn at(tab: &Tab) -> Self {
         let pane = tab.pane.as_ref().unwrap();
-        Self { epoch: pane.chat.output_epoch, generation: pane.model.chat.generation, prompt: pane.model.chat.prompt }
+        Self {
+            epoch: pane.chat.output_epoch,
+            generation: pane.model.chat.generation,
+            prompt: pane.model.chat.prompt,
+            latest: pane.model.chat.latest,
+            delivery: pane.model.chat.delivery,
+        }
     }
 
     pub fn matches(self, tab: &Tab) -> bool {
@@ -32,6 +41,31 @@ pub(super) struct EchoWait {
     pub line: String,
     pub from_editor: bool,
     pub rename: bool,
+    /// A rename's line as last read on the input (`Exact` or `Other`), for terminal input that
+    /// ends the wait.
+    pub read: Reading,
+}
+
+/// What the input last showed of a rename Chat typed, read at rest or not: its exact line, the
+/// first rows of its line as last read exactly (what a Ctrl+U that clears only the cursor's row
+/// leaves), or neither. Unread inputs (a prompt over it) keep the last reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reading {
+    Exact,
+    FirstRows,
+    #[default]
+    Other,
+}
+
+impl Reading {
+    /// What a rename that stopped being followed leaves, by this reading.
+    pub(super) fn left(self) -> CommandResult {
+        match self {
+            Reading::Exact => CommandResult::Left,
+            Reading::FirstRows => CommandResult::Partial,
+            Reading::Other => CommandResult::Other,
+        }
+    }
 }
 
 /// A command Chat typed on its own (a button's, a handover's `/clear`, a `/rename`), followed
@@ -52,6 +86,19 @@ pub(super) struct Owned {
     pub was_resting: bool,
     /// Switch's queued session name pauses its deadline while an interaction hides its input.
     pub rename: bool,
+    /// A rename's rows as last read exactly on the input (`screen::rename_layout`): what is left
+    /// of them after a Ctrl+U that clears only the cursor's row is still its own.
+    pub rows: Vec<String>,
+    /// A rename's input as last read.
+    pub read: Reading,
+    pub goal: Option<GoalPaste>,
+}
+
+pub(super) struct GoalPaste {
+    pub session: String,
+    /// The first fresh marker seen during echo, never inferred during withdrawal.
+    pub marker: Option<String>,
+    pub retry_on_clean: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +109,20 @@ pub(super) enum OwnedStep {
     Withdraw { presses: u8 },
 }
 
+/// What became of a goal reminder Chat pasted. Only `Entered` counts it as sent: an outcome the
+/// staging did not record (an echo cut short by terminal input, say) is never inferred from the
+/// box's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::view::chat) enum GoalOutcome {
+    /// Enter went on its fresh echo.
+    Entered,
+    /// Not entered: a delivery won the input and the reminder was taken off it again. It does not
+    /// count, and the goal tries again when the gate allows.
+    Recovered,
+    /// Not entered, and maybe left on the input, or no longer followed.
+    Failed,
+}
+
 /// What became of the last command Chat typed on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::view::chat) enum CommandResult {
@@ -69,8 +130,14 @@ pub(in crate::view::chat) enum CommandResult {
     Taken,
     /// It was not entered, and nothing of it is left on the input.
     Withdrawn,
-    /// It may be left on the input (the input shows other text, or could not be read).
+    /// It may be left on the input (the input shows other text, or could not be read). For a
+    /// rename: its exact line was the last thing read there.
     Left,
+    /// A rename's first rows are left on the input: the start of its line, not all of it.
+    Partial,
+    /// A rename's line is not on the input, which shows other text or could not be read: whether
+    /// Claude Code took it is not known.
+    Other,
     /// Following stopped after its Enter (terminal input, another session): most likely taken,
     /// but nobody saw it go.
     Unknown,
@@ -84,6 +151,8 @@ pub(super) struct LinesWait {
     pub text: String,
     pub images: Vec<u32>,
     pub into_turn: bool,
+    /// Unattended goal reminder pasted from a verified empty idle prompt.
+    pub goal: Option<GoalPaste>,
     /// A command for Claude Code's shell mode: the input shows it as `! command`.
     pub shell: bool,
 }
@@ -137,6 +206,9 @@ pub(super) struct Sent {
     /// The draft's text.
     pub text: String,
     pub images: Vec<u32>,
+    /// A goal reminder is never returned to the user as a draft.
+    pub goal: bool,
+    pub paste_marker: Option<String>,
 }
 
 /// The CLI's input being emptied of a message it put back: one Ctrl+U at a time, each after
@@ -174,11 +246,40 @@ pub(in crate::view::chat) struct Staging {
     pub(super) command: Option<CommandWait>,
     /// A command Chat typed on its own, followed until Claude Code took it or it is withdrawn.
     pub(super) owned: Option<Owned>,
+    /// What became of the goal reminder Chat last pasted, set where its staging ends and taken
+    /// by the goal (`None` while it is on its way, or when nothing says it went).
+    pub(super) goal_outcome: Option<GoalOutcome>,
     /// A command whose following ended while the input could not be read (taken for run): should
     /// the input later show exactly its line at rest, the box says so.
     pub(super) unseen: Option<String>,
     /// What became of the last such command (for the one who asked for it, a `/rename`).
     pub(in crate::view::chat) result: Option<CommandResult>,
+    /// Since when the window has taken no writes while text typed by Chat waits to show on the
+    /// CLI input (`lines`, `echo`): that time is added to their deadlines.
+    pub(super) blocked: Option<Instant>,
+}
+
+impl Staging {
+    /// The five seconds Claude Code has to show what Chat typed do not pass while the window
+    /// takes no writes (minimized, a dialog or menu over it): the Enter could not go then
+    /// anyway, and giving up would leave the text on the input (after a handover's `/clear`,
+    /// the handover itself, with the session already cleared). A managed `/rename` keeps its
+    /// own rule (it is withdrawn and tried again).
+    pub(super) fn hold_echo(&mut self, now: Instant, may_write: bool) {
+        if !may_write {
+            self.blocked.get_or_insert(now);
+        } else if let Some(since) = self.blocked.take() {
+            let held = now.saturating_duration_since(since);
+            // A goal's paste keeps its own rule: it fails at its deadline and is withdrawn once
+            // the window can write again.
+            if let Some(wait) = self.lines.as_mut().filter(|wait| wait.goal.is_none()) {
+                wait.due += held;
+            }
+            if let Some(wait) = self.echo.as_mut().filter(|wait| !wait.rename) {
+                wait.due += held;
+            }
+        }
+    }
 }
 
 impl Chat {
@@ -249,7 +350,7 @@ pub(super) fn recovery_ready(tab: &Tab, now: Instant, recovery: Recovery) -> boo
         && clean_prompt(&tab.term.screen)
         && !screen::working(&tab.term.screen)
         && !busy_title(&tab.program_title)
-        && tab.pane.as_ref().unwrap().model.chat.pending.is_none()
+        && chat.pending_call(&tab.pane.as_ref().unwrap().model.chat, &tab.term.screen).is_none()
         && !chat.identity_unverified
         && !chat.bell
         && !chat.slash
@@ -265,6 +366,33 @@ pub(super) fn can_withdraw(tab: &Tab, now: Instant, stamp: Stamp) -> bool {
     confirms(tab, now, stamp, false, true)
 }
 
+/// A managed rename already owns its input. Unlike a new send, its safety does not depend on
+/// an empty prompt, a transcript prompt offset that can move as the reader catches up, or an old
+/// Chat notice. A screen interaction or ambiguous session still precludes any key.
+pub(super) fn rename_input(tab: &Tab) -> bool {
+    let pane = tab.pane.as_ref().unwrap();
+    let chat = &pane.chat;
+    let screen = &tab.term.screen;
+    pane.model.error.is_none()
+        && !chat.identity_unverified
+        && tab
+            .cli_rename
+            .as_ref()
+            .is_some_and(|job| tab.session.as_deref() == Some(job.session.as_str()) && tab.resume_id == tab.session)
+        && tab.term.ended.is_none()
+        && (chat.demo || chat.scripted() || tab.term.running())
+        && !screen.modes().alt_screen
+        && (chat.demo || screen.modes().bracketed_paste)
+        && !busy_title(&tab.program_title)
+        && !screen::working(screen)
+        && chat.question_notice().is_none()
+        && !screens::list_has_keys(screen)
+        && !screens::agent_shown(screen)
+        && chat.question.cli_agent.is_none()
+        && !screen::menu(screen)
+        && !screens::permission_like(screen)
+}
+
 fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool) -> bool {
     let pane = tab.pane.as_ref().unwrap();
     let modes = tab.term.screen.modes();
@@ -276,8 +404,11 @@ fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool)
         && !modes.alt_screen
         && (pane.chat.demo || modes.bracketed_paste)
         // A call the running turn records meanwhile is the turn's: it does not stop a message
-        // going into it (a permission prompt, a menu or the alternate screen still do).
-        && (into_turn || pane.model.chat.pending.is_none())
+        // going into it (a permission prompt, a menu or the alternate screen still do). Nor
+        // does a call the idle input showed to be over, also in a frame whose input cannot be
+        // read (caught half drawn): every key that follows waits for the input to show what
+        // Chat wrote, and a prompt, question or menu drops that note (`Chat::settle`).
+        && (into_turn || pane.model.chat.pending.is_none() || pane.chat.noted_over(&pane.model.chat))
         && !screen::menu(&tab.term.screen)
         && (into_turn || !(busy_title(&tab.program_title) || screen::working(&tab.term.screen)))
 }

@@ -102,7 +102,54 @@ impl AppState {
         if dialog.parkable() {
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
+        } else {
+            // Dropped without opening it (back to the setup, then closed): its saved copy goes.
+            dialog.discard_arrival(self);
         }
+    }
+
+    /// Once, after the first scan: handovers an earlier run wrote and never opened (it crashed,
+    /// or its window closed with them waiting) wait in the strip again, as reviews closed without
+    /// acting on them. Nothing is opened or sent by itself. A second window leaves them to the
+    /// first, and one that another window still has (waiting in its strip, or continuing in
+    /// place in one of its tabs) is that window's. True when any was offered.
+    pub fn offer_unopened_handovers(&mut self, now: Instant) -> bool {
+        if self.compact.unopened_offered || !self.scanned || self.restore.second_window {
+            return false;
+        }
+        self.compact.unopened_offered = true;
+        let crate::source::Source::Real(roots) = &self.source else { return false };
+        let Ok(found) = claude_switch_core::compact::unopened_left(roots) else { return false };
+        let mut offered = 0;
+        for (session_id, file) in found {
+            if self.compact.jobs.of(&session_id).is_some() {
+                continue;
+            }
+            // A session no longer indexed keeps its file under Handovers… only.
+            let Some(session) = self.by_id.get(&session_id).and_then(|&i| self.sessions.get(i)).cloned() else {
+                continue;
+            };
+            let Ok(text) = claude_switch_core::read_bounded(&file, claude_switch_core::APP_FILE_LIMIT)
+                .map_err(drop)
+                .and_then(|bytes| String::from_utf8(bytes).map_err(drop))
+            else {
+                continue;
+            };
+            let dialog = Box::new(Compact::unopened(self, session, text, file));
+            let id = self.compact.jobs.next_id();
+            self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
+            offered += 1;
+        }
+        let text = match offered {
+            0 => return false,
+            1 => "A handover written before Switch last closed was not opened. Review it in the Sessions column."
+                .to_owned(),
+            n => format!(
+                "{n} handovers written before Switch last closed were not opened. Review them in the Sessions column."
+            ),
+        };
+        self.toast(text, now);
+        true
     }
 
     /// Moves an open review into the strip (before something replaces the dialog).
@@ -209,6 +256,8 @@ impl AppState {
                 if let Some(work) = job.dialog.take_work() {
                     self.compact.retire(work);
                 }
+                // A written one dismissed unopened: its copy saved on arrival is deleted.
+                job.dialog.discard_arrival(self);
                 if act == Act::Cancel {
                     self.toast(format!("Handover of “{}” canceled.", job.title()), now);
                 }
@@ -244,9 +293,14 @@ impl AppState {
         }
         match unread {
             0 => {}
-            1 => parts.push("A written handover has not been opened. It is not saved and is lost.".to_owned()),
-            n => parts.push(format!("{n} written handovers have not been opened. They are not saved and are lost.")),
+            1 => {
+                parts.push("A written handover has not been opened. It is kept and offered again next time.".to_owned())
+            }
+            n => parts.push(format!(
+                "{n} written handovers have not been opened. They are kept and offered again next time."
+            )),
         }
+        parts.extend(self.in_place_close_notes(None));
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 

@@ -115,7 +115,7 @@ fn compact(st: &AppState) -> &Compact {
 }
 
 #[test]
-fn real_source_preview_and_cancel_leave_no_handover_history() {
+fn a_handover_is_saved_on_arrival_and_discarding_it_deletes_the_copy() {
     let scratch = crate::testing::Scratch::new("cs-preview-cancel");
     let root = scratch.to_path_buf();
     std::fs::create_dir(&root).unwrap();
@@ -124,13 +124,116 @@ fn real_source_preview_and_cancel_leave_no_handover_history() {
     let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("expected handover dialog") };
     let id = dialog.session.id.clone();
     st.source = Source::Real(roots.clone());
-    dialog.apply(&mut st, Ok(Update::Preview("private unedited preview".into())));
-    assert!(dialog.saved.is_none());
-    dialog.preview.set("redacted".into());
+    dialog.apply(&mut st, Ok(Update::Preview("first version".into())));
+    // Saved the moment it arrived, listed with the session's handovers, marked unopened.
+    let first = dialog.saved.clone().unwrap();
+    assert_eq!(compact::list(&roots, &id).unwrap(), std::slice::from_ref(&first));
+    assert_eq!(compact::unopened(&roots).unwrap(), [(id.clone(), first.clone())]);
+    // Written again: the new one replaces the unopened copy of the first.
+    dialog.apply(&mut st, Ok(Update::Preview("second version".into())));
+    let second = dialog.saved.clone().unwrap();
+    assert_eq!(compact::list(&roots, &id).unwrap(), std::slice::from_ref(&second));
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "second version");
+    // Closing the review parks it, still kept; dismissing it deletes the copy.
     st.dialog = Some(Dialog::Compact(dialog));
     dialogs::click(&mut st, Instant::now(), CANCEL, 0.0);
     assert!(st.dialog.is_none());
+    assert_eq!(compact::list(&roots, &id).unwrap(), std::slice::from_ref(&second));
+    let job = st.compact.jobs.list[0].id;
+    st.handover_act(job, crate::handover_jobs::Act::Dismiss, Instant::now());
     assert!(compact::list(&roots, &id).unwrap().is_empty());
+    assert!(compact::unopened(&roots).unwrap().is_empty());
+
+    // Back to the setup and closed: dropped, so its copy goes too.
+    let session = st.sessions.iter().find(|s| s.id == id).unwrap().clone();
+    st.ask_compact_for(session, None, true);
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("expected handover dialog") };
+    dialog.phase = Phase::Setup;
+    dialog.apply(&mut st, Ok(Update::Preview("third".into())));
+    dialog.phase = Phase::Setup;
+    st.compact_closed(dialog, Instant::now());
+    assert!(compact::list(&roots, &id).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opening_a_handover_in_place_leaves_its_mark_to_the_tab_until_it_is_delivered() {
+    let scratch = crate::testing::Scratch::new("cs-open-in-place-mark");
+    let root = scratch.to_path_buf();
+    std::fs::create_dir(&root).unwrap();
+    let roots = claude_switch_core::Roots { home: root.clone(), appdata: root.clone() };
+    let mut st = app();
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("expected handover dialog") };
+    let id = dialog.session.id.clone();
+    st.source = Source::Real(roots.clone());
+    dialog.apply(&mut st, Ok(Update::Preview("continues in its tab".into())));
+    let saved = dialog.saved.clone().unwrap();
+    // Open started a handover in the session's tab with this very file.
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+    let tab = st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    st.tabs.get_mut(tab).unwrap().in_place = Some(crate::handover_in_place::InPlace {
+        from_session: id.clone(),
+        from_name: "Old".into(),
+        name: "Old · continued".into(),
+        prompt: "continues in its tab".into(),
+        saved: saved.clone(),
+        file_prompt: false,
+        cwd: PathBuf::from("."),
+        basis: 0,
+        pending_auto: None,
+        auto_basis: None,
+        stage: crate::handover_in_place::Stage::Clear,
+        since: Instant::now(),
+        delete_original: false,
+        linked: None,
+        goal: None,
+        token: crate::handover_in_place::token(),
+        seen: Default::default(),
+    });
+    dialog.opened(&st);
+    assert_eq!(compact::unopened(&roots).unwrap(), [(id.clone(), saved.clone())], "a crash now offers it again");
+    // The dialog closes without deleting the file the tab is about to send.
+    dialog.discard_arrival(&st);
+    assert!(saved.is_file());
+    // Opened in a new tab instead (no handover under way in a tab): the mark goes at once.
+    st.tabs.get_mut(tab).unwrap().in_place = None;
+    dialog.opened(&st);
+    assert!(compact::unopened(&roots).unwrap().is_empty() && saved.is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unopened_handover_is_offered_at_the_next_start_and_never_opened_by_itself() {
+    let scratch = crate::testing::Scratch::new("cs-unopened-offer");
+    let root = scratch.to_path_buf();
+    std::fs::create_dir(&root).unwrap();
+    let roots = claude_switch_core::Roots { home: root.clone(), appdata: root.clone() };
+    let mut st = app();
+    st.dialog = None;
+    let id = st.sessions[0].id.clone();
+    // The run before wrote it. While that window runs the handover is its own to offer, in its
+    // strip; then it crashed.
+    let file = compact::save_unopened(&roots, &id, "## Goal\n\nFrom the run before.").unwrap();
+    assert!(compact::unopened_left(&roots).unwrap().is_empty());
+    compact::release_owner(&roots);
+    st.source = Source::Real(roots.clone());
+    // A second window leaves it to the first.
+    st.restore.second_window = true;
+    assert!(!st.offer_unopened_handovers(Instant::now()));
+    st.restore.second_window = false;
+    let tabs = st.tabs.list.len();
+    assert!(st.offer_unopened_handovers(Instant::now()));
+    assert!(!st.offer_unopened_handovers(Instant::now()), "once a run");
+    // Waiting in the strip, as a review closed without acting on it: not shown, nothing started.
+    assert_eq!(st.compact.jobs.list.len(), 1);
+    assert_eq!(st.compact.jobs.list[0].state, crate::handover_jobs::State::Ready);
+    assert!(st.dialog.is_none() && !st.open_finished_handover(Instant::now()));
+    assert_eq!(st.tabs.list.len(), tabs);
+    // Review shows it; opening it (here refused: no Claude Code) would keep the same file.
+    let job = st.compact.jobs.list[0].id;
+    st.handover_act(job, crate::handover_jobs::Act::Review, Instant::now());
+    assert_eq!(compact(&st).preview_text(), "## Goal\n\nFrom the run before.");
+    assert_eq!(compact(&st).saved.as_deref(), Some(file.as_path()));
     std::fs::remove_dir_all(root).unwrap();
 }
 

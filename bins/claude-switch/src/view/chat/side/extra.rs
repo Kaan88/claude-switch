@@ -183,6 +183,7 @@ pub(super) fn mcp_status(task: &McpTask, now: Option<i64>) -> String {
         McpStatus::Completed => "Completed",
         McpStatus::Failed => "Failed",
         McpStatus::Stopped => "Stopped",
+        McpStatus::Reported => "Reported",
     };
     let end = if task.status == McpStatus::Running { now } else { task.end_ms };
     match task.start_ms.zip(end).and_then(|(a, b)| b.checked_sub(a)).filter(|&v| v >= 0) {

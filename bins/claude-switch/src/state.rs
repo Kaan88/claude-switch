@@ -100,6 +100,10 @@ pub enum Target {
     ArchiveMenu,
     ArchivePick(usize),
     UndoHide,
+    /// The empty list's offer to look for the search inside conversations.
+    SearchInConversations,
+    /// A field chip under the filter chips; `None` is All.
+    SearchField(Option<crate::list::search::Field>),
     ListBlank,
     Splitter,
     OpenDefault,
@@ -207,6 +211,8 @@ pub struct AppState {
     pub collapsed: HashSet<String>,
     pub selected: Option<String>,
     pub search: TextField,
+    /// The picked field chip, for the words of the list's search typed without a prefix.
+    pub search_scope: Option<crate::list::search::Field>,
     pub conversation_search: crate::conversation_search::Search,
     pub session_size: crate::session_size::Size,
     pub search_hit: Option<mdshared_ui::textfield::FieldHit>,
@@ -260,6 +266,8 @@ pub struct AppState {
     /// The terminal tabs, and what the last frame laid out for them.
     pub tabs: Tabs,
     pub restore: crate::resume_tabs::Restore,
+    /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
+    pub autosave: crate::resume_tabs::Autosave,
     pub session_view: crate::view::Window,
     pub cell_font: CellFont,
     pub metrics: Option<Metrics>,
@@ -328,6 +336,7 @@ impl AppState {
             marks_flush_at: None,
             marks_retries: 0,
             undo_hide: None,
+            search_scope: None,
             archive_picks: HashSet::new(),
             archive_count: 0,
             recycle: crate::delete::default_bin(),
@@ -335,7 +344,7 @@ impl AppState {
             naming_job: None,
             meaning: Default::default(),
             sections: Sections::new(400.0, ROW_H),
-            collapsed: HashSet::new(),
+            collapsed: win_file.collapsed.iter().cloned().collect(),
             selected: None,
             search: TextField::new(),
             conversation_search: Default::default(),
@@ -384,6 +393,7 @@ impl AppState {
             list_scroll_track: None,
             tabs: Tabs::default(),
             restore: Default::default(),
+            autosave: Default::default(),
             cell_font: CellFont::new(),
             metrics: None,
             term_area: Rect::default(),
@@ -546,6 +556,7 @@ impl AppState {
         self.prune_marks();
         self.rebuild_threads();
         self.scanned = true;
+        self.prune_tab_offer();
         self.rebuild_accounts();
         if search_changed {
             self.restart_conversation_search(Instant::now());

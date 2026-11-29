@@ -152,6 +152,31 @@ fn long_excerpt_keeps_the_first_match_and_valid_unicode_boundaries() {
 }
 
 #[test]
+fn a_dotted_capital_i_is_found_by_a_plain_i_and_highlighted_whole() {
+    let body = |line: &str| format!("{}\n", serde_json::json!({"type":"user","message":{"content":line}}));
+    for query in ["istanbul", "ISTANBUL", "İstanbul", "i\u{307}stanbul"] {
+        for line in ["Gezi: İstanbul ve İzmir", "GEZİ: İSTANBUL VE İZMİR", "Gezi: istanbul ve izmir"] {
+            let mut hit = None;
+            Query::new(query)
+                .unwrap()
+                .scan(body(line).as_bytes(), || false, |h| hit = Some(h.shown[0].clone()))
+                .unwrap();
+            let hit = hit.unwrap_or_else(|| panic!("{query} in {line}"));
+            assert_eq!(hit.matches.len(), 1, "{query} in {line}");
+            assert_eq!(hit.line[hit.matches[0].clone()].to_lowercase().replace('\u{307}', ""), "istanbul");
+        }
+    }
+    // A decomposed `I` + U+0307 at the match's end is highlighted with its dot.
+    let mut hit = None;
+    Query::new("gezi")
+        .unwrap()
+        .scan(body("GEZI\u{307} plan").as_bytes(), || false, |h| hit = Some(h.shown[0].clone()))
+        .unwrap();
+    let hit = hit.unwrap();
+    assert_eq!(&hit.line[hit.matches[0].clone()], "GEZI\u{307}");
+}
+
+#[test]
 #[ignore = "writes and scans approximately 1 GiB of synthetic JSONL"]
 fn search_one_gib() {
     let temp = Folder::new();

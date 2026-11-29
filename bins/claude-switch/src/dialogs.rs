@@ -116,6 +116,8 @@ pub enum NameFor {
     Add,
     Rename(String),
     Tab(u64),
+    /// The goal Switch keeps for the session of this tab (`view::chat::goal`).
+    Goal(u64),
 }
 
 pub enum Dialog {
@@ -388,6 +390,7 @@ pub fn draw_with(
                 FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
             let placeholder = match then {
                 NameFor::Tab(_) => "Tab name (blank resets it)",
+                NameFor::Goal(_) => "What Claude should keep working toward (blank clears it)",
                 _ => "Account name",
             };
             field.draw(p, inner, Face::Ui, 13.0, &colors, placeholder, true, true);
@@ -635,7 +638,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         },
         Dialog::Name { field, hit, then, title, error } => match id {
             OK => submit_name(st, now, field, hit, then, title),
-            CANCEL if matches!(then, NameFor::Tab(_)) => {}
+            CANCEL if matches!(then, NameFor::Tab(_) | NameFor::Goal(_)) => {}
             CANCEL => st.dialog = Some(accounts(st, now)),
             _ => st.dialog = Some(Dialog::Name { title, field, hit, then, error }),
         },
@@ -715,7 +718,7 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             }
             st.save_config();
             match st.source.settings_sync(&st.config) {
-                Ok(report) if report.settings.is_some() || !report.prefs.is_empty() => {
+                Ok(report) if report.spread() => {
                     st.toast("Claude Code settings brought in line; the replaced files were backed up".into(), now)
                 }
                 Ok(_) => {}
@@ -738,6 +741,10 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
         NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name),
         NameFor::Tab(id) => {
             st.rename_tab(now, *id, &name);
+            return;
+        }
+        NameFor::Goal(id) => {
+            st.set_goal(now, *id, &name);
             return;
         }
     };
