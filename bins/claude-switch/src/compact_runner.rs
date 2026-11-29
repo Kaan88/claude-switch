@@ -136,7 +136,7 @@ pub fn make(
             TIMEOUT,
             &cancelled,
         )?;
-        answer(&events)
+        answer_text(&events)
     })
 }
 
@@ -190,6 +190,11 @@ fn make_consented(
 }
 
 fn answer(events: &str) -> Result<String, String> {
+    let result = answer_text(events)?;
+    if result.trim().is_empty() { Err("OpenCode returned no assistant text.".into()) } else { Ok(result) }
+}
+
+fn answer_text(events: &str) -> Result<String, String> {
     let mut result = String::new();
     for line in events.lines() {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -204,7 +209,7 @@ fn answer(events: &str) -> Result<String, String> {
             _ => {}
         }
     }
-    if result.trim().is_empty() { Err("OpenCode returned no assistant text.".into()) } else { Ok(result) }
+    Ok(result)
 }
 
 #[cfg(test)]

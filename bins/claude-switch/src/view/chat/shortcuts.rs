@@ -301,6 +301,10 @@ impl AppState {
         }
     }
 
+    /// The session re-read right before writing was not the one the command was meant for, or
+    /// could not be read.
+    pub(super) const SLASH_SESSION_CHANGED: &str = "The session changed. Run the command again in the correct tab.";
+
     pub fn chat_confirm_slash(
         &mut self,
         now: Instant,
@@ -317,7 +321,7 @@ impl AppState {
         let Some(pane) = &mut tab.pane else { return };
         let moved = session.is_some() && live != session;
         if tab.session != session || moved || !pane.chat.enabled {
-            pane.chat.error = Some("The session changed. Run the command again in the correct tab.");
+            pane.chat.error = Some(Self::SLASH_SESSION_CHANGED);
             pane.chat.retry = None;
             return;
         }

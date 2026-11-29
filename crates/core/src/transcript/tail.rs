@@ -99,6 +99,30 @@ impl Tail {
         })
     }
 
+    /// How far the file has been read (past a record still being written, too).
+    pub(super) fn offset(&self) -> u64 {
+        self.cursor
+    }
+
+    /// The length of the file this tail holds open (it can outlive the path, deleted or moved).
+    pub(super) fn held_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    /// Begin following at a process's attachment point, not inside a pre-existing record.
+    pub(super) fn from_offset(path: &Path, offset: u64) -> io::Result<Self> {
+        let mut tail = Self::open(path, 0)?;
+        let meta = tail.file.metadata()?;
+        tail.cursor = if offset <= meta.len() { offset } else { 0 };
+        tail.pending_start = tail.cursor;
+        if tail.cursor != 0 && tail.read(tail.cursor - 1, 1)? != b"\n" {
+            tail.clipped = true;
+            tail.history = History::at(tail.cursor);
+        }
+        tail.remember(meta.modified().ok())?;
+        Ok(tail)
+    }
+
     pub(super) fn read(&mut self, start: u64, len: u64) -> io::Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
@@ -175,13 +199,32 @@ impl Tail {
     }
 
     pub(super) fn append(&mut self, mut visit: impl FnMut(u64, &[u8])) -> io::Result<()> {
+        self.append_until(
+            || false,
+            |at, line| {
+                if let Some(line) = line {
+                    visit(at, line);
+                }
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Resume from the last byte, retaining progress if the worker yields between records.
+    /// `None` passed to the visitor is an oversized record. The return value proves a complete
+    /// snapshot through the sampled length, with no partial record at its end.
+    pub(super) fn append_until(
+        &mut self,
+        yield_now: impl Fn() -> bool,
+        mut visit: impl FnMut(u64, Option<&[u8]>),
+    ) -> io::Result<bool> {
         let meta = self.file.metadata()?;
         if meta.len() <= self.cursor {
-            return Ok(());
+            return Ok(self.pending_start == self.cursor && !self.clipped);
         }
         self.file.seek(SeekFrom::Start(self.cursor))?;
         let mut reader = BufReader::new(self.file.by_ref().take(meta.len() - self.cursor));
-        loop {
+        while !yield_now() {
             let limit = if self.clipped {
                 (MAX_LINE as u64).saturating_sub(self.pending_start - self.history.head) as usize
             } else {
@@ -207,15 +250,16 @@ impl Tail {
                     self.pending.append(&mut self.history.suffix);
                     std::mem::swap(&mut self.history.suffix, &mut self.pending);
                 }
-            } else if !self.oversized {
-                visit(self.pending_start, &self.pending);
+            } else {
+                visit(self.pending_start, (!self.oversized).then_some(&self.pending));
             }
             self.pending.clear();
             self.oversized = false;
             self.pending_start = self.cursor;
         }
         drop(reader);
-        self.remember(meta.modified().ok())
+        self.remember(meta.modified().ok())?;
+        Ok(self.cursor == meta.len() && self.pending_start == self.cursor && !self.clipped)
     }
 
     pub(super) fn has_earlier(&self) -> bool {

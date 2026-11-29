@@ -247,6 +247,7 @@ impl AppState {
             1 => parts.push("A written handover has not been opened. It is not saved and is lost.".to_owned()),
             n => parts.push(format!("{n} written handovers have not been opened. They are not saved and are lost.")),
         }
+        parts.extend(self.in_place_close_notes(None));
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 

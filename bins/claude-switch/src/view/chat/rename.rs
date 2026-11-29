@@ -315,6 +315,8 @@ fn note_first_turn_idle(tab: &mut Tab, now: Instant) {
         let info = &pane.model.chat;
         pane.model.loaded
             && info.latest.is_some()
+            // The `/clear` Claude Code can write into the new session is not the handover's prompt.
+            && !(info.prompt.is_some() && info.prompt == info.local_clear)
             && info.pending.is_none()
             && !submission::busy_title(&tab.program_title)
             && pane.chat.screen_idle(&tab.term, now)
@@ -609,6 +611,26 @@ mod tests {
         assert!(!tick(&mut f, FIRST_TURN_IDLE - SECOND * 2));
         assert!(f.writes().is_empty(), "the idle stretch began again after the call");
         assert!(tick(&mut f, SECOND * 2));
+        assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
+    }
+
+    #[test]
+    fn the_clear_record_at_the_head_of_the_new_session_is_not_the_handovers_first_prompt() {
+        // Claude Code can write `/clear` into the new session before any message. Chat reads it
+        // as a prompt, which used to end the wait at once: the name was typed while the
+        // handover's own turn had yet to start, and stayed on the input.
+        let mut f = live();
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.local_clear, model.latest) = (Some(0), Some(0), None);
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+        assert!(!tick(&mut f, SECOND * 30));
+        assert!(f.writes().is_empty(), "only /clear is recorded: the handover's turn has not begun");
+        assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
+        // The handover's own prompt, and its turn closed.
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest, model.closed_at) =
+            (Some(10), Some((20, super::super::ChatPhase::EndTurn)), Some(20));
+        assert!(tick(&mut f, SECOND));
         assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
     }
 

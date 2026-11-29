@@ -25,6 +25,9 @@ use super::{
 use claude_switch_core::transcript::{BackgroundShell, Launched, McpTask, ShellStatus};
 
 const CHUNK: usize = 256 * 1024;
+/// Large API request records can otherwise push an in-place handover's first prompt out of
+/// the initial tail before the Read tool call arrives.
+const HANDOVER_CHUNK: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub enum Source {
@@ -263,12 +266,18 @@ pub struct Model {
 
 impl Model {
     pub fn new(source: Source, cwd: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        Self::after(source, cwd, 0, wake)
+        Self::after(source, cwd, 0, false, wake)
     }
 
     /// A reader whose generations continue after `generation`, so state keyed to an earlier
     /// reader's generation (selection, shells, recall) cannot match this one.
-    pub fn after(source: Source, cwd: PathBuf, generation: u64, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn after(
+        source: Source,
+        cwd: PathBuf,
+        generation: u64,
+        handover: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let temp = if matches!(source, Source::Demo(_)) { cwd.clone() } else { std::env::temp_dir() };
         let shell_logs = ShellLogs::new(&temp, &cwd);
         let worker_logs = shell_logs.clone();
@@ -280,6 +289,7 @@ impl Model {
             let mut worker = Worker {
                 source,
                 cwd,
+                initial_bytes: if handover { HANDOVER_CHUNK } else { CHUNK },
                 root: None,
                 child: None,
                 session: None,
@@ -574,6 +584,7 @@ impl Model {
 struct Worker {
     source: Source,
     cwd: PathBuf,
+    initial_bytes: usize,
     root: Option<Reader>,
     child: Option<(String, Reader)>,
     session: Option<String>,
@@ -624,7 +635,8 @@ impl Worker {
                     path
                 }
             };
-            self.root = Some(Reader::open(&path, CHUNK)?);
+            self.root = Some(Reader::open_with_initial(&path, self.initial_bytes, CHUNK)?);
+            self.initial_bytes = CHUNK;
             self.session = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
             reset = true;
             lists.reset = true;

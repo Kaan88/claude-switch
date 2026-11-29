@@ -331,10 +331,14 @@ fn a_handover_in_place_freezes_the_goal_and_sets_it_again_on_the_new_session() {
         file_prompt: false,
         cwd: std::path::PathBuf::from("C:/"),
         basis: u64::MAX,
+        pending_auto: None,
+        auto_basis: None,
         stage: Stage::Follow,
         since: now,
         delete_original: false,
         goal: None,
+        token: crate::handover_in_place::token(),
+        seen: Default::default(),
     });
     // The turn has ended and the prompt is idle, but the handover has the tab: no reminder, and
     // the tab moving to the new session is not "another session underneath".

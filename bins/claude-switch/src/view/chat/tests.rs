@@ -135,13 +135,13 @@ fn direct_input_watermark_uses_cached_discovery_path_without_rereading_head() {
     };
     let app = AppState::new(Source::Demo, None, Default::default());
     let mut pane = app.new_session_pane(source, root.clone());
-    assert!(pane.update_identity(Some(id)));
+    assert!(pane.update_identity(Some(id), false));
     let conflicting = b"{\"cwd\":\"different\"}\n";
     std::fs::write(&file, conflicting).unwrap();
     assert!(pane.transcript_source.find_file().is_none(), "fresh discovery would reread and reject the changed head");
     pane.note_terminal_input();
     assert_eq!(pane.chat.input_floor, Some(conflicting.len() as u64));
-    pane.update_identity(None);
+    pane.update_identity(None, false);
     pane.note_terminal_input();
     assert_eq!(pane.chat.input_floor, Some(u64::MAX));
     std::fs::remove_dir_all(root).unwrap();

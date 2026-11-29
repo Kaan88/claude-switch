@@ -232,19 +232,25 @@ impl Handover {
         Ok(())
     }
 
-    pub fn make<E>(
+    pub fn make(
         &self,
         focus: &str,
         budget: usize,
-        mut summarize: impl FnMut(&str) -> Result<String, E>,
-    ) -> Result<String, E> {
+        mut summarize: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
         let mut levels = Vec::<Vec<[String; FIELDS]>>::new();
-        let merge = |parts: &[[String; FIELDS]], summarize: &mut dyn FnMut(&str) -> Result<String, E>| {
+        let mut part_no = 0;
+        let mut merge_no = 0;
+        let mut merge = |parts: &[[String; FIELDS]], summarize: &mut _| {
+            merge_no += 1;
             let evidence = serde_json::to_string(parts).expect("strings serialize");
-            summarize(&request(focus, "partial summaries in chronological order", &evidence)).map(|s| fields(&s))
+            let input = request(focus, "partial summaries in chronological order", &evidence);
+            summarize_step(&format!("Summary merge {merge_no}"), &input, summarize)
         };
-        self.visit_parts(budget, |part| {
-            let mut item = fields(&summarize(&request(focus, "assistant work between prompts", part))?);
+        self.visit_parts(budget, |part| -> Result<(), String> {
+            part_no += 1;
+            let input = request(focus, "assistant work between prompts", part);
+            let mut item = summarize_step(&format!("Summary part {part_no}"), &input, &mut summarize)?;
             for i in 0.. {
                 if levels.len() == i {
                     levels.push(Vec::new());
@@ -270,7 +276,10 @@ impl Handover {
             };
         }
         let summary = summary.expect("at least one part");
-        Ok(self.render(&summary))
+        if !summary.iter().any(|field| says_something(field)) {
+            return Err("The final summary contains no usable handover fields.".into());
+        }
+        Ok(sendable(&self.render(&summary)))
     }
 
     fn render(&self, summary: &[String; FIELDS]) -> String {
@@ -286,6 +295,9 @@ impl Handover {
         if let Some(goal) = &self.goal {
             out.push_str(&crate::goal::handover_section(goal));
             out.push('\n');
+        }
+        if summary.iter().filter(|field| says_something(field)).count() == 1 {
+            out.push_str("**Summary is sparse:** Only one section has a usable summary. Check the source or the excerpts below.\n\n");
         }
         out.push_str("## Files\n\n");
         let files: Vec<_> = self.files.iter().filter(|(path, _)| !scratch(path)).collect();
@@ -408,6 +420,7 @@ fn request(focus: &str, kind: &str, evidence: &str) -> String {
          worktree, branch and state, and what was promised for when one reports (\"when X reports, do Y\"). \
          instructions: only rules the user set that are still in force, in their latest form; no tasks or next steps. \
          When partial summaries disagree, the later one wins; drop items that a later part shows done. \
+         An unknown field does not override a known field. \
          Write \"unknown\" rather than guessing. \
          Keep each field concise (at most 800 characters). Do not supply additional sections.\n\nDATA:\n";
     let clean = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
@@ -425,11 +438,180 @@ fn request(focus: &str, kind: &str, evidence: &str) -> String {
     }
 }
 
-fn fields(answer: &str) -> [String; FIELDS] {
-    let answer = answer.trim();
-    let answer = answer.strip_prefix("```json").and_then(|s| s.strip_suffix("```")).unwrap_or(answer);
-    let value: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
-    KEYS.map(|key| value[key].as_str().filter(|s| !s.trim().is_empty()).map_or_else(|| "unknown".into(), cut_field))
+fn summarize_step(
+    step: &str,
+    input: &str,
+    summarize: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<[String; FIELDS], String> {
+    for retry in [false, true] {
+        let attempt = if retry { " (retry)" } else { "" };
+        let answer = summarize(input).map_err(|why| format!("{step}{attempt} failed: {why}"))?;
+        if let Some(fields) = fields(&answer) {
+            return Ok(fields);
+        }
+    }
+    Err(format!("{step} returned no readable handover fields after two attempts."))
+}
+
+fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
+    // Some models put their reasoning in the text stream, including example objects.
+    loop {
+        answer = answer.trim_start();
+        let Some(tag) = ["think", "thinking", "reasoning", "analysis"]
+            .into_iter()
+            .find(|tag| answer.starts_with(&format!("<{tag}>")))
+        else {
+            break;
+        };
+        (_, answer) = answer.split_once(&format!("</{tag}>"))?;
+    }
+    // Parse a complete object at a time rather than treating the first/last brace as a pair.
+    // This also handles fences (with or without a language) and braces inside JSON strings.
+    // The candidate with the most of the seven keys wins, the later one on a tie: the answer can
+    // follow an illustrative object, and prose after the answer can quote a partial object (a
+    // config like {"instructions": ...}) that must not replace it.
+    let mut best: Option<(usize, [String; FIELDS])> = None;
+    while let Some(at) = answer.find('{') {
+        let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
+        if let Some(Ok(object)) = json.next() {
+            let key_count = |obj: &Value| KEYS.iter().filter(|key| obj.get(**key).is_some()).count();
+            let candidate = if key_count(&object) > 0 {
+                Some(&object)
+            } else {
+                object
+                    .as_object()
+                    .filter(|obj| obj.len() == 1)
+                    .and_then(|obj| obj.values().next())
+                    .filter(|v| key_count(v) > 0)
+            };
+            if let Some(candidate) = candidate {
+                let keys = key_count(candidate);
+                // Even an all-unknown object is the answer when it is at least as complete; it
+                // must not fall back to facts in an earlier, sparser example.
+                if best.as_ref().is_none_or(|(most, _)| keys >= *most) {
+                    best = Some((
+                        keys,
+                        KEYS.map(|key| {
+                            field_text(&candidate[key])
+                                .map(|text| cut_field(&text))
+                                .filter(|s| usable(s))
+                                .unwrap_or_else(|| "unknown".into())
+                        }),
+                    ));
+                }
+            }
+            answer = &answer[at + json.byte_offset()..];
+        } else {
+            answer = &answer[at + 1..];
+        }
+    }
+    best.map(|(_, fields)| fields)
+}
+
+/// A field's text: a string, or a list of strings (some models answer with one) as a Markdown list.
+fn field_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    let items: Vec<&str> = value.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let items: Vec<String> =
+        items.into_iter().filter(|item| !item.trim().is_empty()).map(|item| format!("- {}", item.trim())).collect();
+    (!items.is_empty()).then(|| items.join("\n"))
+}
+
+fn usable(text: &str) -> bool {
+    let text = text.trim().trim_end_matches('.').trim_end();
+    !text.is_empty() && !["unknown", "n/a", "not applicable"].iter().any(|word| text.eq_ignore_ascii_case(word))
+}
+
+/// A field that hands something over: not "unknown", and not just a way of saying there is
+/// nothing ("None.", "No open items.", "Nothing yet", "(none)", a dash, a list of those). Such a
+/// field is true by itself, but a summary that says nothing else is empty.
+fn says_something(field: &str) -> bool {
+    usable(field) && field.lines().any(|line| !says_nothing(line))
+}
+
+/// Words that deny, and words that only go with them. A line counts as saying nothing when it is
+/// short, has one of the first and nothing outside both lists: one word of substance (a name, a
+/// verb, a version) keeps the field, since a real summary must never be refused.
+const DENIALS: &[&str] = &["no", "none", "nothing", "not", "null", "nil", "na", "unknown", "empty"];
+const WITH_DENIALS: &[&str] = &[
+    "a",
+    "any",
+    "applicable",
+    "are",
+    "at",
+    "currently",
+    "decisions",
+    "else",
+    "far",
+    "flight",
+    "for",
+    "further",
+    "given",
+    "hand",
+    "here",
+    "in",
+    "instructions",
+    "is",
+    "issues",
+    "item",
+    "items",
+    "known",
+    "mention",
+    "mentioned",
+    "moment",
+    "more",
+    "note",
+    "now",
+    "of",
+    "open",
+    "other",
+    "outstanding",
+    "over",
+    "pending",
+    "promised",
+    "promises",
+    "questions",
+    "remaining",
+    "report",
+    "right",
+    "so",
+    "specified",
+    "standing",
+    "stated",
+    "tasks",
+    "the",
+    "there",
+    "this",
+    "time",
+    "to",
+    "work",
+    "yet",
+];
+const DENIAL_WORDS: usize = 8;
+
+fn says_nothing(line: &str) -> bool {
+    let line = line.to_lowercase().replace("n/a", "na");
+    // Brackets, quotes, list markers, dashes and full stops are no words. A few of them alone
+    // (a dash, an ellipsis, empty brackets) say nothing; a long run of signs is not judged.
+    let words: Vec<&str> = line.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let filler = |word: &&str| WITH_DENIALS.contains(word) || word.chars().all(|c| c.is_ascii_digit());
+    if words.is_empty() {
+        return line.trim().chars().count() <= DENIAL_WORDS;
+    }
+    words.len() <= DENIAL_WORDS
+        && words.iter().any(|word| DENIALS.contains(word))
+        && words.iter().all(|word| DENIALS.contains(word) || filler(word))
+}
+
+/// The handover as it can go through a terminal paste: line breaks as LF and no other control
+/// characters. A prompt, an answer or a command kept verbatim can carry them (CRLF, an escape
+/// sequence from pasted terminal output); left in, the finished handover would be refused after
+/// its summary was paid for, or after `/clear` already ran.
+fn sendable(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// At most [`FIELD_CUT`] characters, cut at the last line break before it with a visible mark.

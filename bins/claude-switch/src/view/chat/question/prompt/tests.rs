@@ -38,6 +38,31 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
 }
 
 #[test]
+fn a_two_choice_read_without_a_solid_divider_requires_the_exact_dashed_frame_and_footer() {
+    let path = Path::new(r"\\?\C:\data\handover\fixture.md");
+    let dashed = "╌".repeat(69);
+    let form = format!(
+        " Read file\r\n{dashed}\r\n Read({})\r\n{dashed}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend",
+        path.display()
+    );
+    let shows = |text: &str| {
+        let mut screen = Screen::new(70, 14, 0);
+        screen.feed(text.as_bytes());
+        handover_read(&screen, path).is_some()
+    };
+    assert!(shows(&form));
+    for other in [
+        form.replace("Read file", "Read file · from an agent"),
+        form.replacen(&dashed, "", 1),
+        form.replace("to proceed?", "to allow it?"),
+        form.replace("1. Yes", "1. Yes, always"),
+        form.replace("Esc to cancel · Tab to amend", "Esc to cancel"),
+    ] {
+        assert!(!shows(&other));
+    }
+}
+
+#[test]
 fn a_wrapped_read_joins_the_recorded_box_rows_without_using_flags_or_inventing_spaces() {
     let prefix = format!(r"C:\data\{}", "first".repeat(12));
     let middle = "middle".repeat(8);
@@ -228,7 +253,7 @@ fn the_lone_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
 
 #[test]
 fn a_screen_form_is_not_a_handover_read_and_its_in_flight_answer_blocks_one() {
-    use super::super::{advance, approve_handover_read, handover_read_shown};
+    use super::super::{advance, approve_handover_read, handover_read_blocker};
     use screens::recorded::{PERM_READ_OUTSIDE, PREVIEW_FORM};
 
     let path = RECORDED_READ.strip_prefix("Read(").unwrap().strip_suffix(')').unwrap();
@@ -252,7 +277,7 @@ fn a_screen_form_is_not_a_handover_read_and_its_in_flight_answer_blocks_one() {
     f.show(PERM_READ_OUTSIDE);
     advance(f.tab(), now + TICK, true);
     let tab = f.tab();
-    assert!(handover_read_shown(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved));
+    assert_eq!(handover_read_blocker(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved), None);
     assert!(!approve_handover_read(tab, now + TICK, saved));
     assert!(f.writes().is_empty());
 

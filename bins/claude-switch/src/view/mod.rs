@@ -190,7 +190,7 @@ impl Pane {
     /// The same process now names `id` (`/clear`, `/resume`, compaction): read that session
     /// instead. Refused when the first message was sent for a transcript that never appeared,
     /// or when `id`'s transcript exists but is not this tab's (another folder, invalid ID).
-    fn follow(&mut self, id: &str) -> bool {
+    fn follow(&mut self, id: &str, handover: bool) -> bool {
         if self.chat.awaiting_transcript && self.chat.first_sent {
             return false;
         }
@@ -214,7 +214,8 @@ impl Pane {
             model::Probe::Rejected => return false,
         };
         let wake = self.wake.clone();
-        self.model = model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, move || wake());
+        self.model =
+            model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, handover, move || wake());
         self.transcript_source = source;
         self.verified_path = None;
         self.attached_at = attached;
@@ -250,16 +251,16 @@ impl Pane {
         if !own || next.eq_ignore_ascii_case(&old) || self.verified_path.is_none() || self.chat.identity_unverified {
             return None;
         }
-        if !self.follow(&next) {
+        if !self.follow(&next, false) {
             return None;
         }
         self.left = Some((old, next.clone()));
         Some(next)
     }
 
-    pub(crate) fn update_identity(&mut self, found: Option<&str>) -> bool {
+    pub(crate) fn update_identity(&mut self, found: Option<&str>, handover: bool) -> bool {
         let mismatch = self.pinned_id().zip(found).is_some_and(|(pin, id)| !pin.eq_ignore_ascii_case(id));
-        let followed = mismatch && found.is_some_and(|id| self.follow(id));
+        let followed = mismatch && found.is_some_and(|id| self.follow(id, handover));
         let refused = mismatch && !followed;
         let identity = found.filter(|_| !refused).map_or(Identity::Unverified, |id| self.resolve(id));
         let (path, awaiting) = match identity {
@@ -300,6 +301,11 @@ impl Pane {
 
     pub(crate) fn verified_transcript(&self) -> Option<&Path> {
         self.verified_path.as_deref()
+    }
+
+    /// Length before launching a known resume, not after its process has already written.
+    pub(crate) fn launch_transcript_offset(&self) -> u64 {
+        self.transcript_source.find_file().and_then(|file| std::fs::metadata(file).ok()).map_or(0, |meta| meta.len())
     }
 }
 

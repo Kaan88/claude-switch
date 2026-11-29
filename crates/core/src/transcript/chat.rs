@@ -35,6 +35,8 @@ pub struct ChatInfo {
     pub delivery: Option<u64>,
     pub(super) boundaries: BTreeMap<u64, TurnBoundary>,
     boundaries_evicted_through: Option<u64>,
+    /// The transcript's local `/clear` command, which Claude Code can write into the new session.
+    pub local_clear: Option<u64>,
     pub pending: Option<u64>,
     pub model: Option<String>,
     pub context: Option<u64>,

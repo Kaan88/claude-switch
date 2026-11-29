@@ -157,6 +157,12 @@ impl AppState {
                             .or_else(|| {
                                 let Target::Tab(id) = key else { return None };
                                 let tab = self.tabs.get(id)?;
+                                if let Some(waiting) = tab.handover_waiting() {
+                                    return Some(waiting.to_owned());
+                                }
+                                if let Some((status, why)) = tab.auto.background_status(tab.resume_id.as_deref()) {
+                                    return Some(format!("{status} · {why}"));
+                                }
                                 let limit = self.config.chat.goal_nudges;
                                 let goal = tab.goal.as_ref().map(|goal| crate::view::chat::goal::tab_tip(goal, limit));
                                 let status = tab.cli_rename_status.map(|status| {

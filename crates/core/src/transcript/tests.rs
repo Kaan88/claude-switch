@@ -1283,3 +1283,23 @@ fn after_fork_the_tabs_transcript_goes_on_and_the_copy_shows_only_the_copied_tur
     assert_eq!(shown(&reader), ["> Reply with just the word: alpha", "alpha"]);
     assert_eq!(reader.chat().continued_in, None);
 }
+#[test]
+fn an_enlarged_initial_read_returns_to_the_normal_tail_after_replacement() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let write = |what: &str| {
+        std::fs::write(
+            &path,
+            record(json!({"type":"user","message":{"content":what}}))
+                + &record(json!({"type":"api-request-blob","content":"x".repeat(512)}))
+                + &record(json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"done"}})),
+        )
+        .unwrap();
+    };
+    write("initial message");
+    let mut reader = Reader::open_with_initial(&path, 1024, 128).unwrap();
+    assert!(reader.chat().prompt.is_some() && !reader.has_earlier());
+    write("rewritten message");
+    assert!(reader.poll().unwrap().reset);
+    assert!(reader.chat().prompt.is_none() && reader.has_earlier());
+}

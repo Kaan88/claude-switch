@@ -82,13 +82,31 @@ impl Tab {
         self.apply_identity(found)
     }
 
+    /// A handover whose `/clear` ran is held here until the tab is shown again: its mark's text.
+    pub(crate) fn handover_waiting(&self) -> Option<&'static str> {
+        self.in_place.as_ref().filter(|job| job.seen.noted).map(|_| crate::handover_in_place::HELD_TIP)
+    }
+
     /// As [`apply_live_identity`](Self::apply_live_identity), for an id the pane itself followed.
     fn apply_identity(&mut self, found: Option<&str>) -> bool {
         let Some(pane) = &mut self.pane else { return false };
         // A record still naming the session the transcript left stands for the one it went on in.
         let went_on = pane.live_session(found);
         let found = went_on.as_deref().or(found);
-        let pane_changed = pane.update_identity(found);
+        let was_pinned = pane.pinned_id().is_some();
+        let handover = self
+            .in_place
+            .as_ref()
+            .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
+        let pane_changed = pane.update_identity(found, handover);
+        if self.auto.managed
+            && !pane.chat.identity_unverified
+            && let Some(id) = pane.pinned_id()
+        {
+            let floor = || if !was_pinned || handover { 0 } else { pane.launch_transcript_offset() };
+            // A pane already pinned follows the same process on: the work it launched goes on.
+            self.auto.attach(id, floor, pane.verified_transcript(), was_pinned);
+        }
         // A session awaiting its first transcript is not yet one to route, mark or resume.
         let verified = found.filter(|_| !pane.chat.identity_unverified && !pane.chat.awaiting_transcript);
         // An absent PID record must not permit a duplicate resume of an already open tab.
@@ -476,7 +494,13 @@ pub fn draw(
             let warn = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 8.0, 7.0, 7.0, 7.0), 3.5, warn);
         }
-        if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.cli_rename_status.is_some()) {
+        if tw >= 28.0
+            && tabs.get(*id).is_some_and(|t| {
+                t.cli_rename_status.is_some()
+                    || t.handover_waiting().is_some()
+                    || t.auto.background_status(t.resume_id.as_deref()).is_some()
+            })
+        {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 19.0, 7.0, 6.0, 6.0), 3.0, ink);
         }

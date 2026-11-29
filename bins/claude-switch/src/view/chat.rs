@@ -225,9 +225,64 @@ impl Chip {
     }
 }
 
+/// An in-place handover's own `/clear`, as its step hands it to the gate (for that one call):
+/// the job it belongs to and, for an automatic one, the old session's transcript as the saved
+/// summary saw it. The gate keeps it with that write (never with the line's text) and checks it
+/// in the same tick as each write that could run the command: typing the line, and its Enter.
+/// It holds only while that same job still waits for its `/clear` (Clear or Follow) and the
+/// summary still covers the session. A guarded `/clear` is never deferred to the gate's own
+/// later tick; a failed check writes nothing more and takes a typed line back off.
+#[derive(Clone)]
+pub(crate) struct ClearGuard {
+    pub job: u64,
+    pub basis: Option<(std::path::PathBuf, crate::auto_handover::Stamp)>,
+}
+
+impl ClearGuard {
+    /// Its own job still waits for this `/clear`. `job`: the tab's in-place job now, if any.
+    pub(super) fn waits(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        use crate::handover_in_place::Stage;
+        job.is_some_and(|(token, stage)| token == self.job && matches!(stage, Stage::Clear | Stage::Follow))
+    }
+
+    /// `job`: the tab's in-place job now, if any (its token and stage).
+    pub(super) fn holds(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        self.waits(job) && self.cover() == crate::auto_handover::Cover::Yes
+    }
+
+    /// Its own job still waits, and the session's transcript ends in a record still being
+    /// written: not a change yet, so this `/clear` is neither entered nor given up now.
+    pub(super) fn unsettled(&self, job: Option<(u64, crate::handover_in_place::Stage)>) -> bool {
+        self.waits(job) && self.cover() == crate::auto_handover::Cover::Unsettled
+    }
+
+    /// What the session's transcript is to the summary this `/clear` is guarded by.
+    pub(super) fn cover(&self) -> crate::auto_handover::Cover {
+        let cover = |(file, stamp): &(std::path::PathBuf, _)| crate::auto_handover::coverage(file, *stamp);
+        self.basis.as_ref().map_or(crate::auto_handover::Cover::Yes, cover)
+    }
+}
+
+/// The handover's own `/clear` in the gate's hands, from its keys until the gate records what
+/// became of it (taken, withdrawn, left, or interrupted with nothing in flight). Chat is locked
+/// meanwhile, so whatever the gate records then is about this `/clear`.
+pub(crate) struct JobClear {
+    pub guard: ClearGuard,
+    /// When its keys went: input of the user's after this withholds its Enter.
+    pub typed: Instant,
+    /// Its Enter could not be written: the line is being taken back off the input.
+    pub enter_failed: bool,
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub enabled: bool,
+    /// The handover's own `/clear` while the gate has it (`JobClear`).
+    pub(crate) job_clear: Option<JobClear>,
+    /// Set by an in-place handover's step for its own `/clear` call only (`ClearGuard`).
+    pub(crate) clear_guard: Option<ClearGuard>,
+    /// The gate withheld or could not enter a guarded `/clear`: why, for the handover's step.
+    pub(crate) clear_withheld: Option<&'static str>,
     pub(crate) identity_unverified: bool,
     /// The live record pinned a session whose transcript Claude Code has not written yet.
     pub(crate) awaiting_transcript: bool,
@@ -405,8 +460,14 @@ impl Chat {
 
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.last_terminal_input = Some(Instant::now());
-        self.handover_read = None;
+        question::disarm_handover_read(self, "the user sent terminal input");
+        // The handover's /clear not entered yet is let go of: say that the user's typing stopped
+        // it (their own Enter may have run it), not that Claude Code refused it.
+        let terminal = self.job_clear_terminal_reason();
         self.interrupt_submission();
+        if let Some(why) = terminal {
+            self.clear_withheld = Some(why);
+        }
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).
         self.question.cli_agent = None;
@@ -418,6 +479,11 @@ impl Chat {
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.interrupt_staging_except_rename();
         self.watermark_input(info, end);
+    }
+
+    /// The user typed in the terminal or the composer sent keys after `at`.
+    pub(super) fn input_since(&self, at: Instant) -> bool {
+        self.last_terminal_input.is_some_and(|t| t > at) || self.last_input.is_some_and(|t| t > at)
     }
 
     /// A key went to the CLI that leaves the turn as it is.
@@ -704,7 +770,7 @@ impl Chat {
     /// The tab now follows another session of the same process: nothing staged carries over.
     /// `end` is the followed transcript's length then: only records after it count as new.
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
-        self.handover_read = None;
+        question::disarm_handover_read(self, "the tab followed another session");
         self.interrupt_submission();
         self.forget_queued();
         self.screen_context = screen_context::Context::default();
@@ -816,7 +882,8 @@ impl Chat {
             && !self.question.asks(model)
     }
 
-    pub(super) fn is_demo(&self) -> bool {
+    /// A demo pane: no program behind it; its writes are simulated.
+    pub(crate) fn is_demo(&self) -> bool {
         self.demo
     }
 

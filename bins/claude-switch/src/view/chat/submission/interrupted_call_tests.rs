@@ -284,7 +284,8 @@ fn a_permission_prompt_a_question_or_a_menu_still_stops_chat_after_the_call_was_
             f.app.config.chat.answer_menus = cards;
             f.show(screen);
             let (gate, reason) = f.pass(SECOND);
-            let expected = if cards { Reason::Menu } else { Reason::Tool };
+            // The Recently blocked list is held as a menu whether or not a card answers it.
+            let expected = if cards || screen == BLOCKED_ONE { Reason::Menu } else { Reason::Tool };
             assert_eq!((gate, reason), (Gate::Check, Some(expected)), "{name}, cards {cards}");
             f.send("hello");
             f.pass(SECOND);

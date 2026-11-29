@@ -115,6 +115,70 @@
   The goal never interrupts a question, permission card, draft or handover, follows the session
   through Switch's handover, and comes back paused after a restart. Claude Code's own `/goal`
   and hooks are not used.
+- Handovers retry unreadable parts and merges once, allow honest `unknown` fields along the way,
+  and stop before saving or continuing if the final summary is empty. A summary with only one
+  usable field says so.
+- Long in-place handovers can give the one-time Yes on Claude Code's two-choice Read prompt for
+  the exact saved Windows path, even when Claude Code records `/clear` before the first message.
+- Automatic handover waits for background agents, shells and MCP tasks. The tab says why it is
+  waiting, and Switch offers a manual handover after two minutes without dropping the automatic
+  one when the work eventually finishes. It tracks resumed agents, automatic shell moves and
+  confirmed task stops, and checks only new records since the current terminal attachment.
+- Retrying an automatic in-place handover because the session changed before `/clear` no longer
+  leaves unused saved revisions. Such retries stop after two for a session, then Switch asks; a
+  tab whose identity is being rechecked waits instead of retrying.
+- An automatic handover that cannot go on keeps its summary as a saved handover (and names it)
+  while the session is unchanged, and a refused `/clear` after saving waits for the gate's retry
+  instead of failing, but stops if the session changes meanwhile; the gate rechecks that in the
+  same tick as typing `/clear` and as its Enter, and never runs it from its own deferred wait. A
+  handover's `/clear` still in flight when the handover stops, or when the user has typed or left
+  something in the box, is taken back, never entered; one not taken after its Enter stops the
+  handover at once, and the handover goes only into the session `/clear` started. A `/clear` the
+  user types is never held by it. A handover's `/clear` whose Enter could not be written is
+  taken back off the input (or the user is told it is still there, or that it may have run), and
+  typing in the terminal while it waits stops the handover with that reason. Bookkeeping Claude
+  Code writes while idle no longer counts as a change, but a transcript seen shorter or written
+  again at the same size stays a change for as long as its summary is in use, and a summary whose in-place start fails is kept. A tab whose session is being
+  rechecked waits before `/clear`, and a summary that finishes then is held for it.
+- An in-place handover no longer runs out of time while Switch cannot act. A minimized window
+  or an open dialog used to let its deadlines pass, so it stopped on return (an automatic one then
+  only asked from there on), and after `/clear` that left the session cleared without the
+  handover. Now that time does not count, nor does time the tab spends behind another once
+  `/clear` has run; the automatic Yes for the handover's Read waits the same way.
+- A notice left in the message box (from an earlier handover, say) no longer holds the next
+  handover's `/clear` or its first message until the deadline. A session check that cannot be
+  read once is tried again a second later instead of ending the handover 90 seconds on.
+- A handover counts as sent only when Switch has entered that very message. Cancelling the queued
+  handover and emptying the box no longer marks the old session handed over (or deletes it).
+- A handover with Windows line breaks is sent after `/clear` instead of being refused there, and
+  stray control characters in quoted prompts or commands no longer fail a finished summary.
+- A summary whose fields only say there is nothing ("None", "Nothing yet.", "No open items.",
+  "(none)", a dash) counts as empty and is not handed over; a field the model answers as a list
+  is kept.
+- A handover waiting after `/clear` for its tab to be shown says so (a bar, a mark on the tab, a
+  tray notice). Handovers in several tabs go one at a time, so a second one no longer takes the
+  front from the first. Closing a tab or the window says what becomes of a handover still
+  continuing there.
+- Text Switch typed is no longer given up on after five seconds while the window is minimized or
+  a dialog is open.
+- A transcript record still being written no longer stops a handover or drops its summary; it is
+  read again a moment later.
+- If the handover's Enter could not be written, Press Enter finishes that handover; it is never
+  pasted and sent a second time. A cancelled handover send stops at once and says so.
+- The `/rename` after an in-place handover waits for the handover's own first message, not for
+  the `/clear` record at the head of the new session, so it is no longer left on the input.
+- The automatic Yes also works when the saved file's path is very long, and a transcript record
+  caught half written is read again before a summary is dropped for it.
+- A handover summary followed by a quoted partial object (such as a config's
+  `{"instructions": …}`) keeps the fuller answer.
+- Automatic handover also waits for workflows and other asynchronously launched tasks, and for
+  work launched before a `/clear` (or `/resume`) in the same tab that still reports into the new
+  session, even after several `/clear`s or a deleted earlier transcript; earlier transcripts are
+  read once in any handover mode and their files closed. Work from one that cannot be read keeps
+  later sessions of that process unverified; one that ends in a record still being written is
+  read again until it has made no progress for 20 seconds, rather than counted as unreadable. A report naming no call
+  no longer closes a revived agent, and an agent launch without structured data is tracked only
+  by Claude Code's exact launch text.
 
 ## 0.1.8 (2026-11-29)
 

@@ -245,9 +245,10 @@ impl AppState {
         if self.cli_rename_tick(now, window_allows_writes) {
             cx.request_redraw_all();
         }
-        if window_allows_writes && self.in_place_tick(now) {
+        if self.in_place_tick_in(now, window_allows_writes) {
             cx.request_redraw_all();
         }
+        self.alert_waiting_handovers(cx);
         if self.cli_rename_waiting() || self.in_place_waiting() {
             cx.wake_at(now + SUBMISSION_POLL);
         }
@@ -573,7 +574,7 @@ impl AppState {
     /// Cancel automatic approval even when a key stays in Switch instead of going to Claude.
     pub(crate) fn disarm_shown_handover_read(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
-            super::question::disarm_handover_read(&mut pane.chat);
+            super::question::disarm_handover_read(&mut pane.chat, "the user pressed a terminal key or Escape");
         }
     }
 
