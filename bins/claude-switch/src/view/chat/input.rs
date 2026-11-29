@@ -306,7 +306,14 @@ impl AppState {
             let collected = if (!shown || !shown_reader) && (work || notice || goal) {
                 if pane.next.is_none_or(|at| at <= now) {
                     pane.model.poll();
-                    pane.next = Some(now + if work { SUBMISSION_POLL } else { RENAME_NOTICE_POLL });
+                    let pace = if work {
+                        SUBMISSION_POLL
+                    } else if goal {
+                        super::goal::POLL
+                    } else {
+                        RENAME_NOTICE_POLL
+                    };
+                    pane.next = Some(now + pace);
                 }
                 pane.model.collect()
             } else {

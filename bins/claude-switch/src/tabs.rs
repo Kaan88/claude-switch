@@ -46,6 +46,9 @@ pub struct Tab {
     pub in_place: Option<crate::handover_in_place::InPlace>,
     /// The goal Switch keeps for the session this tab runs (`view::chat::goal`).
     pub goal: Option<claude_switch_core::goal::Goal>,
+    /// A reminder for the goal is on the CLI's input, waiting to be seen there before Enter:
+    /// where the transcript ended when it was typed.
+    pub(crate) goal_sending: Option<u64>,
     pub color: [u8; 3],
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
@@ -221,6 +224,7 @@ impl Tabs {
             auto: Default::default(),
             in_place: None,
             goal: None,
+            goal_sending: None,
             color,
             resume_id: session.clone(),
             session,

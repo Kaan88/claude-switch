@@ -48,8 +48,31 @@ fn goal(f: &mut Live) -> Goal {
     f.tab().goal.clone().expect("a goal")
 }
 
-fn reminder() -> Vec<Vec<u8>> {
-    vec![format!("\x1b[200~{}\x1b[201~", goal::nudge(GOAL)).into_bytes(), b"\r".to_vec()]
+/// The CLI's input at rest holding `text`, drawn now.
+fn input_holds(f: &mut Live, text: &str) {
+    let now = f.now;
+    let tab = f.tab();
+    tab.term = crate::term::Term::empty((100, 40));
+    tab.term.feed(format!("\x1b[?2004h\u{276f} {text}").as_bytes());
+    f.chat().output(now, true, false);
+}
+
+fn paste() -> Vec<Vec<u8>> {
+    vec![format!("\x1b[200~{}\x1b[201~", goal::nudge(GOAL)).into_bytes()]
+}
+
+/// The reminder goes now: pasted, and entered only once the input line shows it.
+fn reminded(f: &mut Live) {
+    assert!(tick(f, SECOND), "the reminder is typed");
+    assert_eq!(f.writes(), paste());
+    assert!(f.chat().locked(), "the box is locked while it is on its way");
+    assert!(!tick(f, SECOND / 10) && f.writes().is_empty(), "no Enter before the input line shows it");
+    input_holds(f, &goal::nudge(GOAL));
+    assert!(tick(f, SECOND / 10));
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(f.chat().editor.text.is_empty() && !f.chat().locked(), "the box is the user's again");
+    // Claude Code takes it: the input empties and the turn shows.
+    f.show(WORKING_TOOL);
 }
 
 fn record(f: &mut Live, offset: u64, kind: ItemKind) {
@@ -85,16 +108,14 @@ fn a_goal_reminds_through_the_composer_after_each_ended_turn_and_counts() {
     let mut f = live();
     set(&mut f);
     assert_eq!((goal(&mut f).session.as_str(), goal(&mut f).active()), (OLD, true));
-    assert!(tick(&mut f, SECOND), "the prompt is idle: the first reminder goes at once");
-    assert_eq!(f.writes(), reminder());
+    reminded(&mut f);
     assert_eq!(goal(&mut f).nudges, 1);
     assert!(f.chat().editor.text.is_empty() && f.chat().error.is_none(), "the box is the user's again");
     // The old turn end is still the newest record: not a second reminder.
     assert!(!tick(&mut f, SECOND * 10));
     assert!(f.writes().is_empty());
     turn(&mut f, 100, "One test fixed, three to go.");
-    assert!(tick(&mut f, SECOND));
-    assert_eq!(f.writes(), reminder());
+    reminded(&mut f);
     let limit = f.app.config.chat.goal_nudges;
     let shown = line(&goal(&mut f), limit);
     assert_eq!((shown.label.as_str(), shown.toggle, shown.tone), ("Goal · 2 of 5", Some("Pause"), Tone::Running));
@@ -107,8 +128,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     let mut f = live();
     set(&mut f);
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "kept with the session");
-    assert!(tick(&mut f, SECOND));
-    f.writes();
+    reminded(&mut f);
     turn(&mut f, 100, "All 41 tests pass.\n\n**GOAL MET**");
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
@@ -120,8 +140,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
 
     let mut f = live();
     set(&mut f);
-    assert!(tick(&mut f, SECOND));
-    f.writes();
+    reminded(&mut f);
     turn(&mut f, 100, "I will say GOAL MET when it is done.\n\nGOAL BLOCKED: the fixture server needs a password.");
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
@@ -138,11 +157,9 @@ fn the_limit_of_reminders_in_a_row_pauses_it_and_resume_starts_the_count_again()
     let mut f = live();
     f.app.config.chat.goal_nudges = 2;
     set(&mut f);
-    assert!(tick(&mut f, SECOND));
-    assert_eq!(f.writes(), reminder());
+    reminded(&mut f);
     turn(&mut f, 100, "Step one.");
-    assert!(tick(&mut f, SECOND));
-    assert_eq!(f.writes(), reminder(), "the second");
+    reminded(&mut f);
     turn(&mut f, 200, "Step two.");
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty(), "no third");
@@ -150,16 +167,15 @@ fn the_limit_of_reminders_in_a_row_pauses_it_and_resume_starts_the_count_again()
     assert_eq!(line(&goal(&mut f), 2).label, "Goal paused · 2 of 2");
     let id = f.tab().id;
     f.app.toggle_goal(id);
-    assert!(tick(&mut f, SECOND));
-    assert_eq!((f.writes(), goal(&mut f).nudges), (reminder(), 1));
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
 }
 
 #[test]
 fn a_message_or_a_stop_of_the_users_own_pauses_it_until_resume() {
     let mut f = live();
     set(&mut f);
-    assert!(tick(&mut f, SECOND));
-    f.writes();
+    reminded(&mut f);
     turn(&mut f, 100, "Step one.");
     // Typed in the terminal or in Chat: it is in the transcript as a prompt that is no reminder.
     prompt(&mut f, 300, "Leave the cache alone, look at the loader first.");
@@ -172,8 +188,8 @@ fn a_message_or_a_stop_of_the_users_own_pauses_it_until_resume() {
     // One click, and the message that paused it does not pause it again.
     let id = f.tab().id;
     f.app.toggle_goal(id);
-    assert!(tick(&mut f, SECOND));
-    assert_eq!((f.writes(), goal(&mut f).nudges), (reminder(), 1));
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
     // Stop on a running turn.
     prompt(&mut f, 400, &goal::nudge(GOAL));
     f.chat().fresh = true;
@@ -229,8 +245,8 @@ fn nothing_goes_while_a_card_a_draft_a_queued_send_or_terminal_typing_holds_the_
     f.app.goal_tick(now, false);
     assert_eq!((goal(&mut f).hold, f.writes().len()), (Some(WAIT_WINDOW), 0));
     // Free again: it goes, once.
-    assert!(tick(&mut f, SECOND));
-    assert_eq!((f.writes(), goal(&mut f).hold, goal(&mut f).nudges), (reminder(), None, 1));
+    reminded(&mut f);
+    assert_eq!((goal(&mut f).hold, goal(&mut f).nudges), (None, 1));
 }
 
 #[test]
@@ -255,8 +271,7 @@ fn only_the_main_session_in_the_chat_view_gets_it_also_in_a_hidden_tab() {
     let later = f.now + SECOND * 60;
     f.tab().pane.as_mut().unwrap().next = Some(later);
     idle(&mut f);
-    assert!(tick(&mut f, SECOND));
-    assert_eq!(f.writes(), reminder());
+    reminded(&mut f);
 }
 
 #[test]
@@ -287,8 +302,7 @@ fn after_a_restart_the_goal_is_back_paused_and_one_click_resumes_it() {
     assert!(!f.tab().goal_watches(), "and the hidden tab is not polled for it");
     let id = f.tab().id;
     f.app.toggle_goal(id);
-    assert!(tick(&mut f, SECOND));
-    assert_eq!(f.writes(), reminder());
+    reminded(&mut f);
     // Cleared, it is gone for good.
     f.app.clear_goal(id);
     assert!(f.tab().goal.is_none() && f.app.marks.goal(OLD).is_none());
@@ -300,8 +314,7 @@ fn a_handover_in_place_freezes_the_goal_and_sets_it_again_on_the_new_session() {
     use crate::handover_in_place::{InPlace, Stage};
     let mut f = live();
     set(&mut f);
-    assert!(tick(&mut f, SECOND));
-    f.writes();
+    reminded(&mut f);
     turn(&mut f, 100, "Step one.");
     let (now, id) = (f.now, f.tab().id);
     f.tab().in_place = Some(InPlace {
@@ -340,8 +353,8 @@ fn a_handover_in_place_freezes_the_goal_and_sets_it_again_on_the_new_session() {
     f.app.goal_tick(now, true);
     assert_eq!((goal(&mut f).hold, f.writes().len()), (Some(WAIT_RENAME), 0));
     f.tab().cli_rename = None;
-    assert!(tick(&mut f, SECOND));
-    assert_eq!((f.writes(), goal(&mut f).nudges), (reminder(), 1));
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
 }
 
 #[test]
@@ -377,8 +390,7 @@ fn the_automatic_handover_goes_first_once_the_context_has_reached_its_point() {
     assert!(!tick(&mut f, SECOND * 120) && f.writes().is_empty(), "the ended turn is left for the handover");
     // Under the point, or in a tab Claude Code compacts itself, the reminder goes.
     f.tab().pane.as_mut().unwrap().model.chat.context = Some(120_000);
-    assert!(tick(&mut f, SECOND));
-    assert_eq!(f.writes(), reminder());
+    reminded(&mut f);
 }
 
 #[test]
@@ -413,4 +425,138 @@ fn the_menus_offer_set_then_edit_pause_or_resume_and_clear_and_a_blank_goal_clea
     assert_eq!(labels(&f), [("Set goal…".to_owned(), false)]);
     f.app.set_goal(now, id, GOAL);
     assert!(f.tab().goal.is_none());
+}
+
+/// Reminds once, lets that turn end with `text`, and looks at the goal again.
+fn ends_with(f: &mut Live, text: &str) {
+    reminded(f);
+    turn(f, 100, text);
+    assert!(tick(f, SECOND));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn resume_and_a_new_goal_are_not_undone_by_what_the_turn_before_said() {
+    let blocked = || Status::Paused(Paused::Blocked("no key".into()));
+    // Resume after BLOCKED: the same ended turn is still the newest, and says nothing new.
+    let mut f = live();
+    set(&mut f);
+    ends_with(&mut f, "GOAL BLOCKED: no key");
+    assert_eq!(goal(&mut f).status, blocked());
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    reminded(&mut f);
+    assert_eq!((goal(&mut f).active(), goal(&mut f).nudges), (true, 1));
+    // "Take goal up again" after MET: running again, and kept on disk again.
+    let mut f = live();
+    set(&mut f);
+    ends_with(&mut f, "GOAL MET");
+    assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
+    f.app.toggle_goal(id);
+    reminded(&mut f);
+    assert_eq!((goal(&mut f).active(), f.app.marks.goal(OLD)), (true, Some(GOAL)));
+    // A new goal set after a turn that said GOAL MET is not met at once.
+    let mut f = live();
+    set(&mut f);
+    ends_with(&mut f, "GOAL MET");
+    let now = f.now;
+    f.app.set_goal(now, id, "Now port the parser");
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(f.writes().len(), 1, "its own reminder is typed");
+    assert_eq!((goal(&mut f).active(), f.app.marks.goal(OLD)), (true, Some("Now port the parser")));
+    // A goal read back after a restart whose last turn said BLOCKED: Resume resumes.
+    let mut f = live();
+    answer(&mut f, 20, "GOAL BLOCKED: no key");
+    assert!(f.app.marks.set_goal(OLD, GOAL));
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Restored));
+    f.app.toggle_goal(id);
+    reminded(&mut f);
+    assert!(goal(&mut f).active());
+}
+
+#[test]
+fn only_the_turns_last_text_speaks_and_an_older_wordings_reminder_is_not_the_users_message() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    // Blocked in the middle of the turn, then it went on and ended with something else.
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    record(&mut f, 120, ItemKind::Assistant { markdown: "GOAL BLOCKED on the fixture, let me look.".into() });
+    answer(&mut f, 150, "Found the fixture. Two tests left.");
+    // A reminder for an earlier wording of the goal, recorded late.
+    record(
+        &mut f,
+        160,
+        ItemKind::Prompt {
+            text: goal::nudge("Make the tests pass"),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: true,
+        },
+    );
+    idle(&mut f);
+    reminded(&mut f);
+    assert_eq!((goal(&mut f).active(), goal(&mut f).nudges), (true, 2));
+}
+
+#[test]
+fn a_running_agent_holds_the_reminder_and_pauses_the_goal_when_the_wait_is_over() {
+    use crate::view::agent_status::Listed;
+    use claude_switch_core::transcript::Subagent;
+    let mut f = live();
+    set(&mut f);
+    // The terminal's agent list, as the tick before read it, shows one running.
+    let look = |f: &mut Live, after: Duration| {
+        f.now += after;
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        model.agents = vec![Subagent { id: "agent-1".into(), ..Subagent::default() }];
+        model.listed.insert("agent-1".into(), Listed::Running);
+        let now = f.now;
+        f.app.goal_tick(now, true)
+    };
+    assert!(look(&mut f, SECOND));
+    assert_eq!((goal(&mut f).hold, f.writes().len()), (Some("waiting for background work to report"), 0));
+    assert!(look(&mut f, goal::BACKGROUND_WAIT));
+    assert!(f.writes().is_empty(), "nothing is typed while an agent may ask for permission");
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Agents));
+}
+
+#[test]
+fn a_reminder_claude_code_never_took_pauses_the_goal_with_a_word() {
+    let mut f = live();
+    set(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(f.writes(), paste());
+    input_holds(&mut f, &goal::nudge(GOAL));
+    assert!(tick(&mut f, SECOND / 10));
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    // The Enter was swallowed: the line stays on the input, no turn shows, nothing is recorded.
+    tick(&mut f, SECOND * 30);
+    assert!(goal(&mut f).active());
+    // Chat first tries to take its line back off the input (as after any send that stayed
+    // there); the wait counts from when the input rests with nothing of Chat's on its way.
+    for _ in 0..4 {
+        tick(&mut f, goal::RECORD_WAIT);
+    }
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
+    assert!(!f.writes().iter().any(|w| w.starts_with(b"\x1b[200~")), "never typed a second time");
+}
+
+#[test]
+fn with_read_only_marks_a_cleared_or_carried_goal_does_not_come_back_and_a_newer_goal_is_not_wiped() {
+    let mut f = live();
+    let id = f.tab().id;
+    f.app.marks_read_only = true;
+    set(&mut f);
+    f.app.clear_goal(id);
+    assert!(!tick(&mut f, SECOND) && f.tab().goal.is_none(), "not read back as a paused goal");
+    set(&mut f);
+    f.app.carry_goal(OLD, NEW, id);
+    assert_eq!(goal(&mut f).session, NEW);
+    assert_eq!((f.app.marks.goal(OLD), f.app.marks.goal(NEW)), (None, Some(GOAL)));
+    // A handover of a session without a goal leaves the goal the tab has for its new session.
+    let other = "cccccccc-0000-4000-8000-000000000003";
+    f.app.carry_goal(other, NEW, id);
+    assert_eq!((goal(&mut f).session.as_str(), goal(&mut f).text.as_str()), (NEW, GOAL));
 }

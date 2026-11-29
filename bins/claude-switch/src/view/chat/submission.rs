@@ -1640,10 +1640,12 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     // Into a running turn, a permission prompt or a menu may be drawn between the paste and Enter
     // (its default is Yes): Enter goes only once the input line shows the text. So it does for
-    // several lines (or the CLI's paste marker). The demo has no CLI to show it.
+    // several lines (or the CLI's paste marker), and for a message Chat sends by itself, which
+    // nobody watches go (`echo_first`). The demo has no CLI to show it.
     let into_turn = into_turn && !chat.demo;
     let shell = chat.shell_mode && !chat.demo && matches!(completion, Completion::Message(_));
-    let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn);
+    let echo_first = std::mem::take(&mut chat.echo_first);
+    let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn || echo_first);
     if expected.contains('\n') || needs_echo || shell {
         let Completion::Message(text) = completion else { unreachable!("commands are one line") };
         chat.error = None;

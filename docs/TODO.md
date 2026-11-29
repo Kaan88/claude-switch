@@ -107,7 +107,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   Resume; leave a question card and a permission card open over an ended turn; open a subagent's
   conversation; a background agent and a background shell still running when the turn ends (the
   ten-minute hold, and that Claude Code's own turn on their report is followed by one reminder,
-  not two); a hidden tab; the terminal layout. Then the handovers: in place (the goal's section
+  not two; a subagent still listed running after the ten minutes pauses the goal); a hidden tab;
+  the terminal layout. The reminder is entered only once the input line shows it: check that
+  Claude Code 2.1.332 shows the pasted line as typed text (not a paste marker) within five
+  seconds, also when it wraps; and that a swallowed Enter ends in "the last reminder started no
+  turn that ended" after Chat's own take-back, with the reminder back in the message box. Then the handovers: in place (the goal's section
   in the review text, the tab frozen, `/rename` first, then reminder 1 in the new session), a new
   tab, the automatic one with the context past its point ("the context is full" on the chip, then
   the handover, then the goal going on), and `/switch-compact`. Restart Switch with the tab

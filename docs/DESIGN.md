@@ -1068,29 +1068,54 @@ then sends to that agent and the model holds its records: nothing is read or sen
 subagents the terminal's list shows running or background shells still running, for at most ten
 minutes after the turn ended (Claude Code starts a turn itself when they report, and a server
 left running must not hold the goal for good); and anything else that keeps the input from
-reading idle. A reminder is all or nothing: if the gate would only hold it, it is taken back
-and tried again later, so the box never shows a locked message of Switch's. Only a reminder that
-was typed and could not be entered (the Enter write failed) is left to the composer's own
-"Press Enter" recovery, and pauses the goal.
+reading idle. After the ten minutes a background shell no longer holds the reminder, but a
+subagent still listed as running pauses the goal instead ("a subagent is still running: resume
+when it has reported"): such an agent may draw a permission prompt at any moment, and nothing
+is typed under it.
+
+**How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
+turn: the line is pasted, and Enter goes only once the CLI's input line shows exactly that line
+(five seconds at most), so a permission prompt or menu drawn between the paste and Enter never
+gets the Enter. Meanwhile the box shows the reminder locked, as for any staged send. If the
+gate would only hold it (nothing was typed), it is taken back and tried again later, so the box
+never keeps a waiting message of Switch's. A reminder that was typed and not entered (the line
+never showed, the Enter write failed, keys in the terminal) is left to the composer's own
+notice and recovery, and pauses the goal ("the reminder could not be sent"). A reminder that
+was entered but has no turn end on record while the input then rests for a minute with nothing
+of Chat's on its way (Claude Code swallowed the Enter, or the turn was cut off with Esc) pauses
+it too ("the last reminder started no turn that ended") rather than leave it waiting unseen.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
 
-- **GOAL MET** or **GOAL BLOCKED** in what Claude wrote in the turn that ended (every answer
-  after the turn's prompt; the last phrase wins, so "blocked, …, found it, met" is met). The
-  phrase counts only in capitals at the start of a line, Markdown marks aside (`**GOAL MET**`,
-  `## GOAL MET`, `- GOAL MET.`, `1. GOAL MET`, an emoji before it): never inside a sentence, a
-  quotation mark, a block quote or a code block, so repeating the instruction back ends nothing.
-  GOAL MET must stand alone or be followed by punctuation ("GOAL MET is not reached yet" is
-  not it); GOAL BLOCKED may go straight on with its reason, which the chip's line shows (the
-  rest of the line, else the next line, at most 200 characters). It is read before the limit and
-  even before the first reminder (a handover tells the new chat the phrases). Nothing overrules
-  BLOCKED: only the user's Resume starts the reminders again. A wrong match costs one click.
+- **GOAL MET** or **GOAL BLOCKED** in the last text Claude wrote in the turn that ended (not
+  what it wrote before more work: "GOAL BLOCKED on the fixture, let me look…" in the middle of
+  a turn that went on says nothing; within that text the last phrase wins). Only text written
+  since the goal was set or resumed counts, so Resume, "Take goal up again" or a new goal is not
+  undone by the turn before. The phrase counts only in capitals at the start of a line, Markdown
+  marks aside (`**GOAL MET**`, `## GOAL MET`, `- GOAL MET.`, `1. GOAL MET`, an emoji before
+  it): never inside a sentence, a quotation mark, a block quote or a code block (four spaces
+  make one only outside a list), so repeating the instruction back ends nothing. After the
+  phrase may come nothing; closing marks and then any text (`**GOAL MET** All tests pass.`)
+  unless it starts a sentence about the phrase (if, when, once, and, or, is, not, unless, or a
+  question mark); for GOAL MET anything that is no letter, digit or question mark (`GOAL MET
+  ✔`, `GOAL MET — done`); for GOAL BLOCKED only `:`, a dash, a full stop, a comma, `!`, or a
+  reason that starts with "because", "by" or "on". So "GOAL MET is not reached yet", "- GOAL
+  BLOCKED if I need you", "GOAL BLOCKED and say why" and "GOAL BLOCKED?" are not it. The reason
+  shows on the chip's line (the rest of the line, else the next line, at most 200 characters).
+  The phrases are read before the limit and even before the first reminder after a handover
+  (which tells the new chat the phrases). Nothing overrules BLOCKED: only the user's Resume
+  starts the reminders again. A wrong match costs one click.
 - **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
   `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
+- **The limit in all**: a handover starts the count in a row again, so a goal that is never met
+  would otherwise be handed on for ever. After three times the limit in all (15 by default)
+  since the goal was set or last resumed, handovers included, it pauses ("Goal paused · 15 in
+  all"). Resume starts both counts again.
 - **The user takes over**: a prompt of the user's own on record after the goal was set (typed in
   Chat or in the terminal, also one handed into a running turn), Send in Chat with a draft, or
   Stop. A slash command is no message (the `/rename` Switch sends after a handover, a chip's
-  `/model`). Typing alone only holds the reminder, as above; sending pauses.
+  `/model`), nor is a reminder of Switch's for an earlier wording of the goal. Typing alone only
+  holds the reminder, as above; sending pauses.
 - **Resume** (one click on the chip's row, or the menus) starts again from where the transcript
   ends now, with the counter at nought; it also takes a met goal up again. **Pause** is the same
   pause by hand.
@@ -1109,7 +1134,9 @@ counter and what it waits for are the window's and are not saved. So a session t
 again (Switch restarted with its tabs restored, the session resumed later, a tab that went back
 to it) has its goal back **paused**, until Resume: a window never sends into a session it was
 not told to in this run, least of all into several restored tabs at once. A met goal is
-forgotten on disk (the tab still shows "Goal met" until it is cleared); Clear forgets it.
+forgotten on disk (the tab still shows "Goal met" until it is cleared); Clear forgets it. While
+`marks.json` is read-only in a window nothing is saved, but the window's own copy changes all
+the same, so a goal cleared or carried there does not come back paused in that run.
 
 **Through a handover.** The goal follows its session only through Switch's own handover. The
 handover's Markdown gets a section `## Goal kept by Claude Switch` (after the summary, whose
@@ -1119,7 +1146,8 @@ reminders themselves are left out of the handover's "User prompts" (their work s
 turn before). When the handover continues, in place or in a new tab, the goal is set again on
 the new session with the counter at nought and removed from the old one (tab and `marks.json`):
 running stays running, paused stays paused, a met goal is not carried; with no tab that had it
-(a handover from the list or the command line) it arrives paused. While a handover in place has
+(a handover from the list or the command line) it arrives paused; a goal set in the tab for
+its new session while the handover ran is left alone. While a handover in place has
 the tab the goal is frozen, and the tab moving to the new session does not count as another
 session underneath. The new session's first prompt is the handover, not the user taking over:
 the user's messages count from its first ended turn, after which the `/rename` goes, then the
@@ -1133,8 +1161,8 @@ threshold itself, from the context size Chat already reads, before every reminde
 it, no reminder goes ("the context is full: make a handover to continue") whatever the handover
 setting says now and whether or not it already asked for this session, since such a tab has
 nothing else to keep its context in bounds. The handover then finds the turn ended, and the goal
-goes on in the new session. A counter that starts again with each handover means an automatic
-handover does not end a goal; the limit bounds the reminders per session.
+goes on in the new session. The counter in a row starts again with each handover, so an
+automatic handover does not end a goal; the limit in all (above) bounds it across handovers.
 
 **What shows.** Chat: in the row over the toolbar (the running shells' row), a chip "Goal · 2 of
 5" (reminders sent of the limit; "Goal paused", "Goal paused · 5 of 5", "Goal blocked", "Goal
@@ -1142,7 +1170,7 @@ met"), **Pause** or **Resume** beside it, then what it waits for or why it stopp
 itself, cut at the row's end. The chip opens a menu: Edit goal…, Pause or Resume, Clear goal.
 The tab has a small ring (the accent while it runs, grey otherwise) whose tooltip is the same
 line; the tab's menu has the same three entries. A tab with a running goal is read while hidden
-too, once a second.
+too: its transcript and its goal once a second (`goal::POLL`).
 
 ## Pictures into the CLI
 

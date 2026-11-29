@@ -270,6 +270,9 @@ pub struct Chat {
     staging: submission::Staging,
     /// What the row over the toolbar shows for the tab's goal (`goal`), as last laid out.
     goal_line: Option<goal::Line>,
+    /// The next message sent is one Chat sends by itself (a goal's reminder): Enter goes only
+    /// once the CLI's input line shows it. Taken by the send.
+    echo_first: bool,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,
