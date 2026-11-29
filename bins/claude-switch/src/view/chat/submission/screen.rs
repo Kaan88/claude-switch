@@ -313,33 +313,56 @@ pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> b
     rows.len() > 1 && !squash(expected).is_empty() && squash(&rows.join(" ")) == squash(expected)
 }
 
-/// A managed rename may be submitted or cleared without the user's intervention. In a wrapped
-/// echo keep spaces within and across physical rows rather than accepting a whitespace-normalized
-/// match (which could confuse, for example, `My Project` and `MyProject`).
+/// A managed rename may be submitted or cleared without the user's intervention, so its echo
+/// must read back exactly: never a whitespace-normalized match (which could confuse, for
+/// example, `My Project` and `MyProject`).
+///
+/// A line too long for one row is wrapped by Claude Code itself, not by the terminal (2.1.332,
+/// `PLAIN_LONG`): it breaks at a space and drops it, starts each later row with a two-space
+/// indent, and the terminal's wrap marks say nothing reliable (the first row has none). Read
+/// that layout only: the mark and one space on the first row, exactly the indent on the others,
+/// and exactly one space where each row breaks. A line with a run of spaces, or a space at
+/// either end, is ambiguous there and never matches across rows ([`rename_rows_readable`]).
 pub(super) fn rename_echo(screen: &Screen, expected: &str) -> bool {
     if prompt(screen).as_deref() == Some(expected) {
         return true;
     }
+    if !rename_rows_readable(expected) {
+        return false;
+    }
     let Some(rows) = input_rows(screen).filter(|rows| rows.len() > 1) else { return false };
     let end = screen.cursor().row;
     let start = end + 1 - rows.len();
-    let mut shown = String::new();
+    // The input ends at the cursor: the box's closing rule is right under it.
+    if !screen.line(end + 1).is_some_and(|line| rule(line.cells())) {
+        return false;
+    }
+    let mut parts = Vec::with_capacity(rows.len());
     for row in start..=end {
         let Some(line) = screen.line(row) else { return false };
-        if row < end && !line.wrapped() {
-            return false;
-        }
         let text: String = line.cells().iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
-        let text = if row == start {
-            let Some(input) = text.trim_start().strip_prefix(prompt_mark) else { return false };
-            let Some(input) = input.strip_prefix([' ', '\u{a0}']) else { return false };
-            input
+        let text = text.trim_end();
+        let part = if row == start {
+            text.strip_prefix(prompt_mark).and_then(|input| input.strip_prefix([' ', '\u{a0}']))
         } else {
-            &text
+            text.strip_prefix("  ")
         };
-        shown.push_str(if row == end { text.trim_end() } else { text });
+        // The row's text proper: no further indent, nothing empty between two breaks.
+        match part {
+            Some(part) if !part.is_empty() && !part.starts_with(char::is_whitespace) => parts.push(part.to_owned()),
+            _ => return false,
+        }
     }
-    shown == expected
+    parts.join(" ") == expected
+}
+
+/// `line` reads back unambiguously from Claude Code's own wrapping: single plain spaces between
+/// words, none at either end, and no other whitespace (where the CLI may break or not).
+pub(in crate::view::chat) fn rename_rows_readable(line: &str) -> bool {
+    !line.starts_with(' ')
+        && !line.ends_with(' ')
+        && !line.contains("  ")
+        && !line.chars().any(|c| c != ' ' && c.is_whitespace())
 }
 
 /// The cursor is in the CLI's input, whatever it holds.
@@ -381,4 +404,35 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<String>();
     allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || squash(shown) == squash(expected)
+}
+
+/// Claude Code's input box holding `text` as it draws a line too long for one row (2.1.332,
+/// `PLAIN_LONG`): broken at a space that is dropped, later rows indented by two spaces, the
+/// cursor after the last character. Bytes for a terminal `cols` wide.
+#[cfg(test)]
+pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Vec<u8> {
+    let mut words: Vec<String> = vec![String::new()];
+    for word in text.split(' ') {
+        let row = words.last_mut().unwrap();
+        if row.is_empty() {
+            row.push_str(word);
+        } else if 2 + row.chars().count() + 1 + word.chars().count() > cols - 1 {
+            words.push(word.to_owned());
+        } else {
+            row.push(' ');
+            row.push_str(word);
+        }
+    }
+    let rows: Vec<String> =
+        words.iter().enumerate().map(|(i, row)| format!("{}{row}", if i == 0 { "❯\u{a0}" } else { "  " })).collect();
+    let rule = "─".repeat(cols);
+    let mut out = format!("\x1b[?2004h\x1b[H\x1b[2J{rule}\r\n");
+    for row in &rows {
+        out.push_str(row);
+        out.push_str("\r\n");
+    }
+    out.push_str(&rule);
+    let last = rows.last().unwrap().chars().count();
+    out.push_str(&format!("\x1b[{};{}H", rows.len() + 1, last + 1));
+    out.into_bytes()
 }

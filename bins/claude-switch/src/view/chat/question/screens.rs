@@ -864,15 +864,38 @@ fn dashed_rule(line: &str) -> bool {
     line.chars().count() >= 4 && line.chars().all(|c| matches!(c, '╌' | '┄'))
 }
 
+/// Rows besides the footer that may sit between it and a still-visible input box: a notification
+/// or the working line Claude Code draws over its input. Never more than a couple.
+const BLOCKED_GAP: usize = 2;
+
 /// Unlike other menus, Recently blocked can leave the input box and agent list visible below
-/// its footer. Look immediately above that box, never inside it or among its status rows.
+/// its footer. Look just above that box (skipping a row or two Claude Code may draw there), never
+/// inside it or among its status rows. Ordinary output right above the input can quote the
+/// footer (an answer about this dialog; `clean` drops its indent and `>`), so there the dialog
+/// itself must be above it as well ([`blocked_above`]).
 fn blocked_footer(screen: &Screen, lines: &[String]) -> Option<usize> {
-    let footer = if let Some((top, _)) = input_box(screen) {
-        (0..top).rev().find(|&row| !lines[row].is_empty())?
-    } else {
-        footer_row(screen, lines)?
+    let Some((top, _)) = input_box(screen) else {
+        let footer = footer_row(screen, lines)?;
+        return blocked_hint(&lines[footer]).then_some(footer);
     };
-    blocked_hint(&lines[footer]).then_some(footer)
+    let footer = (0..top)
+        .rev()
+        .filter(|&row| !lines[row].is_empty())
+        .take(BLOCKED_GAP + 1)
+        .find(|&row| blocked_hint(&lines[row]))?;
+    blocked_above(screen, lines, footer).then_some(footer)
+}
+
+/// The dialog over `footer`: the nearest tab row above it with Recently blocked selected, the
+/// dialog's note as its next row, and nothing between them and the footer that only the
+/// transcript or another input draws (a solid rule, an input mark).
+fn blocked_above(screen: &Screen, lines: &[String], footer: usize) -> bool {
+    let Some(tabs) = (0..footer).rev().find(|&row| lines[row].starts_with("Permissions ")) else { return false };
+    let note = (tabs + 1..footer).find(|&row| !lines[row].is_empty());
+    note.is_some_and(|row| lines[row] == BLOCKED_NOTE)
+        && selected(screen, tabs) == BLOCKED_TAB
+        && (tabs + 1..footer)
+            .all(|row| !solid_rule(&lines[row]) && !crate::view::chat::submission::screen::marks_input(screen, row))
 }
 
 /// A safety interlock independent of parsing the choices, drawing the card or enabling menus.

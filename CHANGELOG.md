@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-- In-place handovers wait for a completed turn before typing `/rename`. Switch enters a late
-  exact echo, or takes back only its own line and retries, even with background agents visible.
-- Chat reads **Recently blocked** even with the CLI input box and agent list below it. Stop and
+- In-place handovers wait for the first turn to close before typing `/rename`: a completed turn,
+  Esc, or an API error such as a usage limit, or else 30 seconds of an idle input. Switch enters a
+  late exact echo, or takes back only its own line and retries, even with background agents
+  visible. A name too long for one input row is read as Claude Code wraps it. A rename left on
+  the input is said in Chat with what to do; a long name with repeated spaces is not typed.
+- Chat reads **Recently blocked** even with the CLI input box and agent list below it (or a
+  notification between); an answer that quotes the dialog's footer no longer blocks Chat. Stop and
   Chat's Escape shortcut cannot apply approval marks; use the explicitly labelled button.
 
 ## 0.1.8 (2026-11-29)

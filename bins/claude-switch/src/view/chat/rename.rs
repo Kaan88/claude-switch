@@ -2,7 +2,7 @@
 //! A new handover process instead gets its name at launch (`compact_open`).
 use std::time::{Duration, Instant};
 
-use super::submission::{self, COMMAND_LEFT, CommandResult, Intent};
+use super::submission::{self, CommandResult, Intent};
 use crate::state::AppState;
 use crate::tabs::{CliRename, Tab};
 
@@ -12,7 +12,19 @@ const TYPING_HOLD: Duration = Duration::from_secs(3);
 const NOTICE_WATCH: Duration = Duration::from_secs(30);
 pub(super) const GAVE_UP: &str =
     "Claude Code did not take the session's new name. Type /rename and the name in the terminal to set it.";
+/// The rename's keys went but its line could not be confirmed or taken back: it may still be on
+/// Claude Code's input, where it holds every send from Chat. Said on the tab and in Chat.
+const RENAME_LEFT: &str = "Claude Code did not take the session's new name, and Switch could not \
+    take its /rename back off the input. In the terminal, press Enter on the /rename line to set the name, or \
+    clear the line.";
+/// A name Switch could not check on Claude Code's input once it wraps onto several rows.
+const UNCHECKABLE: &str = "The session's new name has repeated spaces and is too long for one input row, so \
+    Switch cannot check it there. Type /rename and the name in the terminal to set it.";
 const FIRST_TURN: &str = "Waiting for a completed turn in the new session.";
+/// How long the new session's input must stay idle and quiet after its first record when no
+/// record closed the turn (a compaction, a Claude Code that wrote no notice), before the rename
+/// stops waiting for one. A turn that runs draws its working line well within this.
+const FIRST_TURN_IDLE: Duration = Duration::from_secs(30);
 const TRANSCRIPT: &str = "Waiting for the session transcript.";
 const PAUSED: &str = "Waiting until the window is restored and dialogs are closed.";
 const CHECKING: &str = "Waiting to verify the running session.";
@@ -135,10 +147,13 @@ impl AppState {
                 Some(CommandResult::Withdrawn) if rename.tries + 1 < TRIES => {
                     (Some(CliRename { tries: rename.tries + 1, ..rename }), Some(SENDING))
                 }
-                Some(result) => {
-                    let notice = if result == CommandResult::Left { COMMAND_LEFT } else { GAVE_UP };
-                    (None, Some(notice))
+                Some(CommandResult::Left) => {
+                    // The line may sit on the input and hold Chat's sends: say so where they are
+                    // refused too, not only on the tab.
+                    (chat.error, chat.retry) = (Some(RENAME_LEFT), None);
+                    (None, Some(RENAME_LEFT))
                 }
+                Some(_) => (None, Some(GAVE_UP)),
             };
             if let Some(next) = next {
                 tab.cli_rename = Some(CliRename { sent: false, ..next });
@@ -148,6 +163,8 @@ impl AppState {
             }
             return false;
         }
+        note_first_turn_idle(tab, now);
+        let rename = tab.cli_rename.clone().unwrap();
         if let Some(reason) = wait_for(tab, &rename, now, may_write, terminal_has_keys) {
             tab.cli_rename_status = Some(reason);
             return false;
@@ -171,6 +188,11 @@ impl AppState {
             tab.finish_cli_rename(now, Some(GAVE_UP));
             return false;
         }
+        if !checkable(&line, tab.term.screen.cols()) {
+            // Never type a line Switch could neither enter nor take back.
+            tab.finish_cli_rename(now, Some(UNCHECKABLE));
+            return false;
+        }
         tab.pane.as_mut().unwrap().chat.staging.result = None;
         Self::submit_rename(tab, now, &line);
         let following = tab.pane.as_ref().unwrap().chat.managed_rename_in_flight();
@@ -191,6 +213,37 @@ impl AppState {
     }
 }
 
+/// Switch can read `line` back on Claude Code's input: on one row as typed, or across rows when
+/// it has no ambiguous spaces (`rename_echo`). One row holds the mark, a space and the line, with
+/// a column to spare; any character outside ASCII counts as two columns, as a wide one would.
+fn checkable(line: &str, cols: usize) -> bool {
+    let width: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    submission::screen::rename_rows_readable(line) || width + 4 <= cols
+}
+
+/// The handover's first turn is over: its newest record closed it (`end_turn`, Claude Code's
+/// interrupt notice, an API error such as a usage limit), or the input has been idle and quiet
+/// for `FIRST_TURN_IDLE` since the session's first record ([`note_first_turn_idle`]).
+fn first_turn_over(tab: &Tab, rename: &CliRename, now: Instant) -> bool {
+    tab.pane.as_ref().is_some_and(|pane| pane.model.chat.turn_closed())
+        || rename.idle_since.is_some_and(|since| now.saturating_duration_since(since) >= FIRST_TURN_IDLE)
+}
+
+/// Keep the fallback's start: the first moment of an unbroken idle, quiet input with no running
+/// call, after the new session's first record. Anything else starts it again.
+fn note_first_turn_idle(tab: &mut Tab, now: Instant) {
+    let Some(rename) = tab.cli_rename.as_mut().filter(|rename| rename.after_handover) else { return };
+    let idle = tab.pane.as_ref().is_some_and(|pane| {
+        let info = &pane.model.chat;
+        pane.model.loaded
+            && info.latest.is_some()
+            && info.pending.is_none()
+            && !submission::busy_title(&tab.program_title)
+            && pane.chat.screen_idle(&tab.term, now)
+    });
+    rename.idle_since = if idle { Some(rename.idle_since.unwrap_or(now)) } else { None };
+}
+
 fn wait_for(
     tab: &Tab,
     rename: &CliRename,
@@ -204,9 +257,9 @@ fn wait_for(
         return Some(TRANSCRIPT);
     }
     // Claude Code records the first prompt before its new turn has drawn the working line.
-    // An empty input then looks idle. Wait for a completion as well as the idle screen: a
-    // completed turn can be in the loaded tail even when its prompt is no longer in it.
-    if rename.after_handover && !pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn) {
+    // An empty input then looks idle. Wait for a closed turn as well as the idle screen: a
+    // closed turn can be in the loaded tail even when its prompt is no longer in it.
+    if rename.after_handover && !first_turn_over(tab, rename, now) {
         return Some(FIRST_TURN);
     }
     if !may_write {
@@ -386,7 +439,7 @@ mod tests {
         tick(&mut f, SECOND * 6);
         tick(&mut f, SECOND);
         assert!(f.writes().is_empty());
-        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
     }
 
     #[test]
@@ -426,6 +479,152 @@ mod tests {
         assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
         f.tab().pane.as_mut().unwrap().model.chat.latest = Some((200, super::super::ChatPhase::EndTurn));
         assert!(tick(&mut f, SECOND));
+    }
+
+    #[test]
+    fn a_handovers_first_turn_that_ends_in_an_api_error_or_an_interrupt_releases_the_rename() {
+        use super::super::ChatPhase::{Active, Unknown};
+        // A usage limit or an overloaded server is recorded as an API error notice with no
+        // `end_turn` (phase Unknown); Esc as Claude Code's interrupt notice (phase Active).
+        for (how, phase) in [("API error", Unknown), ("interrupt", Active)] {
+            let mut f = live();
+            let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+            (model.prompt, model.latest) = (Some(10), Some((10, Active)));
+            f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+            assert!(!tick(&mut f, SECOND), "{how}");
+            assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN), "{how}");
+            let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+            (model.latest, model.closed_at) = (Some((20, phase)), Some(20));
+            assert!(tick(&mut f, SECOND), "{how}");
+            assert_eq!(f.writes(), [b"/rename Notes".to_vec()], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_closed_first_turn_still_needs_the_idle_quiet_input() {
+        let mut f = live();
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest, model.closed_at) =
+            (Some(10), Some((20, super::super::ChatPhase::Unknown)), Some(20));
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+        input_holds(&mut f, "typed by the user");
+        assert!(!tick(&mut f, SECOND * 5));
+        assert_eq!(f.tab().cli_rename_status, Some(WAIT_INPUT));
+        assert!(f.writes().is_empty());
+    }
+
+    #[test]
+    fn a_first_turn_without_a_closing_record_releases_after_an_unbroken_idle_input() {
+        let mut f = live();
+        // A compaction is recorded as Unknown and closes nothing.
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest) = (Some(10), Some((12, super::super::ChatPhase::Unknown)));
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+        assert!(!tick(&mut f, FIRST_TURN_IDLE - SECOND * 2));
+        assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
+        // A running call breaks the idle stretch: it starts again.
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(15);
+        assert!(!tick(&mut f, SECOND));
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        assert!(!tick(&mut f, SECOND));
+        assert!(!tick(&mut f, FIRST_TURN_IDLE - SECOND * 2));
+        assert!(f.writes().is_empty(), "the idle stretch began again after the call");
+        assert!(tick(&mut f, SECOND * 2));
+        assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
+    }
+
+    #[test]
+    fn the_idle_fallback_needs_a_record_of_the_new_session() {
+        let mut f = live();
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest) = (None, None);
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
+        for _ in 0..4 {
+            assert!(!tick(&mut f, FIRST_TURN_IDLE));
+        }
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tab().cli_rename_status, Some(FIRST_TURN));
+    }
+
+    /// The CLI's input at rest holding `text` as Claude Code wraps a line too long for one row of
+    /// an 80-column terminal, drawn now.
+    fn input_wraps(f: &mut Live, text: &str) {
+        let now = f.now;
+        let tab = f.tab();
+        tab.term = Term::empty((80, 20));
+        tab.term.feed(&super::super::submission::screen::claude_wrapped_input(80, text));
+        f.chat().output(now, true, false);
+    }
+
+    const LONG: &str = "Continue the handover of the tile cache and the flaky test fixes after review";
+
+    #[test]
+    fn a_rename_too_long_for_one_row_is_entered_on_its_wrapped_echo() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
+        assert!(tick(&mut f, SECOND));
+        let typed = line(LONG);
+        assert!(typed.len() > 80);
+        assert_eq!(f.writes(), [typed.clone().into_bytes()]);
+        input_wraps(&mut f, &typed);
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        input_holds(&mut f, "");
+        tick(&mut f, SECOND);
+        assert!(f.tab().cli_rename.is_none() && f.tab().cli_rename_status.is_none());
+        assert!(f.writes().is_empty() && f.chat().error.is_none());
+    }
+
+    #[test]
+    fn a_wrapped_rename_that_is_not_taken_comes_off_and_goes_again() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
+        assert!(tick(&mut f, SECOND));
+        let typed = line(LONG);
+        f.writes();
+        input_wraps(&mut f, &typed);
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        tick(&mut f, SECOND * 4);
+        input_wraps(&mut f, &typed);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()], "its own wrapped line comes off");
+        input_holds(&mut f, "");
+        assert!(!tick(&mut f, SECOND));
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [typed.into_bytes()], "and is typed again");
+    }
+
+    #[test]
+    fn a_wrapped_line_that_is_not_the_rename_is_left_with_a_word_in_chat_and_no_key() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
+        assert!(tick(&mut f, SECOND));
+        f.writes();
+        // Claude Code shows something else of several rows (one space lost in the name).
+        input_wraps(&mut f, &line(LONG).replace("cache and", "cacheand"));
+        for _ in 0..10 {
+            tick(&mut f, SECOND);
+        }
+        assert!(f.writes().is_empty(), "no Enter and no Ctrl+U on a line that is not exactly ours");
+        assert!(f.tab().cli_rename.is_none() && !f.chat().command_in_flight());
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
+        assert_eq!(f.chat().error, Some(RENAME_LEFT), "Chat, whose sends the line holds, says what to do");
+    }
+
+    #[test]
+    fn a_long_name_with_repeated_spaces_is_never_typed() {
+        let mut f = live();
+        let name = format!("{LONG}  and  some  more");
+        f.tab().cli_rename = Some(CliRename::new("s-1", name));
+        assert!(!tick(&mut f, SECOND));
+        assert!(f.writes().is_empty());
+        assert!(f.tab().cli_rename.is_none());
+        assert_eq!(f.tab().cli_rename_status, Some(UNCHECKABLE));
+        // A short one still reads on one row as typed.
+        f.tab().cli_rename = Some(CliRename::new("s-1", "Project  Notes"));
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [b"/rename Project  Notes".to_vec()]);
     }
 
     #[test]
@@ -609,7 +808,7 @@ mod tests {
                 tick(&mut f, SECOND * 61);
                 assert!(f.writes().is_empty());
             }
-            assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+            assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
             assert!(!f.chat().command_in_flight() && !AppState::has_chat_work(f.tab()));
         }
     }
@@ -629,7 +828,7 @@ mod tests {
             assert!(f.tab().cli_rename.is_none(), "{how}");
             assert!(!f.chat().command_in_flight() && !AppState::has_chat_work(f.tab()), "{how}");
             if how == "failed clear" {
-                assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+                assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
                 assert_eq!(f.writes(), [b"\x15".to_vec()]);
             } else {
                 assert!(f.writes().is_empty(), "{how}");
@@ -681,7 +880,7 @@ mod tests {
         let mut f = withdrawing();
         f.chat().fail_clear_once = true;
         tick(&mut f, SECOND);
-        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
         let now = f.now;
         assert!(!AppState::has_chat_work(f.tab()) && f.tab().watches_rename_notice(now));
         assert!(!f.tab().expire_rename_notice(), "old completion is not the next turn");
@@ -709,7 +908,7 @@ mod tests {
         let now = f.now;
         assert!(!f.tab().watches_rename_notice(now));
         assert_eq!(f.tab().pane.as_ref().unwrap().next, next, "no hidden poll");
-        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT), "the notice itself has not expired");
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT), "the notice itself has not expired");
 
         // A later ordinary transcript sample on the shown tab still clears the notice.
         f.app.tabs.active = Some(id);

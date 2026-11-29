@@ -333,3 +333,54 @@ fn esc_that_only_closes_the_list_needs_no_wait_and_other_tabs_are_plain_panels()
     f.click(Hit::Escape);
     assert!(f.writes().is_empty());
 }
+
+/// The reported screen with its dialog gone and `text` on the rows right above the input box (the
+/// footer's row and the one over it), the cursor in the input.
+fn quoted_above_input(text: [&str; 2]) -> mdshared_term::Screen {
+    let mut screen = recorded(BLOCKED_FOUR_AGENTS);
+    for row in 1..=22 {
+        screen.feed(format!("\x1b[{row};1H\x1b[2K").as_bytes());
+    }
+    screen.feed(format!("\x1b[21;1H{}\x1b[22;1H{}\x1b[25;3H", text[0], text[1]).as_bytes());
+    screen
+}
+
+#[test]
+fn an_answer_quoting_the_footer_right_above_the_input_is_no_dialog() {
+    use crate::view::chat::submission::screen::{clean_prompt, menu};
+    for text in [
+        ["● The dialog's footer reads:", "  r to retry · Enter to approve · Esc to close"],
+        ["  > Its footer says", "  > r to retry · Enter to approve · Esc to approve 4 blocked"],
+        // Even under the tab row's words and the note, quoted without the dialog's selection.
+        ["  Permissions  Recently blocked   Allow", "  r to retry · Enter to approve · Esc to close"],
+    ] {
+        let screen = quoted_above_input(text);
+        assert!(!screens::blocked_dialog(&screen), "{text:?}");
+        assert!(screens::blocked(&screen).is_none(), "{text:?}");
+        assert!(screens::panel(&screen).is_none_or(|panel| panel.title != "Recently blocked"), "{text:?}");
+        assert!(!menu(&screen) && clean_prompt(&screen), "{text:?}: Chat still sends");
+    }
+}
+
+#[test]
+fn a_reply_quoting_the_footer_leaves_chat_sending_and_stop_working() {
+    let mut f = Live::new();
+    let screen = quoted_above_input(["● The dialog's footer reads:", "  r to retry · Enter to approve · Esc to close"]);
+    let now = f.now;
+    f.tab().term.screen = screen.clone();
+    f.chat().output_on(now, true, false, &screen);
+    assert_eq!(f.pass(QUIET * 2), (Gate::Ready, None));
+    assert!(f.card().blocked.is_none());
+}
+
+#[test]
+fn a_line_between_the_dialogs_footer_and_the_input_box_does_not_hide_the_dialog() {
+    for gap in ["  ✓ Update installed · Restart to apply", "  ✻ Thinking… (3s · esc to interrupt)"] {
+        let mut screen = recorded(BLOCKED_FOUR_AGENTS);
+        screen.feed(format!("\x1b[23;1H{gap}\x1b[22;51H").as_bytes());
+        assert!(screens::blocked_dialog(&screen), "{gap}");
+        let shown = screens::blocked(&screen).expect(gap);
+        assert_eq!(shown.marks.len(), 4, "{gap}");
+        assert!(crate::view::chat::submission::screen::menu(&screen), "{gap}: no send goes into it");
+    }
+}

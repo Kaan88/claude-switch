@@ -133,11 +133,21 @@ pub struct CliRename {
     pub sent: bool,
     /// An in-place handover must not mistake the gap before the first turn for an idle session.
     pub after_handover: bool,
+    /// Since when the handover's new session has shown an idle, quiet input without a record
+    /// that closed its first turn (`view::chat::rename`'s fallback).
+    pub idle_since: Option<std::time::Instant>,
 }
 
 impl CliRename {
     pub fn new(session: impl Into<String>, name: impl Into<String>) -> Self {
-        Self { session: session.into(), name: name.into(), tries: 0, sent: false, after_handover: false }
+        Self {
+            session: session.into(),
+            name: name.into(),
+            tries: 0,
+            sent: false,
+            after_handover: false,
+            idle_since: None,
+        }
     }
 
     pub fn after_handover(session: impl Into<String>, name: impl Into<String>) -> Self {

@@ -172,7 +172,7 @@ fn marker_text(ids: &[u32]) -> String {
     ids.iter().map(|id| format!("[Image #{id}]")).collect::<Vec<_>>().join(" ")
 }
 
-fn busy_title(title: &str) -> bool {
+pub(super) fn busy_title(title: &str) -> bool {
     matches!(title, "Claude Code — Working" | "Claude Code — Running")
 }
 
@@ -1292,7 +1292,10 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if readable && !exactly && !clean_prompt(screen) && fresh && (!rename || at_rest) {
+            // A rename too long for one row is read across its rows (`rename_echo`): any other
+            // input of several rows is not its line either.
+            let shown = readable || rename && screen::shows_some_input(screen);
+            if shown && !exactly && !clean_prompt(screen) && fresh && (!rename || at_rest) {
                 // Someone else's text: never cleared.
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }

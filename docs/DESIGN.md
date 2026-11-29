@@ -1023,7 +1023,7 @@ the screen, the turn and the pending call. A card answer, Escape or a terminal k
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
 is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
-over; then, once the new transcript shows a completed turn and the input is idle, `/rename
+over; then, once the new transcript shows a closed first turn and the input is idle, `/rename
 <continuation name>` goes through the same slash gate (which re-checks the session right before
 writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
 a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws its
@@ -1450,13 +1450,24 @@ Claude Code's own name through `/rename <name>`. The slash gate runs this for ev
 layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
 running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
 terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
-says what it is waiting for. An in-place handover's rename also waits for a completed turn in the
-new transcript, without a deadline. The first prompt can be recorded while the screen still looks
-idle, before the new turn draws its working line. A handover
+says what it is waiting for. An in-place handover's rename also waits for the new session's first
+turn to close: its newest transcript record is `end_turn`, Claude Code's interrupt notice (Esc,
+with nothing typed alongside), or an API error notice (a usage limit, an overloaded server;
+handovers often happen near limits). A compaction closes nothing. The first prompt can be
+recorded while the screen still looks idle, before the new turn draws its working line. Where no
+record closes the turn, the wait also ends once the new session has a record and its input has
+stayed idle and quiet, with no running call or busy title, for 30 seconds without a break; any
+break starts that stretch again. Either way the ordinary idle checks follow. A handover
 that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
 
 Switch confirms a staged rename against the same verified session and newer output showing its
 exact line in the live input, not against the empty-input gate or a transcript prompt offset.
+A line too long for one row is read as Claude Code wraps it itself (not the terminal, whose wrap
+marks say nothing there): the mark and a space on the first row, a two-space indent on the
+others, and exactly one space dropped where each row breaks. A name with repeated spaces (or a
+space other than a plain one) is ambiguous across rows: such a line is never typed unless it
+surely fits one row, and the tab says to type `/rename` in the terminal instead. Any other
+input of several rows is someone else's text.
 It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
 A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
 line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft
@@ -1468,7 +1479,10 @@ counts time only while the input can be read at rest and the window allows keys.
 clears, Switch tries the rename again (at most three attempts).
 If terminal input takes over, the process ends, or the session changes, Switch releases the
 stage and never clears anyone else's text. If it could not confirm or complete the rename, the
-tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
+tab dot and tooltip report it until the next turn ends, without changing the composer's notices,
+except when the line may still be on the input (not entered and not taken back): that holds every
+send from Chat, so the composer says so too, with what to do (Enter on the line in the terminal,
+or clear it).
 Dedicated polling for that notice stops after 30 seconds; ordinary transcript updates still clear it.
 Other commands typed by Chat still follow their
 ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
@@ -1865,7 +1879,10 @@ prompt: one Chat recognises gets a permission card (see Permission prompts), one
 like a prompt is left to the terminal (drawer, notice). The list of calls auto mode blocked
 (/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu of choices:
 Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
-Its footer can sit immediately above a still-visible input box and background-agent list. In
+Its footer can sit just above a still-visible input box and background-agent list, with at most
+two other rows between (a notification, the working line). There the dialog itself must be above
+the footer as well: the nearest tab row with Recently blocked selected, the dialog's note next,
+and no solid rule or input mark between, so an answer quoting the footer is no dialog. In
 either layout the live footer blocks ordinary Chat sends and Stop, even when the card cannot read
 the choices or is disabled.
 
