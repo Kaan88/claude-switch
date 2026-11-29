@@ -3,7 +3,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-const SCAN_BYTES: u64 = 64 * 1024;
+pub(super) const CHECKPOINT_BYTES: u64 = 256;
 
 /// Keep at most `limit` bytes of a record, but consume it all up to newline or EOF.
 pub(super) fn bounded_line(
@@ -42,13 +42,43 @@ pub(super) struct Tail {
     file: File,
     pub(super) chunk: usize,
     cursor: u64,
-    pub(super) head: Option<u64>,
+    history: History,
     pending_start: u64,
     pending: Vec<u8>,
     clipped: bool,
     oversized: bool,
     checkpoint: Vec<u8>,
     modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Default)]
+struct History {
+    /// The next backward read starts just before this byte, possibly inside a record.
+    head: u64,
+    /// End of that record's suffix, including any clipped bytes still in `Tail::pending`.
+    /// The length is `end - head`, even if oversized.
+    end: u64,
+    /// In reverse order so an older fragment can be appended without moving the newer bytes.
+    suffix: Vec<u8>,
+}
+
+impl History {
+    fn at(offset: u64) -> Self {
+        Self { head: offset, end: offset, suffix: Vec::new() }
+    }
+
+    fn oversized(&self) -> bool {
+        self.end - self.head > MAX_LINE as u64
+    }
+
+    fn prepend(&mut self, start: u64, bytes: &[u8]) {
+        self.head = start;
+        if self.oversized() {
+            self.suffix = Vec::new();
+        } else {
+            self.suffix.extend(bytes.iter().rev());
+        }
+    }
 }
 
 impl Tail {
@@ -59,7 +89,7 @@ impl Tail {
             file,
             chunk,
             cursor: 0,
-            head: Some(0),
+            history: History::default(),
             pending_start: 0,
             pending: Vec::new(),
             clipped: false,
@@ -88,14 +118,14 @@ impl Tail {
         } else if let Some(i) = newline(&bytes) {
             i + 1
         } else {
-            self.head = None;
+            self.history = History { end: self.cursor, ..History::at(start) };
             self.clipped = true;
             self.pending_start = start;
             self.pending = bytes;
             return Ok(());
         };
         let mut offset = start + skip as u64;
-        self.head = Some(offset);
+        self.history = History::at(offset);
         for line in bytes[skip..].split_inclusive(|&byte| byte == b'\n') {
             if line.ends_with(b"\n") {
                 visit(offset, line);
@@ -109,7 +139,7 @@ impl Tail {
     }
 
     fn remember(&mut self, modified: Option<std::time::SystemTime>) -> io::Result<()> {
-        let start = self.cursor.saturating_sub(256);
+        let start = self.cursor.saturating_sub(CHECKPOINT_BYTES);
         self.checkpoint = self.read(start, self.cursor - start)?;
         self.modified = modified;
         Ok(())
@@ -152,16 +182,31 @@ impl Tail {
         self.file.seek(SeekFrom::Start(self.cursor))?;
         let mut reader = BufReader::new(self.file.by_ref().take(meta.len() - self.cursor));
         loop {
-            let (count, complete) = bounded_line(&mut reader, &mut self.pending, &mut self.oversized, MAX_LINE)?;
+            let limit = if self.clipped {
+                (MAX_LINE as u64).saturating_sub(self.pending_start - self.history.head) as usize
+            } else {
+                MAX_LINE
+            };
+            let (count, complete) = bounded_line(&mut reader, &mut self.pending, &mut self.oversized, limit)?;
             self.cursor += count;
+            if self.clipped {
+                self.history.end = self.cursor;
+                if self.oversized {
+                    self.history.suffix = Vec::new();
+                }
+            }
             if !complete {
                 break;
             }
             if self.clipped {
-                // The line began outside the initial budget. Leave it in history rather than
-                // seeking backward in a poll or trying to parse a suffix as a whole line.
+                // The line began outside the initial budget. Hand its newly completed suffix to
+                // history, including any part of its prefix a previous press already read.
                 self.clipped = false;
-                self.head = Some(self.cursor);
+                if !self.oversized {
+                    self.pending.reverse();
+                    self.pending.append(&mut self.history.suffix);
+                    std::mem::swap(&mut self.history.suffix, &mut self.pending);
+                }
             } else if !self.oversized {
                 visit(self.pending_start, &self.pending);
             }
@@ -173,67 +218,59 @@ impl Tail {
         self.remember(meta.modified().ok())
     }
 
-    // Find the start of the line containing `at`, or return `at` if it is already a boundary.
-    fn line_start(&mut self, mut at: u64) -> io::Result<u64> {
-        while at > 0 {
-            let start = at.saturating_sub(SCAN_BYTES);
-            let bytes = self.read(start, at - start)?;
-            if let Some(i) = bytes.iter().rposition(|&byte| byte == b'\n') {
-                return Ok(start + i as u64 + 1);
-            }
-            at = start;
-        }
-        Ok(0)
+    pub(super) fn has_earlier(&self) -> bool {
+        self.history.head != 0
     }
 
-    pub(super) fn earlier(&mut self, mut visit: impl FnMut(u64, &[u8])) -> io::Result<()> {
-        let end = match self.head {
-            Some(head) => head,
-            None => self.line_start(self.pending_start)?,
-        };
-        if self.clipped {
-            // Keep the partial line's real start even as historical chunks move farther back.
-            if self.cursor - end > MAX_LINE as u64 || self.oversized {
+    /// Read each byte once, keeping split records across chunks and presses. Visit only whole
+    /// lines, in file order within this chunk, without borrowing bytes from the next chunk.
+    pub(super) fn earlier(&mut self, limit: u64, mut visit: impl FnMut(u64, &[u8])) -> io::Result<u64> {
+        let end = self.history.head;
+        let count = limit.min(end);
+        if count == 0 {
+            return Ok(0);
+        }
+        let start = end - count;
+        let bytes = self.read(start, count)?;
+        if bytes.len() as u64 != count {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let Some(last) = bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1).or((start == 0).then_some(0)) else {
+            self.history.prepend(start, &bytes);
+            if self.clipped && self.history.oversized() {
                 self.pending.clear();
                 self.oversized = true;
-            } else {
-                let mut prefix = self.read(end, self.pending_start - end)?;
-                prefix.append(&mut self.pending);
-                self.pending = prefix;
             }
-            self.pending_start = end;
-            self.clipped = false;
-        }
-        if end == 0 {
-            self.head = Some(0);
-            return Ok(());
-        }
-        let probe = end.saturating_sub((self.chunk.min(MAX_LINE) as u64).max(1));
-        let candidate = if probe == 0 {
-            0
-        } else {
-            let bytes = self.read(probe - 1, end - probe)?;
-            newline(&bytes).map_or(end, |i| probe + i as u64)
+            return Ok(count);
         };
-        let start = if candidate < end { candidate } else { self.line_start(end - 1)? };
-        self.file.seek(SeekFrom::Start(start))?;
-        let mut reader = BufReader::new(self.file.by_ref().take(end - start));
-        let mut line = Vec::new();
-        let mut offset = start;
-        loop {
-            let mut oversized = false;
-            let (count, complete) = bounded_line(&mut reader, &mut line, &mut oversized, MAX_LINE)?;
-            if !complete {
-                break;
+        let first = if start == 0 { 0 } else { newline(&bytes).unwrap() + 1 };
+        let mut offset = start + first as u64;
+        for line in bytes[first..last].split_inclusive(|&b| b == b'\n') {
+            if line.len() <= MAX_LINE {
+                visit(offset, line);
             }
-            if !oversized {
-                visit(offset, &line);
-            }
-            offset += count;
-            line.clear();
+            offset += line.len() as u64;
         }
-        self.head = Some(start);
-        Ok(())
+        self.history.prepend(offset, &bytes[last..]);
+        if self.clipped {
+            // The previously clipped line is still live. Keep its recovered prefix for poll.
+            self.oversized |= self.history.oversized();
+            if self.oversized {
+                self.pending.clear();
+            } else {
+                self.history.suffix.reverse();
+                self.history.suffix.append(&mut self.pending);
+                std::mem::swap(&mut self.history.suffix, &mut self.pending);
+            }
+            self.pending_start = offset;
+            self.clipped = false;
+        } else if offset < self.history.end && !self.history.oversized() {
+            self.history.suffix.reverse();
+            visit(offset, &self.history.suffix);
+        }
+        self.history = History::at(start + first as u64);
+        self.history.prepend(start, &bytes[..first]);
+        Ok(count)
     }
 }
 

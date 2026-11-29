@@ -200,12 +200,11 @@ fn boundary_loads_older_terminal_prompts_from_the_worker_and_escape_cancels_reca
     let entry = |role: &str, body: &str| {
         serde_json::json!({"type": role, "message": {"role": role, "content": body}}).to_string()
     };
-    let rows = [
-        entry("user", "earlier prompt entered in terminal"),
-        entry("assistant", &"x".repeat(275 * 1024)),
-        entry("user", "latest prompt entered in terminal"),
-    ];
-    std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+    // More than one history page's byte budget, even after the initial tail read.
+    let gap = format!("{}\n", entry("api-request-blob", &"x".repeat(192 * 1024))).repeat(48);
+    let earlier = entry("user", "earlier prompt entered in terminal");
+    let latest = entry("user", "latest prompt entered in terminal");
+    std::fs::write(&path, format!("{earlier}\n{gap}{latest}\n")).unwrap();
     let (tx, rx) = mpsc::channel();
     let mut model = Model::new(model::Source::File(path), demo.cwd().into(), move || {
         let _ = tx.send(());
@@ -227,7 +226,7 @@ fn boundary_loads_older_terminal_prompts_from_the_worker_and_escape_cancels_reca
     assert!(model.collect());
     assert!(chat.recall.advance(&mut chat.editor, &model, true));
     assert_eq!(chat.editor.text, "latest prompt entered in terminal");
-    assert!(chat.recall.waiting(), "the first historical page contains only assistant output");
+    assert!(chat.recall.waiting(), "the first historical page reaches the byte cap without a prompt");
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(model.collect());
     assert!(chat.recall.advance(&mut chat.editor, &model, true));
