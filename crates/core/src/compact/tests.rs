@@ -414,3 +414,38 @@ fn seven_fields_a_visible_cut_the_recent_files_and_a_stale_task_list() {
     assert!(!out.contains("scratchpad"), "temporary files are left out");
     assert!(out.contains("## Latest task list\n\nPossibly stale"));
 }
+
+#[test]
+fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
+    let t = TempDir::new("compact-unopened");
+    let roots: Roots = t.roots();
+    assert!(unopened(&roots).unwrap().is_empty(), "no folder yet");
+    let first = save_unopened(&roots, "session-a", "first").unwrap();
+    let second = save_unopened(&roots, "session-b", "second").unwrap();
+    // Listed as kept handovers of their sessions, and found again as not yet opened.
+    assert_eq!(list(&roots, "session-a").unwrap(), std::slice::from_ref(&first));
+    assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone()), ("session-b".into(), second.clone())]);
+    // Opened: kept, no longer offered.
+    mark_opened(&roots, &first);
+    assert!(first.is_file());
+    assert_eq!(unopened(&roots).unwrap(), [("session-b".into(), second.clone())]);
+    // An opened one is never deleted as a discarded one.
+    discard_unopened(&roots, &first).unwrap();
+    assert!(first.is_file());
+    // Discarded: deleted, with its mark.
+    discard_unopened(&roots, &second).unwrap();
+    assert!(!second.exists());
+    assert!(unopened(&roots).unwrap().is_empty());
+    assert!(list(&roots, "session-b").unwrap().is_empty());
+    // A file outside the handover folder is never touched.
+    let outside = t.0.join("session-c-00000000000000000001.md");
+    fs::write(&outside, "x").unwrap();
+    fs::write(outside.with_extension("unopened"), "").unwrap();
+    discard_unopened(&roots, &outside).unwrap();
+    assert!(outside.is_file());
+    // A mark whose file is gone is dropped.
+    let third = save_unopened(&roots, "session-d", "third").unwrap();
+    fs::remove_file(&third).unwrap();
+    assert!(unopened(&roots).unwrap().is_empty());
+    assert!(!third.with_extension("unopened").exists());
+}

@@ -155,6 +155,14 @@ impl AppState {
         }
         self.autosave.window = Some(self.window_text());
         self.autosave.due = Some(now + SAFETY);
+        // Temporary files a crash left between a write and its rename: only Switch's own names
+        // in its own folder, and only stale ones, so another window's write under way is spared.
+        if let crate::source::Source::Real(roots) = &self.source {
+            let roots = roots.clone();
+            let _ = std::thread::Builder::new()
+                .name("temp-sweep".into())
+                .spawn(move || claude_switch_core::sweep_app_temp(&roots, claude_switch_core::STALE_TEMP));
+        }
     }
 
     /// Something that is saved may have changed: check soon. Only a time is set here.

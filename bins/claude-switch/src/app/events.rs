@@ -312,6 +312,7 @@ impl App for AppState {
                 let changed = changed | self.open_finished_handover(cx.now());
                 self.handover_attention(cx);
                 let changed = changed | self.restore_tabs_if_always(cx.now());
+                let changed = changed | self.offer_unopened_handovers(cx.now());
                 self.attention_tick(cx);
                 self.auto_handover_tick(cx);
                 self.usage_warning_tick(cx.now());

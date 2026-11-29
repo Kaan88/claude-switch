@@ -48,6 +48,8 @@ fn row(id: &str) -> Entry {
         chat: None,
         opencode: false,
         panes: None,
+        draft: None,
+        rename: None,
     }
 }
 
@@ -301,4 +303,22 @@ fn after_clear_a_running_tab_is_saved_as_its_last_verified_session_until_the_new
     // Verified: the new one.
     t.resume_id = Some(B.into());
     assert_eq!(saved_id(t, true).map(String::as_str), Some(B));
+}
+
+#[test]
+fn folded_folders_and_the_chat_drawer_height_follow_into_window_ini_and_back() {
+    let Fixture { _scratch: _keep, mut app, .. } = fixture("cs-autosave-folds");
+    let now = Instant::now();
+    app.autosave_start(now);
+    assert!(!app.autosave_window().unwrap(), "nothing changed yet");
+    app.collapsed.insert("c:/work/one".into());
+    app.win_file.chat_drawer = Some(220.0);
+    assert!(app.autosave_window().unwrap(), "a fold is a change");
+    assert!(!app.autosave_window().unwrap());
+    let read = crate::winfile::load(app.source.window_file().as_deref());
+    assert_eq!(read.collapsed, ["c:/work/one"]);
+    assert_eq!(read.chat_drawer, Some(220.0));
+    // The next run starts with that folder folded.
+    let next = AppState::new(Source::Demo, None, read);
+    assert!(next.collapsed.contains("c:/work/one"));
 }

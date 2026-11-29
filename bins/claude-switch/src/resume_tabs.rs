@@ -13,6 +13,7 @@ use crate::source::Source;
 use crate::state::AppState;
 use crate::tabs::{NewTab, SESSIONS, Tabs};
 use crate::term::Term;
+use crate::view::chat::Draft;
 use crate::winfile::RestoreTabs;
 
 const TOAST_PREFIX: &str = "Tabs not reopened: ";
@@ -39,6 +40,57 @@ struct Entry {
     opencode: bool,
     /// The tab's panes when it was split (`panes::saved`).
     panes: Option<Value>,
+    /// What the user typed into Chat's message box and did not send, with the files attached
+    /// to it: put back in the box when the tab reopens, never sent by itself.
+    draft: Option<Draft>,
+    /// A `/rename` Claude Code was still to get for this session: (name, after a handover).
+    rename: Option<(String, bool)>,
+}
+
+/// One draft's text is cut to this many bytes in the saved tabs.
+const DRAFT_TEXT_MAX: usize = 256 * 1024;
+/// All drafts together; a draft that would go over it is not saved (the tabs always are).
+const DRAFTS_MAX: usize = 2 * 1024 * 1024;
+/// Attached files saved with one draft.
+const DRAFT_FILES_MAX: usize = 64;
+
+/// The draft as it is saved: cut to the limits, files absolute and named in UTF-8 only.
+fn bounded(draft: &Draft) -> Option<Draft> {
+    let mut end = draft.text.len().min(DRAFT_TEXT_MAX);
+    while !draft.text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let files: Vec<PathBuf> = draft
+        .files
+        .iter()
+        .filter(|f| f.is_absolute() && f.to_str().is_some_and(|s| s.len() <= 4096))
+        .take(DRAFT_FILES_MAX)
+        .cloned()
+        .collect();
+    let text = draft.text[..end].to_owned();
+    (!text.trim().is_empty() || !files.is_empty() || draft.shell).then_some(Draft { text, files, shell: draft.shell })
+}
+
+fn draft_of(row: &Value) -> Option<Draft> {
+    let draft = row.get("draft")?;
+    let files = draft["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from);
+    bounded(&Draft {
+        text: draft["text"].as_str().unwrap_or_default().to_owned(),
+        files: files.collect(),
+        shell: draft["shell"].as_bool().unwrap_or(false),
+    })
+}
+
+fn rename_from(row: &Value) -> Option<(String, bool)> {
+    let rename = row.get("rename")?;
+    let name = rename["name"].as_str().filter(|n| !n.trim().is_empty() && n.len() <= 1024)?;
+    Some((name.to_owned(), rename["afterHandover"].as_bool().unwrap_or(false)))
+}
+
+/// The `/rename` a tab still waits to send for the session it is saved as.
+fn rename_of(t: &crate::tabs::Tab, id: &str) -> Option<(String, bool)> {
+    let rename = t.cli_rename.as_ref().filter(|r| r.session.eq_ignore_ascii_case(id))?;
+    Some((rename.name.clone(), rename.after_handover))
 }
 
 #[derive(Default)]
@@ -68,7 +120,17 @@ fn valid_id(id: &str) -> bool {
 
 impl Entry {
     fn opencode(cwd: PathBuf, active: bool) -> Self {
-        Self { id: String::new(), account: String::new(), cwd, active, chat: None, opencode: true, panes: None }
+        Self {
+            id: String::new(),
+            account: String::new(),
+            cwd,
+            active,
+            chat: None,
+            opencode: true,
+            panes: None,
+            draft: None,
+            rename: None,
+        }
     }
 }
 
@@ -100,16 +162,27 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     chat: row["chat"].as_bool(),
                     opencode: false,
                     panes: panes_of(&row),
+                    draft: draft_of(&row),
+                    rename: rename_from(&row),
                 },
             )
         })
         .collect()
 }
 
+/// The saved tabs' text. Drafts take at most [`DRAFTS_MAX`] bytes together, in the rows' order: a
+/// draft past that is left out, never a tab, so the file stays far below its size limit.
 fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
+    let mut room = DRAFTS_MAX;
     Value::Array(
         rows.into_iter()
             .filter_map(|row| {
+                let draft = row.draft.as_ref().and_then(bounded).and_then(|d| {
+                    let size = d.text.len() + d.files.iter().filter_map(|f| f.to_str()).map(str::len).sum::<usize>();
+                    room = room.checked_sub(size)?;
+                    let files: Vec<&str> = d.files.iter().filter_map(|f| f.to_str()).collect();
+                    Some(json!({"text": d.text, "files": files, "shell": d.shell}))
+                });
                 let mut v = if row.opencode {
                     json!({"kind": "opencode", "folder": row.cwd.to_str()?, "active": row.active})
                 } else {
@@ -118,6 +191,12 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 };
                 if let Some(panes) = row.panes {
                     v["panes"] = panes;
+                }
+                if let Some(draft) = draft.filter(|_| !row.opencode) {
+                    v["draft"] = draft;
+                }
+                if let Some((name, after_handover)) = row.rename.filter(|_| !row.opencode) {
+                    v["rename"] = json!({"name": name, "afterHandover": after_handover});
                 }
                 Some(v)
             })
@@ -145,6 +224,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
         let id = saved_id(t, launched && t.term.running())?.clone();
         let account = t.account.clone()?;
         let cwd = t.cwd.clone()?;
+        let rename = rename_of(t, &id);
         Some(Entry {
             id,
             account,
@@ -153,6 +233,8 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             chat: t.pane.as_ref().map(|p| p.chat.enabled),
             opencode: false,
             panes: crate::panes::saved::save(&t.panes),
+            draft: t.pane.as_ref().and_then(|p| p.chat.draft()),
+            rename,
         })
     };
     let active = tabs.shown().and_then(entry).map(|t| t.id.to_ascii_lowercase());
@@ -308,6 +390,8 @@ impl AppState {
                     chat: None,
                     opencode: false,
                     panes: None,
+                    draft: None,
+                    rename: None,
                 })
                 .collect();
         } else if let Some(text) = &self.restore.baseline {
@@ -504,11 +588,33 @@ impl AppState {
         {
             pane.restore_chat_layout(chat);
         }
+        if let Some(id) = id {
+            self.restore_tab_extras(id, item);
+        }
         if let (Some(id), Some(panes)) = (id, &item.panes) {
             self.restore_panes(id, panes);
         }
         if item.active && id.is_some() {
             self.restore.active = id;
+        }
+    }
+
+    /// What a reopened tab gets back beside its session: the draft in Chat's message box (only
+    /// put there, never sent; attached files that are gone are left out) and the `/rename` it
+    /// was still to send, which waits for an idle prompt as before.
+    fn restore_tab_extras(&mut self, id: u64, item: &Entry) {
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if let Some((name, after_handover)) = &item.rename
+            && tab.cli_rename.is_none()
+        {
+            let mut rename = crate::tabs::CliRename::new(item.id.clone(), name.clone());
+            rename.after_handover = *after_handover;
+            tab.cli_rename = Some(rename);
+            tab.cli_rename_status = Some("Waiting for an idle Claude Code prompt.");
+        }
+        if let (Some(draft), Some(pane)) = (&item.draft, tab.pane.as_mut()) {
+            let files = draft.files.iter().filter(|f| f.is_file()).cloned().collect();
+            pane.chat.restore_draft(Draft { files, ..draft.clone() });
         }
     }
 
@@ -640,6 +746,8 @@ mod tests {
             chat: None,
             opencode: false,
             panes: Some(layout.clone()),
+            draft: None,
+            rename: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -705,6 +813,8 @@ mod tests {
             chat: None,
             opencode: false,
             panes: None,
+            draft: None,
+            rename: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -734,6 +844,8 @@ mod tests {
             chat: Some(true),
             opencode: false,
             panes: None,
+            draft: None,
+            rename: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -761,6 +873,8 @@ mod tests {
             chat: None,
             opencode: false,
             panes: None,
+            draft: None,
+            rename: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -891,6 +1005,8 @@ mod tests {
             chat: None,
             opencode: false,
             panes: None,
+            draft: None,
+            rename: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -938,6 +1054,8 @@ mod tests {
             chat: None,
             opencode: false,
             panes: None,
+            draft: None,
+            rename: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -1034,5 +1152,78 @@ mod tests {
         };
         let records = [record(A, 10), record(B, 11)];
         assert_eq!(live_id(&records, "main", &cwd, |pid| pid == 10), Some(A));
+    }
+
+    fn entry(id: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            account: "main".into(),
+            cwd: std::env::temp_dir(),
+            active: false,
+            chat: Some(true),
+            opencode: false,
+            panes: None,
+            draft: None,
+            rename: None,
+        }
+    }
+
+    #[test]
+    fn a_draft_and_a_pending_rename_round_trip_and_an_older_row_has_neither() {
+        let file = std::env::temp_dir().join("attached.txt");
+        let mut row = entry(A);
+        row.draft = Some(Draft { text: "half a thought".into(), files: vec![file.clone()], shell: true });
+        row.rename = Some(("Build · continued".into(), true));
+        let text = encode([row.clone()]);
+        assert_eq!(decode(&text)[0], row);
+        // Relative attachments and an empty draft are not saved.
+        row.draft = Some(Draft { text: "  ".into(), files: vec!["relative.txt".into()], shell: false });
+        assert!(!encode([row.clone()]).contains("draft"));
+        assert!(!encode([entry(A)]).contains("draft") && !encode([entry(A)]).contains("rename"));
+    }
+
+    #[test]
+    fn huge_drafts_are_cut_or_left_out_and_never_cost_a_tab() {
+        let ids: Vec<String> = (0..40).map(|i| format!("{i:08x}-0000-0000-0000-000000000000")).collect();
+        let rows: Vec<Entry> = ids
+            .iter()
+            .map(|id| Entry {
+                draft: Some(Draft { text: "é".repeat(4 * 1024 * 1024), files: vec![], shell: false }),
+                ..entry(id)
+            })
+            .collect();
+        let text = encode(rows);
+        assert!(text.len() < claude_switch_core::APP_FILE_LIMIT / 2, "{}", text.len());
+        let back = decode(&text);
+        assert_eq!(back.iter().map(|r| &r.id).collect::<Vec<_>>(), ids.iter().collect::<Vec<_>>(), "every tab");
+        let kept: Vec<_> = back.iter().filter_map(|r| r.draft.as_ref()).collect();
+        assert!(!kept.is_empty() && kept.len() < ids.len(), "later drafts are left out");
+        assert!(kept.iter().all(|d| d.text.len() <= DRAFT_TEXT_MAX && d.text.chars().all(|c| c == 'é')));
+        // Through the autosave's own write as well: the file is written, under the limit.
+        let scratch = crate::testing::Scratch::created("cs-draft-cap");
+        let file = scratch.join("terminal-tabs.json");
+        let mut restore = Restore::default();
+        restore.save_snapshot(&file, decode(&text).into()).unwrap();
+        assert!(restore.load_snapshot(&file).is_ok());
+    }
+
+    #[test]
+    fn a_reopened_tab_gets_its_draft_without_missing_files_and_its_pending_rename() {
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.start_demo_session();
+        let tab = app.tabs.active.unwrap();
+        let scratch = crate::testing::Scratch::created("cs-draft-files");
+        let (here, gone) = (scratch.join("here.txt"), scratch.join("gone.txt"));
+        std::fs::write(&here, "x").unwrap();
+        let mut row = entry(A);
+        row.draft = Some(Draft { text: "not sent".into(), files: vec![here.clone(), gone], shell: false });
+        row.rename = Some(("Notes".into(), true));
+        app.restore_tab_extras(tab, &row);
+        let t = app.tabs.get(tab).unwrap();
+        let draft = t.pane.as_ref().unwrap().chat.draft().unwrap();
+        assert_eq!((draft.text.as_str(), draft.files), ("not sent", vec![here]));
+        let rename = t.cli_rename.as_ref().unwrap();
+        assert_eq!((rename.session.as_str(), rename.name.as_str(), rename.after_handover), (A, "Notes", true));
+        assert!(!rename.sent);
     }
 }

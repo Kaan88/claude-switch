@@ -92,6 +92,13 @@ impl AppState {
         let panel = self.session_view.markdown;
         (self.win_file.markdown_split, self.win_file.markdown_reading) =
             (panel.split.to_setting(), panel.reading.key().to_owned());
+        // The folded folders, and the Chat drawer's height as last dragged in the shown tab.
+        let mut collapsed: Vec<String> = self.collapsed.iter().cloned().collect();
+        collapsed.sort_unstable();
+        self.win_file.collapsed = collapsed;
+        if let Some(height) = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|p| p.chat.drawer_height()) {
+            self.win_file.chat_drawer = Some(height);
+        }
         winfile::to_text(&self.win_file)
     }
 

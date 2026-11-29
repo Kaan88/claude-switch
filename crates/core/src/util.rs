@@ -113,6 +113,46 @@ pub(crate) fn temp_beside(path: &Path) -> PathBuf {
     PathBuf::from(tmp)
 }
 
+/// How old a temporary file of [`temp_beside`] must be before [`sweep_app_temp`] takes it for one
+/// a write left behind (the app ended between creating and renaming it). A write in flight in
+/// another window lasts milliseconds to seconds; this leaves it a wide margin.
+pub const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A name [`temp_beside`] makes: `<name>.<process id>.<counter>.tmp`.
+fn temp_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(rest) = name.strip_suffix(".tmp") else { return false };
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(counter), Some(pid), Some(base)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    digits(counter) && digits(pid) && !base.is_empty()
+}
+
+/// Removes temporary files that [`write_atomic`] and its kin left behind, in this app's own folder
+/// (`config.json`'s) and the folders directly in it: only names of [`temp_beside`]'s form, only
+/// regular files, and only those not changed for `age`, so another window's write under way is
+/// never touched. Returns how many were removed.
+pub fn sweep_app_temp(roots: &crate::Roots, age: std::time::Duration) -> usize {
+    let Some(dir) = roots.config_file().parent().map(Path::to_owned) else { return 0 };
+    let plain_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !reparse(&m));
+    if !plain_dir(&dir) {
+        return 0;
+    }
+    let subdirs = std::fs::read_dir(&dir).into_iter().flatten().filter_map(Result::ok).map(|e| e.path());
+    let dirs: Vec<PathBuf> = std::iter::once(dir.clone()).chain(subdirs.filter(|p| plain_dir(p))).collect();
+    let mut removed = 0;
+    for dir in dirs {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().filter_map(Result::ok) {
+            let ours = entry.file_name().to_str().is_some_and(temp_name);
+            let stale = entry.metadata().ok().filter(|m| m.is_file() && !reparse(m)).and_then(|m| m.modified().ok());
+            let stale = stale.and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= age);
+            if ours && stale && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     ensure_parent(path)?;
     write_new_atomic(path, bytes)
@@ -227,7 +267,7 @@ pub(crate) fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), Refusal>
 }
 
 #[cfg(windows)]
-fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
@@ -242,7 +282,7 @@ fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> 
 }
 
 #[cfg(not(windows))]
-fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::hard_link(staged, path)
 }
 
@@ -394,6 +434,39 @@ mod tests {
         put(&tmp, "keep");
         assert!(write_through_temp(&t.0.join("data"), &tmp, b"new").is_err());
         assert_eq!(std::fs::read(&tmp).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn the_sweep_removes_only_stale_temporary_files_of_this_apps_own_naming() {
+        let t = TempDir::new("temp-sweep");
+        let roots = t.roots();
+        let app = roots.config_file().parent().unwrap().to_owned();
+        let old = std::time::SystemTime::now() - STALE_TEMP - std::time::Duration::from_secs(60);
+        let make = |path: &Path, stale: bool| {
+            put(path, "x");
+            if stale {
+                std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+            }
+        };
+        let stale = app.join("terminal-tabs.json.4242.7.tmp");
+        let nested = app.join("handover").join("abc-00000000000000000001.md.4242.8.tmp");
+        // Another window's write under way: just made, so spared.
+        let fresh = temp_beside(&app.join("window.ini"));
+        let others = [app.join("notes.tmp"), app.join("a.x.7.tmp"), app.join("config.json")];
+        make(&stale, true);
+        make(&nested, true);
+        make(&fresh, false);
+        for other in &others {
+            make(other, true);
+        }
+        // Outside the app's folder: never looked at.
+        let outside = t.0.join("home").join("terminal-tabs.json.4242.9.tmp");
+        make(&outside, true);
+        assert_eq!(sweep_app_temp(&roots, STALE_TEMP), 2);
+        assert!(!stale.exists() && !nested.exists());
+        assert!(fresh.exists(), "a fresh temporary file may be another window's write");
+        assert!(others.iter().all(|p| p.exists()) && outside.exists());
+        assert_eq!(sweep_app_temp(&TempDir::new("temp-sweep-none").roots(), STALE_TEMP), 0, "no folder yet");
     }
 }
 

@@ -45,6 +45,9 @@ pub struct InPlace {
     /// The handover dialog's "Delete the original session afterwards": once the first message
     /// is taken and the tab follows the new session, the old one is deleted (`delete`).
     pub delete_original: bool,
+    /// The new session was linked when the tab followed it (`in_place_link`): its id, and the
+    /// session the old one was marked handed over to before, for taking the link back.
+    pub linked: Option<(String, Option<String>)>,
 }
 
 impl InPlace {
@@ -129,6 +132,7 @@ impl AppState {
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
+            linked: None,
         });
         self.show_tab(tab);
         // Chat for this tab only; the saved default for new tabs stays as it was.
@@ -142,35 +146,82 @@ impl AppState {
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
+        // as if never made, and so does the `/rename` waiting for its first turn.
+        if let Some((new, earlier)) = &job.linked {
+            self.marks.forget(new);
+            match earlier {
+                Some(to) => _ = self.marks.set_handed_over_to(&job.from_session, to),
+                None => self.marks.clear_handed_over_to(&job.from_session),
+            }
+            self.save_marks();
+            if let Some(t) = self.tabs.get_mut(tab)
+                && t.cli_rename.as_ref().is_some_and(|r| r.after_handover && r.session.eq_ignore_ascii_case(new))
+            {
+                t.cli_rename = None;
+                t.cli_rename_status = None;
+            }
+            self.rebuild_view();
+        }
         // An automatic handover that stopped here asks next time (compaction is still off).
         self.auto_ask_again(tab, &job.from_session);
         self.warn("The handover did not continue here", failure_text(reason, &job.saved));
     }
 
-    /// The first message was taken: link the new session as the old one's continuation.
-    pub(crate) fn in_place_done(&mut self, tab: u64, new: &str) {
-        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+    /// The tab followed Claude Code to the new session after `/clear`: the new session is linked
+    /// as the old one's continuation and named, and its `/rename` waits for its first turn, now
+    /// rather than once the first message is taken, so a crash in between keeps the chain (the
+    /// links are saved in marks.json, the `/rename` with the saved tabs). A handover that stops
+    /// before it goes on takes them back (`in_place_failed`).
+    pub(crate) fn in_place_link(&mut self, tab: u64, new: &str) {
+        let Some(job) = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()) else { return };
+        if job.linked.is_some() {
+            return;
+        }
+        let earlier = self.marks.handed_over_to(&job.from_session).map(str::to_owned);
+        let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
+        self.link_continuation(tab, new, (&from_session, &from_name, &name));
+        if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+            job.linked = Some((new.to_owned(), earlier));
+        }
+    }
+
+    /// Marks `new` as the continuation of `from`, named `name`, saves marks.json, and queues
+    /// Claude Code's own `/rename` for the new session's first turn (once).
+    fn link_continuation(&mut self, tab: u64, new: &str, (from, from_name, name): (&str, &str, &str)) {
         let account = self.tabs.get(tab).and_then(|t| t.account.clone());
+        let cwd = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).map(|j| j.cwd.clone());
         let file = account
             .as_deref()
             .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-            .map(|a| crate::view::handover_transcript(&a.cli_dir, &job.cwd, new));
-        self.marks.set_handover_from(new, &job.from_name);
-        self.marks.set_parent(new, &job.from_session);
-        self.marks.set_handed_over_to(&job.from_session, new);
+            .zip(cwd)
+            .map(|(a, cwd)| crate::view::handover_transcript(&a.cli_dir, &cwd, new));
+        self.marks.set_handover_from(new, from_name);
+        self.marks.set_parent(new, from);
+        self.marks.set_handed_over_to(from, new);
         if let Some(file) = &file {
-            self.marks.rename(new, file, &job.name);
+            self.marks.rename(new, file, name);
         }
-        // The session is already continued: nothing would set these links again, so a failed
-        // save keeps them and tries again (and any later save writes them).
+        // The session is continued: nothing would set these links again, so a failed save keeps
+        // them and tries again (and any later save writes them).
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
         self.save_marks();
         // Claude Code's own name follows (item 39): `/rename` at the next idle prompt, through the
         // Chat view's slash gate, once the first message has gone.
-        if let Some(t) = self.tabs.get_mut(tab) {
-            t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, job.name.clone()));
+        if let Some(t) = self.tabs.get_mut(tab)
+            && !t.cli_rename.as_ref().is_some_and(|r| r.session.eq_ignore_ascii_case(new))
+        {
+            t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, name));
             t.cli_rename_status = Some("Waiting for the handover's first turn.");
         }
+    }
+
+    /// The first message was taken: link the new session as the old one's continuation.
+    pub(crate) fn in_place_done(&mut self, tab: u64, new: &str) {
+        let Some(job) = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()) else { return };
+        let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
+        self.link_continuation(tab, new, (&from_session, &from_name, &name));
+        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
         self.rebuild_view();
         self.toast("Handed over: this tab continues from the summary.".into(), Instant::now());
         if job.delete_original {
@@ -213,6 +264,7 @@ mod tests {
             stage: Stage::Clear,
             since: now,
             delete_original: false,
+            linked: None,
         };
         assert_eq!(job.deadline(), now + CLEAR_WAIT);
         job.stage = Stage::Follow;
@@ -279,6 +331,7 @@ mod tests {
             stage: Stage::Sending,
             since: now,
             delete_original: false,
+            linked: None,
         });
         st.in_place_done(tab, new);
         assert!(st.info.is_some(), "the failure is reported");

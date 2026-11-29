@@ -54,6 +54,8 @@ pub struct Cache {
     pub listen_failed: Option<String>,
     pub demo: Option<bool>,
     pub demo_long: bool,
+    /// Handovers left unopened by an earlier run were looked for (once, after the first scan).
+    pub unopened_offered: bool,
     pub history: Option<(String, Vec<PathBuf>)>,
     /// Settings › Handovers' agent choice: (name, label), read when that page opens.
     pub settings_agents: Vec<(String, String)>,
@@ -110,6 +112,9 @@ pub struct Compact {
     picked: Option<(Option<compact::FocusKind>, String)>,
     preview: Editor,
     saved: Option<PathBuf>,
+    /// The copy saved the moment the model's handover arrived, while it is not yet opened: a
+    /// crash keeps it (offered again at the next start); discarding the review deletes it.
+    arrived: Option<PathBuf>,
     history: Vec<PathBuf>,
     phase: Phase,
     choice: Option<Choice>,
@@ -379,6 +384,7 @@ impl Compact {
             picked: None,
             preview: Editor::default(),
             saved: None,
+            arrived: None,
             history: Vec::new(),
             phase: Phase::Setup,
             choice: None,
@@ -472,6 +478,7 @@ impl Compact {
                 self.preview.set(text);
                 self.phase = Phase::Preview;
                 self.saved = None;
+                self.keep_on_arrival(st);
             }
             Ok(Update::Agents(slug, agents)) if self.accounts.get(self.account).is_some_and(|a| a.0 == slug) => {
                 self.apply_agents(agents);
@@ -662,6 +669,7 @@ impl Compact {
             OK if self.phase == Phase::Preview && self.choice.is_none() => match self.open(st, now) {
                 Ok(()) => {
                     self.acted = true;
+                    self.opened(st);
                     return false;
                 }
                 Err(e) => self.error(e),
@@ -669,6 +677,7 @@ impl Compact {
             OPENCODE if self.phase == Phase::Preview && self.choice.is_none() => match self.open_in_opencode(st) {
                 Ok(()) => {
                     self.acted = true;
+                    self.opened(st);
                     return false;
                 }
                 Err(e) => self.error(e),
@@ -842,6 +851,55 @@ impl Compact {
     /// A written handover not acted on: closing the review keeps it in the strip.
     pub(crate) fn parkable(&self) -> bool {
         self.phase == Phase::Preview && !self.acted && !self.preview.text.is_empty()
+    }
+
+    /// A handover written by an earlier run and never opened, offered again as a review.
+    pub(crate) fn unopened(st: &AppState, session: Session, text: String, file: PathBuf) -> Self {
+        let mut this = Self::new(st, session, None);
+        this.preview.set(text);
+        this.phase = Phase::Preview;
+        this.saved = Some(file.clone());
+        this.arrived = Some(file);
+        this
+    }
+
+    /// The model's handover just arrived: saved at once, marked unopened, so a crash before
+    /// Open or Keep loses nothing. A handover written again replaces the earlier unopened copy.
+    fn keep_on_arrival(&mut self, st: &AppState) {
+        let Source::Real(roots) = &st.source else { return };
+        if let Some(earlier) = self.arrived.take() {
+            let _ = compact::discard_unopened(roots, &earlier);
+        }
+        match compact::save_unopened(roots, &self.session.id, &self.preview.text) {
+            Ok(file) => {
+                self.saved = Some(file.clone());
+                self.arrived = Some(file);
+            }
+            Err(e) => self.error(format!("Could not keep a copy of the handover: {e}. Open it before closing Switch.")),
+        }
+    }
+
+    /// Opened (in the CLI or OpenCode): the kept file is no longer offered at the next start, and
+    /// the copy saved on arrival goes when what was opened was kept as another (edited) file.
+    fn opened(&mut self, st: &AppState) {
+        let Source::Real(roots) = &st.source else { return };
+        if let Some(saved) = &self.saved {
+            compact::mark_opened(roots, saved);
+        }
+        if let Some(arrived) = self.arrived.take()
+            && self.saved.as_ref() != Some(&arrived)
+        {
+            let _ = compact::discard_unopened(roots, &arrived);
+        }
+    }
+
+    /// The review was discarded without opening it: the copy saved on arrival is deleted.
+    pub(crate) fn discard_arrival(&mut self, st: &AppState) {
+        if let (Source::Real(roots), Some(arrived)) = (&st.source, self.arrived.take())
+            && let Err(e) = compact::discard_unopened(roots, &arrived)
+        {
+            self.error(format!("Could not delete the saved handover: {e}"));
+        }
     }
 
     /// The worker, if any, for the caller to cancel.

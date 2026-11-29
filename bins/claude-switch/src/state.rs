@@ -337,7 +337,7 @@ impl AppState {
             naming_job: None,
             meaning: Default::default(),
             sections: Sections::new(400.0, ROW_H),
-            collapsed: HashSet::new(),
+            collapsed: win_file.collapsed.iter().cloned().collect(),
             selected: None,
             search: TextField::new(),
             conversation_search: Default::default(),

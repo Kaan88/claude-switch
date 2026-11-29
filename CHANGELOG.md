@@ -15,6 +15,22 @@
   on. When another window replaced the saved tabs, an info bar says this window no longer saves
   its own, with a button to save them anyway. A failed save is tried again less and less often
   and reported again after it once worked.
+- A written handover is saved as soon as it arrives, not only when you open it, and shows under
+  the session's **Handovers…** at once. Dismissing it (✕) deletes that copy. If Switch crashes or
+  closes before you open it, it waits in the Sessions column at the next start with **Review**
+  and ✕; nothing is opened or sent by itself.
+- Chat's message box keeps what you typed, and the files attached to it, with the saved tabs.
+  A reopened tab gets its draft back in the box; it is never sent by itself, and a message that
+  was waiting to be sent comes back as a draft. Attached files that are gone are left out. A very
+  long draft is shortened, or left out, so it can never cost the saved tabs.
+- A handover that continues in the same tab links the new session to the old one, and queues its
+  `/rename`, as soon as the tab follows Claude Code to the new session, so a crash before the
+  first message is confirmed keeps the chain. A pending `/rename` is saved with the tab and sent
+  again after reopening. A handover that stops leaves the links as they were.
+- Folded folders in the Sessions list and the Chat drawer's height are remembered between runs.
+- Temporary files left by a crash during a save are removed at the next start (only Switch's own,
+  in its own folder, and only those older than ten minutes). A branch made on a drive without hard
+  links can no longer leave a half-written transcript behind.
 
 ## 0.1.8 (2026-11-29)
 
