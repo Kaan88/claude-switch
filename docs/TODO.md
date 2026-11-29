@@ -130,6 +130,43 @@ credentials; keep it local).
 process, eight of them with their owner session gone (`opencode_list`, 2026-11-29); the bridge
 detects "owner GONE" but does not close the job by itself.
 
+## Left from the 0.1.9 reviews (for later)
+
+Found in the reviews of 0.1.9 and left on purpose; none is a regression.
+
+- **Search**
+  - In conversations, the Name chip lights for a fallback word.
+  - The "Add a word" text shows when no filter is in effect.
+  - `/` and `\` are not treated as the same In conversations.
+  - "ses" matches "OSes".
+- **Crash safety**
+  - L1: a claim whose read fails strands a window as a second window.
+  - L2: a draft is lost when its row fails to reopen.
+  - L3: the exit save can turn a session tab into a new-conversation row.
+  - L4: an in-place handover's staged prompt counts as the tab's draft.
+  - L5: ended tabs never leave the running save.
+  - L6: files left aside are not offered while the tabs file is unreadable.
+  - Weak tests: `restore_fresh` in the demo, `mark_unopened` in `continue_in_place`, and the
+    `finish_exit` wiring.
+- **Handover pin**
+  - The "ghost pin" when a new tab never writes its session.
+  - A misleading "pinned" notice after a failed in-place save.
+  - b6f0588 had no second review.
+- **Goal**
+  - A slash command typed during the reminder's turn costs one reminder.
+  - Two deliveries before the read cost one reminder.
+  - A pending ScheduleWakeup holds nothing.
+  - Background-task holds can last up to ten minutes.
+  - The fixes in 76da506 had no second review.
+- **Blocked list:** 14dcaa5 had no second review. The layouts still to record are already listed
+  in this file.
+- **Accounts**
+  - The compat script's `project_name(work)` is untested against an 8.3-style `%TEMP%` path.
+  - Not yet run: the `memory-write` and `symlink-write` recordings, and the in-app memory save as
+    a further account.
+- **Handover:** the "Handover waiting" bar, the tab mark and the close confirmations were never
+  opened in the running app.
+
 ## Completed follow-ups
 
 - The Sessions details show the conversation with the shared view, read-only, in a region that
