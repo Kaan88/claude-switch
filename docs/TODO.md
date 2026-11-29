@@ -59,6 +59,77 @@ with queued messages and Send now (Claude Code's Ctrl+X Ctrl+S). Still to do:
   renderer has no setting to leave it out.
 - Not updated: the README's screenshots, this file's Chat items.
 
+## Review later: CPU and memory (2026-11-29, for 0.1.10)
+
+Nothing here is built. Found while 0.1.9 was being reviewed; to be reviewed by the owner before
+any work starts.
+
+**Switch's own CPU.** Sampled 5 minutes (read-only, every 15 s, build 0.1.8 + goal branch, 6 tabs):
+about 8 % of one core on average (1.4 to 20.7 %), almost all on the UI thread; workers under 0.1 s
+per 15 s; private memory flat at 263 to 269 MB; handles about 900, threads 30 to 39, stable. Code
+analysis (cc-opus, read-only) names the causes, most likely first:
+- Every frame runs all per-tab ticks inside layout (`app_draw.rs:38` → `layout_session_view` →
+  `session_tick` → `chat_input_tick`, about 8 full-screen text scans per tab), and the draw path
+  requests the next full redraw itself (`app/events.rs:380-381`, `view/chat/input.rs:229-255`,
+  `view/mod.rs:497/527/534`); `_damage` is ignored, so every frame repaints everything. Fix: run
+  the ticks from wakes and timers, cache each tab's screen text by the screen's change counter,
+  never request a redraw from inside `draw` (keep `pump_terms` before any send).
+- `goal_tick` runs per frame, not once a second, and `context_full` → `auto_handover_reached`
+  reads and parses the account's `settings.json` on the UI thread (`auto_handover.rs:209,
+  316-320`). Fix: its own 1 s deadline; cache `Limits` per account by mtime.
+- `sync_usage_setting` reads the app's settings file every frame and wake (`app_draw.rs:12`,
+  `events.rs:185`, `config/coordination.rs:38-39`). Fix: check mtime first.
+- A title change (Claude Code's spinner) rebuilds the session list while it shows
+  (`termapp.rs:307-310, 712-718`); `pump_terms` hashes every row of each tab with output. Fix:
+  compare titles without the spinner glyph; rate-limit the rebuild.
+- The shown tab's transcript poll (every 500 ms and per output burst) re-reads every subagent's
+  `.meta.json` (`core/src/transcript.rs:414-474`). Fix: skip when the folder mtime and lengths are
+  unchanged.
+- Stats for the selected session re-read the whole transcript from byte 0 whenever it grew
+  (`core/src/stats.rs:60-70`, every 5 s via `poll_running` → `session_marks.rs:112-113`); on a
+  120–167 MB transcript 0.5–1.5 s per pass, and a pass over 5 s is cancelled and restarted. Did not
+  show in the sample (the selected session did not change), may matter at other times. Fix: only
+  while the details panel shows, at most every 30–60 s, then incremental by offset.
+- Smaller: `attention_tick` and the tray sync on every event; `poll_running` clones the session map
+  every 5 s.
+
+**Switch's own memory** (not leaking): 10,000 scrollback lines per terminal (`term.rs:18`, about
+25 MB per full terminal at 160 columns); a 48 MB decoded-picture cache per model
+(`view/model.rs:345`); conversation items held twice (worker `View` and UI `Model`) and never
+trimmed. Options: less scrollback, one shared picture cache, drop the model of a tab hidden for a
+long time.
+
+**Claude Code processes' memory** (the real cost). Measured 2026-11-29 (private bytes): 6 tab CLIs
+714–964 MB each (about 5.1 GB), 8 headless `claude -p` workers 448–663 MB each (about 4.6 GB, all
+live jobs), one opencode bridge per tab about 65 MB, Switch 265 MB. About 450 MB is the floor of any
+`claude.exe`; only fewer live processes save much. Ideas from cc-fable (high, docs and code only,
+nothing measured by it), best first:
+1. Sleep idle tabs: end the CLI after N idle minutes and restart with `--resume` on focus or send;
+   0.7–0.95 GB per tab. Never while a turn, background agents, shells or MCP jobs, a question, an
+   active goal, a handover, or terminal typing is open, and also not with state that lives only in
+   the process: `/loop` and cron wakeups, Monitor watches, "allow for this session" permissions,
+   `/add-dir` folders, an unsent draft in the CLI. Also trigger on size (an idle tab above about
+   900 MB).
+2. Lower the bridge's `OPENCODE_MAX_CONCURRENT` (10, machine-wide, `server.mjs:194`) to 4 or 5, or
+   admit a job only when enough memory is free; about 2.2 GB less at peak.
+3. Same-account jobs as in-session subagents instead of worker processes: about 0.5 GB per job
+   (likely, not stated in the docs).
+4. Freeze idle tabs: suspend, then trim the working set; frees 0.7–0.9 GB of physical RAM per tab,
+   not commit; instant resume. Risks: suspended while holding the `.claude.json` lock, MCP children
+   see a silent peer. Untested: trim one idle tab by hand and watch it regrow.
+5. One shared MCP bridge for all tabs (a small stdio shim per tab to one node bridge over a named
+   pipe; the bridge reads the account from its environment, `server.mjs:171-172`): about 325 MB.
+6. `BUN_OPTIONS=--smol` (and other Bun GC knobs): 0–100 MB per process, reports disagree; A/B one
+   worker job.
+7. Not worth it: lighter worker flags (under 30 MB; `--bare` breaks subscription login); a job-object
+   memory limit (Bun does not shrink, the process dies; only a fuse against runaway leaks).
+For a heap breakdown: `/heapdump` in an old and a fresh tab (it contains the conversation and
+credentials; keep it local).
+
+**The bridge** (separate project): nine jobs show "running" for 1 to 2.5 days with no output and no
+process, eight of them with their owner session gone (`opencode_list`, 2026-11-29); the bridge
+detects "owner GONE" but does not close the job by itself.
+
 ## Completed follow-ups
 
 - The Sessions details show the conversation with the shared view, read-only, in a region that
