@@ -2118,8 +2118,20 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
     let (rows, read) = (Vec::new(), Reading::Other);
-    chat.staging.owned = chat.staging.owned =
-        Some(Owned { line, stamp, step, due, last, seen, was_resting: false, rename: false, rows, read, goal: None });
+    chat.staging.owned = Some(Owned {
+        line,
+        stamp,
+        step,
+        epoch,
+        due,
+        last,
+        seen,
+        was_resting: false,
+        rename: false,
+        rows,
+        read,
+        goal: None,
+    });
 }
 
 #[cfg(test)]
