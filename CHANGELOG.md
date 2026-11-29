@@ -31,7 +31,11 @@
   it. A reminder Claude Code took as a queued message into another turn is sent once more
   instead of pausing the goal. A status is taken only once the CLI's screen has rested for two
   seconds and nothing of the turn (such as a blocking Stop hook's feedback) followed it, so a
-  Stop hook that keeps Claude working can no longer leave a goal marked met. When the transcript
+  Stop hook that keeps Claude working can no longer leave a goal marked met; a Stop hook's
+  non-blocking error or message does not take the status away. If the screen never settles, the
+  goal pauses after a minute and says why. A Stop hook that stopped Claude pauses the goal with
+  the hook's reason instead of sending Claude back, and Chat shows that stop as its own line
+  rather than as "Stop hook feedback". When the transcript
   is read again from scratch, the goal starts counting there and sends its reminder again. A still-running subagent also
   pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
   minutes, then the reminder goes when the normal send gate allows it.

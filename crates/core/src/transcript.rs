@@ -70,8 +70,12 @@ pub enum NoticeKind {
     HookMessage,
     /// A hook refused the prompt.
     PromptBlocked,
-    /// A Stop or SubagentStop hook kept Claude working.
+    /// A Stop or SubagentStop hook's feedback ("Stop hook feedback:"): a blocking hook sent
+    /// Claude back to work.
     StopHook,
+    /// A Stop hook stopped Claude (`continue: false`; the summary's `preventedContinuation`),
+    /// with its `stopReason`.
+    HookStopped,
     Memory,
     /// The session recap shown on returning to the terminal.
     Recap,

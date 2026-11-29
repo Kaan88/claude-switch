@@ -455,6 +455,20 @@ impl Chat {
         }
     }
 
+    /// For a tab that shows the terminal (Chat off) while a goal watches it: what the gate's stages
+    /// would do about a bell, without touching the drawer. An idle input lets it go, and a bell
+    /// noted as the reason is let go by the next record, as [`observe`](Self::observe) does.
+    pub(super) fn settle_hidden(&mut self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) {
+        let idle = self.screen_idle(term, now);
+        self.settle(idle);
+        let (_, reason) = self.decision(info, term, title, now);
+        match reason {
+            Some(Reason::Bell) => self.reason = Some(Reason::Bell),
+            _ if self.reason == Some(Reason::Bell) => self.reason = None,
+            _ => {}
+        }
+    }
+
     /// When the screen's rest could next change what Chat says: the end of the quiet time after
     /// the last output or input, and of the silence that makes a turn look stuck.
     pub(super) fn next_settle(&self, now: Instant) -> Option<Instant> {

@@ -1177,6 +1177,7 @@ fn notice_look(kind: NoticeKind) -> (&'static str, Tone, BodyKind) {
         NoticeKind::HookMessage => ("Hook", Tone::Muted, BodyKind::Plain),
         NoticeKind::PromptBlocked => ("Prompt blocked by a hook", Tone::Warning, BodyKind::Plain),
         NoticeKind::StopHook => ("Stop hook feedback", Tone::Accent, BodyKind::Plain),
+        NoticeKind::HookStopped => ("Stopped by a Stop hook", Tone::Warning, BodyKind::Plain),
         NoticeKind::Memory => ("Memory", Tone::Muted, BodyKind::Plain),
         NoticeKind::Recap => ("Recap", Tone::Muted, BodyKind::Markdown),
         NoticeKind::Info => ("Notice", Tone::Warning, BodyKind::Plain),

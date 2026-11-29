@@ -600,7 +600,8 @@ synthetic records). Anything else stays hidden rather than shown wrongly:
 | Answer to an incoming delivery | ordinary `assistant` records with `message.content` text blocks, including text before tool calls (`stop_reason: "tool_use"`) and the reply ending the turn (`"end_turn"`); their `parentUuid` links through the delivery or intervening conversation records. The reader shows complete records as they reach the file; the terminal can show text before the transcript has it |
 | Hook error | `system` `stop_hook_summary` with `hookErrors` (strings); an `attachment` `hook_non_blocking_error` (`hookName`, `stderr`) except for Stop hooks, whose summary already lists it |
 | Hook | an `attachment` `hook_system_message` (`hookName`, `content`), the hook's `systemMessage` |
-| Stop hook feedback | Claude Code's own user record starting "Stop hook feedback:"; a summary with `preventedContinuation` |
+| Stop hook feedback | Claude Code's own user record starting "Stop hook feedback:" (a blocking hook sent Claude back to work) |
+| Stopped by a Stop hook | `system` `stop_hook_summary` with `preventedContinuation: true`: the hook's `continue: false` stopped Claude, with its `stopReason` (else Claude Code's "Stop hook prevented continuation"); checked against Claude Code 2.1.332's own code, which writes the summary with the hook's stop and then ends the turn |
 | Memory | an `attachment` `nested_memory`: "Loaded" and its `displayPath` |
 | Recap | `system` `away_summary` with `content` |
 | Notice | `system` `informational` at `level: "warning"` (such as the Stop-hook block cap) |
@@ -1172,12 +1173,34 @@ for a missing turn end.
   edit racing an old reminder's record cannot be met by words about what was asked before. The
   core applies the same rule to what the window reads. And the status line must be that turn's
   final record: a tool call, a thought, another answer or any later record of the turn after the
-  text (a Stop hook's feedback or its summary, a notice of any kind but a session recap or a
-  loaded memory file; a slash command typed at rest and its output do not count) means the turn
-  has no status. And it is taken only once the CLI's screen has rested, with no turn, card,
-  output or keys, for two seconds, from the records read at that moment: a blocking Stop hook may
-  run for a while after the turn's last record before it writes anything, and until the screen
-  settles the goal shows "waiting for the turn to settle" and sends nothing. So "All green. GOAL STATUS: MET", then a commit whose hook
+  text means the turn has no status: a Stop hook's feedback (a blocking hook sent Claude back),
+  an Esc, a prompt or delivery, any notice but those below. What may follow without taking the
+  status away: a slash command typed at rest and its output, a session recap, a loaded memory
+  file, and a hook's error or `systemMessage` that did not send Claude back (a Stop hook whose
+  only fault is a non-blocking error must not keep a goal from ever being met). This holds for the
+  reminder's turn, the handover's first turn and a reminder's turn read past a delivery alike.
+  And a status is taken only once the CLI's screen has rested, with no turn, card, output or
+  keys, for two seconds, from the records read at that moment: a blocking Stop hook may run for a
+  while after the turn's last record before it writes anything. Until then the goal sends
+  nothing and its line says what keeps the screen from settling (a bell, a session that could not
+  be verified, a full-screen view, a send on its way, a turn still showing as running). If it has
+  not settled after a minute, the goal pauses with that reason instead of waiting for ever. A tab
+  that shows the terminal instead of Chat lets a turn end's bell go as Chat does (when the input
+  is idle, or with the next record), so its goal can still settle. A turn read past a delivery
+  needs no rest: the delivery's own turn shows the reminder's turn, hooks included, was over.
+
+  Known limit: an asynchronous Stop hook (`async: true`, which can wake Claude again by exiting
+  with code 2) runs after the turn has ended, and nothing of it shows in the transcript or on
+  the screen until it wakes Claude. A status taken meanwhile stands; the woken turn is one
+  Switch did not start, so it gives no status of its own.
+
+  A Stop hook that stopped Claude (`continue: false`, recorded as the Stop hooks' summary with
+  `preventedContinuation`; Claude Code 2.1.332 writes that summary and then ends the turn) ended
+  the work: the goal neither reads a status from that turn nor sends Claude back. It pauses, and
+  its line names the hook's `stopReason` (Claude Code's own "Stop hook prevented continuation"
+  when the hook gave none).
+
+  So "All green. GOAL STATUS: MET", then a commit whose hook
   fails, then a thinking-only end is not MET. A thinking block's text never counts as said: in
   Claude Code's "updates" thinking display it is shown as an answer line, and the reader marks it
   as a thought. A later turn's end never gives a status, but the reminder's own answer still

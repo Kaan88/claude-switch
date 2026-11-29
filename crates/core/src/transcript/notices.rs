@@ -29,14 +29,15 @@ pub(super) fn system(value: &Value) -> Option<(NoticeKind, String)> {
     match subtype {
         "away_summary" => Some((NoticeKind::Recap, content?)),
         "stop_hook_summary" => {
-            let errors: Vec<String> = value["hookErrors"].as_array().into_iter().flatten().filter_map(text).collect();
-            if !errors.is_empty() {
-                return Some((NoticeKind::HookError, bounded(&errors.join("\n"))));
+            // `preventedContinuation` is a hook's `continue: false`: Claude Code stops the turn
+            // ("Stop hook prevented continuation" unless the hook gave a `stopReason`). A
+            // blocking hook that sends Claude back writes "Stop hook feedback:" instead.
+            if value["preventedContinuation"] == true {
+                let reason = text(&value["stopReason"]).unwrap_or_else(|| "Stop hook prevented continuation".into());
+                return Some((NoticeKind::HookStopped, reason));
             }
-            (value["preventedContinuation"] == true).then(|| {
-                let reason = text(&value["stopReason"]).unwrap_or_else(|| "A Stop hook kept Claude working.".into());
-                (NoticeKind::StopHook, reason)
-            })
+            let errors: Vec<String> = value["hookErrors"].as_array().into_iter().flatten().filter_map(text).collect();
+            (!errors.is_empty()).then(|| (NoticeKind::HookError, bounded(&errors.join("\n"))))
         }
         // "Told Claude it may retry <command>. Auto mode checks it again; this adds no rule."
         "permission_retry" => Some((NoticeKind::Info, content?)),
@@ -132,7 +133,13 @@ mod tests {
         assert_eq!(
             sys(json!({"type":"system","subtype":"stop_hook_summary","hookErrors":[],
                 "preventedContinuation":true,"stopReason":"Tests still fail"})),
-            Some((NoticeKind::StopHook, "Tests still fail".into()))
+            Some((NoticeKind::HookStopped, "Tests still fail".into()))
+        );
+        // A hook's stop wins over its errors; without a reason, Claude Code's own words.
+        assert_eq!(
+            sys(json!({"type":"system","subtype":"stop_hook_summary","hookErrors":["broke"],
+                "preventedContinuation":true})),
+            Some((NoticeKind::HookStopped, "Stop hook prevented continuation".into()))
         );
         assert_eq!(
             sys(json!({"type":"system","subtype":"away_summary","isMeta":false,"content":"Fixed the parser."})),

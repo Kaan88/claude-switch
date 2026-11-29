@@ -337,6 +337,12 @@ impl AppState {
                 && !chat.managed_rename_in_flight()
                 && !chat.goal_withdrawing()
             {
+                // The tab shows the terminal: Chat does nothing more, but a goal still reads when
+                // the screen settles, so a turn end's bell is let go as in Chat (an idle input, or
+                // the next record after it was noted).
+                if goal {
+                    chat.settle_hidden(&pane.model.chat, &tab.term, &tab.program_title, now);
+                }
                 continue;
             }
             let reported = chat.observe_cli(&pane.model.chat, &tab.term.screen, now);

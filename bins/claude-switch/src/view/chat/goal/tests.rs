@@ -1654,28 +1654,24 @@ fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of
     tick(&mut f, SECOND);
     tick(&mut f, goal::RECORD_WAIT);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
-    assert!(!f.writes().iter().any(|w| w.starts_with(b"[200~")), "not typed a third time");
+    assert!(!f.writes().iter().any(|w| w.starts_with(b"\x1b[200~")), "not typed a third time");
 }
 
 #[test]
 fn a_status_is_taken_only_once_the_turn_has_settled_with_nothing_after_its_end() {
     use serde_json::json;
-    let summary = json!({"type":"system","subtype":"stop_hook_summary","hookErrors":[],
-        "preventedContinuation":true,"stopReason":"Run the tests first."});
-    // A blocking Stop hook's feedback, or its summary, after the MET: the turn goes on.
-    for (name, after) in [("goal-hook-feedback", rows::stop_hook()), ("goal-hook-summary", summary)] {
+    // A blocking Stop hook's feedback after the MET, alone or after the hook's summary with an
+    // error: the turn goes on.
+    let summary = json!({"type":"system","subtype":"stop_hook_summary","hookErrors":["exit 2"],
+        "preventedContinuation":false});
+    for (name, after) in
+        [("goal-hook-feedback", vec![rows::stop_hook()]), ("goal-hook-both", vec![summary, rows::stop_hook()])]
+    {
         let mut f = live();
         set(&mut f);
         reminded(&mut f);
-        let rows = [
-            rows::user(&goal::nudge(GOAL)),
-            rows::text(
-                "All green.
-
-GOAL STATUS: MET",
-            ),
-            after,
-        ];
+        let mut rows = vec![rows::user(&goal::nudge(GOAL)), rows::text("All green.\n\nGOAL STATUS: MET")];
+        rows.extend(after);
         transcript(&mut f, name, &rows);
         idle(&mut f);
         tick(&mut f, SECOND);
@@ -1689,21 +1685,14 @@ GOAL STATUS: MET",
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
-    let rows = [
-        rows::user(&goal::nudge(GOAL)),
-        rows::text(
-            "All green.
-
-GOAL STATUS: MET",
-        ),
-    ];
+    let rows = [rows::user(&goal::nudge(GOAL)), rows::text("All green.\n\nGOAL STATUS: MET")];
     transcript(&mut f, "goal-hook-running", &rows);
     f.show(WORKING_TOOL);
     for _ in 0..5 {
         tick(&mut f, SECOND);
     }
     assert!(goal(&mut f).active() && f.writes().is_empty(), "busy: no status and no reminder");
-    assert_eq!(goal(&mut f).hold, Some("waiting for the turn to settle"));
+    assert_eq!(goal(&mut f).hold, Some("the turn still shows as running"), "the reason that applies");
     f.show(PLAIN_IDLE);
     tick(&mut f, SECOND / 2);
     assert!(goal(&mut f).active(), "at rest, not yet settled");
@@ -1713,14 +1702,7 @@ GOAL STATUS: MET",
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
-    let met = [
-        rows::user(&goal::nudge(GOAL)),
-        rows::text(
-            "All green.
-
-GOAL STATUS: MET",
-        ),
-    ];
+    let met = [rows::user(&goal::nudge(GOAL)), rows::text("All green.\n\nGOAL STATUS: MET")];
     transcript(&mut f, "goal-hook-late", &met);
     f.show(WORKING_TOOL);
     tick(&mut f, SECOND);
@@ -1739,4 +1721,154 @@ GOAL STATUS: MET",
     idle(&mut f);
     tick(&mut f, SECOND);
     assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
+}
+
+#[test]
+fn a_stop_hooks_error_or_message_after_the_status_does_not_take_it_away() {
+    use serde_json::json;
+    let error = json!({"type":"system","subtype":"stop_hook_summary","hookCount":1,"hookInfos":[{"command":"x"}],
+        "hookErrors":["Failed with non-blocking status code: broke"],"preventedContinuation":false,"hasOutput":true});
+    let message = json!({"type":"attachment","attachment":{"type":"hook_system_message","hookName":"Stop",
+        "content":"Formatted the files."}});
+    for (name, after) in [("goal-hook-error", error), ("goal-hook-message", message)] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        transcript(&mut f, name, &[rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET"), after.clone()]);
+        f.show(WORKING_TOOL);
+        tick(&mut f, SECOND);
+        assert!(goal(&mut f).active(), "{name}: not before the screen settles");
+        idle(&mut f);
+        tick(&mut f, SECOND * 2);
+        assert_eq!(goal(&mut f).status, Status::Met, "{name}");
+        // A handover's first turn, and a reminder's turn read past a delivery, the same.
+        let mut f = live();
+        set(&mut f);
+        handed_over(&mut f, Some(&told(GOAL)));
+        let rows = [rows::user(HANDOVER), rows::text("GOAL STATUS: MET"), after.clone()];
+        transcript(&mut f, &format!("{name}-handover"), &rows);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(goal(&mut f).status, Status::Met, "{name}, handover");
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let rows = [rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: BLOCKED - no key"), after, rows::peer()];
+        transcript(&mut f, &format!("{name}-earlier"), &rows);
+        tick(&mut f, SECOND);
+        assert_eq!(goal(&mut f).status, Status::Paused(Paused::Blocked("no key".into())), "{name}, earlier");
+    }
+}
+
+#[test]
+fn a_stop_hook_that_stopped_claude_pauses_the_goal_with_its_reason() {
+    use serde_json::json;
+    for (reason, shown) in
+        [(Some("Out of budget for today."), "Out of budget for today."), (None, "Stop hook prevented continuation")]
+    {
+        let mut summary =
+            json!({"type":"system","subtype":"stop_hook_summary","hookErrors":[],"preventedContinuation":true});
+        if let Some(reason) = reason {
+            summary["stopReason"] = json!(reason);
+        }
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        transcript(
+            &mut f,
+            "goal-hook-stopped",
+            &[rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET"), summary],
+        );
+        idle(&mut f);
+        tick(&mut f, SECOND * 3);
+        assert_eq!(goal(&mut f).status, Status::Paused(Paused::HookStopped(shown.into())));
+        assert!(f.writes().is_empty(), "no reminder sends Claude back");
+        assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "not met");
+        assert_eq!(goal(&mut f).state_note(), Some(format!("a Stop hook stopped Claude: {shown}")));
+    }
+}
+
+#[test]
+fn a_stop_hooks_feedback_after_the_status_refuses_it_on_the_earlier_path_and_commands_do_not() {
+    // The reminder's turn said MET, a blocking Stop hook sent Claude back (and it ended again with
+    // nothing more), then a peer's message started a turn.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET"), rows::stop_hook(), rows::peer()];
+    transcript(&mut f, "goal-earlier-feedback", &rows);
+    tick(&mut f, SECOND);
+    assert!(goal(&mut f).active());
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    // A `/model` typed at rest after the status, then the peer: the status counts.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [
+        rows::user(&goal::nudge(GOAL)),
+        rows::text("GOAL STATUS: BLOCKED - no key"),
+        rows::command("/model", "opus"),
+        rows::stdout("Set model to Opus"),
+        rows::peer(),
+    ];
+    transcript(&mut f, "goal-earlier-command", &rows);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Blocked("no key".into())));
+}
+
+#[test]
+fn a_status_that_never_settles_pauses_the_goal_and_says_why() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    transcript(&mut f, "goal-unverified", &[rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET")]);
+    idle(&mut f);
+    f.chat().identity_unverified = true;
+    tick(&mut f, SECOND * 3);
+    let why = "the session could not be verified; check the terminal";
+    assert_eq!(goal(&mut f).hold, Some(why));
+    for _ in 0..4 {
+        tick(&mut f, goal::RECORD_WAIT / 2);
+    }
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Unsettled(why)));
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+#[test]
+fn a_tab_showing_the_terminal_lets_a_turn_ends_bell_go_and_still_settles() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    // The turn ended with a bell while the input held text typed in the terminal: the bell is
+    // the reason the screen has not settled.
+    let met = [rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET")];
+    transcript(&mut f, "goal-terminal-view", &met);
+    f.chat().enabled = false;
+    input_holds(&mut f, "a note");
+    f.chat().bell = true;
+    tick(&mut f, SECOND * 3);
+    assert_eq!(goal(&mut f).hold, Some("the terminal rang its bell; check the terminal"));
+    // The input is idle for a moment (the note cleared): the bell is let go there, as in Chat,
+    // so once the note is typed again the screen can settle and the status is taken.
+    f.show(PLAIN_IDLE);
+    tick(&mut f, SECOND);
+    assert!(goal(&mut f).active(), "not settled yet");
+    input_holds(&mut f, "a note");
+    tick(&mut f, SECOND * 3);
+    assert_eq!(goal(&mut f).status, Status::Met);
+}
+
+#[test]
+fn a_transcript_read_again_from_scratch_drops_the_reminder_and_sends_it_again() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    // Read again as a new generation: the reminder's MET there is not taken (its offsets are the
+    // old reading's), and the reminder goes again.
+    transcript(&mut f, "goal-generation", &[rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET")]);
+    f.tab().pane.as_mut().unwrap().model.chat.generation += 1;
+    idle(&mut f);
+    reminded(&mut f);
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 2));
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
 }

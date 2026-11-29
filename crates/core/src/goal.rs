@@ -240,6 +240,11 @@ pub enum Paused {
     Lost,
     /// The reminder's turn fell out of the bounded transcript history before it was verified.
     History,
+    /// A Stop hook stopped Claude (`continue: false`), with its stop reason: the hook ended the
+    /// work, so no reminder sends Claude back to it.
+    HookStopped(String),
+    /// A turn ended with a status, but the screen never settled so it could be taken; with why.
+    Unsettled(&'static str),
     /// A subagent still ran when the wait for background work was over: nothing is typed while
     /// an agent may ask for permission.
     Agents,
@@ -306,6 +311,8 @@ pub struct Goal {
     mcp_skipped: BTreeSet<(String, u64)>,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
+    /// Since when a status has waited for the screen to settle.
+    unsettled: Option<Instant>,
     /// The last reminder was absorbed by Claude Code as a queued message into another turn and
     /// sent again once instead of pausing as lost; cleared when a reminder's own turn is seen.
     requeued: bool,
@@ -330,6 +337,12 @@ pub struct Facts<'a> {
     /// so no Stop hook or other step of the turn is still running: only then is a status taken
     /// from a turn that just ended.
     pub settled: bool,
+    /// Why the screen has not settled (a bell, an unverified session, a full-screen view, a
+    /// turn still running…), when it has not.
+    pub unsettled: Option<&'static str>,
+    /// A Stop hook stopped Claude at the end of the turn read now (after the goal's start): its
+    /// stop reason.
+    pub hook_stop: Option<String>,
     /// The newest prompt of the main session at or past [`Goal::judged_from`] that the user sent
     /// (not a reminder, not a slash command).
     pub user_prompt: Option<u64>,
@@ -419,6 +432,7 @@ impl Goal {
             mcp_timed_out: BTreeSet::new(),
             mcp_skipped: BTreeSet::new(),
             lost: None,
+            unsettled: None,
             requeued: false,
             generation: None,
         })
@@ -454,6 +468,7 @@ impl Goal {
             mcp_timed_out: BTreeSet::new(),
             mcp_skipped: BTreeSet::new(),
             lost: None,
+            unsettled: None,
             requeued: false,
             generation: None,
         })
@@ -517,10 +532,14 @@ impl Goal {
         self.sent = None;
         self.reply = None;
         self.background = None;
-        // Each task keeps its clock; only the ones skipped now stop being timed.
+        // Each task keeps the time it first held the goal, and nothing is timed while the goal is
+        // paused: a task still open after a long pause has used up its wait and pauses the goal
+        // again at the next turn end (Resume from that pause skips it). Only the tasks skipped
+        // now stop being timed; a task that closed meanwhile is dropped at the next look.
         let skipped = &self.mcp_skipped;
         self.mcp_wait.retain(|task, _| !skipped.contains(task));
         self.lost = None;
+        self.unsettled = None;
         self.requeued = false;
     }
 
@@ -622,6 +641,10 @@ impl Goal {
                 Some("an MCP background task has not reported; Resume stops waiting for it".into())
             }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
+            Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
+            Status::Paused(Paused::Unsettled(why)) => {
+                Some(format!("the turn's status could not be read, the screen did not settle: {why}"))
+            }
         }
     }
 
@@ -699,6 +722,13 @@ impl Goal {
             // Never apply the answer that put us to sleep again, even after a local command.
             self.floor = Some(end.saturating_add(1).max(self.floor.unwrap_or(0)));
         }
+        // A Stop hook stopped Claude: the hook ended the work, so the goal pauses and says so
+        // rather than sending Claude back to it.
+        if let Some(why) = &f.hook_stop {
+            self.status = Status::Paused(Paused::HookStopped(why.clone()));
+            self.hold = None;
+            return Step::Wait;
+        }
         let ended = match (f.ended, self.sent) {
             // The last reminder must be on record, and its turn over.
             (Some(end), Some(sent)) => f.nudge_prompt.filter(|at| *at >= sent && end > *at).map(|_| end),
@@ -755,10 +785,19 @@ impl Goal {
         if f.signal.is_some() && (own || handover_turn) && !f.settled {
             // A status from a turn that just ended: taken only once the screen has rested, so a
             // Stop hook still running (before it wrote anything) can go on first. The records
-            // are read again then.
-            self.hold = Some(WAIT_SETTLE);
+            // are read again then. Not for ever: after a while the goal pauses and says why.
+            let why = f.unsettled.unwrap_or(WAIT_SETTLE);
+            let since = *self.unsettled.get_or_insert(now);
+            if now.saturating_duration_since(since) >= RECORD_WAIT {
+                self.status = Status::Paused(Paused::Unsettled(why));
+                self.hold = None;
+                self.unsettled = None;
+            } else {
+                self.hold = Some(why);
+            }
             return Step::Wait;
         }
+        self.unsettled = None;
         if self.floor.is_none() {
             // After a handover: its first turn has ended; the user's messages count from here.
             self.floor = Some(end);
@@ -824,7 +863,12 @@ impl Goal {
         self.reply = None;
         self.background = None;
         self.lost = None;
+        self.unsettled = None;
         self.mcp_from = self.mcp_from.min(end);
+        // MCP tasks are known by their start's offset, which belonged to the old reading.
+        self.mcp_wait.clear();
+        self.mcp_skipped.clear();
+        self.mcp_timed_out.clear();
         if let Status::Waiting(_) = self.status {
             // Anything recorded from here on wakes it.
             self.status = Status::Waiting(end.saturating_sub(1));
@@ -1666,6 +1710,83 @@ mod tests {
         f.settled = true;
         carried.step(&f, now);
         assert_eq!(carried.status, Status::Met);
+    }
+
+    #[test]
+    fn a_status_that_never_settles_pauses_with_the_reason_that_applies() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.reminder_answer = true;
+        f.settled = false;
+        f.unsettled = Some("the terminal rang its bell; check the terminal");
+        g.step(&f, now);
+        assert_eq!(g.hold, Some("the terminal rang its bell; check the terminal"));
+        assert_eq!(g.step(&f, now + RECORD_WAIT - Duration::from_secs(1)), Step::Wait);
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Unsettled("the terminal rang its bell; check the terminal")));
+        // Settling in between starts the bound again.
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.reminder_answer = true;
+        f.settled = false;
+        g.step(&f, now);
+        f.signal = None;
+        f.settled = true;
+        f.limit = 50;
+        g.step(&f, now + RECORD_WAIT / 2);
+        g.sent(301, 0);
+        f.nudge_prompt = Some(302);
+        f.ended = Some(400);
+        f.signal = Some(Signal::Met);
+        f.settled = false;
+        g.step(&f, now + RECORD_WAIT);
+        assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(WAIT_SETTLE)));
+    }
+
+    #[test]
+    fn a_stop_hook_that_stopped_claude_pauses_the_goal_instead_of_sending_it_back() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.reminder_answer = true;
+        f.hook_stop = Some("Out of budget".into());
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::HookStopped("Out of budget".into())));
+        assert_eq!(g.state_note().as_deref(), Some("a Stop hook stopped Claude: Out of budget"));
+        // The user's own message still wins.
+        let (mut g, mut f) = (goal(), facts());
+        f.user_prompt = Some(200);
+        f.hook_stop = Some("x".into());
+        f.ended = Some(300);
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Paused(Paused::User));
+    }
+
+    #[test]
+    fn a_rewritten_transcript_forgets_the_mcp_tasks_known_by_old_offsets() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.mcp = &[("stuck", 120)];
+        g.step(&f, now);
+        g.step(&f, now + BACKGROUND_WAIT);
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        g.resume(160, None);
+        assert!(!g.holds_mcp("stuck", 120));
+        f.generation = 1;
+        f.transcript_end = 90;
+        f.mcp = &[("other", 120)];
+        g.step(&f, now + BACKGROUND_WAIT);
+        assert!(g.mcp_skipped.is_empty() && g.mcp_timed_out.is_empty());
+        assert!(g.holds_mcp("stuck", 120), "its offset belonged to the old reading");
+        assert_eq!(g.hold, Some(WAIT_MCP), "and a task seen there starts its own wait");
     }
 
     #[test]

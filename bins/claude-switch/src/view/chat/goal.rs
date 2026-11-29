@@ -205,6 +205,32 @@ fn rests(tab: &Tab, now: Instant) -> bool {
         && !chat.command_in_flight()
 }
 
+/// Why the screen has not settled, in a few words (see [`settled`]).
+fn unrest(tab: &Tab, now: Instant) -> &'static str {
+    use super::Reason;
+    let Some(pane) = tab.pane.as_ref() else { return "the tab has no terminal" };
+    let chat = &pane.chat;
+    let (gate, reason) = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
+    match reason {
+        Some(Reason::Bell) => return "the terminal rang its bell; check the terminal",
+        Some(Reason::Identity) => return "the session could not be verified; check the terminal",
+        Some(Reason::Ended) => return "Claude Code has ended",
+        Some(Reason::Slash) => return "a Claude Code command is shown in the terminal",
+        Some(_) => return "Claude Code is waiting for an answer",
+        None => {}
+    }
+    if tab.term.screen.modes().alt_screen {
+        return "the terminal shows a full-screen view";
+    }
+    if chat.locked() || chat.command_in_flight() {
+        return "a send is on its way";
+    }
+    if !chat.screen_resting(&tab.term, now) && !chat.screen_idle(&tab.term, now) && gate != super::Gate::Running {
+        return "the Claude Code input is not at rest";
+    }
+    "the turn still shows as running"
+}
+
 /// How long the CLI's screen must rest before a status is taken from a turn that just ended: a
 /// Stop hook may run after the turn's last record before it writes anything.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -215,6 +241,21 @@ fn settled(tab: &Tab, now: Instant) -> bool {
     let chat = &pane.chat;
     let quiet = |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE);
     chat.demo || rests(tab, now) && quiet(chat.last_output) && quiet(chat.last_input)
+}
+
+/// What may follow a turn's end without the turn having gone on: a slash command typed at rest and
+/// its output, a session recap, a loaded memory file, and a hook's error or message that did not
+/// send Claude back (a Stop hook's non-blocking error, a `systemMessage`). A Stop hook's feedback,
+/// its stop, an Esc, a prompt or delivery, a tool or an answer is not.
+fn after_end(kind: &ItemKind) -> bool {
+    local_command(kind)
+        || matches!(
+            kind,
+            ItemKind::Notice {
+                kind: NoticeKind::Recap | NoticeKind::Memory | NoticeKind::HookError | NoticeKind::HookMessage,
+                ..
+            }
+        )
 }
 
 /// What the transcript says: the user's own newest prompt and the newest recorded reminder from
@@ -230,6 +271,7 @@ struct Read {
     handover_turn: bool,
     earlier_signal: Option<(u64, u64, Signal)>,
     queued_nudge: Option<u64>,
+    hook_stop: Option<String>,
     reminder_end: Option<u64>,
     reminder_history_unknown: bool,
 }
@@ -324,7 +366,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         if !goal::same_prompt(text, sent) || prompts.next().is_some() {
             return None;
         }
-        let (end, _) = items.iter().rev().find(|(_, item)| !local_command(&item.kind))?;
+        let (end, _) = items.iter().rev().find(|(_, item)| !after_end(&item.kind))?;
         let end = end.offset;
         let prompt_inside =
             range(first.saturating_add(1), end).any(|(_, item)| matches!(item.kind, ItemKind::Prompt { .. }));
@@ -346,10 +388,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             .filter(|(latest, _)| own_turn && *latest >= turn)
             .and(ended)
             .filter(|end| {
-                items.range(ItemId { offset: end.saturating_add(1), block: 0 }..).all(|(_, item)| {
-                    local_command(&item.kind)
-                        || matches!(item.kind, ItemKind::Notice { kind: NoticeKind::Recap | NoticeKind::Memory, .. })
-                })
+                items.range(ItemId { offset: end.saturating_add(1), block: 0 }..).all(|(_, item)| after_end(&item.kind))
             })
             .and_then(|end| final_text(turn, end)),
     }
@@ -391,15 +430,18 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             !range(at.saturating_add(1), *end).any(|(_, item)| matches!(item.kind, ItemKind::Prompt { .. }))
                 && !items
                     .range(ItemId { offset: end.saturating_add(1), block: 0 }..ItemId { offset: *next, block: 0 })
-                    .any(|(_, item)| {
-                        !matches!(item.kind, ItemKind::Notice { kind: NoticeKind::Recap | NoticeKind::Memory, .. })
-                    })
+                    .any(|(_, item)| !after_end(&item.kind))
         })
         .and_then(|(at, _, end)| Some((at, end, goal::signal(final_text(at.saturating_add(1), end)?)?)));
     if over_before_delivery.is_some() && prior_end.is_none() {
         // The delivery's end cannot substitute for the end of an interrupted reminder.
         nudge_prompt = None;
     }
+    // A Stop hook stopped Claude in the turn read now (since the goal's start).
+    let hook_stop = items.range(ItemId { offset: turn, block: 0 }..).rev().find_map(|(_, item)| match &item.kind {
+        ItemKind::Notice { kind: NoticeKind::HookStopped, text } => Some(text.clone()),
+        _ => None,
+    });
     let empty = info.latest.is_none() && info.prompt.is_none() && items.is_empty() && !pane.chat.first_sent;
     let reminder_end = prior_end.or_else(|| ended.filter(|_| reminder_answer));
     Read {
@@ -413,6 +455,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         handover_turn,
         earlier_signal,
         queued_nudge,
+        hook_stop,
         reminder_end,
         reminder_history_unknown,
     }
@@ -541,6 +584,7 @@ impl AppState {
             facts.generation = pane.model.chat.generation;
             facts.transcript_end = transcript_end(pane);
             facts.settled = settled(tab, now);
+            facts.unsettled = (!facts.settled).then(|| unrest(tab, now));
             let read = read(pane, goal);
             facts.user_prompt = read.user_prompt;
             facts.nudge_prompt = read.nudge_prompt;
@@ -553,6 +597,7 @@ impl AppState {
             facts.handover_turn = read.handover_turn;
             facts.earlier_signal = read.earlier_signal;
             facts.queued_nudge = read.queued_nudge;
+            facts.hook_stop = read.hook_stop;
             facts.reminder_end = read.reminder_end;
             facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
