@@ -334,6 +334,7 @@ fn a_handover_in_place_freezes_the_goal_and_sets_it_again_on_the_new_session() {
         stage: Stage::Follow,
         since: now,
         delete_original: false,
+        goal: None,
     });
     // The turn has ended and the prompt is idle, but the handover has the tab: no reminder, and
     // the tab moving to the new session is not "another session underneath".
@@ -370,7 +371,7 @@ fn a_handover_into_a_new_tab_moves_the_goal_there() {
     let new = crate::tabs::NewTab { label: "new".into(), color: [0; 3], session: Some(NEW.into()), account: None };
     let to = f.app.tabs.open(new, crate::term::Term::empty((40, 8)));
     f.tab().goal.as_mut().unwrap().nudges = 3;
-    f.app.carry_goal(OLD, NEW, to);
+    f.app.carry_goal(OLD, NEW, to, None);
     assert!(f.app.tabs.get(old).unwrap().goal.is_none(), "the old session was handed over");
     let carried = f.app.tabs.get(to).unwrap().goal.clone().expect("carried");
     assert_eq!((carried.session.as_str(), carried.nudges, carried.active()), (NEW, 0, true));
@@ -378,7 +379,7 @@ fn a_handover_into_a_new_tab_moves_the_goal_there() {
     // Handed over from the list or the command line, with no tab that had it: paused.
     assert!(f.app.marks.set_goal(OLD, "Another goal"));
     f.app.tabs.get_mut(to).unwrap().goal = None;
-    f.app.carry_goal(OLD, NEW, to);
+    f.app.carry_goal(OLD, NEW, to, None);
     let carried = f.app.tabs.get(to).unwrap().goal.clone().expect("carried");
     assert_eq!((carried.text.as_str(), carried.status), ("Another goal", Status::Paused(Paused::Restored)));
 }
@@ -557,15 +558,15 @@ fn with_read_only_marks_a_cleared_or_carried_goal_does_not_come_back_and_a_newer
     f.app.clear_goal(id);
     assert!(!tick(&mut f, SECOND) && f.tab().goal.is_none(), "not read back as a paused goal");
     set(&mut f);
-    f.app.carry_goal(OLD, NEW, id);
+    f.app.carry_goal(OLD, NEW, id, None);
     assert_eq!(goal(&mut f).session, NEW);
     assert_eq!((f.app.marks.goal(OLD), f.app.marks.goal(NEW)), (None, Some(GOAL)));
     // A handover of a session without a goal leaves the goal the tab has for its new session.
     let other = "cccccccc-0000-4000-8000-000000000003";
-    f.app.carry_goal(other, NEW, id);
+    f.app.carry_goal(other, NEW, id, None);
     assert_eq!((goal(&mut f).session.as_str(), goal(&mut f).text.as_str()), (NEW, GOAL));
     assert!(f.app.marks.set_goal(other, "A different goal from the old session"));
-    f.app.carry_goal(other, NEW, id);
+    f.app.carry_goal(other, NEW, id, None);
     assert_eq!(goal(&mut f).text, GOAL, "the destination's goal also wins over a carried goal");
     assert_eq!((f.app.marks.goal(other), f.app.marks.goal(NEW)), (None, Some(GOAL)));
 }
@@ -1018,7 +1019,7 @@ fn a_carried_goal_in_a_new_tab_waits_at_idle_for_the_handover_prompt() {
     let mut f = live();
     set(&mut f);
     let id = f.tab().id;
-    f.app.carry_goal(OLD, NEW, id);
+    f.app.carry_goal(OLD, NEW, id, None);
     f.tab().session = Some(NEW.into());
     f.tab().resume_id = Some(NEW.into());
     f.tab().pane.as_mut().unwrap().model.chat = Default::default();
@@ -1354,6 +1355,104 @@ fn a_status_before_a_stop_hook_continued_the_turn_is_not_read_after_a_notificati
     let kind = NoticeKind::Interrupted;
     record(&mut f, 140, ItemKind::Notice { kind, text: "Request interrupted by user".into() });
     notification_turn(&mut f, 150, "Noted the notification.");
+    tick(&mut f, SECOND);
+    assert_ne!(goal(&mut f).status, Status::Met);
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+const HANDOVER: &str = "## Goal\n\n> Port the tile cache.\n\nThis is the handover.";
+
+/// The tab moved to `NEW` by Switch's handover, which told it `told`; the new session's
+/// transcript is still empty.
+fn handed_over(f: &mut Live, told: Option<&goal::Handover>) {
+    let id = f.tab().id;
+    f.app.carry_goal(OLD, NEW, id, told);
+    f.tab().session = Some(NEW.into());
+    f.tab().resume_id = Some(NEW.into());
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.chat = Default::default();
+    model.items.clear();
+}
+
+fn told(goal_text: &str) -> goal::Handover {
+    goal::Handover::new(&format!("{HANDOVER}\n\n{}", goal::handover_section(goal_text)), HANDOVER.into())
+}
+
+#[test]
+fn a_handovers_first_turn_gives_a_status_only_for_the_goal_text_it_named() {
+    // Named the goal as it is: the first turn's MET counts.
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    prompt(&mut f, 0, HANDOVER);
+    answer(&mut f, 100, "Done from the handover.\n\nGOAL STATUS: MET");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Met);
+    // Edited while the handover waited: the document still names the old wording, so the first
+    // turn's MET (about that wording) does not end the edited goal; its first reminder goes.
+    let mut f = live();
+    set(&mut f);
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Make the tile cache tests pass, then the docs");
+    handed_over(&mut f, Some(&told(GOAL)));
+    prompt(&mut f, 0, HANDOVER);
+    answer(&mut f, 100, "Done from the handover.\n\nGOAL STATUS: MET");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert_eq!(f.app.marks.goal(NEW), Some("Make the tile cache tests pass, then the docs"));
+    assert_eq!(f.writes().len(), 1, "the first reminder is typed");
+    // A handover written without a goal section (the goal was set after it was written).
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&goal::Handover::new(HANDOVER, HANDOVER.into())));
+    prompt(&mut f, 0, HANDOVER);
+    answer(&mut f, 100, "GOAL STATUS: MET");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+}
+
+#[test]
+fn the_first_turn_a_carried_goal_sees_counts_only_if_the_handover_started_it() {
+    // A notification's turn after the handover's (which the goal did not see: a subagent's view
+    // was open), ending with MET.
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    prompt(&mut f, 0, HANDOVER);
+    answer(&mut f, 40, "I read the handover.");
+    f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(60);
+    answer(&mut f, 100, "The task reported.\n\nGOAL STATUS: MET");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert_eq!(f.writes().len(), 1, "no status: the first reminder goes");
+    // A message the user typed in the terminal started the turn the goal first sees.
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    prompt(&mut f, 0, HANDOVER);
+    answer(&mut f, 40, "I read the handover.");
+    prompt(&mut f, 60, "Also run the docs build");
+    answer(&mut f, 100, "GOAL STATUS: MET");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_ne!(goal(&mut f).status, Status::Met);
+}
+
+#[test]
+fn the_reminder_typed_by_the_user_before_switch_sent_one_gives_no_status() {
+    let mut f = live();
+    f.chat().editor.set("my draft".into());
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "the draft holds Switch's reminder");
+    // The user sends the reminder's words by hand; that turn ends with MET.
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    answer(&mut f, 150, "GOAL STATUS: MET");
+    idle(&mut f);
     tick(&mut f, SECOND);
     assert_ne!(goal(&mut f).status, Status::Met);
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL));

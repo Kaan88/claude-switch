@@ -19,6 +19,8 @@ pub struct NewHandover {
     pub parent: String,
     name: String,
     expected_marks: Option<Marks>,
+    /// The goal its document names and its first message (`goal::Handover`).
+    pub handover: claude_switch_core::goal::Handover,
 }
 
 impl NewHandover {
@@ -178,6 +180,7 @@ pub fn prepare(
         parent: session.id.clone(),
         name,
         expected_marks: None,
+        handover: claude_switch_core::goal::Handover::new(text, first_prompt(text, saved)?),
     })
 }
 
@@ -214,7 +217,7 @@ impl AppState {
         }
         if let Ok(tab) = result {
             // The goal Switch keeps for the old session goes on in the new tab.
-            self.carry_goal(&request.parent, &request.id, tab);
+            self.carry_goal(&request.parent, &request.id, tab, Some(&request.handover));
         }
         if result.is_err() {
             // Roll back only the mark we added. The original session was never touched.
@@ -449,6 +452,7 @@ mod tests {
             name: "Source name · continued".into(),
             account,
             expected_marks: None,
+            handover: claude_switch_core::goal::Handover::new("", String::new()),
         };
         assert!(st.open_handover_tab(request).unwrap_err().contains("Could not start"));
         let marks = Marks::load(&roots).unwrap();

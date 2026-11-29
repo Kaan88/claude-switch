@@ -186,10 +186,40 @@ fn reason(text: &str) -> String {
 /// status line before the first reminder.
 pub fn handover_section(goal: &str) -> String {
     format!(
-        "## Goal kept by Claude Switch\n\n> {}\n\nClaude Switch carries this goal into the new chat and, after a \
-         turn has ended, asks to continue toward it. {STATUS_TAIL}\n",
+        "{HANDOVER_HEADING}\n\n> {}\n\nClaude Switch carries this goal into the new chat and, after a turn has \
+         ended, asks to continue toward it. {STATUS_TAIL}\n",
         goal.trim()
     )
+}
+
+const HANDOVER_HEADING: &str = "## Goal kept by Claude Switch";
+
+/// The goal a handover document names in its goal section (what the new session's first turn
+/// was told), as [`clean`] keeps it; `None` without the section.
+pub fn handover_goal(markdown: &str) -> Option<String> {
+    let mut lines = markdown.lines().skip_while(|line| line.trim_end() != HANDOVER_HEADING).skip(1);
+    let line = lines.find(|line| !line.trim().is_empty())?;
+    clean(line.trim_start().strip_prefix('>')?)
+}
+
+/// What a handover told the session it continues in: the goal its document names, and its
+/// first message (the document, or a request to read its file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handover {
+    pub goal: Option<String>,
+    pub prompt: String,
+}
+
+impl Handover {
+    pub fn new(document: &str, prompt: String) -> Self {
+        Self { goal: handover_goal(document), prompt }
+    }
+}
+
+/// Whether a recorded prompt is `sent`, spacing aside (Claude Code may record line ends of a
+/// pasted message differently).
+pub fn same_prompt(recorded: &str, sent: &str) -> bool {
+    squash(recorded) == squash(sent)
 }
 
 /// Why a goal is not sending reminders.
@@ -246,6 +276,11 @@ pub struct Goal {
     /// goal). `None` after a handover: the new session's first prompt is the handover itself, so
     /// judging starts with its first ended turn.
     floor: Option<u64>,
+    /// While `floor` is `None`: the handover's first message, when its document named this
+    /// goal's current text. Only that turn (the session's first prompt, that very message) may
+    /// give a status before the goal's own reminder; a goal edited after the handover was
+    /// written, or one it never named, has no such turn.
+    handover: Option<String>,
     /// Where the transcript ended when the last reminder went: the next one needs that reminder
     /// recorded at or past it, and a turn end after it.
     sent: Option<u64>,
@@ -293,6 +328,9 @@ pub struct Facts<'a> {
     pub empty: bool,
     /// The handover prompt has been recorded; only then can its first turn be missing an end.
     pub handover_started: bool,
+    /// The turn that ended is the session's first, started by the handover's own first message
+    /// ([`Goal::handover_prompt`]) and by nothing else.
+    pub handover_turn: bool,
     /// What Claude's answers of the turn that ended say about the goal.
     pub signal: Option<Signal>,
     /// A delivery or new assistant text that can wake a waiting goal.
@@ -309,6 +347,9 @@ pub struct Facts<'a> {
     /// The MCP background tasks still awaiting a notification: their IDs and the transcript
     /// offsets of the calls that started them.
     pub mcp: &'a [(&'a str, u64)],
+    /// MCP tasks seen closed (reported, failed or stopped): a skipped one is forgotten only then,
+    /// not when it merely drops out of the list (a transcript read again from a later point).
+    pub mcp_closed: &'a [(&'a str, u64)],
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a
@@ -347,6 +388,7 @@ impl Goal {
             total: 0,
             hold: None,
             floor: Some(end),
+            handover: None,
             sent: None,
             reply: None,
             background: None,
@@ -367,7 +409,8 @@ impl Goal {
 
     /// The same goal in the session a handover continued in: the counter starts again, and a
     /// paused goal stays paused. A met goal is not carried.
-    pub fn carried(&self, session: &str) -> Option<Self> {
+    pub fn carried(&self, session: &str, handover: Option<&Handover>) -> Option<Self> {
+        let told = handover.filter(|h| h.goal.as_deref() == Some(self.text.as_str())).map(|h| h.prompt.clone());
         (self.status != Status::Met).then(|| Self {
             text: self.text.clone(),
             session: session.to_owned(),
@@ -377,6 +420,7 @@ impl Goal {
             total: self.total,
             hold: None,
             floor: None,
+            handover: told,
             sent: None,
             reply: None,
             background: None,
@@ -404,6 +448,11 @@ impl Goal {
     /// The offset from which Claude's answers are read for goal signals: what was
     /// said before the goal was set or resumed is not about it. `None` after a handover, whose
     /// first turn already knows the phrases.
+    /// The handover's first message, while its first turn may still give a status.
+    pub fn handover_prompt(&self) -> Option<&str> {
+        self.handover.as_deref().filter(|_| self.floor.is_none())
+    }
+
     pub fn answers_from(&self) -> Option<u64> {
         match self.status {
             Status::Waiting(end) => Some(end.saturating_add(1).max(self.floor.unwrap_or(0))),
@@ -562,8 +611,8 @@ impl Goal {
             return Step::Wait;
         }
         self.hold = None;
-        // A skipped task that is no longer open is forgotten.
-        self.mcp_skipped.retain(|(id, at)| f.mcp.iter().any(|(open, start)| open == id && start == at));
+        // A skipped task seen closed is forgotten.
+        self.mcp_skipped.retain(|(id, at)| !f.mcp_closed.iter().any(|(closed, start)| closed == id && start == at));
         let mcp: BTreeSet<(&str, u64)> = f.mcp.iter().copied().filter(|(id, at)| self.holds_mcp(id, *at)).collect();
         if mcp.is_empty() {
             self.mcp_wait = None;
@@ -622,12 +671,17 @@ impl Goal {
         self.lost = None;
         // The handover's first turn knows the status line (the handover told it); after that, only
         // a turn the goal's own reminder started speaks for the goal.
-        let handover_turn = self.floor.is_none();
-        if handover_turn {
+        let handover_turn = self.handover_prompt().is_some() && f.handover_turn;
+        if self.floor.is_none() {
             // After a handover: its first turn has ended; the user's messages count from here.
             self.floor = Some(end);
+            self.handover = None;
         }
-        if let Some(signal) = f.signal.as_ref().filter(|_| f.reminder_answer || handover_turn) {
+        // Only a reminder Switch entered for this text (at or past the floor: `sent` is reset on
+        // set, edit and Resume) starts a turn that speaks for the goal; the user typing the same
+        // words does not.
+        let own = f.reminder_answer && self.sent.is_some();
+        if let Some(signal) = f.signal.as_ref().filter(|_| own || handover_turn) {
             self.accept_signal(signal, end, f.reminder_answer);
             return Step::Wait;
         }
@@ -917,7 +971,7 @@ mod tests {
         f.empty = true;
         assert_eq!(g.step(&f, now), Step::Send);
         // After a handover the new session's own first message is still on its way.
-        let mut carried = goal().carried(T).unwrap();
+        let mut carried = goal().carried(T, None).unwrap();
         f.session = Some(T);
         f.idle = true;
         assert_eq!(carried.step(&f, now), Step::Changed);
@@ -986,11 +1040,14 @@ mod tests {
         }
         // The handover's first turn knows the status line; the turn after it does not count
         // unless the reminder started it.
-        let mut carried = goal().carried(T).unwrap();
+        let told = Handover::new(&handover_section(&goal().text), "the handover".into());
+        let mut carried = goal().carried(T, Some(&told)).unwrap();
         let mut f = facts();
         f.session = Some(T);
         f.ended = Some(40);
+        f.handover_turn = true;
         assert_eq!(carried.step(&f, now), Step::Send);
+        f.handover_turn = false;
         carried.sent(41);
         f.nudge_prompt = Some(41);
         f.ended = Some(90);
@@ -1015,14 +1072,70 @@ mod tests {
         f.reminder_answer = true;
         g.step(&f, now);
         assert_eq!(g.status, Status::Met, "not 'paused at the limit'");
-        // A handover told the new chat the phrases: its first turn may already use them.
-        let mut carried = goal().carried(T).unwrap();
+        // A handover told the new chat the status line: its first turn may already use it.
+        let told = Handover::new(&handover_section(&goal().text), "the handover".into());
+        let mut carried = goal().carried(T, Some(&told)).unwrap();
         let mut f = facts();
         f.session = Some(T);
         f.ended = Some(40);
+        f.handover_turn = true;
         f.signal = Some(Signal::Blocked(String::new()));
         carried.step(&f, now);
         assert_eq!(carried.status, Status::Paused(Paused::Blocked(String::new())));
+    }
+
+    #[test]
+    fn only_the_handovers_own_first_turn_for_the_goal_it_names_gives_a_status_before_a_reminder() {
+        let now = Instant::now();
+        let section = handover_section(&goal().text);
+        assert_eq!(
+            handover_goal(&format!("## Goal\n\n> x\n\n{section}\n## Files\n")).as_deref(),
+            Some(goal().text.as_str())
+        );
+        assert_eq!(handover_goal("## Goal\n\n> Port the parser\n"), None, "the summary's own goal is not it");
+        let first_turn = |goal: Goal, handover_turn: bool| {
+            let mut f = facts();
+            f.session = Some(T);
+            f.ended = Some(40);
+            f.handover_turn = handover_turn;
+            f.signal = Some(Signal::Met);
+            let mut goal = goal;
+            let step = goal.step(&f, now);
+            (step, goal.status)
+        };
+        let told = Handover::new(&section, "the handover".into());
+        // Edited while the handover was waiting: the document names the old wording.
+        let mut edited = goal();
+        edited.text = "Make the tile cache tests pass, then the docs".into();
+        assert_eq!(first_turn(edited.carried(T, Some(&told)).unwrap(), true), (Step::Send, Status::Active));
+        // A handover without a goal section (the goal was set after it was written).
+        let untold = Handover::new("## Goal\n\n> something\n", "the handover".into());
+        assert_eq!(first_turn(goal().carried(T, Some(&untold)).unwrap(), true), (Step::Send, Status::Active));
+        assert_eq!(first_turn(goal().carried(T, None).unwrap(), true), (Step::Send, Status::Active));
+        // The first turn the goal sees is not the handover's (a notification's, the user's).
+        assert_eq!(first_turn(goal().carried(T, Some(&told)).unwrap(), false), (Step::Send, Status::Active));
+        // The handover's own turn, for the goal it names.
+        assert_eq!(first_turn(goal().carried(T, Some(&told)).unwrap(), true), (Step::Changed, Status::Met));
+        // The exception ends with that turn.
+        let mut carried = goal().carried(T, Some(&told)).unwrap();
+        let mut f = facts();
+        f.session = Some(T);
+        f.ended = Some(40);
+        assert_eq!(carried.step(&f, now), Step::Send);
+        assert_eq!(carried.handover_prompt(), None);
+    }
+
+    #[test]
+    fn the_users_own_copy_of_the_reminder_never_gives_a_status() {
+        let now = Instant::now();
+        // Before Switch sent any reminder, a turn started by the same words the user typed.
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.nudge_prompt = Some(120);
+        f.reminder_answer = true;
+        f.signal = Some(Signal::Met);
+        assert_eq!(g.step(&f, now), Step::Send);
+        assert!(g.active());
     }
 
     #[test]
@@ -1239,8 +1352,12 @@ mod tests {
         assert_eq!(paused.status, Status::Paused(Paused::Mcp));
         let mut edited = Goal::new("z", S, 160, 0).unwrap().replacing(&paused);
         assert_eq!(edited.step(&f, now), Step::Send);
-        // A skipped task that closed is forgotten.
+        // A skipped task that merely drops out of the list stays skipped; one seen closed is
+        // forgotten.
         f.mcp = &[];
+        edited.step(&f, now);
+        assert_eq!(edited.mcp_skipped.len(), 1);
+        f.mcp_closed = &[("stuck", 120)];
         edited.step(&f, now);
         assert!(edited.mcp_skipped.is_empty());
         // A goal read back after a restart: one Resume, and tasks since the process attached hold.
@@ -1256,7 +1373,7 @@ mod tests {
         g.resume(500, None);
         assert!(!g.holds_mcp("k", 470) && g.holds_mcp("k", 500), "attach point unknown: the end");
         // A handover's new session: every task in it is the goal's.
-        let mut carried = goal().carried(T).unwrap();
+        let mut carried = goal().carried(T, None).unwrap();
         let mut f = facts();
         f.session = Some(T);
         f.ended = Some(60);
@@ -1311,7 +1428,7 @@ mod tests {
             if g.nudges == 2 {
                 // A handover: the count in a row starts again, the count in all does not.
                 let session = sessions.next().unwrap();
-                g = g.carried(session).unwrap();
+                g = g.carried(session, None).unwrap();
                 f = Facts { session: Some(session), loaded: true, limit: 2, ..Facts::default() };
                 if session == S {
                     sessions.next();
@@ -1322,7 +1439,7 @@ mod tests {
             assert_eq!(g.total, sent);
         }
         let session = if g.session == S { T } else { S };
-        let mut g = g.carried(session).unwrap();
+        let mut g = g.carried(session, None).unwrap();
         let mut f = Facts { session: Some(session), loaded: true, limit: 2, ..Facts::default() };
         f.ended = Some(end + 100);
         assert_eq!(g.step(&f, now), Step::Changed);
@@ -1337,7 +1454,7 @@ mod tests {
         assert_eq!(g.answers_from(), Some(100));
         g.resume(700, None);
         assert_eq!(g.answers_from(), Some(700));
-        assert_eq!(g.carried(T).unwrap().answers_from(), None, "a handover's first turn knows the phrases");
+        assert_eq!(g.carried(T, None).unwrap().answers_from(), None, "a handover's first turn knows the phrases");
     }
 
     #[test]
@@ -1354,7 +1471,7 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some("waiting for the handover"));
         g.nudges = 4;
-        let mut carried = g.carried(T).unwrap();
+        let mut carried = g.carried(T, None).unwrap();
         assert_eq!((carried.session.as_str(), carried.nudges, carried.active()), (T, 0, true));
         f.carrying = false;
         // The handover is the new session's first prompt: it does not count as the user taking over.
@@ -1370,9 +1487,9 @@ mod tests {
         assert_eq!(carried.step(&f, now), Step::Changed);
         assert_eq!(carried.status, Status::Paused(Paused::User), "a message after that turn does");
         // A paused goal is carried paused; a met one is not carried.
-        assert_eq!(carried.carried(S).unwrap().status, Status::Paused(Paused::User));
+        assert_eq!(carried.carried(S, None).unwrap().status, Status::Paused(Paused::User));
         g.status = Status::Met;
-        assert!(g.carried(T).is_none());
+        assert!(g.carried(T, None).is_none());
     }
 
     #[test]

@@ -1105,7 +1105,10 @@ Editing the goal (or setting another for the same session) keeps the skipped tas
 ones the goal had paused for if it was paused for MCP, so a stuck task does not hold every new
 wording of the goal for another ten minutes. The edited goal's MCP point is its own (where the
 process attached), never the old goal's. Tasks are matched by ID and start together, and a
-skipped task is forgotten once it is no longer open. A wake from WAITING moves where answers are read from, not this point. The
+skipped task is forgotten once it is seen closed (reported, failed or stopped). Merely dropping
+out of the list does not count: a transcript read again from a later point (the reader keeps a
+bounded slice) may no longer hold a running task's start, and it would otherwise hold the goal
+again for ten minutes when it comes back. A wake from WAITING moves where answers are read from, not this point. The
 offsets are the main session's file only: with a subagent's conversation open, a goal is set or
 resumed only when that file can be measured (the model then holds the agent's records). A
 handover in place carries the goal only once the tab has followed the new session, and following
@@ -1144,7 +1147,8 @@ for a missing turn end.
   on says nothing). Whose turn it is decides first, simply and strictly: outside a handover's
   first turn, a status counts only from a turn whose own starting prompt is this goal's reminder
   for its current text, recorded at or after the goal's start (where it was set, edited or
-  resumed). A turn the user, a task notification, a peer message, a reminder for an older
+  resumed), and only once Switch itself entered such a reminder since then: the user typing the
+  reminder's words by hand starts no turn that speaks for the goal. A turn the user, a task notification, a peer message, a reminder for an older
   wording or anything else started never gives a status, whatever it ends with; its end only lets
   the next reminder go. So an edit while a reminder is held, a new goal after a met one, or an
   edit racing an old reminder's record cannot be met by words about what was asked before. The
@@ -1155,8 +1159,24 @@ for a missing turn end.
   Claude Code's "updates" thinking display it is shown as an answer line, and the reader marks it
   as a thought. Switch no longer reads a reminder's answer once a later turn has started (a
   notification right after it): that turn's end gives no status and the next reminder asks
-  again. A missed status costs one reminder; a false MET is impossible by construction. The
-  handover's first turn already knows the status line and counts. Four rounds of reading GOAL
+  again. A missed status costs one reminder. What is guaranteed: a status is taken only from a
+  turn that a reminder Switch entered for the goal's current text started, or from the
+  handover's own first turn when the handover named the goal in its current text; and only from
+  that turn's final, non-thought text, read by the strict line rule below.
+
+  The handover's first turn is the one exception, as the handover's document tells the new
+  session the goal and the status line. It applies only when all of these hold: the handover's
+  goal section names the goal's current text (Switch records the goal the document names, and
+  the first message it sends, when the handover continues; a goal edited while the handover was
+  written, reviewed or waiting, or set after it was written, gets no exception); and the turn
+  that ended is the session's first, started by that very message and nothing else (no
+  delivery, no other message before or after it). The first turn the goal sees can be another
+  one: a subagent's view may have been open, or the tab not yet verified, while the handover's
+  turn ended and a notification or a message typed in the terminal started the next. Such a
+  turn gives no status; its end sets where the user's messages count from, and the first
+  reminder goes.
+
+  Four rounds of reading GOAL
   MET, GOAL BLOCKED and GOAL WAITING out of free prose each opened new holes (restatements,
   lists, negations, conditionals), so the protocol itself is now strict and the reader small:
 

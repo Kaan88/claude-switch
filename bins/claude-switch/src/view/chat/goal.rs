@@ -210,6 +210,7 @@ struct Read {
     signal: Option<Signal>,
     wake: Option<u64>,
     reminder_answer: bool,
+    handover_turn: bool,
     reminder_end: Option<u64>,
     reminder_history_unknown: bool,
 }
@@ -273,10 +274,24 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     // else. After a handover its first turn already knows the status line (`answers_from` is
     // `None` until it ends).
     let reminder_answer = nudge_prompt.is_some() && nudge_prompt == boundary;
-    let own_turn = match goal.answers_from() {
-        None => true,
-        Some(from) => reminder_answer && nudge_prompt.is_some_and(|at| at >= from),
-    };
+    // The handover's own first turn: the turn that ended was started by the session's first and
+    // only message, which is the handover's, and by no delivery. Not a notification's turn or one
+    // the user started, which may be the first the goal sees (in a subagent's view, say).
+    let handover_turn = goal.handover_prompt().is_some_and(|sent| {
+        let mut prompts = items.iter().filter_map(|(id, item)| match &item.kind {
+            ItemKind::Prompt { text, synthetic: false, .. } if !text.trim_start().starts_with('/') => {
+                Some((id.offset, text))
+            }
+            _ => None,
+        });
+        let first = prompts.next();
+        info.delivery.is_none()
+            && boundary == info.prompt
+            && first.is_some_and(|(at, text)| Some(at) == info.prompt && goal::same_prompt(text, sent))
+            && prompts.next().is_none()
+    });
+    let own_turn = handover_turn
+        || goal.answers_from().is_some_and(|from| reminder_answer && nudge_prompt.is_some_and(|at| at >= from));
     let signal = info
         .latest
         .filter(|(latest, _)| own_turn && *latest >= turn)
@@ -317,6 +332,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         signal,
         wake,
         reminder_answer,
+        handover_turn,
         reminder_end,
         reminder_history_unknown,
     }
@@ -336,6 +352,15 @@ fn open_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
         .mcp_tasks
         .iter()
         .filter(|task| task.status == McpStatus::Running)
+        .map(|task| (task.id.as_str(), task.tool.offset))
+}
+
+/// The MCP tasks seen closed (reported, failed or stopped), as for [`open_mcp`].
+fn closed_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
+    pane.model
+        .mcp_tasks
+        .iter()
+        .filter(|task| task.status != McpStatus::Running)
         .map(|task| (task.id.as_str(), task.tool.offset))
 }
 
@@ -443,6 +468,7 @@ impl AppState {
             facts.signal = read.signal;
             facts.wake = read.wake;
             facts.reminder_answer = read.reminder_answer;
+            facts.handover_turn = read.handover_turn;
             facts.reminder_end = read.reminder_end;
             facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
@@ -472,6 +498,8 @@ impl AppState {
         let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else { return Step::Wait };
         let mcp = if facts.loaded { open_mcp(pane).collect::<Vec<_>>() } else { Vec::new() };
         facts.mcp = &mcp;
+        let closed = if facts.loaded { closed_mcp(pane).collect::<Vec<_>>() } else { Vec::new() };
+        facts.mcp_closed = &closed;
         if agent_view && goal.active() && !carrying {
             goal.step(&facts, now); // No main-session sample: stop timing a missing end.
             let changed = goal.hold.replace(WAIT_AGENT) != Some(WAIT_AGENT);
@@ -629,11 +657,13 @@ impl AppState {
 
     /// Switch's own handover took the session on as `new`: in the tab `to`, the goal goes on
     /// there with its counter at nought, and the old session no longer has it.
-    pub(crate) fn carry_goal(&mut self, old: &str, new: &str, to: u64) {
+    /// `handover` is what the handover told the new session: only a goal whose text its document
+    /// names may take a status from that session's first turn.
+    pub(crate) fn carry_goal(&mut self, old: &str, new: &str, to: u64, handover: Option<&goal::Handover>) {
         let same = |goal: &Goal| goal.session.eq_ignore_ascii_case(old);
         let kept = self.tabs.list.iter().find_map(|tab| tab.goal.as_ref().filter(|goal| same(goal)).cloned());
         let carried = match kept {
-            Some(goal) => goal.carried(new),
+            Some(goal) => goal.carried(new, handover),
             // No tab had it (the session was handed over from the list or the command line).
             None => self.marks.goal(old).and_then(|text| Goal::restored(text, new)),
         };
