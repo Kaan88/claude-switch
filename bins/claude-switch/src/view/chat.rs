@@ -88,7 +88,8 @@ impl Reason {
             Self::Menu => "Choose in Claude Code's menu above, or open the terminal.",
             Self::BlockedFooter => {
                 "A line like the blocked-calls list's footer is just above Claude Code's input, perhaps \
-                 quoted in a reply. If no list is open, send from the terminal."
+                 quoted in a reply, and Chat cannot tell which. If no list is open, send this message from \
+                 the terminal; Chat sends again once Claude's answer has pushed that line up."
             }
         }
     }

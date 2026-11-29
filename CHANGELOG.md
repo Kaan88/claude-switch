@@ -17,7 +17,8 @@
   footer-like line Chat cannot place holds sends with a notice of its own. Stop and Chat's Escape
   shortcut cannot apply approval marks, and refuse with a reason while a footer offering to apply
   them is on screen, even wrapped or quoted; use the explicitly labelled button. Question and
-  permission cards press no key while such a footer is on screen.
+  permission cards press no key while such a footer is where the list's would be. On a narrow
+  terminal the list is recognised wherever Claude Code wraps its footer, mid-hint included.
 
 ## 0.1.8 (2026-11-29)
 

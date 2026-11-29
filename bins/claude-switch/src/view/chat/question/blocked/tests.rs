@@ -555,7 +555,8 @@ fn rules_inside_a_calls_preview_are_no_evidence_of_conversation() {
 }
 
 /// The list with a marked call on a 50-column terminal and no input box under it, the tab row cut
-/// at the edge, and the note, the call and the footer wrapped (laid out by hand; not recorded).
+/// at the edge, and the note, the call and the footer word-wrapped greedily as Ink does (laid out
+/// by hand; not recorded).
 const NARROW_MARKED: &str = "cursor 15 26
 @size 50 20
 @modes paste
@@ -573,8 +574,8 @@ const NARROW_MARKED: &str = "cursor 15 26
    │ git push --force origin main
   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
-  r to retry · Enter to approve ·
-  Esc to approve 1 blocked
+  r to retry · Enter to approve · Esc to approve 1
+  blocked
 
 
 
@@ -583,20 +584,14 @@ const NARROW_MARKED: &str = "cursor 15 26
 
 #[test]
 fn a_wrapped_footer_without_an_input_box_is_the_list_and_gets_keys_only_from_its_card() {
-    // Narrow, whole and with its tab row and note in scrollback, the footer wrapped after either
-    // `·` (after the first, the bottom row reads as a footer by itself): the card does not read
-    // that layout, and nothing else sends a key.
-    let two = "  r to retry · Enter to approve ·
-  Esc to approve 1 blocked
-";
+    // Narrow, whole and with its tab row and note in scrollback, the footer wrapped mid-hint (the
+    // bottom row then reads as no footer at all) or after a `·` (the bottom row then reads as one
+    // by itself): the card does not read that layout, and nothing else sends a key.
+    let two = "  r to retry · Enter to approve · Esc to approve 1\n  blocked\n";
     assert!(NARROW_MARKED.contains(two));
-    let early = NARROW_MARKED.replace(
-        two,
-        "  r to retry ·
-  Enter to approve · Esc to approve 1 blocked
-",
-    );
-    for fixture in [NARROW_MARKED.to_owned(), scrolled(NARROW_MARKED, 6), scrolled(&early, 6)] {
+    let dot = NARROW_MARKED.replace(two, "  r to retry ·\n  Enter to approve · Esc to approve 1 blocked\n");
+    let esc = NARROW_MARKED.replace(two, "  r to retry · Enter to approve · Esc\n  to approve 1 blocked\n");
+    for fixture in [NARROW_MARKED.to_owned(), scrolled(NARROW_MARKED, 6), scrolled(&dot, 6), scrolled(&esc, 6)] {
         let screen = recorded(&fixture);
         assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{fixture}");
         assert!(screens::esc_may_apply_marks(&screen), "{fixture}");
@@ -620,7 +615,7 @@ fn a_wrapped_footer_without_an_input_box_is_the_list_and_gets_keys_only_from_its
     let footer = "r to retry · Enter to approve · Esc to approve 1 blocked\x1b[0m\n\n";
     assert!(BLOCKED_ONE_APPROVED.contains(footer));
     let wrapped =
-        BLOCKED_ONE_APPROVED.replace(footer, "r to retry · Enter to approve ·\x1b[0m\n  Esc to approve 1 blocked\n");
+        BLOCKED_ONE_APPROVED.replace(footer, "r to retry · Enter to\x1b[0m\n  approve · Esc to approve 1\n  blocked\n");
     let mut f = Live::new();
     f.show(&wrapped);
     assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
@@ -676,7 +671,8 @@ fn a_footer_line_that_cannot_be_placed_holds_chat_with_a_word_of_its_own() {
     f.send("later");
     assert!(f.writes().is_empty());
     assert_eq!(f.chat().error, Some(Reason::BlockedFooter.label()));
-    assert!(Reason::BlockedFooter.label().contains("send from the terminal"));
+    let label = Reason::BlockedFooter.label();
+    assert!(label.contains("send this message from the terminal") && label.contains("sends again once"));
     assert_eq!(crate::view::chat::submission::write(f.tab(), ENTER, ""), Err(Reason::BlockedFooter.label()));
 }
 
@@ -720,4 +716,159 @@ fn without_its_tab_row_the_lists_own_top_rule_is_no_conversation() {
     let screen = recorded(&fixture);
     assert!(screens::blocked_dialog(&screen));
     assert!(crate::view::chat::submission::screen::menu(&screen));
+}
+
+/// `text` word-wrapped as Ink wraps a `Text`: greedily, at any space, to `width` columns.
+fn ink_wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    for word in text.split(' ') {
+        let row = rows.last_mut().unwrap();
+        if row.is_empty() {
+            row.push_str(word);
+        } else if row.chars().count() + 1 + word.chars().count() <= width {
+            row.push(' ');
+            row.push_str(word);
+        } else {
+            rows.push(word.to_owned());
+        }
+    }
+    rows
+}
+
+/// `text` cut at the terminal's edge.
+fn cut(text: &str, cols: usize) -> String {
+    text.chars().take(cols).collect()
+}
+
+/// The list of one blocked call laid out for a `cols`-wide terminal the way Claude Code draws
+/// it (its `Byline` footer and note word-wrapped by Ink, the tab row and single-line rows cut at
+/// the edge), marked to be approved or not, with its top (rule, tab row, note) on screen or in
+/// scrollback, over the input box or with none under it. Laid out by hand; not recorded.
+fn narrow_list(cols: usize, marked: bool, top: bool, input: bool) -> String {
+    let indent = |rows: Vec<String>, by: &str| rows.into_iter().map(|row| format!("{by}{row}")).collect::<Vec<_>>();
+    let mut rows = vec![String::new(), "─".repeat(cols)];
+    // The tab row, its selected tab inverse, cut at the edge.
+    let mut tabs = String::new();
+    let mut width = 0;
+    for (text, inverse) in
+        [("  Permissions ", false), (" Recently blocked ", true), ("  Allow   Ask   Deny   Auto", false)]
+    {
+        let part = cut(text, cols - width);
+        width += part.chars().count();
+        tabs += &if inverse { format!("\x1b[0;1;7m{part}\x1b[0m") } else { part };
+    }
+    rows.push(tabs);
+    rows.push(String::new());
+    rows.extend(indent(ink_wrap("Commands auto mode recently blocked. Approving adds no rule.", cols - 2), "  "));
+    rows.push(String::new());
+    let first = rows.len();
+    let mark = if marked { '✔' } else { '✘' };
+    let call = ink_wrap(&format!("{mark} Run shell command Auto mode: [Destructive or Unwanted Actions]"), cols - 7);
+    rows.push(format!("  ❯ 1. {}", call[0]));
+    rows.extend(indent(call[1..].to_vec(), "       "));
+    if marked {
+        rows.push(cut("     Esc will approve 1 blocked call", cols));
+    }
+    let dashed = format!("  {}", "╌".repeat(cols - 4));
+    rows.extend([dashed.clone(), cut("   │ git push --force origin main", cols), dashed, String::new()]);
+    let footer = if marked {
+        "r to retry · Enter to approve · Esc to approve 1 blocked"
+    } else {
+        "↑/↓ to navigate · r to retry · Enter to approve · Esc to close"
+    };
+    let footer = indent(ink_wrap(footer, cols - 2), "  ");
+    let end = footer.last().unwrap().chars().count();
+    rows.extend(footer);
+    let mut cursor = (rows.len() - 1, end);
+    if input {
+        rows.extend(["─".repeat(cols), "❯ ".to_owned(), "─".repeat(cols), cut("  ⏵⏵ auto mode on", cols)]);
+        cursor = (rows.len() - 3, 2);
+    } else {
+        rows.extend([String::new(), String::new()]);
+    }
+    let skip = if top { 0 } else { first };
+    let body = rows[skip..].join("\n");
+    format!("cursor {} {}\n@size {cols} {}\n@modes paste\n{body}\n", cursor.0 - skip, cursor.1, rows.len() - skip)
+}
+
+#[test]
+fn ink_wraps_the_footer_mid_hint_on_narrow_terminals() {
+    let rows = ink_wrap("↑/↓ to navigate · r to retry · Enter to approve · Esc to close", 40);
+    assert_eq!(rows, ["↑/↓ to navigate · r to retry · Enter to", "approve · Esc to close"]);
+    let rows = ink_wrap("r to retry · Enter to approve · Esc to approve 1 blocked", 24);
+    assert_eq!(rows, ["r to retry · Enter to", "approve · Esc to approve", "1 blocked"]);
+}
+
+#[test]
+fn the_list_holds_every_key_at_every_width_wherever_its_footer_wraps() {
+    for cols in 20..=60 {
+        for (marked, top, input) in (0..8).map(|n| (n & 1 == 1, n & 2 == 2, n & 4 == 4)) {
+            let fixture = narrow_list(cols, marked, top, input);
+            let name = format!("{cols} columns, marked {marked}, top {top}, input box {input}");
+            let screen = recorded(&fixture);
+            assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{name}\n{fixture}");
+            assert_eq!(screens::esc_may_apply_marks(&screen), marked, "{name}");
+            assert!(screens::blocked_footer_shown(&screen), "{name}");
+            assert!(crate::view::chat::submission::screen::menu(&screen), "{name}");
+            assert!(screens::panel(&screen).is_none_or(|panel| panel.menu.is_none() && !panel.esc), "{name}");
+            let mut f = Live::new();
+            f.turn(); // The list can open mid-turn: Stop must not take it for the turn.
+            f.draw(&fixture);
+            let now = f.now;
+            AppState::chat_stop(f.tab(), now);
+            assert!(f.writes().is_empty(), "{name}: Stop before any tick");
+            assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)), "{name}");
+            for key in [ENTER, b"1".as_slice(), b"r".as_slice(), ESC] {
+                assert!(write(f.tab(), key).is_err(), "{name}: no generic card key");
+                assert!(crate::view::chat::submission::write(f.tab(), key, "").is_err(), "{name}: no composer key");
+            }
+            f.send("later");
+            let now = f.now;
+            AppState::chat_stop(f.tab(), now);
+            f.click(Hit::Escape);
+            assert!(f.writes().is_empty(), "{name}: no send, no Stop, no generic Escape");
+        }
+    }
+}
+
+#[test]
+fn a_footer_quoted_high_in_the_conversation_holds_no_card_key() {
+    // Claude showing a recorded screen: the footer is far above the input box, where the live
+    // list never is. A question card's keys still go; an Esc offer there still stops Esc.
+    let mut screen = quoted_above_input(["● Done.", "  Anything else?"]);
+    screen.feed("\x1b[8;1H  r to retry · Enter to approve · Esc to close\x1b[25;3H".as_bytes());
+    assert!(!screens::blocked_footer_shown(&screen) && !screens::blocked_dialog(&screen));
+    let mut f = Live::new();
+    f.tab().term.screen = screen;
+    assert_eq!(write(f.tab(), b"2"), Ok(()));
+    assert_eq!(f.writes(), [b"2".to_vec()]);
+    let mut approving = quoted_above_input(["● Done.", "  Anything else?"]);
+    approving
+        .feed("\x1b[8;1H  r to retry · Enter to approve · Esc to\x1b[9;1H  approve 2 blocked\x1b[25;3H".as_bytes());
+    assert!(screens::esc_may_apply_marks(&approving));
+    // Mid-hint breaks are read as well: "Esc" alone at a row's end.
+    let mut esc = quoted_above_input(["● Done.", "  Anything else?"]);
+    esc.feed("\x1b[8;1H  r to retry · Enter to approve · Esc\x1b[9;1H  to retry 1 blocked\x1b[25;3H".as_bytes());
+    assert!(screens::esc_may_apply_marks(&esc));
+}
+
+#[test]
+fn a_tab_row_quoted_above_the_lists_own_top_never_makes_it_conversation() {
+    // The live list's tab row is cut past knowing; higher up a reply quoted the dialog's tab row
+    // (no selection). The list's own top rule lies between: that quote is no tab row of this list.
+    let fixture = NARROW.replace(
+        "  Permissions \x1b[0;1;7m Recently blocked \x1b[0m  Allow   Ask   Deny   Auto",
+        "  Permiss\x1b[0;1;7m Recently b\x1b[0m",
+    );
+    let fixture = fixture.replacen("\n\n─", "\n  Permissions  Recently blocked   Allow   Ask   Deny   Auto\n─", 1);
+    let screen = recorded(&fixture);
+    assert!(screen.row_text(0).contains("Allow"), "{fixture}");
+    assert!(screens::blocked_dialog(&screen));
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&fixture);
+    let now = f.now;
+    AppState::chat_stop(f.tab(), now);
+    f.send("later");
+    assert!(f.writes().is_empty());
 }
