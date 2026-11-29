@@ -80,7 +80,7 @@ struct Making {
 /// How long a finished summary waits for its tab's identity to settle.
 const IDENTITY_HOLD: Duration = Duration::from_secs(90);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Stamp(std::time::SystemTime, u64);
 
 pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
@@ -127,23 +127,49 @@ const COVER_READ: u64 = 8 * 1024 * 1024;
 /// else counts as a change: a shorter file, a record not yet complete, one that does not parse,
 /// a user or assistant record, a queued item, a compaction, a queued command, a kind Switch does
 /// not know.
+///
+/// The UI checks this several times a tick: what was read for a (file, summary) is remembered,
+/// so each appended byte is parsed once (a change, once found, stays one).
 pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
-    use std::io::{Read as _, Seek as _};
+    use std::collections::HashMap;
+    /// Per (transcript, summary): read through this offset, and whether it still covers.
+    type Read = HashMap<(PathBuf, Stamp), (u64, bool)>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
     let Some(now) = stamp(file) else { return false };
     if now == sampled {
         return true;
     }
-    let Some(added) = now.1.checked_sub(sampled.1).filter(|n| (1..=COVER_READ).contains(n)) else { return false };
-    let Ok(mut handle) = std::fs::File::open(file) else { return false };
-    let mut bytes = Vec::new();
-    if handle.seek(std::io::SeekFrom::Start(sampled.1)).is_err()
-        || handle.take(added).read_to_end(&mut bytes).is_err()
-        || bytes.len() as u64 != added
-        || bytes.last() != Some(&b'\n')
-    {
+    let key = (file.to_owned(), sampled);
+    let Ok(mut read) = READ.lock() else { return false };
+    let read = read.get_or_insert_with(HashMap::new);
+    let (from, still) = read.get(&key).copied().unwrap_or((sampled.1, true));
+    if !still || now.1 < from || now.1 - sampled.1 > COVER_READ {
         return false;
     }
-    bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
+    if now.1 == from {
+        return true;
+    }
+    // A record still being written is a change for now, but is read again once complete.
+    let Some(ok) = appended_bookkeeping(file, from, now.1) else { return false };
+    if read.len() > 64 {
+        read.clear();
+    }
+    read.insert(key, (now.1, ok));
+    ok
+}
+
+/// Whether the complete records in `file` from `from` to `to` are bookkeeping only; `None` while
+/// the last one is not complete (or the bytes cannot be read).
+fn appended_bookkeeping(file: &std::path::Path, from: u64, to: u64) -> Option<bool> {
+    use std::io::{Read as _, Seek as _};
+    let mut handle = std::fs::File::open(file).ok()?;
+    let mut bytes = Vec::new();
+    handle.seek(std::io::SeekFrom::Start(from)).ok()?;
+    handle.take(to - from).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != to - from || bytes.last() != Some(&b'\n') {
+        return None;
+    }
+    Some(bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
         serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| {
             let kind = record["type"].as_str().unwrap_or_default();
             match kind {
@@ -153,7 +179,7 @@ pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
                 _ => BOOKKEEPING.contains(&kind),
             }
         })
-    })
+    }))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -215,6 +241,8 @@ impl Cursor {
             Ok(mut old) => {
                 next.carry = std::mem::take(&mut old.carry);
                 next.lefts = std::mem::take(&mut old.lefts);
+                // Work from a transcript that was lost may still run and report here too.
+                next.uncertain = old.uncertain;
                 taken = old.watch.take();
             }
             Err(_) => next.lefts.push_back(Left::Cursor(previous.clone())),
@@ -234,12 +262,10 @@ impl Cursor {
         next
     }
 
-    /// A left entry could not be read to its end. Only the attachment right after it is
-    /// unverified: the next entry's (already left, so nothing to block), else this one's.
+    /// A left entry could not be read to its end: what it launched is unknown and may still run
+    /// and report into this session and every later one of the process.
     fn lost_front(&mut self) {
-        if self.lefts.len() == 1 {
-            self.uncertain = true;
-        }
+        self.uncertain = true;
         self.lefts.pop_front();
     }
 
@@ -251,14 +277,12 @@ impl Cursor {
                     let previous = previous.clone();
                     self.lefts.pop_front();
                     let Ok(mut old) = previous.lock() else {
-                        // Its entries are unknown: the next one (if any) is the one it was for.
-                        if self.lefts.is_empty() {
-                            self.uncertain = true;
-                        }
+                        self.uncertain = true; // Its entries are unknown.
                         continue;
                     };
                     // It was first in line, so its carry is where this one starts.
                     self.carry = std::mem::take(&mut old.carry);
+                    self.uncertain |= old.uncertain;
                     let watch = old.watch.take();
                     if let (Some(watch), Some(Left::Transcript { file, floor, watch: slot, ready })) =
                         (watch, self.lefts.front_mut())
@@ -1308,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn several_clears_stay_one_flat_list_that_the_worker_settles_and_a_lost_file_blocks_only_its_successor() {
+    fn several_clears_stay_one_flat_list_that_the_worker_settles_and_a_lost_file_blocks_the_rest_of_the_process() {
         let folder = crate::testing::Scratch::created("cs-auto-carry-flat");
         let files: Vec<_> = (0..5).map(|n| folder.join(format!("s{n}.jsonl"))).collect();
         std::fs::write(&files[0], launch("toolu_0", "agent-0")).unwrap();
@@ -1339,7 +1363,8 @@ mod tests {
         append(&files[4], &(done("agent-0", "toolu_0") + &done("agent-3", "toolu_3")));
         assert!(matches!(scan_background(&cursor, &files[4], 0, &|| false), Background::Clear));
 
-        // A left transcript gone before the switch: only the attachment right after it is unverified.
+        // A left transcript gone before the switch: what it launched is unknown and may report
+        // into every later session of the process, so they all stay unverified.
         let (gone, next, last) = (folder.join("gone.jsonl"), folder.join("next.jsonl"), folder.join("last.jsonl"));
         std::fs::write(&next, launch("toolu_n", "agent-n")).unwrap();
         std::fs::write(&last, "").unwrap();
@@ -1349,9 +1374,14 @@ mod tests {
         assert!(matches!(scan_background(&cursor, &next, 0, &|| false), Background::Unreadable));
         auto.attach("last", || 0, Some(&last), true);
         let cursor = auto.background_cursor.clone();
-        assert!(matches!(scan_background(&cursor, &last, 0, &|| false), Background::Open(BackgroundWork::Agent)));
         append(&last, &done("agent-n", "toolu_n"));
-        assert!(matches!(scan_background(&cursor, &last, 0, &|| false), Background::Clear), "not blocked for good");
+        assert!(matches!(scan_background(&cursor, &last, 0, &|| false), Background::Unreadable), "still unknown");
+        // Only a new process starts afresh.
+        let fresh = folder.join("fresh.jsonl");
+        std::fs::write(&fresh, "").unwrap();
+        auto.attach("fresh", || 0, Some(&fresh), false);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &fresh, 0, &|| false), Background::Clear));
     }
 
     #[test]
@@ -1403,6 +1433,15 @@ mod tests {
             append(&file, &format!("{record}\n"));
             assert!(covers(&file, sampled), "{record}");
         }
+        // Read incrementally per (file, summary): another summary of the same file has its own
+        // offset, and a change, once seen, stays one.
+        let later = stamp(&file).unwrap();
+        append(&file, "{\"type\":\"user\",\"message\":{\"content\":\"next\"}}\n");
+        assert!(!covers(&file, sampled) && !covers(&file, later));
+        append(&file, "{\"type\":\"last-prompt\"}\n");
+        assert!(!covers(&file, sampled), "still a change");
+        let latest = stamp(&file).unwrap();
+        assert!(covers(&file, latest));
         for record in [
             r#"{"type":"user","message":{"content":"next"}}"#,
             r#"{"type":"assistant","message":{"content":"more"}}"#,
@@ -1428,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn left_transcripts_settle_in_any_mode_stay_few_and_mark_only_the_attachment_after_a_lost_one() {
+    fn left_transcripts_settle_in_any_mode_stay_few_and_a_lost_one_leaves_the_rest_unverified() {
         use crate::{tabs::NewTab, term::Term};
         let folder = crate::testing::Scratch::created("cs-auto-carry-cap");
         let files: Vec<_> = (0..8).map(|n| folder.join(format!("s{n}.jsonl"))).collect();
@@ -1459,8 +1498,7 @@ mod tests {
         let cursor = auto.background_cursor.clone();
         assert!(matches!(scan_background(&cursor, &files[7], 0, &|| false), Background::Unreadable));
 
-        // A lost entry that is not the last: the attachment right after it is already left, so
-        // this one reads the rest and is verified.
+        // A lost entry anywhere in the list, not only the last: this attachment is unverified.
         let (gone, kept, now) = (folder.join("gone.jsonl"), folder.join("kept.jsonl"), folder.join("now.jsonl"));
         std::fs::write(&kept, "").unwrap();
         std::fs::write(&now, "").unwrap();
@@ -1470,8 +1508,14 @@ mod tests {
         auto.attach("now", || 0, Some(&now), true);
         assert_eq!(auto.carries_from(), [gone.clone(), kept.clone()].as_slice());
         let cursor = auto.background_cursor.clone();
-        assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Clear));
-        // The lost one last: this attachment is the one right after it.
+        assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Unreadable));
+        // And after the next switch too, once the list is read.
+        let later = folder.join("later.jsonl");
+        std::fs::write(&later, "").unwrap();
+        auto.attach("later", || 0, Some(&later), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &later, 0, &|| false), Background::Unreadable));
+        // The lost one last.
         let mut auto = TabAuto::default();
         auto.attach("kept", || 0, Some(&kept), false);
         auto.attach("gone", || 0, Some(&gone), true);

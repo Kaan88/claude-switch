@@ -1000,10 +1000,11 @@ does not stop it being read. The worker reads them on every poll for every tab s
 compaction off (in any handover mode, due or not, verified or not, before sampling it),
 so each is read once and its file closed. Several switches before that keep one flat list of at
 most four; one dropped beyond that makes the newest attachment unverified. A left transcript
-that cannot be opened (gone before the switch) or read to its end counts as unverified for the
-attachment right after it only (if that one is itself already left, nothing is blocked); its
-automatic handover then pauses after the wait below and offers the manual command. Later
-attachments carry what was read. A new process carries nothing.
+that cannot be opened (gone before the switch) or read to its end, wherever it is in the list,
+leaves what it launched unknown; that work may still report into every later session of the
+process, so this attachment and every later one in that process count as unverified, and their
+automatic handover pauses after the wait below and offers the manual command. A new process
+carries nothing and starts verified.
 
 A matching terminal notification or task result closes a background job. A system
 `task_notification` record that names no call closes only a run that began before it (by the
@@ -1028,7 +1029,10 @@ past the summary's offset: Claude Code appends bookkeeping while idle (the owner
 show cost, last-prompt, title, hook and turn-duration, away-summary, snapshot and context
 records after the last turn), and those alone do not count. A user or assistant record, a
 queued item, a compaction, a queued command, an incomplete or unreadable record, a kind Switch
-does not know, a shorter file, or more than 8 MiB appended all count as a change. While the tab's identity is being rechecked (the tab has
+does not know, a shorter file, or more than 8 MiB appended all count as a change
+(`file-history-delta` and `permission_retry` records among them: the owner's transcripts never
+show them after a turn, and a permission retry carries text Claude hears at the next prompt).
+What was read is remembered per transcript and summary, so each appended byte is parsed once. While the tab's identity is being rechecked (the tab has
 no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
 the step's deadline (whose notice then says the session could not be verified), and a summary
 that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
@@ -1047,13 +1051,24 @@ it stops, naming the saved file, without `/clear`. Every in-place handover hands
 `/clear` to the gate with a guard for that one write (a `/clear` the user types has none). The
 gate checks it in the tick of each write that could run the command, typing the line and its
 Enter after the echo: the same job must still be waiting for its `/clear`, and an automatic
-one's summary must still cover the session. It never holds a guarded `/clear` for its own
-quiet-prompt wait (the handover's step tries again instead). A failed check before the Enter
-takes the typed line back off; if the handover has stopped meanwhile (a deadline, say), its
-`/clear` is never entered. While waiting to follow, the handover stops only for its own
-`/clear` (withheld, or not taken) or its deadline, not for another notice in the box (a command
-of the user's refused meanwhile), since stopping after `/clear` ran would leave the session
-cleared without the handover. When an automatic in-place handover stops for
+one's summary must still cover the session. Before the Enter the box must also hold nothing of
+the user's (a draft, a picture, a queued message) and nothing may have been typed in the terminal
+or sent from the box since the line's keys: a `/clear` then would leave the user's text to land
+in an empty session with no handover, as the step's own rule against clearing under a draft
+says. It never holds a guarded `/clear` for its own quiet-prompt wait (the handover's step tries
+again instead). A failed check before the Enter takes the typed line back off (only that exact
+line, at rest) and stops the handover with the reason; if the handover has stopped meanwhile (a
+deadline, say), its `/clear` is never entered. Chat stays locked while the `/clear` is in the
+gate's hands, so what the gate records next is about it: after the Enter, a `/clear` withdrawn,
+left on the input, interrupted with nothing in flight, or whose Enter could not be written
+stops the handover at once (rather than waiting to follow while the user might go on to another
+session), and a stopped handover's `/clear` waiting for a press of Enter is dropped, never
+entered. Only after its Enter does another notice in the box (a command of the user's refused
+meanwhile) not stop it, since stopping once `/clear` ran would leave the session cleared without
+the handover. The handover is sent only into the session that `/clear` started: one that had no
+transcript when the tab followed it, or one read and found to hold no message of its own; a
+session the user went on to meanwhile (`/resume`) that holds messages stops it, and one not read
+yet is waited for. When an automatic in-place handover stops for
 any other reason while its summary is still in memory (a deadline, an ended program, the
 full-screen view, the tab not in front), Switch saves it if the session's transcript is still
 as the summary saw it and names the file; otherwise the notice says the session changed and

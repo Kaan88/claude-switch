@@ -49,6 +49,10 @@ pub(super) const CHECK: &str = "Open the terminal to check";
 pub(super) const CLEAR_CHANGED: &str = "The session changed after the handover was saved, so /clear was not sent.";
 /// A guarded `/clear` whose handover stopped before its Enter.
 pub(super) const CLEAR_STOPPED: &str = "The handover stopped, so its /clear was not entered.";
+/// A guarded `/clear` with something of the user's in the box or typed since its keys.
+pub(super) const CLEAR_INPUT: &str =
+    "Something was typed or is waiting in the box, so the handover's /clear was not entered.";
+pub(crate) const WITHHELD_INPUT: &str = "something was typed or left in the box before /clear was entered";
 /// For the handover's step (`Chat::clear_withheld`).
 pub(crate) const WITHHELD_CHANGED: &str = "the old session changed after the handover was saved";
 pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
@@ -721,6 +725,11 @@ impl AppState {
     }
 
     pub(super) fn advance_submission_in_tab(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
+        let changed = Self::advance_submission_steps(tab, now, may_write, may_rename);
+        settle_job_clear(tab) | changed
+    }
+
+    fn advance_submission_steps(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
         let drop_rename = tab.term.ended.is_some()
             || tab.cli_rename.as_ref().is_none_or(|job| tab.session.as_deref() != Some(job.session.as_str()));
         let dropped = drop_rename && tab.pane.as_mut().unwrap().chat.clear_managed_rename();
@@ -793,17 +802,28 @@ impl AppState {
                 let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.echo.take().unwrap();
-                // The last check before the Enter that runs a guarded /clear, in this same tick:
-                // its own job still waits for it and the session is still covered.
-                let result = match (&result, &wait.guard) {
-                    (Ok(()), Some(guard)) if !guard.holds(job) => {
-                        Err(if guard.waits(job) { CLEAR_CHANGED } else { CLEAR_STOPPED })
+                // The last check before the Enter that runs the handover's /clear, in this same
+                // tick: its own job still waits for it, the session is still covered, and nothing
+                // of the user's is in the box or was typed or sent since its keys (a /clear under
+                // it would leave the cleared session with the user's text and no handover).
+                let result = match (&result, &chat.job_clear) {
+                    (Ok(()), Some(clear)) if !clear.guard.holds(job) => {
+                        Err(if clear.guard.waits(job) { CLEAR_CHANGED } else { CLEAR_STOPPED })
+                    }
+                    (Ok(()), Some(clear))
+                        if chat.has_draft() || chat.queue.is_some() || chat.input_since(clear.typed) =>
+                    {
+                        Err(CLEAR_INPUT)
                     }
                     _ => result,
                 };
-                if let (Err(error), Some(_)) = (&result, &wait.guard) {
-                    chat.clear_withheld =
-                        Some(if *error == CLEAR_CHANGED { WITHHELD_CHANGED } else { WITHHELD_NOT_TAKEN });
+                if let (Err(error), Some(_)) = (&result, &chat.job_clear) {
+                    chat.clear_withheld = Some(match *error {
+                        CLEAR_CHANGED => WITHHELD_CHANGED,
+                        CLEAR_INPUT => WITHHELD_INPUT,
+                        _ => WITHHELD_NOT_TAKEN,
+                    });
+                    chat.job_clear = None;
                 }
                 match result {
                     // A command Chat typed on its own and did not enter: exactly its text comes off
@@ -1077,12 +1097,24 @@ impl AppState {
             chat.staging.unseen = None;
         }
         chat.staging.echo =
-            Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename, guard });
+            Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
+        if let Some(guard) = guard {
+            chat.job_clear = Some(super::JobClear { guard, typed: Instant::now() });
+            chat.staging.result = None;
+        }
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
         let chat = &tab.pane.as_ref().unwrap().chat;
         let Some(retry) = &chat.staging.retry else { return };
+        // A handover's /clear goes only while its own job still waits for it.
+        let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
+        if chat.job_clear.as_ref().is_some_and(|clear| !clear.guard.holds(job)) {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            (chat.staging.retry, chat.job_clear) = (None, None);
+            chat.refused(CLEAR_STOPPED, None);
+            return;
+        }
         if !can_confirm(tab, now, retry.stamp, retry.into_turn)
             || !shows_sent(tab, &retry.expected, &retry.images, false)
         {
@@ -1091,6 +1123,46 @@ impl AppState {
         }
         let retry = tab.pane.as_mut().unwrap().chat.staging.retry.take().unwrap();
         submit_enter(tab, retry);
+    }
+}
+
+/// What became of the handover's own `/clear`, once the gate recorded it: taken (or, after terminal
+/// input following its Enter, most likely taken) ends the tracking; withdrawn, left, or gone with
+/// nothing in flight (terminal input before its Enter) is a `/clear` not taken, for the step.
+fn settle_job_clear(tab: &mut Tab) -> bool {
+    let Some(pane) = tab.pane.as_mut() else { return false };
+    let chat = &mut pane.chat;
+    if chat.job_clear.is_none() {
+        return false;
+    }
+    let staging = &chat.staging;
+    let in_flight = staging.echo.is_some() || staging.owned.is_some() || staging.retry.is_some();
+    match staging.result {
+        Some(CommandResult::Taken | CommandResult::Unknown) => {}
+        Some(CommandResult::Withdrawn | CommandResult::Left) => {
+            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+        }
+        None if !in_flight => {
+            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+        }
+        None => return false,
+    }
+    chat.job_clear = None;
+    true
+}
+
+impl Chat {
+    /// The handover is over: a `/clear` of its still waiting for a press of Enter (after a failed
+    /// write) is dropped; one still in the gate's hands checks the job itself and is withheld.
+    pub(in crate::view::chat) fn end_job_clear(&mut self) {
+        self.clear_withheld = None;
+        if self.job_clear.is_none() || self.staging.echo.is_some() || self.staging.owned.is_some() {
+            return;
+        }
+        if self.staging.retry.take().is_some() {
+            self.refused(CLEAR_STOPPED, None);
+        }
+        self.job_clear = None;
     }
 }
 
@@ -1708,6 +1780,9 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
             chat.queue = None;
             chat.staging.retry = Some(input);
             chat.refused(ENTER_ONLY, None);
+            if chat.job_clear.is_some() {
+                chat.clear_withheld = Some(WITHHELD_NOT_TAKEN);
+            }
         }
         return false;
     }

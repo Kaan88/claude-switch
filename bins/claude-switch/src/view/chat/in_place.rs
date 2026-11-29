@@ -203,7 +203,7 @@ impl AppState {
         // job that ends needs nothing here: its line is taken back off, never entered.
         for tab in self.tabs.list.iter_mut().filter(|t| t.in_place.is_none()) {
             if let Some(pane) = tab.pane.as_mut() {
-                pane.chat.clear_withheld = None;
+                pane.chat.end_job_clear();
             }
         }
         let ids: Vec<u64> = self.tabs.list.iter().filter(|t| t.in_place.is_some()).map(|t| t.id).collect();
@@ -365,6 +365,21 @@ impl AppState {
                 let Some(new) = followed(pane, current.as_deref(), &from) else {
                     return Step::Fail("the tab went back to the old session");
                 };
+                if stage == Stage::Prompt {
+                    // Only the new session /clear started takes the handover: not one the user
+                    // went on to meanwhile (`/resume`), which already holds a conversation.
+                    let model = &pane.model;
+                    if model.loaded && (model.has_earlier || real_prompts(model).next().is_some()) {
+                        return Step::Fail("the tab went on to a session that already holds messages");
+                    }
+                    let started = pane
+                        .continued
+                        .as_ref()
+                        .is_some_and(|(id, old)| id.eq_ignore_ascii_case(&new) && old.eq_ignore_ascii_case(&from));
+                    if !started && !model.loaded {
+                        return Step::Wait; // Read it first; the deadline says why if it stays unread.
+                    }
+                }
                 if stage == Stage::Sending {
                     let chat = &pane.chat;
                     if chat.error.is_some() {
@@ -1213,6 +1228,48 @@ mod tests {
         assert!(!r.st.in_place_tick(now));
         assert!(r.tab().in_place.as_ref().is_some_and(|job| job.pending_auto.is_some()), "not retried");
         assert!(r.tab().auto.done.is_some());
+    }
+
+    #[test]
+    fn the_handover_goes_only_into_the_new_session_clear_started_not_one_resumed_meanwhile() {
+        let mut r = Real::new("resumed-meanwhile");
+        let now = Instant::now();
+        // The user went on to an existing conversation (`/resume`) after /clear was entered.
+        let other = Real::transcript_at(&r.root, NEW);
+        std::fs::write(
+            &other,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"user","cwd":r.root,"message":{"role":"user","content":"An old question"}}),
+                serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"An answer"}]}})
+            ),
+        )
+        .unwrap();
+        let mut job = job(Stage::Prompt, now);
+        job.from_session = OLD.into();
+        r.tab().in_place = Some(job);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        assert!(r.tab().pane.as_ref().unwrap().continued.is_none(), "an existing transcript");
+        // Not read yet: it waits rather than sending into it.
+        r.tab().pane.as_mut().unwrap().model.loaded = false;
+        assert!(!r.st.in_place_tick(now));
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+        assert!(r.chat().writes.is_empty());
+        // Read: it holds messages, so the handover stops without a word sent into it.
+        let pane = r.tab().pane.as_mut().unwrap();
+        for _ in 0..400 {
+            pane.model.poll();
+            pane.model.collect();
+            if pane.model.loaded && pane.model.chat.prompt.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.model.loaded && real_prompts(&pane.model).next().is_some());
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.chat().writes.is_empty() && r.chat().editor.text.is_empty());
+        assert!(r.notice().contains("already holds messages"), "{}", r.notice());
     }
 
     #[test]

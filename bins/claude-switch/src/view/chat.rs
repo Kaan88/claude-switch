@@ -234,9 +234,20 @@ impl ClearGuard {
     }
 }
 
+/// The handover's own `/clear` in the gate's hands, from its keys until the gate records what
+/// became of it (taken, withdrawn, left, or interrupted with nothing in flight). Chat is locked
+/// meanwhile, so whatever the gate records then is about this `/clear`.
+pub(crate) struct JobClear {
+    pub guard: ClearGuard,
+    /// When its keys went: input of the user's after this withholds its Enter.
+    pub typed: Instant,
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub enabled: bool,
+    /// The handover's own `/clear` while the gate has it (`JobClear`).
+    pub(crate) job_clear: Option<JobClear>,
     /// Set by an in-place handover's step for its own `/clear` call only (`ClearGuard`).
     pub(crate) clear_guard: Option<ClearGuard>,
     /// The gate withheld or could not enter a guarded `/clear`: why, for the handover's step.
@@ -416,6 +427,11 @@ impl Chat {
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.interrupt_staging_except_rename();
         self.watermark_input(info, end);
+    }
+
+    /// The user typed in the terminal or the composer sent keys after `at`.
+    pub(super) fn input_since(&self, at: Instant) -> bool {
+        self.last_terminal_input.is_some_and(|t| t > at) || self.last_input.is_some_and(|t| t > at)
     }
 
     /// A key went to the CLI that leaves the turn as it is.

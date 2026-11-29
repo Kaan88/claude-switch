@@ -18,8 +18,10 @@
   while the session is unchanged, and a refused `/clear` after saving waits for the gate's retry
   instead of failing, but stops if the session changes meanwhile; the gate rechecks that in the
   same tick as typing `/clear` and as its Enter, and never runs it from its own deferred wait. A
-  handover's `/clear` still in flight when the handover stops is taken back, never entered, and a
-  `/clear` the user types is never held by it. Bookkeeping Claude Code writes while idle no longer
+  handover's `/clear` still in flight when the handover stops, or when the user has typed or left
+  something in the box, is taken back, never entered; one not taken after its Enter stops the
+  handover at once, and the handover goes only into the session `/clear` started. A `/clear` the
+  user types is never held by it. Bookkeeping Claude Code writes while idle no longer
   counts as a change, and a summary whose in-place start fails is kept. A tab whose session is being
   rechecked waits before `/clear`, and a summary that finishes then is held for it.
 - A handover summary followed by a quoted partial object (such as a config's
@@ -27,7 +29,8 @@
 - Automatic handover also waits for workflows and other asynchronously launched tasks, and for
   work launched before a `/clear` (or `/resume`) in the same tab that still reports into the new
   session, even after several `/clear`s or a deleted earlier transcript; earlier transcripts are
-  read once in any handover mode and their files closed. A report naming no call
+  read once in any handover mode and their files closed. Work from one that cannot be read keeps
+  later sessions of that process unverified. A report naming no call
   no longer closes a revived agent, and an agent launch without structured data is tracked only
   by Claude Code's exact launch text.
 
