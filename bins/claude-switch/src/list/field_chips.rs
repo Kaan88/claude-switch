@@ -1,0 +1,216 @@
+//! The field chips under the filter chips while the search box has text: All, Title, Name,
+//! Folder, Prompt, Branch. In the list a picked chip limits the words typed without a prefix; a
+//! typed prefix lights its chip, and picking a chip then rewrites those prefixes, so the box and
+//! the chips agree. In conversations the chips name what picks the sessions to scan (`in:` and
+//! the like); Prompt is not offered there.
+
+use mdshared_ui::gfx::{Face, Painter, Rect};
+
+use crate::list::search::{self, Field};
+use crate::state::{AppState, Target};
+
+/// The height the row adds to the list's controls.
+pub const ROW_H: f32 = 26.0;
+
+impl AppState {
+    /// The chips show only while there is something to search.
+    pub fn field_chips_shown(&self) -> bool {
+        !self.search.text().trim().is_empty()
+    }
+
+    /// The chips offered now, All first.
+    pub fn field_chips(&self) -> Vec<Option<Field>> {
+        let conversations = self.conversation_search.on;
+        let fields = Field::ALL.into_iter().filter(|f| !conversations || f.picks_sessions());
+        std::iter::once(None).chain(fields.map(Some)).collect()
+    }
+
+    /// The lit chip: what the typed prefixes name, else (in the list) the picked one.
+    pub fn lit_field(&self) -> Option<Field> {
+        let conversations = self.conversation_search.on;
+        search::typed_field(self.search.text(), conversations).or(if conversations { None } else { self.search_scope })
+    }
+
+    /// Picks a chip. Prefixes the box names are rewritten to it (or dropped, for All); in the
+    /// list, words without one then follow the chip; in conversations a chip with nothing to
+    /// rewrite adds its prefix at the end, for the folder (or title, name, branch) to type.
+    pub fn pick_field(&mut self, field: Option<Field>) {
+        let conversations = self.conversation_search.on;
+        let text = self.search.text().to_owned();
+        let typed = search::typed_field(&text, conversations);
+        let rewritten = if conversations {
+            match (typed, field) {
+                (Some(from), _) => search::retarget(&text, Some(from), field),
+                (None, None) => search::retarget(&text, None, None),
+                (None, Some(f)) => format!("{} {}", text.trim_end(), f.key()),
+            }
+        } else {
+            self.search_scope = field;
+            typed.map_or(text.clone(), |from| search::retarget(&text, Some(from), field))
+        };
+        if rewritten != text {
+            self.search.set_text(&rewritten);
+        }
+        self.after_search();
+    }
+
+    /// Alt+Left or Alt+Right in the search box: the chip before or after the lit one.
+    pub fn step_field(&mut self, forward: bool) -> bool {
+        if !self.field_chips_shown() {
+            return false;
+        }
+        let chips = self.field_chips();
+        let at = chips.iter().position(|&f| f == self.lit_field()).unwrap_or(0);
+        let next = if forward { (at + 1).min(chips.len() - 1) } else { at.saturating_sub(1) };
+        if next != at {
+            self.pick_field(chips[next]);
+        }
+        true
+    }
+
+    /// The search went empty: no chip stays picked unseen.
+    pub(crate) fn forget_empty_scope(&mut self) {
+        if !self.field_chips_shown() {
+            self.search_scope = None;
+        }
+    }
+
+    /// Entering In conversations: a chip picked in the list becomes the prefix of the words it
+    /// applied to (Prompt's words are what conversations are searched for anyway).
+    pub(crate) fn carry_scope_into_conversations(&mut self) {
+        if let Some(field) = self.search_scope.take()
+            && field.picks_sessions()
+        {
+            let text = search::prefix_plain(self.search.text(), field);
+            self.search.set_text(&text);
+        }
+    }
+
+    pub fn field_chip_tip(&self, target: Target) -> Option<String> {
+        let Target::SearchField(field) = target else { return None };
+        let keys = "Alt+\u{2190} / Alt+\u{2192}";
+        Some(match (field, self.conversation_search.on) {
+            (None, false) => format!("Match the words in every field ({keys})"),
+            (None, true) => format!("Look in every session's conversation ({keys})"),
+            (Some(f), false) => format!("Match the words only in {} — as {} ({keys})", what(f), f.key()),
+            (Some(f), true) => format!("Only sessions whose {} matches what follows {} ({keys})", what(f), f.key()),
+        })
+    }
+}
+
+fn what(f: Field) -> &'static str {
+    match f {
+        Field::Title => "the name or original title",
+        Field::Name => "the local name",
+        Field::Folder => "the folder or path",
+        Field::Prompt => "the last prompt",
+        Field::Branch => "the branch",
+    }
+}
+
+/// The row of chips at `y`, scaled down like the filter chips when the column is narrow.
+pub fn draw(st: &mut AppState, p: &mut Painter, r: Rect, y: f32) {
+    let pal = *st.pal();
+    let chips = st.field_chips();
+    let lit = st.lit_field();
+    let label = |f: Option<Field>| f.map_or("All", Field::label);
+    let gap = 4.0;
+    let widths: Vec<_> = chips.iter().map(|&f| p.measure(Face::Semibold, 11.5, label(f)) + 14.0).collect();
+    let total = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+    let scale = ((r.w - 24.0) / total).clamp(0.0, 1.0);
+    let mut x = r.x + 12.0;
+    for (&field, width) in chips.iter().zip(widths) {
+        let rect = Rect::new(x, y, width * scale, 22.0);
+        let target = Target::SearchField(field);
+        let on = lit == field;
+        let fill = if on {
+            pal.on
+        } else if st.hover == Some(target) {
+            pal.hover
+        } else {
+            pal.bar
+        };
+        p.frame(rect, 10.0, fill, if on { pal.accent } else { pal.line });
+        p.text_center(Face::Semibold, 11.5, rect, label(field), if on { pal.text } else { pal.muted });
+        st.hits.push((rect, target));
+        x += (width + gap) * scale;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+
+    fn demo() -> AppState {
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        st
+    }
+
+    fn typed(st: &mut AppState, text: &str) {
+        st.search.set_text(text);
+        st.after_search();
+    }
+
+    #[test]
+    fn a_chip_and_a_typed_prefix_stay_in_step_in_the_list() {
+        let mut st = demo();
+        assert!(!st.field_chips_shown(), "no chips without a search");
+        typed(&mut st, "turkish");
+        assert_eq!(st.field_chips().len(), 6);
+        assert_eq!(st.lit_field(), None);
+        st.pick_field(Some(Field::Title));
+        assert_eq!((st.search.text(), st.lit_field()), ("turkish", Some(Field::Title)), "the box keeps its words");
+        typed(&mut st, "turkish branch:main");
+        assert_eq!(st.lit_field(), Some(Field::Title), "plain words still follow the chip");
+        typed(&mut st, "folder:x in:y");
+        assert_eq!(st.lit_field(), Some(Field::Folder), "a typed prefix lights its chip");
+        st.pick_field(Some(Field::Branch));
+        assert_eq!(st.search.text(), "branch:x branch:y");
+        st.pick_field(None);
+        assert_eq!((st.search.text(), st.lit_field()), ("x y", None));
+        assert!(st.step_field(true) && st.lit_field() == Some(Field::Title));
+        assert!(st.step_field(false) && st.lit_field().is_none());
+        assert!(st.step_field(false) && st.lit_field().is_none(), "All is the first");
+        st.pick_field(Some(Field::Name));
+        typed(&mut st, "");
+        assert_eq!(st.search_scope, None, "an emptied search forgets the chip");
+        assert!(!st.step_field(true));
+        assert!(st.field_chip_tip(Target::SearchField(Some(Field::Folder))).unwrap().contains("in:"));
+    }
+
+    #[test]
+    fn a_picked_chip_narrows_the_list_as_its_prefix_would() {
+        let mut st = demo();
+        let folder = crate::session_marks::folder_label(&st.sessions[0]);
+        let rows = |st: &AppState| st.groups.iter().flat_map(|g| g.rows.clone()).collect::<Vec<_>>();
+        typed(&mut st, &format!("in:{folder}"));
+        let by_prefix = rows(&st);
+        typed(&mut st, &folder);
+        st.pick_field(Some(Field::Folder));
+        assert!(!by_prefix.is_empty());
+        assert_eq!(rows(&st), by_prefix);
+    }
+
+    #[test]
+    fn in_conversations_the_chips_pick_sessions_and_prompt_is_not_offered() {
+        let mut st = demo();
+        typed(&mut st, "cornell");
+        st.pick_field(Some(Field::Folder));
+        st.toggle_conversation_search(std::time::Instant::now());
+        assert_eq!(st.search.text(), "in:cornell", "the list's chip carried over as its prefix");
+        assert!(!st.field_chips().contains(&Some(Field::Prompt)));
+        assert_eq!(st.lit_field(), Some(Field::Folder));
+        typed(&mut st, "caustica");
+        assert_eq!(st.lit_field(), None);
+        st.pick_field(Some(Field::Branch));
+        assert_eq!((st.search.text(), st.lit_field()), ("caustica branch:", Some(Field::Branch)));
+        typed(&mut st, "caustica branch:main");
+        st.pick_field(Some(Field::Title));
+        assert_eq!(st.search.text(), "caustica title:main");
+        st.pick_field(None);
+        assert_eq!(st.search.text(), "caustica main");
+        assert!(st.field_chip_tip(Target::SearchField(None)).unwrap().contains("conversation"));
+    }
+}

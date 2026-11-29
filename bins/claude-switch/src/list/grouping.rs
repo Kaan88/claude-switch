@@ -111,7 +111,7 @@ impl AppState {
         // filter than All or Hidden is chosen.
         let id_filter = matches!(self.filter, Filter::All | Filter::Hidden);
         let mut by_id: Vec<usize> = Vec::new();
-        let parsed = Query::parse(query);
+        let parsed = Query::parse_in(query, self.search_scope);
         let by_project = mode == Mode::Projects && !self.config.group_by_folder;
         let mut rows: Vec<_> = self
             .sessions

@@ -155,7 +155,7 @@ impl<'a> SessionFields<'a> {
         Self { name, session, folder, topic: None, project: None }
     }
 
-    fn search(&self) -> Fields<'a> {
+    pub(crate) fn search(&self) -> Fields<'a> {
         let s = self.session;
         Fields {
             name: self.name,

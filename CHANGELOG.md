@@ -12,6 +12,13 @@
   with plain words. The search box's tooltip lists them.
 - When the search finds nothing, **Search in conversations** (or Enter) looks for the same text
   in prompts and replies.
+- While you search, a row of chips (All, Title, Name, Folder, Prompt, Branch) limits the words
+  to one field. Typing a prefix such as `title:` lights its chip, and picking a chip rewrites the
+  prefixes. Alt+Left and Alt+Right switch chips from the search box.
+- **In conversations** (Ctrl+Shift+F) takes `title:`, `name:`, `folder:` (or `in:`) and `branch:`
+  to choose which sessions to search: `in:cornell caustica` looks for "caustica" only in sessions
+  in a "cornell" folder. Its chips do the same, without Prompt. Filters typed in the list carry
+  over when you switch.
 
 ## 0.1.8 (2026-11-29)
 

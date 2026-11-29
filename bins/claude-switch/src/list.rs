@@ -1,6 +1,7 @@
 //! The session list: group headings and session rows, laid out by
 //! `sections::Sections` so only the rows in view are drawn. Also the relative times.
 
+pub mod field_chips;
 pub mod grouping;
 pub mod model;
 pub mod search;
@@ -21,6 +22,11 @@ use crate::state::{AppState, Focus, Msg, Target};
 use model::Filter;
 
 const CONTROLS_H: f32 = 101.0;
+
+/// The controls' height: the field chips add a row while the search box has text.
+fn controls_h(st: &AppState) -> f32 {
+    CONTROLS_H + if st.field_chips_shown() { field_chips::ROW_H } else { 0.0 }
+}
 
 fn control_rects(r: Rect) -> (Rect, Rect, Rect) {
     (
@@ -85,9 +91,10 @@ pub fn draw_with(
     p.fill(area, pal.pane);
     controls(st, p, area);
     // Background handovers, between the filter chips and the list; no room when there are none.
-    let strip = Rect::new(area.x, area.y + CONTROLS_H, area.w, st.compact.jobs.height());
+    let controls = controls_h(st);
+    let strip = Rect::new(area.x, area.y + controls, area.w, st.compact.jobs.height());
     moving.extend(crate::handover_jobs::draw_strip(st, p, strip, now, Some(&mut *anim)));
-    let top = CONTROLS_H + strip.h;
+    let top = controls + strip.h;
     let area = Rect::new(area.x, area.y + top, area.w, (area.h - top).max(0.0));
     st.list_area = area;
     st.list_scroll_track = None;
@@ -150,7 +157,8 @@ pub fn draw_with(
 
 fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
     let pal = *st.pal();
-    p.fill(Rect::new(r.x, r.y, r.w, CONTROLS_H), pal.bar);
+    let height = controls_h(st);
+    p.fill(Rect::new(r.x, r.y, r.w, height), pal.bar);
     let (seg, grouping, menu) = control_rects(r);
     let target = Target::ArchiveMenu;
     let label = if st.filter == Filter::Archived && !st.archive_picks.is_empty() {
@@ -242,7 +250,10 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
         st.hits.push((rect, target));
         x += (width + gap) * scale;
     }
-    p.fill(Rect::new(r.x, r.y + CONTROLS_H - p.px(), r.w, p.px()), pal.line);
+    if st.field_chips_shown() {
+        field_chips::draw(st, p, r, r.y + CONTROLS_H - 1.0);
+    }
+    p.fill(Rect::new(r.x, r.y + height - p.px(), r.w, p.px()), pal.line);
 }
 
 pub fn draw_undo(st: &mut AppState, p: &mut Painter, window: Rect) {
@@ -576,6 +587,48 @@ mod tests {
         assert!(!s.offers_conversation_search(), "only for a search");
         let tip = crate::topbar::tip_of(Target::Search).unwrap();
         assert!(["title:", "name:", "folder:", "in:", "prompt:", "branch:"].iter().all(|f| tip.contains(f)));
+    }
+
+    #[test]
+    fn field_chips_show_only_while_searching_fit_a_narrow_column_and_drop_prompt_in_conversations() {
+        use crate::list::search::Field;
+        use mdshared_text::bitmap::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        let mut s = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        s.apply_scan(crate::demo::scan(&s.config));
+        let area = Rect::new(0.0, 0.0, 240.0, 400.0);
+        let chips = |s: &mut AppState| {
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(240, 400));
+            s.hits.clear();
+            draw_in(s, &mut Animator::new(), &mut Painter::new(&mut bmp, &mut gfx, 1.0), area);
+            let found: Vec<_> = s
+                .hits
+                .iter()
+                .filter_map(|(r, t)| match t {
+                    Target::SearchField(f) => Some((*r, *f)),
+                    _ => None,
+                })
+                .collect();
+            (found, s.list_area.y)
+        };
+        let (none, top) = chips(&mut s);
+        assert!(none.is_empty() && top == CONTROLS_H, "the list stays as it is without a search");
+        s.search.set_text("splitter");
+        s.after_search();
+        let (row, top) = chips(&mut s);
+        assert_eq!(
+            row.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [None].into_iter().chain(Field::ALL.map(Some)).collect::<Vec<_>>()
+        );
+        assert_eq!(top, CONTROLS_H + field_chips::ROW_H);
+        for (r, _) in &row {
+            assert!(r.x >= area.x + 12.0 - 0.5 && r.right() <= area.right() - 12.0 + 0.5, "{r:?}");
+            assert!(r.y >= CONTROLS_H - 2.0 && r.bottom() < top);
+        }
+        s.toggle_conversation_search(std::time::Instant::now());
+        let (row, _) = chips(&mut s);
+        assert_eq!(row.len(), 5);
+        assert!(row.iter().all(|c| c.1 != Some(Field::Prompt)));
     }
 
     #[test]

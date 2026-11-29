@@ -1370,6 +1370,16 @@ the original title), `name:` (the local name only), `folder:` or `in:` (the fold
 (`turkish prompt:"fix the parser"`). A filter with nothing after it is ignored, and an unknown
 `key:` is an ordinary word. The box's tooltip lists the filters.
 
+While the box has text, a row of field chips (All, Title, Name, Folder, Prompt, Branch;
+`list/field_chips.rs`) shows under the filter chips, drawn and scaled to the column like them;
+the list moves down by the row and is unchanged without a search. A picked chip limits the words
+typed without a prefix to its field, as if each had its prefix. A typed prefix lights its chip
+when every word has that one prefix (`title:` alone counts while its word is being typed); picking
+another chip then rewrites those prefixes (Folder writes `in:`), and All drops them, so the box and
+the chips agree; otherwise the picked chip stays lit. Emptying the box forgets the chip.
+Alt+Left and Alt+Right in the box step through the chips; each chip has a tooltip naming its
+prefix.
+
 A session id is matched apart from the words: the whole id or a prefix of at least eight hex
 digits, alone, or after `--resume` in a pasted line (`claude --resume <id>`), which ranks that
 session first; in the Sessions list it goes into a first group, "Session id", also when hidden,
@@ -1425,7 +1435,16 @@ uses the app's current account for Same, the next account for Other, or the conf
 literal terms in any order on one decoded text line, excluding metadata, sidechains, thinking, tool
 outputs and pictures. It streams up to three highlighted excerpts per session and reports the remaining
 count when that file finishes. The list still honors visibility and status filters. Escape, clearing
-the field, or switching modes cancels the scan; there is no persistent index. The scanner reads in
+the field, or switching modes cancels the scan; there is no persistent index.
+The search takes the list's `title:`, `name:`, `folder:`/`in:` and `branch:` filters to pick which
+sessions are scanned, matched as in the list; the other words (a `prompt:` word among them, since
+the conversation holds the prompts) are the terms, so `in:cornell caustica` scans only sessions in
+a folder matching "cornell" for "caustica". Filters with no other word scan nothing. The field
+chips show here too without Prompt: one lights when the filters all name its field, picking it
+rewrites them, picking one with no filter typed adds its prefix at the end for the value to type,
+and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
+text, its filters included; a chip picked in the list (other than Prompt) becomes the prefix of
+each word typed without one. The scanner reads in
 64 KiB chunks, checks the top-level type before JSON parsing, and uses the transcript reader's
 48 MiB record cap. Incomplete and oversized records are skipped.
 

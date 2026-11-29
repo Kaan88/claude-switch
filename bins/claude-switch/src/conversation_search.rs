@@ -10,6 +10,9 @@ use claude_switch_core::fulltext::{Hits, Query};
 use mdshared_app::job::Job;
 use mdshared_ui::sections::Sections;
 
+use claude_switch_core::sessions::folder_name;
+
+use crate::list::model::SessionFields;
 use crate::state::{AppState, Focus, ROW_H, ViewGroup};
 
 const PAUSE: Duration = Duration::from_millis(220);
@@ -43,7 +46,8 @@ impl Search {
     }
 
     pub fn status(&self, query: &str, visible: usize) -> String {
-        if query.trim().is_empty() {
+        let (_, words) = crate::list::search::conversation_split(query);
+        if words.is_empty() {
             "Type to search prompts and replies".into()
         } else if self.due.is_some() || self.worker.is_some() {
             format!("Searching\u{2026}  {visible} found")
@@ -77,6 +81,9 @@ impl AppState {
         self.show_sessions();
         self.focus = Focus::Search;
         self.conversation_search.on = !self.conversation_search.on;
+        if self.conversation_search.on {
+            self.carry_scope_into_conversations();
+        }
         self.restart_conversation_search(now);
         self.rebuild_view();
         self.sections.scroll = 0.0;
@@ -100,11 +107,17 @@ impl AppState {
             return false;
         }
         self.conversation_search.due = None;
-        let Some(query) = Query::new(self.search.text()) else { return false };
+        // `in:cornell caustica`: the filters pick the sessions, the other words are looked for.
+        let (filters, words) = crate::list::search::conversation_split(self.search.text());
+        let Some(query) = Query::new(&words) else { return false };
         let demo = self.source.is_demo();
         let mut files: Vec<_> = self
             .sessions
             .iter()
+            .filter(|s| {
+                let folder = folder_name(&s.cwd);
+                filters.score(&SessionFields::new(s, self.marks.name(&s.id), &folder).search()).is_some()
+            })
             .map(|s| (s.last_active_ms, s.id.clone(), s.file.clone(), demo.then(|| s.last_prompt.clone())))
             .collect();
         let inbox: Inbox = Default::default();
@@ -238,6 +251,47 @@ mod tests {
         let second_id = second.id.clone();
         assert!(crate::list::key(&mut app, &mdshared_ui::keys::KeyName::Down));
         assert_eq!(app.selected.as_ref(), Some(&second_id));
+    }
+
+    #[test]
+    fn folder_and_other_filters_narrow_which_sessions_are_scanned() {
+        let mut app = demo();
+        let now = Instant::now();
+        let found = |app: &mut AppState, text: &str| {
+            app.search.set_text(text);
+            app.restart_conversation_search(now);
+            app.start_conversation_search(now + PAUSE);
+            finish(app);
+            let mut ids: Vec<String> = app.conversation_search.found.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        app.search.insert("splitter");
+        app.toggle_conversation_search(now);
+        let all = found(&mut app, "splitter");
+        assert_eq!(all.len(), 2);
+        let folder = folder_name(&app.sessions[app.by_id[&all[0]]].cwd);
+        let narrowed = found(&mut app, &format!("in:{folder} splitter"));
+        assert!(narrowed.contains(&all[0]) && narrowed.iter().all(|id| all.contains(id)));
+        assert!(narrowed.iter().all(|id| folder_name(&app.sessions[app.by_id[id]].cwd) == folder));
+        assert!(found(&mut app, "folder:no-such-folder splitter").is_empty());
+        assert!(found(&mut app, "branch:no-such-branch splitter").is_empty());
+        assert_eq!(found(&mut app, "prompt:splitter"), all, "prompt: is just a word here");
+        app.search.set_text(&format!("in:{folder}"));
+        app.restart_conversation_search(now);
+        assert!(!app.start_conversation_search(now + PAUSE), "filters alone look for nothing");
+        assert_eq!(app.conversation_search.status(app.search.text(), 0), "Type to search prompts and replies");
+    }
+
+    #[test]
+    fn the_lists_offer_carries_the_typed_filters_into_conversations() {
+        let mut app = demo();
+        app.search.set_text("in:nowhere-at-all caustica");
+        app.after_search();
+        assert!(app.offers_conversation_search());
+        app.toggle_conversation_search(Instant::now());
+        assert_eq!(app.search.text(), "in:nowhere-at-all caustica");
+        assert_eq!(app.lit_field(), Some(crate::list::search::Field::Folder));
     }
 
     #[test]

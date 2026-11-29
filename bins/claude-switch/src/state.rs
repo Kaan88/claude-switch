@@ -102,6 +102,8 @@ pub enum Target {
     UndoHide,
     /// The empty list's offer to look for the search inside conversations.
     SearchInConversations,
+    /// A field chip under the filter chips; `None` is All.
+    SearchField(Option<crate::list::search::Field>),
     ListBlank,
     Splitter,
     OpenDefault,
@@ -209,6 +211,8 @@ pub struct AppState {
     pub collapsed: HashSet<String>,
     pub selected: Option<String>,
     pub search: TextField,
+    /// The picked field chip, for the words of the list's search typed without a prefix.
+    pub search_scope: Option<crate::list::search::Field>,
     pub conversation_search: crate::conversation_search::Search,
     pub session_size: crate::session_size::Size,
     pub search_hit: Option<mdshared_ui::textfield::FieldHit>,
@@ -330,6 +334,7 @@ impl AppState {
             marks_flush_at: None,
             marks_retries: 0,
             undo_hide: None,
+            search_scope: None,
             archive_picks: HashSet::new(),
             archive_count: 0,
             recycle: crate::delete::default_bin(),

@@ -41,6 +41,9 @@ pub enum Field {
 }
 
 impl Field {
+    /// The chips' order.
+    pub const ALL: [Self; 5] = [Self::Title, Self::Name, Self::Folder, Self::Prompt, Self::Branch];
+
     fn parse(key: &str) -> Option<Self> {
         Some(match key.to_ascii_lowercase().as_str() {
             "title" => Self::Title,
@@ -51,6 +54,142 @@ impl Field {
             _ => return None,
         })
     }
+
+    /// The prefix a chip writes.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Title => "title:",
+            Self::Name => "name:",
+            Self::Folder => "in:",
+            Self::Prompt => "prompt:",
+            Self::Branch => "branch:",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Name => "Name",
+            Self::Folder => "Folder",
+            Self::Prompt => "Prompt",
+            Self::Branch => "Branch",
+        }
+    }
+
+    /// It picks sessions rather than text inside them: In conversations narrows by it.
+    pub fn picks_sessions(self) -> bool {
+        self != Self::Prompt
+    }
+}
+
+/// A word or phrase as typed, with where its `key:` prefix is (empty when it has none).
+struct Token<'a> {
+    field: Option<Field>,
+    key: std::ops::Range<usize>,
+    value: &'a str,
+    phrase: bool,
+}
+
+/// Splits a search into words and `"quoted phrases"`, each optionally after a field filter
+/// (`title:word`, `in:"a phrase"`). An unknown `key:` is part of the word.
+fn tokens(text: &str) -> Vec<Token<'_>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let rest = &text[at..];
+        at += rest.len() - rest.trim_start().len();
+        let rest = &text[at..];
+        if rest.is_empty() {
+            break;
+        }
+        let (mut field, mut key, mut body) = (None, at..at, rest);
+        if let Some((k, after)) = rest.split_once(':')
+            && !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_alphabetic())
+            && let Some(f) = Field::parse(k)
+        {
+            (field, key, body) = (Some(f), at..at + k.len() + 1, after);
+        }
+        let start = key.end;
+        let (value, phrase, used) = if let Some(after) = body.strip_prefix('"') {
+            let end = after.find('"').unwrap_or(after.len());
+            (&after[..end], true, 1 + end + usize::from(end < after.len()))
+        } else {
+            let end = body.find(char::is_whitespace).unwrap_or(body.len());
+            (body[..end].trim_matches('"'), false, end)
+        };
+        out.push(Token { field, key, value, phrase });
+        at = start + used;
+    }
+    out
+}
+
+/// `text` with the `key:` prefixes of the words `which` picks replaced by `to`'s, or dropped.
+fn rekey(text: &str, which: impl Fn(&Token) -> bool, to: Option<Field>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for t in tokens(text).iter().filter(|t| which(t)) {
+        out.push_str(&text[at..t.key.start]);
+        out.push_str(to.map_or("", Field::key));
+        at = t.key.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The field the typed prefixes name, when they all name one: a filter still waiting for its
+/// word counts. In the list every word must have it; In conversations only the words that pick
+/// sessions count, the rest being what to look for.
+pub fn typed_field(text: &str, conversations: bool) -> Option<Field> {
+    let toks = tokens(text);
+    let mut fields = toks.iter().filter_map(|t| {
+        if conversations {
+            t.field.filter(|f| f.picks_sessions()).map(Some)
+        } else if t.field.is_none() && fold(t.value).is_empty() {
+            None
+        } else {
+            Some(t.field)
+        }
+    });
+    let first = fields.next()??;
+    fields.all(|f| f == Some(first)).then_some(first)
+}
+
+/// `text` with every prefix of `from` (all prefixes that pick sessions, when `None`) changed to
+/// `to`'s, or dropped for `None`.
+pub fn retarget(text: &str, from: Option<Field>, to: Option<Field>) -> String {
+    rekey(text, |t| t.field.is_some_and(|f| from.map_or(f.picks_sessions(), |from| f == from)), to)
+}
+
+/// `text` with `field`'s prefix before each word that has none.
+pub fn prefix_plain(text: &str, field: Field) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for t in tokens(text).iter().filter(|t| t.field.is_none() && !fold(t.value).is_empty()) {
+        out.push_str(&text[at..t.key.start]);
+        out.push_str(field.key());
+        at = t.key.start;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// In conversations: the words that pick sessions (title, name, folder, branch), and the rest,
+/// which are what to look for inside them (a `prompt:` word among them).
+pub fn conversation_split(text: &str) -> (Query, String) {
+    let mut filters = Vec::new();
+    let mut words = Vec::new();
+    for t in tokens(text) {
+        let value = fold(t.value);
+        if value.is_empty() {
+            continue;
+        }
+        match t.field {
+            Some(f) if f.picks_sessions() => filters.push(Term { field: t.field, text: value, phrase: t.phrase }),
+            _ => words.push(value),
+        }
+    }
+    (Query { raw: String::new(), terms: filters }, words.join(" "))
 }
 
 /// One word or phrase of a search, case-folded.
@@ -205,43 +344,22 @@ impl Term {
 }
 
 impl Query {
-    /// Splits a search into words and `"quoted phrases"`, each optionally after a field filter
-    /// (`title:word`, `in:"a phrase"`). An unknown `key:` is part of the word; a filter with
-    /// nothing after it is ignored while it is being typed.
+    /// The words of a search (see [`tokens`]); a filter with nothing after it is ignored while it
+    /// is being typed.
     pub fn parse(text: &str) -> Self {
-        let raw = text.trim().to_owned();
-        let mut terms = Vec::new();
-        let mut rest = raw.as_str();
-        loop {
-            rest = rest.trim_start();
-            if rest.is_empty() {
-                break;
-            }
-            let mut field = None;
-            if let Some((key, after)) = rest.split_once(':')
-                && !key.is_empty()
-                && key.chars().all(|c| c.is_ascii_alphabetic())
-                && let Some(f) = Field::parse(key)
-            {
-                field = Some(f);
-                rest = after;
-            }
-            let (text, phrase);
-            if let Some(after) = rest.strip_prefix('"') {
-                let end = after.find('"').unwrap_or(after.len());
-                (text, phrase) = (&after[..end], true);
-                rest = after.get(end + 1..).unwrap_or("");
-            } else {
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                (text, phrase) = (rest[..end].trim_matches('"'), false);
-                rest = &rest[end..];
-            }
-            let text = fold(text);
-            if !text.is_empty() {
-                terms.push(Term { field, text, phrase });
-            }
-        }
-        Self { raw, terms }
+        Self::parse_in(text, None)
+    }
+
+    /// The same, with the words that have no prefix limited to `scope` (the picked chip).
+    pub fn parse_in(text: &str, scope: Option<Field>) -> Self {
+        let terms = tokens(text)
+            .into_iter()
+            .filter_map(|t| {
+                let text = fold(t.value);
+                (!text.is_empty()).then(|| Term { field: t.field.or(scope), text, phrase: t.phrase })
+            })
+            .collect();
+        Self { raw: text.trim().to_owned(), terms }
     }
 
     /// The search as typed, trimmed.
@@ -305,6 +423,28 @@ mod tests {
         assert_eq!(Query::parse("NAME:x FOLDER:y").terms[1].field, Some(Field::Folder), "keys in any case");
         assert!(Query::parse("title:  ").terms.is_empty());
         assert_eq!(Query::parse("C:\\Users").terms[0], term(None, "c:\\users", false));
+    }
+
+    #[test]
+    fn chips_read_and_rewrite_the_typed_prefixes() {
+        use Field::*;
+        assert_eq!(typed_field("title:a TITLE:\"b c\"", false), Some(Title));
+        assert_eq!(typed_field("title:", false), Some(Title), "a filter waiting for its word");
+        assert_eq!(typed_field("in:a folder:b", false), Some(Folder));
+        assert_eq!(typed_field("title:a b", false), None, "a plain word: the chip says");
+        assert_eq!(typed_field("title:a name:b", false), None);
+        assert_eq!(typed_field("caustica", false), None);
+        assert_eq!(typed_field("in:cornell caustica", true), Some(Folder), "the rest is what to look for");
+        assert_eq!(typed_field("caustica prompt:x", true), None, "prompt: picks no sessions");
+        assert_eq!(retarget("title:a  x title:\"b c\"", Some(Title), Some(Folder)), "in:a  x in:\"b c\"");
+        assert_eq!(retarget("title:a in:b x", Some(Title), None), "a in:b x");
+        assert_eq!(retarget("title:a in:b prompt:c x", None, None), "a b prompt:c x", "all that pick sessions");
+        assert_eq!(prefix_plain("cornell  title:x \"a b\"", Folder), "in:cornell  title:x in:\"a b\"");
+        let (filters, words) = conversation_split("in:cornell Caustica prompt:lens \"two words\" branch:");
+        assert_eq!(filters.terms, [term(Some(Folder), "cornell", false)]);
+        assert_eq!(words, "caustica lens two words");
+        let q = Query::parse_in("turkish branch:main", Some(Title));
+        assert_eq!(q.terms, [term(Some(Title), "turkish", false), term(Some(Branch), "main", false)]);
     }
 
     #[test]
