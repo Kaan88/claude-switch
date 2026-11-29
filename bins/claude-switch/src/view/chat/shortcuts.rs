@@ -12,6 +12,8 @@ use crate::tabs::Tab;
 /// The editor menu's Undo and Redo ids; Cut, Copy, Paste and Select all are 0 to 3.
 const UNDO: u32 = 4;
 const REDO: u32 = 5;
+/// The editor menu's entry for the goal Switch keeps (`goal`).
+const GOAL: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MenuMode {
@@ -19,6 +21,8 @@ pub enum MenuMode {
     Attach,
     Model,
     Effort,
+    /// The goal chip's menu.
+    Goal,
 }
 
 impl AppState {
@@ -59,6 +63,7 @@ impl AppState {
             Item::new(1, "Copy").enabled(selected),
             Item::new(2, "Paste").enabled(!chat.locked()),
             Item::new(3, "Select all").enabled(!chat.editor.text.is_empty()).sep(),
+            Item::new(GOAL, if tab.goal.is_some() { "Edit goal…" } else { "Set goal…" }).sep(),
         ];
         self.menu = Some((MenuKind::Chat(tab.id, MenuMode::Editor), Menu::new(items, x, y, false)));
     }
@@ -81,8 +86,17 @@ impl AppState {
         if self.tabs.active != Some(id) || !self.chat_active() {
             return;
         }
+        match (mode, index) {
+            (MenuMode::Goal, _) => {
+                self.goal_chosen(id, index);
+                return self.arm_chat_tick(cx);
+            }
+            (MenuMode::Editor, GOAL) => return self.goal_dialog(id),
+            _ => {}
+        }
         let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
         match mode {
+            MenuMode::Goal => {}
             MenuMode::Editor => {
                 match index {
                     0 if !chat.locked() => chat.editor_copy(true),

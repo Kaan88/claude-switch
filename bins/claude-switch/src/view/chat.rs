@@ -4,6 +4,7 @@ mod commands;
 mod composer;
 mod editor;
 pub(crate) mod effort;
+pub(crate) mod goal;
 mod in_place;
 mod input;
 mod layout;
@@ -267,6 +268,8 @@ pub struct Chat {
     clipboard_restore: clipboard::RestoreReport,
     clipboard_wake: Option<super::Wake>,
     staging: submission::Staging,
+    /// What the row over the toolbar shows for the tab's goal (`goal`), as last laid out.
+    goal_line: Option<goal::Line>,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,

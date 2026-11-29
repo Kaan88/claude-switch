@@ -698,6 +698,8 @@ impl AppState {
         chat.stopped = pane.model.chat.prompt.map(|p| (pane.model.chat.generation, p));
         match write(tab, b"\x1b", "Stopped") {
             Ok(()) => {
+                // Stopping a turn is the user taking over: a goal waits for Resume.
+                Self::goal_user_took_over(tab);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 chat.staging.stopped = true;
                 if let Some(queue) = &mut chat.queue {

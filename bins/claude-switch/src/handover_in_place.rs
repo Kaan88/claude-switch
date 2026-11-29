@@ -165,6 +165,8 @@ impl AppState {
         // save keeps them and tries again (and any later save writes them).
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
         self.save_marks();
+        // The goal Switch keeps for the old session goes on in the new one, counter at nought.
+        self.carry_goal(&job.from_session, new, tab);
         // Claude Code's own name follows (item 39): `/rename` at the next idle prompt, through the
         // Chat view's slash gate, once the first message has gone.
         if let Some(t) = self.tabs.get_mut(tab) {

@@ -430,12 +430,15 @@ impl Compact {
         self.program = Some(program.clone());
         let read = self.data.is_none();
         let (session, name) = (self.session.clone(), self.name.clone());
+        // The goal Switch keeps for the session goes into the handover (`view::chat::goal`).
+        let goal = st.marks.goal(&session.id).map(str::to_owned);
         let models = (!refresh).then(|| st.compact.models.clone()).flatten();
         self.message = None;
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
             let data = if read {
                 Some(
                     compact::Handover::read_cancel(session, name, || cancel.cancelled())
+                        .map(|data| data.with_goal(goal.as_deref()))
                         .map(std::sync::Arc::new)
                         .map_err(|e| format!("Could not read the transcript: {e}"))?,
                 )

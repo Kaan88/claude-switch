@@ -17,9 +17,22 @@ pub(super) const OWN_COMMAND: u32 = 220;
 pub(super) const RESET_CHIPS: u32 = 230;
 pub(super) const SET_ANSWER_MENUS: u32 = 231;
 pub(super) const SET_COMPACT_CHIP: u32 = 232;
+pub(super) const SET_GOAL_NUDGES: u32 = 233;
 const NONE: &str = "None";
 /// What the Compact chip runs, in the order of the choice: the plugin first (the default).
 const COMPACT_CHOICES: [&str; 2] = ["Switch handover plugin", "Claude Code /compact"];
+/// How many reminders in a row a goal sends before it pauses: the choices offered.
+const GOAL_NUDGES: [u8; 8] = [1, 2, 3, 5, 8, 10, 15, 20];
+
+/// The offered limits, with a saved one that is not among them (a hand-edited file) in its place.
+fn goal_nudges(st: &AppState) -> Vec<u8> {
+    let mut limits = GOAL_NUDGES.to_vec();
+    let saved = st.config.chat.goal_nudges;
+    if let Err(at) = limits.binary_search(&saved) {
+        limits.insert(at, saved);
+    }
+    limits
+}
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let prefs = &st.config.chat;
@@ -52,6 +65,15 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::choice(SET_COMPACT_CHIP, "Compact chip runs", &COMPACT_CHOICES, usize::from(!prefs.compact_handover))
             .help("Handover needs the plugin."),
     );
+    rows.push(Row::header("A goal kept by Switch"));
+    let limits = goal_nudges(st);
+    let labels: Vec<String> = limits.iter().map(u8::to_string).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let value = limits.iter().position(|n| *n == prefs.goal_nudges).unwrap_or(0);
+    rows.push(
+        Row::choice(SET_GOAL_NUDGES, "Reminders in a row", &labels, value)
+            .help("Then the goal pauses. Set a goal from a tab's menu."),
+    );
     rows.push(Row::header("Claude Code's menus"));
     rows.push(
         Row::toggle(SET_ANSWER_MENUS, "Answer menus from the chat", prefs.answer_menus)
@@ -63,7 +85,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn owns(id: u32) -> bool {
     (CHIP_SLOT..CHIP_SLOT + QUICK_CHIPS.len() as u32).contains(&id)
         || (OWN_COMMAND..OWN_COMMAND + OWN_COMMANDS as u32).contains(&id)
-        || matches!(id, RESET_CHIPS | SET_ANSWER_MENUS | SET_COMPACT_CHIP)
+        || matches!(id, RESET_CHIPS | SET_ANSWER_MENUS | SET_COMPACT_CHIP | SET_GOAL_NUDGES)
 }
 
 /// Applies a change or action of this page and saves it; false when it was not this page's.
@@ -77,9 +99,16 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
     let prefs = &mut st.config.chat;
     let rebuild = match (id, value) {
         (RESET_CHIPS, None) => {
-            let (answer_menus, compact_handover) = (prefs.answer_menus, prefs.compact_handover);
-            *prefs = ChatPrefs { answer_menus, compact_handover, ..ChatPrefs::default() };
+            let (answer_menus, compact_handover, goal_nudges) =
+                (prefs.answer_menus, prefs.compact_handover, prefs.goal_nudges);
+            *prefs = ChatPrefs { answer_menus, compact_handover, goal_nudges, ..ChatPrefs::default() };
             true
+        }
+        (SET_GOAL_NUDGES, Some(Value::Choice(i))) => {
+            let Some(limit) = goal_nudges(st).get(i).copied() else { return true };
+            st.config.chat.goal_nudges = limit;
+            st.save_config();
+            return true;
         }
         (SET_COMPACT_CHIP, Some(Value::Choice(i))) if i < COMPACT_CHOICES.len() => {
             prefs.compact_handover = i == 0;
@@ -182,6 +211,27 @@ mod tests {
         assert!(st.config.chat.compact_handover);
     }
 
+    /// How many reminders a goal sends in a row: five by default, saved when changed, kept by
+    /// Restore defaults, and a hand-edited value keeps its place among the choices.
+    #[test]
+    fn the_goal_reminder_limit_is_a_choice_that_is_saved() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.dialog = Some(settings(&mut st, Some(CHAT)));
+        let choice = |st: &AppState| {
+            let Some(Dialog::Settings(s)) = &st.dialog else { panic!("Settings must be open") };
+            s.form.value(SET_GOAL_NUDGES)
+        };
+        assert_eq!((st.config.chat.goal_nudges, choice(&st)), (5, Some(Value::Choice(3))));
+        change(&mut st, SET_GOAL_NUDGES, Value::Choice(5));
+        assert_eq!(st.config.chat.goal_nudges, 10);
+        change(&mut st, SET_GOAL_NUDGES, Value::Choice(40));
+        assert_eq!(st.config.chat.goal_nudges, 10, "a choice the page does not have changes nothing");
+        settings_outcome(&mut st, Outcome::Action(RESET_CHIPS));
+        assert_eq!(st.config.chat.goal_nudges, 10, "Restore defaults is for the chips");
+        st.config.chat.goal_nudges = 7;
+        assert_eq!(goal_nudges(&st), [1, 2, 3, 5, 7, 8, 10, 15, 20]);
+    }
+
     #[test]
     fn the_page_uses_one_control_per_kind_of_setting() {
         let st = AppState::new(Source::Demo, None, Default::default());
@@ -191,6 +241,9 @@ mod tests {
             match row {
                 Row::Choice { id, options, .. } if *id == SET_COMPACT_CHIP => {
                     assert_eq!(options, &["Switch handover plugin", "Claude Code /compact"]);
+                }
+                Row::Choice { id, options, .. } if *id == SET_GOAL_NUDGES => {
+                    assert_eq!(options, &["1", "2", "3", "5", "8", "10", "15", "20"]);
                 }
                 Row::Choice { id, options, .. } => {
                     assert!(owns(*id) && *id < OWN_COMMAND && options.len() == QUICK_CHIPS.len() + 1)

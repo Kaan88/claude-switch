@@ -212,6 +212,10 @@ impl AppState {
         {
             self.tabs.place_after(tab, source);
         }
+        if let Ok(tab) = result {
+            // The goal Switch keeps for the old session goes on in the new tab.
+            self.carry_goal(&request.parent, &request.id, tab);
+        }
         if result.is_err() {
             // Roll back only the mark we added. The original session was never touched.
             self.marks.clear_handover_from(&request.id);

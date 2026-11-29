@@ -44,6 +44,8 @@ pub struct Tab {
     pub auto: crate::auto_handover::TabAuto,
     /// A handover continuing in this tab (`handover_in_place`).
     pub in_place: Option<crate::handover_in_place::InPlace>,
+    /// The goal Switch keeps for the session this tab runs (`view::chat::goal`).
+    pub goal: Option<claude_switch_core::goal::Goal>,
     pub color: [u8; 3],
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
@@ -218,6 +220,7 @@ impl Tabs {
             cli_rename_notice_floor: None,
             auto: Default::default(),
             in_place: None,
+            goal: None,
             color,
             resume_id: session.clone(),
             session,
@@ -462,6 +465,20 @@ pub fn draw(
         if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.cli_rename_status.is_some()) {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 19.0, 7.0, 6.0, 6.0), 3.0, ink);
+        }
+        // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
+        // is paused or met (the tooltip has the counter and the goal).
+        if tw >= 40.0
+            && let Some(goal) = tabs.get(*id).and_then(|t| t.goal.as_ref())
+        {
+            let ink = if goal.active() { pal.accent } else { pal.muted };
+            let ink = mdshared_ui::tokens::legible(ink, under, 3.0);
+            let ring = Rect::new(x + 28.0, 6.0, 8.0, 8.0);
+            p.rbox(ring, 4.0, ink);
+            p.rbox(ring.inset(1.5), 2.5, under);
+            if goal.active() {
+                p.rbox(ring.inset(3.0), 1.0, ink);
+            }
         }
         let tab = Rect::new(drawn.tab.x, drawn.tab.y + top, drawn.tab.w, drawn.tab.h);
         hits.push((tab, Target::Tab(*id)));

@@ -300,6 +300,29 @@ impl AppState {
         }
     }
 
+    /// An automatic handover for this tab is being written.
+    pub(crate) fn auto_handover_making(&self, tab: u64) -> bool {
+        self.compact.auto.making.as_ref().is_some_and(|making| making.tab == tab)
+    }
+
+    /// Whether a tab started with Claude Code's compaction off has reached the handover point,
+    /// by the context size (and model) its Chat view last read. Such a tab has nothing else to
+    /// keep its context in bounds, so nothing Switch sends by itself (a goal's reminder) goes
+    /// past it: the handover, asked for or automatic, comes first, whatever was already asked.
+    pub(crate) fn auto_handover_reached(&self, tab: &crate::tabs::Tab, context: u64, model: Option<&str>) -> bool {
+        if !tab.auto.managed || tab.term.ended.is_some() {
+            return false;
+        }
+        let limits = tab
+            .account
+            .as_deref()
+            .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+            .map(|a| account_limits(&a.cli_dir, model))
+            .unwrap_or_default();
+        let window = window(model, context, &limits);
+        context >= threshold(window, self.config.compact.auto_percent, limits.percent)
+    }
+
     fn take_auto_samples(&mut self) {
         if !self.compact.auto.job.as_ref().is_some_and(|job| !job.running()) {
             return;
@@ -364,9 +387,11 @@ impl AppState {
         let data_session = session.clone();
         let name = from.clone();
         let prefs = self.config.compact.clone();
+        let goal = self.marks.goal(&session.id).map(str::to_owned);
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let data = compact::Handover::read_cancel(data_session, name, || cancel.cancelled())
-                .map_err(|e| format!("Could not read the transcript: {e}"))?;
+                .map_err(|e| format!("Could not read the transcript: {e}"))?
+                .with_goal(goal.as_deref());
             let focus = data.chosen_focus(&prefs).1;
             crate::compact_runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled())
                 .map(|text| (text, data.basis()))
