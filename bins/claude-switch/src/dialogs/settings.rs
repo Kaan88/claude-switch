@@ -829,6 +829,7 @@ mod tests {
                 claude_code::SET_CHROME,
                 claude_code::SET_COMPACT,
                 claude_code::SET_VERBOSE,
+                claude_code::SET_LINKS,
             ],
             &advanced,
             &status,

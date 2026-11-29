@@ -13,16 +13,17 @@
 //! `settings.json` is backed up first, and from `.claude.json` only the [`PREFS`] are touched,
 //! and only when their value differs.
 //!
-//! The sync also lists the folders an account reaches through Switch's links in its
-//! `settings.json` ([`crate::link_access`]): the same entries in every sharing account and in the
-//! record of the last sync, so that the next sync neither reverts nor repeats them. One sync runs
-//! at a time, across windows (`settings-sync.json.lock`).
+//! The sync also lists the folder an account reaches through Switch's `projects` link in that
+//! account's own `settings.json` ([`crate::link_access`]). The sharing accounts' files are compared
+//! and copied without those entries (each account keeps its own), so an entry is never a change to
+//! spread, and a failed write never makes one account's file win. One sync runs at a time, across
+//! windows (`settings-sync.json.lock`); a second one does nothing and says so ([`Report::busy`]).
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
-use crate::link_access::{self, Change};
+use crate::link_access;
 use crate::util::{LockError, io_refusal, lock_beside_until, read_json, write_atomic, write_json};
 use crate::{Account, Config, Refusal, Roots};
 
@@ -55,11 +56,15 @@ pub struct Share {
     pub master: String,
     /// The slugs of accounts that keep settings of their own.
     pub off: Vec<String>,
+    /// Switch lists the folder a further account reaches through its `projects` link in that
+    /// account's `settings.json`, so that Claude Code writes memory there without asking
+    /// ([`crate::link_access`]). On unless turned off.
+    pub links: bool,
 }
 
 impl Default for Share {
     fn default() -> Self {
-        Share { master: "main".into(), off: Vec::new() }
+        Share { master: "main".into(), off: Vec::new(), links: true }
     }
 }
 
@@ -69,11 +74,12 @@ impl Share {
         let off = value["off"]
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        Share { master, off }
+        let links = value["links"].as_bool().unwrap_or(true);
+        Share { master, off, links }
     }
 
     pub(crate) fn json(&self) -> Value {
-        serde_json::json!({"master": self.master, "off": self.off})
+        serde_json::json!({"master": self.master, "off": self.off, "links": self.links})
     }
 
     /// Whether `slug` takes part. The master always does.
@@ -91,6 +97,19 @@ pub struct Report {
     pub prefs: Vec<(String, Vec<String>)>,
     /// Accounts whose `settings.json` or `.claude.json` could not be read as JSON, left alone.
     pub unreadable: Vec<String>,
+    /// Folders added to an account's `permissions.additionalDirectories` (slug, folder): the real
+    /// target of a link Switch made ([`crate::link_access`]).
+    pub links_added: Vec<(String, String)>,
+    /// Folders Switch had added and took out again (slug, folder): the setting was turned off, the
+    /// link went, or the account was removed.
+    pub links_removed: Vec<(String, String)>,
+    /// What could not be done about those folders (slug, what), each said once.
+    pub links_notes: Vec<(String, String)>,
+    /// Another window was bringing the settings in line at that moment: nothing was done here.
+    pub busy: bool,
+    /// [`set`] saved the setting in the master account, but sharing it failed (it goes at the next
+    /// sync): why.
+    pub unshared: Option<String>,
 }
 
 /// One account's copy of a value, with when its file was last written.
@@ -133,23 +152,18 @@ fn winner<'a>(copies: &'a [Copy<'a>], last: Option<&Value>, master: &str) -> Opt
     .filter(|c| c.value.is_some())
 }
 
-/// How long a sync waits for another window's sync to end.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Brings every sharing account's settings to the same state (module docs), and lists the folders
+/// Brings every sharing account's settings to the same state (module docs), and lists the folder
 /// each account reaches through a link in its `settings.json` ([`crate::link_access`]). One sync at a
-/// time, whatever window starts it. Errors writing one account do not stop the others; the first is
-/// returned after all were tried.
+/// time, whatever window starts it: while another runs, this one returns at once with
+/// [`Report::busy`]. Errors writing one account do not stop the others; the first is returned after
+/// all were tried.
 pub fn sync(roots: &Roots, config: &Config, share: &Share) -> Result<Report, Refusal> {
-    let _lock =
-        lock_beside_until(&state_file(roots), std::time::Instant::now() + LOCK_WAIT, || true).map_err(|error| {
-            match error {
-                LockError::Refused(error) => error,
-                LockError::Busy => {
-                    Refusal::Invalid("Another window is bringing the accounts' settings in line.".into())
-                }
-            }
-        })?;
+    // Never waits: a sync another window runs now does the same work.
+    let _lock = match lock_beside_until(&state_file(roots), std::time::Instant::now(), || true) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => return Ok(Report { busy: true, ..Report::default() }),
+        Err(LockError::Refused(e)) => return Err(e),
+    };
     let master = if config.accounts.iter().any(|a| a.slug == share.master) { share.master.as_str() } else { "main" };
     let members: Vec<&Account> = config.accounts.iter().filter(|a| a.slug == master || share.shares(&a.slug)).collect();
     let mut report = Report::default();
@@ -161,92 +175,119 @@ pub fn sync(roots: &Roots, config: &Config, share: &Share) -> Result<Report, Ref
             first_error = Some(e);
         }
     };
-    // Accounts that keep their own settings (every account when fewer than two share) get the
-    // folders of their own links; the sharing ones the folders of all of theirs, so that their
-    // files stay the same.
+    let mut track = link_access::Track::load(roots);
+    let loaded = track.clone();
     let sharing = members.len() >= 2;
-    for account in config.accounts.iter().filter(|a| !sharing || !members.iter().any(|m| m.slug == a.slug)) {
-        let dirs = link_access::targets(roots, account);
-        note(link_access::ensure(roots, account, &dirs, Some(&Value::Object(Map::new()))).map(|change| {
-            if change == Change::Left && !report.unreadable.contains(&account.slug) {
-                report.unreadable.push(account.slug.clone());
+    let state = if sharing { read_json(&state_file(roots)).unwrap_or(Value::Null) } else { Value::Null };
+    let last_settings = state.get("settings").filter(|v| v.is_object());
+    let mut synced_settings = last_settings.cloned();
+
+    // settings.json, compared and copied without the entries Switch keeps in each account's file
+    // (`link_access`): one account's entry is never another's change.
+    if sharing {
+        let mut copies = Vec::new();
+        let mut raw: Vec<Option<Value>> = Vec::new();
+        for account in &members {
+            let path = account.cli_dir.join("settings.json");
+            match std::fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    // A file of nothing but a list of folders (or nothing) holds no settings of the
+                    // user's: as a missing file, it takes the value the others have.
+                    Ok(value) if link_access::only_dirs(&value) => {
+                        copies.push(Copy { account, value: None, written: written(&path) });
+                        raw.push(Some(value));
+                    }
+                    Ok(value) if value.is_object() => {
+                        let own = link_access::stripped(&value, track.accounts.get(&account.slug), &roots.home);
+                        copies.push(Copy { account, value: Some(own), written: written(&path) });
+                        raw.push(Some(value));
+                    }
+                    _ => report.unreadable.push(account.slug.clone()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    copies.push(Copy { account, value: None, written: SystemTime::UNIX_EPOCH });
+                    raw.push(None);
+                }
+                Err(_) => report.unreadable.push(account.slug.clone()),
             }
-        }));
+        }
+        if let Some(win) = winner(&copies, last_settings, master) {
+            let value = win.value.clone().unwrap();
+            let mut to = Vec::new();
+            for (copy, now) in copies.iter().zip(&raw).filter(|(c, _)| c.value.as_ref() != Some(&value)) {
+                let path = copy.account.cli_dir.join("settings.json");
+                // The account keeps the entries Switch keeps in its file.
+                let mut kept = track.accounts.get(&copy.account.slug).cloned().unwrap_or_default();
+                let own = match now {
+                    Some(now) if link_access::only_dirs(now) => {
+                        link_access::merged(&value, now, &mut kept, &roots.home)
+                    }
+                    Some(now) => link_access::carried(&value, now, &mut kept, &roots.home),
+                    None => value.clone(),
+                };
+                let result = backup(roots, copy.account, &path).and_then(|()| write_json(&path, &own));
+                if result.is_ok() {
+                    to.push(copy.account.slug.clone());
+                    if now.is_some() {
+                        track.accounts.insert(copy.account.slug.clone(), kept);
+                    }
+                }
+                note(result);
+            }
+            if !to.is_empty() {
+                report.settings = Some((win.account.slug.clone(), to));
+            }
+            synced_settings = Some(value);
+        } else if let Some(shared) = &synced_settings {
+            // Nothing changed, but an account whose file holds only folders (one that just joined)
+            // takes the shared settings, its folders kept.
+            for (copy, now) in copies.iter().zip(&raw) {
+                let Some(now) = now.as_ref().filter(|now| link_access::only_dirs(now)) else { continue };
+                let mut kept = track.accounts.get(&copy.account.slug).cloned().unwrap_or_default();
+                let own = link_access::merged(shared, now, &mut kept, &roots.home);
+                if own == *now {
+                    continue;
+                }
+                let path = copy.account.cli_dir.join("settings.json");
+                let result = backup(roots, copy.account, &path).and_then(|()| write_json(&path, &own));
+                if result.is_ok() {
+                    track.accounts.insert(copy.account.slug.clone(), kept);
+                }
+                note(result);
+            }
+        }
+    }
+
+    // The folder each account reaches through a link, in its own file only. A missing file of a
+    // sharing account is made from the shared settings.
+    let config_dirs: Vec<PathBuf> = config
+        .accounts
+        .iter()
+        .flat_map(|a| [a.cli_dir.clone(), std::fs::canonicalize(&a.cli_dir).unwrap_or_else(|_| a.cli_dir.clone())])
+        .collect();
+    let empty = Value::Object(Map::new());
+    for account in &config.accounts {
+        if report.unreadable.contains(&account.slug) {
+            continue;
+        }
+        let member = sharing && members.iter().any(|m| m.slug == account.slug);
+        let base = if member { synced_settings.as_ref().filter(|v| v.is_object()).unwrap_or(&empty) } else { &empty };
+        let done = link_access::update(roots, account, share.links, &config_dirs, &mut track, base);
+        if done.left {
+            report.unreadable.push(account.slug.clone());
+        }
+        report.links_added.extend(done.added.into_iter().map(|dir| (account.slug.clone(), dir)));
+        report.links_removed.extend(done.removed.into_iter().map(|dir| (account.slug.clone(), dir)));
+        report.links_notes.extend(done.notes.into_iter().map(|n| (account.slug.clone(), n)));
+    }
+    if track != loaded {
+        note(track.save(roots));
     }
     if !sharing {
         return match first_error {
             Some(e) => Err(e),
             None => Ok(report),
         };
-    }
-    let links = link_access::union(roots, members.iter().copied());
-    let state = read_json(&state_file(roots)).unwrap_or(Value::Null);
-
-    // settings.json
-    let mut copies = Vec::new();
-    // Accounts whose file holds nothing of the user's: they take the shared settings.
-    let mut bare: Vec<&Account> = Vec::new();
-    for account in &members {
-        let path = account.cli_dir.join("settings.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                // A file holding only what the links step put in an empty one is no setting of
-                // the user's: as a missing file, it takes the value the others have.
-                Ok(value) if value.is_object() && link_access::only_ours(&value, &links, &roots.home) => {
-                    bare.push(account);
-                    copies.push(Copy { account, value: None, written: written(&path) })
-                }
-                Ok(value) if value.is_object() => {
-                    copies.push(Copy { account, value: Some(value), written: written(&path) })
-                }
-                _ => report.unreadable.push(account.slug.clone()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                copies.push(Copy { account, value: None, written: SystemTime::UNIX_EPOCH })
-            }
-            Err(_) => report.unreadable.push(account.slug.clone()),
-        }
-    }
-    let last_settings = state.get("settings").filter(|v| v.is_object());
-    let mut synced_settings = last_settings.cloned();
-    if let Some(win) = winner(&copies, last_settings, master) {
-        let value = win.value.clone().unwrap();
-        let mut to = Vec::new();
-        for copy in copies.iter().filter(|c| c.value.as_ref() != Some(&value)) {
-            let path = copy.account.cli_dir.join("settings.json");
-            let result = backup(roots, copy.account, &path).and_then(|()| write_json(&path, &value));
-            if result.is_ok() {
-                to.push(copy.account.slug.clone());
-            }
-            note(result);
-        }
-        if !to.is_empty() {
-            report.settings = Some((win.account.slug.clone(), to));
-        }
-        synced_settings = Some(value);
-    }
-    // The folders reached through links, in every sharing file the same way, and in the record of
-    // the last sync too: the next sync sees no change, so it neither reverts nor repeats them. A
-    // missing file gets the shared settings with them.
-    if !links.is_empty() {
-        let base = synced_settings.clone().filter(Value::is_object).unwrap_or_else(|| Value::Object(Map::new()));
-        let full = link_access::ensured(&base, &links, &roots.home);
-        for account in &members {
-            if report.unreadable.contains(&account.slug) {
-                continue;
-            }
-            let path = account.cli_dir.join("settings.json");
-            if bare.iter().any(|a| a.slug == account.slug) && read_json(&path).as_ref() != Some(&full) {
-                note(backup(roots, account, &path).and_then(|()| write_json(&path, &full)));
-                continue;
-            }
-            match link_access::ensure(roots, account, &links, Some(&base)) {
-                Ok(Change::Left) => report.unreadable.push(account.slug.clone()),
-                Ok(_) => {}
-                Err(e) => note(Err(e)),
-            }
-        }
-        synced_settings = Some(full);
     }
 
     // The preferences in .claude.json.
@@ -393,7 +434,7 @@ mod tests {
         let roots = t.roots();
         let config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
-        let share = Share { master: "work".into(), off: vec!["home".into(), "work".into()] };
+        let share = Share { master: "work".into(), off: vec!["home".into(), "work".into()], ..Share::default() };
         assert!(share.shares("work"), "the master always shares");
         write(main, json!({"model": "opus"}));
         write(work, json!({"model": "sonnet"}));
@@ -527,7 +568,32 @@ pub fn set(roots: &Roots, config: &Config, setting: Setting, value: Option<Value
         backup(roots, account, &file)?;
     }
     write_json(&file, &root)?;
-    sync(roots, config, &config.settings_share)
+    // Saved: a sync that fails now is said as such, not as a setting that was not saved.
+    Ok(sync(roots, config, &config.settings_share)
+        .unwrap_or_else(|e| Report { unshared: Some(e.to_string()), ..Report::default() }))
+}
+
+/// An account taken off the list: the entries Switch added to its `settings.json` go, and Switch
+/// forgets it. Its folders stay as they are otherwise.
+pub fn forget_account(roots: &Roots, account: &Account) -> Result<Report, Refusal> {
+    let _lock = match lock_beside_until(&state_file(roots), std::time::Instant::now(), || true) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => {
+            return Err(Refusal::Invalid(
+                "Another window is bringing the accounts' settings in line; try again in a moment.".into(),
+            ));
+        }
+        Err(LockError::Refused(e)) => return Err(e),
+    };
+    let mut track = link_access::Track::load(roots);
+    let done = link_access::forget(roots, &mut track, account);
+    track.save(roots)?;
+    let slug = || account.slug.clone();
+    Ok(Report {
+        links_removed: done.removed.into_iter().map(|d| (slug(), d)).collect(),
+        links_notes: done.notes.into_iter().map(|n| (slug(), n)).collect(),
+        ..Report::default()
+    })
 }
 
 #[cfg(test)]
@@ -541,7 +607,7 @@ mod setting_tests {
         let t = TempDir::new("sync-set");
         let roots = t.roots();
         let mut config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
-        config.settings_share = Share { master: "work".into(), off: vec!["home".into()] };
+        config.settings_share = Share { master: "work".into(), off: vec!["home".into()], ..Share::default() };
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
         put(&home.cli_dir.join("settings.json"), r#"{"model":"haiku"}"#);
         put(&crate::accounts::claude_json(&roots, main), r#"{"numStartups":3}"#);
@@ -570,5 +636,19 @@ mod setting_tests {
         put(&work.cli_dir.join("settings.json"), "{ broken");
         assert!(set(&roots, &config, Setting::Theme, Some(json!("light"))).is_err());
         assert_eq!(std::fs::read_to_string(work.cli_dir.join("settings.json")).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn a_setting_saved_while_another_window_syncs_says_saved_not_shared_yet() {
+        let t = TempDir::new("sync-set-busy");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let held = crate::util::lock_beside(&state_file(&roots)).unwrap();
+        let report = set(&roots, &config, Setting::Model, Some(json!("opus"))).unwrap();
+        assert!(report.busy, "saved; sharing waits for the next sync");
+        assert_eq!(get(&roots, &config, Setting::Model), Some(json!("opus")));
+        drop(held);
+        set(&roots, &config, Setting::Model, Some(json!("haiku"))).unwrap();
+        assert_eq!(read_json(&config.accounts[1].cli_dir.join("settings.json")).unwrap()["model"], "haiku");
     }
 }

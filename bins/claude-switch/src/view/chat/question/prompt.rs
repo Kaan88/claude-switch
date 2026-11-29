@@ -13,8 +13,9 @@
 //!
 //! A closed drawer's terminal keeps the drawer's size, which a prompt with a file's contents (a
 //! Create file of a memory file) easily outgrows. Then the terminal, which nobody sees, gets more
-//! rows ([`Chat::make_room`]), and Claude Code draws the prompt again whole; the card waits for
-//! that a moment before it sends the user to the terminal. Claude Code's warning about where a
+//! rows once ([`Chat::make_room`]), and Claude Code draws the prompt again whole; the card waits for
+//! that a moment before it sends the user to the terminal, and the terminal gets its size back
+//! once the prompt is gone. Claude Code's warning about where a
 //! file tool really writes ("This will modify … via a symlink") is drawn in the warning colour.
 use super::*;
 
@@ -27,8 +28,8 @@ pub(super) const TOO_WIDE: &str = "A row of this request does not fit the card. 
 pub(super) const READ_ALL: &str = "Scroll to the end of the request to answer it.";
 pub(super) const NOT_SEEN: &str = "This request has only just appeared. Read it, then answer.";
 pub(super) const MAKING_ROOM: &str = "This request is taller than the terminal. Making room to show all of it…";
-/// The fewest and the most rows a closed drawer's terminal gets so that a prompt fits.
-const ROOM_ROWS: (usize, usize) = (60, 200);
+/// The rows a closed drawer's terminal gets, once, so that a prompt fits.
+pub(super) const ROOM_ROWS: usize = 100;
 /// How long Claude Code has to draw a prompt again in the taller terminal before the card sends
 /// the user to the terminal (or grows it again).
 pub(super) const REDRAW: Duration = Duration::from_millis(1500);
@@ -67,29 +68,39 @@ fn top_hidden(screen: &Screen) -> bool {
 
 impl Chat {
     /// A permission prompt taller than the terminal while the drawer is closed: the terminal, which
-    /// nobody sees then, gets more rows (as many again, at least [`ROOM_ROWS`]`.0`, at most
-    /// `.1`), with its width kept so that nothing rewraps. Claude Code draws its screen again at the
-    /// new size, and the prompt whole. Once per [`REDRAW`]; the drawer gives the terminal its own
-    /// size again when it opens. True when the terminal grew.
+    /// nobody sees then, gets [`ROOM_ROWS`] rows, once, with its width kept so that nothing
+    /// rewraps. Claude Code draws its screen again at the new size, and the prompt whole. A prompt
+    /// still cut after that is not grown for again. Once no prompt is on the screen (answered or
+    /// gone) the terminal gets its size back, if nothing else resized it meanwhile. An open drawer
+    /// sizes the terminal itself, so Switch forgets the grown size then and puts nothing back.
+    /// True when the terminal was resized.
     pub(in crate::view::chat) fn make_room(&mut self, term: &mut crate::term::Term, now: Instant) -> bool {
-        let closed = self.drawer == Drawer::Closed && self.enabled && !self.menus_off;
-        if !closed || self.making_room(now) || term.screen.modes().alt_screen || !top_hidden(&term.screen) {
+        if self.drawer != Drawer::Closed {
+            self.room = None;
             return false;
         }
-        let rows = term.screen.rows();
-        if rows >= ROOM_ROWS.1 {
+        let size = (term.screen.cols(), term.screen.rows());
+        if let Some(room) = self.room {
+            if self.making_room(now) || crate::attention::screen_permission_prompt(&term.screen) {
+                return false;
+            }
+            self.room = None;
+            return size == room.to && term.resize(room.from.0, room.from.1);
+        }
+        let may = self.enabled && !self.menus_off && !term.screen.modes().alt_screen;
+        if !may || size.1 >= ROOM_ROWS || !top_hidden(&term.screen) {
             return false;
         }
-        let grown = term.resize(term.screen.cols(), (rows * 2).clamp(ROOM_ROWS.0, ROOM_ROWS.1));
+        let grown = term.resize(size.0, ROOM_ROWS);
         if grown {
-            self.room_at = Some(now);
+            self.room = Some(super::super::Room { from: size, to: (size.0, ROOM_ROWS), at: now });
         }
         grown
     }
 
     /// The terminal got more rows a moment ago: Claude Code is drawing the prompt again.
     pub(in crate::view::chat) fn making_room(&self, now: Instant) -> bool {
-        self.room_at.is_some_and(|at| now.saturating_duration_since(at) < REDRAW)
+        self.room.is_some_and(|room| now.saturating_duration_since(room.at) < REDRAW)
     }
 }
 

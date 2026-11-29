@@ -23,7 +23,7 @@ resize 100 16
 sleep 1500
 quiet 1500 10000
 snap short
-resize 100 60
+resize 100 100
 sleep 1500
 quiet 1500 10000
 snap regrown

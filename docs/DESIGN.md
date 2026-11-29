@@ -119,32 +119,53 @@ account's auto-memory (`<config dir>\projects\<project>\memory\*.md`) goes throu
 junction to the first account's folder, so Claude Code 2.1.332 asked at every memory write: "This
 will modify C:\Users\…\.claude\projects\…\memory\x.md (outside working directory) via a
 symlink". Allow rules such as `Write(~/.claude/projects/*/memory/**)` do not lift that check; a
-folder listed in `permissions.additionalDirectories` does (it is a working directory then). So the
-settings sync (`link_access`, at start, before every launch and after Link in the Accounts dialog)
-adds to an account's `settings.json` the real target of each link Switch made for a folder Claude
-Code writes into by itself. That is only `projects`: skills, agents and plugins are written only
-when the user asks, and ask as they do in the first account. The target is resolved to the end of
-the chain: the first account's `projects`, or what that is a link to. The first account gets it
-too when its own `projects` is a link. A link to anywhere else is the owner's and gets nothing. No
-setting governs this: the settings share (master, accounts switched off) only decides which
-accounts get one another's entries.
+folder listed in `permissions.additionalDirectories` does (it is a working directory then). The
+owner asked for Switch to do this itself (2026-11-29), so it is on by default:
+**Settings › Claude Code › Memory without asking** (under Accounts) turns it off (the
+`links` flag of `settingsShare` in Switch's config).
 
-- The entry is added to the file's text: after the list's last entry, or as a new last member of
-  `permissions` or of the file, in the file's own indent and line endings. Nothing else moves. The
-  result must parse as exactly the file plus the entry, or nothing is written. The file as read
-  goes to `settings-backups`, and it is replaced only if its bytes are still the same just before
-  the rename (Claude Code takes no lock on it). One sync runs at a time across windows: the sync
-  holds `settings-sync.json.lock` in Switch's folder, waiting up to 2 s for another window's.
+- **Where.** Only in an account whose own `projects` is a link Switch made (state Linked), and the
+  first account only when its own `projects` is a link. Never the account holding the real folder,
+  never one whose `projects` is its own (Conflict) or a link elsewhere, and never another account's
+  target. The entry is the link's real target, resolved to the end of the chain. Only `projects`:
+  skills, agents and plugins are written only when the user asks, and ask as they do in the first
+  account. A target that is not named `projects`, sits right under a drive's or share's root, is
+  the home folder, or holds an account's Claude Code folder is refused, and the refusal is said once.
+- **When.** By the settings sync (`link_access::update`): at start, before every launch, after Link
+  in the Accounts dialog and when the setting changes. The sync's report says what it added or took
+  out and where, and the window shows that as a notice, so the first addition is seen.
+- **What Switch remembers.** `link-access.json` in Switch's folder holds, per account, the entries
+  Switch added and what it had to make for each (the `permissions` object, the list, or only the
+  entry). Turning the setting off, a link that goes (or turns into a folder of the account's own),
+  and removing the account take exactly those out again, and the list or `permissions` too when
+  Switch made them and nothing else is left in them. An entry the user took out by hand is
+  remembered as declined and not put back while the setting stays on; turning it off and on again
+  asks for it anew.
+- **How.** The entry is added to the file's text: after the list's last entry, or as a new last
+  member of `permissions` or of the file, in the file's own indent and line endings; taking it out
+  removes exactly that text. The result must parse as exactly the expected value, or nothing is
+  written. Before anything is written the file must be a plain, writable file of at most 8 MiB;
+  it is replaced only if its bytes are still the same just before the rename (Claude Code takes no
+  lock on it), and only then is the file as it was kept in `settings-backups`. A file that cannot
+  be written costs no backup, and its failure is said once, not at every sync.
 - Nothing is added when the list already has the folder in any spelling (either slash, a trailing
-  one, `~`, `\\?\`, case aside). The user's entries are never removed or reordered.
+  one, `~`, `\\?\`, case aside); such an entry is the user's, and Switch never removes or reorders
+  the user's entries.
 - A file that is not a JSON object, or whose `permissions` is not an object or
-  `additionalDirectories` not a list, is left as it is and counted as unreadable in the sync's
-  report. A missing file is made: for a sharing account with the shared settings and the entry,
-  for one that keeps its own settings with the entry alone.
-- Sharing accounts get the targets of all of them, so that their files stay the same, and the
-  sync's record of the last shared settings has the entry too. The next sync sees no change, so it
-  neither takes the entry back nor adds it twice. A file holding nothing but the entry counts as no
-  settings at all, so it never wins over the shared settings when its account joins.
+  `additionalDirectories` not a list, is left as it is. A missing file is made when there is an
+  entry to add: for a sharing account from the shared settings, for one that keeps its own
+  settings with the entry alone.
+- **With the settings sync.** Each account's entries are its own, so the sync compares and copies
+  the sharing accounts' files without the entries Switch keeps there, and puts each account's own
+  back into what it writes to that account. An entry is never a change to spread, a file that could
+  not be written never wins, and the sync's record holds the shared settings without anyone's
+  entries. A file whose only content is a `permissions.additionalDirectories` list (or nothing)
+  holds no settings of the user's: it never wins, and its account takes the shared settings with
+  its folders kept.
+- **One at a time.** The sync holds `settings-sync.json.lock` in Switch's folder. It never waits on
+  the window thread: when another window's sync holds the lock it does nothing and says so
+  (`Report::busy`). A Claude Code setting saved then is saved in the master account, and the page
+  says the others get it at the next sync instead of saying it was not saved.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`
@@ -2069,18 +2090,23 @@ question and choices; a prompt that changed gets no Enter, the step stops after 
 "The prompt changed in the terminal", and the card shows the new prompt, to be read again. Esc is
 written under the same check, without reading to the end. The gate reports such a prompt as it does
 the pending call's card: sends are refused with "Answer Claude's request above", the drawer stays
-closed and the working line reads "Waiting for your approval", also after the main turn's end. A prompt taller than the terminal has its top rule above the screen. The drawer's terminal keeps
+closed and the working line reads "Waiting for your approval", also after the main turn's end.
+
+A prompt taller than the terminal has its top rule above the screen. The drawer's terminal keeps
 the drawer's size while closed, and a Create file with a memory file's content (fifteen lines,
 wrapped to about 33 rows, 2026-11-29) outgrew it, so Chat sent the owner to the terminal. Now,
-while the drawer is closed, such a prompt gives the terminal more rows, which nobody sees then:
-twice as many, at least 60 and at most 200, with the width kept so that nothing rewraps
-(`Chat::make_room`). Claude Code draws its screen again at the new size, with the whole prompt, and
-the card shows it under the same checks. For 1.5 s after a resize the card says it is making room
-and takes no choice, and the drawer stays closed. A prompt still cut after that grows the terminal
-again, and at 200 rows it goes to the terminal. An open drawer's terminal is the drawer's own size
-and is never grown. Claude Code's warning about where a file tool really writes ("This will modify
-<path> (outside working directory) via a symlink", from its first row to the row it ends on, above
-the file's rows, `screens::warning`) is drawn in the warning colour with a bar in the well's
+while the drawer is closed, such a prompt gives the terminal 100 rows once, which nobody sees then,
+with the width kept so that nothing rewraps (`Chat::make_room`). Claude Code draws its screen again
+at the new size, with the whole prompt, and the card shows it under the same checks. For 1.5 s
+after the resize the card says it is making room and takes no choice, and the drawer stays closed.
+A prompt still cut after that is not grown for again: it goes to the terminal. Once no permission
+prompt is on the screen (answered or gone) the terminal gets its earlier size back, unless
+something else resized it meanwhile. An open drawer sizes the terminal itself: Chat then forgets
+the grown size and puts nothing back, so opening the drawer costs no extra resize, and an open
+drawer's terminal is never grown. Claude Code's warning about where a file tool really writes ("This will modify
+<path> (outside working directory) via a symlink", from its first row to the row it ends on, with
+"via a symlink" taken in when it wraps onto a row of its own, above the file's rows,
+`screens::warning`) is drawn in the warning colour with a bar in the well's
 margin. The pending call's own card shows it in a part of its own above the other rows, never cut.
 Left to the terminal: a prompt whose top rule is still not on the screen (the card
 shows the rows it can read and says so), a row that does not fit the card even wrapped, and a

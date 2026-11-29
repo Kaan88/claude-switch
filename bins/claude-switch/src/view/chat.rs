@@ -164,6 +164,14 @@ fn assess(s: Signals<'_>) -> (Gate, Option<Reason>) {
     }
 }
 
+/// A closed drawer's terminal grown for a tall permission prompt (`Chat::make_room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    from: (usize, usize),
+    to: (usize, usize),
+    at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Drawer {
     #[default]
@@ -231,9 +239,9 @@ pub struct Chat {
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
     drawer: Drawer,
-    /// When the closed drawer's terminal last got more rows so that a permission prompt taller
-    /// than it could be drawn whole (`question::prompt`).
-    room_at: Option<Instant>,
+    /// The closed drawer's terminal got more rows so that a permission prompt taller than it
+    /// could be drawn whole (`question::prompt`): its size before and after, and when.
+    room: Option<Room>,
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,

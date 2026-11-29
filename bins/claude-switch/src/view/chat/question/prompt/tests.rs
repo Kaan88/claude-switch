@@ -657,7 +657,7 @@ fn tall_write(lines: usize, rows: usize) -> String {
 }
 
 #[test]
-fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_and_then_a_card() {
+fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_once_and_its_size_back_after() {
     let mut f = Live::new();
     f.turn();
     f.tab().term.resize(100, 24);
@@ -666,44 +666,51 @@ fn a_prompt_taller_than_the_closed_drawers_terminal_gets_rows_and_then_a_card() 
     assert!(!f.card().prompt_answers());
     // The terminal grows (nobody sees it while the drawer is closed) and the drawer stays closed.
     assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Approval)));
-    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (100, 60));
+    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (100, ROOM_ROWS));
     assert_eq!(f.chat().drawer, Drawer::Closed);
     f.read_card();
     assert!(f.click(Hit::Option(0)));
     assert_eq!(f.card().error, Some(MAKING_ROOM));
     assert!(f.writes().is_empty(), "nothing is answered before the card shows the whole prompt");
     // Claude Code draws the prompt again, whole: the card answers it.
-    f.show(&tall_write(20, 60));
+    f.show(&tall_write(20, ROOM_ROWS));
     f.pass(TICK);
     assert!(f.card().prompt.as_ref().is_some_and(|prompt| prompt.whole));
     f.chat().question.error = None;
     f.read_card();
     assert!(f.click(Hit::Option(1)));
     assert_eq!(f.writes(), [downs(1)], "the user's choice, No");
-    assert_eq!(f.tab().term.screen.rows(), 60, "a closed drawer keeps the size it was given");
+    f.pass(REDRAW);
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS, "kept while the prompt is there");
+    // The prompt is gone: the terminal gets its size back.
+    f.show(&format!("cursor 2 2\n@size 100 {ROOM_ROWS}\n\n❯ remember this\n"));
+    f.pass(TICK);
+    assert_eq!((f.tab().term.screen.cols(), f.tab().term.screen.rows()), (100, 24));
+    f.pass(TICK);
+    assert_eq!(f.tab().term.screen.rows(), 24, "and stays so");
 }
 
 #[test]
-fn a_prompt_still_cut_after_the_terminal_grew_goes_to_the_terminal_and_an_open_drawer_keeps_its_size() {
+fn a_prompt_still_cut_after_one_grow_goes_to_the_terminal_and_an_open_drawer_keeps_its_size() {
     let mut f = Live::new();
     f.turn();
     f.tab().term.resize(100, 24);
     f.show(&tall_write(20, 24));
     f.pass(QUIET);
-    assert_eq!(f.tab().term.screen.rows(), 60);
-    // Claude Code never draws it again: the card grows the terminal once per wait, up to its
-    // most rows, then sends the user to the terminal.
-    let mut grown = vec![60];
-    for _ in 0..6 {
-        let rows = f.tab().term.screen.rows();
-        f.show(&tall_write(20, 24).replace("@size 100 24", &format!("@size 100 {rows}")));
+    assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS);
+    // Claude Code never draws it whole: no second grow, and the user is sent to the terminal.
+    let cut = tall_write(20, 24).replace("@size 100 24", &format!("@size 100 {ROOM_ROWS}"));
+    for _ in 0..3 {
+        f.show(&cut);
         f.pass(REDRAW);
-        grown.push(f.tab().term.screen.rows());
+        assert_eq!(f.tab().term.screen.rows(), ROOM_ROWS, "one grow only");
     }
-    grown.dedup();
-    assert_eq!(grown, [60, 120, 200]);
     assert_eq!(f.chat().reason, Some(Reason::Permission));
     assert_eq!(f.chat().drawer, Drawer::Auto(Reason::Permission));
+    // The drawer sizes the terminal now: Chat puts nothing back, even once the prompt goes.
+    f.show("cursor 2 2\n@size 100 30\n\n❯ \n");
+    f.pass(TICK);
+    assert_eq!(f.tab().term.screen.rows(), 30);
 
     // With the drawer open the terminal is the drawer's: it is never grown.
     let mut f = Live::new();
@@ -714,4 +721,22 @@ fn a_prompt_still_cut_after_the_terminal_grew_goes_to_the_terminal_and_an_open_d
     f.pass(QUIET);
     assert_eq!(f.tab().term.screen.rows(), 24);
     assert_eq!(f.chat().reason, Some(Reason::Permission));
+}
+
+#[test]
+fn the_warning_takes_its_last_row_when_the_symlink_words_wrap_alone() {
+    let rows = |text: &[&str]| text.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+    let dashed = "╌".repeat(20);
+    let prompt = rows(&[
+        "Create file",
+        "a.md",
+        r"This will modify C:\Users\user1\.claude\projects\C--work\memory\a-long-name.md",
+        "(outside working directory)",
+        "via a symlink",
+        &dashed,
+    ]);
+    assert_eq!(screens::warning(&prompt), Some(2..5));
+    // Without the symlink words, the warning ends where it says so.
+    let outside = rows(&["Create file", "a.md", r"This will modify C:\x\a.md (outside working directory)", "1 hi"]);
+    assert_eq!(screens::warning(&outside), Some(2..3));
 }

@@ -13,6 +13,7 @@ pub(super) const SET_THEME: u32 = 143;
 pub(super) const SET_CHROME: u32 = 144;
 pub(super) const SET_COMPACT: u32 = 145;
 pub(super) const SET_VERBOSE: u32 = 146;
+pub(super) const SET_LINKS: u32 = 147;
 
 const CHOICES: [(u32, Setting); 4] = [
     (SET_MODEL, Setting::Model),
@@ -28,7 +29,7 @@ const SWITCHES: [(u32, Setting, bool); 3] = [
 ];
 
 pub(super) fn owns(id: u32) -> bool {
-    (SET_MODEL..=SET_VERBOSE).contains(&id)
+    (SET_MODEL..=SET_LINKS).contains(&id)
 }
 
 /// A choice's options, labels with the value each saves (`None`: the key is removed, so Claude
@@ -97,11 +98,33 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         let row = Row::toggle(id, label, on);
         rows.push(if id == SET_CHROME { row.help("These three apply to new sessions.") } else { row });
     }
+    rows.push(Row::header("Accounts"));
+    // A further account's projects folder is a link to the first account's, and Claude Code asks
+    // before every memory write through it. On: Switch adds that folder to the account's
+    // settings.json (permissions.additionalDirectories). Off: Switch takes out what it added.
+    let on = st.config.settings_share.links;
+    rows.push(
+        Row::toggle(SET_LINKS, "Memory without asking", on).help("Lists linked projects folders in settings.json."),
+    );
     rows
 }
 
 /// A change on the page: saved in the master and shared, then the page is read again.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
+    if let (SET_LINKS, Value::Bool(on)) = (id, &value) {
+        st.config.settings_share.links = *on;
+        st.save_config();
+        let now = std::time::Instant::now();
+        match st.source.settings_sync(&st.config) {
+            Ok(report) if report.busy => {
+                st.toast("Another window is bringing the settings in line; this applies at the next sync".into(), now)
+            }
+            Ok(report) => st.sync_notice(&report, now),
+            Err(e) => st.error("Not every account's settings were brought in line", e.to_string()),
+        }
+        refresh(st);
+        return;
+    }
     let change = match value {
         Value::Choice(i) => CHOICES.iter().find(|(c, _)| *c == id).and_then(|&(_, setting)| {
             let (list, _) = options(st, setting);
@@ -114,9 +137,24 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
         _ => None,
     };
     let Some((setting, value)) = change else { return };
-    if let Err(e) = st.source.set_claude_setting(&st.config, setting, value) {
-        st.error("Claude Code's setting was not saved", e.to_string());
+    match st.source.set_claude_setting(&st.config, setting, value) {
+        Err(e) => st.error("Claude Code's setting was not saved", e.to_string()),
+        Ok(report) if report.busy || report.unshared.is_some() => {
+            let master = claude_switch_core::settings_sync::master_account(&st.config, &st.config.settings_share)
+                .map_or_else(|| "the first account".to_owned(), |a| a.name.clone());
+            let why = report.unshared.unwrap_or_else(|| "another window is bringing the settings in line".into());
+            st.toast(
+                format!("Saved in {master}; the other accounts get it at the next sync ({why})"),
+                std::time::Instant::now(),
+            );
+        }
+        Ok(report) => st.sync_notice(&report, std::time::Instant::now()),
     }
+    refresh(st);
+}
+
+/// The page's rows read again.
+fn refresh(st: &mut AppState) {
     let rows = rows(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == CLAUDE_CODE

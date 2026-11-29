@@ -234,6 +234,15 @@ impl Source {
         }
     }
 
+    /// Takes the entries Switch added out of an account's `settings.json` before it leaves the list
+    /// (`settings_sync::forget_account`).
+    pub fn forget_links(&self, a: &Account) -> Result<claude_switch_core::settings_sync::Report, Refusal> {
+        match self {
+            Source::Real(roots) => claude_switch_core::settings_sync::forget_account(roots, a),
+            Source::Demo => Ok(Default::default()),
+        }
+    }
+
     pub fn share_apply(&self, a: &Account) -> Result<Vec<ShareState>, Refusal> {
         match self {
             Source::Real(roots) => share::apply(roots, a),

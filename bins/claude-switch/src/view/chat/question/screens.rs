@@ -484,7 +484,8 @@ pub(super) fn is_rule(text: &str) -> bool {
 /// `projects` is a link to the first account's).
 const WARNING_START: &str = "This will modify ";
 /// How that warning ends, lower case.
-const WARNING_ENDS: [&str; 3] = ["via a symlink", "(outside working directory)", "(outside working directories)"];
+const SYMLINK: &str = "via a symlink";
+const WARNING_ENDS: [&str; 3] = [SYMLINK, "(outside working directory)", "(outside working directories)"];
 /// How many rows the warning may wrap onto.
 const WARNING_ROWS: usize = 4;
 
@@ -501,7 +502,10 @@ pub(super) fn warning(rows: &[String]) -> Option<std::ops::Range<usize>> {
         text.push(' ');
         let joined = collapse(&text).to_lowercase();
         if WARNING_ENDS.iter().any(|ending| joined.ends_with(ending)) {
-            return Some(start..i + 1);
+            // "(outside working directory)" may end a row with "via a symlink" on the next one.
+            let symlink = !joined.ends_with(SYMLINK)
+                && rows.get(i + 1).is_some_and(|next| i + 1 < end && next.trim().to_lowercase() == SYMLINK);
+            return Some(start..i + 1 + usize::from(symlink));
         }
     }
     None

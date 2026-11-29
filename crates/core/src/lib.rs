@@ -27,7 +27,7 @@ pub mod folder_defaults;
 pub mod fulltext;
 pub mod grouping;
 pub mod launch;
-mod link_access;
+pub mod link_access;
 pub mod marks;
 pub mod meaning;
 mod merge;

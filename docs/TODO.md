@@ -161,12 +161,16 @@ as the second account, Windows Terminal, the desktop hand-over.
 - **A further account asked at every memory write; Chat showed no card for it** (owner,
   2026-11-29) — done offline on `fix/account-dirs-019`: the sync lists the `projects` link's target
   in each account's `permissions.additionalDirectories`, and a prompt taller than a closed
-  drawer's terminal gets rows to be drawn whole, its "via a symlink" warning marked. The prompt is
-  rebuilt from the owner's description (`perm_write_symlink.txt`), not recorded. Live checks still
-  to run: record `recorder compat` script `symlink-write` (does Claude Code draw the prompt whole
-  again after the terminal grows?); start Switch once and check that each account's
-  `settings.json` keeps the hand-made entry, once, with nothing else changed; then have a further
-  account save a memory with the hand-made entry removed from one copy.
+  drawer's terminal gets rows once to be drawn whole (and its size back after), its "via a symlink"
+  warning marked. Review fixes on the same branch: the entry goes only into linked accounts, is
+  tracked (`link-access.json`), can be turned off, is not put back once taken out by hand, and the
+  sync compares files without it. The prompt is rebuilt from the owner's description
+  (`perm_write_symlink.txt`), still unrecorded: the recorder needs a signed-in profile or an API
+  key, and neither was used. Live checks still to run: record `recorder compat` script
+  `symlink-write` (does Claude Code draw the prompt whole again after the terminal grows?); start
+  Switch once and check that the hand-made entries are left as the user's (no notice, nothing
+  added twice); remove the hand-made entry from one further account, restart, and check the notice
+  and that a memory write no longer asks; toggle the setting off and on.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
