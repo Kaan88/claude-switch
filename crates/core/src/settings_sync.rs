@@ -52,13 +52,14 @@ pub struct Share {
     /// "Memory without asking": Switch adds the folder that linked accounts' `projects` point to
     /// to `permissions.additionalDirectories`, once ([`crate::memory_dirs`]). On unless turned off.
     pub memory_dirs: bool,
-    /// The folders that step has been done for: never added again, whatever the files say now.
-    pub memory_dirs_added: Vec<String>,
+    /// That step's records, one per settings file and folder: done (never written again, whatever
+    /// the file says now), or why not yet.
+    pub memory_marks: Vec<crate::memory_dirs::Mark>,
 }
 
 impl Default for Share {
     fn default() -> Self {
-        Share { master: "main".into(), off: Vec::new(), memory_dirs: true, memory_dirs_added: Vec::new() }
+        Share { master: "main".into(), off: Vec::new(), memory_dirs: true, memory_marks: Vec::new() }
     }
 }
 
@@ -69,10 +70,15 @@ impl Share {
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
         let memory_dirs = value["memoryDirs"].as_bool().unwrap_or(true);
-        let memory_dirs_added = value["memoryDirsAdded"]
-            .as_array()
-            .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        Share { master, off, memory_dirs, memory_dirs_added }
+        // Done records, then faults. A folder name alone (as builds before per-file records noted
+        // it) is not a record: see `memory_dirs::add_once`.
+        let memory_marks = ["memoryDirsAdded", "memoryDirsFaults"]
+            .iter()
+            .filter_map(|k| value[*k].as_array())
+            .flatten()
+            .filter_map(crate::memory_dirs::Mark::read)
+            .collect();
+        Share { master, off, memory_dirs, memory_marks }
     }
 
     pub(crate) fn json(&self) -> Value {
@@ -80,7 +86,8 @@ impl Share {
             "master": self.master,
             "off": self.off,
             "memoryDirs": self.memory_dirs,
-            "memoryDirsAdded": self.memory_dirs_added,
+            "memoryDirsAdded": self.memory_marks.iter().filter(|m| m.fault.is_none()).map(|m| m.json()).collect::<Vec<_>>(),
+            "memoryDirsFaults": self.memory_marks.iter().filter(|m| m.fault.is_some()).map(|m| m.json()).collect::<Vec<_>>(),
         })
     }
 
@@ -437,11 +444,24 @@ pub fn get(roots: &Roots, config: &Config, setting: Setting) -> Option<Value> {
     Some(value.clone()).filter(|v| !v.is_null())
 }
 
+/// What [`set`] did around the change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Saved {
+    /// The sync before the change: another account's change since the last sync, brought in first.
+    pub first: Report,
+    /// The sync after it, which shares the change.
+    pub then: Report,
+}
+
 /// Sets (or, with `None`, removes) the setting in the master account, then brings the sharing
-/// accounts in line. A file that is not a JSON object is refused, never replaced.
-pub fn set(roots: &Roots, config: &Config, setting: Setting, value: Option<Value>) -> Result<Report, Refusal> {
+/// accounts in line. The accounts are brought in line first too: otherwise the master's changed
+/// file would win over another account's change made since the last sync, and that change would
+/// be lost. A failure of that first sync refuses the change, unsaved. A file that is not a JSON
+/// object is refused, never replaced.
+pub fn set(roots: &Roots, config: &Config, setting: Setting, value: Option<Value>) -> Result<Saved, Refusal> {
     let account = master_account(config, &config.settings_share)
         .ok_or_else(|| Refusal::Invalid("There is no account to save Claude Code's settings in.".into()))?;
+    let first = sync(roots, config, &config.settings_share)?;
     let (in_settings, path) = setting.place();
     let file = file_of(roots, account, in_settings);
     let mut root = match std::fs::read(&file) {
@@ -474,7 +494,8 @@ pub fn set(roots: &Roots, config: &Config, setting: Setting, value: Option<Value
         backup(roots, account, &file)?;
     }
     write_json(&file, &root)?;
-    sync(roots, config, &config.settings_share)
+    let then = sync(roots, config, &config.settings_share)?;
+    Ok(Saved { first, then })
 }
 
 #[cfg(test)]
@@ -517,5 +538,25 @@ mod setting_tests {
         put(&work.cli_dir.join("settings.json"), "{ broken");
         assert!(set(&roots, &config, Setting::Theme, Some(json!("light"))).is_err());
         assert_eq!(std::fs::read_to_string(work.cli_dir.join("settings.json")).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn another_accounts_change_since_the_last_sync_is_brought_in_before_a_setting_is_saved() {
+        let t = TempDir::new("sync-set-first");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let [main, work] = [&config.accounts[0], &config.accounts[1]];
+        put(&main.cli_dir.join("settings.json"), r#"{"model":"opus"}"#);
+        sync(&roots, &config, &config.settings_share).unwrap();
+        // `/effort` in Work, not yet synced; then a setting saved in the master.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&work.cli_dir.join("settings.json"), r#"{"model":"opus","effortLevel":"high"}"#);
+        let saved = set(&roots, &config, Setting::Theme, Some(json!("light"))).unwrap();
+        assert_eq!(saved.first.settings, Some(("work".into(), vec!["main".into()])), "said");
+        assert_eq!(saved.then.settings, Some(("main".into(), vec!["work".into()])));
+        for account in [main, work] {
+            let value = read_json(&account.cli_dir.join("settings.json")).unwrap();
+            assert_eq!((value["effortLevel"].clone(), value["theme"].clone()), (json!("high"), json!("light")));
+        }
     }
 }

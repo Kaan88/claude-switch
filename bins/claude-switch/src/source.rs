@@ -227,19 +227,19 @@ impl Source {
         c: &Config,
         s: claude_switch_core::settings_sync::Setting,
         value: Option<serde_json::Value>,
-    ) -> Result<claude_switch_core::settings_sync::Report, Refusal> {
+    ) -> Result<claude_switch_core::settings_sync::Saved, Refusal> {
         match self {
             Source::Real(roots) => claude_switch_core::settings_sync::set(roots, c, s, value),
             Source::Demo => Ok(Default::default()),
         }
     }
 
-    /// "Memory without asking": the folder linked accounts point to, added once
-    /// (`memory_dirs::add_once`).
-    pub fn add_memory_dirs(&self, c: &Config) -> Vec<claude_switch_core::memory_dirs::Step> {
+    /// "Memory without asking": the folder linked accounts point to, added once to each file
+    /// that needs it (`memory_dirs::add_once`). Runs on a worker thread.
+    pub fn add_memory_dirs(&self, c: &Config, quick: bool) -> claude_switch_core::memory_dirs::Run {
         match self {
-            Source::Real(roots) => claude_switch_core::memory_dirs::add_once(roots, c),
-            Source::Demo => Vec::new(),
+            Source::Real(roots) => claude_switch_core::memory_dirs::add_once(roots, c, quick),
+            Source::Demo => Default::default(),
         }
     }
 

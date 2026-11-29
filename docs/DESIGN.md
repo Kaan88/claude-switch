@@ -124,34 +124,57 @@ then; the owner checked it by hand on 2026-11-29). `claude --add-dir` was consid
 since 2.1.326 it asks the user to trust such a folder in every interactive session's start until
 trusted, and the docs do not say whether that answer is kept.
 
-The step is one-time and add-only (`memory_dirs::add_once`), and goes through the ordinary write
-path for Claude Code's settings. It runs at start, after Link in the Accounts dialog and when
-**Settings › Claude Code › Memory without asking** (under Accounts, on by default; the `memoryDirs`
-flag of `settingsShare` in Switch's config) is turned on.
+The step is one-time and add-only per settings file (`memory_dirs::add_once`), and goes through
+the ordinary write path for Claude Code's settings. It runs on a worker thread, so a linked folder
+on a slow or offline drive never holds the window: at start (once the window is open), after Link
+in the Accounts dialog, after a change of master or sharing there, and when **Settings › Claude
+Code › Memory without asking** (under Accounts, on by default; the `memoryDirs` flag of
+`settingsShare` in Switch's config) is turned on.
 
 - **Which folder.** The real folder a further account's `projects` link points to (state Linked),
   resolved to the end of the chain and written as Claude Code shows paths (no `\\?\`; `\\?\UNC\`
   as `\\`). Refused (and said once) when it is not named `projects`, sits right under a drive's or
   share's root, is the home folder, or holds an account's Claude Code folder.
-- **Which files.** When a linked account shares settings, the master account's `settings.json`, as a
-  change on the Claude Code page is saved; the sync then shares it as any change of the master's
-  (it is no special entry: nothing in the sync treats it differently). For a linked account that
-  keeps its own settings, that account's file. A file that already lists the folder in any spelling
-  (either slash, a trailing one, `~`, `\\?\`, case aside) is not written.
+- **Which files.** Each linked account needs the folder in the file it reads its settings from: the
+  master account's `settings.json` when it shares settings, its own when it keeps its own. The
+  master's file is saved as a change on the Claude Code page is, and the sync then shares it as any
+  change of the master's (it is no special entry: nothing in the sync treats it differently). A
+  file that already lists the folder in any spelling (either slash, a trailing one, `~`, `\\?\`,
+  case aside) is not written.
+- **Sync around the write.** Before the master's file is touched, the accounts are brought in line,
+  so a change another account made since the last sync is brought in rather than overwritten when
+  the master's file wins the sync after the write. If that first sync fails, the master's file is
+  not written and is tried again later. What the syncs did besides the entry is said: another
+  account's newer settings brought in first, and accounts whose file could not be read as JSON.
+  Saving a setting on the Claude Code page (`settings_sync::set`) works the same way: a failed first
+  sync leaves the setting unsaved, and a toast says when another account's change was brought in.
 - **How.** The file is read (at most 8 MiB), only the list changes (made when missing), the file as
   it was goes to `settings-backups`, and the new file is written beside it and renamed over it only
-  if the file still holds what was read. A file that is not a plain writable file costs no backup.
-  A file that is not valid JSON, or whose `permissions` or list has another shape, is left as it is
-  and said once.
-- **Once.** When every file is done (written, already listing it, or left as the user's to fix), the
-  folder is noted in `settingsShare.memoryDirsAdded`. A noted folder is never added again and its
-  files are never looked at for it again, so an entry the user takes out stays out; the config on
-  disk is read first, so another window's note counts too. A write that may succeed later (a busy or
-  read-only file) is tried again at the next start. Switch never removes the entry. Turning the
-  setting off only stops further additions; its help says entries stay until removed by hand.
+  if the file still holds what was read. An empty file counts as `{}`; a UTF-8 byte-order mark is
+  read past and written back. The user's other keys keep their values and order. A file that is not
+  a plain writable file costs no backup.
+- **Once, per file.** Each file and folder pair is recorded in `settingsShare.memoryDirsAdded`
+  (`{file, dir}`) once it is done (written, or listing the folder already). A recorded file is never
+  written for that folder again and never looked at for it again, so an entry the user takes out of
+  a file stays out; the config on disk is read first, so another window's record counts too. An
+  account linked later, or one that moves between shared and own settings, still gets the file it
+  needs, because that file has no record yet. Records from before this was per file named only the
+  folder; they are read as nothing, so a file that lists the folder is recorded without a write and
+  one that does not is written.
+- **Faults** (`settingsShare.memoryDirsFaults`). Left as the user's to fix, recorded and not tried
+  again: a `settings.json` that is a link, is not a file, does not hold a JSON object, or whose
+  `permissions` or list has another shape, and a folder refused above. Tried again at every start:
+  a file that is not valid JSON (perhaps caught while Claude Code was saving it), read-only, busy,
+  or changed while it was written. Each fault is said once; one tried again is said again only when
+  the file changed (its size, write time or read-only flag). Turning the setting off and on clears
+  every fault record, so those files are tried and said again. Every notice starts "Memory without
+  asking:".
+- **Cost at start.** When every further account's file is recorded already, the start run looks at
+  nothing on disk (no link check, no path resolution, no config read).
 - **Said.** A notice names the folder and the files it was added to. On a computer whose files list
-  the folder already (the owner's, added by hand) nothing is written and nothing is said: the
-  folder is only noted.
+  the folder already (the owner's, added by hand) nothing is written and nothing is said: the files
+  are only recorded. Switch never removes the entry. Turning the setting off only stops further
+  additions; its help says entries stay until removed by hand.
 
 Found on this computer and allowed for: the desktop records' folder also holds JSON files that are not
 session records (only files with a `cliSessionId` count); `sessions/` also holds `<pid>.<hash>.key`

@@ -168,7 +168,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   `symlink-write` (does Claude Code draw the prompt whole again after the terminal grows, and does
   the terminal view's scrollback then hold the conversation twice?); start Switch once on the
   owner's computer and check that nothing is written and no notice shows (the files list the
-  folder already) and that `memoryDirsAdded` now names it.
+  folder already) and that `memoryDirsAdded` now records each linked account's settings file
+  (`{file, dir}`), and that a second start writes and says nothing.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap

@@ -104,7 +104,10 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     // hand.
     rows.push(Row::header("Accounts"));
     let on = st.config.settings_share.memory_dirs;
-    rows.push(Row::toggle(SET_LINKS, "Memory without asking", on).help("Added once; off removes nothing."));
+    rows.push(
+        Row::toggle(SET_LINKS, "Memory without asking", on)
+            .help("Added once to each settings file; off removes nothing. Off and on tries again."),
+    );
     rows
 }
 
@@ -112,9 +115,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     if let (SET_LINKS, Value::Bool(on)) = (id, &value) {
         st.config.settings_share.memory_dirs = *on;
-        st.save_config();
         if *on {
-            st.add_memory_dirs(std::time::Instant::now());
+            // Off and on again: files left as the user's to fix are tried again.
+            st.retry_memory_dirs();
+        } else {
+            st.save_config();
         }
         refresh(st);
         return;
@@ -131,8 +136,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
         _ => None,
     };
     let Some((setting, value)) = change else { return };
-    if let Err(e) = st.source.set_claude_setting(&st.config, setting, value) {
-        st.error("Claude Code's setting was not saved", e.to_string());
+    match st.source.set_claude_setting(&st.config, setting, value) {
+        // Another account's change since the last sync was brought in first, not overwritten.
+        Ok(saved) if saved.first.settings.is_some() || !saved.first.prefs.is_empty() => st.toast(
+            "Another account's Claude Code settings had changed; they were brought in line before saving, and the              replaced files were backed up."
+                .into(),
+            std::time::Instant::now(),
+        ),
+        Ok(_) => {}
+        Err(e) => st.error("Claude Code's setting was not saved", e.to_string()),
     }
     refresh(st);
 }

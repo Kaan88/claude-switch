@@ -18,6 +18,8 @@ impl App for AppState {
         windowlook::apply(self, cx);
         let now = cx.now();
         self.refresh(now);
+        // On a worker: a linked folder on a slow or offline drive must not hold the window.
+        self.add_memory_dirs(true);
         self.request_usage(now, Demand::Automatic, None);
         self.resume_polling(now);
         self.start_debug(cx);
