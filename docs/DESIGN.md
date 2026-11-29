@@ -1067,7 +1067,17 @@ screen: the reminder Switch sent must be on record (a prompt that reads the same
 at or past where the transcript ended when it went) and the turn's end must come after it. A
 command's output or an old turn end alone therefore cannot release another reminder. Task
 notifications and peer messages that start turns are tracked separately from prompts the user
-typed: their completion cannot stand in for an interrupted reminder's turn end. A goal remembers
+typed: their completion cannot stand in for an interrupted reminder's turn end. So are the other
+turns nobody typed: a wake-up Claude scheduled (ScheduleWakeup, a scheduled task), Claude Code's
+own continuation (a usage limit that reset, a sleep, a restart) and a host's or its own notice.
+Claude Code 2.1.332 marks a turn's first record with `turnOrigin` (and the summary of a
+compaction made inside the turn, which is left out), and its bundle names
+`scheduled`, `task_notification`, `auto_continuation`, `peer`, `host_synthetic` and `system` as
+the origins that are not the user's; most of these records are Claude Code's own (`isMeta`) and
+show nothing in the conversation. Each is a turn boundary like a delivery, so the turn it starts
+is never read as the answer to the reminder before it, it wakes a waiting goal, and its end lets
+the next reminder go. One that is recorded as a plain message (seen from the desktop app only)
+still reads as a message of the user's and pauses the goal. A goal remembers
 its verified reminder end while a draft or another gate holds it. If the end fell out of recent
 history before it could be verified, the goal pauses with that explanation rather than assuming
 the reminder was interrupted. A goal set at an idle prompt reminds at once; set while a turn
@@ -1085,7 +1095,11 @@ and anything else that keeps the input from reading idle.
 
 **Background work.** After a turn ends, a running background shell holds the reminder for up to
 ten minutes. If the shell is still running then, Switch sends the reminder once the usual gate
-allows it; a server left running must not hold the goal for good. A subagent still listed as
+allows it; a server left running must not hold the goal for good. A background shell is a
+`Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
+while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
+one the user sent there with Ctrl+B (a long build or test run most often gets there the first
+way, and Claude then ends its turn to wait for it). A subagent still listed as
 running after the wait pauses the goal instead, since the agent may ask for permission. Switch
 also holds reminders while an MCP background task of the goal's is open. The result of a
 recorded MCP call names the task it moved to the background, and a notification with that task
@@ -1121,6 +1135,23 @@ skips the tasks whose wait was over, and a task still within its wait holds the 
 the time it has already waited (an edit of the goal keeps those times as well), so Resume or an
 edit never gives a task a fresh ten minutes. Tasks started later still hold it. If a notification starts a turn, Switch waits
 for that turn to end before it sends.
+
+Workflows and background agents hold a reminder the same way, by the same rules and clocks as an
+MCP task (its point, the ten-minute wait of its own, the pause, what Resume and an edit skip).
+The transcript records the launch in the call's result (`toolUseResult.status:
+"async_launched"`, with `taskId` and `taskType: "local_workflow"` for a workflow, `agentId` for
+an agent, also one Ctrl+B moved to the background), and the task is open until a
+`<task-notification>` names its task id, whether it starts a turn or is handed into a running
+one, or a TaskStop's result does (`task_id`, `task_type`). In the owner's transcripts of
+2.1.330 to 2.1.332 every workflow was closed by one of the two, and 478 of 491 background agents
+by a notification; the rest were cut off with their session. For an agent the terminal's list
+and the agent's own files are asked first: one the list shows running is held as a running
+subagent (above, with its pause), one that ended is over, and only an agent neither says
+anything about is held from the transcript. The terminal's list does not show a workflow, and
+cannot always be read. Monitors and wake-ups Claude scheduled hold nothing: a monitor may never
+end, and for a wake-up the reminder's WAITING is the answer. The goal's line then says "waiting
+for background tasks to report", and the pause "a background task has not reported; Resume stops
+waiting for it".
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
@@ -1179,6 +1210,15 @@ for a missing turn end.
   file, and a hook's error or `systemMessage` that did not send Claude back (a Stop hook whose
   only fault is a non-blocking error must not keep a goal from ever being met). This holds for the
   reminder's turn, the handover's first turn and a reminder's turn read past a delivery alike.
+  Claude Code 2.1.332 records `/model` and `/effort` typed at rest as a prompt of their own, so
+  the newest prompt is then the command and not the reminder (typed in the two seconds a status
+  waits for the screen, this used to cost the status). The reminder's turn is still the one
+  read, up to its own end, when that end is on record before the first such command, no prompt
+  of any kind sits inside the turn, no delivery came after the reminder, and nothing follows the
+  end but such commands, their output and the records above. A command that started a turn of
+  its own (its answer follows it) gives no status, nor does a turn a command was typed into
+  while it still ran: its end is not on record before the command (one more reminder). A Stop
+  hook's stop is found the same way when only such commands follow it.
   And a status is taken only once the CLI's screen has rested, with no turn, card, output or
   keys, for two seconds, from the records read at that moment: a blocking Stop hook may run for a
   while after the turn's last record before it writes anything. Until then the goal sends
@@ -2730,8 +2770,14 @@ width, so neither the animation nor a ticking counter moves the line. Stop uses 
 fresh-turn safety checks as the composer and
 is inactive when those checks fail.
 
-**Shells** uses only background `Bash` inputs whose successful paired result names a task ID and
-output path. Later task notifications or matching successful status/stop tools determine the
+**Shells** uses only `Bash` and `PowerShell` calls whose successful paired result names a task ID
+and output path: one that asked to run in the background ("Command running in background with
+ID: ..."), and one Claude Code moved there while it ran ("Command did not complete within its
+120s timeout and was moved to the background (ID: ...)", "Command was moved to the background
+(ID: ...) so that a message ...", "Command was manually backgrounded by user with ID: ...";
+2.1.332). For a call that did not ask, the task ID must be the `backgroundTaskId` of the
+record's structured result, and the notice is looked for by that ID after whatever the command
+printed: a command that only prints such a line is no background shell. Later task notifications or matching successful status/stop tools determine the
 finished state and exit code; a missing terminal record does not prove a shell stopped. The
 visible expanded rows read at most the final 16 KiB through the reader worker and the fixed-volume,
 no-reparse open, showing at most eight lines. Only a result's exact `<task-id>.output` under

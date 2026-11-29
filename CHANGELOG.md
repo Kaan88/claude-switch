@@ -35,7 +35,14 @@
   non-blocking error or message does not take the status away. If the screen never settles, the
   goal pauses after a minute and says why. A Stop hook that stopped Claude pauses the goal with
   the hook's reason instead of sending Claude back, and Chat shows that stop as its own line
-  rather than as "Stop hook feedback". When the transcript
+  rather than as "Stop hook feedback". A `/model` or `/effort` typed right after the reminder's
+  turn no longer hides that turn's status. A turn Claude Code starts by itself (a wake-up Claude
+  scheduled, its own continuation after a usage limit reset) is never read as the reminder's
+  answer: it wakes a waiting goal, and its end lets the next reminder go. A running workflow, and
+  a background agent the terminal's list does not show, hold reminders like an MCP task until
+  they report or are stopped. A command Claude Code moved to the background by itself (a build
+  or test run whose time ran out) and a background PowerShell command now count as background
+  shells, in the goal and in the Details panel. When the transcript
   is read again from scratch, the goal starts counting there and sends its reminder again. A still-running subagent also
   pauses the goal after ten minutes. A running background shell holds a reminder for up to ten
   minutes, then the reminder goes when the normal send gate allows it.

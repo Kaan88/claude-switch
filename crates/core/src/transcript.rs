@@ -18,7 +18,7 @@ const EARLIER_PROMPTS: usize = 3;
 mod active;
 mod background;
 mod chat;
-pub use background::{BackgroundShell, McpStatus, McpTask, ResultDetails, ShellStatus};
+pub use background::{BackgroundShell, LaunchKind, Launched, McpStatus, McpTask, ResultDetails, ShellStatus};
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
@@ -257,6 +257,14 @@ impl Reader {
         let mut tasks = self.view.background.mcp_tasks();
         tasks.retain(|t| t.status == McpStatus::Running || !self.view.active.hides(t.tool.offset));
         tasks
+    }
+
+    /// The agents and workflows a call's result moved to the background; as for shells, one from
+    /// a replaced turn only while nothing says it is over.
+    pub fn launched(&self) -> Vec<Launched> {
+        let mut launched = self.view.background.launched();
+        launched.retain(|t| t.open || !self.view.active.hides(t.at.offset));
+        launched
     }
 
     pub fn result_details(&self, id: ItemId) -> Option<&ResultDetails> {
@@ -617,12 +625,23 @@ impl View {
         let background = matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment)
             && self.background.notification(id(0), &value, task_payload);
         changes.background_changed |= background;
-        if incoming_user
-            && !flag(&value, "queueTranscriptOnly")
-            && matches!(value["turnOrigin"].as_str(), Some("peer" | "task_notification"))
-        {
-            // Unlike a queued attachment or a transcript-only copy, this delivery starts a
-            // turn. Track its boundary without making it a composer prompt or gate signal.
+        // Unlike a queued attachment or a transcript-only copy, this delivery starts a turn.
+        // Track its boundary without making it a composer prompt or gate signal. So do the
+        // other turns nobody typed: a wake-up Claude scheduled, Claude Code's own continuation
+        // (a usage limit that reset, a sleep, a restart) and a host's or its own notice. Their
+        // records are mostly Claude Code's own (`isMeta`) and show nothing, but each starts a
+        // turn that is not the answer to the prompt before it. 2.1.332's bundle names scheduled,
+        // task_notification, auto_continuation, peer, host_synthetic and system as the turn
+        // origins that are not the user's. `turnOrigin` is on a turn's first record, and on the
+        // summary of a compaction made inside the turn, which starts none.
+        let starts_turn = match value["turnOrigin"].as_str() {
+            Some("peer" | "task_notification") => incoming_user,
+            Some("scheduled" | "auto_continuation" | "host_synthetic" | "system") => {
+                kind == LineKind::User && !flag(&value, "isCompactSummary")
+            }
+            _ => false,
+        };
+        if starts_turn && !flag(&value, "queueTranscriptOnly") {
             self.chat.delivery = self.chat.delivery.max(Some(offset));
             self.chat.boundary(offset, chat::TurnBoundary::Delivery);
         }
@@ -777,6 +796,15 @@ impl View {
                         result.patch = chat::patch(structured);
                     }
                     if self.results.get(tool).is_none_or(|(previous, _)| *previous < at) {
+                        // The command was moved to the background while it ran: the notice is
+                        // in the result's own text, after what the command had printed.
+                        let moved = (result.state == ToolState::Ok && structured["backgroundTaskId"].is_string())
+                            .then(|| blocks(content).find(|block| block["type"] == "tool_result"))
+                            .flatten()
+                            .and_then(|block| background::moved(&block["content"], structured));
+                        if let Some(start) = moved {
+                            self.background.moved(tool, start);
+                        }
                         self.background.result(tool, at, &result.details, structured, result.state == ToolState::Ok);
                         if let Some(end) = self.background.agent_result(tool, &result.lines, structured, result.state) {
                             self.agent_results.insert(tool.into(), (at, end));

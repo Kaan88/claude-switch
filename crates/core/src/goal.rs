@@ -16,7 +16,7 @@ pub const MAX_CHARS: usize = 400;
 pub const DEFAULT_NUDGES: u8 = 5;
 pub const MAX_NUDGES: u8 = 50;
 /// How long background work holds a reminder back after a turn ends. A shell then releases the
-/// hold; a subagent or MCP task still running pauses the goal.
+/// hold; a subagent, MCP task or workflow still running pauses the goal.
 pub const BACKGROUND_WAIT: Duration = Duration::from_secs(600);
 /// How long the CLI's input may rest idle with no turn end on record before the goal pauses.
 pub const RECORD_WAIT: Duration = Duration::from_secs(60);
@@ -248,7 +248,8 @@ pub enum Paused {
     /// A subagent still ran when the wait for background work was over: nothing is typed while
     /// an agent may ask for permission.
     Agents,
-    /// An MCP background task did not report within the wait.
+    /// A background task (an MCP task, a workflow, a background agent the terminal's list does
+    /// not show) did not report within the wait.
     Mcp,
     /// The limit of reminders in all, across handovers, was reached.
     Total,
@@ -378,8 +379,9 @@ pub struct Facts<'a> {
     pub background: bool,
     /// The terminal's agent list shows a subagent running.
     pub agents: bool,
-    /// The MCP background tasks still awaiting a notification: their IDs and the transcript
-    /// offsets of the calls that started them.
+    /// The background tasks still awaiting a notification (MCP tasks, workflows, background
+    /// agents the terminal's list does not show): their IDs and the transcript offsets where they
+    /// started.
     pub mcp: &'a [(&'a str, u64)],
     /// MCP tasks seen closed (reported, failed or stopped): a skipped one is forgotten only then,
     /// not when it merely drops out of the list (a transcript read again from a later point).
@@ -407,7 +409,7 @@ pub enum Step {
 }
 
 const WAIT_BACKGROUND: &str = "waiting for background work to report";
-const WAIT_MCP: &str = "waiting for MCP background tasks to report";
+const WAIT_MCP: &str = "waiting for background tasks to report";
 const WAIT_RECORD: &str = "waiting for a turn end on record";
 const WAIT_SETTLE: &str = "waiting for the turn to settle";
 
@@ -638,7 +640,7 @@ impl Goal {
             }
             Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
             Status::Paused(Paused::Mcp) => {
-                Some("an MCP background task has not reported; Resume stops waiting for it".into())
+                Some("a background task has not reported; Resume stops waiting for it".into())
             }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),

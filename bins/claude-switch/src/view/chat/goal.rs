@@ -7,7 +7,9 @@
 use std::time::{Duration, Instant};
 
 use claude_switch_core::goal::{self, Facts, Goal, Paused, Signal, Status, Step};
-use claude_switch_core::transcript::{ChatPhase, ItemId, ItemKind, McpStatus, NoticeKind, PriorTurn};
+use claude_switch_core::transcript::{
+    ChatPhase, ItemId, ItemKind, LaunchKind, Launched, McpStatus, NoticeKind, PriorTurn,
+};
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
 
@@ -347,7 +349,29 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     // started never gives a status (its end lets the next reminder go): it answered something
     // else. After a handover its first turn already knows the status line (`answers_from` is
     // `None` until it ends).
-    let reminder_answer = nudge_prompt.is_some() && nudge_prompt == boundary;
+    // A slash command typed at rest after the reminder's turn ended (a `/model` or `/effort` in
+    // the seconds its status waits for the screen) is no message and no turn, as after a
+    // handover's first turn: the turn read is still the reminder's, up to its own end. That end
+    // is on record before the first such command, no prompt of any kind sits inside the turn, no
+    // delivery came after the reminder, and nothing follows the end but such commands, their
+    // output and what may follow a turn's end. A command that started a turn of its own (its
+    // answer follows it), or one typed while the turn ran, is not that.
+    let rest_end = nudge_prompt
+        .filter(|at| info.delivery.is_none_or(|delivery| delivery < *at))
+        .zip(info.prompt)
+        .filter(|(at, newest)| newest > at)
+        .and_then(|(at, newest)| match info.turn_end_before(at, newest) {
+            PriorTurn::Ended(end) => Some((at, end)),
+            _ => None,
+        })
+        .filter(|(at, end)| {
+            !range(at.saturating_add(1), *end).any(|(_, item)| matches!(item.kind, ItemKind::Prompt { .. }))
+                && items
+                    .range(ItemId { offset: end.saturating_add(1), block: 0 }..)
+                    .all(|(_, item)| after_end(&item.kind))
+        })
+        .map(|(_, end)| end);
+    let reminder_answer = nudge_prompt.is_some() && (nudge_prompt == boundary || rest_end.is_some());
     // The handover's own first turn: the turn that ended was started by the session's first and
     // only message, which is the handover's, and by no delivery. Not a notification's turn or one
     // the user started, which may be the first the goal sees (in a subagent's view, say).
@@ -383,14 +407,20 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         Some((first, end)) => ended.and_then(|_| final_text(first.saturating_add(1), end)),
         // Nothing of the turn may follow its end: a Stop hook's feedback or summary, a tool, an
         // answer or an Esc after the status line mean the turn went on (or may yet), so no status.
-        None => info
-            .latest
-            .filter(|(latest, _)| own_turn && *latest >= turn)
-            .and(ended)
-            .filter(|end| {
-                items.range(ItemId { offset: end.saturating_add(1), block: 0 }..).all(|(_, item)| after_end(&item.kind))
-            })
-            .and_then(|end| final_text(turn, end)),
+        None => match rest_end.zip(nudge_prompt) {
+            // Commands typed at rest follow the reminder's turn: its own text, up to its own end.
+            Some((end, at)) => ended.filter(|_| own_turn).and_then(|_| final_text(at.saturating_add(1), end)),
+            None => info
+                .latest
+                .filter(|(latest, _)| own_turn && *latest >= turn)
+                .and(ended)
+                .filter(|end| {
+                    items
+                        .range(ItemId { offset: end.saturating_add(1), block: 0 }..)
+                        .all(|(_, item)| after_end(&item.kind))
+                })
+                .and_then(|end| final_text(turn, end)),
+        },
     }
     .and_then(|text| goal::signal(text));
     // A later local command's output is not a wake. Nor is an answer to another Switch
@@ -437,13 +467,19 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         // The delivery's end cannot substitute for the end of an interrupted reminder.
         nudge_prompt = None;
     }
-    // A Stop hook stopped Claude in the turn read now (since the goal's start).
-    let hook_stop = items.range(ItemId { offset: turn, block: 0 }..).rev().find_map(|(_, item)| match &item.kind {
+    // A Stop hook stopped Claude in the turn read now (since the goal's start), also when only
+    // commands typed at rest were recorded after the stop.
+    let stopped = |item: &claude_switch_core::transcript::Item| match &item.kind {
         ItemKind::Notice { kind: NoticeKind::HookStopped, text } => Some(text.clone()),
         _ => None,
-    });
+    };
+    let hook_stop =
+        items.range(ItemId { offset: turn, block: 0 }..).rev().find_map(|(_, item)| stopped(item)).or_else(|| {
+            let (id, item) = items.iter().rev().find(|(_, item)| !after_end(&item.kind))?;
+            stopped(item).filter(|_| id.offset >= goal.answers_from().unwrap_or(0))
+        });
     let empty = info.latest.is_none() && info.prompt.is_none() && items.is_empty() && !pane.chat.first_sent;
-    let reminder_end = prior_end.or_else(|| ended.filter(|_| reminder_answer));
+    let reminder_end = prior_end.or(rest_end).or_else(|| ended.filter(|_| reminder_answer));
     Read {
         user_prompt,
         nudge_prompt,
@@ -468,27 +504,60 @@ pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
     pane.model.agents.iter().any(|agent| pane.model.agent_status(agent).state == State::Running)
 }
 
-/// The MCP background tasks still open: their IDs and where the calls that started them are
-/// recorded (the goal only waits for tasks started since it was set or resumed).
-fn open_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
-    pane.model
+/// Whether a launched agent or workflow still awaits its report: `Some(true)` while nothing
+/// says it is over, `Some(false)` once a notification or a stop named it (or the agent's files or
+/// the terminal's list say it ended), `None` for an agent the terminal's list shows running,
+/// which the goal holds for as a running subagent instead.
+fn launched_open(model: &crate::view::model::Model, task: &Launched) -> Option<bool> {
+    use crate::view::agent_status::State;
+    if !task.open {
+        return Some(false);
+    }
+    let agent = (task.kind == LaunchKind::Agent).then(|| model.agents.iter().find(|a| a.id == task.id)).flatten();
+    match agent.map(|agent| model.agent_status(agent).state) {
+        Some(State::Running) => None,
+        Some(State::Finished | State::Stopped) => Some(false),
+        Some(State::Unknown) | None => Some(true),
+    }
+}
+
+/// The background tasks still awaiting their report, with their IDs and where they are recorded
+/// (the goal only waits for tasks started since its point): the MCP tasks, and the workflows and
+/// background agents whose launch is on record with nothing naming them since. The terminal's
+/// agent list does not show a workflow, and may not show an agent (a list it cannot read).
+fn open_tasks(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
+    let model = &pane.model;
+    let mcp = model
         .mcp_tasks
         .iter()
         .filter(|task| task.status == McpStatus::Running)
-        .map(|task| (task.id.as_str(), task.tool.offset))
+        .map(|task| (task.id.as_str(), task.tool.offset));
+    let launched = model
+        .launched
+        .iter()
+        .filter(move |task| launched_open(model, task) == Some(true))
+        .map(|task| (task.id.as_str(), task.at.offset));
+    mcp.chain(launched)
 }
 
-/// The MCP tasks seen closed (reported, failed or stopped), as for [`open_mcp`].
-fn closed_mcp(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
-    pane.model
+/// The tasks seen closed (reported, failed or stopped), as for [`open_tasks`].
+fn closed_tasks(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
+    let model = &pane.model;
+    let mcp = model
         .mcp_tasks
         .iter()
         .filter(|task| task.status != McpStatus::Running)
-        .map(|task| (task.id.as_str(), task.tool.offset))
+        .map(|task| (task.id.as_str(), task.tool.offset));
+    let launched = model
+        .launched
+        .iter()
+        .filter(move |task| launched_open(model, task) == Some(false))
+        .map(|task| (task.id.as_str(), task.at.offset));
+    mcp.chain(launched)
 }
 
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
-    open_mcp(pane).any(|(id, start)| goal.holds_mcp(id, start))
+    open_tasks(pane).any(|(id, start)| goal.holds_mcp(id, start))
 }
 
 impl Tab {
@@ -625,9 +694,9 @@ impl AppState {
         }
         let tab = self.tabs.get_mut(id).unwrap();
         let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else { return Step::Wait };
-        let mcp = if facts.loaded { open_mcp(pane).collect::<Vec<_>>() } else { Vec::new() };
+        let mcp = if facts.loaded { open_tasks(pane).collect::<Vec<_>>() } else { Vec::new() };
         facts.mcp = &mcp;
-        let closed = if facts.loaded { closed_mcp(pane).collect::<Vec<_>>() } else { Vec::new() };
+        let closed = if facts.loaded { closed_tasks(pane).collect::<Vec<_>>() } else { Vec::new() };
         facts.mcp_closed = &closed;
         if agent_view && goal.active() && !carrying {
             goal.step(&facts, now); // No main-session sample: stop timing a missing end.

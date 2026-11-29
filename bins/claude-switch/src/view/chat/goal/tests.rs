@@ -866,7 +866,7 @@ fn every_open_mcp_task_holds_the_goal_until_it_reports() {
     set(&mut f);
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-one"), mcp_task(7, "k-two")];
     tick(&mut f, SECOND);
-    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
     f.tab().pane.as_mut().unwrap().model.mcp_tasks[0].status = McpStatus::Failed;
     answer(&mut f, 100, "The other MCP task still runs.");
     tick(&mut f, SECOND);
@@ -915,7 +915,7 @@ fn resuming_an_mcp_pause_bypasses_the_timed_out_ids_in_both_send_gates_but_not_n
     f.tab().pane.as_mut().unwrap().model.mcp_tasks.push(mcp_task(120, "k-new"));
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
-    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
 }
 
 #[test]
@@ -1092,7 +1092,7 @@ fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder()
     idle(&mut f);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
-    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
     // The user pauses, starts a task in a turn of their own, and resumes: it still holds.
     let mut f = live();
     set(&mut f);
@@ -1109,7 +1109,7 @@ fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder()
     assert!(goal(&mut f).active());
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty(), "no reminder while the user's task runs");
-    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
 }
 
 #[test]
@@ -1122,7 +1122,7 @@ fn a_goal_waits_for_mcp_tasks_since_its_process_attached_not_for_older_ones() {
     set(&mut f);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
-    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
     f.tab().pane.as_mut().unwrap().model.mcp_tasks[1].status = McpStatus::Reported;
     reminded(&mut f);
 }
@@ -1246,7 +1246,7 @@ fn an_mcp_task_skipped_once_stays_skipped_when_the_goal_is_edited_but_new_ones_h
     f.app.toggle_goal(id);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
-    assert_eq!(goal(&mut f).hold, Some("waiting for MCP background tasks to report"));
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
     f.tab().pane.as_mut().unwrap().model.mcp_tasks[1].status = McpStatus::Reported;
     // Edited: the stuck task stays skipped.
     let now = f.now;
@@ -1470,6 +1470,8 @@ fn transcript(f: &mut Live, name: &str, rows: &[serde_json::Value]) {
     let model = &mut f.tab().pane.as_mut().unwrap().model;
     model.chat = reader.chat();
     model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+    model.launched = reader.launched();
+    model.shells = reader.background_shells();
 }
 
 mod rows {
@@ -1871,4 +1873,283 @@ fn a_transcript_read_again_from_scratch_drops_the_reminder_and_sends_it_again() 
     reminded(&mut f);
     assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 2));
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+}
+
+#[test]
+fn a_command_typed_at_rest_after_the_reminders_turn_does_not_hide_its_status() {
+    use serde_json::json;
+    // `/model`, or `/model` and `/effort`, typed in the seconds the status waits for the screen.
+    let model = [rows::command("/model", "opus"), rows::stdout("Set model to Opus")];
+    let effort = [rows::command("/effort", "high"), rows::stdout("Set effort level to high")];
+    for (name, commands) in [("goal-rest-model", model.to_vec()), ("goal-rest-two", [model.clone(), effort].concat())] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::text("All green.\n\nGOAL STATUS: MET")];
+        all.extend(commands);
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None), "{name}");
+        assert!(f.writes().is_empty(), "{name}");
+    }
+    // WAITING the same: nothing is typed, and the reminder does not count toward the streak.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: WAITING - for the build")];
+    all.extend(model.iter().cloned());
+    transcript(&mut f, "goal-rest-waiting", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(matches!(goal(&mut f).status, Status::Waiting(_)), "{:?}", goal(&mut f).status);
+    assert_eq!(goal(&mut f).nudges, 0);
+    assert!(!tick(&mut f, SECOND * 30) && f.writes().is_empty(), "the command's output is no wake");
+    // The command's output is still to come: nothing is decided and nothing is typed.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET"), rows::command("/model", "opus")];
+    transcript(&mut f, "goal-rest-no-output", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND * 3);
+    assert!(goal(&mut f).active() && f.writes().is_empty());
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    // A command that started a turn of its own: what that turn ends with is not the reminder's
+    // word, and the next reminder goes.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [
+        rows::user(&goal::nudge(GOAL)),
+        rows::text("One test fixed."),
+        rows::command("/review", ""),
+        rows::text("The review is done.\n\nGOAL STATUS: MET"),
+    ];
+    transcript(&mut f, "goal-rest-review", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(goal(&mut f).active());
+    assert_eq!(f.writes(), paste(), "no status: the next reminder is typed");
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    // The same command typed while the reminder's turn still ran: its end is not on record
+    // before the command, so the turn gives no status (one more reminder).
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::tool_use()];
+    all.extend(model.iter().cloned());
+    all.push(rows::text("GOAL STATUS: MET"));
+    transcript(&mut f, "goal-rest-mid-turn", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND * 3);
+    assert_ne!(goal(&mut f).status, Status::Met);
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    // A blocking Stop hook sent Claude back after the status, then the command: no status.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: MET"), rows::stop_hook()];
+    all.extend(model.iter().cloned());
+    transcript(&mut f, "goal-rest-hook", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND * 3);
+    assert!(goal(&mut f).active());
+    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    // A Stop hook stopped Claude, then the command: the goal still pauses for the hook's stop
+    // rather than sending Claude back.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let stopped = json!({"type":"system","subtype":"stop_hook_summary","hookErrors":[],
+        "preventedContinuation":true,"stopReason":"Out of budget for today."});
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::text("Half done."), stopped];
+    all.extend(model.iter().cloned());
+    transcript(&mut f, "goal-rest-stopped", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND * 3);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::HookStopped("Out of budget for today.".into())));
+    assert!(f.writes().is_empty(), "no reminder sends Claude back");
+}
+
+#[test]
+fn a_turn_claude_code_started_by_itself_is_never_read_as_the_reminders() {
+    use serde_json::json;
+    // A wake-up Claude scheduled, and Claude Code's own continuation after a usage limit reset:
+    // records of its own that show nothing and start a turn.
+    let scheduled =
+        json!({"type":"user","isMeta":true,"turnOrigin":"scheduled","message":{"content":"Check the build."}});
+    let resumed = json!({"type":"user","isMeta":true,"turnOrigin":"auto_continuation",
+        "message":{"content":"Your claude.ai usage limit has reset. Continue the task you were working on."}});
+    for (name, wake) in [("goal-scheduled", scheduled.clone()), ("goal-auto-resume", resumed)] {
+        // The reminder's turn ended without a status and the next reminder is held by a draft;
+        // the turn Claude Code then started ends with MET. The reminder did not start it.
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        f.chat().editor.set("my draft".into());
+        let rows = [
+            rows::user(&goal::nudge(GOAL)),
+            rows::text("The build runs; I will check back in a few minutes."),
+            wake,
+            rows::text("The build passed.\n\nGOAL STATUS: MET"),
+        ];
+        transcript(&mut f, name, &rows);
+        idle(&mut f);
+        tick(&mut f, SECOND * 3);
+        assert!(goal(&mut f).active(), "{name}");
+        assert_eq!(goal(&mut f).hold, Some("waiting while the message box holds a draft"), "{name}");
+        assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "{name}");
+    }
+    // The reminder's own WAITING still counts when the wake-up started its turn before Switch
+    // read it; that turn is the wake, and the next reminder goes only after it ended.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: WAITING - for the build")];
+    all.push(scheduled.clone());
+    transcript(&mut f, "goal-scheduled-waiting", &all);
+    f.show(WORKING_TOOL);
+    tick(&mut f, SECOND);
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 0), "woken by the turn it waited for");
+    assert!(!tick(&mut f, SECOND * 5) && f.writes().is_empty(), "nothing while that turn runs");
+    all.push(rows::text("The build passed."));
+    transcript(&mut f, "goal-scheduled-waiting", &all);
+    idle(&mut f);
+    reminded(&mut f);
+    // A goal already waiting wakes on such a turn's first record, before any answer.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::text("GOAL STATUS: WAITING - for the build")];
+    transcript(&mut f, "goal-scheduled-wake", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(matches!(goal(&mut f).status, Status::Waiting(_)));
+    all.push(scheduled);
+    transcript(&mut f, "goal-scheduled-wake", &all);
+    f.show(WORKING_TOOL);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_it_reports() {
+    use serde_json::{Value, json};
+    let call = |id: &str, name: &str| {
+        json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+            {"type":"tool_use","id":id,"name":name,"input":{}}]}})
+    };
+    // As Claude Code 2.1.332 records a launch into the background, and its report.
+    let launched = |tool: &str, result: Value| {
+        json!({"type":"user","toolUseResult":result,"message":{"content":[
+            {"type":"tool_result","tool_use_id":tool,"content":"Running in the background."}]}})
+    };
+    let workflow = json!({"status":"async_launched","taskId":"wflow1","taskType":"local_workflow","runId":"wf_1"});
+    let agent = json!({"status":"async_launched","agentId":"a1b2c3d4","isAsync":true,"canReadOutputFile":true});
+    let report = |id: &str| {
+        json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+            "message":{"content":format!("<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>")}})
+    };
+    for (name, tool, result, id) in [
+        ("goal-workflow", "Workflow", workflow.clone(), "wflow1"),
+        ("goal-background-agent", "Agent", agent, "a1b2c3d4"),
+    ] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let mut all = vec![
+            rows::user(&goal::nudge(GOAL)),
+            call("toolu_bg", tool),
+            launched("toolu_bg", result),
+            rows::text("It runs in the background; I will read its report."),
+        ];
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"), "{name}");
+        assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "{name}: nothing is typed while it runs");
+        // It reports, the notification's turn ends, and the reminder goes.
+        all.extend([report(id), rows::text("The report is in.")]);
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        reminded(&mut f);
+        assert_eq!(goal(&mut f).nudges, 2, "{name}");
+    }
+    // A workflow that never reports pauses the goal after the wait, and Resume stops waiting for it.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let all = [
+        rows::user(&goal::nudge(GOAL)),
+        call("toolu_bg", "Workflow"),
+        launched("toolu_bg", workflow.clone()),
+        rows::text("It runs in the background."),
+    ];
+    transcript(&mut f, "goal-workflow-stuck", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::BACKGROUND_WAIT);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
+    let note = "a background task has not reported; Resume stops waiting for it";
+    assert_eq!(goal(&mut f).state_note().as_deref(), Some(note));
+    assert!(f.writes().is_empty());
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    idle(&mut f);
+    reminded(&mut f);
+    // One that was stopped (TaskStop) holds nothing.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let stop = json!({"message":"Successfully stopped task: wflow1","task_id":"wflow1","task_type":"local_workflow"});
+    let all = [
+        rows::user(&goal::nudge(GOAL)),
+        call("toolu_bg", "Workflow"),
+        launched("toolu_bg", workflow),
+        call("toolu_stop", "TaskStop"),
+        launched("toolu_stop", stop),
+        rows::text("I stopped the workflow."),
+    ];
+    transcript(&mut f, "goal-workflow-stopped", &all);
+    idle(&mut f);
+    reminded(&mut f);
+}
+
+#[test]
+fn a_command_claude_code_moved_to_the_background_holds_the_reminder_until_it_reports() {
+    use serde_json::json;
+    // A build whose time ran out, as Claude Code 2.1.332 records it: the call asked for nothing,
+    // the result says where the command went. In PowerShell and in Bash alike.
+    for (name, tool) in [("goal-moved-bash", "Bash"), ("goal-moved-powershell", "PowerShell")] {
+        let call = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+            {"type":"tool_use","id":"toolu_build","name":tool,"input":{"command":"cargo test --workspace"}}]}});
+        let moved = json!({"type":"user","toolUseResult":{"backgroundTaskId":"bbuild1","timedOutAfterMs":120_000,
+                "stdout":"","stderr":"","interrupted":false},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_build","content":
+                "Compiling fixture v0.1.0\nCommand did not complete within its 120s timeout and was moved to the background (ID: bbuild1). Output is being written to: C:\\tmp\\bbuild1.output. You will be notified when it completes. It is running now: do not start a second copy while it runs."}]}});
+        let report = json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification>\n<task-id>bbuild1</task-id>\n<status>completed</status>\n<summary>Command ended (exit code 0)</summary>\n</task-notification>"}});
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let mut all = vec![
+            rows::user(&goal::nudge(GOAL)),
+            call,
+            moved,
+            rows::text("The tests still run in the background; I will read the result when they end."),
+        ];
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(goal(&mut f).hold, Some("waiting for background work to report"), "{name}");
+        assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "{name}: nothing is typed while it runs");
+        // It reports, the notification's turn ends, and the reminder goes.
+        all.extend([report, rows::text("All tests pass.")]);
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        reminded(&mut f);
+        assert_eq!(goal(&mut f).nudges, 2, "{name}");
+    }
 }
