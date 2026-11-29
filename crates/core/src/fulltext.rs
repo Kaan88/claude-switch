@@ -205,7 +205,7 @@ impl Query {
         let mut folded_excerpt = String::new();
         for c in line[from..to].chars() {
             offsets.push((folded_excerpt.len(), excerpt.len()));
-            folded_excerpt.extend(c.to_lowercase());
+            push_folded(&mut folded_excerpt, c);
             excerpt.push(if c.is_control() { ' ' } else { c });
         }
         offsets.push((folded_excerpt.len(), excerpt.len()));
@@ -239,17 +239,33 @@ impl Query {
 }
 
 fn fold(text: &str) -> String {
-    if text.is_ascii() { text.to_ascii_lowercase() } else { text.chars().flat_map(char::to_lowercase).collect() }
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    text.chars().for_each(|c| push_folded(&mut out, c));
+    out
+}
+
+/// Appends `c` lowercased. The dot that lowercasing `İ` leaves after its `i` (U+0307) is dropped,
+/// as the Sessions search does, so "istanbul", "İstanbul" and "ISTANBUL" find each other.
+fn push_folded(out: &mut String, c: char) {
+    for l in c.to_lowercase() {
+        if !(l == '\u{307}' && out.ends_with('i')) {
+            out.push(l);
+        }
+    }
 }
 
 fn source_range(text: &str, range: Range<usize>) -> Range<usize> {
     if text.is_ascii() {
         return range;
     }
-    let mut offset = 0;
+    let mut folded = String::new();
     let mut start = None;
     for (i, c) in text.char_indices() {
-        offset += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        push_folded(&mut folded, c);
+        let offset = folded.len();
         if offset > range.start {
             start.get_or_insert(i);
         }

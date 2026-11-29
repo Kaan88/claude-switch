@@ -82,16 +82,26 @@ impl Field {
     }
 }
 
-/// A word or phrase as typed, with where its `key:` prefix is (empty when it has none).
+/// A word or phrase as typed, with where its `key:` prefix is (empty when it has none) and where
+/// its word begins (after the key, or after the blanks that follow it).
 struct Token<'a> {
     field: Option<Field>,
     key: std::ops::Range<usize>,
+    word_at: usize,
     value: &'a str,
     phrase: bool,
 }
 
+/// The field filter `text` begins with (`title:`), and the key's length with its colon.
+fn key_at(text: &str) -> Option<(Field, usize)> {
+    let (k, _) = text.split_once(':')?;
+    (!k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic())).then_some(())?;
+    Some((Field::parse(k)?, k.len() + 1))
+}
+
 /// Splits a search into words and `"quoted phrases"`, each optionally after a field filter
-/// (`title:word`, `in:"a phrase"`). An unknown `key:` is part of the word.
+/// (`title:word`, `in:"a phrase"`; also `title: word`, the word after a space, unless it is a
+/// filter itself). An unknown `key:` is part of the word.
 fn tokens(text: &str) -> Vec<Token<'_>> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -102,15 +112,16 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
         if rest.is_empty() {
             break;
         }
-        let (mut field, mut key, mut body) = (None, at..at, rest);
-        if let Some((k, after)) = rest.split_once(':')
-            && !k.is_empty()
-            && k.chars().all(|c| c.is_ascii_alphabetic())
-            && let Some(f) = Field::parse(k)
-        {
-            (field, key, body) = (Some(f), at..at + k.len() + 1, after);
+        let (mut field, mut key, mut start) = (None, at..at, at);
+        if let Some((f, len)) = key_at(rest) {
+            (field, key, start) = (Some(f), at..at + len, at + len);
+            let after = &text[start..];
+            let word = after.trim_start();
+            if word.len() < after.len() && !word.is_empty() && key_at(word).is_none() {
+                start += after.len() - word.len();
+            }
         }
-        let start = key.end;
+        let body = &text[start..];
         let (value, phrase, used) = if let Some(after) = body.strip_prefix('"') {
             let end = after.find('"').unwrap_or(after.len());
             (&after[..end], true, 1 + end + usize::from(end < after.len()))
@@ -118,20 +129,21 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
             let end = body.find(char::is_whitespace).unwrap_or(body.len());
             (body[..end].trim_matches('"'), false, end)
         };
-        out.push(Token { field, key, value, phrase });
+        out.push(Token { field, key, word_at: start, value, phrase });
         at = start + used;
     }
     out
 }
 
-/// `text` with the `key:` prefixes of the words `which` picks replaced by `to`'s, or dropped.
+/// `text` with the `key:` prefixes of the words `which` picks replaced by `to`'s, or dropped
+/// (with the blanks between a dropped key and its word).
 fn rekey(text: &str, which: impl Fn(&Token) -> bool, to: Option<Field>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for t in tokens(text).iter().filter(|t| which(t)) {
         out.push_str(&text[at..t.key.start]);
         out.push_str(to.map_or("", Field::key));
-        at = t.key.end;
+        at = if to.is_none() { t.word_at } else { t.key.end };
     }
     out.push_str(&text[at..]);
     out
@@ -167,15 +179,16 @@ pub fn other_prefix(text: &str, conversations: bool, field: Option<Field>) -> bo
     tokens(text).iter().any(|t| t.field.is_some_and(|f| (!conversations || f.picks_sessions()) && Some(f) != field))
 }
 
-/// `text` with every prefix of `from` (all prefixes that pick sessions, when `None`) changed to
-/// `to`'s, or dropped for `None`.
-pub fn retarget(text: &str, from: Option<Field>, to: Option<Field>) -> String {
-    rekey(text, |t| t.field.is_some_and(|f| from.map_or(f.picks_sessions(), |from| f == from)), to)
+/// `text` with every prefix that applies (In conversations, those that pick sessions, `prompt:`
+/// being a plain word there) changed to `to`'s, or dropped for `None`: a picked chip rewrites
+/// them all, so the box and the lit chip agree.
+pub fn retarget(text: &str, conversations: bool, to: Option<Field>) -> String {
+    rekey(text, |t| t.field.is_some_and(|f| !conversations || f.picks_sessions()), to)
 }
 
-/// `text` with every field prefix dropped (in the list, All drops `prompt:` too).
-pub fn unprefix(text: &str) -> String {
-    rekey(text, |t| t.field.is_some(), None)
+/// Some word has a prefix that applies (see [`retarget`]).
+pub fn has_prefix(text: &str, conversations: bool) -> bool {
+    other_prefix(text, conversations, None)
 }
 
 /// Entering In conversations: the filters that are not a folder become plain words again, which
@@ -264,12 +277,17 @@ fn fold(text: &str) -> String {
     folded(text.trim()).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
 }
 
-/// `c` begins a word after `prev`: after a separator or the start, a lower to upper case change,
-/// or a letter to digit change (as the toolkit's fuzzy matcher sees words).
-fn word_start(prev: Option<char>, c: char) -> bool {
+/// `c` begins a word after `prev` and before `next`: after a separator or the start, a lower to
+/// upper case change, or a letter to digit change (as the toolkit's fuzzy matcher sees words),
+/// or the last capital of a run of capitals that a lower-case letter follows ("Server" in
+/// "HTTPServer").
+fn word_start(prev: Option<char>, c: char, next: Option<char>) -> bool {
     c.is_alphanumeric()
         && prev.is_none_or(|p| {
-            !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() && c.is_numeric())
+            !p.is_alphanumeric()
+                || (p.is_lowercase() && c.is_uppercase())
+                || (p.is_alphabetic() && c.is_numeric())
+                || (p.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase))
         })
 }
 
@@ -282,10 +300,11 @@ fn starts_with_folded(text: &str, low: &str) -> bool {
 /// separators between them skipped, each word passed whole having at least two letters:
 /// "turkishsub" in "Turkish subtitle", "claudeswitch" in "Claude Switch", not "abc" in "a-b-c".
 fn joined_words(text: &str, low: &str) -> bool {
-    let mut q = low.chars().filter(|c| c.is_alphanumeric()).peekable();
-    if q.peek().is_none() {
+    // One letter with punctuation ("c++", "c#") is not a word run on: it would start every word.
+    if low.chars().filter(|c| c.is_alphanumeric()).nth(1).is_none() {
         return false;
     }
+    let mut q = low.chars().filter(|c| c.is_alphanumeric()).peekable();
     let mut run = 0;
     for d in folded(text) {
         let Some(&c) = q.peek() else { break };
@@ -305,14 +324,22 @@ fn joined_words(text: &str, low: &str) -> bool {
 }
 
 /// A word of `text` (or a camelCase part of one) begins with `low`, or with consecutive words
-/// (see [`joined_words`]).
+/// (see [`joined_words`]). A word that does not begin with a letter or digit (`.env`, `#42`,
+/// `--resume`, an emoji) matches as written, anywhere.
 fn word_match(text: &str, low: &str) -> bool {
+    if !low.starts_with(char::is_alphanumeric) {
+        return phrase_match(text, low);
+    }
     let mut prev = None;
-    text.char_indices().any(|(i, c)| {
-        let hit = word_start(prev, c) && (starts_with_folded(&text[i..], low) || joined_words(&text[i..], low));
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        if word_start(prev, c, next) && (starts_with_folded(&text[i..], low) || joined_words(&text[i..], low)) {
+            return true;
+        }
         prev = Some(c);
-        hit
-    })
+    }
+    false
 }
 
 /// `low` appears anywhere in `text`, case and runs of whitespace aside.
@@ -323,9 +350,13 @@ fn phrase_match(text: &str, low: &str) -> bool {
 /// A fuzzy match of `word` in a short label that is not letters scattered through it: every run of
 /// consecutive matched letters begins a word of the label or is at least three letters long.
 fn fuzzy_match(text: &str, word: &str) -> bool {
+    // The toolkit cuts a longer query, which would then match on its start alone.
+    if word.chars().nth(fuzzy::MAX_QUERY).is_some() {
+        return false;
+    }
     let Some(m) = fuzzy::score(word, text) else { return false };
     let chars: Vec<char> = text.chars().take(fuzzy::MAX_CANDIDATE).collect();
-    let begins = |j: usize| word_start(j.checked_sub(1).map(|p| chars[p]), chars[j]);
+    let begins = |j: usize| word_start(j.checked_sub(1).map(|p| chars[p]), chars[j], chars.get(j + 1).copied());
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for &at in &m.positions {
         let at = at as usize;
@@ -442,7 +473,7 @@ mod tests {
     #[test]
     fn words_phrases_and_filters_parse() {
         let q =
-            Query::parse(r#"  Turkish title:Sub "Exact  Phrase" in:"my folder" prompt:http://x name: nope:y branch:"#);
+            Query::parse(r#"  Turkish title:Sub "Exact  Phrase" in:"my folder" prompt:http://x name: branch: nope:y"#);
         assert_eq!(
             q.terms,
             [
@@ -451,7 +482,7 @@ mod tests {
                 term(None, "exact phrase", true),
                 term(Some(Field::Folder), "my folder", true),
                 term(Some(Field::Prompt), "http://x", false),
-                term(None, "nope:y", false),
+                term(Some(Field::Branch), "nope:y", false),
             ]
         );
         assert!(q.has_filters());
@@ -460,6 +491,27 @@ mod tests {
         assert_eq!(Query::parse("NAME:x FOLDER:y").terms[1].field, Some(Field::Folder), "keys in any case");
         assert!(Query::parse("title:  ").terms.is_empty());
         assert_eq!(Query::parse("C:\\Users").terms[0], term(None, "c:\\users", false));
+    }
+
+    #[test]
+    fn a_space_after_the_colon_still_gives_the_filter_its_word() {
+        use Field::*;
+        assert_eq!(
+            Query::parse("title: turkish sub").terms,
+            [term(Some(Title), "turkish", false), term(None, "sub", false)]
+        );
+        assert_eq!(Query::parse("in:  \"my folder\"").terms, [term(Some(Folder), "my folder", true)]);
+        assert_eq!(
+            Query::parse("name: in: x").terms,
+            [term(Some(Folder), "x", false)],
+            "a filter is not another filter's word"
+        );
+        assert_eq!(typed_field("title: turkish", false), Some(Title));
+        assert_eq!(retarget("title: turkish x", false, Some(Folder)), "in: turkish x");
+        assert_eq!(retarget("a title: turkish x", false, None), "a turkish x", "the blank goes with the key");
+        assert_eq!(keep_folders_only("title:  a in: b"), "a in: b");
+        assert_eq!(conversation_split("in: cornell caustica").1, "caustica");
+        assert!(is_blank("title: ") && is_blank("in: title:"));
     }
 
     #[test]
@@ -473,9 +525,10 @@ mod tests {
         assert_eq!(typed_field("caustica", false), None);
         assert_eq!(typed_field("in:cornell caustica", true), Some(Folder), "the rest is what to look for");
         assert_eq!(typed_field("caustica prompt:x", true), None, "prompt: picks no sessions");
-        assert_eq!(retarget("title:a  x title:\"b c\"", Some(Title), Some(Folder)), "in:a  x in:\"b c\"");
-        assert_eq!(retarget("title:a in:b x", Some(Title), None), "a in:b x");
-        assert_eq!(retarget("title:a in:b prompt:c x", None, None), "a b prompt:c x", "all that pick sessions");
+        assert_eq!(retarget("title:a  x title:\"b c\"", false, Some(Folder)), "in:a  x in:\"b c\"");
+        assert_eq!(retarget("title:a in:b prompt:c x", false, Some(Name)), "name:a name:b name:c x", "mixed too");
+        assert_eq!(retarget("title:a in:b prompt:c x", true, None), "a b prompt:c x", "all that pick sessions");
+        assert_eq!(retarget("title:a in:b prompt:c x", true, Some(Branch)), "branch:a branch:b prompt:c x");
         assert_eq!(prefix_plain("cornell  title:x \"a b\"", Folder), "in:cornell  title:x in:\"a b\"");
         let (filters, words) = conversation_split("in:cornell Caustica prompt:lens \"two words\" branch:");
         assert_eq!(filters.terms, [term(Some(Folder), "cornell", false)]);
@@ -500,7 +553,8 @@ mod tests {
             keep_folders_only("title:a name:b branch:c in:d folder:e prompt:f g"),
             "a b c in:d folder:e prompt:f g"
         );
-        assert_eq!(unprefix("title:a in:\"b c\" prompt:d e"), "a \"b c\" d e");
+        assert_eq!(retarget("title:a in:\"b c\" prompt:d e", false, None), "a \"b c\" d e");
+        assert!(has_prefix("x prompt:y", false) && !has_prefix("x prompt:y", true) && !has_prefix("nope:y", false));
         assert!(other_prefix("x prompt:y", false, None) && !other_prefix("x prompt:y", true, None));
         assert!(other_prefix("x branch:", true, None) && !other_prefix("x nope:y", false, None));
         assert!(
@@ -552,9 +606,30 @@ mod tests {
         assert!(word_match("Fix the Sessions list search in Claude Switch", "searchin"));
         assert!(!word_match("A loose a-b-c", "abc"), "not across one-letter words");
         assert!(!word_match("Turkish subtitle", "turkishtitle"), "not skipping part of a word");
-        assert!(!word_match("a -- b", "--"), "punctuation alone joins nothing");
         assert!(phrase_match("Turkish\n\n subtitle  proofread", "subtitle proofread"));
         assert!(phrase_match("netflix", "tfl"), "a phrase is a substring");
+    }
+
+    #[test]
+    fn acronyms_punctuation_and_emoji() {
+        assert!(word_match("Fix the HTTPServer pool", "server"), "after a run of capitals");
+        assert!(word_match("Fix the HTTPServer pool", "http") && word_match("XMLParser", "parser"));
+        assert!(!word_match("Fix the HTTPServer pool", "tpserver"));
+        assert!(fuzzy_match("HTTPServer", "hs"), "an acronym's word starts in a label");
+        // A word that begins with punctuation matches as written: no longer every word with its
+        // letters at the start.
+        assert!(word_match("edit the .env file", ".env") && word_match("src/.envrc", ".env"));
+        assert!(!word_match("environment setup", ".env"));
+        assert!(word_match("fix issue #42 today", "#42") && !word_match("fix issue 421", "#42"));
+        assert!(word_match("claude --resume abc", "--resume") && !word_match("resume work", "--resume"));
+        assert!(word_match("a -- b", "--") && !word_match("a - b", "--"));
+        assert!(word_match("🚀 launch plan", "🚀") && !word_match("launch plan", "🚀"));
+        // One letter with punctuation is not a run of words.
+        assert!(word_match("port it to C++ now", "c++") && !word_match("Claude Switch cache", "c++"));
+        assert!(!word_match("Claude Switch cache", "c#"));
+        assert!(word_match("fix the parser", "parser."), "trailing punctuation still drops");
+        let f = fields(None, "Ship 🚀 today", "", "a");
+        assert!(Query::parse("🚀").score(&f).is_some() && Query::parse("🎉").score(&f).is_none());
     }
 
     #[test]
@@ -567,6 +642,9 @@ mod tests {
         assert!(!fuzzy_match("Sfera Netflix Turkish subtitles", "foobar"));
         assert!(!fuzzy_match("conversation-search-cache", "caustica"));
         assert!(!fuzzy_match("toolkit", "tlk"), "single letters inside a word");
+        // The toolkit cuts a query at 64 letters; a longer word must not match on its start.
+        let label = "a".repeat(64);
+        assert!(fuzzy_match(&label, &"a".repeat(64)) && !fuzzy_match(&label, &format!("{label}zzz")));
     }
 
     fn fields<'a>(name: Option<&'a str>, title: &'a str, prompt: &'a str, folder: &'a str) -> Fields<'a> {

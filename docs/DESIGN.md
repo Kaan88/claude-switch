@@ -1357,9 +1357,12 @@ bounded transcript tail.
 **Search** (the box above the list, `list/search.rs`) and the quick switcher share one matcher.
 The search splits into words and `"quoted phrases"`; every word must match somewhere in the
 session, case aside (Unicode case folding). Long texts (the original title, the last prompt and
-the path) match a word only where one of their words, or a camelCase part of one, begins with it,
-or begins a run of whole words with the separators dropped ("turkishsub" for "Turkish subtitle";
-a one-letter word does not join). Short labels (the local name, the folder name, the branch, the
+the path) match a word only where one of their words, or a camelCase part of one, begins with it
+("server" in "HTTPServer" too), or begins a run of whole words with the separators dropped
+("turkishsub" for "Turkish subtitle"; a one-letter word does not join, and a search word with a
+single letter or digit, such as `c++`, is never taken as such a run). A search word that does not
+begin with a letter or digit (`.env`, `#42`, `--resume`, an emoji) matches as written, anywhere.
+Short labels (the local name, the folder name, the branch, the
 topic and, where the list groups by project, the project name) take those and also the toolkit's
 fuzzy match, but only one whose runs of consecutive matched letters each begin a word or are at
 least three letters long ("tdk" for "turkish-dub-kit", "claudeswitch" for "claude-switch"), so
@@ -1367,7 +1370,8 @@ letters scattered through a long text never count. A phrase matches as a substri
 whitespace as one space. A word or phrase may be limited to a field: `title:` (the local name or
 the original title), `name:` (the local name only), `folder:` or `in:` (the folder name or path),
 `prompt:` (the last prompt), `branch:`; keys in any case, combinable with plain words
-(`turkish prompt:"fix the parser"`). A filter with nothing after it is ignored, and an unknown
+(`turkish prompt:"fix the parser"`). A space after the colon is allowed (`title: turkish`): the
+next word is the filter's unless it is a filter itself. A filter with nothing after it is ignored, and an unknown
 `key:` is an ordinary word. A search with no word left (`in:` before its first letter, `title:""`,
 a lone `"`) is no search: the list and the quick switcher show what an empty box shows, archived
 sessions left out, threads and groups folded as before. Lowercasing `İ` gives `i` and a combining
@@ -1379,10 +1383,11 @@ While the box has text, a row of field chips (All, Title, Name, Folder, Prompt, 
 the list moves down by the row and is unchanged without a search. A picked chip limits the words
 typed without a prefix to its field, as if each had its prefix. A typed prefix lights its chip
 when every word has that one prefix (`title:` alone counts while its word is being typed); picking
-another chip then rewrites those prefixes (Folder writes `in:`), and All drops every prefix, so the
-box and the chips agree; otherwise the picked chip stays lit. No chip is lit while the typed prefixes
-disagree with each other or with the picked chip (`prompt:x y` with Title picked), since no one
-chip then says where the words match; Alt+Left or Alt+Right then picks All, dropping them. Emptying the box forgets the chip.
+a chip rewrites every typed prefix to its own, mixed ones too (Folder writes `in:`), and All drops
+every prefix, so the box and the chips agree and the picked chip lights; otherwise the picked chip
+stays lit. No chip is lit while the typed prefixes disagree with each other or with the picked chip
+(`prompt:x y` with Title picked), since no one chip then says where the words match; Alt+Left or
+Alt+Right then picks All, dropping them. Emptying the box forgets the chip.
 Alt+Left and Alt+Right in the box step through the chips; each chip has a tooltip naming its
 prefix.
 
@@ -1438,7 +1443,8 @@ uses the app's current account for Same, the next account for Other, or the conf
 
 **In conversations** (Ctrl+Shift+F in Sessions) is separate from the list's search. After a
 220 ms typing pause, the worker scans the indexed transcripts newest first. It searches case-insensitive
-literal terms in any order on one decoded text line, excluding metadata, sidechains, thinking, tool
+literal terms in any order on one decoded text line (the dot lowercasing `İ` leaves is dropped, as
+in the list, so "istanbul" finds "İstanbul"), excluding metadata, sidechains, thinking, tool
 outputs and pictures. It streams up to three highlighted excerpts per session and reports the remaining
 count when that file finishes. The list still honors visibility and status filters. Escape, clearing
 the field, or switching modes cancels the scan; there is no persistent index.
@@ -1447,7 +1453,7 @@ sessions are scanned, matched as in the list; the other words (a `prompt:` word 
 the conversation holds the prompts) are the terms, so `in:cornell caustica` scans only sessions in
 a folder matching "cornell" for "caustica". Filters with no other word scan nothing. The field
 chips show here too without Prompt: one lights when the filters all name its field, picking it
-rewrites them, picking one with no filter typed adds its prefix at the end for the value to type,
+rewrites them (mixed ones too), picking one with no filter typed adds its prefix at the end for the value to type,
 and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
 text, but only a folder limit carries over as a filter: a Folder chip picked in the list becomes
 the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` stays. Any other

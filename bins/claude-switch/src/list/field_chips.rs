@@ -43,20 +43,19 @@ impl AppState {
         self.lit_field() == Some(field)
     }
 
-    /// Picks a chip. Prefixes the box names are rewritten to it; All drops every prefix in both
-    /// modes (in conversations only those that pick sessions, `prompt:` being a plain word there).
-    /// In the list, words without one then follow the chip; in conversations a chip with nothing
-    /// to rewrite adds its prefix at the end, for the folder (or title, name, branch) to type.
+    /// Picks a chip. Every prefix in the box is rewritten to it, even mixed ones, so the picked
+    /// chip lights; All drops them in both modes (in conversations only those that pick sessions,
+    /// `prompt:` being a plain word there). In the list, words without one then follow the chip;
+    /// in conversations a chip with nothing to rewrite adds its prefix at the end, for the folder
+    /// (or title, name, branch) to type.
     pub fn pick_field(&mut self, field: Option<Field>) {
         let conversations = self.conversation_search.on;
         let text = self.search.text().to_owned();
-        let typed = search::typed_field(&text, conversations);
-        let rewritten = match (typed, field) {
-            (_, None) if conversations => search::retarget(&text, None, None),
-            (_, None) => search::unprefix(&text),
-            (Some(from), _) => search::retarget(&text, Some(from), field),
-            (None, Some(f)) if conversations => format!("{} {}", text.trim_end(), f.key()),
-            (None, Some(_)) => text.clone(),
+        let rewritten = match field {
+            Some(f) if conversations && !search::has_prefix(&text, true) => {
+                format!("{} {}", text.trim_end(), f.key())
+            }
+            _ => search::retarget(&text, conversations, field),
         };
         if !conversations {
             self.search_scope = field;
@@ -281,6 +280,20 @@ mod tests {
         st.pick_field(Some(Field::Folder));
         typed(&mut st, "title:a name:b c");
         assert_eq!(st.lit_field(), None);
+    }
+
+    #[test]
+    fn picking_a_chip_over_mixed_prefixes_rewrites_them_all_and_lights_it() {
+        let mut st = demo();
+        typed(&mut st, "title:a prompt:b c");
+        assert_eq!(st.lit_field(), None);
+        st.pick_field(Some(Field::Folder));
+        assert_eq!((st.search.text(), st.lit_field()), ("in:a in:b c", Some(Some(Field::Folder))));
+        st.toggle_conversation_search(std::time::Instant::now());
+        typed(&mut st, "in:a branch:b c prompt:d");
+        assert_eq!(st.lit_field(), None);
+        st.pick_field(Some(Field::Name));
+        assert_eq!((st.search.text(), st.lit_field()), ("name:a name:b c prompt:d", Some(Some(Field::Name))));
     }
 
     #[test]

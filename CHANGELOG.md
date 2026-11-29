@@ -9,12 +9,16 @@
 - Search results rank the exact name or title first, then words in the name or title, then the
   folder, then the prompt, newest first among equals. The quick switcher uses the same search.
 - Search filters: `title:`, `name:`, `folder:` (or `in:`), `prompt:` and `branch:`, combinable
-  with plain words. The search box's tooltip lists them.
+  with plain words, also with a space after the colon (`title: turkish`). The search box's
+  tooltip lists them.
+- A search word that starts with punctuation or is an emoji (`.env`, `#42`, `--resume`) matches
+  as written; `c++` no longer finds every word starting with "c"; "server" finds "HTTPServer".
 - When the search finds nothing, **Search in conversations** (or Enter) looks for the same text
   in prompts and replies.
 - While you search, a row of chips (All, Title, Name, Folder, Prompt, Branch) limits the words
   to one field. Typing a prefix such as `title:` lights its chip, and picking a chip rewrites the
-  prefixes. Alt+Left and Alt+Right switch chips from the search box.
+  prefixes, mixed ones too, so the picked chip lights. Alt+Left and Alt+Right switch chips from
+  the search box.
 - **In conversations** (Ctrl+Shift+F) takes `title:`, `name:`, `folder:` (or `in:`) and `branch:`
   to choose which sessions to search: `in:cornell caustica` looks for "caustica" only in sessions
   in a "cornell" folder. Its chips do the same, without Prompt. When you switch from the list,
@@ -25,7 +29,8 @@
   does the same.
 - The All chip clears every field prefix, in the list as in conversations, and is not lit while
   a field filter still applies.
-- Search finds "İstanbul" when you type "istanbul" or "ISTANBUL".
+- Search finds "İstanbul" when you type "istanbul" or "ISTANBUL", in the list and in
+  conversations.
 
 ## 0.1.8 (2026-11-29)
 
