@@ -54,6 +54,17 @@ pub struct WindowFile {
     /// width beside a conversation.
     pub markdown_split: String,
     pub markdown_reading: String,
+    /// The Sessions list's folded folders, by their keys (`ViewGroup::key`), one line each.
+    pub collapsed: Vec<String>,
+    /// The Chat drawer's height as last dragged; `None` follows its own default.
+    pub chat_drawer: Option<f32>,
+}
+
+/// Folded folders kept in the file at most.
+const COLLAPSED_MAX: usize = 512;
+
+fn drawer(v: &str) -> Option<f32> {
+    v.trim().parse::<f32>().ok().filter(|n| n.is_finite() && (52.0..=4000.0).contains(n))
 }
 
 impl Default for WindowFile {
@@ -71,6 +82,8 @@ impl Default for WindowFile {
             chat_reading: "medium".into(),
             markdown_split: String::new(),
             markdown_reading: String::new(),
+            collapsed: Vec::new(),
+            chat_drawer: None,
         }
     }
 }
@@ -108,6 +121,13 @@ pub fn parse(text: &str) -> WindowFile {
                     .map(str::to_owned)
                     .collect();
             }
+            "collapsed" if out.collapsed.len() < COLLAPSED_MAX => {
+                let key = settings::unescape(v);
+                if !key.is_empty() && !out.collapsed.contains(&key) {
+                    out.collapsed.push(key);
+                }
+            }
+            "chat_drawer" => out.chat_drawer = drawer(v),
             _ => {}
         }
     }
@@ -136,6 +156,12 @@ pub fn to_text(f: &WindowFile) -> String {
     if !f.markdown_reading.is_empty() {
         w.line("markdown_reading", &f.markdown_reading);
     }
+    if let Some(height) = f.chat_drawer {
+        w.line("chat_drawer", &format!("{height:.0}"));
+    }
+    for key in f.collapsed.iter().take(COLLAPSED_MAX) {
+        w.line("collapsed", &settings::escape(key));
+    }
     w.finish()
 }
 
@@ -143,9 +169,11 @@ pub fn load(path: Option<&Path>) -> WindowFile {
     path.and_then(|p| settings::read(p).ok().flatten()).map_or_else(WindowFile::default, |t| parse(&t))
 }
 
-pub fn save(path: Option<&Path>, f: &WindowFile) -> Result<(), claude_switch_core::Refusal> {
+/// Writes [`to_text`]'s text through a temporary file and a rename, so a crash leaves the old
+/// file or the new one, never a part.
+pub fn save_text(path: Option<&Path>, text: &str) -> Result<(), claude_switch_core::Refusal> {
     if let Some(p) = path {
-        claude_switch_core::write_app_file(p, to_text(f).as_bytes())?;
+        claude_switch_core::write_app_file(p, text.as_bytes())?;
     }
     Ok(())
 }
@@ -232,8 +260,8 @@ mod tests {
 
     #[test]
     fn window_ini_save_reports_a_refused_destination() {
-        assert!(save(Some(std::env::temp_dir().as_path()), &WindowFile::default()).is_err());
-        assert!(save(None, &WindowFile::default()).is_ok());
+        assert!(save_text(Some(std::env::temp_dir().as_path()), &to_text(&WindowFile::default())).is_err());
+        assert!(save_text(None, &to_text(&WindowFile::default())).is_ok());
     }
 
     #[test]
@@ -251,8 +279,12 @@ mod tests {
             restore_tabs: RestoreTabs::Always,
             markdown_split: "b:720".into(),
             markdown_reading: "medium".into(),
+            collapsed: vec!["c:/work/a=b".into(), "d:/x, y".into(), " spaced ".into()],
+            chat_drawer: Some(240.0),
         };
         assert_eq!(parse(&to_text(&f)), f);
+        assert_eq!(parse("chat_drawer=nan").chat_drawer, None);
+        assert_eq!(parse("chat_drawer=10").chat_drawer, None, "too small to be one");
     }
 
     #[test]

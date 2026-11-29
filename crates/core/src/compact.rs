@@ -10,7 +10,10 @@ use std::io;
 mod focus;
 mod storage;
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
-pub use storage::{AUTO_PERCENT, AutoHandover, Preferences, export, list, provider, save};
+pub use storage::{
+    AUTO_PERCENT, AutoHandover, Preferences, discard_unopened, export, list, mark_opened, mark_unopened, provider,
+    release_owner, save, save_unopened, unopened, unopened_left,
+};
 
 pub const PART_CHARS: usize = 60_000;
 const FIELDS: usize = 7;

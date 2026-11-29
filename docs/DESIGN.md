@@ -572,8 +572,10 @@ session's). Claude Code 2.1.332 cannot resume a session up to a message interact
 thread: the transcript Chat reads (its own file, which must be the one the Sessions list names
 for the session, compared as resolved paths: a further account reads it through its `projects`
 junction) up to the cut, under a temporary name and then linked to `<new id>.jsonl` beside the
-original, or on a volume without hard links created new there and filled; neither ever replaces
-a file, a temporary name someone else holds is left alone, and temporary copies older than ten
+original, or on a volume without hard links the finished temporary copy moved to that name (a
+move that fails when the name exists), so the transcript's name appears whole or not at all and a
+crash midway leaves only the temporary copy; neither ever replaces a file, a temporary name
+someone else holds is left alone, and temporary copies older than ten
 minutes that a failed branch left are swept; each record's own `sessionId` is set to the new id, in
 place where it has the usual `"sessionId":"<id>"` form, else by reading the record. A cut that is
 not at a line's start is refused. Then `claude --resume <new id>` (`launch::branch`). The original
@@ -931,11 +933,40 @@ acting on it (✕ discards it). More than two fold into one line ("3 handovers �
 1 ready · 1 failed") with **Show**/**Hide**. The session's details pane has the same entry beside
 **Handovers…**. A failure while a terminal tab is shown also puts up the error bar with **Retry**.
 
+A written handover is saved the moment it arrives, before its review opens, in the same folder and
+under the same name as a kept one (`compact::save_unopened`), with an empty `<name>.unopened`
+file beside it while it has not been opened. It is therefore listed under the session's
+**Handovers…** at once, and the model's work survives a crash. Open and In OpenCode keep that same
+file when the text was not edited (an edited text is kept as a new file and the arrival copy is
+deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the strip, or going
+back to the setup and closing the dialog; a handover written again replaces the unopened copy of
+the one before. Only a file of the handover folder that still has its mark is deleted.
+
+A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
+to take `/clear`, follow Claude Code to the new session and get the text as its first message. Its
+kept file therefore stays marked (or is marked, for an automatic handover) until that first message
+is taken, or until the handover stops with its notice, which names the file. A crash in between
+leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
+among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`).
+
+A mark names the window that wrote it: its text is the name of a lock file in the handover folder
+(`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose
+window still runs is that window's to offer, in its strip or in the tab that is delivering it, so
+a window that starts meanwhile and becomes the first one does not offer it too
+(`compact::unopened_left`). Closing the window removes its lock, and Windows frees it when the
+process ends any other way; the handovers it left are then offered at the next start, and the
+locks of ended windows are removed there. A mark without a name (an older build's) is offered as
+before.
+
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is
-canceled, and a written one that was not opened is lost, since previewing does not save a handover
-(only Open, In OpenCode and Save as… write the file). An open review is moved to the strip before
-the confirmation, so it is still there when you stay. Nothing about them survives a restart.
+canceled, and a written one that was not opened is kept and offered again next time. An open
+review is moved to the strip before the confirmation, so it is still there when you stay. After
+the first scan of the next start (a first window only), each handover still marked unopened whose
+session is indexed comes back into the strip as **Handover ready** with **Review** and ✕, as a
+review closed without acting on it, and a toast says so. Nothing is opened, sent or cleared by
+itself; Review shows it, ✕ deletes it. A handover whose session is no longer indexed stays under
+the folder's files only.
 
 ### Automatic handover instead of compaction
 
@@ -1197,15 +1228,20 @@ is left to the user. The automatic Read waits at most two minutes (time in which
 takes no writes not counted) and reports why it gave up
 to the Windows debugger, naming only the saved file's basename. It is armed by the gate's Enter
 of the job's own first message, compared in full (the gate's own report of what it entered is
-cut to 400 characters, which a file request for a long path exceeds). When the message is taken, the
-new session gets the handover provenance and continuation name, and the old one is marked handed
-over; then, once the new transcript shows a closed first turn and the input is idle, `/rename
-<continuation name>` goes through the same slash gate (which re-checks the session right before
-writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
-a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws its
-full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and if
-the file was already saved, the notice names it and the file is kept (an automatic summary still
-in memory is saved then, while the session is unchanged; see above).
+cut to 400 characters, which a file request for a long path exceeds). As soon as the tab has followed Claude Code to the new session (its id is
+known, before the first message), the new session gets the handover provenance and continuation
+name, the old one is marked handed over, and marks.json is saved; the `/rename <continuation
+name>` is queued then too. So a crash between `/clear` and the first message, or before the
+message is confirmed, keeps the chain. The `/rename` waits for the new session's first turn to close, then
+for an idle prompt, and goes through the same slash gate (which re-checks the session right before
+writing), so Claude Code's own name follows as for a tab rename. A pending `/rename` is saved with
+the tab in `terminal-tabs.json` (`rename`) once the tab is saved as that session, and a reopened
+tab queues it again; it is never sent before the gate allows it. A step that does not happen in
+time, a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws
+its full-screen view (where Chat cannot send) stops it with the reason; the early links are then
+taken back (the old session's earlier handed-over mark is restored) and the queued `/rename`
+dropped, so a stopped handover leaves the marks as before; nothing else is sent, and the notice
+names the saved handover file, which is kept either way (an automatic summary still in memory is saved then, while the session is unchanged; see above).
 
 ## A goal kept by Switch
 
@@ -2018,14 +2054,127 @@ slugs, launch folders and active flags, in strip order. Shell and sign-in tabs n
 snapshot; neither local tab labels nor terminal contents are saved. For a new or forked tab,
 identity must match the PTY’s live CLI process (or its immediate npm shim child), account and
 folder. Ambiguous or unavailable identities are not guessed. Ask is the default; Always
-starts the batch after the first scan, Never clears the snapshot. The pending offer survives
-an exit with no replacement tabs. Only the window holding the handover channel restores and saves
-the snapshot; a second window started meanwhile neither restores it nor writes it on exit (its
-tabs are not saved), so the first window's tabs survive whichever window closes first. The one
-exception is a second window that closes after the first has gone: on exit it tries to claim the
-channel, and when it gets it (no other window holds it) it is the last window, re-reads the
-snapshot the first one left and replaces it with its own tabs. With no tabs of its own it leaves
-the first window's.
+starts the batch after the first scan, Never clears the snapshot. An offer that was not answered
+survives the exit: it is saved again beside the tabs open at the exit, each session once, until
+it is reopened or dismissed (closing with a new tab open does not answer it), or was ignored too
+often (below, "Keeping the offer small"). Only the window
+holding the handover channel restores and saves the snapshot; a second window started meanwhile
+neither restores it nor writes it on exit (its tabs are not kept when it is closed), so the first
+window's tabs survive whichever window closes first. The one exception is a second window that
+closes after the first has gone: on exit it tries to claim the channel, and when it gets it (no
+other window holds it) it is the last window, re-reads the snapshot the first one left and saves
+its own tabs with the first window's beside them, its own first. Whether the first window closed
+or ended without closing cannot be told from the channel, and the tabs of one that crashed a
+moment ago must not be written over, so they are kept either way (`inherit_tab_restore`, the same
+as when the second window runs on and takes the first one's place, below). With no tabs of its own
+it leaves the file as it is.
+
+The snapshot and `window.ini` are also kept current while the window runs, so a frozen PC or a
+killed process reopens the tabs of that run, not those of the run before
+(`resume_tabs_autosave.rs`). An event that can change them (input, a finished background job such
+as the running poll that learns a tab's session after `/clear`, a handover or a fork, a window
+move) asks for a check 1.5 s later. This is a throttle, not a debounce: a check already due is
+not moved back by later events, so continuous activity gives at most one check every 1.5 s. A
+slow check every 10 s catches what came another way. A check encodes what would be saved and
+writes only when that differs from what this window last wrote, so an idle window writes nothing.
+It does not scan processes: the five-second running poll keeps each tab's identity, and a
+tab whose live record is missing for the moment keeps the id it was opened with or last
+verified as, so a save in that gap does not drop it. After `/clear` or `/fork` the tab's new
+session counts as verified only once its transcript exists; until then the tab is saved as the
+session it last had verified (`Tab::last_verified`), a conversation the user had in that tab, so
+a crash in that gap reopens that conversation rather than losing the tab. A tab whose program has
+ended stays in these saves as it was while it ran, an OpenCode tab too, for as long as it is in
+the strip: when Windows shuts down or restarts it ends the programs in the tabs first, and a save
+in the moments before Switch itself is ended must not take those tabs for closed ones (the exit's
+own save, after its scan, still keeps only verified sessions and running OpenCode tabs). A resize
+sends no move event, so a check that is due first reads the window's place again (not while the
+window is minimized or hidden).
+
+A new conversation has no session to resume until its first message is written. Such a tab is
+saved, while the window runs and at the exit, when Chat's message box holds a draft (`"kind":
+"new"` with the account, the folder and the draft; no id, so an older build skips the row).
+Reopening it starts a new session in that folder as that account, as **New session** does, and
+puts the draft back in the box. Nothing is sent. Without a draft there is nothing to keep. A new
+conversation whose first message was just sent is saved once the running poll has verified its
+session (up to a few seconds later).
+
+The writes themselves (temporary file, flush to disk, rename) run on a thread of their own, one
+write at a time, so a busy disk never holds up a frame; the UI thread only builds and compares
+the text. A check while a write is under way waits for it, and the write's result is applied
+before the next one is planned (the written text is the next baseline). The exit and dismissing
+the offer write synchronously as before and first wait for a write still under way, so the exit's
+write is the last one. After the rename that puts the new tabs file in place, the file is flushed
+once more: that makes NTFS write its log, so the rename is on disk when the write returns and a
+power cut seconds later does not bring the file before back (best effort; the same is done for a
+handover saved on arrival).
+
+Each write uses the same rules as the exit, with these differences. A second window writes
+neither `terminal-tabs.json` nor `window.ini` while it runs (the settings in that file are the
+first window's; its own exit still writes, as before; its tabs go to a file of its own, below).
+Never writes `[]`. While the offer is not yet answered, and while
+a restore is under way, the file holds the tabs open now and, beside them, the offered or still
+to come ones, each session once, so neither the offer nor a tab opened meanwhile is lost. The
+write replaces the file only if it still holds what this window last read or wrote. When another
+window replaced it, this window writes no tabs for the rest of the run and an info bar says so,
+coming back whenever the bar is free, until **Save this window's tabs** makes the file as it now
+is the baseline and saves this window's tabs over it. Any other failed write is reported once,
+tried again after 10 s, then after a wait that doubles up to 5 minutes, and reported again only
+after a write has succeeded in between. A close that stopped at a failed save (the window stays
+open) does not end these saves; only the close itself is let through at the second try, as its
+message says.
+
+Saved tabs that cannot be read at the start (another program holds the file, or it is damaged) are
+never written over. The read is tried three times at the start, then again at every slow check;
+meanwhile the same info bar says that tabs are not being saved, with **Try again**. Once the file
+can be read, what it holds is offered (or reopened) as at the start and the window saves its tabs
+from then on. Until then the window keeps its tabs in a file of its own (next paragraph), which
+it leaves in place when it is closed, so the next start offers them.
+
+A window that does not write `terminal-tabs.json` (a second window, or a first one that is blocked
+or could not read the file) writes its tabs, by the same checks, to a file of its own beside it:
+`terminal-tabs-window-<process id>-<time>.json`, with a lock held on `<that name>.lock` for as
+long as the window lives (`resume_tabs_side.rs`). Closing a second window removes both, since a
+second window's tabs are not kept when it is closed. After a crash, a frozen PC or a Windows
+shutdown the file stays and Windows has released its lock. The next first window, at its start,
+takes the rows of every such file whose lock is free into what it offers to reopen, beside the
+first window's and each session once, and removes the file only once `terminal-tabs.json` holds
+those rows (or the offer was dismissed); a file whose lock is held belongs to a running window and
+is left alone. With Never, such files are only removed. Only names of that exact form in Switch's
+own folder are ever read or removed. A lock file found free and without its tabs file is removed;
+the lock is held while its name is removed, and a window that takes a lock looks its name up again
+afterwards and starts over when it is gone (`core::util::hold_lock`), so no window ends up
+holding a lock the others cannot find.
+
+A second window whose first window ended (a crash, or a normal close) tries every 10 s to claim
+the handover channel. Once it has it, it is the first window: it serves handovers, saves its tabs
+and `window.ini`, and keeps the saved tabs of the window that ended beside its own, also in the
+save of its own exit. One of those sessions opened in this window is this window's tab from then
+on (closing it takes it out of the file), and dismissing the offer or choosing Never drops them.
+
+**Keeping the offer small** (`resume_tabs_offer.rs`). Because an unanswered offer is saved again
+beside the tabs opened meanwhile, each run would add its tabs to the offer, and one Reopen would
+some day start dozens of programs. Four rules bound it. A row is one tab: the same session, an
+OpenCode tab in the same folder, or a new conversation with the same draft in the same folder is
+not kept a second time beside an open tab or an earlier row (two tabs that are open are always
+two rows). A row whose session no longer exists leaves the offer after a scan, unless the scan
+found no session at all (it may have failed) or the row holds a draft. Each row carries a count,
+`offered`, of the runs in which it was offered and left unanswered while other tabs were opened;
+it is written one higher in such a run, an open tab is written without it, and a row that reached
+3 is no longer offered and leaves the file at the next save. A run in which nothing was opened
+does not count: nothing grows then, and a start that crashed at once must not use the tabs up. At
+most 20 rows are offered; only rows ignored before are left out for that, the oldest first, so
+every tab that was open when a window last ended is always offered, however many there were.
+
+`window.ini` also keeps the Sessions list's folded folders (one `collapsed=` line each, by folder
+key) and the Chat drawer's height, saved by the same checks when they change; folders folded in
+one run start folded in the next.
+
+Every write of an app file goes through a temporary file beside it (`<name>.<process id>.<n>.tmp`)
+and a rename; a crash between the two leaves the temporary file. At startup, on a thread of its
+own, Switch removes such files from its own folder and the folders directly in it, only names of
+that exact form and only files not changed for ten minutes, so a write another window has under
+way is never touched (`core::util::sweep_app_temp`).
+
 Restoration uses the normal resume warning, process scan
 and launch reservation, always targets embedded tabs, ignores a stale saved folder in favor of
 the indexed one, and reports skipped entries together.
@@ -2197,7 +2346,8 @@ dialog's box is the choice, and the delete keeps the same checks and confirmatio
 (the pin is not one of them any more, because it has moved). When a handover of a pinned session
 succeeds, that is when the new session is linked to the old one (a new tab started, or, in place,
 the first message taken), the pin moves to the new session and the old one is unpinned, whether or
-not it is deleted. Its other marks and links stay. A new tab that fails to start puts the pin back
+not it is deleted. Its other marks and links stay. The early link of an in-place handover (made when the tab follows the new session, before the
+first message) moves no pin, so taking it back has none to put back. A new tab that fails to start puts the pin back
 with the other links; a handover that stops or is cancelled changes no pin and deletes nothing. A
 handover into OpenCode makes no new Claude session to pin, so a pinned original is kept there and
 the notice says it is pinned.
@@ -2284,8 +2434,20 @@ behaviors with synthetic data and start no child programs.
 
 Chat uses the same ConPTY and the same verified, incremental transcript reader as Session view.
 It adds no API, launch path, or second Claude client. The layout is saved per restorable tab,
-with the last explicitly selected layout as the new-tab default in `window.ini`. Drafts, attachment
-chips, and drawer state stay in memory only. The closed drawer keeps its previous PTY grid.
+with the last explicitly selected layout as the new-tab default in `window.ini`. The message box's
+draft is saved with the tab in `terminal-tabs.json` (`draft`: the text, the attached files' paths,
+and shell mode), through the same autosave as the tabs, and put back into the box of the reopened
+tab, only when that box is empty. It is never sent by itself, and a queued send is saved as its
+draft text, never as a send. Attached files that no longer exist are left out quietly; pictures
+from the clipboard live in memory only and are not saved. One draft is cut to 256 KiB and all
+drafts together take at most 2 MiB (a draft past that is left out), so a huge draft never brings
+the file near its 8 MiB limit or costs a tab with a session. A tab whose conversation has not
+started is saved for its draft alone and reopens as a new session with the draft in its box (see
+"Window placement and reopening terminal tabs"). A second window's drafts are in its own tabs file
+and survive a crash with it. The
+drawer's height as last dragged is kept in `window.ini` (`chat_drawer`) and is the height of a
+tab's drawer until it is dragged in that tab; the rest of the drawer state stays in memory. The
+closed drawer keeps its previous PTY grid.
 Terminal layout keeps its normal Session view and controls. F6 switches layouts only after the
 command palette is open; a focused terminal still receives its ordinary F6. Ctrl+Shift+E remains reserved by the window
 and toggles the drawer in Chat.

@@ -152,6 +152,8 @@ enum Step {
     Fail(&'static str),
     SaveFailed(String),
     RetryAuto,
+    /// The tab followed the CLI to this new session: link it now (`in_place_link`).
+    Followed(String),
     Done(String),
 }
 
@@ -285,6 +287,10 @@ impl AppState {
                         }
                         changed = true;
                     }
+                }
+                Step::Followed(new) => {
+                    self.in_place_link(id, &new);
+                    changed = true;
                 }
                 Step::Done(new) => {
                     self.in_place_done(id, &new);
@@ -530,11 +536,12 @@ impl AppState {
                 }
                 let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
                 match followed(pane, current.as_deref(), &from) {
-                    Some(_) => {
+                    Some(new) => {
                         if let Some(job) = &mut tab.in_place {
                             job.stage = Stage::Prompt;
                             job.since = now;
                         }
+                        return Step::Followed(new);
                     }
                     _ => {
                         // Read the CLI's live record sooner than the usual poll.
@@ -665,6 +672,7 @@ mod tests {
             goal: None,
             token: crate::handover_in_place::token(),
             seen: Default::default(),
+            linked: None,
         }
     }
 
@@ -759,6 +767,28 @@ mod tests {
     }
 
     #[test]
+    fn an_early_link_is_taken_back_when_the_handover_stops_before_it_goes_on() {
+        let mut r = Real::new("unlink");
+        let now = Instant::now();
+        let earlier = "cccccccc-0000-4000-8000-000000000003";
+        r.st.marks.set_handed_over_to(OLD, earlier);
+        let mut follow = job(Stage::Follow, now);
+        follow.from_session = OLD.into();
+        follow.cwd = r.root.clone();
+        r.tab().in_place = Some(follow);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        // The first message is never taken: the deadline stops it, and the links go back.
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::PROMPT_WAIT));
+        assert!(r.tab().in_place.is_none());
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(earlier), "the earlier handover's mark is back");
+        assert_eq!(r.st.marks.parent(NEW), None);
+        assert!(r.tab().cli_rename.is_none(), "no /rename for a session the handover never reached");
+    }
+
+    #[test]
     fn clear_then_follow_then_the_handover_as_first_message_all_through_the_gate() {
         let mut r = Real::new("flow");
         let now = Instant::now();
@@ -784,6 +814,12 @@ mod tests {
         assert!(tab.pane.as_ref().unwrap().chat.awaiting_transcript);
         r.st.in_place_tick(now);
         assert_eq!(r.stage(), Some(Stage::Prompt));
+        // Linked and named as soon as the new id is known, before the first message, so a crash
+        // from here on keeps the chain; the `/rename` waits for the first turn.
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        assert_eq!(r.st.marks.parent(NEW), Some(OLD));
+        let rename = r.tab().cli_rename.clone().unwrap();
+        assert!(rename.after_handover && rename.session == NEW && !rename.sent);
 
         // A draft of the user's own is never replaced.
         r.chat().editor.set("A draft of mine".into());

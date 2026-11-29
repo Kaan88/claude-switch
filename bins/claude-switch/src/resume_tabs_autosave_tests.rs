@@ -1,0 +1,735 @@
+use super::super::{Entry, decode, saved_id};
+use super::*;
+use crate::source::Source;
+use crate::tabs::NewTab;
+use crate::term::Term;
+use crate::winfile::RestoreTabs;
+
+const A: &str = "11111111-0000-0000-0000-000000000000";
+const B: &str = "22222222-0000-0000-0000-000000000000";
+
+struct Fixture {
+    _scratch: crate::testing::Scratch,
+    app: AppState,
+    file: std::path::PathBuf,
+}
+
+fn fixture(name: &str) -> Fixture {
+    let scratch = crate::testing::Scratch::new(name);
+    let root = scratch.to_path_buf();
+    let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root });
+    let file = path(&disk).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.source = disk;
+    app.restore.load_snapshot(&file).unwrap();
+    app.autosave.inline = true;
+    Fixture { _scratch: scratch, app, file }
+}
+
+fn app_source(file: &std::path::Path) -> Source {
+    // `file` is `<root>/claude-switch/terminal-tabs.json` (see `fixture`).
+    let root = file.parent().unwrap().parent().unwrap().to_path_buf();
+    Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root })
+}
+
+fn open_tab(app: &mut AppState, id: &str) -> u64 {
+    let new = NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = app.tabs.open(new, Term::empty((8, 4)));
+    let t = app.tabs.get_mut(tab).unwrap();
+    t.resume_id = Some(id.into());
+    t.cwd = Some(std::env::temp_dir());
+    tab
+}
+
+fn saved(file: &std::path::Path) -> Vec<String> {
+    decode(&std::fs::read_to_string(file).unwrap()).into_iter().map(|e| e.id).collect()
+}
+
+fn row(id: &str) -> Entry {
+    Entry {
+        id: id.into(),
+        account: "main".into(),
+        cwd: "C:/a".into(),
+        active: false,
+        chat: None,
+        opencode: false,
+        panes: None,
+        draft: None,
+        rename: None,
+        offered: 0,
+    }
+}
+
+#[test]
+fn a_change_is_written_after_the_settle_time_and_the_exit_save_still_succeeds() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-change");
+    let now = Instant::now();
+    app.autosave_start(now);
+    open_tab(&mut app, A);
+    app.win_file.w += 10.0;
+    app.autosave_soon(now);
+    assert!(!app.autosave_tick(now + SETTLE / 2));
+    assert!(!file.exists(), "not before the settle time");
+    assert!(!app.autosave_tick(now + SETTLE));
+    assert_eq!(saved(&file), [A]);
+    assert_eq!(app.autosave.due, Some(now + SETTLE + SAFETY), "the slow check follows");
+    // The slow check alone picks up a change no event announced.
+    open_tab(&mut app, B);
+    app.autosave_tick(now + SETTLE + SAFETY);
+    assert_eq!(saved(&file), [A, B]);
+    // window.ini followed too, and the exit's own save is not refused by the earlier writes.
+    assert!(app.source.window_file().unwrap().is_file());
+    app.tabs.list.remove(0);
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [B]);
+}
+
+#[test]
+fn nothing_is_written_when_nothing_changed() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-same");
+    // No file and no tabs: nothing to write.
+    assert!(!app.autosave_tabs().unwrap());
+    assert!(!file.exists());
+    open_tab(&mut app, A);
+    assert!(app.autosave_tabs().unwrap());
+    assert!(!app.autosave_tabs().unwrap(), "the same snapshot is not written again");
+    assert!(app.autosave_window().unwrap());
+    assert!(!app.autosave_window().unwrap());
+    app.win_file.w += 10.0;
+    assert!(app.autosave_window().unwrap(), "a new size is written");
+    assert!(!app.autosave_window().unwrap());
+}
+
+#[test]
+fn the_write_runs_on_its_own_thread_one_at_a_time_and_a_synchronous_write_waits_for_it() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-thread");
+    app.autosave.inline = false;
+    let now = Instant::now();
+    open_tab(&mut app, A);
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    assert!(app.autosave.writing.is_some(), "handed to the writer thread");
+    // The exit's write waits for it, takes its text as the baseline, and is not refused.
+    app.tabs.list.clear();
+    app.save_tab_restore().unwrap();
+    assert!(app.autosave.writing.is_none());
+    assert!(saved(&file).is_empty());
+}
+
+#[test]
+fn a_second_window_writes_no_tabs_and_no_window_ini() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-second");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.load_snapshot(&file).unwrap();
+    app.restore.second_window = true;
+    open_tab(&mut app, B);
+    assert!(!app.autosave_tabs().unwrap());
+    app.tabs.list.clear();
+    assert!(!app.autosave_tabs().unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    // window.ini holds the first window's settings: a second window leaves it alone.
+    app.win_file.chat_default = !app.win_file.chat_default;
+    assert!(!app.autosave_window().unwrap());
+    assert!(!app.source.window_file().unwrap().exists());
+}
+
+#[test]
+fn a_second_window_whose_first_ended_takes_its_place_and_keeps_its_tabs() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-promote");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    open_tab(&mut app, B);
+    let now = Instant::now();
+    // The first window still holds the channel: nothing changes and nothing is written.
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    assert!(app.restore.second_window);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    // It ended without closing: within the next slow check this window claims the channel.
+    CHANNEL_FREE.with(|free| free.set(true));
+    app.autosave.due = Some(now + SETTLE);
+    app.autosave_tick(now + SETTLE);
+    assert!(app.restore.second_window, "not tried again before the slow check");
+    app.autosave.due = Some(now + SAFETY);
+    app.autosave_tick(now + SAFETY);
+    CHANNEL_FREE.with(|free| free.set(false));
+    assert!(!app.restore.second_window);
+    // Its own tab is saved, and the first window's beside it, still the active one.
+    let rows = decode(&std::fs::read_to_string(&file).unwrap());
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [B, A]);
+    assert_eq!(rows.iter().filter(|r| r.active).count(), 1);
+}
+
+#[test]
+fn a_snapshot_another_window_wrote_blocks_the_autosave_with_a_lasting_hint_until_taken_over() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-conflict");
+    open_tab(&mut app, A);
+    assert!(app.autosave_tabs().unwrap());
+    let other = r#"[{"id":"33333333-0000-0000-0000-000000000000","account":"main","folder":"C:/c","active":true}]"#;
+    std::fs::write(&file, other).unwrap();
+    open_tab(&mut app, B);
+    assert!(app.autosave_tabs().is_err());
+    assert!(app.autosave.blocked);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+    // The hint shows, and comes back once the bar is free; nothing is written meanwhile.
+    let now = Instant::now();
+    app.autosave.due = Some(now);
+    assert!(app.autosave_tick(now));
+    let title = |app: &AppState| app.info.as_ref().map(|i| format!("{i:?}"));
+    assert!(title(&app).is_some_and(|t| t.contains(BLOCKED_TITLE)));
+    app.info = None;
+    app.autosave.due = Some(now);
+    assert!(app.autosave_tick(now));
+    assert!(title(&app).is_some_and(|t| t.contains(BLOCKED_TITLE)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+    // Taken over: this window's tabs replace the other window's, and the hint goes.
+    app.autosave_take_over(now);
+    app.autosave_tick(now);
+    assert_eq!(saved(&file), [A, B]);
+    assert!(!app.autosave.blocked);
+    assert!(app.info.is_none());
+}
+
+#[test]
+fn a_failed_write_is_reported_once_backs_off_and_is_reported_again_after_a_success() {
+    let Fixture { _scratch: scratch, mut app, .. } = fixture("cs-autosave-fail");
+    // window.ini's place is a folder: every write fails.
+    let ini = app.source.window_file().unwrap();
+    std::fs::create_dir_all(&ini).unwrap();
+    let now = Instant::now();
+    app.win_file.w += 10.0;
+    app.autosave.due = Some(now);
+    assert!(app.autosave_tick(now), "reported");
+    app.info = None;
+    // Not tried again before the back-off; tried after it, and not reported a second time.
+    let retry = app.autosave.window_retry.at.unwrap();
+    assert!(retry >= now + BACKOFF);
+    app.autosave.due = Some(now + SETTLE);
+    assert!(!app.autosave_tick(now + SETTLE));
+    assert_eq!(app.autosave.window_retry.failures, 1);
+    app.autosave.due = Some(retry);
+    assert!(!app.autosave_tick(retry));
+    assert_eq!(app.autosave.window_retry.failures, 2);
+    assert!(app.autosave.window_retry.at.unwrap() >= retry + BACKOFF * 2, "the wait doubles");
+    assert!(app.info.is_none());
+    // Repaired: the next write succeeds and a later failure is reported again.
+    std::fs::remove_dir(&ini).unwrap();
+    let later = app.autosave.window_retry.at.unwrap();
+    app.autosave.due = Some(later);
+    app.autosave_tick(later);
+    assert!(ini.is_file());
+    assert_eq!(app.autosave.window_retry.failures, 0);
+    std::fs::remove_file(&ini).unwrap();
+    std::fs::create_dir_all(&ini).unwrap();
+    app.win_file.w += 10.0;
+    app.autosave.due = Some(later);
+    assert!(app.autosave_tick(later), "reported again");
+    drop(scratch);
+}
+
+#[test]
+fn an_unanswered_offer_and_the_tabs_opened_meanwhile_are_both_saved() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-offer");
+    let text = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &text).unwrap();
+    app.restore.load_snapshot(&file).unwrap();
+    app.restore.pending = decode(&text);
+    // Offered, not answered: nothing new, nothing written.
+    assert!(!app.autosave_tabs().unwrap());
+    // A new tab is saved beside the offered one, which stays offered.
+    let tab = open_tab(&mut app, B);
+    app.tabs.active = Some(tab);
+    assert!(app.autosave_tabs().unwrap());
+    let rows = decode(&std::fs::read_to_string(&file).unwrap());
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [B, A]);
+    assert_eq!(rows.iter().filter(|r| r.active).map(|r| r.id.as_str()).collect::<Vec<_>>(), [B]);
+    assert_eq!(app.restore.pending.len(), 1);
+    // The same session open and offered is saved once.
+    open_tab(&mut app, A);
+    assert!(app.autosave_tabs().unwrap());
+    assert_eq!(saved(&file), [B, A]);
+}
+
+#[test]
+fn a_restore_in_progress_keeps_what_is_still_to_come_beside_the_tabs_open_so_far() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-restore");
+    let text = super::super::encode([row(A), row(B)]);
+    std::fs::write(&file, &text).unwrap();
+    app.restore.load_snapshot(&file).unwrap();
+    app.restore.pending = decode(&text);
+    assert!(!app.autosave_tabs().unwrap());
+    // A reopened and B waiting for its question: the file still holds both.
+    open_tab(&mut app, A);
+    app.restore.pending.pop_front();
+    app.restore.waiting = app.restore.pending.pop_front();
+    app.autosave_tabs().unwrap();
+    assert_eq!(saved(&file), [A, B]);
+    // Finished without B (cancelled): the open tabs alone.
+    app.restore.waiting = None;
+    assert!(app.autosave_tabs().unwrap());
+    assert_eq!(saved(&file), [A]);
+}
+
+#[test]
+fn never_clears_the_saved_tabs_once() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-never");
+    open_tab(&mut app, A);
+    assert!(app.autosave_tabs().unwrap());
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    assert!(app.autosave_tabs().unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    assert!(!app.autosave_tabs().unwrap());
+}
+
+#[test]
+fn tabs_whose_programs_just_ended_stay_in_the_running_save() {
+    // Windows shutting down ends the programs first; a save in the moments before Switch itself
+    // is ended must still hold every tab in the strip.
+    let mut tabs = crate::tabs::Tabs::default();
+    let ended = Some(mdshared_pty::Exit { code: Some(0), signal: None });
+    let new = NewTab { label: "t".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) };
+    let tab = tabs.open(new, Term::empty((8, 4)));
+    let t = tabs.get_mut(tab).unwrap();
+    t.cwd = Some(std::env::temp_dir());
+    // Its live record was gone at the last look, so only the id it was opened with is left.
+    t.resume_id = None;
+    t.term.ended = ended;
+    let code =
+        tabs.open(NewTab { label: "oc".into(), color: [0; 3], session: None, account: None }, Term::empty((8, 4)));
+    let t = tabs.get_mut(code).unwrap();
+    t.opencode = Some(std::env::temp_dir());
+    t.term.ended = ended;
+    let saved = rows(&tabs, true);
+    assert_eq!(saved.iter().map(|r| (r.id.as_str(), r.opencode)).collect::<Vec<_>>(), [(A, false), ("", true)]);
+    // The exit's own save, after its scan, keeps neither: no verified session, no running OpenCode.
+    assert!(rows(&tabs, false).is_empty());
+}
+
+/// A tab with Chat's pane and no session yet.
+fn new_conversation(app: &mut AppState) -> u64 {
+    app.start_demo_session();
+    let tab = app.tabs.active.unwrap();
+    let t = app.tabs.get_mut(tab).unwrap();
+    (t.resume_id, t.session, t.last_verified) = (None, None, None);
+    t.account = Some("main".into());
+    t.cwd = Some(std::env::temp_dir());
+    tab
+}
+
+#[test]
+fn a_new_conversation_with_a_draft_is_saved_for_its_draft_and_reopens_as_a_new_session() {
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let tab = new_conversation(&mut app);
+    // Without a draft there is nothing to keep, in a tab or in a file.
+    assert!(rows(&app.tabs, true).is_empty());
+    assert!(decode(r#"[{"kind":"new","account":"main","folder":"C:/a","active":false}]"#).is_empty());
+    let draft = crate::view::chat::Draft { text: "a long first message".into(), files: vec![], shell: false };
+    app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(draft);
+    // No session to resume: saved while the window runs for the draft alone.
+    let saved = rows(&app.tabs, true);
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].fresh() && saved[0].id.is_empty() && saved[0].account == "main");
+    assert_eq!(saved[0].draft.as_ref().unwrap().text, "a long first message");
+    assert_eq!(rows(&app.tabs, false), saved, "the exit's save keeps it too");
+    // Through the file and back; an older build skips the row (it has no id).
+    let text = super::super::encode(saved.clone());
+    assert!(text.contains(r#""kind":"new""#) && !text.contains(r#""id""#), "{text}");
+    assert_eq!(Vec::from(decode(&text)), saved);
+    // Offered again beside itself it is one row; with another draft it is another tab.
+    assert_eq!(union(saved.clone(), saved.clone()).len(), 1);
+    let mut other = saved[0].clone();
+    other.draft.as_mut().unwrap().text.push_str(", continued");
+    let both = union(saved.clone(), [other]);
+    assert_eq!(both.len(), 2);
+    assert_eq!(decode(&super::super::encode(both)).len(), 2);
+    // A sign-in tab is never one.
+    app.tabs.get_mut(tab).unwrap().signing_in = true;
+    assert!(rows(&app.tabs, true).is_empty());
+    // Reopening starts nothing in the demo and, as everywhere, sends nothing.
+    app.restore.pending = decode(&text);
+    app.apply_scan(crate::demo::scan(&app.config));
+    let before = app.tabs.list.len();
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pending.is_empty());
+    assert_eq!(app.tabs.list.len(), before);
+}
+
+#[test]
+fn closing_keeps_an_unanswered_offer_and_a_crashed_first_windows_tabs_beside_the_open_ones() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-exit-union");
+    let text = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &text).unwrap();
+    app.restore.load_snapshot(&file).unwrap();
+    app.restore.pending = decode(&text);
+    // The offer is not answered; a new tab is opened and the window closed.
+    let tab = open_tab(&mut app, B);
+    app.tabs.active = Some(tab);
+    app.save_tab_restore().unwrap();
+    let rows = decode(&std::fs::read_to_string(&file).unwrap());
+    assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.active)).collect::<Vec<_>>(), [(B, true), (A, false)]);
+    // Dismissed, it goes: the next close saves the open tab alone.
+    app.dismiss_tab_restore();
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [B]);
+
+    // A second window that took a crashed first window's place closes: the first's tabs stay.
+    let Fixture { _scratch: _keep2, mut app, file } = fixture("cs-autosave-exit-carried");
+    std::fs::write(&file, &text).unwrap();
+    app.restore.second_window = true;
+    open_tab(&mut app, B);
+    CHANNEL_FREE.with(|free| free.set(true));
+    let now = Instant::now();
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    CHANNEL_FREE.with(|free| free.set(false));
+    assert!(!app.restore.second_window);
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [B, A]);
+    // Also when it has no tab left of its own.
+    app.tabs.list.clear();
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [A]);
+    // One of them opened in this window and closed again is closed: it leaves the file.
+    let reopened = open_tab(&mut app, A);
+    app.autosave_tabs().unwrap();
+    assert_eq!(saved(&file), [A], "once, now as this window's tab");
+    app.tabs.list.retain(|t| t.id != reopened);
+    assert!(app.autosave_tabs().unwrap());
+    assert!(saved(&file).is_empty());
+    // Dismissing forgets them too.
+    let Fixture { _scratch: _keep3, mut app, file } = fixture("cs-autosave-exit-carried-dismiss");
+    std::fs::write(&file, &text).unwrap();
+    app.restore.second_window = true;
+    CHANNEL_FREE.with(|free| free.set(true));
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    CHANNEL_FREE.with(|free| free.set(false));
+    assert_eq!(saved(&file), [A]);
+    app.dismiss_tab_restore();
+    open_tab(&mut app, B);
+    assert!(app.autosave_tabs().unwrap());
+    assert_eq!(saved(&file), [B]);
+}
+
+fn side_files(file: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("terminal-tabs-window-"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_second_windows_tabs_survive_a_crash_in_its_own_file_and_closing_it_removes_the_file() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-side");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.load_snapshot(&file).unwrap();
+    app.restore.second_window = true;
+    let now = Instant::now();
+    // No tabs: no file.
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    assert!(side_files(&file).is_empty());
+    let tab = open_tab(&mut app, B);
+    app.tabs.active = Some(tab);
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first, "the first window's file is untouched");
+    assert_eq!(side_files(&file).len(), 2, "its own file and the lock: {:?}", side_files(&file));
+    // A first window starting meanwhile leaves a running window's file alone.
+    let start = |mode: RestoreTabs| {
+        let mut next = AppState::new(Source::Demo, None, Default::default());
+        next.source = app_source(&file);
+        next.win_file.restore_tabs = mode;
+        next.autosave.inline = true;
+        next.load_tab_restore();
+        next
+    };
+    let other = start(RestoreTabs::Ask);
+    assert_eq!(other.restore.pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+    drop(other);
+
+    // Closed: the file goes, as a second window's tabs are not kept when it is closed.
+    app.autosave_closed();
+    assert!(side_files(&file).is_empty());
+
+    // Again, and this time it ends without closing (the PC froze): the file stays.
+    app.autosave.due = Some(now);
+    app.autosave_tick(now);
+    assert_eq!(side_files(&file).len(), 2);
+    drop(app);
+    // The next first window offers its tabs beside the first window's, each once.
+    let mut next = start(RestoreTabs::Ask);
+    let offered: Vec<_> = next.restore.pending.iter().map(|r| (r.id.as_str(), r.active)).collect();
+    assert_eq!(offered, [(A, true), (B, false)]);
+    // The file goes only once the saved tabs hold them.
+    assert_eq!(side_files(&file).len(), 2);
+    next.autosave.due = Some(now);
+    next.autosave_tick(now);
+    assert_eq!(saved(&file), [A, B]);
+    assert!(side_files(&file).is_empty());
+    drop(next);
+
+    // With tabs never reopened, what an ended window left is only removed.
+    let mut again = start(RestoreTabs::Ask);
+    again.restore.second_window = true;
+    again.restore.pending.clear();
+    open_tab(&mut again, B);
+    again.autosave.due = Some(now);
+    again.autosave_tick(now);
+    assert_eq!(side_files(&file).len(), 2);
+    drop(again);
+    let never = start(RestoreTabs::Never);
+    assert!(never.restore.pending.is_empty());
+    assert!(side_files(&file).is_empty());
+}
+
+#[test]
+fn saved_tabs_that_cannot_be_read_are_never_written_over_and_are_offered_once_they_can_be() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-unread");
+    // Another program holds the file (here: its place is a folder), so the start cannot read it.
+    std::fs::create_dir_all(&file).unwrap();
+    app.load_tab_restore();
+    assert!(app.autosave.unread && app.restore.save_failed);
+    let title = |app: &AppState| app.info.as_ref().map(|i| i.title().to_owned());
+    assert_eq!(title(&app).as_deref(), Some(UNREAD_TITLE));
+    app.info = None;
+    // A tab is opened: nothing is written over the file that was not read; the tab is kept in
+    // this window's own file instead, and the bar says that tabs are not being saved.
+    open_tab(&mut app, B);
+    let now = Instant::now();
+    app.autosave.due = Some(now);
+    assert!(app.autosave_tick(now));
+    assert!(file.is_dir());
+    assert_eq!(side_files(&file).len(), 2);
+    assert_eq!(title(&app).as_deref(), Some(BLOCKED_TITLE));
+    // Asked from the bar while it still cannot be read: said again, nothing changes.
+    app.autosave_reread(now, true);
+    assert!(app.autosave.unread);
+    assert_eq!(title(&app).as_deref(), Some(UNREAD_TITLE));
+    // The file can be read again: the next slow check reads it by itself, offers what it holds
+    // and saves this window's tab beside it.
+    std::fs::remove_dir(&file).unwrap();
+    let text = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &text).unwrap();
+    app.autosave.due = Some(now + SETTLE);
+    app.autosave_tick(now + SETTLE);
+    assert!(app.autosave.unread, "not before the slow check");
+    app.autosave.due = Some(now + SAFETY);
+    app.autosave_tick(now + SAFETY);
+    assert!(!app.autosave.unread && !app.restore.save_failed);
+    assert!(app.info.is_none(), "the notice goes");
+    assert_eq!(app.restore.pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+    assert_eq!(saved(&file), [B, A]);
+    // Its own file is no longer needed once the saved tabs hold its tab.
+    app.autosave.due = Some(now + SAFETY);
+    app.autosave_tick(now + SAFETY);
+    assert!(side_files(&file).is_empty());
+}
+
+#[test]
+fn a_window_that_never_could_read_the_saved_tabs_leaves_its_own_at_its_close() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-unread-close");
+    std::fs::create_dir_all(&file).unwrap();
+    app.load_tab_restore();
+    // Tabs are opened and the window is closed before any check ran: its file holds them.
+    open_tab(&mut app, A);
+    open_tab(&mut app, B);
+    app.autosave_closed();
+    drop(app);
+    assert_eq!(side_files(&file).len(), 2);
+    // The next start can read the saved tabs (none) and offers what that window left.
+    std::fs::remove_dir(&file).unwrap();
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert_eq!(next.restore.pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A, B]);
+}
+
+#[test]
+fn a_close_that_stopped_at_a_failed_save_does_not_end_the_saves_while_the_window_runs() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-after-exit-failure");
+    open_tab(&mut app, A);
+    assert!(app.autosave_tabs().unwrap());
+    // The close failed at both files and the user went on working.
+    app.restore.save_failed = true;
+    app.restore.window_save_failed = true;
+    open_tab(&mut app, B);
+    app.win_file.w += 10.0;
+    assert!(app.autosave_tabs().unwrap());
+    assert!(app.autosave_window().unwrap());
+    assert_eq!(saved(&file), [A, B]);
+    // The close itself still passes at the second try, as its message says.
+    assert!(app.restore.save_failed && app.restore.window_save_failed);
+}
+
+#[test]
+fn after_clear_a_running_tab_is_saved_as_its_last_verified_session_until_the_new_one_is() {
+    let mut tabs = crate::tabs::Tabs::default();
+    let new = NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = tabs.open(new, Term::empty((8, 4)));
+    let t = tabs.get_mut(tab).unwrap();
+    // `/clear` moved it to a session whose transcript is not written yet.
+    t.resume_id = None;
+    t.last_verified = Some(A.into());
+    assert_eq!(saved_id(t, true).map(String::as_str), Some(A));
+    assert_eq!(saved_id(t, false), None, "the exit's save keeps no unverified id");
+    // Verified: the new one.
+    t.resume_id = Some(B.into());
+    assert_eq!(saved_id(t, true).map(String::as_str), Some(B));
+}
+
+#[test]
+fn folded_folders_and_the_chat_drawer_height_follow_into_window_ini_and_back() {
+    let Fixture { _scratch: _keep, mut app, .. } = fixture("cs-autosave-folds");
+    let now = Instant::now();
+    app.autosave_start(now);
+    assert!(!app.autosave_window().unwrap(), "nothing changed yet");
+    app.collapsed.insert("c:/work/one".into());
+    app.win_file.chat_drawer = Some(220.0);
+    assert!(app.autosave_window().unwrap(), "a fold is a change");
+    assert!(!app.autosave_window().unwrap());
+    let read = crate::winfile::load(app.source.window_file().as_deref());
+    assert_eq!(read.collapsed, ["c:/work/one"]);
+    assert_eq!(read.chat_drawer, Some(220.0));
+    // The next run starts with that folder folded.
+    let next = AppState::new(Source::Demo, None, read);
+    assert!(next.collapsed.contains("c:/work/one"));
+}
+
+#[test]
+fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run() {
+    let Fixture { _scratch: _keep, app, file } = fixture("cs-offer-ignored");
+    drop(app);
+    let folder = std::env::temp_dir();
+    // What an earlier run left: a session, an OpenCode tab and a new conversation's draft.
+    let draft = crate::view::chat::Draft { text: "typed and not sent".into(), files: vec![], shell: false };
+    let fresh = Entry { id: String::new(), draft: Some(draft), ..row(A) };
+    std::fs::write(&file, super::super::encode([row(A), Entry::opencode(folder.clone(), false), fresh])).unwrap();
+    let id = |run: usize, n: usize| format!("{:08x}-0000-0000-0000-00000000000{n}", run + 1);
+    let mut offered = Vec::new();
+    for run in 0..30 {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.source = app_source(&file);
+        app.autosave.inline = true;
+        app.load_tab_restore();
+        app.scanned = true;
+        offered.push(app.restore.pending.len());
+        // The offer is left unanswered: two sessions and an OpenCode tab are opened instead,
+        let (one, two) = (id(run, 1), id(run, 2));
+        open_tab(&mut app, &one);
+        open_tab(&mut app, &two);
+        let new = NewTab { label: "oc".into(), color: [0; 3], session: None, account: None };
+        let code = app.tabs.open(new, Term::empty((8, 4)));
+        app.tabs.get_mut(code).unwrap().opencode = Some(folder.clone());
+        // saved while the window runs and again, the same, when it closes.
+        assert!(app.autosave_tabs().unwrap());
+        let running = std::fs::read_to_string(&file).unwrap();
+        app.save_tab_restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), running, "run {run}");
+    }
+    // The first runs still offer what the earlier run left; after three ignored offers a row is
+    // gone, so from then on the offer is the tabs of the last three runs and no more.
+    assert_eq!(offered[..4], [3, 5, 7, 7]);
+    assert!(offered[4..].iter().all(|&n| n == 7), "{offered:?}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let rows = decode(&text);
+    assert_eq!(rows.len(), 9, "{text}");
+    assert_eq!(rows.iter().filter(|r| r.opencode).count(), 1, "one OpenCode tab for the folder");
+    assert!(!rows.iter().any(|r| r.fresh() || r.id == A), "what was ignored three times has left");
+    let counts: Vec<u8> = rows.iter().map(|r| r.offered).collect();
+    assert_eq!(counts, [0, 0, 0, 1, 1, 2, 2, 3, 3], "the open tabs first, then the older the later");
+}
+
+#[test]
+fn the_offer_leaves_out_rows_ignored_before_for_its_limit_and_rows_whose_session_is_gone() {
+    use super::super::offer::{OFFER_CAP, OFFERS_MAX, bound};
+    let numbered = |n: usize, offered: u8| Entry { offered, ..row(&format!("{n:08x}-0000-0000-0000-000000000000")) };
+    // Tabs that were open when a window last ended are all offered, however many.
+    let open: Vec<Entry> = (0..OFFER_CAP + 10).map(|n| numbered(n, 0)).collect();
+    assert_eq!(bound(open.clone()), open);
+    // Rows ignored before make room, the oldest (the last) first; one ignored often enough is
+    // not offered at all.
+    let mut rows: Vec<Entry> = (0..5).map(|n| numbered(n, 0)).collect();
+    rows.extend((5..40).map(|n| numbered(n, 1)));
+    rows.push(numbered(40, OFFERS_MAX));
+    rows.push(numbered(41, 0));
+    let kept = bound(rows.clone());
+    assert_eq!(kept.len(), OFFER_CAP);
+    assert_eq!(kept[..OFFER_CAP - 1], rows[..OFFER_CAP - 1], "the newest stay, in their order");
+    assert_eq!(kept.last(), Some(&numbered(41, 0)), "a tab that was open is never left out");
+    // The count goes through the file; an open tab is written without one.
+    let text = super::super::encode([numbered(1, 2), numbered(2, 0)]);
+    assert!(text.contains(r#""offered":2"#) && text.matches("offered").count() == 1, "{text}");
+    assert_eq!(decode(&text).iter().map(|r| r.offered).collect::<Vec<_>>(), [2, 0]);
+    // An OpenCode tab of a folder that is open again is the same tab.
+    let folder = std::env::temp_dir();
+    let code = Entry::opencode(folder.clone(), false);
+    assert_eq!(union(vec![code.clone()], [code.clone(), row(A), row(A)]).len(), 2);
+    assert_eq!(union(vec![code.clone(), code.clone()], []).len(), 2, "two open tabs stay two");
+
+    // A session deleted since leaves the offer after a scan. A scan that found nothing proves
+    // nothing, and a row with a draft stays for its text.
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let draft = crate::view::chat::Draft { text: "kept".into(), files: vec![], shell: false };
+    let with_draft = Entry { draft: Some(draft), ..row(B) };
+    app.restore.pending = [row(A), with_draft.clone()].into();
+    app.apply_scan(Default::default());
+    assert_eq!(app.restore.pending.len(), 2);
+    app.apply_scan(crate::demo::scan(&app.config));
+    assert_eq!(app.restore.pending, std::slice::from_ref(&with_draft));
+    let known = Entry { id: app.sessions[0].id.clone(), ..row(A) };
+    app.restore.pending = [known.clone(), row(A), code.clone(), with_draft.clone()].into();
+    app.prune_tab_offer();
+    assert_eq!(app.restore.pending, [known, code, with_draft]);
+}
+
+#[test]
+fn a_second_window_closed_moments_after_the_first_ended_keeps_the_first_windows_tabs() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-exit-inherit");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    // Its start could not read the saved tabs either.
+    app.autosave.unread = true;
+    app.restore.save_failed = true;
+    let tab = open_tab(&mut app, B);
+    app.tabs.active = Some(tab);
+    // The first window ended without closing, and this one is closed before a slow check took
+    // its place: the exit claims the channel and comes through here, then saves.
+    app.inherit_tab_restore();
+    assert!(!app.restore.second_window);
+    assert!(!app.autosave.unread && !app.restore.save_failed, "read now: it saves like a first window");
+    app.save_tab_restore().unwrap();
+    let rows = decode(&std::fs::read_to_string(&file).unwrap());
+    assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.active)).collect::<Vec<_>>(), [(B, true), (A, false)]);
+    // The saves while it runs on (the close was cancelled) keep them too.
+    let third = "33333333-0000-0000-0000-000000000000";
+    open_tab(&mut app, third);
+    assert!(app.autosave_tabs().unwrap());
+    assert_eq!(saved(&file), [B, third, A]);
+
+    // With no tab of its own it leaves the file as the first window wrote it.
+    let Fixture { _scratch: _keep2, mut app, file } = fixture("cs-autosave-exit-inherit-empty");
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    app.inherit_tab_restore();
+    app.save_tab_restore().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+
+    // A file it cannot read: it stays a second window and writes nothing.
+    let Fixture { _scratch: _keep3, mut app, file } = fixture("cs-autosave-exit-inherit-unread");
+    std::fs::create_dir_all(&file).unwrap();
+    app.restore.second_window = true;
+    open_tab(&mut app, B);
+    app.inherit_tab_restore();
+    assert!(app.restore.second_window);
+    app.save_tab_restore().unwrap();
+    assert!(file.is_dir());
+}

@@ -1595,6 +1595,7 @@ fn handover_job(f: &mut Live, stage: crate::handover_in_place::Stage) -> u64 {
         goal: None,
         token,
         seen: Default::default(),
+        linked: None,
     });
     token
 }

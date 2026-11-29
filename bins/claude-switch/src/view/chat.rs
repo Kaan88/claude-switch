@@ -412,6 +412,55 @@ impl Chat {
     }
 }
 
+/// What the message box holds that the user has not sent, as the saved tabs keep it: the text,
+/// the attached files (pictures from the clipboard live in memory only and are not kept) and
+/// whether the box is in shell mode. A queued send is kept as this draft text, never as a send.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+    pub shell: bool,
+}
+
+impl Chat {
+    /// The drawer's height as the user last dragged it in this tab.
+    pub fn drawer_height(&self) -> Option<f32> {
+        self.drawer_height
+    }
+
+    /// The box's draft, when it holds one.
+    pub fn draft(&self) -> Option<Draft> {
+        let files: Vec<PathBuf> = self
+            .chips
+            .iter()
+            .filter_map(|chip| match chip {
+                Chip::Path(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let text = &self.editor.text;
+        (!text.trim().is_empty() || !files.is_empty() || self.shell_mode).then(|| Draft {
+            text: text.clone(),
+            files,
+            shell: self.shell_mode,
+        })
+    }
+
+    /// Puts a saved draft back into an empty box. It is only shown there: nothing is queued or
+    /// sent, and the user sends it, or not, as any draft.
+    pub fn restore_draft(&mut self, draft: Draft) {
+        if self.has_draft() || self.locked() {
+            return;
+        }
+        self.editor.set(draft.text);
+        let end = self.editor.text.len();
+        self.editor.move_to(end, false);
+        self.chips = draft.files.into_iter().map(Chip::Path).collect();
+        self.chip_page = 0;
+        self.shell_mode = draft.shell;
+    }
+}
+
 impl Chat {
     pub fn demo() -> Self {
         Self { enabled: true, demo: true, ..Self::default() }

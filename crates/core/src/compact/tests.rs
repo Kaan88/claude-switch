@@ -674,3 +674,96 @@ fn a_session_goal_gets_its_own_section_and_its_reminders_are_not_the_users_promp
     assert!(text[at..].contains("GOAL STATUS: MET") && text[at..].contains("GOAL STATUS: BLOCKED"));
     assert_eq!(text.matches("Goal kept by Claude Switch").count(), 1);
 }
+
+#[test]
+fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
+    let t = TempDir::new("compact-unopened");
+    let roots: Roots = t.roots();
+    assert!(unopened(&roots).unwrap().is_empty(), "no folder yet");
+    let first = save_unopened(&roots, "session-a", "first").unwrap();
+    let second = save_unopened(&roots, "session-b", "second").unwrap();
+    // Listed as kept handovers of their sessions, and found again as not yet opened.
+    assert_eq!(list(&roots, "session-a").unwrap(), std::slice::from_ref(&first));
+    assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone()), ("session-b".into(), second.clone())]);
+    // Opened: kept, no longer offered.
+    mark_opened(&roots, &first);
+    assert!(first.is_file());
+    assert_eq!(unopened(&roots).unwrap(), [("session-b".into(), second.clone())]);
+    // An opened one is never deleted as a discarded one.
+    discard_unopened(&roots, &first).unwrap();
+    assert!(first.is_file());
+    // Discarded: deleted, with its mark.
+    discard_unopened(&roots, &second).unwrap();
+    assert!(!second.exists());
+    assert!(unopened(&roots).unwrap().is_empty());
+    assert!(list(&roots, "session-b").unwrap().is_empty());
+    // A file outside the handover folder is never touched.
+    let outside = t.0.join("session-c-00000000000000000001.md");
+    fs::write(&outside, "x").unwrap();
+    fs::write(outside.with_extension("unopened"), "").unwrap();
+    discard_unopened(&roots, &outside).unwrap();
+    assert!(outside.is_file());
+    // An in-place handover that took a kept one marks it again until it has delivered it; a
+    // file outside the handover folder gets no mark.
+    mark_unopened(&roots, &first);
+    assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone())]);
+    mark_opened(&roots, &first);
+    assert!(unopened(&roots).unwrap().is_empty() && first.is_file());
+    fs::remove_file(outside.with_extension("unopened")).unwrap();
+    mark_unopened(&roots, &outside);
+    assert!(!outside.with_extension("unopened").exists());
+    // A mark whose file is gone is dropped.
+    let third = save_unopened(&roots, "session-d", "third").unwrap();
+    fs::remove_file(&third).unwrap();
+    assert!(unopened(&roots).unwrap().is_empty());
+    assert!(!third.with_extension("unopened").exists());
+}
+
+#[test]
+fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
+    let t = TempDir::new("compact-unopened-owner");
+    let roots: Roots = t.roots();
+    // This window wrote one and is delivering another in place: both are marked, and both are
+    // its own for as long as it runs.
+    let mine = save_unopened(&roots, "session-a", "mine").unwrap();
+    let in_place = save(&roots, "session-b", "in place").unwrap();
+    mark_unopened(&roots, &in_place);
+    let dir = mine.parent().unwrap().to_path_buf();
+    let lock = fs::read_to_string(mine.with_extension("unopened")).unwrap();
+    assert!(storage::owner_name(&lock) && dir.join(&lock).is_file(), "{lock}");
+    assert_eq!(fs::read_to_string(in_place.with_extension("unopened")).unwrap(), lock, "one lock for the window");
+    // One an older build marked (no name), one of a window that ended (its lock is free), one of
+    // a window whose lock is gone, and one of another window that still runs.
+    let mark = |id: &str, owner: &str| {
+        let file = save(&roots, id, id).unwrap();
+        fs::write(file.with_extension("unopened"), owner).unwrap();
+        file
+    };
+    let old = mark("session-c", "");
+    let ended = mark("session-d", "window-7-1.lock");
+    fs::write(dir.join("window-7-1.lock"), "").unwrap();
+    let gone = mark("session-e", "window-8-2.lock");
+    let other = mark("session-f", "window-9-3.lock");
+    let running = crate::util::hold_lock(&dir.join("window-9-3.lock")).unwrap();
+    // A name that is not a lock's is no owner, wherever it points.
+    let odd = mark("session-g", "..\\config.json");
+    let ids = |found: Vec<(String, std::path::PathBuf)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(unopened(&roots).unwrap().len(), 7, "all are marked");
+    assert_eq!(ids(unopened_left(&roots).unwrap()), ["session-c", "session-d", "session-e", "session-g"]);
+    assert!(!dir.join("window-7-1.lock").exists(), "an ended window's lock is removed");
+    assert!(dir.join(&lock).is_file() && dir.join("window-9-3.lock").is_file(), "a running one's is not");
+    // The other window ends without closing (its lock is freed): its handover is offered.
+    drop(running);
+    assert!(ids(unopened_left(&roots).unwrap()).contains(&"session-f".to_owned()));
+    // This window closes: what it left unopened is offered at the next start.
+    release_owner(&roots);
+    assert!(!dir.join(&lock).exists());
+    assert_eq!(unopened_left(&roots).unwrap().len(), 7);
+    // A later mark takes a new lock.
+    mark_unopened(&roots, &mine);
+    assert!(!ids(unopened_left(&roots).unwrap()).contains(&"session-a".to_owned()));
+    release_owner(&roots);
+    for file in [mine, in_place, old, ended, gone, other, odd] {
+        assert!(file.is_file());
+    }
+}

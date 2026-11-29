@@ -339,6 +339,7 @@ fn a_handover_in_place_freezes_the_goal_and_sets_it_again_on_the_new_session() {
         goal: None,
         token: crate::handover_in_place::token(),
         seen: Default::default(),
+        linked: None,
     });
     // The turn has ended and the prompt is idle, but the handover has the tab: no reminder, and
     // the tab moving to the new session is not "another session underneath".

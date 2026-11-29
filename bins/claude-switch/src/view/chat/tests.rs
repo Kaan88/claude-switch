@@ -1139,3 +1139,41 @@ fn the_chat_layout_takes_the_keyboard_to_claudes_pane_and_back() {
     assert!(app.set_shown_tab_chat(false));
     assert_eq!(app.tabs.get(tab).unwrap().focused_pane(), 1, "the shell pane has it again");
 }
+
+#[test]
+fn a_queued_send_is_saved_as_its_draft_text_and_a_restored_draft_is_never_sent() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let now = Instant::now();
+    let tab = app.tabs.shown_mut().unwrap();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    assert_eq!(chat.draft(), None, "an empty box has no draft");
+    chat.editor.insert("Keep this");
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\notes.md")));
+    chat.chips.push(Chip::Clipboard(clipboard::Picture::sample(7)));
+    AppState::chat_send(tab, now, false);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.queue.is_some(), "held behind the uncertain prompt");
+    // Saved as a draft: the text and the file, not the queue, not the picture in memory.
+    let draft = chat.draft().unwrap();
+    assert_eq!(draft, Draft { text: "Keep this".into(), files: vec![PathBuf::from(r"C:\notes.md")], shell: false });
+
+    // Reopened in another window: shown in the box, nothing queued, nothing written.
+    let mut other = demo();
+    let tab = other.tabs.shown_mut().unwrap();
+    tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone());
+    for _ in 0..3 {
+        AppState::advance_submission(tab, now, true);
+    }
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.editor.text, "Keep this");
+    assert!(chat.queue.is_none() && chat.writes.is_empty() && !chat.locked());
+    assert_eq!(chat.draft(), Some(draft));
+
+    // A box that already holds something keeps it.
+    let tab = other.tabs.shown_mut().unwrap();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.restore_draft(Draft { text: "Other".into(), files: vec![], shell: true });
+    assert_eq!(chat.editor.text, "Keep this");
+    assert!(!chat.shell_mode);
+}

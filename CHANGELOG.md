@@ -184,6 +184,62 @@
   read again until it has made no progress for 20 seconds, rather than counted as unreadable. A report naming no call
   no longer closes a revived agent, and an agent launch without structured data is tracked only
   by Claude Code's exact launch text.
+- Switch keeps the saved terminal tabs and the window's place and size up to date while it runs,
+  not only when it closes. After a frozen PC or a crash it reopens the tabs you had open, not
+  those of the run before. A save happens shortly after something changes (a tab opened, closed,
+  moved or split, a new session after `/clear`, a handover or a fork, Chat turned on or off, the
+  window moved) and writes only when something did change. The writing happens beside the
+  window, so a slow disk does not make it stutter. A second window still never replaces the
+  first window's tabs and does not write `window.ini` while it runs. Tabs offered for reopening,
+  or still being reopened, stay saved beside the tabs you open meanwhile. After `/clear`
+  or `/fork` a tab stays saved as its last conversation until the new one exists. A second
+  window whose first window crashed takes its place within about 10 seconds and saves from then
+  on. When another window replaced the saved tabs, an info bar says this window no longer saves
+  its own, with a button to save them anyway. A failed save is tried again less and less often
+  and reported again after it once worked.
+- More of that crash safety, found in review:
+  - When Windows shuts down or restarts, it ends the programs in the tabs before Switch. Tabs
+    whose program has just ended now stay saved while Switch runs (OpenCode tabs and tabs just
+    after `/clear` used to drop out in those moments).
+  - A second window's tabs are no longer lost when the PC freezes or Switch crashes: each such
+    window keeps them in a file of its own, and the next start offers them together with the first
+    window's. Closing a second window normally still does not keep its tabs.
+  - An offer to reopen tabs that you did not answer is kept when you close Switch with other tabs
+    open, and so are the tabs of a first window that crashed while a second one took its place.
+    They stay until you reopen or dismiss them.
+  - A new conversation whose first message you were still writing is saved for that draft and
+    comes back as a new session in the same folder with the draft in the box. Nothing is sent.
+  - If the saved tabs cannot be read at the start (another program holds the file), Switch tries
+    again by itself, never writes over them, and shows a lasting bar with **Try again** until it
+    can. A close that failed to save no longer stops the saving for the rest of the run.
+  - A handover that continues in the same tab stays marked as not opened until its first message
+    is taken, so a crash in between offers it again at the next start.
+  - The window's size is saved after a resize alone, and a save of the tabs is flushed to disk so
+    that a power cut right after it does not bring the older file back.
+  - The offer to reopen tabs no longer grows when you keep ignoring it. A tab is offered once
+    however often it was saved, a session that no longer exists leaves the offer, and a tab you
+    were offered in three runs and each time passed over for other tabs is not offered again. The
+    tabs that were open when Switch last ended are always all offered.
+  - A second window closed within seconds of the first window's crash keeps that window's tabs
+    beside its own instead of replacing them.
+  - A handover that another Switch window still has, waiting or being delivered, is not offered a
+    second time by a window started meanwhile.
+- A written handover is saved as soon as it arrives, not only when you open it, and shows under
+  the session's **Handovers…** at once. Dismissing it (✕) deletes that copy. If Switch crashes or
+  closes before you open it, it waits in the Sessions column at the next start with **Review**
+  and ✕; nothing is opened or sent by itself.
+- Chat's message box keeps what you typed, and the files attached to it, with the saved tabs.
+  A reopened tab gets its draft back in the box; it is never sent by itself, and a message that
+  was waiting to be sent comes back as a draft. Attached files that are gone are left out. A very
+  long draft is shortened, or left out, so it can never cost the saved tabs.
+- A handover that continues in the same tab links the new session to the old one, and queues its
+  `/rename`, as soon as the tab follows Claude Code to the new session, so a crash before the
+  first message is confirmed keeps the chain. A pending `/rename` is saved with the tab and sent
+  again after reopening. A handover that stops leaves the links as they were.
+- Folded folders in the Sessions list and the Chat drawer's height are remembered between runs.
+- Temporary files left by a crash during a save are removed at the next start (only Switch's own,
+  in its own folder, and only those older than ten minutes). A branch made on a drive without hard
+  links can no longer leave a half-written transcript behind.
 
 ## 0.1.8 (2026-11-29)
 

@@ -342,6 +342,12 @@ fn in_place(r: &mut Real, delete: bool, done: bool) {
 
 /// As `in_place`, into the session `new`.
 fn in_place_to(r: &mut Real, new: &str, delete: bool, done: bool) {
+    in_place_steps(r, new, delete, false, done);
+}
+
+/// As `in_place_to`, with the early link (the tab followed the new session before the first
+/// message) made first when `early`.
+fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool) {
     use crate::handover_in_place::{InPlace, Seen, Stage};
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(new.into()), account: None };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
@@ -362,7 +368,11 @@ fn in_place_to(r: &mut Real, new: &str, delete: bool, done: bool) {
         goal: None,
         token: crate::handover_in_place::token(),
         seen: Seen::default(),
+        linked: None,
     });
+    if early {
+        r.st.in_place_link(tab, new);
+    }
     if done { r.st.in_place_done(tab, new) } else { r.st.in_place_failed(tab, "stopped") }
 }
 
@@ -439,6 +449,21 @@ fn a_stopped_handover_changes_no_pin_and_deletes_nothing() {
     r.kept();
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.pinned(ID) && !disk.pinned(NEW) && disk.handed_over_to(ID).is_none());
+}
+
+#[test]
+fn an_early_link_moves_no_pin_and_a_handover_stopped_after_it_leaves_the_pin_where_it_was() {
+    let mut r = pinned_old("pin-early-stopped", true);
+    in_place_steps(&mut r, NEW, true, true, false);
+    r.kept();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(ID) && !disk.pinned(NEW), "the pin never moved");
+    assert!(disk.handed_over_to(ID).is_none() && disk.parent(NEW).is_none(), "the early links were taken back");
+    // Finished after an early link, the pin moves with the first message.
+    let mut r = pinned_old("pin-early-done", true);
+    in_place_steps(&mut r, NEW, false, true, true);
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW));
 }
 
 fn new_tab_request(r: &Real, program_ok: bool) -> crate::compact_open::NewHandover {

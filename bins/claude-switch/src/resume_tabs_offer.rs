@@ -1,0 +1,90 @@
+//! Keeping the offer to reopen tabs small. An offer that is not answered stays saved beside the
+//! tabs opened meanwhile, so that neither is lost; left at that, every run would add its tabs to
+//! the offer and one Reopen would some day start dozens of programs. Four things bound it:
+//!
+//! - a row is one tab: the same session, an OpenCode tab in the same folder, or a new
+//!   conversation with the same draft in the same folder is not kept twice ([`key`]);
+//! - a row whose session no longer exists leaves the offer ([`AppState::prune_tab_offer`]);
+//! - a row that was offered in [`OFFERS_MAX`] runs and each time left unanswered while other tabs
+//!   were opened is no longer offered ([`bound`]). A run in which nothing was opened does not
+//!   count: nothing grows then, and a start that crashed at once must not use the tabs up;
+//! - at most [`OFFER_CAP`] rows are offered. Only rows ignored before are left out for it, the
+//!   oldest first: every tab that was open when a window last ended is always offered.
+
+use claude_switch_core::sessions::folder_key;
+
+use super::{Entry, RestoreTabs};
+use crate::state::AppState;
+
+/// A row offered and ignored in this many runs is not offered again.
+pub(super) const OFFERS_MAX: u8 = 3;
+/// The most rows offered at once, counting those ignored before.
+pub(super) const OFFER_CAP: usize = 20;
+
+/// What makes two rows the same tab.
+pub(super) fn key(row: &Entry) -> String {
+    if row.opencode {
+        format!("opencode\n{}", folder_key(&row.cwd))
+    } else if row.id.is_empty() {
+        let draft = row.draft.as_ref();
+        let (text, files) = (draft.map_or("", |d| d.text.as_str()), draft.map(|d| &d.files));
+        format!("new\n{}\n{}\n{files:?}\n{text}", folder_key(&row.cwd), row.account)
+    } else {
+        row.id.to_ascii_lowercase()
+    }
+}
+
+/// The rows of a saved file that are offered: in their order (the tabs of the last run first),
+/// without those ignored often enough, and at most [`OFFER_CAP`] where rows ignored before can be
+/// left out for it.
+pub(super) fn bound(rows: Vec<Entry>) -> Vec<Entry> {
+    let mut rows: Vec<Entry> = rows.into_iter().filter(|row| row.offered < OFFERS_MAX).collect();
+    let mut at = rows.len();
+    while rows.len() > OFFER_CAP && at > 0 {
+        at -= 1;
+        if rows[at].offered > 0 {
+            rows.remove(at);
+        }
+    }
+    rows
+}
+
+impl AppState {
+    /// The offer is on screen and waits for an answer.
+    fn offer_waits(&self) -> bool {
+        self.scanned
+            && !self.restore.started
+            && !self.restore.pending.is_empty()
+            && self.win_file.restore_tabs == RestoreTabs::Ask
+    }
+
+    /// The rows to write: the open tabs (`own`), then what is kept beside them (the offer not
+    /// yet answered, a tab waiting for its question, a crashed first window's tabs). An offer
+    /// that waits while this window has tabs of its own is being ignored in this run: its rows
+    /// are written as ignored once more than they were read.
+    pub(super) fn rows_to_save(&self, own: Vec<Entry>) -> Vec<Entry> {
+        let ignored = u8::from(self.offer_waits() && !own.is_empty());
+        let offer = self
+            .restore
+            .pending
+            .iter()
+            .map(|row| Entry { offered: row.offered.saturating_add(ignored), ..row.clone() });
+        let rest = self.restore.waiting.iter().chain(self.autosave.carried()).cloned();
+        super::autosave::union(own, offer.chain(rest))
+    }
+
+    /// After a scan: rows of the offer whose session no longer exists leave it, as Reopen would
+    /// only report them. A scan that found no session at all proves nothing (it may have
+    /// failed), and a row with a draft stays for its text.
+    pub fn prune_tab_offer(&mut self) {
+        if !self.scanned || self.sessions.is_empty() || self.restore.started || self.restore.pending.is_empty() {
+            return;
+        }
+        let before = self.restore.pending.len();
+        let by_id = &self.by_id;
+        self.restore.pending.retain(|row| row.id.is_empty() || row.draft.is_some() || by_id.contains_key(&row.id));
+        if self.restore.pending.len() != before {
+            self.autosave_soon(std::time::Instant::now());
+        }
+    }
+}

@@ -268,7 +268,7 @@ fn closing_the_window_says_what_happens_to_handovers_and_cancels_running_ones() 
     st.open_finished_handover(Instant::now());
     let note = st.handover_close_note().unwrap();
     assert!(note.contains("still being written") && note.contains("canceled"), "{note}");
-    assert!(note.contains("not been opened") && note.contains("lost"), "the open review counts: {note}");
+    assert!(note.contains("not been opened") && note.contains("kept"), "the open review counts: {note}");
     assert!(!st.ask_quit(), "asks first");
     let Some(Dialog::Confirm { text, .. }) = &st.dialog else { panic!("a confirmation") };
     assert!(text.contains("being written"), "{text}");

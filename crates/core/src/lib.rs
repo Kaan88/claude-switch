@@ -42,7 +42,10 @@ pub mod transcript;
 pub mod usage;
 mod util;
 pub use util::write_atomic as write_app_file;
-pub use util::{APP_FILE_LIMIT, read_bounded, replace_if_unchanged};
+pub use util::{
+    APP_FILE_LIMIT, STALE_TEMP, hold_lock, lock_held, read_bounded, remove_free_lock, replace_if_unchanged,
+    sweep_app_temp,
+};
 
 /// Where the files of this computer are, so that tests can point everything at a temporary folder.
 #[derive(Clone, Debug, PartialEq, Eq)]

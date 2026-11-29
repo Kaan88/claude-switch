@@ -56,6 +56,57 @@ pub(crate) fn lock_beside_until(
     }
 }
 
+/// Makes the lock file at `path` when it is missing and takes its lock, which lasts for as long
+/// as the returned file is kept (the system frees it when the process ends, however it ends).
+/// `None` when another holder has it, or the file cannot be made.
+///
+/// Whoever finds a lock file free may remove it ([`remove_free_lock`]). Between opening the file
+/// here and locking it, such a remover could take the name away, and the lock would then be on a
+/// file nobody else can find by its name. So the name is looked up again once the lock is held,
+/// and when it is gone the whole step is done again.
+pub fn hold_lock(path: &Path) -> Option<std::fs::File> {
+    hold_lock_with(path, || {})
+}
+
+fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<std::fs::File> {
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
+    for _ in 0..5 {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+        else {
+            // A name being removed cannot be opened for a moment.
+            pause();
+            continue;
+        };
+        between();
+        match file.try_lock() {
+            Ok(()) if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) => return Some(file),
+            // Locked, but the name went meanwhile: again, with a new file.
+            Ok(()) => {}
+            // Held: by its owner, or for a moment by a window that looks whether it is free.
+            Err(std::fs::TryLockError::WouldBlock) => pause(),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// True when the lock file at `path` exists and its lock is held (by a process that still runs).
+pub fn lock_held(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Removes the lock file at `path` when nobody holds its lock: the lock is taken first and kept
+/// until the name is gone, so a holder that opened the file a moment before either finds it
+/// held, or finds its name gone ([`hold_lock`]). True when it was removed.
+pub fn remove_free_lock(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
+    file.try_lock().is_ok() && std::fs::remove_file(path).is_ok()
+}
+
 pub fn read_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = std::fs::File::open(path)?;
@@ -111,6 +162,46 @@ pub(crate) fn temp_beside(path: &Path) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     PathBuf::from(tmp)
+}
+
+/// How old a temporary file of [`temp_beside`] must be before [`sweep_app_temp`] takes it for one
+/// a write left behind (the app ended between creating and renaming it). A write in flight in
+/// another window lasts milliseconds to seconds; this leaves it a wide margin.
+pub const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A name [`temp_beside`] makes: `<name>.<process id>.<counter>.tmp`.
+fn temp_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(rest) = name.strip_suffix(".tmp") else { return false };
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(counter), Some(pid), Some(base)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    digits(counter) && digits(pid) && !base.is_empty()
+}
+
+/// Removes temporary files that [`write_atomic`] and its kin left behind, in this app's own folder
+/// (`config.json`'s) and the folders directly in it: only names of [`temp_beside`]'s form, only
+/// regular files, and only those not changed for `age`, so another window's write under way is
+/// never touched. Returns how many were removed.
+pub fn sweep_app_temp(roots: &crate::Roots, age: std::time::Duration) -> usize {
+    let Some(dir) = roots.config_file().parent().map(Path::to_owned) else { return 0 };
+    let plain_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !reparse(&m));
+    if !plain_dir(&dir) {
+        return 0;
+    }
+    let subdirs = std::fs::read_dir(&dir).into_iter().flatten().filter_map(Result::ok).map(|e| e.path());
+    let dirs: Vec<PathBuf> = std::iter::once(dir.clone()).chain(subdirs.filter(|p| plain_dir(p))).collect();
+    let mut removed = 0;
+    for dir in dirs {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().filter_map(Result::ok) {
+            let ours = entry.file_name().to_str().is_some_and(temp_name);
+            let stale = entry.metadata().ok().filter(|m| m.is_file() && !reparse(m)).and_then(|m| m.modified().ok());
+            let stale = stale.and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= age);
+            if ours && stale && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
@@ -188,7 +279,19 @@ pub fn replace_if_unchanged(path: &Path, baseline: Option<&[u8]>, bytes: &[u8]) 
     if current.as_deref() != baseline {
         return Err(Refusal::Invalid("Saved tabs changed in another window; the newer snapshot was kept.".into()));
     }
-    write_atomic(path, bytes)
+    write_atomic(path, bytes)?;
+    settle(path);
+    Ok(())
+}
+
+/// After a rename put a new file in place: flushes that file, which makes the file system write
+/// its log, so the rename itself is on disk when this returns rather than some seconds later (a
+/// power cut in between would bring the file before back). Best effort: a failure changes
+/// nothing, the file is already in place.
+pub(crate) fn settle(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.sync_all();
+    }
 }
 
 pub const APP_FILE_LIMIT: usize = 8 * 1024 * 1024;
@@ -227,7 +330,7 @@ pub(crate) fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), Refusal>
 }
 
 #[cfg(windows)]
-fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
@@ -242,7 +345,7 @@ fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> 
 }
 
 #[cfg(not(windows))]
-fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn publish_without_replacing(staged: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::hard_link(staged, path)
 }
 
@@ -284,6 +387,30 @@ pub(crate) fn squeeze(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_lock_whose_name_was_removed_before_it_was_taken_is_taken_again_under_its_name() {
+        let t = super::testing::TempDir::new("lock-race");
+        let path = t.0.join("window-1-2.lock");
+        // Another window finds the new lock file free and removes it, between this one opening
+        // it and locking it.
+        let mut raced = 0;
+        let lock = super::hold_lock_with(&path, || {
+            if raced == 0 {
+                assert!(super::remove_free_lock(&path));
+            }
+            raced += 1;
+        });
+        assert!(lock.is_some() && raced == 2, "done again with a new file");
+        assert!(path.is_file(), "the lock held is the one found by its name");
+        assert!(super::lock_held(&path));
+        assert!(!super::remove_free_lock(&path) && path.is_file(), "a held lock is never removed");
+        assert!(super::hold_lock(&path).is_none(), "nor taken by another");
+        drop(lock);
+        assert!(!super::lock_held(&path));
+        assert!(super::remove_free_lock(&path) && !path.exists());
+        assert!(!super::lock_held(&path) && !super::remove_free_lock(&path), "no file: neither");
+    }
+
+    #[test]
     fn compare_and_replace_preserves_another_windows_snapshot() {
         let t = super::testing::TempDir::new("snapshot-revision");
         let p = t.0.join("terminal-tabs.json");
@@ -291,6 +418,10 @@ mod tests {
         assert!(super::replace_if_unchanged(&p, None, b"[]").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"[1]");
         super::replace_if_unchanged(&p, Some(b"[1]"), b"[]").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"[]");
+        // The flush after the rename is best effort: a missing file or a folder is no error.
+        super::settle(&t.0.join("absent.json"));
+        super::settle(&t.0);
         assert_eq!(std::fs::read(&p).unwrap(), b"[]");
     }
 
@@ -394,6 +525,39 @@ mod tests {
         put(&tmp, "keep");
         assert!(write_through_temp(&t.0.join("data"), &tmp, b"new").is_err());
         assert_eq!(std::fs::read(&tmp).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn the_sweep_removes_only_stale_temporary_files_of_this_apps_own_naming() {
+        let t = TempDir::new("temp-sweep");
+        let roots = t.roots();
+        let app = roots.config_file().parent().unwrap().to_owned();
+        let old = std::time::SystemTime::now() - STALE_TEMP - std::time::Duration::from_secs(60);
+        let make = |path: &Path, stale: bool| {
+            put(path, "x");
+            if stale {
+                std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+            }
+        };
+        let stale = app.join("terminal-tabs.json.4242.7.tmp");
+        let nested = app.join("handover").join("abc-00000000000000000001.md.4242.8.tmp");
+        // Another window's write under way: just made, so spared.
+        let fresh = temp_beside(&app.join("window.ini"));
+        let others = [app.join("notes.tmp"), app.join("a.x.7.tmp"), app.join("config.json")];
+        make(&stale, true);
+        make(&nested, true);
+        make(&fresh, false);
+        for other in &others {
+            make(other, true);
+        }
+        // Outside the app's folder: never looked at.
+        let outside = t.0.join("home").join("terminal-tabs.json.4242.9.tmp");
+        make(&outside, true);
+        assert_eq!(sweep_app_temp(&roots, STALE_TEMP), 2);
+        assert!(!stale.exists() && !nested.exists());
+        assert!(fresh.exists(), "a fresh temporary file may be another window's write");
+        assert!(others.iter().all(|p| p.exists()) && outside.exists());
+        assert_eq!(sweep_app_temp(&TempDir::new("temp-sweep-none").roots(), STALE_TEMP), 0, "no folder yet");
     }
 }
 

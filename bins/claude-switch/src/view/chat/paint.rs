@@ -27,6 +27,8 @@ pub fn strip_button(
 impl AppState {
     pub fn layout_chat(&mut self, area: Rect) -> Rect {
         let reading = crate::view::Reading::from_key(&self.win_file.chat_reading);
+        // A tab whose drawer was never dragged takes the height last dragged (window.ini).
+        let saved_drawer = self.win_file.chat_drawer;
         // The display scale, as the terminal's cells were last measured for it.
         let scale = self.metrics.map_or(1.0, |m| m.scale());
         // The goal Switch keeps for the session has its chip in the row the running shells' has.
@@ -65,7 +67,7 @@ impl AppState {
             area,
             panel,
             drawer,
-            chat.drawer_height,
+            chat.drawer_height.or(saved_drawer),
             chips,
             notice,
             running,
