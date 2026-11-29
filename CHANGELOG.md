@@ -17,8 +17,15 @@
   prefixes. Alt+Left and Alt+Right switch chips from the search box.
 - **In conversations** (Ctrl+Shift+F) takes `title:`, `name:`, `folder:` (or `in:`) and `branch:`
   to choose which sessions to search: `in:cornell caustica` looks for "caustica" only in sessions
-  in a "cornell" folder. Its chips do the same, without Prompt. Filters typed in the list carry
-  over when you switch.
+  in a "cornell" folder. Its chips do the same, without Prompt. When you switch from the list,
+  a folder filter (the Folder chip, `in:` or `folder:`) carries over; other chips and filters
+  turn back into plain words, which are then searched for in the conversations.
+- A filter with nothing typed after it yet, such as `in:`, shows the list as an empty search
+  does: archived sessions stay hidden and threads and groups stay folded. The quick switcher
+  does the same.
+- The All chip clears every field prefix, in the list as in conversations, and is not lit while
+  a field filter still applies.
+- Search finds "İstanbul" when you type "istanbul" or "ISTANBUL".
 
 ## 0.1.8 (2026-11-29)
 

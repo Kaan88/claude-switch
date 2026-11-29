@@ -212,3 +212,32 @@ fn the_list_search_ranks_within_groups_takes_filters_and_puts_meaning_last() {
         assert!(g.rows.windows(2).all(|w| st.sessions[w[0]].last_active_ms >= st.sessions[w[1]].last_active_ms));
     }
 }
+
+#[test]
+fn a_filter_waiting_for_its_word_lists_like_an_empty_search() {
+    for mode in [Mode::Threads, Mode::Projects] {
+        let mut st = demo();
+        st.config.sessions_mode = mode;
+        let view = |st: &mut AppState, text: &str| {
+            st.search.set_text(text);
+            st.after_search();
+            let groups: Vec<_> = st.groups.iter().map(|g| (g.key.clone(), g.rows.clone())).collect();
+            let collapsed: Vec<_> = (0..st.groups.len()).map(|k| st.sections.is_collapsed(k)).collect();
+            (groups, collapsed)
+        };
+        view(&mut st, "");
+        if mode == Mode::Projects {
+            let key = st.groups.iter().map(|g| g.key.clone()).find(|k| !k.starts_with("thread:")).unwrap();
+            st.collapsed.insert(key);
+        }
+        let empty = view(&mut st, "");
+        assert_eq!(empty.1.contains(&true), mode == Mode::Projects, "{mode:?}: a folded group");
+        assert!(empty.0.iter().flat_map(|(_, rows)| rows).all(|&i| !st.is_archived(&st.sessions[i])));
+        if mode == Mode::Threads {
+            assert!(!st.grouping.earlier.is_empty(), "threads are folded to their newest row");
+        }
+        for blank in ["in:", "title:", "branch:", "title:\"\"", "\"", "in: title:"] {
+            assert_eq!(view(&mut st, blank), empty, "{mode:?} {blank}");
+        }
+    }
+}

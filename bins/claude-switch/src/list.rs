@@ -403,8 +403,8 @@ fn row(
     let mut x = x;
     st.hits.push((r, Target::Entry(i)));
     if grouping && let Some(&count) = st.grouping.earlier.get(&si) {
-        let search = !st.search.text().trim().is_empty();
-        let expanded = search || st.thread_key(si).is_some_and(|key| st.grouping.expanded.contains(&key));
+        let searching = !search::is_blank(st.search.text());
+        let expanded = searching || st.thread_key(si).is_some_and(|key| st.grouping.expanded.contains(&key));
         let label = format!("{count} earlier");
         let target = Target::ThreadToggle(si);
         glyph::draw_disclosure(p, x + 5.0, line3, 9.0, f32::from(u8::from(expanded)), pal.muted);
@@ -417,7 +417,7 @@ fn row(
             if st.hover == Some(target) { pal.accent } else { pal.text },
             95.0,
         );
-        if !search {
+        if !searching {
             st.hits.push((Rect::new(x - 4.0, line3 - 9.0, label_w + 23.0, 20.0), target));
         }
         x += label_w + 25.0;
@@ -480,7 +480,7 @@ pub fn key(st: &mut AppState, k: &mdshared_ui::keys::KeyName) -> bool {
     if matches!(k, KeyName::Left | KeyName::Right)
         && st.list_mode() == Mode::Threads
         && !st.conversation_search.on
-        && st.search.text().trim().is_empty()
+        && search::is_blank(st.search.text())
         && let Some(i) = st.selected.as_ref().and_then(|id| st.by_id.get(id)).copied()
         && st.grouping.earlier.contains_key(&i)
         && let Some(key) = st.thread_key(i)

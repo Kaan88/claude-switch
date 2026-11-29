@@ -137,6 +137,12 @@ fn rekey(text: &str, which: impl Fn(&Token) -> bool, to: Option<Field>) -> Strin
     out
 }
 
+/// The search has no word to look for, only blanks, filters waiting for their word or empty
+/// quotes: it is treated as no search at all.
+pub fn is_blank(text: &str) -> bool {
+    tokens(text).iter().all(|t| fold(t.value).is_empty())
+}
+
 /// The field the typed prefixes name, when they all name one: a filter still waiting for its
 /// word counts. In the list every word must have it; In conversations only the words that pick
 /// sessions count, the rest being what to look for.
@@ -155,10 +161,26 @@ pub fn typed_field(text: &str, conversations: bool) -> Option<Field> {
     fields.all(|f| f == Some(first)).then_some(first)
 }
 
+/// Some word has a field prefix that applies (In conversations, one that picks sessions).
+pub fn has_prefix(text: &str, conversations: bool) -> bool {
+    tokens(text).iter().any(|t| t.field.is_some_and(|f| !conversations || f.picks_sessions()))
+}
+
 /// `text` with every prefix of `from` (all prefixes that pick sessions, when `None`) changed to
 /// `to`'s, or dropped for `None`.
 pub fn retarget(text: &str, from: Option<Field>, to: Option<Field>) -> String {
     rekey(text, |t| t.field.is_some_and(|f| from.map_or(f.picks_sessions(), |from| f == from)), to)
+}
+
+/// `text` with every field prefix dropped (in the list, All drops `prompt:` too).
+pub fn unprefix(text: &str) -> String {
+    rekey(text, |t| t.field.is_some(), None)
+}
+
+/// Entering In conversations: the filters that are not a folder become plain words again, which
+/// the conversations are searched for, as the button promises.
+pub fn keep_folders_only(text: &str) -> String {
+    rekey(text, |t| t.field.is_some_and(|f| f.picks_sessions() && f != Field::Folder), None)
 }
 
 /// `text` with `field`'s prefix before each word that has none.
@@ -220,10 +242,16 @@ pub struct Fields<'a> {
     pub project: Option<&'a str>,
 }
 
-/// Lowercase, one char of the text at a time, with each run of whitespace as one space.
+/// Lowercase, one char of the text at a time, with each run of whitespace as one space. The dot
+/// that lowercasing `İ` leaves after its `i` (U+0307) is dropped, so "istanbul" finds "İstanbul".
 fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut space = false;
+    let mut prev = None;
     text.chars().flat_map(char::to_lowercase).filter(move |&c| {
+        if c == '\u{307}' && prev == Some('i') {
+            return false;
+        }
+        prev = Some(c);
         let ws = c.is_whitespace();
         let keep = !(ws && space);
         space = ws;
@@ -323,11 +351,13 @@ impl Term {
         self.matches(text).then_some(tier)
     }
 
+    /// The best field's score. The last prompt, the lowest and longest, is read only when nothing
+    /// else matched.
     fn best(&self, f: &Fields) -> Option<i32> {
         use Field::*;
         let any = self.field.is_none();
         let is = |field| self.field == Some(field);
-        [
+        let best = [
             (any || is(Title) || is(Name)).then(|| self.label(f.name, TITLE_WORD, NAME_FUZZY)).flatten(),
             (any || is(Title)).then(|| self.long(f.title, TITLE_WORD)).flatten(),
             (any || is(Folder)).then(|| self.label(Some(f.folder), PLACE, PLACE_FUZZY)).flatten(),
@@ -335,11 +365,11 @@ impl Term {
             (any || is(Branch)).then(|| self.label(f.branch, PLACE, PLACE_FUZZY)).flatten(),
             any.then(|| self.label(f.topic, PLACE, PLACE_FUZZY)).flatten(),
             any.then(|| self.label(f.project, PLACE, PLACE_FUZZY)).flatten(),
-            (any || is(Prompt)).then(|| self.long(f.prompt, PROMPT)).flatten(),
         ]
         .into_iter()
         .flatten()
-        .max()
+        .max();
+        best.or_else(|| (any || is(Prompt)).then(|| self.long(f.prompt, PROMPT)).flatten())
     }
 }
 
@@ -365,6 +395,12 @@ impl Query {
     /// The search as typed, trimmed.
     pub fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// No word to look for (`title:` still waiting for its word, a lone `"`): the same as an
+    /// empty search.
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
     }
 
     /// Some word is limited to a field: search by meaning, which has no fields, stays out.
@@ -445,6 +481,53 @@ mod tests {
         assert_eq!(words, "caustica lens two words");
         let q = Query::parse_in("turkish branch:main", Some(Title));
         assert_eq!(q.terms, [term(Some(Title), "turkish", false), term(Some(Branch), "main", false)]);
+    }
+
+    #[test]
+    fn a_search_with_no_word_is_blank() {
+        for blank in ["", "  ", "title:", "in:", "branch:", "title:\"\"", "\"", "in: title: \"\""] {
+            assert!(is_blank(blank) && Query::parse(blank).is_empty(), "{blank}");
+        }
+        for word in ["title:a", "nope:", "a", "\"a"] {
+            assert!(!is_blank(word) && !Query::parse(word).is_empty(), "{word}");
+        }
+    }
+
+    #[test]
+    fn entering_conversations_keeps_only_folder_filters_and_all_drops_every_prefix() {
+        assert_eq!(
+            keep_folders_only("title:a name:b branch:c in:d folder:e prompt:f g"),
+            "a b c in:d folder:e prompt:f g"
+        );
+        assert_eq!(unprefix("title:a in:\"b c\" prompt:d e"), "a \"b c\" d e");
+        assert!(has_prefix("x prompt:y", false) && !has_prefix("x prompt:y", true));
+        assert!(has_prefix("x branch:", true) && !has_prefix("x nope:y", false));
+    }
+
+    #[test]
+    fn a_dotted_capital_i_folds_to_a_plain_i() {
+        assert_eq!(fold("İSTANBUL İstanbul"), "istanbul istanbul");
+        assert_eq!(fold("ılık çeşme ğöü"), "ılık çeşme ğöü", "other Turkish letters are kept");
+        for place in ["İstanbul", "İSTANBUL"] {
+            let title = format!("{place} gezisi");
+            let f = fields(None, &title, "", place);
+            for word in ["istanbul", "ISTANBUL", "İstanbul", "ist", "İST"] {
+                let hit = |q: &str| Query::parse(q).score(&f).is_some();
+                assert!(hit(word) && hit(&format!("title:{word}")) && hit(&format!("in:{word}")), "{word} {place}");
+            }
+            assert!(word_match(&format!("{place} Gezisi"), "istanbulgez"), "joined words");
+            assert!(fuzzy_match(&format!("{place}-gezi"), &fold("İSTGEZ")), "fuzzy");
+            assert!(fuzzy_match(&format!("{place}-gezi"), &fold("istgez")), "fuzzy");
+        }
+    }
+
+    #[test]
+    fn the_prompt_counts_only_when_nothing_better_matched() {
+        let t = |text: &str| Term { field: None, text: text.into(), phrase: false };
+        let f = fields(None, "Fix the parser", "parser crash in the parser", "a");
+        assert_eq!(t("parser").best(&f), Some(TITLE_WORD));
+        assert_eq!(t("crash").best(&f), Some(PROMPT));
+        assert_eq!(t("nothing").best(&f), None);
     }
 
     #[test]

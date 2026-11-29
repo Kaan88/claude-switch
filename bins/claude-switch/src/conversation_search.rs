@@ -74,7 +74,10 @@ impl AppState {
     /// The list's search found nothing: it offers to look inside the conversations instead
     /// (a button in the empty list, or Enter in the search box).
     pub fn offers_conversation_search(&self) -> bool {
-        self.scanned && !self.conversation_search.on && self.groups.is_empty() && !self.search.text().trim().is_empty()
+        self.scanned
+            && !self.conversation_search.on
+            && self.groups.is_empty()
+            && !crate::list::search::is_blank(self.search.text())
     }
 
     pub fn toggle_conversation_search(&mut self, now: Instant) {

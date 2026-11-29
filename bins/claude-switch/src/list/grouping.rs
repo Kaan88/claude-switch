@@ -94,7 +94,8 @@ impl AppState {
 
     pub fn project_groups(&mut self, now: u64, offset: i32) -> Vec<ViewGroup> {
         let calendar = Calendar::at(now, offset);
-        let query = self.search.text().trim();
+        // A search with no word yet (`in:` before its first letter) is no search at all.
+        let query = Some(self.search.text().trim()).filter(|q| !crate::list::search::is_blank(q)).unwrap_or("");
         let archive = self.filter == Filter::Archived;
         let newest = |&i: &usize| (std::cmp::Reverse(self.sessions[i].last_active_ms), i);
         self.grouping.topics = self.sessions.iter().any(|s| self.marks.topic(&s.id).is_some())

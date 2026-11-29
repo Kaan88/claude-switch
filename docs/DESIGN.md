@@ -1368,15 +1368,20 @@ whitespace as one space. A word or phrase may be limited to a field: `title:` (t
 the original title), `name:` (the local name only), `folder:` or `in:` (the folder name or path),
 `prompt:` (the last prompt), `branch:`; keys in any case, combinable with plain words
 (`turkish prompt:"fix the parser"`). A filter with nothing after it is ignored, and an unknown
-`key:` is an ordinary word. The box's tooltip lists the filters.
+`key:` is an ordinary word. A search with no word left (`in:` before its first letter, `title:""`,
+a lone `"`) is no search: the list and the quick switcher show what an empty box shows, archived
+sessions left out, threads and groups folded as before. Lowercasing `İ` gives `i` and a combining
+dot; the dot is dropped, so "istanbul" finds "İstanbul" and "İSTANBUL". The last prompt is read
+only for a word that matched nothing else. The box's tooltip lists the filters.
 
 While the box has text, a row of field chips (All, Title, Name, Folder, Prompt, Branch;
 `list/field_chips.rs`) shows under the filter chips, drawn and scaled to the column like them;
 the list moves down by the row and is unchanged without a search. A picked chip limits the words
 typed without a prefix to its field, as if each had its prefix. A typed prefix lights its chip
 when every word has that one prefix (`title:` alone counts while its word is being typed); picking
-another chip then rewrites those prefixes (Folder writes `in:`), and All drops them, so the box and
-the chips agree; otherwise the picked chip stays lit. Emptying the box forgets the chip.
+another chip then rewrites those prefixes (Folder writes `in:`), and All drops every prefix, so the
+box and the chips agree; otherwise the picked chip stays lit. All is never lit while a typed prefix
+still applies: with mixed prefixes no chip is. Emptying the box forgets the chip.
 Alt+Left and Alt+Right in the box step through the chips; each chip has a tooltip naming its
 prefix.
 
@@ -1443,8 +1448,10 @@ a folder matching "cornell" for "caustica". Filters with no other word scan noth
 chips show here too without Prompt: one lights when the filters all name its field, picking it
 rewrites them, picking one with no filter typed adds its prefix at the end for the value to type,
 and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
-text, its filters included; a chip picked in the list (other than Prompt) becomes the prefix of
-each word typed without one. The scanner reads in
+text, but only a folder limit carries over as a filter: a Folder chip picked in the list becomes
+the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` stays. Any other
+chip, and a typed `title:`, `name:` or `branch:`, leaves its words plain, so they are what the
+conversations are searched for, as the button says. The scanner reads in
 64 KiB chunks, checks the top-level type before JSON parsing, and uses the transcript reader's
 48 MiB record cap. Incomplete and oversized records are skipped.
 

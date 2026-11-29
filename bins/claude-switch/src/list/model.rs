@@ -132,7 +132,7 @@ pub fn rank<'a>(query: &str, candidates: impl IntoIterator<Item = (usize, Sessio
     let mut ranked: Vec<_> = candidates
         .into_iter()
         .filter_map(|(i, f)| {
-            let quality = if query.raw().is_empty() { 0 } else { score(&query, &f)? };
+            let quality = if query.is_empty() { 0 } else { score(&query, &f)? };
             Some((std::cmp::Reverse((quality, f.session.last_active_ms)), i))
         })
         .collect();

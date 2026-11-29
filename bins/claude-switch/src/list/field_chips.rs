@@ -31,23 +31,31 @@ impl AppState {
         search::typed_field(self.search.text(), conversations).or(if conversations { None } else { self.search_scope })
     }
 
-    /// Picks a chip. Prefixes the box names are rewritten to it (or dropped, for All); in the
-    /// list, words without one then follow the chip; in conversations a chip with nothing to
-    /// rewrite adds its prefix at the end, for the folder (or title, name, branch) to type.
+    /// The chip is drawn lit. All is not while a typed prefix still limits some word (mixed
+    /// prefixes light no chip), so it never looks as if the words matched every field.
+    pub fn field_chip_lit(&self, field: Option<Field>) -> bool {
+        self.lit_field() == field
+            && (field.is_some() || !search::has_prefix(self.search.text(), self.conversation_search.on))
+    }
+
+    /// Picks a chip. Prefixes the box names are rewritten to it; All drops every prefix in both
+    /// modes (in conversations only those that pick sessions, `prompt:` being a plain word there).
+    /// In the list, words without one then follow the chip; in conversations a chip with nothing
+    /// to rewrite adds its prefix at the end, for the folder (or title, name, branch) to type.
     pub fn pick_field(&mut self, field: Option<Field>) {
         let conversations = self.conversation_search.on;
         let text = self.search.text().to_owned();
         let typed = search::typed_field(&text, conversations);
-        let rewritten = if conversations {
-            match (typed, field) {
-                (Some(from), _) => search::retarget(&text, Some(from), field),
-                (None, None) => search::retarget(&text, None, None),
-                (None, Some(f)) => format!("{} {}", text.trim_end(), f.key()),
-            }
-        } else {
-            self.search_scope = field;
-            typed.map_or(text.clone(), |from| search::retarget(&text, Some(from), field))
+        let rewritten = match (typed, field) {
+            (_, None) if conversations => search::retarget(&text, None, None),
+            (_, None) => search::unprefix(&text),
+            (Some(from), _) => search::retarget(&text, Some(from), field),
+            (None, Some(f)) if conversations => format!("{} {}", text.trim_end(), f.key()),
+            (None, Some(_)) => text.clone(),
         };
+        if !conversations {
+            self.search_scope = field;
+        }
         if rewritten != text {
             self.search.set_text(&rewritten);
         }
@@ -75,13 +83,16 @@ impl AppState {
         }
     }
 
-    /// Entering In conversations: a chip picked in the list becomes the prefix of the words it
-    /// applied to (Prompt's words are what conversations are searched for anyway).
+    /// Entering In conversations: only a folder limit carries over as a filter. A Folder chip
+    /// picked in the list becomes the `in:` prefix of the words it applied to; every other chip
+    /// and typed `title:`, `name:` or `branch:` leaves its words plain, so they are what the
+    /// conversations are searched for, as the button promises.
     pub(crate) fn carry_scope_into_conversations(&mut self) {
-        if let Some(field) = self.search_scope.take()
-            && field.picks_sessions()
-        {
-            let text = search::prefix_plain(self.search.text(), field);
+        let mut text = search::keep_folders_only(self.search.text());
+        if self.search_scope.take() == Some(Field::Folder) {
+            text = search::prefix_plain(&text, Field::Folder);
+        }
+        if text != self.search.text() {
             self.search.set_text(&text);
         }
     }
@@ -112,7 +123,6 @@ fn what(f: Field) -> &'static str {
 pub fn draw(st: &mut AppState, p: &mut Painter, r: Rect, y: f32) {
     let pal = *st.pal();
     let chips = st.field_chips();
-    let lit = st.lit_field();
     let label = |f: Option<Field>| f.map_or("All", Field::label);
     let gap = 4.0;
     let widths: Vec<_> = chips.iter().map(|&f| p.measure(Face::Semibold, 11.5, label(f)) + 14.0).collect();
@@ -122,7 +132,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, r: Rect, y: f32) {
     for (&field, width) in chips.iter().zip(widths) {
         let rect = Rect::new(x, y, width * scale, 22.0);
         let target = Target::SearchField(field);
-        let on = lit == field;
+        let on = st.field_chip_lit(field);
         let fill = if on {
             pal.on
         } else if st.hover == Some(target) {
@@ -212,5 +222,43 @@ mod tests {
         st.pick_field(None);
         assert_eq!(st.search.text(), "caustica main");
         assert!(st.field_chip_tip(Target::SearchField(None)).unwrap().contains("conversation"));
+    }
+
+    #[test]
+    fn only_a_folder_limit_carries_into_conversations_the_other_chips_leave_words_plain() {
+        for field in [Field::Title, Field::Name, Field::Branch] {
+            let mut st = demo();
+            typed(&mut st, "caustica");
+            st.pick_field(Some(field));
+            st.toggle_conversation_search(std::time::Instant::now());
+            assert_eq!(st.search.text(), "caustica", "{field:?}");
+            assert_eq!(search::conversation_split(st.search.text()).1, "caustica", "{field:?}: the word is looked for");
+            assert_eq!(st.lit_field(), None);
+            assert_eq!(st.search_scope, None);
+        }
+        let mut st = demo();
+        typed(&mut st, "title:caustica in:cornell lens");
+        st.toggle_conversation_search(std::time::Instant::now());
+        assert_eq!(st.search.text(), "caustica in:cornell lens", "a typed folder filter stays one");
+    }
+
+    #[test]
+    fn all_drops_every_prefix_in_both_modes_and_is_not_lit_while_one_applies() {
+        let mut st = demo();
+        typed(&mut st, "title:a name:b c");
+        assert_eq!(st.lit_field(), None);
+        assert!(Field::ALL.iter().all(|&f| !st.field_chip_lit(Some(f))) && !st.field_chip_lit(None), "mixed: none lit");
+        st.pick_field(None);
+        assert_eq!(st.search.text(), "a b c", "the list's All drops them, as In conversations does");
+        assert!(st.field_chip_lit(None));
+        typed(&mut st, "prompt:x y");
+        st.pick_field(None);
+        assert_eq!(st.search.text(), "x y");
+        st.toggle_conversation_search(std::time::Instant::now());
+        typed(&mut st, "in:a branch:b c prompt:d");
+        assert!(!st.field_chip_lit(None));
+        st.pick_field(None);
+        assert_eq!(st.search.text(), "a b c prompt:d", "prompt: is a plain word in conversations");
+        assert!(st.field_chip_lit(None));
     }
 }
