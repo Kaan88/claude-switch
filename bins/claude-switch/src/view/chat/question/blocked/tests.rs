@@ -1,10 +1,11 @@
 //! Claude Code's list of blocked calls driven from its card, on a tab gated like a real one and fed
 //! the screens recorded from Claude Code 2.1.332 (`blocked_*`).
 use super::*;
+use crate::state::AppState;
 use crate::view::chat::question::screens::recorded::{
-    BLOCKED_IDLE, BLOCKED_ONE, BLOCKED_ONE_APPROVED, BLOCKED_ONE_CLOSED, BLOCKED_ONE_RETRY, BLOCKED_RETRY_STARTED,
-    BLOCKED_TWO, BLOCKED_TWO_APPROVE, BLOCKED_TWO_DOWN, BLOCKED_TWO_RETRY, BLOCKED_TWO_SECOND, PERM_TAB_ALLOW,
-    recorded,
+    BLOCKED_FOUR_AGENTS, BLOCKED_IDLE, BLOCKED_ONE, BLOCKED_ONE_APPROVED, BLOCKED_ONE_CLOSED, BLOCKED_ONE_RETRY,
+    BLOCKED_RETRY_STARTED, BLOCKED_TWO, BLOCKED_TWO_APPROVE, BLOCKED_TWO_DOWN, BLOCKED_TWO_RETRY, BLOCKED_TWO_SECOND,
+    PERM_TAB_ALLOW, recorded,
 };
 use crate::view::chat::submission::ready_tests::{Live, downs};
 use crate::view::chat::{Gate, QUIET, Reason};
@@ -54,10 +55,10 @@ fn a_blocked_call_is_approved_through_the_clis_own_list_one_checked_key_at_a_tim
     // Now Esc applies the mark: only for the list the card painted, and not at once.
     let hits = f.paint(1000.0, 900.0);
     assert!(hits.contains(&Hit::Approve) && !hits.contains(&Hit::Retry), "an approval can only be unmarked");
-    assert!(f.click(Hit::Escape));
+    assert!(f.click(Hit::ApplyBlocked));
     assert_eq!((f.writes().len(), f.card().error), (0, Some(prompt::NOT_SEEN)));
     f.pass(prompt::SEEN);
-    assert!(f.click(Hit::Escape));
+    assert!(f.click(Hit::ApplyBlocked));
     assert_eq!(f.writes(), [b"\x1b".to_vec()]);
     // The list closes ("Told Claude it may retry …") and the input is idle again.
     f.show(BLOCKED_ONE_CLOSED);
@@ -128,7 +129,7 @@ fn retry_marks_with_r_and_a_second_r_makes_it_an_approval() {
     f.pass(QUIET);
     f.paint(1000.0, 900.0);
     f.pass(prompt::SEEN);
-    assert!(f.click(Hit::Escape));
+    assert!(f.click(Hit::ApplyBlocked));
     assert_eq!(f.writes(), [b"\x1b".to_vec()]);
     f.turn();
     f.show(BLOCKED_RETRY_STARTED);
@@ -155,7 +156,7 @@ fn a_list_that_changed_since_the_card_painted_it_gets_no_key() {
     f.pass(prompt::SEEN);
     f.tab().term.screen = recorded(BLOCKED_TWO_SECOND);
     assert!(f.click(Hit::Escape));
-    assert_eq!((f.writes().len(), f.card().error), (0, Some(LIST_CHANGED)));
+    assert!(f.writes().is_empty());
     // The mark does not appear: the step stops and says so, with no further key.
     let mut f = Live::new();
     f.show(BLOCKED_ONE);
@@ -167,6 +168,141 @@ fn a_list_that_changed_since_the_card_painted_it_gets_no_key() {
     f.pass(RESULT);
     assert!(f.writes().is_empty() && f.card().step.is_none());
     assert_eq!(f.card().error, Some(NOT_CLOSED));
+}
+
+#[test]
+fn the_reported_dialog_reads_all_calls_and_applying_marks_needs_an_explicit_click() {
+    let mut f = Live::new();
+    f.turn();
+    f.tab().pane.as_mut().unwrap().model.chat.pending = Some(2_971_535);
+    f.tab().program_title = "◐ mdplay".into();
+    f.draw(BLOCKED_FOUR_AGENTS);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert!(f.card().menu.is_none());
+    let shown = list(&mut f);
+    assert_eq!(
+        shown.entries,
+        [
+            "✔ Push main and install the DLL if foobar2000 is closed Auto mode: [Destructive or Unwanted Actions]",
+            "✔ Run shell command Auto mode: [Destructive or Unwanted Actions]",
+            "✔ Commit and push the roadmap update Auto mode: [Destructive or Unwanted Actions]",
+            "✔ Run shell command Auto mode: [Destructive or Unwanted Actions]",
+        ]
+    );
+    assert_eq!(shown.marks, [Mark::Approve; 4]);
+    assert_eq!(shown.highlight, 3);
+    assert_eq!(shown.pending.as_deref(), Some("Esc will approve 4 blocked calls"));
+    assert_eq!(shown.esc_label(), "Approve 4 blocked");
+    assert!(shown.detail[0].starts_with("│ cd /c/work/scratch"));
+    assert_eq!(shown.detail[2], "│", "the blank line within the command is preserved");
+    assert_eq!(shown.detail.last().unwrap(), "… +35 lines (ctrl+o to see more)");
+    assert!(shown.clipped(), "a CLI-truncated preview cannot be used to mark a call");
+    let hits = f.paint(1400.0, 1000.0);
+    assert!(hits.contains(&Hit::ApplyBlocked));
+    assert!(!hits.contains(&Hit::Escape) && !hits.contains(&Hit::Approve));
+    assert!((0..3).all(|row| hits.contains(&Hit::Option(row))));
+    let hits: Vec<_> = hits.into_iter().map(|hit| (Rect::default(), Target::Chat(Control::Question(hit)))).collect();
+    use crate::view::chat::input::{Docked, docked_key};
+    assert_eq!(docked_key(&hits, Some(&KeyName::Escape), Mods::default()), Docked::Nothing);
+    f.pass(prompt::SEEN);
+    f.click(Hit::Escape); // Includes a generic Close shortcut from a stale frame.
+    f.click(Hit::Approve);
+    assert!(f.writes().is_empty());
+    assert!(f.click(Hit::ApplyBlocked));
+    assert_eq!(f.writes(), [ESC.to_vec()]);
+}
+
+#[test]
+fn stopped_or_unreadable_blocked_dialogs_never_receive_a_composer_or_generic_card_key() {
+    let malformed = BLOCKED_FOUR_AGENTS.replacen('✔', "?", 1);
+    let partial = BLOCKED_FOUR_AGENTS.replace("r to retry · Enter to approve · Esc to approve 4 blocked", "r to retry");
+    for (fixture, menus_off) in
+        [(BLOCKED_FOUR_AGENTS, true), (&malformed, false), (&partial, false), (BLOCKED_FOUR_AGENTS, false)]
+    {
+        let mut f = Live::new();
+        f.app.config.chat.answer_menus = !menus_off;
+        f.turn(); // No pending tool: the otherwise-fresh turn could enable Stop.
+        f.draw(fixture);
+        let now = f.now;
+        // Test before card synchronization too: the safety check must be against the live screen.
+        AppState::chat_stop(f.tab(), now);
+        assert!(f.writes().is_empty());
+        assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+        f.send("queued");
+        let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+        f.chat().queue_draft(generation);
+        f.pass(RESULT);
+        let now = f.now;
+        AppState::chat_send(f.tab(), now, true);
+        AppState::submit_slash(f.tab(), now, "/clear", false);
+        AppState::chat_mode(f.tab(), now);
+        AppState::chat_send_queued(f.tab(), now);
+        f.click(Hit::Escape);
+        for key in [ESC, ENTER] {
+            assert!(write(f.tab(), key).is_err(), "no generic card writer, including an in-flight Read");
+            assert!(crate::view::chat::submission::write(f.tab(), key, "").is_err());
+        }
+        if fixture == malformed {
+            assert!(f.card().blocked.is_none());
+            assert!(f.card().menu.as_ref().is_some_and(|p| p.panel() && !p.esc));
+        }
+        assert!(f.writes().is_empty());
+    }
+}
+
+#[test]
+fn a_staged_slash_cannot_enter_the_blocked_dialog() {
+    let mut f = Live::new();
+    f.draw(BLOCKED_IDLE);
+    f.pass(QUIET);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/permissions", false);
+    assert_eq!(f.writes(), [b"/permissions".to_vec()]);
+    f.draw(BLOCKED_FOUR_AGENTS);
+    f.pass(TICK);
+    f.pass(RESULT);
+    assert!(f.writes().is_empty(), "no Enter or take-back into the dialog");
+}
+
+#[test]
+fn a_handover_read_waiting_to_enter_cannot_answer_the_blocked_dialog() {
+    use claude_switch_core::transcript::Item;
+
+    let mut f = Live::new();
+    f.show(screens::recorded::PERM_READ_OUTSIDE);
+    let screen = &mut f.tab().term.screen;
+    let first = (0..screen.rows()).find(|&r| screen.row_text(r).trim_start().starts_with("❯ 1.")).unwrap();
+    screen.feed(format!("\x1b[{};2H \x1b[{};2H❯", first + 1, first + 2).as_bytes());
+    let path = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md";
+    let now = f.now;
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.chat.pending = Some(90);
+    model.items.insert(
+        ItemId { offset: 90, block: 0 },
+        Item {
+            kind: ItemKind::Tool {
+                id: "read".into(),
+                name: "Read".into(),
+                summary: path.into(),
+                file_path: Some(path.into()),
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: None,
+            },
+            timestamp: None,
+        },
+    );
+    assert!(approve_handover_read(f.tab(), now, Path::new(path)));
+    assert_eq!(f.writes(), [b"\x1b[A".to_vec()], "the Read moved toward its one-time Yes");
+    f.show(BLOCKED_FOUR_AGENTS);
+    f.pass(TICK);
+    assert!(f.card().step.is_none() && f.card().blocked.is_some());
+    assert_eq!(f.chat().drawer, Drawer::Closed);
+    assert!(!f.chat().drawer_focus);
+    assert!(f.writes().is_empty());
 }
 
 #[test]

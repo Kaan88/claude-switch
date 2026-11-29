@@ -1,5 +1,14 @@
 use super::report::{Choice, reported_effort, reported_model};
 use super::*;
+
+#[test]
+fn rename_echo_preserves_spaces_across_a_terminal_wrap() {
+    let mut screen = mdshared_term::Screen::new(18, 6, 0);
+    screen.feed("❯ /rename Project  Notes".as_bytes());
+    assert!(screen::rename_echo(&screen, "/rename Project  Notes"));
+    assert!(!screen::rename_echo(&screen, "/rename Project Notes"));
+    assert!(!screen::rename_echo(&screen, "/rename ProjectNotes"));
+}
 use crate::view::chat::QUIET;
 use mdshared_term::Screen;
 

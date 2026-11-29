@@ -673,6 +673,22 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
     if screen.modes().alt_screen || crate::attention::screen_permission_prompt(screen) {
         return None;
     }
+    let lines: Vec<String> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
+    if let Some(footer) = blocked_footer(screen, &lines) {
+        // A partial list is for reading only. In particular a generic Close button must
+        // never deliver Esc to a screen that may apply marks.
+        let top = panel_top(screen, &lines, footer);
+        return Some(Panel {
+            title: BLOCKED_TAB.to_owned(),
+            menu: None,
+            rows: lines[top..=footer].iter().filter(|row| !row.is_empty() && !rule(row)).cloned().collect(),
+            esc: false,
+            notes: Vec::new(),
+            question: false,
+            header: String::new(),
+            form: None,
+        });
+    }
     if let Some(review) = review_panel(screen) {
         return Some(review);
     }
@@ -683,21 +699,13 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
     if permission_like(screen) {
         return None;
     }
-    let lines: Vec<String> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
     // Only a footer at the bottom of what the CLI draws: an old menu left in the output above has
     // the input and its status rows under it. The cursor is no guide (see `permission_like`).
     let footer = footer_row(screen, &lines)?;
-    // The list of calls auto mode blocked is never a menu of plain choices: Enter on a row
-    // approves that call, and Esc applies what was marked. Its own card reads it (`blocked`);
-    // one it cannot read shows as rows only, with Esc only while Esc just closes.
     let hint = lines[footer].to_lowercase();
-    let blocked = hint.contains(BLOCKED_APPROVE);
-    let esc = if blocked {
-        hint.contains("esc to close")
-    } else {
-        hint.contains("esc") || select_footer(&lines, footer).is_some()
-    };
-    let menu = if blocked { None } else { walk_menu(screen) };
+    let approves = hint.contains(BLOCKED_APPROVE);
+    let esc = !approves && (hint.contains("esc") || select_footer(&lines, footer).is_some());
+    let menu = if approves { None } else { walk_menu(screen) };
     let mut title = menu.as_ref().and_then(|m| m.above(4).last().map(|s| (*s).to_owned())).unwrap_or_default();
     // A question Claude asks: its text is every row between its tab row and its choices, and
     // each choice has its description under it.
@@ -834,12 +842,53 @@ const BLOCKED_APPROVE: &str = "enter to approve";
 const BLOCKED_RETRY: &str = "r to retry";
 /// The tab of the /permissions dialog that lists them, as its tab row names it.
 const BLOCKED_TAB: &str = "Recently blocked";
+const BLOCKED_NOTE: &str = "Commands auto mode recently blocked. Approving adds no rule.";
 /// The row under an entry list with marks: "Esc will approve 1 blocked call".
 const BLOCKED_PENDING: &str = "Esc will ";
 /// How a blocked call's row starts: not marked, or marked to be approved or retried.
 const BLOCKED_MARKS: [char; 2] = ['✘', '✔'];
 /// What a row marked for a retry says after the call's description.
 const BLOCKED_RETRY_MARK: &str = "(retry)";
+
+fn blocked_hint(line: &str) -> bool {
+    let mut parts = line.split(" · ");
+    if line.starts_with("↑/↓ to navigate · ") {
+        parts.next();
+    }
+    parts.next().is_some_and(|p| p.eq_ignore_ascii_case(BLOCKED_RETRY))
+        && parts.next().is_some_and(|p| p.eq_ignore_ascii_case(BLOCKED_APPROVE))
+}
+
+fn dashed_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.chars().count() >= 4 && line.chars().all(|c| matches!(c, '╌' | '┄'))
+}
+
+/// Unlike other menus, Recently blocked can leave the input box and agent list visible below
+/// its footer. Look immediately above that box, never inside it or among its status rows.
+fn blocked_footer(screen: &Screen, lines: &[String]) -> Option<usize> {
+    let footer = if let Some((top, _)) = input_box(screen) {
+        (0..top).rev().find(|&row| !lines[row].is_empty())?
+    } else {
+        footer_row(screen, lines)?
+    };
+    blocked_hint(&lines[footer]).then_some(footer)
+}
+
+/// A safety interlock independent of parsing the choices, drawing the card or enabling menus.
+pub(in crate::view::chat) fn blocked_dialog(screen: &Screen) -> bool {
+    let lines: Vec<_> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
+    if lines.iter().any(|line| blocked_hint(line)) && blocked_footer(screen, &lines).is_some() {
+        return true;
+    }
+    // During a redraw the selected tab and its note can be visible before the footer. They
+    // establish the interlock, but never suffice to drive the card.
+    lines.iter().enumerate().any(|(row, line)| {
+        line.starts_with("Permissions ")
+            && lines[row + 1..].iter().find(|line| !line.is_empty()).is_some_and(|note| note == BLOCKED_NOTE)
+            && selected(screen, row) == BLOCKED_TAB
+    })
+}
 
 /// What the user marked a blocked call for in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -883,11 +932,8 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     }
     let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
     let lines: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
-    let footer = footer_row(screen, &lines)?;
-    let hints: Vec<&str> = lines[footer].split(" · ").map(str::trim).collect();
-    let has = |hint: &str| hints.iter().any(|h| h.eq_ignore_ascii_case(hint));
-    (has(BLOCKED_APPROVE) && has(BLOCKED_RETRY)).then_some(())?;
-    let esc = hints.iter().find_map(|h| h.strip_prefix("Esc to "))?.to_owned();
+    let footer = blocked_footer(screen, &lines)?;
+    let esc = lines[footer].split(" · ").find_map(|hint| hint.strip_prefix("Esc to "))?.to_owned();
     let top = (0..footer).rev().find(|&row| {
         let text = screen.row_text(row);
         let text = text.trim_end();
@@ -897,7 +943,7 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     let tabs = at.next()?;
     (lines[tabs].starts_with("Permissions") && selected(screen, tabs) == BLOCKED_TAB).then_some(())?;
     let note = lines[at.next()?].clone();
-    (!note.is_empty() && numbered(&note).is_none() && !rule(&note)).then_some(())?;
+    (note == BLOCKED_NOTE).then_some(())?;
     let (mut entries, mut marks) = (Vec::new(), Vec::new());
     let mut pending = None;
     let mut next = at.next()?;
@@ -920,14 +966,18 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
         next = at.next()?;
     }
     // The highlighted call's rows, between two dashed rules; nothing after them but the footer.
-    (rule(&lines[next]) && !solid_rule(&lines[next])).then_some(())?;
+    dashed_rule(&screen.row_text(next)).then_some(())?;
     let rest: Vec<usize> = at.collect();
     let (&close, detail) = rest.split_last()?;
-    (rule(&lines[close]) && !detail.is_empty() && detail.iter().all(|&row| !rule(&lines[row]) && !rows[row].0))
-        .then_some(())?;
-    let detail = detail
-        .iter()
-        .map(|&row| {
+    (dashed_rule(&screen.row_text(close))
+        && !detail.is_empty()
+        && detail.iter().all(|&row| !dashed_rule(&screen.row_text(row))))
+    .then_some(())?;
+    // Use the physical rows inside the preview. In particular a blank command line is drawn
+    // as a lone `│` and disappears from the cleaned nonblank rows.
+    let detail = (next + 1..close)
+        .filter(|&row| !screen.row_text(row).trim().is_empty())
+        .map(|row| {
             let text = screen.row_text(row);
             // The dialog's indent and the row's own column of margin.
             let text = text.trim_end();

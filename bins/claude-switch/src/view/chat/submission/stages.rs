@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use super::super::question::screens;
 use super::{COMMAND_INTERRUPTED, Chat, IMAGE_INTERRUPTED, Tab, busy_title, clean_prompt, prompt, screen};
 
 #[derive(Clone, Copy)]
@@ -263,6 +264,33 @@ pub(super) fn can_confirm(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool
 /// command's own tracking (`Reason::Slash`, set once its Enter went) does not stop it.
 pub(super) fn can_withdraw(tab: &Tab, now: Instant, stamp: Stamp) -> bool {
     confirms(tab, now, stamp, false, true)
+}
+
+/// A managed rename already owns its input. Unlike a new send, its safety does not depend on
+/// an empty prompt, a transcript prompt offset that can move as the reader catches up, or an old
+/// Chat notice. A screen interaction or ambiguous session still precludes any key.
+pub(super) fn rename_input(tab: &Tab) -> bool {
+    let pane = tab.pane.as_ref().unwrap();
+    let chat = &pane.chat;
+    let screen = &tab.term.screen;
+    pane.model.error.is_none()
+        && !chat.identity_unverified
+        && tab
+            .cli_rename
+            .as_ref()
+            .is_some_and(|job| tab.session.as_deref() == Some(job.session.as_str()) && tab.resume_id == tab.session)
+        && tab.term.ended.is_none()
+        && (chat.demo || chat.scripted() || tab.term.running())
+        && !screen.modes().alt_screen
+        && (chat.demo || screen.modes().bracketed_paste)
+        && !busy_title(&tab.program_title)
+        && !screen::working(screen)
+        && chat.question_notice().is_none()
+        && !screens::list_has_keys(screen)
+        && !screens::agent_shown(screen)
+        && chat.question.cli_agent.is_none()
+        && !screen::menu(screen)
+        && !screens::permission_like(screen)
 }
 
 fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool) -> bool {

@@ -72,6 +72,9 @@ fn footer(line: &str) -> bool {
 }
 
 pub(in crate::view) fn menu(screen: &Screen) -> bool {
+    if crate::view::chat::question::screens::blocked_dialog(screen) {
+        return true;
+    }
     let cursor = screen.cursor().row;
     // Local menu footers are below or adjacent to the input; don't classify old transcript output.
     // With a menu open the CLI may park the cursor below it or in its corner, so a footer as the
@@ -308,6 +311,35 @@ pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> b
     let Some(rows) = input_rows(screen) else { return false };
     let squash = |s: &str| s.split_whitespace().collect::<String>();
     rows.len() > 1 && !squash(expected).is_empty() && squash(&rows.join(" ")) == squash(expected)
+}
+
+/// A managed rename may be submitted or cleared without the user's intervention. In a wrapped
+/// echo keep spaces within and across physical rows rather than accepting a whitespace-normalized
+/// match (which could confuse, for example, `My Project` and `MyProject`).
+pub(super) fn rename_echo(screen: &Screen, expected: &str) -> bool {
+    if prompt(screen).as_deref() == Some(expected) {
+        return true;
+    }
+    let Some(rows) = input_rows(screen).filter(|rows| rows.len() > 1) else { return false };
+    let end = screen.cursor().row;
+    let start = end + 1 - rows.len();
+    let mut shown = String::new();
+    for row in start..=end {
+        let Some(line) = screen.line(row) else { return false };
+        if row < end && !line.wrapped() {
+            return false;
+        }
+        let text: String = line.cells().iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
+        let text = if row == start {
+            let Some(input) = text.trim_start().strip_prefix(prompt_mark) else { return false };
+            let Some(input) = input.strip_prefix([' ', '\u{a0}']) else { return false };
+            input
+        } else {
+            &text
+        };
+        shown.push_str(if row == end { text.trim_end() } else { text });
+    }
+    shown == expected
 }
 
 /// The cursor is in the CLI's input, whatever it holds.

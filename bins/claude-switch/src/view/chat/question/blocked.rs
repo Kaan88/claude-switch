@@ -19,8 +19,6 @@ pub(super) const CUT: &str = "This call's command does not fit the card. Review 
 const EXPLAIN: &str = "A mark takes effect when the list closes. Auto mode checks a retried call again.";
 /// The most rows of a call's command the card shows; a longer one is the terminal's.
 const DETAIL_ROWS: usize = 8;
-/// The most calls the card lists at once, around the highlighted one.
-const ENTRIES: usize = 5;
 const RETRY: &[u8] = b"r";
 
 /// The list as last read from the screen.
@@ -39,6 +37,11 @@ pub(super) struct Shown {
 impl Shown {
     fn marked(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn clipped(&self) -> bool {
+        self.detail.len() > DETAIL_ROWS
+            || self.detail.iter().any(|row| row.starts_with("… +") && row.ends_with("(ctrl+o to see more)"))
     }
 
     /// The label of the button that writes Esc: the footer's own words.
@@ -104,11 +107,10 @@ impl Card {
 
 pub(super) fn height(card: &Card) -> Option<f32> {
     let shown = card.blocked.as_ref()?;
-    let entries = shown.entries.len().min(ENTRIES) as f32 * cards::CHOICE_ROW + 10.0;
-    let more = if shown.entries.len() > ENTRIES { LINE } else { 0.0 };
+    let entries = shown.entries.len() as f32 * cards::CHOICE_ROW + 10.0;
     let pending = if shown.pending.is_some() { LINE } else { 0.0 };
     let detail = shown.detail.len().min(DETAIL_ROWS + 1) as f32 * LINE;
-    Some(cards::HEAD + 10.0 + LINE + 8.0 + entries + more + pending + 6.0 + detail + 4.0 + LINE + 6.0 + cards::FOOT)
+    Some(cards::HEAD + 10.0 + LINE + 8.0 + entries + pending + 6.0 + detail + 4.0 + LINE + 6.0 + cards::FOOT)
 }
 
 /// A click in the card.
@@ -116,6 +118,8 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit, shown: Shown) -> bool
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let at = shown.highlight;
     // What the click asks for: a row to move to, or a key on the highlighted row.
+    let apply = hit == Hit::ApplyBlocked;
+    let close = hit == Hit::Escape && !shown.marked();
     let (target, then) = match (hit, shown.marks.get(at)) {
         (Hit::Option(row), _) if row == at => return true,
         (Hit::Option(row), _) if row < shown.entries.len() => (row, Then::Rest),
@@ -127,16 +131,19 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit, shown: Shown) -> bool
             chat.question.error = Some(NOT_OFFERED);
             return true;
         }
-        (Hit::Escape, _) => (at, Then::Choose),
+        (Hit::Escape, _) if close => (at, Then::Choose),
+        (Hit::ApplyBlocked, _) if shown.marked() => (at, Then::Choose),
+        // Escape (including the Stop-adjacent keyboard shortcut) never applies marks.
+        (Hit::Escape | Hit::ApplyBlocked, _) => return true,
         _ => return false,
     };
     // Moving the highlight shows a call; marking it or applying the marks needs the card to have
     // painted exactly this list, for long enough to be read. Esc that only closes needs neither.
-    let acts = then != Then::Rest && !(hit == Hit::Escape && !shown.marked());
+    let acts = then != Then::Rest && !close;
     if acts {
         let view = &chat.question.blocked_view;
         let refused = match view.painted_for(&shown, now) {
-            _ if view.cut && hit != Hit::Escape => Some(CUT),
+            _ if (view.cut || shown.clipped()) && !apply => Some(CUT),
             None => Some(LIST_CHANGED),
             Some(time) if time < prompt::SEEN => Some(prompt::NOT_SEEN),
             Some(_) => None,
@@ -150,7 +157,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit, shown: Shown) -> bool
         return true;
     }
     let subject = Subject::Blocked { entries: shown.entries };
-    if hit == Hit::Escape {
+    if close || apply {
         return escape(tab, now, None, subject);
     }
     if !ready(tab) {
@@ -182,15 +189,12 @@ impl Draw<'_> {
         y += cards::HEAD + 10.0;
         p.text(Face::Ui, 12.5, inner.x, y + LINE / 2.0, &shown.note, pal.text, inner.w);
         y += LINE + 8.0;
-        // The calls around the highlighted one; the buttons below act on that one only, which is
-        // marked as the CLI highlights it and takes no click.
-        let first = shown.highlight.saturating_sub(ENTRIES / 2).min(shown.entries.len().saturating_sub(ENTRIES));
+        // The full list scrolls with the card. The highlighted row itself takes no click;
+        // the buttons below act on that row only.
         let rows: Vec<cards::Choice> = shown
             .entries
             .iter()
             .enumerate()
-            .skip(first)
-            .take(ENTRIES)
             .map(|(i, entry)| cards::Choice {
                 number: Some(i + 1),
                 label: entry.clone(),
@@ -202,26 +206,18 @@ impl Draw<'_> {
         let before = hits.len();
         let list_y = y;
         y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain) + 10.0;
-        if let Some(at) = shown.highlight.checked_sub(first).filter(|at| *at < rows.len()) {
-            // The call the buttons below act on, as the CLI highlights it.
-            let top = list_y + at as f32 * cards::CHOICE_ROW;
-            p.rbox(Rect::new(inner.x + 3.0, top + 7.0, 3.0, cards::CHOICE_ROW - 14.0), 1.5, pal.accent);
-        }
+        let top = list_y + shown.highlight as f32 * cards::CHOICE_ROW;
+        p.rbox(Rect::new(inner.x + 3.0, top + 7.0, 3.0, cards::CHOICE_ROW - 14.0), 1.5, pal.accent);
         let highlighted = Target::Chat(Control::Question(Hit::Option(shown.highlight)));
         let drawn: Vec<_> = hits.drain(before..).filter(|(_, t)| *t != highlighted).collect();
         hits.extend(drawn);
-        if shown.entries.len() > ENTRIES {
-            let more = format!("{} blocked calls in the list", shown.entries.len());
-            p.text(Face::Ui, 12.0, inner.x, y + LINE / 2.0, &more, pal.muted, inner.w);
-            y += LINE;
-        }
         if let Some(pending) = &shown.pending {
             p.text(Face::Semibold, 12.0, inner.x, y + LINE / 2.0, pending, pal.accent, inner.w);
             y += LINE;
         }
         y += 6.0;
         // The highlighted call's own rows: what would be approved.
-        let mut cut = shown.detail.len() > DETAIL_ROWS;
+        let mut cut = shown.clipped();
         for row in shown.detail.iter().take(DETAIL_ROWS) {
             cut |= p.measure(Face::Mono, 11.5, row) > inner.w;
             p.text(Face::Mono, 11.5, inner.x, y + LINE / 2.0, row, pal.text, inner.w);
@@ -251,7 +247,7 @@ impl Draw<'_> {
                 None => &[],
             };
             left.extend_from_slice(offers);
-            right.push((label.as_str(), Hit::Escape));
+            right.push((label.as_str(), if shown.marked() { Hit::ApplyBlocked } else { Hit::Escape }));
         }
         self.foot(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &left, "", &right);
     }

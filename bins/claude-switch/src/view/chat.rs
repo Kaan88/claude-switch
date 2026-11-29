@@ -512,6 +512,11 @@ impl Chat {
         if term.ended.is_some() || !self.demo && !self.scripted() && !term.running() {
             return (Gate::Ended, Some(Reason::Ended));
         }
+        // This menu owns Enter and Esc even with a normal-looking input box underneath, or
+        // while the transcript reports a running turn. Stop must not act on that turn here.
+        if question::screens::blocked_dialog(&term.screen) {
+            return (Gate::Check, Some(Reason::Menu));
+        }
         // A question card answers its own menu, whatever its words.
         let question_card =
             info.pending.is_some() && self.question.answerable == info.pending && !self.question.approval;

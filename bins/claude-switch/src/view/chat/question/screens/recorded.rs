@@ -188,6 +188,8 @@ pub(in crate::view::chat) const BLOCKED_IDLE: &str = include_str!("../fixtures/b
 pub(in crate::view::chat) const BLOCKED_TYPED: &str = include_str!("../fixtures/blocked_typed.ansi");
 pub(in crate::view::chat) const BLOCKED_ONE: &str = include_str!("../fixtures/blocked_one.ansi");
 pub(in crate::view::chat) const BLOCKED_ONE_APPROVED: &str = include_str!("../fixtures/blocked_one_approved.ansi");
+/// Screen report 1795909201386: the dialog leaves a named input box and agent list below it.
+pub(in crate::view::chat) const BLOCKED_FOUR_AGENTS: &str = include_str!("../fixtures/blocked_four_agents.ansi");
 pub(in crate::view::chat) const BLOCKED_ONE_CLOSED: &str = include_str!("../fixtures/blocked_one_closed.ansi");
 pub(in crate::view::chat) const BLOCKED_ONE_RETRY: &str = include_str!("../fixtures/blocked_one_retry.ansi");
 pub(in crate::view::chat) const BLOCKED_RETRY_STARTED: &str = include_str!("../fixtures/blocked_retry_started.ansi");
@@ -750,18 +752,19 @@ fn the_list_of_blocked_calls_reads_its_calls_marks_command_and_what_esc_will_do(
 
 #[test]
 fn the_list_of_blocked_calls_is_never_a_menu_of_plain_choices_and_always_blocks_sends() {
-    for (name, fixture, closes) in [
-        ("one", BLOCKED_ONE, true),
-        ("approved", BLOCKED_ONE_APPROVED, false),
-        ("retry", BLOCKED_ONE_RETRY, false),
-        ("two", BLOCKED_TWO, true),
-        ("second approved", BLOCKED_TWO_SECOND, false),
+    for (name, fixture) in [
+        ("one", BLOCKED_ONE),
+        ("approved", BLOCKED_ONE_APPROVED),
+        ("retry", BLOCKED_ONE_RETRY),
+        ("two", BLOCKED_TWO),
+        ("second approved", BLOCKED_TWO_SECOND),
+        ("four approved with agents", BLOCKED_FOUR_AGENTS),
     ] {
         let screen = recorded(fixture);
         // Without its own card it would show as rows only: Enter on a row approves that call.
         let panel = panel(&screen).unwrap_or_else(|| panic!("{name}: a dialog"));
         assert!(panel.menu.is_none() && !panel.rows.is_empty(), "{name}");
-        assert_eq!(panel.esc, closes, "{name}: Esc only while it just closes");
+        assert!(!panel.esc, "{name}: the fallback never offers Esc");
         assert!(crate::view::chat::submission::screen::menu(&screen) && sends_blocked(&screen), "{name}");
         assert!(!permission_like(&screen), "{name}");
     }

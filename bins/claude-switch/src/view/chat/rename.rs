@@ -12,7 +12,7 @@ const TYPING_HOLD: Duration = Duration::from_secs(3);
 const NOTICE_WATCH: Duration = Duration::from_secs(30);
 pub(super) const GAVE_UP: &str =
     "Claude Code did not take the session's new name. Type /rename and the name in the terminal to set it.";
-const FIRST_TURN: &str = "Waiting for the handover's first turn.";
+const FIRST_TURN: &str = "Waiting for a completed turn in the new session.";
 const TRANSCRIPT: &str = "Waiting for the session transcript.";
 const PAUSED: &str = "Waiting until the window is restored and dialogs are closed.";
 const CHECKING: &str = "Waiting to verify the running session.";
@@ -203,11 +203,10 @@ fn wait_for(
     if !pane.model.loaded {
         return Some(TRANSCRIPT);
     }
-    // Once a first turn has ended its prompt can already be outside the loaded tail.
-    if rename.after_handover
-        && pane.model.chat.prompt.is_none()
-        && !pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
-    {
+    // Claude Code records the first prompt before its new turn has drawn the working line.
+    // An empty input then looks idle. Wait for a completion as well as the idle screen: a
+    // completed turn can be in the loaded tail even when its prompt is no longer in it.
+    if rename.after_handover && !pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn) {
         return Some(FIRST_TURN);
     }
     if !may_write {
@@ -286,16 +285,124 @@ mod tests {
 
     use super::super::submission::ready_tests::Live;
     const SECOND: Duration = Duration::from_secs(1);
+    // The live input and adjacent status rows from screen reports 1795901921359, 1795902032054,
+    // 1795909444877 and 1795913699040. Cursor, width, wraps and SGR are unchanged.
+    const MDPLAY: &str = include_str!("question/fixtures/rename_mdplay_agents.ansi");
+    const MDPLAY_WORKING: &str = include_str!("question/fixtures/rename_mdplay_working.ansi");
+    const SPRAWL: &str = include_str!("question/fixtures/rename_sprawl.ansi");
+    const CONTINUATION: &str = include_str!("question/fixtures/rename_continuation_agents.ansi");
+
+    fn empty_report(f: &mut Live, fixture: &str) {
+        use super::super::question::screens::recorded::recorded;
+        let mut screen = recorded(fixture);
+        // Only erase the typed line after the input mark, leaving its rules and status intact.
+        screen.feed(format!("\x1b[{};3H\x1b[K", screen.cursor().row + 1).as_bytes());
+        f.draw(&super::super::screen_report::ansi(&screen));
+    }
+
+    fn start_reported_rename(f: &mut Live, fixture: &str, name: &str, title: &str) {
+        f.tab().program_title = title.into();
+        f.tab().cli_rename = Some(CliRename::after_handover("s-1", name));
+        empty_report(f, fixture);
+        assert!(tick(f, SECOND));
+        assert_eq!(f.writes(), [line(name).into_bytes()]);
+    }
 
     #[test]
-    fn a_rename_waits_for_the_sessions_first_prompt_then_is_followed_until_taken() {
+    fn the_reported_renames_enter_on_their_exact_echo_even_on_a_late_tick() {
+        for (fixture, name, title, prompt, end, quiet) in [
+            (MDPLAY, "mdplay", "◑ mdplay", 4408, 646663, 54),
+            (SPRAWL, "sprawl", "✳ sprawl", 3421, 564020, 43),
+            (CONTINUATION, "Claude-switch", "◐ Claude-switch", 3605, 970377, 92),
+        ] {
+            let mut f = live();
+            let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
+            info.prompt = Some(prompt);
+            info.latest = Some((end, super::super::ChatPhase::EndTurn));
+            start_reported_rename(&mut f, fixture, name, title);
+            f.draw(fixture);
+            tick(&mut f, SECOND * quiet);
+            assert_eq!(f.writes(), [b"\r".to_vec()], "{name}: do not discard a late but exact echo");
+            tick(&mut f, SECOND / 10);
+            assert!(f.writes().is_empty(), "{name}: never a second Enter on the same echo");
+            empty_report(&mut f, fixture);
+            tick(&mut f, SECOND);
+            assert!(f.tab().cli_rename.is_none() && !f.chat().command_in_flight());
+            assert!(f.writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_working_report_holds_enter_and_same_session_transcript_rereads_do_not_orphan_the_echo() {
+        let mut f = live();
+        start_reported_rename(&mut f, MDPLAY, "mdplay", "◑ mdplay");
+        f.draw(MDPLAY_WORKING);
+        let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        info.prompt = Some(654_507);
+        info.latest = Some((701_452, super::super::ChatPhase::Active));
+        info.generation += 1;
+        tick(&mut f, SECOND);
+        assert!(f.writes().is_empty(), "even an exact echo gets no key while the main turn is working");
+        f.draw(MDPLAY);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\r".to_vec()], "the same verified session still owns this line");
+        empty_report(&mut f, MDPLAY);
+        tick(&mut f, SECOND);
+        assert!(f.tab().cli_rename.is_none());
+    }
+
+    #[test]
+    fn a_reported_rename_survives_a_paused_window_and_a_stale_pending_call_then_retries_after_takeback() {
+        let mut f = live();
+        start_reported_rename(&mut f, CONTINUATION, "Claude-switch", "◐ Claude-switch");
+        f.draw(CONTINUATION);
+        f.tab().pane.as_mut().unwrap().model.chat.pending = Some(20);
+        f.now += SECOND * 92;
+        let now = f.now;
+        f.app.progress_chat_tabs(now, false);
+        assert!(f.writes().is_empty(), "no keys in a paused window");
+        tick(&mut f, SECOND);
+        assert!(f.chat().rename_withdrawing(), "the pending call still vetoes Enter");
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()], "only take back the exact visible line");
+        f.tab().pane.as_mut().unwrap().model.chat.pending = None;
+        empty_report(&mut f, CONTINUATION);
+        tick(&mut f, SECOND);
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [b"/rename Claude-switch".to_vec()]);
+        f.draw(CONTINUATION);
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        empty_report(&mut f, CONTINUATION);
+        tick(&mut f, SECOND);
+        assert!(f.tab().cli_rename.is_none() && f.writes().is_empty());
+    }
+
+    #[test]
+    fn a_rename_never_enters_or_clears_a_different_line_in_a_reported_layout() {
+        let mut f = live();
+        start_reported_rename(&mut f, SPRAWL, "sprawl", "✳ sprawl");
+        f.draw(&SPRAWL.replace("msprawl", "mSprawl"));
+        tick(&mut f, SECOND * 6);
+        tick(&mut f, SECOND);
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tab().cli_rename_status, Some(COMMAND_LEFT));
+    }
+
+    #[test]
+    fn a_rename_waits_for_the_sessions_first_completion_then_is_followed_until_taken() {
         let mut f = live();
         let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
         (model.prompt, model.latest) = (None, None);
         f.tab().cli_rename = Some(CliRename::after_handover("s-1", "Notes"));
         assert!(!tick(&mut f, SECOND));
         assert!(f.writes().is_empty(), "not before Chat has read the session's first prompt");
-        f.tab().pane.as_mut().unwrap().model.chat.prompt = Some(10);
+        // The first prompt reached the transcript before Claude Code drew its working line.
+        let model = &mut f.tab().pane.as_mut().unwrap().model.chat;
+        (model.prompt, model.latest) = (Some(10), Some((10, super::super::ChatPhase::Active)));
+        assert!(!tick(&mut f, SECOND));
+        assert!(f.writes().is_empty(), "an empty prompt just before the first turn starts is not ready");
+        f.tab().pane.as_mut().unwrap().model.chat.latest = Some((20, super::super::ChatPhase::EndTurn));
         assert!(tick(&mut f, SECOND));
         assert_eq!(f.writes(), [b"/rename Notes".to_vec()]);
         input_holds(&mut f, "/rename Notes");

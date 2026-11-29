@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- In-place handovers wait for a completed turn before typing `/rename`. Switch enters a late
+  exact echo, or takes back only its own line and retries, even with background agents visible.
+- Chat reads **Recently blocked** even with the CLI input box and agent list below it. Stop and
+  Chat's Escape shortcut cannot apply approval marks; use the explicitly labelled button.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible

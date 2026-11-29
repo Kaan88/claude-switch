@@ -17,7 +17,7 @@ pub(super) use stages::CommandResult;
 pub(super) use stages::Staging;
 use stages::{
     CommandWait, Completion, EchoWait, EnterOnly, LinesWait, Owned, OwnedStep, Recovery, Sent, Stamp, Takeback,
-    can_confirm, can_withdraw, recovery_ready, shown_exactly, shows_sent,
+    can_confirm, can_withdraw, recovery_ready, rename_input, shown_exactly, shows_sent,
 };
 
 /// Claude Code reads the clipboard's picture through a helper process on Windows, which can take
@@ -767,22 +767,32 @@ impl AppState {
             }
         }
         if let Some(wait) = &chat.staging.echo {
-            let result = if !can_confirm(tab, now, wait.stamp, false) {
+            let result = if wait.rename {
+                // A tick can see a transient redraw, stale transcript state or a paused window
+                // between the two keys. Check the actual echo before expiring this wait, even
+                // on a late tick. On timeout, keep ownership for checked take-back.
+                let echoed = chat.output_epoch != wait.stamp.epoch && screen::rename_echo(&tab.term.screen, &wait.line);
+                if may_rename && echoed && pane.model.chat.pending.is_none() && rename_input(tab) {
+                    Some(Ok(()))
+                } else if may_rename && now >= wait.due {
+                    Some(Err(COMMAND_TIMEOUT))
+                } else {
+                    None
+                }
+            } else if !can_confirm(tab, now, wait.stamp, false) {
                 Some(Err(COMMAND_INTERRUPTED))
             } else if now >= wait.due {
                 Some(Err(COMMAND_TIMEOUT))
-            } else if (if wait.rename { may_rename } else { may_write })
-                && chat.output_epoch != wait.stamp.epoch
-                && shown_exactly(tab, &wait.line)
-            {
+            } else if may_write && chat.output_epoch != wait.stamp.epoch && shown_exactly(tab, &wait.line) {
                 Some(Ok(()))
             } else {
                 None
             };
             if let Some(result) = result {
                 let screen = &tab.term.screen;
-                let (shows, clean, hidden) =
-                    (shown_exactly(tab, &wait.line), clean_prompt(screen), prompt(screen).is_none());
+                let shows =
+                    if wait.rename { screen::rename_echo(screen, &wait.line) } else { shown_exactly(tab, &wait.line) };
+                let (clean, hidden) = (clean_prompt(screen), prompt(screen).is_none());
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
                 let wait = chat.staging.echo.take().unwrap();
                 match result {
@@ -1038,8 +1048,11 @@ impl AppState {
             chat.retry = None;
             chat.staging.unseen = None;
         }
+        // The live-record recheck before a managed rename can take time; do not spend its
+        // echo window before the command text has even gone to the PTY.
+        let started = if rename { now.max(Instant::now()) } else { now };
         chat.staging.echo =
-            Some(EchoWait { stamp, due: now + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
+            Some(EchoWait { stamp, due: started + ECHO_TIMEOUT, line: line.to_owned(), from_editor, rename });
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
@@ -1184,10 +1197,10 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let screen = &tab.term.screen;
     let fresh = chat.output_epoch != owned.epoch;
     let readable = prompt(screen).is_some();
-    let exactly = shown_exactly(tab, &owned.line);
+    let exactly = if owned.rename { screen::rename_echo(screen, &owned.line) } else { shown_exactly(tab, &owned.line) };
     let resting = chat.screen_resting(&tab.term, now);
     let rename = owned.rename;
-    let at_rest = resting && (readable || exactly) && !busy_title(&tab.program_title);
+    let at_rest = rename && may_write && resting && rename_input(tab);
     if rename {
         let owned = tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap();
         if !at_rest || !owned.was_resting {
@@ -1216,10 +1229,13 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         OwnedStep::Entered => {
             // One reading caught half way through a redraw is not enough: the input at rest, or
             // read empty.
-            if fresh && readable && !exactly && (resting || !owned.rename && clean_prompt(screen)) {
+            if fresh
+                && (rename && at_rest && clean_prompt(screen)
+                    || !rename && readable && !exactly && (resting || clean_prompt(screen)))
+            {
                 return end(tab, CommandResult::Taken, None);
             }
-            if rename && at_rest && now >= owned.last {
+            if rename && at_rest && fresh && !exactly {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
             if !owned.rename && now >= owned.last {
@@ -1234,7 +1250,7 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 tab.pane.as_mut().unwrap().chat.staging.unseen = Some(line);
                 return true;
             }
-            if now < owned.due || !(exactly && resting) {
+            if now < owned.due || !(exactly && if rename { at_rest } else { resting }) {
                 return false;
             }
             // Enter did not take: the line comes off again.
@@ -1264,41 +1280,30 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             let pane = tab.pane.as_ref().unwrap();
             let chat = &pane.chat;
             let Some(owned) = &chat.staging.owned else { return false };
-            if clean_prompt(screen) && (fresh && (!owned.rename || resting) || !owned.rename && presses == 0) {
+            if clean_prompt(screen) && (rename && fresh && at_rest || !rename && (fresh || presses == 0)) {
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
             if !owned.rename && (now >= owned.last || presses >= OWNED_PRESSES) {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if rename && at_rest && (now >= owned.last || presses >= OWNED_PRESSES && now >= owned.due) {
+            if rename
+                && at_rest
+                && (now >= owned.last && (!exactly || presses > 0) || presses >= OWNED_PRESSES && now >= owned.due)
+            {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if readable && !exactly && !clean_prompt(screen) && fresh && (!owned.rename || resting) {
+            if readable && !exactly && !clean_prompt(screen) && fresh && (!rename || at_rest) {
                 // Someone else's text: never cleared.
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            // For this one local command, a stale pending call or prompt offset can lag behind
-            // a visible live input. It may not permit Enter, but it needn't prevent taking back
-            // our exact line in the same verified session with no interaction on screen.
-            let safe = if owned.rename {
-                pane.model.chat.generation == owned.stamp.generation
-                    && pane.model.error.is_none()
-                    && !chat.identity_unverified
-                    && tab.resume_id.is_some()
-                    && tab.session == tab.resume_id
-                    && tab.term.ended.is_none()
-                    && (chat.scripted() || tab.term.running())
-                    && screen.modes().bracketed_paste
-                    && chat.question_notice().is_none()
-                    && !super::question::screens::list_has_keys(screen)
-                    && !super::question::screens::agent_shown(screen)
-                    && chat.question.cli_agent.is_none()
+            // A stale transcript call need not prevent taking back our own exact line, but a
+            // visible interaction, an unverified session or the agent list having the keys does.
+            let ready = if rename {
+                at_rest && presses < OWNED_PRESSES && now >= owned.due && (presses == 0 || fresh)
             } else {
-                can_withdraw(tab, now, owned.stamp)
+                may_write && fresh && resting && can_withdraw(tab, now, owned.stamp)
             };
-            let ready =
-                if rename { presses < OWNED_PRESSES && now >= owned.due && (presses == 0 || fresh) } else { fresh };
-            if !may_write || !ready || !exactly || !resting || !safe {
+            if !ready || !exactly {
                 return false;
             }
             tab.pane.as_mut().unwrap().note_composer_input();
@@ -1729,6 +1734,10 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
 }
 
 pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), &'static str> {
+    // No composer key, staged or otherwise, belongs to the approval/retry dialog.
+    if super::question::screens::blocked_dialog(&tab.term.screen) {
+        return Err(Reason::Menu.label());
+    }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     #[cfg(test)]
     {

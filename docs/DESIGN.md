@@ -1023,8 +1023,9 @@ the screen, the turn and the pending call. A card answer, Escape or a terminal k
 automatic approval, and Switch never writes over a card answer in flight. A different or unreadable request
 is left to the user. When the message is taken, the
 new session gets the handover provenance and continuation name, and the old one is marked handed
-over; then, once the new transcript exists and at the next idle prompt, `/rename <continuation
-name>` goes through the same slash gate (which re-checks the session right before writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
+over; then, once the new transcript shows a completed turn and the input is idle, `/rename
+<continuation name>` goes through the same slash gate (which re-checks the session right before
+writing), so Claude Code's own name follows as for a tab rename. A step that does not happen in time,
 a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws its
 full-screen view (where Chat cannot send) stops it with the reason; nothing else is sent, and the notice names the saved
 handover file, which is kept either way.
@@ -1449,17 +1450,22 @@ Claude Code's own name through `/rename <name>`. The slash gate runs this for ev
 layout, independently of any old Chat notice. It waits for a verified, quiet, empty input with no
 running turn, pending tool, menu or full-screen view, and gives recent typing in the focused
 terminal (including the Chat drawer) priority. The tab marks a waiting name and its tooltip
-says what it is waiting for. An in-place handover's rename also waits for evidence of the new
-session's first turn (its prompt or completion), without a deadline while waiting. A handover
+says what it is waiting for. An in-place handover's rename also waits for a completed turn in the
+new transcript, without a deadline. The first prompt can be recorded while the screen still looks
+idle, before the new turn draws its working line. A handover
 that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
 
-Switch follows a staged rename through its echo and Enter until it sees the CLI let go of the
-line at rest. Changing layouts, scrolling or cancelling a draft preserves only that rename's
-own stage. Drawer focus still holds other sends and card actions. If the rename was not entered,
-Switch waits for the same verified session's live input to show its exact line at rest, with no
-turn, menu or other interaction on screen, and takes it off with Ctrl+U. Take-back has a press
-limit, requires fresh output before repeating a key, and counts time only while the input can
-be read at rest. If the line clears, Switch tries the rename again (at most three attempts).
+Switch confirms a staged rename against the same verified session and newer output showing its
+exact line in the live input, not against the empty-input gate or a transcript prompt offset.
+It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
+A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
+line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft
+preserves only that rename's own stage. Drawer focus still holds other sends and card actions.
+If the rename was not entered, Switch waits for the same verified session's live input to show
+its exact line at rest, with no turn, menu or other interaction on screen, and takes it off
+with Ctrl+U. Take-back has a press limit, requires fresh output before repeating a key, and
+counts time only while the input can be read at rest and the window allows keys. If the line
+clears, Switch tries the rename again (at most three attempts).
 If terminal input takes over, the process ends, or the session changes, Switch releases the
 stage and never clears anyone else's text. If it could not confirm or complete the rename, the
 tab dot and tooltip report it until the next turn ends, without changing the composer's notices.
@@ -1827,7 +1833,7 @@ compact summary record, Context reads "<postTokens> after compact" from the boun
 view's "Context now" does the same. Direct slash commands need a
 verified, quiet, visibly empty CLI prompt, no active turn or blocking interaction, and the same
 terminal mode checks as Send. Chat writes command text first, and only writes Enter after seeing
-the exact text on the live input row, within two seconds. Compact and Clear (including Clear aliases)
+the exact text on the live input row, within five seconds. Compact and Clear (including Clear aliases)
 ask for confirmation.
 **CLI menus.** Menus, pickers and dialogs used to stay in the drawer. The owner gave that up with
 item 42's reason ("give that up, otherwise all I see is that chat has stopped. convenience trumps").
@@ -1857,8 +1863,11 @@ positive screen shape (see Forms), so words in its question do not make it a per
 Otherwise, unless a transcript question card answers the menu, the gate treats it as a permission
 prompt: one Chat recognises gets a permission card (see Permission prompts), one that only looks
 like a prompt is left to the terminal (drawer, notice). The list of calls auto mode blocked
-(/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu either: Enter
-on a row approves that call, so it has a card of its own (see Denied permissions).
+(/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu of choices:
+Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
+Its footer can sit immediately above a still-visible input box and background-agent list. In
+either layout the live footer blocks ordinary Chat sends and Stop, even when the card cannot read
+the choices or is disabled.
 
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it
 is answered or declined (checked with copies of the transcript while a question waited 30 s; a
@@ -2092,11 +2101,14 @@ to retry), plus the Esc button under the footer's own words ("Close", "Approve 1
 click on another call only moves the highlight (arrow keys, no Enter), so that its command shows
 before anything can be marked. A key that marks, and the Esc that applies marks, is written only
 for the list the card painted, row for row with its highlight and command, at least half a second
-ago, and while the screen still shows that list; Esc that only closes needs no wait. A command
-longer than eight rows or wider than the card is shown cut, with no button to mark that call. A
-list Chat cannot read (a call's row that wraps, a mark it does not know) shows as rows only, with
-Close while Esc just closes and Open terminal otherwise. The dialog's other tabs (Allow, Ask,
-Deny, Auto mode, Workspace) are read-only panels in Chat: changing a rule is the terminal's. While another card has the card's place (a question, a permission prompt, a menu), the
+ago, and while the screen still shows that list; Esc that only closes needs no wait. The whole
+list scrolls with the card. While Esc applies marks, only a click on that named button sends it,
+never Chat's generic Escape shortcut. A stale card action cannot give the terminal focus here.
+A preview longer than eight rows, wider than the card, or already cut by Claude Code is shown
+without a button to mark that call. A list Chat cannot read (a call's row that wraps, a mark it
+does not know) shows as read-only rows, including the footer, with Open terminal. The dialog's
+other tabs (Allow, Ask, Deny, Auto mode, Workspace) are read-only panels in Chat: changing a rule
+is the terminal's. While another card has the card's place (a question, a permission prompt, a menu), the
 count stays in view on a line of that card over what it asks, in the warning colour; the list comes
 back with the strip once that card is gone.
 

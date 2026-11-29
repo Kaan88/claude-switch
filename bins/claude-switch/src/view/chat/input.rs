@@ -90,7 +90,8 @@ pub(super) enum Docked {
 }
 
 /// Escape does what the card's "Esc to …" button does, only while the card draws that button
-/// (`hits` is the last frame's); Enter, Backspace and Delete go nowhere, and say so.
+/// (`hits` is the last frame's). Applying blocked-call marks has a distinct click-only hit.
+/// Enter, Backspace and Delete go nowhere, and say so.
 pub(super) fn docked_key(hits: &[(mdshared_ui::gfx::Rect, Target)], name: Option<&KeyName>, mods: Mods) -> Docked {
     let escape = Target::Chat(Control::Question(super::question::Hit::Escape));
     match name {
