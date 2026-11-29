@@ -3,6 +3,7 @@
 
 pub mod grouping;
 pub mod model;
+pub mod search;
 
 use claude_switch_core::grouping::Mode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -105,6 +106,15 @@ pub fn draw_with(
             "No sessions match this view."
         };
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
+        if st.offers_conversation_search() {
+            let target = Target::SearchInConversations;
+            let label = "Search in conversations";
+            let w = (p.measure(Face::Ui, 13.0, label) + 32.0).min(area.w - 24.0).max(0.0);
+            let button = Rect::new(area.cx() - w / 2.0, area.y + 72.0, w, 28.0);
+            let (hover, pressed) = (st.hover == Some(target), st.pressed == Some(target));
+            mdshared_ui::overlay::draw_dialog_button(p, &pal, button, label, false, hover, pressed);
+            st.hits.push((button, target));
+        }
         return moving;
     }
     let old = p.clip(area);
@@ -530,6 +540,42 @@ mod tests {
         assert_eq!(ago_at(late + 40 * 86_400_000, late, 180), "2025-11-27");
         assert_eq!(ago(now, 0), "unknown");
         assert_eq!(ago(0, 5), "just now");
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_offers_to_look_in_conversations_with_the_same_text() {
+        use mdshared_text::bitmap::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        let mut s = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        s.apply_scan(crate::demo::scan(&s.config));
+        let drawn = |s: &mut AppState| {
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(400, 400));
+            s.hits.clear();
+            draw_in(
+                s,
+                &mut Animator::new(),
+                &mut Painter::new(&mut bmp, &mut gfx, 1.0),
+                Rect::new(0.0, 0.0, 400.0, 400.0),
+            );
+            s.hits.iter().any(|(r, t)| *t == Target::SearchInConversations && r.w > 100.0)
+        };
+        s.search.set_text("splitter");
+        s.rebuild_view();
+        assert!(!s.groups.is_empty() && !s.offers_conversation_search() && !drawn(&mut s));
+        // Scattered letters of a long prompt no longer count as a match.
+        s.search.set_text("caustica");
+        s.rebuild_view();
+        assert!(s.groups.is_empty() && s.offers_conversation_search() && drawn(&mut s));
+        s.toggle_conversation_search(std::time::Instant::now());
+        assert!(s.conversation_search.on && !s.offers_conversation_search());
+        assert_eq!(s.search.text(), "caustica");
+        s.toggle_conversation_search(std::time::Instant::now());
+        s.search.clear();
+        s.filter = Filter::Pinned;
+        s.rebuild_view();
+        assert!(!s.offers_conversation_search(), "only for a search");
+        let tip = crate::topbar::tip_of(Target::Search).unwrap();
+        assert!(["title:", "name:", "folder:", "in:", "prompt:", "branch:"].iter().all(|f| tip.contains(f)));
     }
 
     #[test]

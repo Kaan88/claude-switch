@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Sessions search no longer matches letters scattered through a long prompt or title, so a word
+  that no session is about finds nothing. Prompts, titles and paths match whole words or word
+  starts; names, folders, branches and topics still match loosely, but only by word starts or
+  runs of letters. Every word must match, and `"a phrase"` matches as written.
+- Search results rank the exact name or title first, then words in the name or title, then the
+  folder, then the prompt, newest first among equals. The quick switcher uses the same search.
+- Search filters: `title:`, `name:`, `folder:` (or `in:`), `prompt:` and `branch:`, combinable
+  with plain words. The search box's tooltip lists them.
+- When the search finds nothing, **Search in conversations** (or Enter) looks for the same text
+  in prompts and replies.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible

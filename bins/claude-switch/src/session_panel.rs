@@ -47,11 +47,10 @@ impl Picker {
         let labels: Vec<_> = st.sessions.iter().map(folder_label).collect();
         self.hits = model::rank(
             query.trim(),
-            st.sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| st.searchable(s, !query.trim().is_empty()))
-                .map(|(i, s)| (i, SessionFields { name: st.marks.name(&s.id), session: s, folder: &labels[i] })),
+            st.sessions.iter().enumerate().filter(|(_, s)| st.searchable(s, !query.trim().is_empty())).map(|(i, s)| {
+                let fields = SessionFields::new(s, st.marks.name(&s.id), &labels[i]);
+                (i, SessionFields { topic: st.marks.topic(&s.id), ..fields })
+            }),
         )
         .into_iter()
         .map(|i| {

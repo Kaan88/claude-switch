@@ -100,6 +100,8 @@ pub enum Target {
     ArchiveMenu,
     ArchivePick(usize),
     UndoHide,
+    /// The empty list's offer to look for the search inside conversations.
+    SearchInConversations,
     ListBlank,
     Splitter,
     OpenDefault,

@@ -164,3 +164,51 @@ fn a_session_named_by_its_id_comes_first_and_is_found_when_hidden() {
     st.rebuild_view();
     assert!(st.groups.iter().flat_map(|g| &g.rows).all(|&r| r != i));
 }
+
+#[test]
+fn the_list_search_ranks_within_groups_takes_filters_and_puts_meaning_last() {
+    let mut st = demo();
+    st.config.sessions_mode = Mode::Projects;
+    st.config.group_by_folder = true;
+    let shown = |st: &mut AppState, q: &str| {
+        st.search.set_text(q);
+        st.rebuild_view();
+        st.groups.iter().flat_map(|g| g.rows.clone()).collect::<Vec<_>>()
+    };
+    // Three sessions of one folder: the oldest has the word in its title, the newest only in its
+    // prompt, the middle one in a long prompt only as scattered letters.
+    let folder = st.sessions[0].cwd.clone();
+    let mut same: Vec<usize> = (0..st.sessions.len())
+        .filter(|&i| st.sessions[i].cwd == folder && st.list_session_visible(&st.sessions[i], false))
+        .collect();
+    same.sort_by_key(|&i| std::cmp::Reverse(st.sessions[i].last_active_ms));
+    let (newest, middle, oldest) = (same[0], same[1], same[2]);
+    st.sessions[oldest].title = "Quokka export".into();
+    st.sessions[newest].last_prompt = "please look at the quokka export".into();
+    st.sessions[middle].last_prompt = format!("{} quiet output, kind kites, a", "x ".repeat(300));
+    let rows = shown(&mut st, "quokka");
+    assert_eq!(rows, [oldest, newest], "the title first, though older; no scattered letters");
+    assert_eq!(shown(&mut st, "title:quokka"), [oldest]);
+    assert_eq!(shown(&mut st, "prompt:quokka"), [newest]);
+    assert_eq!(shown(&mut st, "quokka prompt:look"), [newest]);
+    assert!(shown(&mut st, "caustica").is_empty());
+    // Search by meaning finds a session the words do not, after them, and not under a filter.
+    st.config.meaning.enabled = true;
+    let digest = claude_switch_core::meaning::Digest {
+        basis: 1,
+        active_ms: u64::MAX,
+        engine: "claude".into(),
+        summary: "Marsupial data export".into(),
+        keywords: vec!["quokka".into()],
+        subject: None,
+    };
+    st.meaning.cache.digests.insert(st.sessions[middle].id.clone(), digest);
+    assert_eq!(shown(&mut st, "quokka"), [oldest, newest, middle]);
+    assert_eq!(shown(&mut st, "title:quokka"), [oldest]);
+    // Threads come in match order, a thread's own rows newest first.
+    st.config.sessions_mode = Mode::Threads;
+    shown(&mut st, "quokka");
+    for g in &st.groups {
+        assert!(g.rows.windows(2).all(|w| st.sessions[w[0]].last_active_ms >= st.sessions[w[1]].last_active_ms));
+    }
+}

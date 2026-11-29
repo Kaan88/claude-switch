@@ -253,6 +253,10 @@ pub fn draw_below_title_with(
     (top, moving)
 }
 
+/// The search box's tooltip: what it matches and its field filters.
+pub const SEARCH_TIP: &str = "Names, titles, folders, branches and last prompts; every word must match, \
+     \"a phrase\" as written. Filters: title:, name:, folder: (or in:), prompt:, branch:";
+
 /// The tooltip text of a control of the bar, if it has one.
 pub fn tip_of(t: Target) -> Option<&'static str> {
     Some(match t {
@@ -262,6 +266,8 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         Target::ArchiveMenu => "Archive older sessions or manage the archive",
         Target::ArchivePick(_) => "Select this archived session for unarchiving",
         Target::SearchClear => "Clear the search",
+        Target::Search => SEARCH_TIP,
+        Target::SearchInConversations => "Look for these words in prompts and replies (Ctrl+Shift+F)",
         Target::SearchConversation => "In conversations (Ctrl+Shift+F) — toggle full-text search",
         Target::Account => "The account sessions are opened as",
         Target::SessionToggle => "Toggle session view (Ctrl+Shift+E)",

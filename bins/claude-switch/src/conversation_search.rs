@@ -67,6 +67,12 @@ impl Drop for Search {
 }
 
 impl AppState {
+    /// The list's search found nothing: it offers to look inside the conversations instead
+    /// (a button in the empty list, or Enter in the search box).
+    pub fn offers_conversation_search(&self) -> bool {
+        self.scanned && !self.conversation_search.on && self.groups.is_empty() && !self.search.text().trim().is_empty()
+    }
+
     pub fn toggle_conversation_search(&mut self, now: Instant) {
         self.show_sessions();
         self.focus = Focus::Search;

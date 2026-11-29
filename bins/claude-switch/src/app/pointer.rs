@@ -148,7 +148,10 @@ impl AppState {
             .and_then(|key| {
                 let text = match layer {
                     Layer::Base => {
-                        topbar::tip_of(key).map(Into::into).or_else(|| self.session_tip(key)).or_else(|| {
+                        // The search box's tip describes the list's search, not In conversations.
+                        let list_search = key != Target::Search || !self.conversation_search.on;
+                        let bar = topbar::tip_of(key).filter(|_| list_search);
+                        bar.map(Into::into).or_else(|| self.session_tip(key)).or_else(|| {
                             let Target::Tab(id) = key else { return None };
                             let tab = self.tabs.get(id)?;
                             let status = tab.cli_rename_status?;

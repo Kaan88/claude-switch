@@ -78,7 +78,9 @@ fn a_search_keeps_only_matching_sessions_and_an_empty_one_brings_all_back() {
     let shown: Vec<&Session> = s.groups.iter().flat_map(|g| g.rows.iter().map(|&i| &s.sessions[i])).collect();
     assert!(!shown.is_empty());
     assert!(shown.iter().all(|x| {
-        crate::list::model::score("splitter", s.marks.name(&x.id), x, &crate::session_marks::folder_label(x)).is_some()
+        let folder = crate::session_marks::folder_label(x);
+        let fields = crate::list::model::SessionFields::new(x, s.marks.name(&x.id), &folder);
+        crate::list::model::score(&crate::list::search::Query::parse("splitter"), &fields).is_some()
     }));
     s.search.clear();
     s.rebuild_view();

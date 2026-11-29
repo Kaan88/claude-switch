@@ -1,0 +1,380 @@
+//! What the Sessions list's search and the quick switcher match: words, quoted phrases and field
+//! filters (`title:`, `name:`, `folder:`/`in:`, `prompt:`, `branch:`).
+//!
+//! Long texts (the original title, the last prompt, the path) match a word only where a word of
+//! theirs begins with it, so letters scattered through a long prompt never count. Short labels
+//! (the local name, the folder, branch, topic and project names) also take a fuzzy match, but only
+//! one whose runs of letters begin words or are at least three letters long. Every word must match
+//! somewhere; the score says where, best first: the whole name or title, a word of it, a fuzzy
+//! name, the folder and other labels, the path, the prompt.
+
+use mdshared_app::fuzzy;
+
+/// The search equals the local name or the original title.
+const EXACT: i32 = 1000;
+/// A word starts a word of the local name or the original title (or a phrase is in it).
+const TITLE_WORD: i32 = 8;
+/// A fuzzy match of the local name.
+const NAME_FUZZY: i32 = 6;
+/// A word starts a word of the folder, branch, topic or project name.
+const PLACE: i32 = 4;
+/// A fuzzy match of the folder, branch, topic or project name; a word of the path.
+const PLACE_FUZZY: i32 = 3;
+/// A word of the last prompt.
+const PROMPT: i32 = 2;
+/// Found by search by meaning only: below every literal match.
+pub const MEANING: i32 = 1;
+/// The fewest letters a run of a fuzzy match needs when it does not begin a word.
+const MID_WORD_RUN: usize = 3;
+
+/// A field a search word can be limited to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    /// The local name or the original title.
+    Title,
+    /// The local name only.
+    Name,
+    /// The folder name or the path.
+    Folder,
+    Prompt,
+    Branch,
+}
+
+impl Field {
+    fn parse(key: &str) -> Option<Self> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "title" => Self::Title,
+            "name" => Self::Name,
+            "folder" | "in" => Self::Folder,
+            "prompt" => Self::Prompt,
+            "branch" => Self::Branch,
+            _ => return None,
+        })
+    }
+}
+
+/// One word or phrase of a search, case-folded.
+#[derive(Debug, PartialEq, Eq)]
+struct Term {
+    field: Option<Field>,
+    text: String,
+    phrase: bool,
+}
+
+/// A parsed search.
+#[derive(Debug, Default)]
+pub struct Query {
+    raw: String,
+    terms: Vec<Term>,
+}
+
+/// The texts of a session a search looks at.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fields<'a> {
+    pub name: Option<&'a str>,
+    pub title: &'a str,
+    pub prompt: &'a str,
+    pub folder: &'a str,
+    pub path: &'a str,
+    pub branch: Option<&'a str>,
+    pub topic: Option<&'a str>,
+    pub project: Option<&'a str>,
+}
+
+/// Lowercase, one char of the text at a time, with each run of whitespace as one space.
+fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut space = false;
+    text.chars().flat_map(char::to_lowercase).filter(move |&c| {
+        let ws = c.is_whitespace();
+        let keep = !(ws && space);
+        space = ws;
+        keep
+    })
+}
+
+fn fold(text: &str) -> String {
+    folded(text.trim()).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
+}
+
+/// `c` begins a word after `prev`: after a separator or the start, a lower to upper case change,
+/// or a letter to digit change (as the toolkit's fuzzy matcher sees words).
+fn word_start(prev: Option<char>, c: char) -> bool {
+    c.is_alphanumeric()
+        && prev.is_none_or(|p| {
+            !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() && c.is_numeric())
+        })
+}
+
+fn starts_with_folded(text: &str, low: &str) -> bool {
+    let mut t = folded(text);
+    low.chars().all(|c| t.next().is_some_and(|d| d == c || (c == ' ' && d.is_whitespace())))
+}
+
+/// `low`'s letters and digits run on from the start of `text` through the next words, the
+/// separators between them skipped, each word passed whole having at least two letters:
+/// "turkishsub" in "Turkish subtitle", "claudeswitch" in "Claude Switch", not "abc" in "a-b-c".
+fn joined_words(text: &str, low: &str) -> bool {
+    let mut q = low.chars().filter(|c| c.is_alphanumeric()).peekable();
+    if q.peek().is_none() {
+        return false;
+    }
+    let mut run = 0;
+    for d in folded(text) {
+        let Some(&c) = q.peek() else { break };
+        if !d.is_alphanumeric() {
+            if run == 1 {
+                return false;
+            }
+            run = 0;
+        } else if d == c {
+            q.next();
+            run += 1;
+        } else {
+            return false;
+        }
+    }
+    q.peek().is_none()
+}
+
+/// A word of `text` (or a camelCase part of one) begins with `low`, or with consecutive words
+/// (see [`joined_words`]).
+fn word_match(text: &str, low: &str) -> bool {
+    let mut prev = None;
+    text.char_indices().any(|(i, c)| {
+        let hit = word_start(prev, c) && (starts_with_folded(&text[i..], low) || joined_words(&text[i..], low));
+        prev = Some(c);
+        hit
+    })
+}
+
+/// `low` appears anywhere in `text`, case and runs of whitespace aside.
+fn phrase_match(text: &str, low: &str) -> bool {
+    text.char_indices().any(|(i, _)| starts_with_folded(&text[i..], low))
+}
+
+/// A fuzzy match of `word` in a short label that is not letters scattered through it: every run of
+/// consecutive matched letters begins a word of the label or is at least three letters long.
+fn fuzzy_match(text: &str, word: &str) -> bool {
+    let Some(m) = fuzzy::score(word, text) else { return false };
+    let chars: Vec<char> = text.chars().take(fuzzy::MAX_CANDIDATE).collect();
+    let begins = |j: usize| word_start(j.checked_sub(1).map(|p| chars[p]), chars[j]);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &at in &m.positions {
+        let at = at as usize;
+        match runs.last_mut() {
+            Some((start, len)) if *start + *len == at => *len += 1,
+            _ => runs.push((at, 1)),
+        }
+    }
+    !runs.is_empty() && runs.iter().all(|&(start, len)| begins(start) || len >= MID_WORD_RUN)
+}
+
+impl Term {
+    fn matches(&self, text: &str) -> bool {
+        if self.phrase { phrase_match(text, &self.text) } else { word_match(text, &self.text) }
+    }
+
+    /// A short label: words, or failing that a fuzzy match of good quality.
+    fn label(&self, text: Option<&str>, word: i32, fuzzy: i32) -> Option<i32> {
+        let text = text?;
+        if self.matches(text) { Some(word) } else { (!self.phrase && fuzzy_match(text, &self.text)).then_some(fuzzy) }
+    }
+
+    fn long(&self, text: &str, tier: i32) -> Option<i32> {
+        self.matches(text).then_some(tier)
+    }
+
+    fn best(&self, f: &Fields) -> Option<i32> {
+        use Field::*;
+        let any = self.field.is_none();
+        let is = |field| self.field == Some(field);
+        [
+            (any || is(Title) || is(Name)).then(|| self.label(f.name, TITLE_WORD, NAME_FUZZY)).flatten(),
+            (any || is(Title)).then(|| self.long(f.title, TITLE_WORD)).flatten(),
+            (any || is(Folder)).then(|| self.label(Some(f.folder), PLACE, PLACE_FUZZY)).flatten(),
+            (any || is(Folder)).then(|| self.long(f.path, PLACE_FUZZY)).flatten(),
+            (any || is(Branch)).then(|| self.label(f.branch, PLACE, PLACE_FUZZY)).flatten(),
+            any.then(|| self.label(f.topic, PLACE, PLACE_FUZZY)).flatten(),
+            any.then(|| self.label(f.project, PLACE, PLACE_FUZZY)).flatten(),
+            (any || is(Prompt)).then(|| self.long(f.prompt, PROMPT)).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+}
+
+impl Query {
+    /// Splits a search into words and `"quoted phrases"`, each optionally after a field filter
+    /// (`title:word`, `in:"a phrase"`). An unknown `key:` is part of the word; a filter with
+    /// nothing after it is ignored while it is being typed.
+    pub fn parse(text: &str) -> Self {
+        let raw = text.trim().to_owned();
+        let mut terms = Vec::new();
+        let mut rest = raw.as_str();
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            let mut field = None;
+            if let Some((key, after)) = rest.split_once(':')
+                && !key.is_empty()
+                && key.chars().all(|c| c.is_ascii_alphabetic())
+                && let Some(f) = Field::parse(key)
+            {
+                field = Some(f);
+                rest = after;
+            }
+            let (text, phrase);
+            if let Some(after) = rest.strip_prefix('"') {
+                let end = after.find('"').unwrap_or(after.len());
+                (text, phrase) = (&after[..end], true);
+                rest = after.get(end + 1..).unwrap_or("");
+            } else {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                (text, phrase) = (rest[..end].trim_matches('"'), false);
+                rest = &rest[end..];
+            }
+            let text = fold(text);
+            if !text.is_empty() {
+                terms.push(Term { field, text, phrase });
+            }
+        }
+        Self { raw, terms }
+    }
+
+    /// The search as typed, trimmed.
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// Some word is limited to a field: search by meaning, which has no fields, stays out.
+    pub fn has_filters(&self) -> bool {
+        self.terms.iter().any(|t| t.field.is_some())
+    }
+
+    /// `None` unless every word matches somewhere; higher is a better match. An empty search
+    /// matches everything with 0.
+    pub fn score(&self, f: &Fields) -> Option<i32> {
+        let mut total = 0;
+        for term in &self.terms {
+            total += term.best(f)?;
+        }
+        Some(total + if self.exact(f) { EXACT } else { 0 })
+    }
+
+    /// The words, joined, are the whole local name or original title.
+    fn exact(&self, f: &Fields) -> bool {
+        use Field::*;
+        if self.terms.is_empty() || self.terms.iter().any(|t| !matches!(t.field, None | Some(Title | Name))) {
+            return false;
+        }
+        let whole = self.terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+        let name_only = self.terms.iter().any(|t| t.field == Some(Name));
+        f.name.is_some_and(|n| fold(n) == whole) || (!name_only && fold(f.title) == whole)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(field: Option<Field>, text: &str, phrase: bool) -> Term {
+        Term { field, text: text.into(), phrase }
+    }
+
+    #[test]
+    fn words_phrases_and_filters_parse() {
+        let q =
+            Query::parse(r#"  Turkish title:Sub "Exact  Phrase" in:"my folder" prompt:http://x name: nope:y branch:"#);
+        assert_eq!(
+            q.terms,
+            [
+                term(None, "turkish", false),
+                term(Some(Field::Title), "sub", false),
+                term(None, "exact phrase", true),
+                term(Some(Field::Folder), "my folder", true),
+                term(Some(Field::Prompt), "http://x", false),
+                term(None, "nope:y", false),
+            ]
+        );
+        assert!(q.has_filters());
+        assert!(!Query::parse("a \"b c").has_filters());
+        assert_eq!(Query::parse("a \"b c").terms[1], term(None, "b c", true), "an open quote runs to the end");
+        assert_eq!(Query::parse("NAME:x FOLDER:y").terms[1].field, Some(Field::Folder), "keys in any case");
+        assert!(Query::parse("title:  ").terms.is_empty());
+        assert_eq!(Query::parse("C:\\Users").terms[0], term(None, "c:\\users", false));
+    }
+
+    #[test]
+    fn long_texts_match_word_starts_not_scattered_letters() {
+        let prompt = "Can you audit the status tick logic and check that the cache invalidates";
+        assert!(!word_match(prompt, "caustica"));
+        assert!(word_match(prompt, "invalid"));
+        assert!(word_match(prompt, "aud"));
+        assert!(!word_match(prompt, "udit"), "not inside a word");
+        assert!(word_match("Fix FieldInput caret", "input"), "a camelCase part");
+        assert!(word_match("Fix FieldInput caret", "fieldinput"));
+        assert!(word_match("İstanbul Çeviri ŞEKER", "çev"), "Unicode case folding");
+        assert!(word_match("İstanbul Çeviri ŞEKER", "şeker"));
+        assert!(word_match("sfera_1042490_tr_tr.json", "1042490"));
+        assert!(word_match("C:\\Users\\me\\claude-switch", "claude-switch"));
+        assert!(word_match("Sfera Turkish subtitle acceptance", "turkishsub"), "words run together");
+        assert!(word_match("Fix the Sessions list search in Claude Switch", "claudeswitch"));
+        assert!(word_match("Fix the Sessions list search in Claude Switch", "searchin"));
+        assert!(!word_match("A loose a-b-c", "abc"), "not across one-letter words");
+        assert!(!word_match("Turkish subtitle", "turkishtitle"), "not skipping part of a word");
+        assert!(!word_match("a -- b", "--"), "punctuation alone joins nothing");
+        assert!(phrase_match("Turkish\n\n subtitle  proofread", "subtitle proofread"));
+        assert!(phrase_match("netflix", "tfl"), "a phrase is a substring");
+    }
+
+    #[test]
+    fn short_labels_take_only_good_fuzzy_matches() {
+        assert!(fuzzy_match("turkish-dub-kit", "tdk"), "initials");
+        assert!(fuzzy_match("claude-switch", "claudeswitch"));
+        assert!(fuzzy_match("mdplay-fresh", "mdplayfr"));
+        assert!(fuzzy_match("markdowneditor", "editor"), "a long run inside a word");
+        assert!(!fuzzy_match("Claude flash bridge", "caustica"));
+        assert!(!fuzzy_match("Sfera Netflix Turkish subtitles", "foobar"));
+        assert!(!fuzzy_match("conversation-search-cache", "caustica"));
+        assert!(!fuzzy_match("toolkit", "tlk"), "single letters inside a word");
+    }
+
+    fn fields<'a>(name: Option<&'a str>, title: &'a str, prompt: &'a str, folder: &'a str) -> Fields<'a> {
+        Fields { name, title, prompt, folder, path: "C:\\Users\\me\\Desktop", ..Default::default() }
+    }
+
+    #[test]
+    fn filters_limit_where_a_word_matches() {
+        let f = Fields {
+            branch: Some("feat/field-input"),
+            topic: Some("Subtitles"),
+            ..fields(Some("tdk db work"), "Turkish subtitle proofread", "please fix the parser", "sozluk")
+        };
+        let hit = |q: &str| Query::parse(q).score(&f).is_some();
+        assert!(hit("title:turkish") && hit("title:tdk") && hit("name:tdk"));
+        assert!(!hit("name:turkish"), "the original title is not the local name");
+        assert!(hit("parser") && hit("prompt:parser") && !hit("title:parser"));
+        assert!(hit("in:sozluk") && hit("folder:desktop") && !hit("folder:parser"));
+        assert!(hit("branch:fieldinput") && !hit("branch:turkish"));
+        assert!(hit("subtitles"), "the topic, without a filter");
+        assert!(hit("turkish prompt:fix") && !hit("turkish prompt:turkish"), "all words must match");
+        assert!(hit("title:\"subtitle proof\"") && !hit("title:\"proof subtitle\""));
+        assert!(!hit("caustica"));
+    }
+
+    #[test]
+    fn exact_then_title_words_then_folder_then_prompt() {
+        let q = Query::parse("Turkish Sub");
+        let exact = q.score(&fields(Some("turkish sub"), "x", "", "a")).unwrap();
+        let title = q.score(&fields(None, "Turkish subtitle proofread", "", "a")).unwrap();
+        let fuzzy_name = Query::parse("turkishsub").score(&fields(Some("Turkish sub"), "x", "", "a")).unwrap();
+        let folder = q.score(&fields(None, "x", "", "turkish-subs")).unwrap();
+        let prompt = q.score(&fields(None, "x", "turkish subtitles please", "a")).unwrap();
+        assert!(exact > title && title > folder && folder > prompt, "{exact} {title} {folder} {prompt}");
+        assert!(fuzzy_name < title && fuzzy_name > PLACE);
+        assert_eq!(Query::parse("").score(&fields(None, "x", "", "a")), Some(0));
+    }
+}

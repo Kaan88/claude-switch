@@ -176,6 +176,7 @@ impl AppState {
                 }
             }
             Target::UndoHide => self.undo_hidden(now),
+            Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::InfoClose => self.info = None,
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
@@ -381,6 +382,7 @@ impl AppState {
                     self.after_search();
                 }
                 KeyName::Escape => self.focus = Focus::List,
+                KeyName::Enter if self.offers_conversation_search() => self.toggle_conversation_search(now),
                 KeyName::Enter => self.command(now, actions::OPEN_LAST, None),
                 KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown => {
                     list::key(self, &name);
