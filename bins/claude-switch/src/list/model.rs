@@ -1,7 +1,8 @@
 //! Grouping, filters and search ranking. No drawing and no clock reads.
 
 use claude_switch_core::Session;
-use mdshared_app::fuzzy;
+
+use crate::list::search::{Fields, Query};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
@@ -118,27 +119,20 @@ pub fn id_matches(query: &str, s: &Session) -> bool {
     queried_id(query).is_some_and(|id| s.id.to_ascii_lowercase().starts_with(id.as_str()))
 }
 
-pub fn score(query: &str, name: Option<&str>, s: &Session, folder: &str) -> Option<i32> {
-    let by_id = id_matches(query, s).then_some(BY_ID);
-    let words = [name, Some(&s.title), Some(&s.last_prompt), Some(folder), s.cwd.to_str()]
-        .into_iter()
-        .flatten()
-        .flat_map(|text| {
-            // The toolkit only scores the first 256 characters; overlap chunks for longer prompts.
-            text.char_indices()
-                .step_by(192)
-                .map(move |(i, _)| fuzzy::score(query, &text[i..]).map(|m| m.score - if i == 0 { 0 } else { 5 }))
-        })
-        .flatten()
-        .max();
-    by_id.max(words)
+/// How well `query` matches a session: [`BY_ID`] when it names the session's id, else the
+/// words' match (see [`search`]); `None` when it does not match.
+pub fn score(query: &Query, f: &SessionFields) -> Option<i32> {
+    let by_id = id_matches(query.raw(), f.session).then_some(BY_ID);
+    by_id.max(query.score(&f.search()))
 }
 
+/// The candidates `query` matches, best first, newer first among equals.
 pub fn rank<'a>(query: &str, candidates: impl IntoIterator<Item = (usize, SessionFields<'a>)>) -> Vec<usize> {
+    let query = Query::parse(query);
     let mut ranked: Vec<_> = candidates
         .into_iter()
         .filter_map(|(i, f)| {
-            let quality = if query.is_empty() { 0 } else { score(query, f.name, f.session, f.folder)? };
+            let quality = if query.is_empty() { 0 } else { score(&query, &f)? };
             Some((std::cmp::Reverse((quality, f.session.last_active_ms)), i))
         })
         .collect();
@@ -146,10 +140,34 @@ pub fn rank<'a>(query: &str, candidates: impl IntoIterator<Item = (usize, Sessio
     ranked.into_iter().map(|(_, i)| i).collect()
 }
 
+/// What a session is searched by, beside its own fields.
 pub struct SessionFields<'a> {
     pub name: Option<&'a str>,
     pub session: &'a Session,
     pub folder: &'a str,
+    pub topic: Option<&'a str>,
+    /// The project's name, where the list groups by project.
+    pub project: Option<&'a str>,
+}
+
+impl<'a> SessionFields<'a> {
+    pub fn new(session: &'a Session, name: Option<&'a str>, folder: &'a str) -> Self {
+        Self { name, session, folder, topic: None, project: None }
+    }
+
+    pub(crate) fn search(&self) -> Fields<'a> {
+        let s = self.session;
+        Fields {
+            name: self.name,
+            title: &s.title,
+            prompt: &s.last_prompt,
+            folder: self.folder,
+            path: s.cwd.to_str().unwrap_or_default(),
+            branch: s.branch.as_deref(),
+            topic: self.topic,
+            project: self.project,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -176,28 +194,53 @@ mod tests {
     #[test]
     fn better_match_then_newer_and_all_search_fields() {
         let mut list = crate::demo::scan(&crate::demo::config()).sessions;
+        list.truncate(5);
+        for (i, s) in list.iter_mut().enumerate() {
+            s.last_active_ms = 1_000 - i as u64;
+            s.title = format!("Session {i}");
+            s.last_prompt = String::new();
+            s.branch = None;
+        }
         list[0].title = "A loose a-b-c".into();
         list[1].title = "ABC older".into();
         list[2].last_prompt = "Unique needle from user".into();
-        list[3].last_prompt = format!("{}needle in the end", "z".repeat(472));
+        list[3].last_prompt = format!("{}needle in the end", "z ".repeat(472));
+        list[4].title = "abc".into();
+        list[4].branch = Some("feat/abc-thing".into());
         let candidates = || {
-            list.iter().take(4).enumerate().map(|(i, session)| {
-                (
-                    i,
-                    SessionFields {
-                        session,
-                        folder: if i == 2 { "xyz-folder" } else { "" },
-                        name: (i == 3).then_some("ABC renamed"),
-                    },
-                )
+            list.iter().enumerate().map(|(i, session)| {
+                let folder = if i == 2 { "xyz-folder" } else { "" };
+                (i, SessionFields::new(session, (i == 3).then_some("ABC renamed"), folder))
             })
         };
-        assert_eq!(rank("ABC", candidates())[..2], [1, 3]);
+        // The exact title first, then title or name words, newest first; letters spread
+        // through "a-b-c" are not "abc".
+        assert_eq!(rank("ABC", candidates()), [4, 1, 3]);
         assert_eq!(rank("unique needle", candidates()), [2]);
         assert_eq!(rank("xyz-folder", candidates()), [2]);
+        assert_eq!(rank("xyzfolder", candidates()), [2], "a fuzzy folder");
         assert_eq!(rank("renamed", candidates()), [3]);
         assert_eq!(rank("needle in the end", candidates()), [3]);
-        assert_eq!(rank("", candidates()), [0, 1, 2, 3]);
+        assert_eq!(rank("thing", candidates()), [4], "the branch");
+        assert_eq!(rank("title:needle", candidates()), Vec::<usize>::new());
+        assert_eq!(rank("", candidates()), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_word_in_the_title_beats_the_same_word_in_a_newer_prompt() {
+        let mut list = crate::demo::scan(&crate::demo::config()).sessions;
+        list.truncate(3);
+        list[0].last_active_ms = 3;
+        list[0].title = "Other".into();
+        list[0].last_prompt = "check the turkish subtitles".into();
+        list[1].last_active_ms = 2;
+        list[1].title = "Turkish subtitle proofread".into();
+        list[2].last_active_ms = 1;
+        list[2].title = "Other".into();
+        list[2].cwd = r"C:\work\turkish-subs".into();
+        let candidates = || list.iter().enumerate().map(|(i, s)| (i, SessionFields::new(s, None, "")));
+        assert_eq!(rank("turkish sub", candidates()), [1, 2, 0]);
+        assert_eq!(rank("prompt:turkish", candidates()), [0]);
     }
 
     #[test]
@@ -210,8 +253,7 @@ mod tests {
         // An older title that names the id's start word for word still comes after the id.
         list[2].title = "notes on 7f00e2aa".into();
         list[0].title = "Fix the parser".into();
-        let candidates =
-            || list.iter().enumerate().map(|(i, session)| (i, SessionFields { session, folder: "", name: None }));
+        let candidates = || list.iter().enumerate().map(|(i, session)| (i, SessionFields::new(session, None, "")));
         assert_eq!(rank("0a1b2c3d-1111-4222-8333-444455556666", candidates()), [0]);
         assert_eq!(rank("0A1B2C3D-1111-4222-8333-444455556666", candidates()), [0], "any case");
         assert_eq!(rank("0a1b2c3d-1111", candidates()), [0]);

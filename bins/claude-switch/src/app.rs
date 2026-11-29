@@ -176,6 +176,8 @@ impl AppState {
                 }
             }
             Target::UndoHide => self.undo_hidden(now),
+            Target::SearchInConversations => self.toggle_conversation_search(now),
+            Target::SearchField(field) => self.pick_field(field),
             Target::InfoClose => self.info = None,
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
@@ -190,6 +192,7 @@ impl AppState {
     }
 
     pub(crate) fn after_search(&mut self) {
+        self.forget_empty_scope();
         if self.conversation_search.on {
             self.restart_conversation_search(std::time::Instant::now());
         }
@@ -381,6 +384,10 @@ impl AppState {
                     self.after_search();
                 }
                 KeyName::Escape => self.focus = Focus::List,
+                KeyName::Enter if self.offers_conversation_search() => self.toggle_conversation_search(now),
+                KeyName::Left | KeyName::Right if mods.alt && !mods.ctrl && self.step_field(name == KeyName::Right) => {
+                    self.key_used = true;
+                }
                 KeyName::Enter => self.command(now, actions::OPEN_LAST, None),
                 KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown => {
                     list::key(self, &name);

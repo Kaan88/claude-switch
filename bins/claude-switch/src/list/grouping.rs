@@ -7,7 +7,8 @@ use claude_switch_core::grouping::{self, Activity, Mode, Project};
 use claude_switch_core::sessions::{ScanCache, Stamp, folder_key, folder_name};
 use mdshared_app::job::Job;
 
-use crate::list::model::{self, BUCKETS, Calendar, Filter};
+use crate::list::model::{self, BUCKETS, Calendar, Filter, SessionFields};
+use crate::list::search::{MEANING, Query};
 use crate::state::{AppState, ViewGroup};
 
 mod related;
@@ -93,7 +94,8 @@ impl AppState {
 
     pub fn project_groups(&mut self, now: u64, offset: i32) -> Vec<ViewGroup> {
         let calendar = Calendar::at(now, offset);
-        let query = self.search.text().trim();
+        // A search with no word yet (`in:` before its first letter) is no search at all.
+        let query = Some(self.search.text().trim()).filter(|q| !crate::list::search::is_blank(q)).unwrap_or("");
         let archive = self.filter == Filter::Archived;
         let newest = |&i: &usize| (std::cmp::Reverse(self.sessions[i].last_active_ms), i);
         self.grouping.topics = self.sessions.iter().any(|s| self.marks.topic(&s.id).is_some())
@@ -110,6 +112,8 @@ impl AppState {
         // filter than All or Hidden is chosen.
         let id_filter = matches!(self.filter, Filter::All | Filter::Hidden);
         let mut by_id: Vec<usize> = Vec::new();
+        let parsed = Query::parse_in(query, self.search_scope);
+        let by_project = mode == Mode::Projects && !self.config.group_by_folder;
         let mut rows: Vec<_> = self
             .sessions
             .iter()
@@ -123,22 +127,22 @@ impl AppState {
                 if !self.list_session_visible(s, !query.is_empty()) {
                     return None;
                 }
-                if !query.is_empty() {
-                    let matched = model::score(query, self.marks.name(&s.id), s, &folder_name(&s.cwd)).is_some()
-                        || s.branch.as_ref().is_some_and(|b| mdshared_app::fuzzy::score(query, b).is_some())
-                        || self.marks.topic(&s.id).is_some_and(|t| mdshared_app::fuzzy::score(query, t).is_some())
-                        || self.meaning_match(&s.id, query)
-                        || (mode == Mode::Projects
-                            && !self.config.group_by_folder
-                            && self.project(i).is_some_and(|p| mdshared_app::fuzzy::score(query, &p.name).is_some()));
-                    if !matched {
-                        return None;
-                    }
+                if query.is_empty() {
+                    return Some((0, i));
                 }
-                Some(i)
+                let folder = folder_name(&s.cwd);
+                let fields = SessionFields {
+                    topic: self.marks.topic(&s.id),
+                    project: by_project.then(|| self.project(i).map(|p| p.name.as_str())).flatten(),
+                    ..SessionFields::new(s, self.marks.name(&s.id), &folder)
+                };
+                let meaning = || (!parsed.has_filters() && self.meaning_match(&s.id, query)).then_some(MEANING);
+                Some((model::score(&parsed, &fields).or_else(meaning)?, i))
             })
             .collect();
-        rows.sort_unstable_by_key(newest);
+        // Better matches first within each group, newest first among equals.
+        rows.sort_unstable_by_key(|&(score, i)| (std::cmp::Reverse(score), newest(&i)));
+        let rows: Vec<usize> = rows.into_iter().map(|(_, i)| i).collect();
         by_id.sort_unstable_by_key(newest);
 
         let mut groups = Vec::<ViewGroup>::new();
@@ -186,6 +190,9 @@ impl AppState {
         }
         if mode == Mode::Threads {
             for g in &mut groups {
+                // Threads come in match order; a thread's own rows stay newest first, so its
+                // first row's "earlier" count holds.
+                g.rows.sort_unstable_by_key(newest);
                 if g.rows.len() > 1 {
                     self.grouping.earlier.insert(g.rows[0], g.rows.len() - 1);
                     if query.is_empty() && !self.grouping.expanded.contains(&g.key) {

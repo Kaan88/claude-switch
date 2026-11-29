@@ -1352,12 +1352,63 @@ are not resolved separately. See [Session organization](#session-organization) f
 Only the visible rows and sticky heading are drawn. Mode and Show hidden are config preferences.
 
 Rows show the latest `last-prompt` record (`lastPrompt`) or real user message found in the
-bounded transcript tail. Search and the quick switcher match the local name, original title,
-last prompt and folder, and a session id: the whole id or a prefix of at least eight hex digits,
-alone, or after `--resume` in a pasted line (`claude --resume <id>`), which ranks that session
-first; in the Sessions list it goes into a first group, "Session id", also when hidden, archived or
-a worker's (with the All or Hidden filter), its row showing that state as usual; the switcher orders by fuzzy match quality, then recency. Opening from
-it uses the existing resume checks, and Ctrl+Enter opens the other-account menu.
+bounded transcript tail.
+
+**Search** (the box above the list, `list/search.rs`) and the quick switcher share one matcher.
+The search splits into words and `"quoted phrases"`; every word must match somewhere in the
+session, case aside (Unicode case folding). Long texts (the original title, the last prompt and
+the path) match a word only where one of their words, or a camelCase part of one, begins with it
+("server" in "HTTPServer" too, but not "s" in "PDFs" or "APIs"), or begins a run of whole words
+with the separators dropped ("turkishsub" for "Turkish subtitle"; a one-letter word does not
+join, and a search word with a single letter or digit, such as `c++`, is never taken as such a
+run). Quotes and brackets around a typed word (`'turkish'`, `` `parser` ``, curly quotes,
+`(draft)`) and sentence punctuation after it (`parser.`, `B,`) are not looked for. A search word
+that then begins with `. # - @ $ ~ / +`, a symbol or an emoji (`.env`, `#42`, `--resume`) matches
+as written, anywhere, after a path's start (`~/`, `./`, `../`) is dropped and with either slash
+matching either; so does a word with no letter or digit at all (`&` in "R & D", `=>`); other
+punctuation in front (`_private`) reaches the letters after it.
+Short labels (the local name, the folder name, the branch, the
+topic and, where the list groups by project, the project name) take those and also the toolkit's
+fuzzy match, but only one whose runs of consecutive matched letters each begin a word or are at
+least three letters long ("tdk" for "turkish-dub-kit", "claudeswitch" for "claude-switch"), so
+letters scattered through a long text never count. A phrase matches as a substring, runs of
+whitespace as one space. A word or phrase may be limited to a field: `title:` (the local name or
+the original title), `name:` (the local name only), `folder:` or `in:` (the folder name or path),
+`prompt:` (the last prompt), `branch:`; keys in any case, combinable with plain words
+(`turkish prompt:"fix the parser"`). A space after the colon is allowed (`title: turkish`): the
+next word is the filter's unless it is a filter itself. A filter with nothing after it is ignored, and an unknown
+`key:` is an ordinary word. A search with no word left (`in:` before its first letter, `title:""`,
+a lone `"`) is no search: the list and the quick switcher show what an empty box shows, archived
+sessions left out, threads and groups folded as before. Lowercasing `İ` gives `i` and a combining
+dot; the dot is dropped, so "istanbul" finds "İstanbul" and "İSTANBUL". The last prompt is read
+only for a word that matched nothing else. The box's tooltip lists the filters.
+
+While the box has text, a row of field chips (All, Title, Name, Folder, Prompt, Branch;
+`list/field_chips.rs`) shows under the filter chips, drawn and scaled to the column like them;
+the list moves down by the row and is unchanged without a search. A picked chip limits the words
+typed without a prefix to its field, as if each had its prefix. A typed prefix lights its chip
+when every word has that one prefix (`title:` alone counts while its word is being typed); picking
+a chip rewrites every typed prefix to its own, mixed ones too (Folder writes `in:`), and All drops
+every prefix, so the box and the chips agree and the picked chip lights; otherwise the picked chip
+stays lit. No chip is lit while the typed prefixes disagree with each other or with the picked chip
+(`prompt:x y` with Title picked), since no one chip then says where the words match; Alt+Left or
+Alt+Right then picks All, dropping them. Emptying the box forgets the chip.
+Alt+Left and Alt+Right in the box step through the chips; each chip has a tooltip naming its
+prefix.
+
+A session id is matched apart from the words: the whole id or a prefix of at least eight hex
+digits, alone, or after `--resume` in a pasted line (`claude --resume <id>`), which ranks that
+session first; in the Sessions list it goes into a first group, "Session id", also when hidden,
+archived or a worker's (with the All or Hidden filter), its row showing that state as usual.
+Matches rank by where each word matched, summed over the words: the whole local name or title
+first, then words of the name or title, a fuzzy name, the folder, branch, topic or project, the
+path, the prompt; recency breaks ties. The quick switcher lists in that order; the Sessions list
+keeps its groups (date, folder, project, thread or topic) and orders each group's rows that way
+(a thread's rows stay newest first; threads come in the order of their best match).
+Search by meaning adds sessions that matched no word after all of them, and stays out of a search
+with a filter. When the search finds nothing, the empty list offers **Search in conversations**
+(also Enter in the box), which opens In conversations with the same text. Opening from the
+switcher uses the existing resume checks, and Ctrl+Enter opens the other-account menu.
 
 The Waiting filter is a hint, not a process signal. A live session is waiting if its newest
 meaningful record is an assistant end-of-turn message, or assistant text without an explicit
@@ -1395,12 +1446,26 @@ uses the app's current account for Same, the next account for Other, or the conf
 
 ## Inside conversations
 
-**In conversations** (Ctrl+Shift+F in Sessions) is separate from title/folder search. After a
+**In conversations** (Ctrl+Shift+F in Sessions) is separate from the list's search. After a
 220 ms typing pause, the worker scans the indexed transcripts newest first. It searches case-insensitive
-literal terms in any order on one decoded text line, excluding metadata, sidechains, thinking, tool
+literal terms in any order on one decoded text line (the dot lowercasing `İ` leaves is dropped, as
+in the list, so "istanbul" finds "İstanbul"), excluding metadata, sidechains, thinking, tool
 outputs and pictures. It streams up to three highlighted excerpts per session and reports the remaining
 count when that file finishes. The list still honors visibility and status filters. Escape, clearing
-the field, or switching modes cancels the scan; there is no persistent index. The scanner reads in
+the field, or switching modes cancels the scan; there is no persistent index.
+The search takes the list's `title:`, `name:`, `folder:`/`in:` and `branch:` filters to pick which
+sessions are scanned, matched as in the list; the other words (a `prompt:` word among them, since
+the conversation holds the prompts) are the terms, so `in:cornell caustica` scans only sessions in
+a folder matching "cornell" for "caustica". Filters with no other word scan nothing and the status
+asks for a word, except that a word given to a filter across a space (`name: code-review`) is
+then looked for instead, as before that form took a word. The field
+chips show here too without Prompt: one lights when the filters all name its field, picking it
+rewrites them (mixed ones too), picking one with no filter typed adds its prefix at the end for the value to type (closing an open `"` first),
+and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
+text, but only a folder limit carries over as a filter: a Folder chip picked in the list becomes
+the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` stays. Any other
+chip, and a typed `title:`, `name:` or `branch:`, leaves its words plain, so they are what the
+conversations are searched for, as the button says. The scanner reads in
 64 KiB chunks, checks the top-level type before JSON parsing, and uses the transcript reader's
 48 MiB record cap. Incomplete and oversized records are skipped.
 
@@ -2650,7 +2715,7 @@ readable prompt, or one the model left out while answering others, is kept as a 
 (fingerprint, activity and model, no summary): it is not sent or counted again until its prompts
 change or, for a left-out one, another model is chosen (an earlier real summary of it stays), and markers are
 never searched, asked over, counted as kept summaries or used for subjects. A missing or damaged file is an empty cache;
-**Forget** removes it. While the setting is on, the list's search also matches a session when
+**Forget** removes it. While the setting is on, the list's search (without a field filter) also matches a session, after the literal matches, when
 every meaningful word of the search (one may miss from three or more; stop words and simple
 suffixes ignored) begins a word of its summary, keywords or subject, locally; Details shows the
 summary as **About**; Topics appears once any summary has a subject and its **By meaning** button

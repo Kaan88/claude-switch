@@ -84,3 +84,21 @@ fn edit_topic_in_the_same_review_and_reject_an_invalid_edit_before_saving_either
     assert_eq!(st.marks.topic(&id), Some("Navigation regression"));
     assert_eq!(st.marks.name(&id), Some("Generated"));
 }
+
+#[test]
+fn a_filter_waiting_for_its_word_switches_like_an_empty_search() {
+    let ids = |text: &str| {
+        let mut st = demo_state();
+        st.quick_switcher();
+        crate::dialogs::text_input(&mut st, text);
+        let Some(Dialog::Session(panel)) = &st.dialog else { panic!("no switcher") };
+        let Mode::Switch(picker) = &panel.mode else { panic!("not the switcher") };
+        let archived = picker.hits.iter().any(|h| st.is_archived(&st.sessions[st.by_id[&h.id]]));
+        (picker.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), archived)
+    };
+    let (empty, archived) = ids("");
+    assert!(!empty.is_empty() && !archived, "archived sessions stay out of an empty search");
+    for blank in ["in:", "title:", "branch:", "title:\"\"", "\""] {
+        assert_eq!(ids(blank), (empty.clone(), false), "{blank}");
+    }
+}

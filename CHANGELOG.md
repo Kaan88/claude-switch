@@ -10,6 +10,39 @@
   that does not show Claude Code's input box (a prompt too tall for the terminal among them).
   In the first moment after Chat first sees such a call, a message or command waits instead of
   going at once.
+- Sessions search no longer matches letters scattered through a long prompt or title, so a word
+  that no session is about finds nothing. Prompts, titles and paths match whole words or word
+  starts; names, folders, branches and topics still match loosely, but only by word starts or
+  runs of letters. Every word must match, and `"a phrase"` matches as written.
+- Search results rank the exact name or title first, then words in the name or title, then the
+  folder, then the prompt, newest first among equals. The quick switcher uses the same search.
+- Search filters: `title:`, `name:`, `folder:` (or `in:`), `prompt:` and `branch:`, combinable
+  with plain words, also with a space after the colon (`title: turkish`). The search box's
+  tooltip lists them.
+- A search word that starts with punctuation or is an emoji (`.env`, `#42`, `--resume`) matches
+  as written, and `~/.claude` or `./src` finds the path; `c++` no longer finds every word
+  starting with "c"; "server" finds "HTTPServer", while "fs" does not find "PDFs". Quotes and
+  brackets around a word (`'turkish'`, `(draft)`) and a full stop or comma after it are ignored.
+- In conversations, `name: code-review` with nothing else typed looks for "code-review", and
+  filters alone ask for a word to look for.
+- When the search finds nothing, **Search in conversations** (or Enter) looks for the same text
+  in prompts and replies.
+- While you search, a row of chips (All, Title, Name, Folder, Prompt, Branch) limits the words
+  to one field. Typing a prefix such as `title:` lights its chip, and picking a chip rewrites the
+  prefixes, mixed ones too, so the picked chip lights. Alt+Left and Alt+Right switch chips from
+  the search box.
+- **In conversations** (Ctrl+Shift+F) takes `title:`, `name:`, `folder:` (or `in:`) and `branch:`
+  to choose which sessions to search: `in:cornell caustica` looks for "caustica" only in sessions
+  in a "cornell" folder. Its chips do the same, without Prompt. When you switch from the list,
+  a folder filter (the Folder chip, `in:` or `folder:`) carries over; other chips and filters
+  turn back into plain words, which are then searched for in the conversations.
+- A filter with nothing typed after it yet, such as `in:`, shows the list as an empty search
+  does: archived sessions stay hidden and threads and groups stay folded. The quick switcher
+  does the same.
+- The All chip clears every field prefix, in the list as in conversations, and is not lit while
+  a field filter still applies.
+- Search finds "İstanbul" when you type "istanbul" or "ISTANBUL", in the list and in
+  conversations.
 
 ## 0.1.8 (2026-11-29)
 

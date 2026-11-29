@@ -138,12 +138,12 @@ impl AppState {
         if self.filter == Filter::Archived && self.archive_count == 0 {
             self.filter = Filter::All;
         }
-        if self.conversation_search.on && (self.filter != Filter::Archived || !self.search.text().trim().is_empty()) {
+        let no_query = crate::list::search::is_blank(self.search.text());
+        if self.conversation_search.on && (self.filter != Filter::Archived || !no_query) {
             self.project_conversation_search();
             return;
         }
         let groups = self.project_groups(now, offset);
-        let no_query = self.search.text().trim().is_empty();
         let scroll = self.sections.scroll;
         self.sections = Sections::new(self.sections.view, ROW_H);
         self.row_locations.clear();
