@@ -452,6 +452,25 @@ mod tests {
         make_junction(&other.cli_dir.join("projects"), &elsewhere).unwrap();
         assert_eq!(memory_root(&roots, &other), None);
 
+        // A symbolic link counts as a junction does: to the first account's `projects` it is
+        // linked, to another folder it is not. Making one needs a right not every user has, so
+        // this part is skipped where Windows refuses.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            let sym = further(&roots, "sym", "Sym");
+            std::fs::create_dir_all(&sym.cli_dir).unwrap();
+            if symlink_dir(p.join("projects"), sym.cli_dir.join("projects")).is_ok() {
+                assert_eq!(memory_root(&roots, &sym), Some(root.clone()), "a symbolic link");
+                let away = further(&roots, "away", "Away");
+                std::fs::create_dir_all(&away.cli_dir).unwrap();
+                symlink_dir(&elsewhere, away.cli_dir.join("projects")).unwrap();
+                assert_eq!(memory_root(&roots, &away), None, "a symbolic link to another folder");
+            } else {
+                eprintln!("symbolic links cannot be made here: that part was skipped");
+            }
+        }
+
         // The first account's whole folder moved behind a link: the real one is named.
         let moved = TempDir::new("sh-memory-moved");
         let roots = moved.roots();

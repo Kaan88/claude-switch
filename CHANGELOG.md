@@ -26,7 +26,9 @@
   - A `settings.json` that starts with a byte-order mark is shared, and keeps its mark.
   - An account whose settings could not be written, such as a read-only file, gets them at the
     next sync. Before, its old settings came back to every account at the next sync and undid the
-    change.
+    change. If you change a setting in that account meanwhile, both changes are kept; where both
+    changed the same setting, that account's newer value stays.
+  - A `.claude.json` that starts with a byte-order mark is shared too, and keeps its mark.
 - Chat shows a permission request taller than the terminal, such as creating a memory file, as a
   card. Before, it said "Answer the permission question in the terminal." While the terminal is
   hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude

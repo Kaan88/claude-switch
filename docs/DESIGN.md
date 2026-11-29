@@ -138,9 +138,22 @@ settings, which differ from the ones just synced. Read plainly at the next sync 
 one changed copy, and it would win: the change would be undone in every account. So the sync
 records what such an account held when the write failed (`behind` in `settings-sync.json`, and
 `behindPrefs` for the `/config` choices of a `.claude.json`). While its copy still equals that
-record it is not a change and is written again; once it holds anything else, that is a change as
-usual. A `.claude.json` is written only for the keys the sync changed, so a failure there never
-rewrites the others.
+record it is not a change and is written again. The record stays while the account is not
+brought in line: also over a sync that could not read its file, or found no `.claude.json`. It
+goes when the account leaves the sharing.
+
+Once the account holds something else, that is a change made on top of its old settings. It is
+joined with the change the account missed (`join_behind`, a three-way merge: the record is the
+base), so both survive: each side keeps what only it changed, down to the entries of a setting
+that is an object (`permissions.allow`, `env.NAME`, a hook event). Where both changed the same
+setting, the account's value stays, as the newer edit, and the sync's report names the account
+and the setting (`kept`). The joined settings then go to every account as any change does, the
+account itself included. A `/config` choice in `.claude.json` is one value, so there the
+account's new value simply wins.
+
+A `.claude.json` is written only for the keys the sync changed, so a failure there never
+rewrites the others, and the report names a preference only for the files that were written. A
+byte-order mark at its start is read past and kept, as in `settings.json`.
 
 **Memory without asking: Claude Code is told where the memory is.** Claude Code keeps a
 project's auto-memory in `<config dir>\projects\<project>\memory\*.md`. In a further account that
