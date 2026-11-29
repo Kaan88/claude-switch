@@ -129,42 +129,91 @@ const COVER_READ: u64 = 8 * 1024 * 1024;
 /// queued item, a compaction, a queued command, a kind Switch does not know.
 ///
 /// The UI checks this several times a tick: what was read for a (file, summary) is remembered,
-/// so each appended byte is parsed once. A change, once found, stays one: a file that shrank
-/// and grew again is never read from the old offset as if it had only grown.
+/// so each appended byte is parsed once, and a change, once found, stays one. A shrink or a
+/// rewrite at the same size is caught only when a check lands between it and the next growth:
+/// one that grew back meanwhile is read from the last offset as if it had only grown.
 pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
-    use std::collections::HashMap;
-    /// Per (transcript, summary): the file as last read through, and whether it still covers.
-    type Read = HashMap<(PathBuf, Stamp), (Stamp, bool)>;
-    static READ: Mutex<Option<Read>> = Mutex::new(None);
     let Some(now) = stamp(file) else { return false };
-    let key = (file.to_owned(), sampled);
-    let Ok(mut read) = READ.lock() else { return false };
-    let read = read.get_or_insert_with(HashMap::new);
-    let (last, still) = read.get(&key).copied().unwrap_or((sampled, true));
-    if !still {
-        return false;
-    }
-    if now == last {
-        return true;
-    }
-    // Not grown since the last read (shorter, or as long but written again), or grown past what
-    // is read through: a change for good.
-    let ok = if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
-        false
-    } else {
-        // A record still being written is a change for now, but is read again once complete.
-        let Some(ok) = appended_bookkeeping(file, last.1, now.1) else { return false };
-        ok
-    };
-    if read.len() > 64 {
-        // Forget what can be read again from the summary's offset; a change found is kept.
-        read.retain(|_, (_, still)| !*still);
-        if read.len() > 64 {
-            read.clear();
+    with_covers(|read| read.check(file, sampled, now)).unwrap_or(false)
+}
+
+impl Covers {
+    fn check(&mut self, file: &std::path::Path, sampled: Stamp, now: Stamp) -> bool {
+        let read = self;
+        let key = (file.to_owned(), sampled);
+        read.clock += 1;
+        let clock = read.clock;
+        let (last, still) = match read.entries.get_mut(&key) {
+            Some(entry) => {
+                entry.used = clock;
+                (entry.last, entry.still)
+            }
+            None => (sampled, true),
+        };
+        if !still {
+            return false;
         }
+        if now == last {
+            return true;
+        }
+        // Not grown since the last read (shorter, or as long but written again), or grown past what
+        // is read through: a change for good.
+        let ok = if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
+            false
+        } else {
+            // A record still being written is a change for now, but is read again once complete.
+            let Some(ok) = appended_bookkeeping(file, last.1, now.1) else { return false };
+            ok
+        };
+        read.entries.insert(key, Covered { last: now, still: ok, used: clock });
+        // Summaries still in use are checked every tick, so the least recently checked go first.
+        while read.entries.len() > COVERS_KEPT {
+            let Some(oldest) = read.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            read.entries.remove(&oldest);
+        }
+        ok
     }
-    read.insert(key, (now, ok));
-    ok
+}
+
+/// What `covers` read per (transcript, summary).
+#[derive(Default)]
+struct Covers {
+    entries: std::collections::HashMap<(PathBuf, Stamp), Covered>,
+    /// Counts checks: the order entries were last used in.
+    clock: u64,
+}
+
+struct Covered {
+    /// The file as last read through.
+    last: Stamp,
+    /// Whether it still covers the summary (false for good).
+    still: bool,
+    used: u64,
+}
+
+/// More (transcript, summary) pairs than are ever in use at once.
+const COVERS_KEPT: usize = 64;
+
+#[cfg(not(test))]
+fn with_covers<R>(f: impl FnOnce(&mut Covers) -> R) -> Option<R> {
+    static COVERS: Mutex<Option<Covers>> = Mutex::new(None);
+    Some(f(COVERS.lock().ok()?.get_or_insert_with(Covers::default)))
+}
+
+/// Per test thread, so that one test's evictions do not reach another's entries.
+#[cfg(test)]
+fn with_covers<R>(f: impl FnOnce(&mut Covers) -> R) -> Option<R> {
+    thread_local!(static COVERS: std::cell::RefCell<Covers> = std::cell::RefCell::default());
+    Some(COVERS.with(|read| f(&mut read.borrow_mut())))
+}
+
+/// Forgets what `covers` read for summaries no longer in use: only those in `live` (made, held,
+/// or waiting for their `/clear`) can still be checked.
+pub(crate) fn forget_covers_except(live: &[(PathBuf, Stamp)]) {
+    with_covers(|read| read.entries.retain(|(file, stamp), _| live.iter().any(|(f, s)| f == file && s == stamp)));
 }
 
 /// Whether the complete records in `file` from `from` to `to` are bookkeeping only; `None` while
@@ -237,9 +286,15 @@ enum Left {
     Cursor(BackgroundCursor),
     /// A left transcript. Its watch is opened at the switch, so that a later delete (Switch's
     /// own, after an in-place handover) does not stop it from being read to the end. `ready`:
-    /// the watch already started from the work carried before it. `partial`: since when its last
-    /// record has been seen still being written.
-    Transcript { file: PathBuf, floor: u64, watch: Option<Box<BackgroundWatch>>, ready: bool, partial: Option<Instant> },
+    /// the watch already started from the work carried before it. `partial`: how far it was read
+    /// and since when, while its last record has been seen still being written with no progress.
+    Transcript {
+        file: PathBuf,
+        floor: u64,
+        watch: Option<Box<BackgroundWatch>>,
+        ready: bool,
+        partial: Option<(u64, Instant)>,
+    },
 }
 
 /// How long a left transcript may end in a record still being written before it counts as lost.
@@ -327,16 +382,22 @@ impl Cursor {
                     if !std::mem::replace(ready, true) {
                         watch.inherit(self.carry.clone());
                     }
-                    let read = match watch.poll(yield_now) {
-                        Ok(BackgroundProgress::Scanning) => return Some(Background::Scanning),
-                        Ok(BackgroundProgress::Ready(_)) => true,
+                    let polled = watch.poll(yield_now);
+                    if matches!(polled, Ok(BackgroundProgress::Partial)) {
                         // The last record is still being written: read it again on the next poll.
-                        // Only one never completed within the grace counts as lost.
-                        Ok(BackgroundProgress::Partial)
-                            if partial.get_or_insert_with(Instant::now).elapsed() < PARTIAL_GRACE =>
-                        {
+                        // Only one with no progress for the whole grace counts as lost; a record
+                        // read further since the last poll (or another one) starts it again.
+                        let offset = watch.offset();
+                        if partial.is_none_or(|(at, _)| at != offset) {
+                            *partial = Some((offset, Instant::now()));
+                        }
+                        if partial.is_some_and(|(_, since)| since.elapsed() < PARTIAL_GRACE) {
                             return Some(Background::Scanning);
                         }
+                    }
+                    let read = match polled {
+                        Ok(BackgroundProgress::Scanning) => return Some(Background::Scanning),
+                        Ok(BackgroundProgress::Ready(_)) => true,
                         // Keep what it read; the rest of that transcript is unknown.
                         Ok(BackgroundProgress::Partial) | Err(_) => false,
                     };
@@ -711,6 +772,23 @@ impl AppState {
         on
     }
 
+    /// Every automatic summary that can still be checked against its transcript: the one being
+    /// made or held, and each in-place job's (unsaved, saved, or guarding its `/clear`).
+    fn summaries_in_use(&self) -> Vec<(PathBuf, Stamp)> {
+        let mut live: Vec<_> =
+            self.compact.auto.making.iter().map(|making| (making.session.file.clone(), making.stamp)).collect();
+        for tab in &self.tabs.list {
+            if let Some(job) = &tab.in_place {
+                live.extend(job.pending_auto.iter().map(|pending| (pending.file.clone(), pending.stamp)));
+                live.extend(job.auto_basis.clone());
+            }
+            if let Some(pane) = &tab.pane {
+                live.extend(pane.chat.job_clear_basis());
+            }
+        }
+        live
+    }
+
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
         if self.take_auto_samples(now) {
@@ -719,6 +797,7 @@ impl AppState {
         if let Some(at) = self.take_auto_handover(now) {
             cx.wake_at(at);
         }
+        forget_covers_except(&self.summaries_in_use());
         // Tabs started with compaction off stay watched even after the setting goes Off.
         let watched = self.tabs.list.iter().any(watching);
         let settling: Vec<_> = self
@@ -1526,13 +1605,54 @@ mod tests {
         auto.attach("b", || 0, Some(&b), true);
         let cursor = auto.background_cursor.clone();
         assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
-        for left in &mut cursor.lock().unwrap().lefts {
-            if let Left::Transcript { partial: Some(since), .. } = left {
-                *since = Instant::now().checked_sub(PARTIAL_GRACE).unwrap();
+        let expire = || {
+            for left in &mut cursor.lock().unwrap().lefts {
+                if let Left::Transcript { partial: Some((_, since)), .. } = left {
+                    *since = Instant::now().checked_sub(PARTIAL_GRACE).unwrap();
+                }
             }
-        }
+        };
+        // Read further since the last poll (the record grew, or another began): the grace starts
+        // again, so two half-written states 20 seconds apart are not a lost file.
+        expire();
+        append(&a, "tion\"}\n{\"type\":\"last-pro");
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Scanning));
+        // No progress for the whole grace: lost.
+        expire();
         assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Unreadable));
         assert!(auto.carries_from().is_empty() && cursor.lock().unwrap().uncertain);
+    }
+
+    #[test]
+    fn a_stored_change_is_kept_while_its_summary_is_in_use_and_forgotten_once_it_ends() {
+        let folder = crate::testing::Scratch::created("cs-auto-covers-kept");
+        let file = folder.join("s.jsonl");
+        let base = "{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}\n";
+        let bookkeeping = "{\"type\":\"last-prompt\"}\n";
+        std::fs::write(&file, base).unwrap();
+        let sampled = stamp(&file).unwrap();
+        append(&file, bookkeeping);
+        assert!(covers(&file, sampled));
+        std::fs::write(&file, "").unwrap();
+        assert!(!covers(&file, sampled), "shrank: stored");
+        // Many more summaries than are kept are checked meanwhile; this one is checked every tick
+        // too, as a summary in use is.
+        for n in 0..(COVERS_KEPT + 10) {
+            let other = folder.join(format!("o{n}.jsonl"));
+            std::fs::write(&other, base).unwrap();
+            let at = stamp(&other).unwrap();
+            append(&other, bookkeeping);
+            assert!(covers(&other, at));
+            assert!(!covers(&file, sampled));
+        }
+        // Grown back to what was read, ending in bookkeeping: still the change it was.
+        std::fs::write(&file, format!("{base}{bookkeeping}")).unwrap();
+        assert!(!covers(&file, sampled), "not forgotten while in use");
+        forget_covers_except(&[(file.clone(), sampled)]);
+        assert!(!covers(&file, sampled), "kept while its summary is in use");
+        // Its summary ended: forgotten (a summary not in use is never checked again).
+        forget_covers_except(&[]);
+        assert!(covers(&file, sampled), "read afresh from the summary's offset");
     }
 
     #[test]

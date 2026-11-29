@@ -417,12 +417,12 @@ impl Chat {
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.last_terminal_input = Some(Instant::now());
         question::disarm_handover_read(self, "the user sent terminal input");
-        // The handover's /clear waiting for its Enter is let go of: say that the user's typing
-        // stopped it (their own Enter may have run it), not that Claude Code refused it.
-        let clear_waiting = self.job_clear_before_enter();
+        // The handover's /clear not entered yet is let go of: say that the user's typing stopped
+        // it (their own Enter may have run it), not that Claude Code refused it.
+        let terminal = self.job_clear_terminal_reason();
         self.interrupt_submission();
-        if clear_waiting {
-            self.clear_withheld = Some(submission::WITHHELD_TERMINAL);
+        if let Some(why) = terminal {
+            self.clear_withheld = Some(why);
         }
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).

@@ -1841,6 +1841,72 @@ fn a_handovers_clear_not_taken_after_its_enter_stops_it_and_a_stopped_jobs_clear
 }
 
 #[test]
+fn terminal_input_while_a_handovers_clear_is_taken_back_and_an_enter_that_may_have_gone_say_what_happened() {
+    use crate::handover_in_place::Stage;
+    let scratch = crate::testing::Scratch::created("cs-clear-terminal-reasons");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    let withdrawing = |f: &mut Live| {
+        f.chat().staging.owned.as_ref().is_some_and(|owned| matches!(owned.step, OwnedStep::Withdraw { .. }))
+    };
+
+    // Entered, not taken, being taken back off: the user types. Switch did enter it, so the
+    // reason says it was not taken and may still be on the input.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"/clear".to_vec(), b"\r".to_vec()]);
+    f.pass(SECOND * 4);
+    assert!(withdrawing(&mut f));
+    f.tab().pane.as_mut().unwrap().note_terminal_input();
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_TERMINAL_NOT_TAKEN));
+    assert!(!WITHHELD_TERMINAL_NOT_TAKEN.contains("did not enter"));
+
+    // The Enter could not be written, the line is being taken back off: the user types.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    assert!(withdrawing(&mut f));
+    f.tab().pane.as_mut().unwrap().note_terminal_input();
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_TERMINAL_ENTER_FAILED));
+    assert!(WITHHELD_TERMINAL_ENTER_FAILED.contains("may still be on the CLI input"));
+    settle_with(&mut f, "/clear");
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("may still be on the CLI input"), "{notice}");
+
+    // The Enter reported a failure, yet the input is empty before any Ctrl+U: it may have run.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let token = handover_job(&mut f, Stage::Follow);
+    job_clear(&mut f, token, &file);
+    f.chat().fail_enter_once = true;
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND / 10);
+    f.writes();
+    input_holds(&mut f, "");
+    f.pass(SECOND);
+    assert!(!f.writes().iter().any(|w| w == b"\x15"), "nothing to take off");
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_ENTER_UNSURE));
+    assert_eq!(f.chat().error, Some(CLEAR_MAY_HAVE_RUN));
+    let now = f.now;
+    assert!(f.app.in_place_tick(now));
+    let notice = f.app.info.as_ref().map(|i| i.message().to_owned()).unwrap_or_default();
+    assert!(notice.contains("/clear may have run") && !notice.contains("taken off"), "{notice}");
+}
+
+#[test]
 fn the_users_own_clear_is_never_held_by_a_handovers_guard() {
     use crate::handover_in_place::Stage;
     let scratch = crate::testing::Scratch::created("cs-clear-own");

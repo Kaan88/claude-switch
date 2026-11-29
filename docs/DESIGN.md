@@ -1003,7 +1003,8 @@ most four; one dropped beyond that makes the newest attachment unverified. A lef
 that cannot be opened (gone before the switch) or read to its end, wherever it is in the list,
 leaves what it launched unknown. One that ends in a record Claude Code is still writing (no final
 newline yet) is not lost: it counts as still being checked and is read again on the next poll,
-and only a record still incomplete after 20 seconds makes it lost. For a lost one, that work may still report into every later session of the
+and only 20 seconds without any progress make it lost (a record that grew, or a new one begun,
+since the last poll starts the 20 seconds again). For a lost one, that work may still report into every later session of the
 process, so this attachment and every later one in that process count as unverified, and their
 automatic handover pauses after the wait below and offers the manual command. A new process
 carries nothing and starts verified.
@@ -1036,9 +1037,13 @@ again), or more than 8 MiB appended all count as a change
 (`file-history-delta` and `permission_retry` records among them: the owner's transcripts never
 show them after a turn, and a permission retry carries text Claude hears at the next prompt).
 What was read is remembered per transcript and summary (the size and modification time read
-through), so each appended byte is parsed once, and a change once found stays one: a file that
-shrank, or was written again at the same size, never counts as covered again, even if it then
-grows with bookkeeping only. While the tab's identity is being rechecked (the tab has
+through), so each appended byte is parsed once, and a change once found stays one: a file seen
+shorter, or seen at the same size with a new modification time, never counts as covered again,
+even if it then grows with bookkeeping only. Such a rewrite is caught only when a check lands
+between it and the next growth; the summary is checked every tick while it is in use, so the
+gap is short. What was read is kept for every summary still in use (being made, held, unsaved
+or saved in an in-place job, or guarding its `/clear`) and dropped once it is not; beyond 64
+pairs, the least recently checked go first. While the tab's identity is being rechecked (the tab has
 no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
 the step's deadline (whose notice then says the session could not be verified), and a summary
 that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
@@ -1070,10 +1075,14 @@ left on the input, or interrupted with nothing in flight stops the handover at o
 session). If the Enter itself could not be written, the line is never left for a later press
 of Enter: the gate takes it back off the same way (Ctrl+U, only while the input shows exactly
 `/clear` at rest), and the handover stops saying so; if it cannot (the input shows other text,
-say), the box and the handover's notice say that `/clear` is still on the CLI input. Typing in
-the terminal while the handover's `/clear` waits for its Enter lets go of it, and the handover
-stops saying that the user typed in the terminal (and that if the user's own Enter ran
-`/clear`, the session was cleared without the handover), not that Claude Code refused it. Only after its Enter does another notice in the box (a command of the user's refused
+say), the box and the handover's notice say that `/clear` is still on the CLI input. If the input
+is found empty before any Ctrl+U, the Enter may have gone after all: the handover stops saying
+that `/clear` may have run. Typing in the terminal while the handover's `/clear` is not yet
+taken lets go of it, and the handover stops saying that the user typed in the terminal, not that
+Claude Code refused it: before its Enter, that Switch did not enter it; while Switch was taking
+it back off (Claude Code did not take it, or its Enter could not be written), that it may still
+be on the CLI input; either way, that if the user's own Enter ran `/clear`, the session was
+cleared without the handover. Only after its Enter does another notice in the box (a command of the user's refused
 meanwhile) not stop it, since stopping once `/clear` ran would leave the session cleared without
 the handover. The handover is sent only into the session that `/clear` started: one that had no
 transcript when the tab followed it, or one read and found to hold no message of its own; a

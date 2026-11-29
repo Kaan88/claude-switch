@@ -99,6 +99,11 @@ impl Tail {
         })
     }
 
+    /// How far the file has been read (past a record still being written, too).
+    pub(super) fn offset(&self) -> u64 {
+        self.cursor
+    }
+
     /// The length of the file this tail holds open (it can outlive the path, deleted or moved).
     pub(super) fn held_len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())

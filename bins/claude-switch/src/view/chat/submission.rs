@@ -59,6 +59,19 @@ pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
 /// Terminal input while the handover's `/clear` waited for its Enter: Switch let go of it.
 pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the handover's /clear waited for its \
     Enter, so Switch did not enter it (if your own Enter ran it, the session was cleared without the handover)";
+/// Terminal input while Switch took back a `/clear` that Claude Code did not take after its Enter.
+pub(crate) const WITHHELD_TERMINAL_NOT_TAKEN: &str = "Claude Code did not take /clear after its Enter, and you \
+    typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI input (if your own \
+    Enter ran it, the session was cleared without the handover)";
+/// Terminal input while Switch took back a `/clear` whose Enter could not be written.
+pub(crate) const WITHHELD_TERMINAL_ENTER_FAILED: &str = "the Enter for /clear could not be written to the \
+    terminal, and you typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI \
+    input (if your own Enter ran it, the session was cleared without the handover)";
+/// The Enter of `/clear` reported a failure, yet the input was found empty before any Ctrl+U.
+pub(crate) const WITHHELD_ENTER_UNSURE: &str = "the Enter for /clear reported a failure, but the CLI input was \
+    then empty, so /clear may have run (if it did, the session was cleared without the handover)";
+pub(super) const CLEAR_MAY_HAVE_RUN: &str =
+    "The Enter for the handover's /clear reported a failure, but the input is empty: /clear may have run.";
 /// The Enter of the handover's `/clear` could not be written.
 pub(crate) const WITHHELD_ENTER_FAILED: &str =
     "the Enter for /clear could not be written to the terminal, so /clear was taken off the input again";
@@ -1176,13 +1189,28 @@ fn settle_job_clear(tab: &mut Tab) -> bool {
 }
 
 impl Chat {
-    /// The handover's own `/clear` is typed and not entered yet: waiting for its echo or its
-    /// Enter, or being taken back off the input.
-    pub(in crate::view::chat) fn job_clear_before_enter(&self) -> bool {
-        self.job_clear.is_some()
-            && (self.staging.echo.is_some()
-                || self.staging.retry.is_some()
-                || self.staging.owned.as_ref().is_some_and(|owned| matches!(owned.step, OwnedStep::Withdraw { .. })))
+    /// Why the handover stops when the user types in the terminal now, while its own `/clear` is
+    /// typed and not taken: waiting for its echo or its Enter, or being taken back off the input
+    /// (after an Enter Claude Code did not take, or one that could not be written).
+    pub(in crate::view::chat) fn job_clear_terminal_reason(&self) -> Option<&'static str> {
+        let clear = self.job_clear.as_ref()?;
+        if self.staging.echo.is_some() || self.staging.retry.is_some() {
+            return Some(WITHHELD_TERMINAL);
+        }
+        let owned = self.staging.owned.as_ref()?;
+        matches!(owned.step, OwnedStep::Withdraw { .. }).then_some(if clear.enter_failed {
+            WITHHELD_TERMINAL_ENTER_FAILED
+        } else {
+            WITHHELD_TERMINAL_NOT_TAKEN
+        })
+    }
+
+    /// The summary the handover's own `/clear` is guarded by, while the gate has it.
+    pub(crate) fn job_clear_basis(
+        &self,
+    ) -> impl Iterator<Item = (std::path::PathBuf, crate::auto_handover::Stamp)> + '_ {
+        let guards = self.job_clear.as_ref().map(|clear| &clear.guard).into_iter().chain(self.clear_guard.as_ref());
+        guards.filter_map(|guard| guard.basis.clone())
     }
 
     /// The handover is over: a `/clear` of its still waiting for a press of Enter (after a failed
@@ -1408,6 +1436,12 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             let chat = &pane.chat;
             let Some(owned) = &chat.staging.owned else { return false };
             if clean_prompt(screen) && (fresh && (!owned.rename || resting) || !owned.rename && presses == 0) {
+                // The handover's /clear whose Enter reported a failure, gone before any Ctrl+U:
+                // not taken off by Switch, so it may have run.
+                if presses == 0 && chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed) {
+                    tab.pane.as_mut().unwrap().chat.clear_withheld = Some(WITHHELD_ENTER_UNSURE);
+                    return end(tab, CommandResult::Withdrawn, Some(CLEAR_MAY_HAVE_RUN));
+                }
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
             if !owned.rename && (now >= owned.last || presses >= OWNED_PRESSES) {
@@ -1811,7 +1845,9 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         if !rename {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.queue = None;
-            if let Some(clear) = chat.job_clear.as_mut() {
+            let own_clear =
+                matches!(&input.completion, Completion::Command { line, from_editor: false } if line == "/clear");
+            if let Some(clear) = chat.job_clear.as_mut().filter(|_| own_clear) {
                 // The handover's /clear: no Press Enter for it later. The caller takes the line
                 // back off; `settle_job_clear` says what became of it.
                 clear.enter_failed = true;

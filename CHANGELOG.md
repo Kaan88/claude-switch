@@ -22,10 +22,10 @@
   something in the box, is taken back, never entered; one not taken after its Enter stops the
   handover at once, and the handover goes only into the session `/clear` started. A `/clear` the
   user types is never held by it. A handover's `/clear` whose Enter could not be written is
-  taken back off the input (or the user is told it is still there), and typing in the terminal
-  while it waits stops the handover with that reason. Bookkeeping Claude Code writes while idle
-  no longer counts as a change, but a transcript that shrank or was written again at the same
-  size always does, and a summary whose in-place start fails is kept. A tab whose session is being
+  taken back off the input (or the user is told it is still there, or that it may have run), and
+  typing in the terminal while it waits stops the handover with that reason. Bookkeeping Claude
+  Code writes while idle no longer counts as a change, but a transcript seen shorter or written
+  again at the same size stays a change for as long as its summary is in use, and a summary whose in-place start fails is kept. A tab whose session is being
   rechecked waits before `/clear`, and a summary that finishes then is held for it.
 - A handover summary followed by a quoted partial object (such as a config's
   `{"instructions": …}`) keeps the fuller answer.
@@ -34,7 +34,7 @@
   session, even after several `/clear`s or a deleted earlier transcript; earlier transcripts are
   read once in any handover mode and their files closed. Work from one that cannot be read keeps
   later sessions of that process unverified; one that ends in a record still being written is
-  read again for up to 20 seconds rather than counted as unreadable. A report naming no call
+  read again until it has made no progress for 20 seconds, rather than counted as unreadable. A report naming no call
   no longer closes a revived agent, and an agent launch without structured data is tracked only
   by Claude Code's exact launch text.
 

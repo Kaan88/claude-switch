@@ -106,6 +106,11 @@ impl BackgroundWatch {
         self.path == path && self.floor == floor
     }
 
+    /// How far the transcript has been read: it moves while a record still being written grows.
+    pub fn offset(&self) -> u64 {
+        self.tail.offset()
+    }
+
     /// Poll only appended bytes. If the budget expires, the next call resumes this scan.
     pub fn poll(&mut self, yield_now: impl Fn() -> bool) -> io::Result<BackgroundProgress> {
         // The open file, not the path: a left session's transcript stays readable after a delete.
