@@ -292,6 +292,9 @@ pub struct Chat {
     /// When the terminal last got input from the user or from Chat.
     last_input: Option<Instant>,
     last_terminal_input: Option<Instant>,
+    /// The `/rename` line a composer notice says is left on Claude Code's input (`rename`): the
+    /// notice goes once the input at rest no longer shows it.
+    rename_left: Option<String>,
     /// When this tab last saved a screen report (`screen_report`).
     last_report: Option<Instant>,
     /// A message or command Chat submitted: the output it was written after, and when.

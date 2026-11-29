@@ -12,14 +12,21 @@ const TYPING_HOLD: Duration = Duration::from_secs(3);
 const NOTICE_WATCH: Duration = Duration::from_secs(30);
 pub(super) const GAVE_UP: &str =
     "Claude Code did not take the session's new name. Type /rename and the name in the terminal to set it.";
-/// The rename's keys went but its line could not be confirmed or taken back: it may still be on
-/// Claude Code's input, where it holds every send from Chat. Said on the tab and in Chat.
+/// The rename was not taken and its exact line was the last thing read on Claude Code's input,
+/// where it holds every send from Chat. Said on the tab and in Chat.
 const RENAME_LEFT: &str = "Claude Code did not take the session's new name, and Switch could not \
     take its /rename back off the input. In the terminal, press Enter on the /rename line to set the name, or \
     clear the line.";
-/// A name Switch could not check on Claude Code's input once it wraps onto several rows.
-const UNCHECKABLE: &str = "The session's new name has repeated spaces and is too long for one input row, so \
-    Switch cannot check it there. Type /rename and the name in the terminal to set it.";
+/// Only the first rows of the rename's line are left on the input: Enter would set a cut name.
+const RENAME_PARTIAL: &str = "Switch could take back only part of its /rename from Claude Code's input. \
+    In the terminal, clear the rest of that line (do not press Enter on it), then type /rename and the name.";
+/// Neither the rename's line nor part of it is on the input: nothing of Switch's holds Chat.
+const RENAME_UNSURE: &str = "Switch could not confirm the session's new name: Claude Code's input shows \
+    other text. If the name did not change, type /rename and the name in the terminal.";
+/// A name Switch could not read back on Claude Code's input once it wraps onto several rows.
+const UNCHECKABLE: &str = "Switch cannot check this name on Claude Code's input: it is too long for one \
+    row and has repeated or unusual spaces (no-break, ideographic) or a part without spaces wider than a row. \
+    Type /rename and the name in the terminal to set it.";
 const FIRST_TURN: &str = "Waiting for a completed turn in the new session.";
 /// How long the new session's input must stay idle and quiet after its first record when no
 /// record closed the turn (a compaction, a Claude Code that wrote no notice), before the rename
@@ -147,12 +154,15 @@ impl AppState {
                 Some(CommandResult::Withdrawn) if rename.tries + 1 < TRIES => {
                     (Some(CliRename { tries: rename.tries + 1, ..rename }), Some(SENDING))
                 }
-                Some(CommandResult::Left) => {
-                    // The line may sit on the input and hold Chat's sends: say so where they are
-                    // refused too, not only on the tab.
-                    (chat.error, chat.retry) = (Some(RENAME_LEFT), None);
-                    (None, Some(RENAME_LEFT))
+                Some(result @ (CommandResult::Left | CommandResult::Partial)) => {
+                    // Switch's line, or what is left of it, sits on the input and holds Chat's
+                    // sends: say so where they are refused too, until it leaves the input.
+                    let notice = if result == CommandResult::Left { RENAME_LEFT } else { RENAME_PARTIAL };
+                    (chat.error, chat.retry) = (Some(notice), None);
+                    chat.rename_left = Some(line(&rename.name));
+                    (None, Some(notice))
                 }
+                Some(CommandResult::Other) => (None, Some(RENAME_UNSURE)),
                 Some(_) => (None, Some(GAVE_UP)),
             };
             if let Some(next) = next {
@@ -214,11 +224,35 @@ impl AppState {
 }
 
 /// Switch can read `line` back on Claude Code's input: on one row as typed, or across rows when
-/// it has no ambiguous spaces (`rename_echo`). One row holds the mark, a space and the line, with
-/// a column to spare; any character outside ASCII counts as two columns, as a wide one would.
+/// Claude Code can only break it where `rename_echo` expects, at single plain spaces. A part
+/// without spaces wider than a row's text is split in the middle with nothing dropped, so it
+/// never reads back. Widths are display columns (a wide character takes two).
 fn checkable(line: &str, cols: usize) -> bool {
-    let width: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-    submission::screen::rename_rows_readable(line) || width + 4 <= cols
+    let text = submission::screen::input_text_width(cols);
+    let width = mdshared_term::str_width;
+    width(line) <= text
+        || submission::screen::rename_rows_readable(line) && line.split(' ').all(|part| width(part) <= text)
+}
+
+impl Tab {
+    /// A composer notice that Switch's `/rename` (or part of it) is left on the input goes once the
+    /// input, at rest, no longer shows it: read empty, or showing other text.
+    pub(super) fn release_rename_left(&mut self, now: Instant) -> bool {
+        let Some(pane) = self.pane.as_mut() else { return false };
+        let Some(line) = pane.chat.rename_left.clone() else { return false };
+        let screen = &self.term.screen;
+        let gone = self.term.ended.is_some()
+            || pane.chat.screen_resting(&self.term, now) && !submission::screen::shows_rename_start(screen, &line);
+        if !gone {
+            return false;
+        }
+        let chat = &mut pane.chat;
+        chat.rename_left = None;
+        if chat.error.is_some_and(|error| error == RENAME_LEFT || error == RENAME_PARTIAL) {
+            chat.error = None;
+        }
+        true
+    }
 }
 
 /// The handover's first turn is over: its newest record closed it (`end_turn`, Claude Code's
@@ -439,7 +473,8 @@ mod tests {
         tick(&mut f, SECOND * 6);
         tick(&mut f, SECOND);
         assert!(f.writes().is_empty());
-        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_UNSURE));
+        assert!(f.chat().error.is_none(), "the line on the input is not Switch's");
     }
 
     #[test]
@@ -596,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_line_that_is_not_the_rename_is_left_with_a_word_in_chat_and_no_key() {
+    fn a_wrapped_line_that_is_not_the_rename_gets_no_key_and_no_enter_advice() {
         let mut f = live();
         f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
         assert!(tick(&mut f, SECOND));
@@ -608,8 +643,8 @@ mod tests {
         }
         assert!(f.writes().is_empty(), "no Enter and no Ctrl+U on a line that is not exactly ours");
         assert!(f.tab().cli_rename.is_none() && !f.chat().command_in_flight());
-        assert_eq!(f.tab().cli_rename_status, Some(RENAME_LEFT));
-        assert_eq!(f.chat().error, Some(RENAME_LEFT), "Chat, whose sends the line holds, says what to do");
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_UNSURE), "never told to press Enter on other text");
+        assert!(f.chat().error.is_none(), "nothing of Switch's holds Chat's sends");
     }
 
     #[test]
@@ -625,6 +660,131 @@ mod tests {
         f.tab().cli_rename = Some(CliRename::new("s-1", "Project  Notes"));
         assert!(tick(&mut f, SECOND));
         assert_eq!(f.writes(), [b"/rename Project  Notes".to_vec()]);
+    }
+
+    #[test]
+    fn names_that_cannot_be_read_back_across_rows_are_never_typed() {
+        let cjk = "長い名前".repeat(14);
+        let path = format!("C:/work/{}", "deeply-nested-folder".repeat(6));
+        let tail = "and a long enough tail of words to wrap ".repeat(3);
+        let spaced = |space: char| format!("Project{space}Notes {tail}");
+        let groups = [
+            vec![cjk.clone(), format!("{cjk} {tail}")],
+            vec![path.clone(), format!("{tail}{path}")],
+            vec![spaced('\u{3000}'), spaced('\u{a0}'), spaced(' ').replacen(' ', "  ", 1)],
+        ];
+        for names in groups {
+            let mut f = live();
+            for name in names {
+                f.tab().cli_rename = Some(CliRename::new("s-1", name.clone()));
+                assert!(!tick(&mut f, SECOND), "{name}");
+                assert!(f.writes().is_empty(), "{name}");
+                assert_eq!(f.tab().cli_rename_status, Some(UNCHECKABLE), "{name}");
+            }
+        }
+        // On one row anything reads back as typed; across rows, words no wider than a row do.
+        assert!(checkable("/rename 長い名前  x", 100));
+        assert!(checkable(&line(LONG), 80));
+        assert!(!checkable(&line(&"長".repeat(40)), 80), "80 columns of one run");
+        assert!(checkable(&line(&"長".repeat(38)), 80), "76 columns fit one row");
+    }
+
+    #[test]
+    fn a_wrapped_rename_whose_take_back_clears_one_row_at_a_time_keeps_pressing_its_own_rows() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
+        assert!(tick(&mut f, SECOND));
+        let typed = line(LONG);
+        f.writes();
+        input_wraps(&mut f, &typed);
+        let rows = super::super::submission::screen::line_rows(&f.tab().term.screen).unwrap();
+        assert_eq!(rows.len(), 2);
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        tick(&mut f, SECOND * 4);
+        input_wraps(&mut f, &typed);
+        tick(&mut f, SECOND);
+        assert_eq!(f.writes(), [b"\x15".to_vec()]);
+        // Ctrl+U cleared only the cursor's row: the first row is left, still Switch's own.
+        input_wraps(&mut f, &rows[0]);
+        tick(&mut f, SECOND * 2);
+        assert_eq!(f.writes(), [b"\x15".to_vec()], "what is left of its own line comes off too");
+        input_holds(&mut f, "");
+        assert!(!tick(&mut f, SECOND));
+        assert!(tick(&mut f, SECOND));
+        assert_eq!(f.writes(), [typed.into_bytes()], "and the rename goes again");
+    }
+
+    #[test]
+    fn a_prefix_that_does_not_come_off_is_left_with_a_word_not_to_press_enter() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", LONG));
+        assert!(tick(&mut f, SECOND));
+        let typed = line(LONG);
+        f.writes();
+        input_wraps(&mut f, &typed);
+        let rows = super::super::submission::screen::line_rows(&f.tab().term.screen).unwrap();
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        tick(&mut f, SECOND * 4);
+        input_wraps(&mut f, &typed);
+        let mut presses = 0;
+        for _ in 0..20 {
+            tick(&mut f, SECOND);
+            presses += f.writes().len();
+            input_wraps(&mut f, &rows[0]);
+        }
+        assert_eq!(presses, 3 + rows.len() - 1, "bounded by the row count");
+        tick(&mut f, SECOND * 70);
+        assert!(f.tab().cli_rename.is_none());
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_PARTIAL));
+        assert_eq!(f.chat().error, Some(RENAME_PARTIAL), "never told to press Enter on a cut name");
+    }
+
+    #[test]
+    fn a_rename_on_a_full_row_with_the_cursor_on_an_empty_row_is_still_its_own() {
+        // `/rename ` and a name that fill the first row to its last column.
+        let name = "x".repeat(40 - 2 - "/rename ".len());
+        let typed = line(&name);
+        let mut screen = mdshared_term::Screen::new(40, 8, 0);
+        let rule = "─".repeat(40);
+        screen.feed(format!("{rule}\r\n❯\u{a0}{typed}\r\n  \r\n{rule}\x1b[3;3H").as_bytes());
+        assert!(super::super::submission::screen::rename_echo(&screen, &typed));
+        assert!(!super::super::submission::screen::rename_echo(&screen, &format!("{typed}x")));
+    }
+
+    #[test]
+    fn the_notice_of_a_left_rename_goes_once_the_input_at_rest_no_longer_shows_it() {
+        for after in ["", "the user's own text"] {
+            let mut f = withdrawing();
+            f.chat().fail_clear_once = true;
+            tick(&mut f, SECOND);
+            assert_eq!(f.writes(), [b"\x15".to_vec()], "the Ctrl+U that failed");
+            assert_eq!(f.chat().error, Some(RENAME_LEFT), "the exact line was last read");
+            input_holds(&mut f, "/rename Notes");
+            tick(&mut f, SECOND);
+            assert_eq!(f.chat().error, Some(RENAME_LEFT), "still there");
+            input_holds(&mut f, after);
+            tick(&mut f, SECOND);
+            assert!(f.chat().error.is_none(), "{after:?}");
+            assert!(f.writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn other_text_after_enter_is_no_rename_left_and_tells_nobody_to_press_enter() {
+        let mut f = live();
+        f.tab().cli_rename = Some(CliRename::new("s-1", "Notes"));
+        assert!(tick(&mut f, SECOND));
+        input_holds(&mut f, "/rename Notes");
+        tick(&mut f, SECOND / 10);
+        assert_eq!(f.writes(), [b"/rename Notes".to_vec(), b"\r".to_vec()]);
+        input_holds(&mut f, "something the user typed");
+        tick(&mut f, SECOND);
+        tick(&mut f, SECOND);
+        assert!(f.tab().cli_rename.is_none() && f.writes().is_empty());
+        assert_eq!(f.tab().cli_rename_status, Some(RENAME_UNSURE));
+        assert!(f.chat().error.is_none(), "nothing of Switch's holds Chat's sends");
     }
 
     #[test]

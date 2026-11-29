@@ -301,6 +301,7 @@ impl AppState {
                 false
             };
             redraw |= tab.expire_rename_notice();
+            redraw |= tab.release_rename_left(now);
             if !shown && !work {
                 continue;
             }

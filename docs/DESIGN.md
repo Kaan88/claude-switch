@@ -1464,25 +1464,35 @@ Switch confirms a staged rename against the same verified session and newer outp
 exact line in the live input, not against the empty-input gate or a transcript prompt offset.
 A line too long for one row is read as Claude Code wraps it itself (not the terminal, whose wrap
 marks say nothing there): the mark and a space on the first row, a two-space indent on the
-others, and exactly one space dropped where each row breaks. A name with repeated spaces (or a
-space other than a plain one) is ambiguous across rows: such a line is never typed unless it
-surely fits one row, and the tab says to type `/rename` in the terminal instead. Any other
-input of several rows is someone else's text.
+others, and exactly one space dropped where each row breaks, each break where Claude Code
+would break (the next row's first word would not have fitted after it, so a draft of several
+lines does not read as a wrapped one). A full last row may leave the cursor on an empty indented
+row; that is still the line. A line that cannot be read back across rows is never typed unless
+it surely fits one row (its display width at most the terminal's width less four): one with
+repeated spaces or a space other than a plain one (no-break, ideographic), or with a part
+without spaces wider than a row, which Claude Code splits mid-run with nothing dropped. The tab
+then says to type `/rename` in the terminal instead. Any other input of several rows is someone
+else's text, except the first rows of the line exactly as last read there.
 It checks for an eligible echo before expiring the wait, so a late tick can still enter it.
 A working line, blocking interaction, or pending tool still vetoes Enter. Switch follows the
 line until the input is empty at rest. Changing layouts, scrolling or cancelling a draft
 preserves only that rename's own stage. Drawer focus still holds other sends and card actions.
 If the rename was not entered, Switch waits for the same verified session's live input to show
 its exact line at rest, with no turn, menu or other interaction on screen, and takes it off
-with Ctrl+U. Take-back has a press limit, requires fresh output before repeating a key, and
-counts time only while the input can be read at rest and the window allows keys. If the line
-clears, Switch tries the rename again (at most three attempts).
+with Ctrl+U. Whether Claude Code's Ctrl+U clears a wrapped input whole or only the cursor's row
+was not recorded (the recorder needs a signed-in profile), so both are handled: what is left, the
+line's first rows exactly as last read, is still Switch's and gets another press. Take-back has a
+press limit (three, plus one per row of a wrapped line beyond its first), requires fresh output
+before repeating a key, and counts time only while the input can be read at rest and the window
+allows keys. If the line clears, Switch tries the rename again (at most three attempts).
 If terminal input takes over, the process ends, or the session changes, Switch releases the
 stage and never clears anyone else's text. If it could not confirm or complete the rename, the
 tab dot and tooltip report it until the next turn ends, without changing the composer's notices,
-except when the line may still be on the input (not entered and not taken back): that holds every
-send from Chat, so the composer says so too, with what to do (Enter on the line in the terminal,
-or clear it).
+except when Switch's text was the last thing read on the input: that holds every send from Chat,
+so the composer says so too. Its exact line: press Enter on it in the terminal or clear it. Only
+its first rows: clear them, never Enter (that would set a cut name). Other text: the tab only
+says the name could not be confirmed. The composer's notice goes once the input at rest no
+longer shows Switch's text (empty or other text), or the process ends.
 Dedicated polling for that notice stops after 30 seconds; ordinary transcript updates still clear it.
 Other commands typed by Chat still follow their
 ordinary bounded recovery: panels commands open (for example `/config`) may hide the input for
@@ -1880,9 +1890,14 @@ like a prompt is left to the terminal (drawer, notice). The list of calls auto m
 (/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu of choices:
 Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
 Its footer can sit just above a still-visible input box and background-agent list, with at most
-two other rows between (a notification, the working line). There the dialog itself must be above
-the footer as well: the nearest tab row with Recently blocked selected, the dialog's note next,
-and no solid rule or input mark between, so an answer quoting the footer is no dialog. In
+two other rows between (a notification, the working line). There a footer is passed over as
+conversation text (an answer quoting it) only on positive evidence: the row over it is not the
+dashed rule that closes the highlighted call's preview, a solid rule or input mark lies between it
+and the dialog's tab row (or the top of the screen), or a visible tab row has another tab
+selected. The dialog fails closed: a list taller than the screen puts its tab row and note into
+scrollback, and a narrow terminal wraps the note (read with its rows joined). Stop, Chat's
+generic Escape and every other Esc Chat writes on its own also refuse while any row offers "Esc
+to approve" or "Esc to retry" in that footer's form, even quoted. In
 either layout the live footer blocks ordinary Chat sends and Stop, even when the card cannot read
 the choices or is disabled.
 

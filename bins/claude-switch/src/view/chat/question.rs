@@ -1093,7 +1093,7 @@ fn answer_text(field: &TextField) -> Result<String, &'static str> {
 }
 
 fn write(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
-    if screens::blocked_dialog(&tab.term.screen) {
+    if screens::blocked_dialog(&tab.term.screen) || bytes == ESC && screens::esc_may_apply_marks(&tab.term.screen) {
         return Err(CHANGED);
     }
     write_key(tab, bytes)

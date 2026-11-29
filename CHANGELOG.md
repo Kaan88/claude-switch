@@ -5,11 +5,16 @@
 - In-place handovers wait for the first turn to close before typing `/rename`: a completed turn,
   Esc, or an API error such as a usage limit, or else 30 seconds of an idle input. Switch enters a
   late exact echo, or takes back only its own line and retries, even with background agents
-  visible. A name too long for one input row is read as Claude Code wraps it. A rename left on
-  the input is said in Chat with what to do; a long name with repeated spaces is not typed.
+  visible. A name too long for one input row is read as Claude Code wraps it, and what is left
+  of it after a take-back that clears one row is taken back too. A rename left on the input is
+  said in Chat with what to do, until the input no longer shows it; a name that could not be read
+  back across rows (repeated or unusual spaces, a part without spaces wider than a row) is not
+  typed.
 - Chat reads **Recently blocked** even with the CLI input box and agent list below it (or a
-  notification between); an answer that quotes the dialog's footer no longer blocks Chat. Stop and
-  Chat's Escape shortcut cannot apply approval marks; use the explicitly labelled button.
+  notification between), with its top scrolled off or on a narrow terminal; an answer that quotes
+  the dialog's footer no longer blocks Chat. Stop and Chat's Escape shortcut cannot apply approval
+  marks, and refuse while a footer offering to apply them is on screen; use the explicitly
+  labelled button.
 
 ## 0.1.8 (2026-11-29)
 

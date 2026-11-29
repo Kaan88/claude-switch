@@ -280,3 +280,20 @@ fn several_lines_show_as_typed_or_as_the_paste_marker() {
     other.feed("❯ [Pasted text #x +4 lines]".as_bytes());
     assert!(!screen::shows_lines(&other, "a\nb"));
 }
+
+#[test]
+fn a_draft_of_several_lines_does_not_read_as_a_wrapped_rename() {
+    // `/rename Foo⏎bar`: Claude Code indents the second line as it does a wrapped row, but the
+    // first row breaks where `bar` would have fitted after it.
+    let rule = "─".repeat(80);
+    let mut screen = mdshared_term::Screen::new(80, 8, 0);
+    screen.feed(format!("{rule}\r\n❯\u{a0}/rename Foo\r\n  bar\r\n{rule}\x1b[3;6H").as_bytes());
+    assert!(screen::shows_some_input(&screen));
+    assert!(!screen::rename_echo(&screen, "/rename Foo bar"));
+    assert!(screen::line_rows(&screen).is_none());
+    // The same words where the first row is full do read as the wrapped line.
+    let name = format!("{} Foo", "x".repeat(80 - 2 - "/rename ".len() - 4 - 1));
+    let mut full = mdshared_term::Screen::new(80, 8, 0);
+    full.feed(&screen::claude_wrapped_input(80, &format!("/rename {name} bar")));
+    assert!(screen::rename_echo(&full, &format!("/rename {name} bar")));
+}

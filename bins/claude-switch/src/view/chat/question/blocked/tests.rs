@@ -384,3 +384,115 @@ fn a_line_between_the_dialogs_footer_and_the_input_box_does_not_hide_the_dialog(
         assert!(crate::view::chat::submission::screen::menu(&screen), "{gap}: no send goes into it");
     }
 }
+
+/// `fixture` with its first `rows` rows gone into scrollback: a list taller than the screen.
+fn scrolled(fixture: &str, rows: usize) -> String {
+    let mut lines = fixture.lines();
+    let (row, col) = lines.next().unwrap().strip_prefix("cursor ").unwrap().split_once(' ').unwrap();
+    let mut out = format!("cursor {} {col}\n", row.parse::<usize>().unwrap() - rows);
+    let mut body = Vec::new();
+    for line in lines {
+        if let Some(size) = line.strip_prefix("@size ") {
+            let (cols, height) = size.split_once(' ').unwrap();
+            out.push_str(&format!("@size {cols} {}\n", height.parse::<usize>().unwrap() - rows));
+        } else if let Some(wrapped) = line.strip_prefix("@wrapped ") {
+            let kept: Vec<String> = wrapped
+                .split(' ')
+                .filter_map(|n| n.parse::<usize>().unwrap().checked_sub(rows).map(|n| n.to_string()))
+                .collect();
+            if !kept.is_empty() {
+                out.push_str(&format!("@wrapped {}\n", kept.join(" ")));
+            }
+        } else if line.starts_with('@') {
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            body.push(line);
+        }
+    }
+    for line in body.into_iter().skip(rows) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// The list on a 60-column terminal, drawn as Claude Code lays it out: the tab row cut at the
+/// edge and the note wrapped onto two rows, over a still-visible input box.
+const NARROW: &str = "cursor 16 2
+@size 60 24
+@modes paste
+
+────────────────────────────────────────────────────────────
+  Permissions \x1b[0;1;7m Recently blocked \x1b[0m  Allow   Ask   Deny   Auto
+
+  Commands auto mode recently blocked. Approving adds no
+  rule.
+
+  ❯ 1. ✔ Run shell command  Auto mode: [Destructive or
+       Unwanted Actions]
+     Esc will approve 1 blocked call
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   │ git push --force origin main
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+  r to retry · Enter to approve · Esc to approve 1 blocked
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 5 background tasks
+";
+
+#[test]
+fn a_list_whose_top_is_in_scrollback_or_whose_note_wraps_still_holds_every_key() {
+    let mut screens = vec![("narrow".to_owned(), recorded(NARROW))];
+    // The tab row alone, then the note as well, then the first calls too.
+    for rows in [3, 5, 8] {
+        screens.push((format!("{rows} rows scrolled off"), recorded(&scrolled(BLOCKED_FOUR_AGENTS, rows))));
+    }
+    for (name, screen) in &screens {
+        assert!(screens::blocked_dialog(screen), "{name}");
+        assert!(screens::esc_may_apply_marks(screen), "{name}");
+        assert!(crate::view::chat::submission::screen::menu(screen), "{name}");
+    }
+    // The tab row and the wrapped note alone, mid-redraw, establish the interlock as well.
+    let mut redraw = recorded(NARROW);
+    for row in 9..=24 {
+        redraw.feed(format!("\x1b[{row};1H\x1b[2K").as_bytes());
+    }
+    assert!(screens::blocked_dialog(&redraw));
+}
+
+#[test]
+fn stop_never_presses_esc_into_a_list_with_its_top_scrolled_off_or_on_a_narrow_terminal() {
+    for fixture in [scrolled(BLOCKED_FOUR_AGENTS, 5), NARROW.to_owned()] {
+        let mut f = Live::new();
+        f.turn();
+        f.draw(&fixture);
+        let now = f.now;
+        AppState::chat_stop(f.tab(), now);
+        assert!(f.writes().is_empty());
+        assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+        let now = f.now;
+        AppState::chat_stop(f.tab(), now);
+        f.click(Hit::Escape);
+        assert!(f.writes().is_empty(), "no Esc from Stop or the generic Escape");
+    }
+}
+
+#[test]
+fn a_reply_quoting_an_approving_footer_lets_chat_send_but_stop_refuses() {
+    let mut f = Live::new();
+    let screen = quoted_above_input([
+        "● The dialog's footer reads:",
+        "  r to retry · Enter to approve · Esc to approve 4 blocked",
+    ]);
+    assert!(!screens::blocked_dialog(&screen) && screens::esc_may_apply_marks(&screen));
+    f.turn();
+    let now = f.now;
+    f.tab().term.screen = screen.clone();
+    f.chat().output_on(now, true, false, &screen);
+    AppState::chat_stop(f.tab(), now);
+    assert!(f.writes().is_empty(), "fail closed: an Esc could apply marks if this were the list");
+    assert_eq!(f.chat().error, Some(crate::view::chat::submission::STOP_MARKS));
+}

@@ -53,6 +53,9 @@ pub(super) struct Owned {
     pub was_resting: bool,
     /// Switch's queued session name pauses its deadline while an interaction hides its input.
     pub rename: bool,
+    /// A rename's rows as last read exactly on the input (`screen::rename_layout`): what is left
+    /// of them after a Ctrl+U that clears only the cursor's row is still its own.
+    pub rows: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +73,14 @@ pub(in crate::view::chat) enum CommandResult {
     Taken,
     /// It was not entered, and nothing of it is left on the input.
     Withdrawn,
-    /// It may be left on the input (the input shows other text, or could not be read).
+    /// It may be left on the input (the input shows other text, or could not be read). For a
+    /// rename: its exact line was the last thing read there.
     Left,
+    /// A rename's first rows are left on the input: the start of its line, not all of it.
+    Partial,
+    /// A rename's line is not on the input, which shows other text or could not be read: whether
+    /// Claude Code took it is not known.
+    Other,
     /// Following stopped after its Enter (terminal input, another session): most likely taken,
     /// but nobody saw it go.
     Unknown,

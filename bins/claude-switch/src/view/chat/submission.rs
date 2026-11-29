@@ -49,6 +49,9 @@ pub(super) const NO_QUIET_PROMPT: &str = "No quiet, empty Claude Code prompt is 
 pub(super) const NOT_EMPTY: &str = "The CLI input line is not visibly empty. Wait or use the terminal.";
 pub(super) const INPUT_HAS_TEXT: &str =
     "The CLI input line already contains text or an attachment. Check the terminal.";
+/// Stop while a row offering Esc to apply the blocked calls' marks is on screen.
+pub(super) const STOP_MARKS: &str = "Claude Code may be showing its list of blocked calls, where Esc approves \
+    the marked calls. Chat does not press Esc there: stop or close the list in the terminal.";
 pub(super) const MENU_OPEN: &str = "Close the CLI menu in the terminal before sending.";
 pub(super) const ANSWER_LIKE: &str =
     "A message this short could answer a prompt of the running call: it waits for the call to end.";
@@ -689,6 +692,10 @@ impl AppState {
             chat.refused(super::question::agent_send::STOP_LIST_KEYS, None);
             return;
         }
+        if super::question::screens::esc_may_apply_marks(screen) {
+            chat.refused(STOP_MARKS, None);
+            return;
+        }
         let stop = Stop {
             stamp,
             was_working: busy_title(&tab.program_title) || screen::working(&tab.term.screen),
@@ -817,6 +824,7 @@ impl AppState {
                             seen,
                             was_resting: false,
                             rename: wait.rename,
+                            rows: Vec::new(),
                         });
                         if !wait.rename {
                             chat.error = None;
@@ -864,8 +872,18 @@ impl AppState {
                             };
                             let last = now + OWNED_LIMIT;
                             let seen = now;
-                            chat.staging.owned =
-                                Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename });
+                            chat.staging.owned = Some(Owned {
+                                line,
+                                stamp,
+                                step,
+                                epoch,
+                                due,
+                                last,
+                                seen,
+                                was_resting: false,
+                                rename,
+                                rows: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -1034,6 +1052,7 @@ impl AppState {
                     seen: now,
                     was_resting: false,
                     rename,
+                    rows: Vec::new(),
                 });
             } else {
                 chat.staging.recovery = Some(Recovery::Command(stamp));
@@ -1197,12 +1216,18 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let screen = &tab.term.screen;
     let fresh = chat.output_epoch != owned.epoch;
     let readable = prompt(screen).is_some();
-    let exactly = if owned.rename { screen::rename_echo(screen, &owned.line) } else { shown_exactly(tab, &owned.line) };
+    let layout = if owned.rename { screen::rename_layout(screen, &owned.line) } else { None };
+    let exactly = if owned.rename { layout.is_some() } else { shown_exactly(tab, &owned.line) };
+    // What a Ctrl+U that clears only the cursor's row leaves of a wrapped rename: still its own.
+    let prefix = owned.rename && !exactly && screen::rename_prefix(screen, &owned.rows);
     let resting = chat.screen_resting(&tab.term, now);
     let rename = owned.rename;
     let at_rest = rename && may_write && resting && rename_input(tab);
     if rename {
         let owned = tab.pane.as_mut().unwrap().chat.staging.owned.as_mut().unwrap();
+        if let Some(rows) = layout {
+            owned.rows = rows;
+        }
         if !at_rest || !owned.was_resting {
             owned.last += now.saturating_duration_since(owned.seen);
         }
@@ -1213,6 +1238,17 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let end = |tab: &mut Tab, result: CommandResult, notice: Option<&'static str>| {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.staging.owned = None;
+        // What a rename leaves, as last read: its exact line, its first rows, or neither.
+        let result = match result {
+            CommandResult::Left if rename && !exactly => {
+                if prefix {
+                    CommandResult::Partial
+                } else {
+                    CommandResult::Other
+                }
+            }
+            result => result,
+        };
         chat.staging.result = Some(result);
         if !rename && result != CommandResult::Taken {
             // Nothing of it runs: the command's tracking would wait for an input that never
@@ -1280,33 +1316,39 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             let pane = tab.pane.as_ref().unwrap();
             let chat = &pane.chat;
             let Some(owned) = &chat.staging.owned else { return false };
+            let own = exactly || prefix;
+            // A wrapped rename may take a press per row should Ctrl+U clear only the cursor's row.
+            let limit = if rename {
+                let extra = owned.rows.len().saturating_sub(1);
+                OWNED_PRESSES.saturating_add(u8::try_from(extra).unwrap_or(u8::MAX))
+            } else {
+                OWNED_PRESSES
+            };
             if clean_prompt(screen) && (rename && fresh && at_rest || !rename && (fresh || presses == 0)) {
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
             if !owned.rename && (now >= owned.last || presses >= OWNED_PRESSES) {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            if rename
-                && at_rest
-                && (now >= owned.last && (!exactly || presses > 0) || presses >= OWNED_PRESSES && now >= owned.due)
+            if rename && at_rest && (now >= owned.last && (!own || presses > 0) || presses >= limit && now >= owned.due)
             {
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
-            // A rename too long for one row is read across its rows (`rename_echo`): any other
-            // input of several rows is not its line either.
+            // A rename too long for one row is read across its rows (`rename_layout`): any other
+            // input of several rows is neither its line nor what Ctrl+U left of it.
             let shown = readable || rename && screen::shows_some_input(screen);
-            if shown && !exactly && !clean_prompt(screen) && fresh && (!rename || at_rest) {
+            if shown && !own && !clean_prompt(screen) && fresh && (!rename || at_rest) {
                 // Someone else's text: never cleared.
                 return end(tab, CommandResult::Left, Some(COMMAND_LEFT));
             }
             // A stale transcript call need not prevent taking back our own exact line, but a
             // visible interaction, an unverified session or the agent list having the keys does.
             let ready = if rename {
-                at_rest && presses < OWNED_PRESSES && now >= owned.due && (presses == 0 || fresh)
+                at_rest && presses < limit && now >= owned.due && (presses == 0 || fresh)
             } else {
                 may_write && fresh && resting && can_withdraw(tab, now, owned.stamp)
             };
-            if !ready || !exactly {
+            if !ready || !own {
                 return false;
             }
             tab.pane.as_mut().unwrap().note_composer_input();
@@ -1741,6 +1783,9 @@ pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), 
     if super::question::screens::blocked_dialog(&tab.term.screen) {
         return Err(Reason::Menu.label());
     }
+    if bytes == b"\x1b" && super::question::screens::esc_may_apply_marks(&tab.term.screen) {
+        return Err(STOP_MARKS);
+    }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     #[cfg(test)]
     {
@@ -1810,7 +1855,9 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let (epoch, due, last) = (chat.output_epoch, now + ENTER_CONFIRM, now + OWNED_LIMIT);
     let (line, step, seen) = (line.to_owned(), OwnedStep::Entered, now);
-    chat.staging.owned = Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false });
+    let rows = Vec::new();
+    chat.staging.owned =
+        Some(Owned { line, stamp, step, epoch, due, last, seen, was_resting: false, rename: false, rows });
 }
 
 #[cfg(test)]

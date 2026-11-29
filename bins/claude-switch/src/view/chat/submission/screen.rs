@@ -313,47 +313,104 @@ pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> b
     rows.len() > 1 && !squash(expected).is_empty() && squash(&rows.join(" ")) == squash(expected)
 }
 
-/// A managed rename may be submitted or cleared without the user's intervention, so its echo
-/// must read back exactly: never a whitespace-normalized match (which could confuse, for
-/// example, `My Project` and `MyProject`).
-///
-/// A line too long for one row is wrapped by Claude Code itself, not by the terminal (2.1.332,
-/// `PLAIN_LONG`): it breaks at a space and drops it, starts each later row with a two-space
-/// indent, and the terminal's wrap marks say nothing reliable (the first row has none). Read
-/// that layout only: the mark and one space on the first row, exactly the indent on the others,
-/// and exactly one space where each row breaks. A line with a run of spaces, or a space at
-/// either end, is ambiguous there and never matches across rows ([`rename_rows_readable`]).
-pub(super) fn rename_echo(screen: &Screen, expected: &str) -> bool {
-    if prompt(screen).as_deref() == Some(expected) {
-        return true;
+/// The input read as Claude Code lays out a single line of text: one row as `prompt` reads it,
+/// or the rows of a line too long for one. Claude Code wraps such a line itself, not the terminal
+/// (2.1.332, `PLAIN_LONG`), and the terminal's wrap marks say nothing there (the first row has
+/// none): it breaks at a space and drops it, and starts each later row with a two-space indent.
+/// Each row is returned without its mark or indent, in order. Only a row that is that layout's
+/// own reads: the first with the mark and one space, the others with exactly the indent, each
+/// row's text starting at once, and each break where Claude Code would break, the next row's
+/// first word not fitting after it (so a draft of several lines, `/rename Foo⏎bar`, does not
+/// read as `/rename Foo bar`). A full last row can leave the cursor on an empty indented row of
+/// its own: that row reads as empty. `None` when the input is not drawn so.
+pub(in crate::view::chat) fn line_rows(screen: &Screen) -> Option<Vec<String>> {
+    if let Some(text) = prompt(screen) {
+        return Some(vec![text]);
     }
-    if !rename_rows_readable(expected) {
-        return false;
-    }
-    let Some(rows) = input_rows(screen).filter(|rows| rows.len() > 1) else { return false };
+    let rows = input_rows(screen).filter(|rows| rows.len() > 1)?;
     let end = screen.cursor().row;
     let start = end + 1 - rows.len();
     // The input ends at the cursor: the box's closing rule is right under it.
     if !screen.line(end + 1).is_some_and(|line| rule(line.cells())) {
-        return false;
+        return None;
     }
-    let mut parts = Vec::with_capacity(rows.len());
+    let cols = screen.cols();
+    let (mut parts, mut widths, mut firsts) = (Vec::new(), Vec::new(), Vec::new());
     for row in start..=end {
-        let Some(line) = screen.line(row) else { return false };
-        let text: String = line.cells().iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
+        let cells = screen.line(row)?.cells();
+        let text: String = cells.iter().filter(|cell| !cell.is_spacer()).map(|cell| cell.ch).collect();
         let text = text.trim_end();
+        if row == end && text.trim().is_empty() {
+            parts.push(String::new());
+            widths.push(0);
+            firsts.push(0);
+            continue;
+        }
         let part = if row == start {
             text.strip_prefix(prompt_mark).and_then(|input| input.strip_prefix([' ', '\u{a0}']))
         } else {
             text.strip_prefix("  ")
-        };
-        // The row's text proper: no further indent, nothing empty between two breaks.
-        match part {
-            Some(part) if !part.is_empty() && !part.starts_with(char::is_whitespace) => parts.push(part.to_owned()),
-            _ => return false,
+        }?;
+        if part.is_empty() || part.starts_with(char::is_whitespace) {
+            return None;
         }
+        // Columns the row takes, and those of its first word (a wide character takes two).
+        let width = cells.iter().rposition(|cell| cell.is_spacer() || !matches!(cell.ch, ' ' | '\u{a0}'));
+        widths.push(width.map_or(0, |at| at + 1));
+        firsts.push(mdshared_term::str_width(part.split(' ').next().unwrap_or_default()));
+        parts.push(part.to_owned());
     }
-    parts.join(" ") == expected
+    // A break leaves no room on its row for a space and the next row's first word. Where the
+    // last column goes is not pinned down (the recording breaks a row of 94 columns of 100 before
+    // a word of 6), so allow a column either way.
+    let breaks = (0..parts.len() - 1).all(|i| widths[i] + 1 + firsts[i + 1] + 2 > cols);
+    breaks.then_some(parts)
+}
+
+/// The rows' text as one line: the dropped space at each break put back.
+fn joined(parts: &[String]) -> String {
+    let parts = parts.strip_suffix(&[String::new()]).unwrap_or(parts);
+    parts.join(" ")
+}
+
+/// A managed rename may be submitted or cleared without the user's intervention, so its echo
+/// must read back exactly ([`line_rows`]): never a whitespace-normalized match (which could
+/// confuse, for example, `My Project` and `MyProject`). A line with a run of spaces, or a space
+/// at either end, is ambiguous across rows and never matches there ([`rename_rows_readable`]).
+pub(in crate::view::chat) fn rename_echo(screen: &Screen, expected: &str) -> bool {
+    rename_layout(screen, expected).is_some()
+}
+
+/// The rows the rename's exact line takes on the input ([`rename_echo`]), the empty row a full
+/// last row can leave for the cursor left out.
+pub(super) fn rename_layout(screen: &Screen, expected: &str) -> Option<Vec<String>> {
+    let mut parts = line_rows(screen)?;
+    if parts.len() > 1 && !rename_rows_readable(expected) || joined(&parts) != expected {
+        return None;
+    }
+    if parts.len() > 1 && parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    Some(parts)
+}
+
+/// The input shows the first rows of the rename's line exactly as they were last read (`rows`),
+/// and no more: what is left when Ctrl+U clears only the row the cursor is on. Still Switch's own
+/// text, never anyone else's, so it may be taken back too.
+pub(super) fn rename_prefix(screen: &Screen, rows: &[String]) -> bool {
+    let Some(mut parts) = line_rows(screen) else { return false };
+    if parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    !parts.is_empty() && parts.len() < rows.len() && parts[..] == rows[..parts.len()]
+}
+
+/// The input shows `line` or its start up to a space between words, as Claude Code lays it out:
+/// what may be left of a rename's line after part of it was taken back.
+pub(in crate::view::chat) fn shows_rename_start(screen: &Screen, line: &str) -> bool {
+    let Some(parts) = line_rows(screen) else { return false };
+    let shown = joined(&parts);
+    !shown.is_empty() && (shown == line || line.strip_prefix(shown.as_str()).is_some_and(|rest| rest.starts_with(' ')))
 }
 
 /// `line` reads back unambiguously from Claude Code's own wrapping: single plain spaces between
@@ -363,6 +420,12 @@ pub(in crate::view::chat) fn rename_rows_readable(line: &str) -> bool {
         && !line.ends_with(' ')
         && !line.contains("  ")
         && !line.chars().any(|c| c != ' ' && c.is_whitespace())
+}
+
+/// The columns of a row Claude Code fills with input text: the terminal's width less the mark
+/// and its space, the later rows' indent, and a column to spare (2.1.332, `PLAIN_LONG`).
+pub(in crate::view::chat) fn input_text_width(cols: usize) -> usize {
+    cols.saturating_sub(4)
 }
 
 /// The cursor is in the CLI's input, whatever it holds.
