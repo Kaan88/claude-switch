@@ -57,6 +57,7 @@ fn row(id: &str) -> Entry {
         panes: None,
         draft: None,
         rename: None,
+        offered: 0,
     }
 }
 
@@ -337,8 +338,11 @@ fn a_new_conversation_with_a_draft_is_saved_for_its_draft_and_reopens_as_a_new_s
     let text = super::super::encode(saved.clone());
     assert!(text.contains(r#""kind":"new""#) && !text.contains(r#""id""#), "{text}");
     assert_eq!(Vec::from(decode(&text)), saved);
-    // Two such rows are two tabs, also beside the offered ones.
-    let both = union(saved.clone(), saved.iter());
+    // Offered again beside itself it is one row; with another draft it is another tab.
+    assert_eq!(union(saved.clone(), saved.clone()).len(), 1);
+    let mut other = saved[0].clone();
+    other.draft.as_mut().unwrap().text.push_str(", continued");
+    let both = union(saved.clone(), [other]);
     assert_eq!(both.len(), 2);
     assert_eq!(decode(&super::super::encode(both)).len(), 2);
     // A sign-in tab is never one.
@@ -597,4 +601,135 @@ fn folded_folders_and_the_chat_drawer_height_follow_into_window_ini_and_back() {
     // The next run starts with that folder folded.
     let next = AppState::new(Source::Demo, None, read);
     assert!(next.collapsed.contains("c:/work/one"));
+}
+
+#[test]
+fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run() {
+    let Fixture { _scratch: _keep, app, file } = fixture("cs-offer-ignored");
+    drop(app);
+    let folder = std::env::temp_dir();
+    // What an earlier run left: a session, an OpenCode tab and a new conversation's draft.
+    let draft = crate::view::chat::Draft { text: "typed and not sent".into(), files: vec![], shell: false };
+    let fresh = Entry { id: String::new(), draft: Some(draft), ..row(A) };
+    std::fs::write(&file, super::super::encode([row(A), Entry::opencode(folder.clone(), false), fresh])).unwrap();
+    let id = |run: usize, n: usize| format!("{:08x}-0000-0000-0000-00000000000{n}", run + 1);
+    let mut offered = Vec::new();
+    for run in 0..30 {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.source = app_source(&file);
+        app.autosave.inline = true;
+        app.load_tab_restore();
+        app.scanned = true;
+        offered.push(app.restore.pending.len());
+        // The offer is left unanswered: two sessions and an OpenCode tab are opened instead,
+        let (one, two) = (id(run, 1), id(run, 2));
+        open_tab(&mut app, &one);
+        open_tab(&mut app, &two);
+        let new = NewTab { label: "oc".into(), color: [0; 3], session: None, account: None };
+        let code = app.tabs.open(new, Term::empty((8, 4)));
+        app.tabs.get_mut(code).unwrap().opencode = Some(folder.clone());
+        // saved while the window runs and again, the same, when it closes.
+        assert!(app.autosave_tabs().unwrap());
+        let running = std::fs::read_to_string(&file).unwrap();
+        app.save_tab_restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), running, "run {run}");
+    }
+    // The first runs still offer what the earlier run left; after three ignored offers a row is
+    // gone, so from then on the offer is the tabs of the last three runs and no more.
+    assert_eq!(offered[..4], [3, 5, 7, 7]);
+    assert!(offered[4..].iter().all(|&n| n == 7), "{offered:?}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let rows = decode(&text);
+    assert_eq!(rows.len(), 9, "{text}");
+    assert_eq!(rows.iter().filter(|r| r.opencode).count(), 1, "one OpenCode tab for the folder");
+    assert!(!rows.iter().any(|r| r.fresh() || r.id == A), "what was ignored three times has left");
+    let counts: Vec<u8> = rows.iter().map(|r| r.offered).collect();
+    assert_eq!(counts, [0, 0, 0, 1, 1, 2, 2, 3, 3], "the open tabs first, then the older the later");
+}
+
+#[test]
+fn the_offer_leaves_out_rows_ignored_before_for_its_limit_and_rows_whose_session_is_gone() {
+    use super::super::offer::{OFFER_CAP, OFFERS_MAX, bound};
+    let numbered = |n: usize, offered: u8| Entry { offered, ..row(&format!("{n:08x}-0000-0000-0000-000000000000")) };
+    // Tabs that were open when a window last ended are all offered, however many.
+    let open: Vec<Entry> = (0..OFFER_CAP + 10).map(|n| numbered(n, 0)).collect();
+    assert_eq!(bound(open.clone()), open);
+    // Rows ignored before make room, the oldest (the last) first; one ignored often enough is
+    // not offered at all.
+    let mut rows: Vec<Entry> = (0..5).map(|n| numbered(n, 0)).collect();
+    rows.extend((5..40).map(|n| numbered(n, 1)));
+    rows.push(numbered(40, OFFERS_MAX));
+    rows.push(numbered(41, 0));
+    let kept = bound(rows.clone());
+    assert_eq!(kept.len(), OFFER_CAP);
+    assert_eq!(kept[..OFFER_CAP - 1], rows[..OFFER_CAP - 1], "the newest stay, in their order");
+    assert_eq!(kept.last(), Some(&numbered(41, 0)), "a tab that was open is never left out");
+    // The count goes through the file; an open tab is written without one.
+    let text = super::super::encode([numbered(1, 2), numbered(2, 0)]);
+    assert!(text.contains(r#""offered":2"#) && text.matches("offered").count() == 1, "{text}");
+    assert_eq!(decode(&text).iter().map(|r| r.offered).collect::<Vec<_>>(), [2, 0]);
+    // An OpenCode tab of a folder that is open again is the same tab.
+    let folder = std::env::temp_dir();
+    let code = Entry::opencode(folder.clone(), false);
+    assert_eq!(union(vec![code.clone()], [code.clone(), row(A), row(A)]).len(), 2);
+    assert_eq!(union(vec![code.clone(), code.clone()], []).len(), 2, "two open tabs stay two");
+
+    // A session deleted since leaves the offer after a scan. A scan that found nothing proves
+    // nothing, and a row with a draft stays for its text.
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let draft = crate::view::chat::Draft { text: "kept".into(), files: vec![], shell: false };
+    let with_draft = Entry { draft: Some(draft), ..row(B) };
+    app.restore.pending = [row(A), with_draft.clone()].into();
+    app.apply_scan(Default::default());
+    assert_eq!(app.restore.pending.len(), 2);
+    app.apply_scan(crate::demo::scan(&app.config));
+    assert_eq!(app.restore.pending, std::slice::from_ref(&with_draft));
+    let known = Entry { id: app.sessions[0].id.clone(), ..row(A) };
+    app.restore.pending = [known.clone(), row(A), code.clone(), with_draft.clone()].into();
+    app.prune_tab_offer();
+    assert_eq!(app.restore.pending, [known, code, with_draft]);
+}
+
+#[test]
+fn a_second_window_closed_moments_after_the_first_ended_keeps_the_first_windows_tabs() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-exit-inherit");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    // Its start could not read the saved tabs either.
+    app.autosave.unread = true;
+    app.restore.save_failed = true;
+    let tab = open_tab(&mut app, B);
+    app.tabs.active = Some(tab);
+    // The first window ended without closing, and this one is closed before a slow check took
+    // its place: the exit claims the channel and comes through here, then saves.
+    app.inherit_tab_restore();
+    assert!(!app.restore.second_window);
+    assert!(!app.autosave.unread && !app.restore.save_failed, "read now: it saves like a first window");
+    app.save_tab_restore().unwrap();
+    let rows = decode(&std::fs::read_to_string(&file).unwrap());
+    assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.active)).collect::<Vec<_>>(), [(B, true), (A, false)]);
+    // The saves while it runs on (the close was cancelled) keep them too.
+    let third = "33333333-0000-0000-0000-000000000000";
+    open_tab(&mut app, third);
+    assert!(app.autosave_tabs().unwrap());
+    assert_eq!(saved(&file), [B, third, A]);
+
+    // With no tab of its own it leaves the file as the first window wrote it.
+    let Fixture { _scratch: _keep2, mut app, file } = fixture("cs-autosave-exit-inherit-empty");
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    app.inherit_tab_restore();
+    app.save_tab_restore().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+
+    // A file it cannot read: it stays a second window and writes nothing.
+    let Fixture { _scratch: _keep3, mut app, file } = fixture("cs-autosave-exit-inherit-unread");
+    std::fs::create_dir_all(&file).unwrap();
+    app.restore.second_window = true;
+    open_tab(&mut app, B);
+    app.inherit_tab_restore();
+    assert!(app.restore.second_window);
+    app.save_tab_restore().unwrap();
+    assert!(file.is_dir());
 }

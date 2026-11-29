@@ -56,6 +56,57 @@ pub(crate) fn lock_beside_until(
     }
 }
 
+/// Makes the lock file at `path` when it is missing and takes its lock, which lasts for as long
+/// as the returned file is kept (the system frees it when the process ends, however it ends).
+/// `None` when another holder has it, or the file cannot be made.
+///
+/// Whoever finds a lock file free may remove it ([`remove_free_lock`]). Between opening the file
+/// here and locking it, such a remover could take the name away, and the lock would then be on a
+/// file nobody else can find by its name. So the name is looked up again once the lock is held,
+/// and when it is gone the whole step is done again.
+pub fn hold_lock(path: &Path) -> Option<std::fs::File> {
+    hold_lock_with(path, || {})
+}
+
+fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<std::fs::File> {
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
+    for _ in 0..5 {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+        else {
+            // A name being removed cannot be opened for a moment.
+            pause();
+            continue;
+        };
+        between();
+        match file.try_lock() {
+            Ok(()) if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) => return Some(file),
+            // Locked, but the name went meanwhile: again, with a new file.
+            Ok(()) => {}
+            // Held: by its owner, or for a moment by a window that looks whether it is free.
+            Err(std::fs::TryLockError::WouldBlock) => pause(),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// True when the lock file at `path` exists and its lock is held (by a process that still runs).
+pub fn lock_held(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Removes the lock file at `path` when nobody holds its lock: the lock is taken first and kept
+/// until the name is gone, so a holder that opened the file a moment before either finds it
+/// held, or finds its name gone ([`hold_lock`]). True when it was removed.
+pub fn remove_free_lock(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
+    file.try_lock().is_ok() && std::fs::remove_file(path).is_ok()
+}
+
 pub fn read_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = std::fs::File::open(path)?;
@@ -335,6 +386,30 @@ pub(crate) fn squeeze(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lock_whose_name_was_removed_before_it_was_taken_is_taken_again_under_its_name() {
+        let t = super::testing::TempDir::new("lock-race");
+        let path = t.0.join("window-1-2.lock");
+        // Another window finds the new lock file free and removes it, between this one opening
+        // it and locking it.
+        let mut raced = 0;
+        let lock = super::hold_lock_with(&path, || {
+            if raced == 0 {
+                assert!(super::remove_free_lock(&path));
+            }
+            raced += 1;
+        });
+        assert!(lock.is_some() && raced == 2, "done again with a new file");
+        assert!(path.is_file(), "the lock held is the one found by its name");
+        assert!(super::lock_held(&path));
+        assert!(!super::remove_free_lock(&path) && path.is_file(), "a held lock is never removed");
+        assert!(super::hold_lock(&path).is_none(), "nor taken by another");
+        drop(lock);
+        assert!(!super::lock_held(&path));
+        assert!(super::remove_free_lock(&path) && !path.exists());
+        assert!(!super::lock_held(&path) && !super::remove_free_lock(&path), "no file: neither");
+    }
+
     #[test]
     fn compare_and_replace_preserves_another_windows_snapshot() {
         let t = super::testing::TempDir::new("snapshot-revision");

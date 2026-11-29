@@ -549,6 +549,7 @@ impl AppState {
         self.prune_marks();
         self.rebuild_threads();
         self.scanned = true;
+        self.prune_tab_offer();
         self.rebuild_accounts();
         if search_changed {
             self.restart_conversation_search(Instant::now());

@@ -6,6 +6,11 @@
 //! stays and its lock is free (Windows releases it with the process): the next first window takes
 //! its rows into what it offers to reopen, and removes the file once `terminal-tabs.json` holds
 //! them.
+//!
+//! A lock file found free and without its tabs file is removed. The lock is held while its name
+//! is removed, and a window that takes a lock looks its name up again afterwards
+//! (`claude_switch_core::hold_lock`), so a window never ends up holding a lock that the others
+//! can no longer find.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -49,8 +54,7 @@ impl Side {
     pub fn claim(tabs_file: &Path) -> Option<Self> {
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
         let file = tabs_file.with_file_name(format!("{PREFIX}{}-{time}{SUFFIX}", std::process::id()));
-        let lock = File::options().read(true).write(true).create(true).truncate(false).open(lock_path(&file)).ok()?;
-        lock.try_lock().ok()?;
+        let lock = claude_switch_core::hold_lock(&lock_path(&file))?;
         Some(Self { file, lock, written: None })
     }
 
@@ -75,8 +79,9 @@ pub struct Left {
 impl Left {
     pub fn remove(self) {
         let _ = fs::remove_file(&self.file);
-        drop(self.lock);
+        // The lock's name goes while the lock is still held.
         let _ = fs::remove_file(lock_path(&self.file));
+        drop(self.lock);
     }
 }
 
@@ -99,12 +104,8 @@ pub fn orphans(tabs_file: &Path) -> Vec<(String, Left)> {
         if let Some(side) = name.strip_suffix(LOCK) {
             // A lock alone: its window ended before it wrote anything, or after it removed its file.
             let lock = dir.join(&name);
-            if side_name(side)
-                && plain_file(&lock)
-                && !dir.join(side).exists()
-                && File::options().read(true).write(true).open(&lock).is_ok_and(|l| l.try_lock().is_ok())
-            {
-                let _ = fs::remove_file(lock);
+            if side_name(side) && plain_file(&lock) && !dir.join(side).exists() {
+                claude_switch_core::remove_free_lock(&lock);
             }
             continue;
         }
@@ -112,17 +113,20 @@ pub fn orphans(tabs_file: &Path) -> Vec<(String, Left)> {
         if !side_name(&name) || !plain_file(&file) || found.len() >= ADOPT_MAX {
             continue;
         }
+        // Held: its window still runs (or another window is taking it).
+        if claude_switch_core::lock_held(&lock_path(&file)) {
+            continue;
+        }
         // Made when it is missing, so that two windows starting together cannot both take the file.
-        let lock = match File::options().read(true).write(true).create(true).truncate(false).open(lock_path(&file)) {
-            Ok(lock) if lock.try_lock().is_ok() => lock,
-            // Held: its window still runs (or another window is taking it).
-            _ => continue,
-        };
+        let Some(lock) = claude_switch_core::hold_lock(&lock_path(&file)) else { continue };
         let text = claude_switch_core::read_bounded(&file, claude_switch_core::APP_FILE_LIMIT)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
-        if let Some(text) = text {
-            found.push((text, Left { file, lock: Some(lock) }));
+        match text {
+            Some(text) => found.push((text, Left { file, lock: Some(lock) })),
+            // Another window took it in the meantime: the lock just made goes again.
+            None if !file.exists() => Left { file, lock: Some(lock) }.remove(),
+            None => {}
         }
     }
     found
@@ -153,6 +157,11 @@ mod tests {
         fs::write(&bare, "[2]").unwrap();
         let lonely = scratch.join("terminal-tabs-window-9-3.json.lock");
         fs::write(&lonely, "").unwrap();
+        // A window that has just taken its lock and not yet written its file (its name has the
+        // time in it: a moment later than the first one's).
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let starting = Side::claim(&tabs).unwrap();
+        assert!(lock_path(&starting.file).is_file() && !starting.file.exists());
         let others = [scratch.join("terminal-tabs-window-notes.json"), scratch.join("terminal-tabs.json")];
         for other in &others {
             fs::write(other, "[9]").unwrap();
@@ -160,6 +169,8 @@ mod tests {
         let found = orphans(&tabs);
         assert_eq!(found.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["[1]", "[2]"]);
         assert!(!lonely.exists(), "a lock left alone is removed");
+        assert!(lock_path(&starting.file).is_file(), "but never one that is held");
+        starting.remove();
         // Taken once: a second look (another window starting) finds them held.
         assert!(orphans(&tabs).is_empty());
         for (_, left) in found {

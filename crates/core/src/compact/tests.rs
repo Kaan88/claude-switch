@@ -458,3 +458,52 @@ fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
     assert!(unopened(&roots).unwrap().is_empty());
     assert!(!third.with_extension("unopened").exists());
 }
+
+#[test]
+fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
+    let t = TempDir::new("compact-unopened-owner");
+    let roots: Roots = t.roots();
+    // This window wrote one and is delivering another in place: both are marked, and both are
+    // its own for as long as it runs.
+    let mine = save_unopened(&roots, "session-a", "mine").unwrap();
+    let in_place = save(&roots, "session-b", "in place").unwrap();
+    mark_unopened(&roots, &in_place);
+    let dir = mine.parent().unwrap().to_path_buf();
+    let lock = fs::read_to_string(mine.with_extension("unopened")).unwrap();
+    assert!(storage::owner_name(&lock) && dir.join(&lock).is_file(), "{lock}");
+    assert_eq!(fs::read_to_string(in_place.with_extension("unopened")).unwrap(), lock, "one lock for the window");
+    // One an older build marked (no name), one of a window that ended (its lock is free), one of
+    // a window whose lock is gone, and one of another window that still runs.
+    let mark = |id: &str, owner: &str| {
+        let file = save(&roots, id, id).unwrap();
+        fs::write(file.with_extension("unopened"), owner).unwrap();
+        file
+    };
+    let old = mark("session-c", "");
+    let ended = mark("session-d", "window-7-1.lock");
+    fs::write(dir.join("window-7-1.lock"), "").unwrap();
+    let gone = mark("session-e", "window-8-2.lock");
+    let other = mark("session-f", "window-9-3.lock");
+    let running = crate::util::hold_lock(&dir.join("window-9-3.lock")).unwrap();
+    // A name that is not a lock's is no owner, wherever it points.
+    let odd = mark("session-g", "..\\config.json");
+    let ids = |found: Vec<(String, std::path::PathBuf)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(unopened(&roots).unwrap().len(), 7, "all are marked");
+    assert_eq!(ids(unopened_left(&roots).unwrap()), ["session-c", "session-d", "session-e", "session-g"]);
+    assert!(!dir.join("window-7-1.lock").exists(), "an ended window's lock is removed");
+    assert!(dir.join(&lock).is_file() && dir.join("window-9-3.lock").is_file(), "a running one's is not");
+    // The other window ends without closing (its lock is freed): its handover is offered.
+    drop(running);
+    assert!(ids(unopened_left(&roots).unwrap()).contains(&"session-f".to_owned()));
+    // This window closes: what it left unopened is offered at the next start.
+    release_owner(&roots);
+    assert!(!dir.join(&lock).exists());
+    assert_eq!(unopened_left(&roots).unwrap().len(), 7);
+    // A later mark takes a new lock.
+    mark_unopened(&roots, &mine);
+    assert!(!ids(unopened_left(&roots).unwrap()).contains(&"session-a".to_owned()));
+    release_owner(&roots);
+    for file in [mine, in_place, old, ended, gone, other, odd] {
+        assert!(file.is_file());
+    }
+}

@@ -30,7 +30,7 @@ use claude_switch_core::Refusal;
 use mdshared_ui::infobar::{InfoBar, Severity};
 
 use super::side::{Left, Side};
-use super::{Entry, RestoreTabs, UNREAD_TITLE, decode, encode, path, rows, saved_id};
+use super::{Entry, RestoreTabs, UNREAD_TITLE, encode, path, rows, saved_id};
 use crate::state::AppState;
 
 /// How long after a change the check runs: a burst of changes (a drag, a restore) is one write.
@@ -135,6 +135,11 @@ impl Autosave {
 
     pub(super) fn forget_carried(&mut self) {
         self.carried.clear();
+    }
+
+    /// `rows`, which the first window left, are kept beside this window's tabs from here on.
+    pub(super) fn carry(&mut self, rows: Vec<Entry>) {
+        self.carried = rows;
     }
 
     /// Rows of `left` are among those this window offers to reopen.
@@ -417,9 +422,6 @@ impl AppState {
             self.serve_handovers();
         }
         self.inherit_tab_restore();
-        if !self.restore.second_window {
-            self.autosave.carried = self.restore.baseline.as_deref().map(decode).map(Vec::from).unwrap_or_default();
-        }
     }
 
     /// The saved tabs as they would be written now; `None` when this window must not write them.
@@ -435,8 +437,7 @@ impl AppState {
         }
         // Offered and not yet answered, or being reopened: what is still to come stays saved
         // beside the tabs open now, so neither the offer nor a new tab is lost.
-        let extra = self.restore.pending.iter().chain(&self.restore.waiting).chain(&self.autosave.carried);
-        Some(encode(union(rows(&self.tabs, true), extra)))
+        Some(encode(self.rows_to_save(rows(&self.tabs, true))))
     }
 
     fn tabs_plan(&mut self, now: Instant) -> Option<Planned> {
@@ -568,18 +569,17 @@ fn outcome(done: &Outcome) -> Result<bool, Refusal> {
     }
 }
 
-/// The open tabs' rows, then each further row whose session is not among them (a row without a
-/// session, an OpenCode tab or a new conversation's draft, always). At most one row stays active:
-/// an open tab's, when one is.
-pub(super) fn union<'a>(mut rows: Vec<Entry>, extra: impl Iterator<Item = &'a Entry>) -> Vec<Entry> {
-    let mut ids: std::collections::HashSet<String> =
-        rows.iter().filter(|r| !r.id.is_empty()).map(|r| r.id.to_ascii_lowercase()).collect();
+/// The open tabs' rows, then each further row that is not the same tab as one before it
+/// (`offer::key`: the same session, an OpenCode tab in the same folder, a new conversation with
+/// the same draft in the same folder). Open tabs are never left out, also not two alike. At most
+/// one row stays active: an open tab's, when one is.
+pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
+    let mut seen: std::collections::HashSet<String> = rows.iter().map(super::offer::key).collect();
     let mut active = rows.iter().any(|r| r.active);
-    for row in extra {
-        if !row.id.is_empty() && !ids.insert(row.id.to_ascii_lowercase()) {
+    for mut row in extra {
+        if !seen.insert(super::offer::key(&row)) {
             continue;
         }
-        let mut row = row.clone();
         row.active &= !active;
         active |= row.active;
         rows.push(row);

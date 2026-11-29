@@ -931,6 +931,15 @@ is taken, or until the handover stops with its notice, which names the file. A c
 leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
 among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`).
 
+A mark names the window that wrote it: its text is the name of a lock file in the handover folder
+(`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose
+window still runs is that window's to offer, in its strip or in the tab that is delivering it, so
+a window that starts meanwhile and becomes the first one does not offer it too
+(`compact::unopened_left`). Closing the window removes its lock, and Windows frees it when the
+process ends any other way; the handovers it left are then offered at the next start, and the
+locks of ended windows are removed there. A mark without a name (an older build's) is offered as
+before.
+
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is
 canceled, and a written one that was not opened is kept and offered again next time. An open
@@ -1458,13 +1467,18 @@ identity must match the PTY’s live CLI process (or its immediate npm shim chil
 folder. Ambiguous or unavailable identities are not guessed. Ask is the default; Always
 starts the batch after the first scan, Never clears the snapshot. An offer that was not answered
 survives the exit: it is saved again beside the tabs open at the exit, each session once, until
-it is reopened or dismissed (closing with a new tab open does not answer it). Only the window
+it is reopened or dismissed (closing with a new tab open does not answer it), or was ignored too
+often (below, "Keeping the offer small"). Only the window
 holding the handover channel restores and saves the snapshot; a second window started meanwhile
 neither restores it nor writes it on exit (its tabs are not kept when it is closed), so the first
 window's tabs survive whichever window closes first. The one exception is a second window that
 closes after the first has gone: on exit it tries to claim the channel, and when it gets it (no
-other window holds it) it is the last window, re-reads the snapshot the first one left and
-replaces it with its own tabs. With no tabs of its own it leaves the first window's.
+other window holds it) it is the last window, re-reads the snapshot the first one left and saves
+its own tabs with the first window's beside them, its own first. Whether the first window closed
+or ended without closing cannot be told from the channel, and the tabs of one that crashed a
+moment ago must not be written over, so they are kept either way (`inherit_tab_restore`, the same
+as when the second window runs on and takes the first one's place, below). With no tabs of its own
+it leaves the file as it is.
 
 The snapshot and `window.ini` are also kept current while the window runs, so a frozen PC or a
 killed process reopens the tabs of that run, not those of the run before
@@ -1537,13 +1551,30 @@ takes the rows of every such file whose lock is free into what it offers to reop
 first window's and each session once, and removes the file only once `terminal-tabs.json` holds
 those rows (or the offer was dismissed); a file whose lock is held belongs to a running window and
 is left alone. With Never, such files are only removed. Only names of that exact form in Switch's
-own folder are ever read or removed.
+own folder are ever read or removed. A lock file found free and without its tabs file is removed;
+the lock is held while its name is removed, and a window that takes a lock looks its name up again
+afterwards and starts over when it is gone (`core::util::hold_lock`), so no window ends up
+holding a lock the others cannot find.
 
 A second window whose first window ended (a crash, or a normal close) tries every 10 s to claim
 the handover channel. Once it has it, it is the first window: it serves handovers, saves its tabs
 and `window.ini`, and keeps the saved tabs of the window that ended beside its own, also in the
 save of its own exit. One of those sessions opened in this window is this window's tab from then
 on (closing it takes it out of the file), and dismissing the offer or choosing Never drops them.
+
+**Keeping the offer small** (`resume_tabs_offer.rs`). Because an unanswered offer is saved again
+beside the tabs opened meanwhile, each run would add its tabs to the offer, and one Reopen would
+some day start dozens of programs. Four rules bound it. A row is one tab: the same session, an
+OpenCode tab in the same folder, or a new conversation with the same draft in the same folder is
+not kept a second time beside an open tab or an earlier row (two tabs that are open are always
+two rows). A row whose session no longer exists leaves the offer after a scan, unless the scan
+found no session at all (it may have failed) or the row holds a draft. Each row carries a count,
+`offered`, of the runs in which it was offered and left unanswered while other tabs were opened;
+it is written one higher in such a run, an open tab is written without it, and a row that reached
+3 is no longer offered and leaves the file at the next save. A run in which nothing was opened
+does not count: nothing grows then, and a start that crashed at once must not use the tabs up. At
+most 20 rows are offered; only rows ignored before are left out for that, the oldest first, so
+every tab that was open when a window last ended is always offered, however many there were.
 
 `window.ini` also keeps the Sessions list's folded folders (one `collapsed=` line each, by folder
 key) and the Chat drawer's height, saved by the same checks when they change; folders folded in

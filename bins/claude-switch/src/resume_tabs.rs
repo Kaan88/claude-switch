@@ -23,6 +23,8 @@ const UNREAD_TITLE: &str = "Could not read saved terminal tabs";
 mod autosave;
 #[path = "resume_tabs_draw.rs"]
 mod drawing;
+#[path = "resume_tabs_offer.rs"]
+mod offer;
 #[path = "resume_tabs_ownership.rs"]
 mod ownership;
 #[path = "resume_tabs_process.rs"]
@@ -50,6 +52,9 @@ struct Entry {
     draft: Option<Draft>,
     /// A `/rename` Claude Code was still to get for this session: (name, after a handover).
     rename: Option<(String, bool)>,
+    /// In how many runs the row was offered and left unanswered while other tabs were opened
+    /// (`offer`). A tab that is open is saved with none.
+    offered: u8,
 }
 
 /// One draft's text is cut to this many bytes in the saved tabs.
@@ -141,8 +146,14 @@ impl Entry {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         }
     }
+}
+
+/// In how many runs a row was offered and not answered (`Entry::offered`).
+fn offered_of(row: &Value) -> u8 {
+    row["offered"].as_u64().map_or(0, |n| u8::try_from(n).unwrap_or(u8::MAX))
 }
 
 /// A row's panes: only an object (older builds write none; anything else is dropped).
@@ -158,7 +169,11 @@ fn decode(text: &str) -> VecDeque<Entry> {
             if row["kind"] == "opencode" {
                 let cwd = PathBuf::from(row["folder"].as_str()?);
                 let active = row["active"].as_bool()?;
-                return cwd.is_absolute().then(|| Entry { panes: panes_of(&row), ..Entry::opencode(cwd, active) });
+                return cwd.is_absolute().then(|| Entry {
+                    panes: panes_of(&row),
+                    offered: offered_of(&row),
+                    ..Entry::opencode(cwd, active)
+                });
             }
             if row["kind"] == "new" {
                 let account = row["account"].as_str().filter(|a| !a.is_empty())?;
@@ -172,6 +187,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     panes: panes_of(&row),
                     draft: Some(draft),
                     opencode: false,
+                    offered: offered_of(&row),
                     ..Entry::opencode(cwd, active)
                 });
             }
@@ -190,6 +206,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     panes: panes_of(&row),
                     draft: draft_of(&row),
                     rename: rename_from(&row),
+                    offered: offered_of(&row),
                 },
             )
         })
@@ -229,6 +246,9 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 }
                 if let Some((name, after_handover)) = row.rename.filter(|_| !row.opencode) {
                     v["rename"] = json!({"name": name, "afterHandover": after_handover});
+                }
+                if row.offered > 0 {
+                    v["offered"] = json!(row.offered);
                 }
                 Some(v)
             })
@@ -270,6 +290,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             panes: crate::panes::saved::save(&t.panes),
             draft: t.pane.as_ref().and_then(|p| p.chat.draft()),
             rename,
+            offered: 0,
         })
     };
     // A new conversation not yet started has no session to resume. It is saved when its message
@@ -464,15 +485,16 @@ impl AppState {
                     panes: None,
                     draft: None,
                     rename: None,
+                    offered: 0,
                 })
                 .collect();
         } else if let Some(text) = &self.restore.baseline {
-            self.restore.pending = decode(text);
+            // Without the rows that were offered and ignored often enough, and at most so many.
+            self.restore.pending = offer::bound(decode(text).into()).into();
         }
         for (text, left) in file.iter().flat_map(|file| side::orphans(file)) {
-            let rows = decode(&text);
             self.restore.pending =
-                autosave::union(std::mem::take(&mut self.restore.pending).into(), rows.iter()).into();
+                autosave::union(std::mem::take(&mut self.restore.pending).into(), decode(&text)).into();
             self.autosave.adopt(left);
         }
     }
@@ -512,9 +534,9 @@ impl AppState {
         }
         // Beside the open tabs, as in the saves while the window runs: an offer not yet answered
         // (closing with new tabs open does not answer it) and the tabs of a first window that
-        // ended without closing. Each stays until it is reopened or dismissed.
-        let extra = self.restore.pending.iter().chain(&self.restore.waiting).chain(self.autosave.carried());
-        let rows = autosave::union(snapshot(&self.tabs), extra);
+        // ended without closing. Each stays until it is reopened or dismissed, or was offered and
+        // ignored in too many runs (`offer`).
+        let rows = self.rows_to_save(snapshot(&self.tabs));
         // A last window with nothing to save leaves what the first window saved.
         if rows.is_empty() && self.restore.inherited {
             return Ok(());
@@ -524,9 +546,11 @@ impl AppState {
         Ok(())
     }
 
-    /// A second window that closes after the first has gone (it could claim the handover channel)
-    /// is the last one: its tabs become the saved ones, over whatever the first window left. With
-    /// no tabs of its own it leaves the first window's (`save_tab_restore`).
+    /// A second window whose first window has gone (it could claim the handover channel) takes
+    /// its place: from here on it saves the tabs, its own and beside them the ones the first
+    /// window left. Whether that window closed or ended without closing cannot be told, and the
+    /// tabs of one that crashed must not be lost, so they are kept either way, when this window
+    /// runs on as much as when it closes a moment later (the exit comes through here too).
     pub fn inherit_tab_restore(&mut self) {
         self.autosave_drain();
         let Some(file) = path(&self.source) else { return };
@@ -537,6 +561,8 @@ impl AppState {
             // Read now, whatever the start made of it.
             self.autosave.unread = false;
             self.restore.save_failed = false;
+            let left = self.restore.baseline.as_deref().map(decode).map(Vec::from).unwrap_or_default();
+            self.autosave.carry(offer::bound(left));
         }
     }
 
@@ -876,6 +902,7 @@ mod tests {
             panes: Some(layout.clone()),
             draft: None,
             rename: None,
+            offered: 0,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -943,6 +970,7 @@ mod tests {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -974,6 +1002,7 @@ mod tests {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -1003,6 +1032,7 @@ mod tests {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -1135,6 +1165,7 @@ mod tests {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -1168,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_window_that_closes_last_saves_its_tabs_and_one_without_tabs_keeps_the_firsts() {
+    fn a_second_window_that_closes_last_saves_its_tabs_beside_the_ones_the_first_window_left() {
         let scratch = crate::testing::Scratch::new("cs-restore-last");
         let root = scratch.to_path_buf();
         let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root.clone() });
@@ -1184,6 +1215,7 @@ mod tests {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -1203,16 +1235,20 @@ mod tests {
         };
         // The first window closed meanwhile and saved other tabs than this window loaded.
         let mut second = open(true);
-        let closed =
-            encode([first.clone(), Entry { id: "33333333-0000-0000-0000-000000000000".into(), ..first.clone() }]);
+        let other = Entry { id: "33333333-0000-0000-0000-000000000000".into(), active: false, ..first.clone() };
+        let closed = encode([first.clone(), other]);
         std::fs::write(&file, &closed).unwrap();
         second.save_tab_restore().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), closed, "still a second window: nothing written");
-        // Closing as the last window (it now holds the channel): its tabs are the ones to restore.
+        // Closing as the last window (it now holds the channel): its tabs are saved, and beside
+        // them the ones the first window left (it may have ended without closing), its own first
+        // and the only active one.
         second.inherit_tab_restore();
         second.save_tab_restore().unwrap();
         let saved = decode(&std::fs::read_to_string(&file).unwrap());
-        assert_eq!(saved.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [B]);
+        let third = "33333333-0000-0000-0000-000000000000";
+        assert_eq!(saved.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [B, A, third]);
+        assert_eq!(saved.iter().filter(|e| e.active).map(|e| e.id.as_str()).collect::<Vec<_>>(), [B]);
 
         // A last window with no tabs of its own leaves the first window's.
         std::fs::write(&file, &closed).unwrap();
@@ -1293,6 +1329,7 @@ mod tests {
             panes: None,
             draft: None,
             rename: None,
+            offered: 0,
         }
     }
 

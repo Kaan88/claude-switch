@@ -34,6 +34,14 @@
     is taken, so a crash in between offers it again at the next start.
   - The window's size is saved after a resize alone, and a save of the tabs is flushed to disk so
     that a power cut right after it does not bring the older file back.
+  - The offer to reopen tabs no longer grows when you keep ignoring it. A tab is offered once
+    however often it was saved, a session that no longer exists leaves the offer, and a tab you
+    were offered in three runs and each time passed over for other tabs is not offered again. The
+    tabs that were open when Switch last ended are always all offered.
+  - A second window closed within seconds of the first window's crash keeps that window's tabs
+    beside its own instead of replacing them.
+  - A handover that another Switch window still has, waiting or being delivered, is not offered a
+    second time by a window started meanwhile.
 - A written handover is saved as soon as it arrives, not only when you open it, and shows under
   the session's **Handovers…** at once. Dismissing it (✕) deletes that copy. If Switch crashes or
   closes before you open it, it waits in the Sessions column at the next start with **Review**

@@ -206,8 +206,11 @@ fn an_unopened_handover_is_offered_at_the_next_start_and_never_opened_by_itself(
     let mut st = app();
     st.dialog = None;
     let id = st.sessions[0].id.clone();
-    // The run before wrote it and crashed.
+    // The run before wrote it. While that window runs the handover is its own to offer, in its
+    // strip; then it crashed.
     let file = compact::save_unopened(&roots, &id, "## Goal\n\nFrom the run before.").unwrap();
+    assert!(compact::unopened_left(&roots).unwrap().is_empty());
+    compact::release_owner(&roots);
     st.source = Source::Real(roots.clone());
     // A second window leaves it to the first.
     st.restore.second_window = true;

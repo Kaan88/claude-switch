@@ -111,14 +111,15 @@ impl AppState {
     /// Once, after the first scan: handovers an earlier run wrote and never opened (it crashed,
     /// or its window closed with them waiting) wait in the strip again, as reviews closed without
     /// acting on them. Nothing is opened or sent by itself. A second window leaves them to the
-    /// first. True when any was offered.
+    /// first, and one that another window still has (waiting in its strip, or continuing in
+    /// place in one of its tabs) is that window's. True when any was offered.
     pub fn offer_unopened_handovers(&mut self, now: Instant) -> bool {
         if self.compact.unopened_offered || !self.scanned || self.restore.second_window {
             return false;
         }
         self.compact.unopened_offered = true;
         let crate::source::Source::Real(roots) = &self.source else { return false };
-        let Ok(found) = claude_switch_core::compact::unopened(roots) else { return false };
+        let Ok(found) = claude_switch_core::compact::unopened_left(roots) else { return false };
         let mut offered = 0;
         for (session_id, file) in found {
             if self.compact.jobs.of(&session_id).is_some() {
