@@ -18,6 +18,9 @@ const STALE: &str = "a message was sent in this session after the handover was m
 const FULLSCREEN: &str = "Claude Code draws its full-screen view in this tab, where Chat cannot send \
     (type /tui default there, or set Where it continues to A new tab)";
 
+/// The tab's session could not be verified until the deadline: `/clear` was never sent.
+const UNVERIFIED: &str = "the tab's session could not be verified before /clear";
+
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
@@ -241,14 +244,20 @@ impl AppState {
         if !tab.term.running() && !simulated {
             return Step::Fail("the tab's program ended");
         }
+        let unverified = tab.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified);
         if now >= job.deadline() {
-            return Step::Fail(job.timeout_reason());
+            return Step::Fail(if job.stage == Stage::Clear && unverified { UNVERIFIED } else { job.timeout_reason() });
         }
         let (stage, from) = (job.stage, job.from_session.clone());
         let current = tab.resume_id.clone();
         let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
         match stage {
             Stage::Clear => {
+                if unverified {
+                    // The identity is being rechecked (the tab has no session ID meanwhile): no
+                    // /clear, no new summary; the deadline says why if it stays so.
+                    return Step::Wait;
+                }
                 if current.as_deref() != Some(from.as_str()) {
                     return Step::Fail("the tab started another session before /clear");
                 }
@@ -256,12 +265,17 @@ impl AppState {
                     return Step::Fail(FULLSCREEN);
                 }
                 let auto = job.pending_auto.as_ref().map(|pending| pending.current());
-                if auto.is_some() && pane.verified_transcript().is_none() {
-                    // The identity is being rechecked: no /clear meanwhile, and no new summary.
-                    return Step::Wait;
-                }
                 if auto == Some(false) {
                     return Step::RetryAuto;
+                }
+                if job
+                    .auto_basis
+                    .as_ref()
+                    .is_some_and(|(file, stamp)| crate::auto_handover::stamp(file) != Some(*stamp))
+                {
+                    // Saved, but /clear was refused and the session has moved on since (a task
+                    // result the model answered, say): clearing now would lose that.
+                    return Step::Fail("the old session changed after the handover was saved");
                 }
                 if pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
                     return Step::Fail(STALE);
@@ -282,11 +296,14 @@ impl AppState {
                         return Step::Fail("there is no handover folder");
                     };
                     let job = tab.in_place.as_mut().unwrap();
-                    let file = job.pending_auto.as_ref().map(|pending| (pending.file.clone(), pending.stamp));
                     if let Err(why) = job.save_auto(roots) {
                         return Step::SaveFailed(why);
                     }
-                    if file.is_some_and(|(file, stamp)| crate::auto_handover::stamp(&file) != Some(stamp)) {
+                    if job
+                        .auto_basis
+                        .as_ref()
+                        .is_some_and(|(file, stamp)| crate::auto_handover::stamp(file) != Some(*stamp))
+                    {
                         return Step::Fail("the old session changed while saving the handover");
                     }
                 }
@@ -400,6 +417,7 @@ mod tests {
             cwd: PathBuf::from("C:/"),
             basis: u64::MAX,
             pending_auto: None,
+            auto_basis: None,
             stage,
             since,
             delete_original: false,
@@ -980,12 +998,15 @@ mod tests {
     fn an_unverified_tab_waits_and_session_changes_retry_a_bounded_number_of_times() {
         let now = Instant::now();
         let (mut r, file) = Real::auto("auto-unverified", now);
-        // The identity is being rechecked: the session's own file changed, but no new summary yet.
-        r.tab().pane.as_mut().unwrap().update_identity(None, false);
-        assert!(r.tab().pane.as_ref().unwrap().verified_transcript().is_none());
+        // The live record goes missing for a moment: the tab loses its session ID while the
+        // identity is rechecked. The session's own file changed, but no new summary yet.
+        r.tab().apply_live_identity(None);
+        assert_eq!(r.tab().resume_id, None);
+        assert!(r.tab().pane.as_ref().unwrap().chat.identity_unverified);
         append(&file);
         assert!(!r.st.in_place_tick(now));
-        assert!(r.tab().in_place.is_some() && r.tab().auto.done.is_some(), "waits, does not retry");
+        assert!(r.tab().in_place.is_some() && r.tab().auto.done.is_some(), "waits, does not retry or fail");
+        assert!(!r.tab().auto.ask);
         assert!(r.chat().writes.is_empty());
         assert!(r.tab().apply_live_identity(Some(OLD)));
         assert!(r.st.in_place_tick(now));
@@ -1016,9 +1037,90 @@ mod tests {
         let old = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
         r.tab().auto.managed = true;
         r.tab().apply_live_identity(Some(OLD));
-        assert_eq!(r.tab().auto.carries_from(), None, "the first attachment carries nothing");
+        assert!(r.tab().auto.carries_from().is_empty(), "the first attachment carries nothing");
         assert!(r.tab().apply_live_identity(Some(NEW)));
-        assert_eq!(r.tab().auto.carries_from(), Some(old), "the process left OLD; its work goes on");
+        assert_eq!(r.tab().auto.carries_from(), [old], "the process left OLD; its work goes on");
+    }
+
+    #[test]
+    fn a_saved_handover_whose_clear_was_refused_stops_if_the_session_changes_meanwhile() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-refused-changed", now);
+        r.tab().session = Some("someone-else".into());
+        assert!(!r.st.in_place_tick(now), "refused, waiting for the gate");
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1);
+        // The model answers a task notification meanwhile: not a human prompt, but a change.
+        append(&file);
+        r.chat().error = None;
+        r.tab().session = Some(OLD.into());
+        assert!(r.st.in_place_tick(now + Duration::from_secs(1)));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.chat().writes.is_empty(), "never /clear");
+        let notice = r.notice();
+        assert!(notice.contains("changed after the handover was saved"), "{notice}");
+        assert!(notice.contains(&saved[0].display().to_string()), "names the file");
+        assert_eq!(r.saved().len(), 1);
+    }
+
+    #[test]
+    fn an_identity_that_stays_unverified_stops_at_the_deadline_with_the_summary_kept() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-unverified-deadline", now);
+        r.tab().apply_live_identity(None);
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(10)));
+        assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT));
+        let notice = r.notice();
+        assert!(notice.contains("could not be verified before /clear"), "{notice}");
+        assert_eq!(r.saved().len(), 1, "the session did not change: the summary is kept");
+        assert!(r.chat().writes.is_empty());
+    }
+
+    fn session_of(r: &mut Real, file: &std::path::Path) -> claude_switch_core::Session {
+        let mut session = crate::demo::scan(&r.st.config).sessions.into_iter().next().unwrap();
+        (session.id, session.file, session.cwd) = (OLD.into(), file.to_owned(), r.root.clone());
+        session
+    }
+
+    #[test]
+    fn a_finished_summary_waits_for_the_identity_and_is_kept_when_it_cannot_go_on() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-making", now);
+        r.tab().in_place = None;
+        let session = session_of(&mut r, &file);
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        let id = r.id;
+
+        // Finished while the tab's identity is rechecked: held, not dropped or counted.
+        r.tab().apply_live_identity(None);
+        r.st.finished_auto_summary(id, session.clone(), "## Goal\n\nHeld summary.", stamp);
+        assert!(r.st.take_auto_handover(now).is_some());
+        assert!(r.st.take_auto_handover(now + Duration::from_secs(60)).is_some());
+        assert!(r.st.auto_summary_pending() && r.saved().is_empty());
+        // The identity never settles: at the end of the hold it is saved and named.
+        assert_eq!(r.st.take_auto_handover(now + Duration::from_secs(90)), None);
+        assert!(!r.st.auto_summary_pending());
+        let saved = r.saved();
+        assert_eq!(saved.len(), 1);
+        assert!(r.notice().contains("could not be verified") && r.notice().contains(&saved[0].display().to_string()));
+        assert_eq!(r.st.auto_retries(id), 0, "no retry for an unchanged session");
+        assert!(r.tab().auto.ask);
+
+        // The tab closed (here: moved on) with the session unchanged: saved and named, too.
+        r.tab().apply_live_identity(Some(OLD));
+        r.tab().resume_id = Some("another".into());
+        r.st.finished_auto_summary(id, session.clone(), "## Goal\n\nSecond.", stamp);
+        assert_eq!(r.st.take_auto_handover(now), None);
+        assert_eq!(r.saved().len(), 2);
+        assert!(r.notice().contains("went on to another session"));
+        assert_eq!(r.st.auto_retries(id), 0);
+
+        // Only an actual change drops it, and counts.
+        append(&file);
+        r.st.finished_auto_summary(id, session, "## Goal\n\nStale.", stamp);
+        assert_eq!(r.st.take_auto_handover(now), None);
+        assert_eq!(r.saved().len(), 2, "a stale summary is not kept");
+        assert_eq!(r.st.auto_retries(id), 1);
     }
 
     #[test]

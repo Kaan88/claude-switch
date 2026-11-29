@@ -705,7 +705,8 @@ impl Chat {
             && !self.question.asks(model)
     }
 
-    pub(super) fn is_demo(&self) -> bool {
+    /// A demo pane: no program behind it; its writes are simulated.
+    pub(crate) fn is_demo(&self) -> bool {
         self.demo
     }
 

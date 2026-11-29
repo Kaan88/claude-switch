@@ -84,8 +84,6 @@ impl Tab {
         let went_on = pane.live_session(found);
         let found = went_on.as_deref().or(found);
         let was_pinned = pane.pinned_id().is_some();
-        // The same process leaves this session if it follows another; its work keeps running.
-        let left = pane.verified_transcript().filter(|_| was_pinned).map(std::path::Path::to_path_buf);
         let handover = self
             .in_place
             .as_ref()
@@ -96,7 +94,8 @@ impl Tab {
             && let Some(id) = pane.pinned_id()
         {
             let floor = || if !was_pinned || handover { 0 } else { pane.launch_transcript_offset() };
-            self.auto.attach(id, floor, left.as_deref());
+            // A pane already pinned follows the same process on: the work it launched goes on.
+            self.auto.attach(id, floor, pane.verified_transcript(), was_pinned);
         }
         // A session awaiting its first transcript is not yet one to route, mark or resume.
         let verified = found.filter(|_| !pane.chat.identity_unverified && !pane.chat.awaiting_transcript);

@@ -989,18 +989,27 @@ next poll, including when a dialog or another summary delays handover. A replace
 starts a conservative fresh scan (from the work carried over from a left session, if any).
 
 When the tab's process leaves a session for another (`/clear`, `/resume`, an in-place
-handover), its background work keeps running and reports into the new session, so the new
-attachment first reads the left session's transcript to its end (from that attachment's
-boundary) and starts with what is still open there; a left transcript that cannot be read (one
-deleted after an in-place handover, say) counts as unverified, not as finished: automatic
-handover there pauses after the wait below and offers the manual command. A new process carries
+handover), its background work keeps running and reports into the new session: the owner's
+transcripts show shells, agents and MCP tasks launched before a `/clear` notifying the session
+after it, and Claude Code reporting a shell that outlived its process as stopped. So each
+attachment records its verified transcript with its boundary, and the new attachment first reads
+the left transcripts to their end (each from its own boundary, oldest first) and starts with
+what is still open there. The left transcript is opened at the switch, or its scan taken over
+with the progress made so far, so a delete afterwards (Switch's own, after an in-place handover)
+does not stop it being read. The worker reads them on every poll, also before the session is
+due, so they are read once. Several switches before that keep one flat list. A left transcript
+that cannot be opened (gone before the switch) or read to its end counts as unverified for the
+attachment right after it only, whose automatic handover then pauses after the wait below and
+offers the manual command; later attachments carry what was read. A new process carries
 nothing.
 
 A matching terminal notification or task result closes a background job. A system
 `task_notification` record that names no call closes only a run that began before it (by the
 records' times), so a report about an earlier run leaves a run revived by **SendMessage** open;
-without times it closes the run. An agent launch with no structured result is named by the
-`agentId:` line of its "Async agent launched" text. A successful
+without times it closes the run. An agent launch with no structured result counts when it ran
+in the background or its first text block starts with Claude Code's exact "Async agent launched
+successfully." and names the agent on an `agentId:` line in that same block; a foreground
+answer that only starts like it is not a launch. A successful
 **TaskStop** closes the named task even without a notification. Shell calls moved automatically
 by Claude Code count as background work even without an output path. A "completed" notification
 saying an agent is waiting on its own background work leaves it open; a successful **SendMessage**
@@ -1012,14 +1021,21 @@ not repeatedly rescanned after that. Watching for changes remains on, so a late 
 still unblock unattended handover.
 If the transcript changes before the summary request, before opening, or while waiting to send
 automatic `/clear`, Switch resamples it rather than continuing on the old snapshot. The check
-uses the session's own transcript file; while the tab's identity is being rechecked it waits
-instead. A finished summary dropped this way counts: after two such retries for a session
-(three paid summaries), Switch stops trying by itself, says so and asks with the dialog from
-then on. Automatic in-place handovers stay in memory until the slash gate is ready, so those
+uses the session's own transcript file. While the tab's identity is being rechecked (the tab has
+no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
+the step's deadline (whose notice then says the session could not be verified), and a summary
+that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
+session changed counts: after two such retries for a session (three paid summaries), Switch
+stops trying by itself, says so and asks with the dialog from then on. A finished summary of an
+unchanged session that cannot go on (the tab closed or went on to another session, its program
+ended, its identity did not settle, another handover is continuing there) is saved and named,
+and that tab asks next time; it does not count as a retry. Automatic in-place handovers stay in memory until the slash gate is ready, so those
 retries leave no saved revisions. If the transcript changes during the save itself, Switch keeps
 the revision for recovery but does not send `/clear`. If the gate refuses `/clear` after the
 save (new output since its check, say), the automatic handover waits for the gate's own retry
-up to the step's deadline, as a manual one does. When an automatic in-place handover stops for
+up to the step's deadline, as a manual one does, but checks before every try that the session's
+transcript is still as the saved summary saw it; if not (the model answered a task result, say),
+it stops, naming the saved file, without `/clear`. When an automatic in-place handover stops for
 any other reason while its summary is still in memory (a deadline, an ended program, the
 full-screen view, the tab not in front), Switch saves it if the session's transcript is still
 as the summary saw it and names the file; otherwise the notice says the session changed and

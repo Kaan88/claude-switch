@@ -10,6 +10,7 @@
 //! the user sent nothing since the handover was made. With a new tab chosen it opens the new
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ pub struct TabAuto {
     pub managed: bool,
     stamp: Option<Stamp>,
     background: Option<Waiting>,
-    attachment: Option<(String, u64)>,
+    attachment: Option<Attachment>,
     attachment_epoch: u64,
     background_cursor: BackgroundCursor,
     /// Asked or handed over for this session; never again for it.
@@ -72,7 +73,12 @@ struct Making {
     account: String,
     stamp: Stamp,
     job: Job<Result<Option<(String, u64)>, String>>,
+    /// Finished while the tab's identity was being rechecked: held since then.
+    held: Option<Instant>,
 }
+
+/// How long a finished summary waits for its tab's identity to settle.
+const IDENTITY_HOLD: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp(std::time::SystemTime, u64);
@@ -108,20 +114,110 @@ impl Background {
 
 type BackgroundCursor = Arc<Mutex<Cursor>>;
 
-/// The scan of one attachment. After `/clear` (or `/resume`) in the same process, `before`
-/// holds the session that was left: its work keeps running and reports into this one, so its
-/// transcript is read to the end first and what is still open there carries over.
+/// The scan of one attachment. When the tab's process leaves a session for another (`/clear`,
+/// `/resume`, an in-place handover), the work it launched keeps running and reports into the
+/// next one: the transcripts left behind are read to their end first, oldest first, and what is
+/// still open there carries over. The list is flat (a later switch takes over the pending
+/// entries) and the worker settles it on every poll, so it stays short.
 #[derive(Default)]
 pub(crate) struct Cursor {
     watch: Option<BackgroundWatch>,
-    before: Option<Before>,
+    lefts: VecDeque<Left>,
+    /// The open work of the left transcripts read so far.
     carry: BackgroundCarry,
+    /// A left transcript could not be read: this attachment cannot be verified.
+    uncertain: bool,
 }
 
-struct Before {
-    cursor: BackgroundCursor,
-    file: PathBuf,
-    floor: u64,
+enum Left {
+    /// The previous attachment's cursor, busy in the worker at the switch: taken over later.
+    Cursor(BackgroundCursor),
+    /// A left transcript. Its watch is opened at the switch, so that a later delete (Switch's
+    /// own, after an in-place handover) does not stop it from being read to the end. `ready`:
+    /// the watch already started from the work carried before it.
+    Transcript { file: PathBuf, floor: u64, watch: Option<Box<BackgroundWatch>>, ready: bool },
+}
+
+impl Cursor {
+    /// The cursor for a session the same process went on to from `left`.
+    fn following(previous: &BackgroundCursor, left: &Attachment) -> Self {
+        let mut next = Cursor::default();
+        let mut taken = None;
+        match previous.try_lock() {
+            Ok(mut old) => {
+                next.carry = std::mem::take(&mut old.carry);
+                next.lefts = std::mem::take(&mut old.lefts);
+                taken = old.watch.take();
+            }
+            Err(_) => next.lefts.push_back(Left::Cursor(previous.clone())),
+        }
+        if let Some(file) = &left.file {
+            let taken = taken.filter(|watch| watch.matches(file, left.floor)).map(Box::new);
+            let ready = taken.is_some();
+            let watch = taken.or_else(|| BackgroundWatch::new(file, left.floor).ok().map(Box::new));
+            next.lefts.push_back(Left::Transcript { file: file.clone(), floor: left.floor, watch, ready });
+        }
+        next
+    }
+
+    /// Reads the left transcripts to their end. `Some(Scanning)` while that is not done.
+    fn settle(&mut self, yield_now: &dyn Fn() -> bool) -> Option<Background> {
+        while let Some(front) = self.lefts.front_mut() {
+            match front {
+                Left::Cursor(previous) => {
+                    let previous = previous.clone();
+                    self.lefts.pop_front();
+                    let Ok(mut old) = previous.lock() else {
+                        self.uncertain = true;
+                        continue;
+                    };
+                    // It was first in line, so its carry is where this one starts.
+                    self.carry = std::mem::take(&mut old.carry);
+                    let watch = old.watch.take();
+                    if let (Some(watch), Some(Left::Transcript { file, floor, watch: slot, ready })) =
+                        (watch, self.lefts.front_mut())
+                        && !*ready
+                        && watch.matches(file, *floor)
+                    {
+                        *slot = Some(Box::new(watch));
+                        *ready = true;
+                    }
+                    for left in std::mem::take(&mut old.lefts).into_iter().rev() {
+                        self.lefts.push_front(left);
+                    }
+                }
+                Left::Transcript { file, floor, watch, ready } => {
+                    if watch.is_none() {
+                        *watch = BackgroundWatch::new(file, *floor).ok().map(Box::new);
+                    }
+                    let Some(watch) = watch else {
+                        self.uncertain = true;
+                        self.lefts.pop_front();
+                        continue;
+                    };
+                    if !std::mem::replace(ready, true) {
+                        watch.inherit(self.carry.clone());
+                    }
+                    match watch.poll(yield_now) {
+                        Ok(BackgroundProgress::Scanning) => return Some(Background::Scanning),
+                        Ok(BackgroundProgress::Ready(_)) => {}
+                        // Keep what it read; the rest of that transcript is unknown.
+                        Err(_) => self.uncertain = true,
+                    }
+                    self.carry = watch.carry();
+                    self.lefts.pop_front();
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Settles the left transcripts only (the session is not due yet), so a due scan finds them read.
+fn settle_background(cursor: &BackgroundCursor, yield_now: &dyn Fn() -> bool) {
+    if let Ok(mut cursor) = cursor.lock() {
+        cursor.settle(yield_now);
+    }
 }
 
 fn scan_background(
@@ -131,17 +227,8 @@ fn scan_background(
     yield_now: &dyn Fn() -> bool,
 ) -> Background {
     let Ok(mut cursor) = cursor.lock() else { return Background::Unreadable };
-    if let Some(before) = &cursor.before {
-        let earlier = scan_background(&before.cursor, &before.file, before.floor, yield_now);
-        if matches!(earlier, Background::Scanning | Background::Unreadable) {
-            return earlier;
-        }
-        let Ok(left) = before.cursor.lock() else { return Background::Unreadable };
-        let Some(carry) = left.watch.as_ref().map(BackgroundWatch::carry) else { return Background::Unreadable };
-        drop(left);
-        cursor.carry = carry;
-        cursor.before = None;
-        cursor.watch = None;
+    if let Some(scanning) = cursor.settle(yield_now) {
+        return scanning;
     }
     if cursor.watch.as_ref().is_none_or(|watch| !watch.matches(file, floor)) {
         let Ok(watch) = BackgroundWatch::carrying(file, floor, cursor.carry.clone()) else {
@@ -149,12 +236,22 @@ fn scan_background(
         };
         cursor.watch = Some(watch);
     }
-    match cursor.watch.as_mut().unwrap().poll(yield_now) {
+    let polled = cursor.watch.as_mut().unwrap().poll(yield_now);
+    match polled {
+        Err(_) => Background::Unreadable,
+        Ok(BackgroundProgress::Scanning) => Background::Scanning,
+        Ok(_) if cursor.uncertain => Background::Unreadable,
         Ok(BackgroundProgress::Ready(Some(work))) => Background::Open(work),
         Ok(BackgroundProgress::Ready(None)) => Background::Clear,
-        Ok(BackgroundProgress::Scanning) => Background::Scanning,
-        Err(_) => Background::Unreadable,
     }
+}
+
+/// The session a tab's process is attached to: where its background scan starts, and its
+/// transcript once verified (what a later switch carries from).
+struct Attachment {
+    session: String,
+    floor: u64,
+    file: Option<PathBuf>,
 }
 
 struct Waiting {
@@ -172,33 +269,56 @@ enum BackgroundGate {
 }
 
 impl TabAuto {
-    /// `left` is the transcript of the session this tab's process just left (`/clear`, `/resume`,
-    /// an in-place handover); its open background work carries into the new attachment.
-    pub(crate) fn attach(&mut self, session: &str, floor: impl FnOnce() -> u64, left: Option<&std::path::Path>) {
-        if self.attachment.as_ref().is_none_or(|(id, _)| id != session) {
-            let before = self.attachment.as_ref().zip(left).map(|((_, floor), file)| Before {
-                cursor: self.background_cursor.clone(),
-                file: file.to_owned(),
-                floor: *floor,
-            });
-            self.attachment = Some((session.to_owned(), floor()));
-            self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
-            self.stamp = None;
-            self.background = None;
-            // An in-flight poll for the session we left must not update the new cursor; the new
-            // one only reads the old one, once that poll is done.
-            self.background_cursor = Arc::new(Mutex::new(Cursor { before, ..Cursor::default() }));
+    /// Attaches the tab to `session`, with its verified transcript `file` once known. `follows`:
+    /// the same process went on from the attached session (`/clear`, `/resume`, an in-place
+    /// handover), so the work it launched there carries into this attachment.
+    pub(crate) fn attach(
+        &mut self,
+        session: &str,
+        floor: impl FnOnce() -> u64,
+        file: Option<&std::path::Path>,
+        follows: bool,
+    ) {
+        if let Some(at) = self.attachment.as_mut().filter(|at| at.session == session) {
+            if let Some(file) = file {
+                at.file = Some(file.to_owned());
+            }
+            return;
         }
+        let cursor = match &self.attachment {
+            Some(left) if follows => Cursor::following(&self.background_cursor, left),
+            _ => Cursor::default(),
+        };
+        let file = file.map(ToOwned::to_owned);
+        self.attachment = Some(Attachment { session: session.to_owned(), floor: floor(), file });
+        self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
+        self.stamp = None;
+        self.background = None;
+        // An in-flight poll for the session we left must not update the new cursor.
+        self.background_cursor = Arc::new(Mutex::new(cursor));
     }
 
-    /// The transcript of the session this attachment followed, until it has been carried over.
+    /// Left transcripts still to be read (a busy cursor counts as such).
+    fn settling(&self) -> bool {
+        self.background_cursor.try_lock().map_or(true, |cursor| !cursor.lefts.is_empty())
+    }
+
+    /// The left transcripts still to be read, for tests.
     #[cfg(test)]
-    pub(crate) fn carries_from(&self) -> Option<PathBuf> {
-        self.background_cursor.lock().unwrap().before.as_ref().map(|before| before.file.clone())
+    pub(crate) fn carries_from(&self) -> Vec<PathBuf> {
+        let cursor = self.background_cursor.lock().unwrap();
+        cursor
+            .lefts
+            .iter()
+            .filter_map(|left| match left {
+                Left::Transcript { file, .. } => Some(file.clone()),
+                Left::Cursor(_) => None,
+            })
+            .collect()
     }
 
     fn floor(&self, session: &str) -> u64 {
-        self.attachment.as_ref().filter(|(id, _)| id == session).map_or(0, |(_, floor)| *floor)
+        self.attachment.as_ref().filter(|at| at.session == session).map_or(0, |at| at.floor)
     }
 
     pub fn background_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -421,6 +541,11 @@ fn read(file: &std::path::Path) -> Option<(u64, Option<String>, bool)> {
     Some((chat.context?, chat.model, ended))
 }
 
+/// The tab's program runs (a demo pane stands for one, as in the in-place steps).
+fn runs(tab: &crate::tabs::Tab) -> bool {
+    tab.term.running() || tab.pane.as_ref().is_some_and(|pane| pane.chat.is_demo())
+}
+
 /// A tab whose current session is watched: started with compaction off, running, verified, and
 /// not yet asked or handed over for this session.
 fn watching(tab: &crate::tabs::Tab) -> bool {
@@ -446,7 +571,9 @@ impl AppState {
         if self.take_auto_samples(now) {
             cx.request_redraw_all();
         }
-        self.take_auto_handover();
+        if let Some(at) = self.take_auto_handover(now) {
+            cx.wake_at(at);
+        }
         // Tabs started with compaction off stay watched even after the setting goes Off.
         let watched = self.tabs.list.iter().any(watching);
         if !watched || self.source.is_demo() {
@@ -466,7 +593,7 @@ impl AppState {
                     let session = t.resume_id.clone()?;
                     let elapsed =
                         t.auto.background.as_ref().is_some_and(|w| w.session == session && !w.paused && w.until <= now);
-                    let old = if elapsed { None } else { t.auto.stamp };
+                    let old = if elapsed || t.auto.settling() { None } else { t.auto.stamp };
                     let cli_dir = t
                         .account
                         .as_deref()
@@ -502,13 +629,14 @@ impl AppState {
                             .as_deref()
                             .map(|dir| account_limits(dir, sample.model.as_deref()))
                             .unwrap_or_default();
-                        if let Some((cursor, floor)) = background
-                            && due(&sample, &prefs, &limits).is_some()
-                        {
+                        if let Some((cursor, floor)) = background {
                             let until = Instant::now() + BACKGROUND_SCAN;
-                            sample.background = scan_background(&cursor, &file, floor, &|| {
-                                cancel.cancelled() || Instant::now() >= until
-                            });
+                            let yield_now = || cancel.cancelled() || Instant::now() >= until;
+                            if due(&sample, &prefs, &limits).is_some() {
+                                sample.background = scan_background(&cursor, &file, floor, &yield_now);
+                            } else {
+                                settle_background(&cursor, &yield_now);
+                            }
                         }
                         (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
@@ -638,7 +766,8 @@ impl AppState {
         });
         match job {
             Ok(job) => {
-                self.compact.auto.making = Some(Making { tab, session, from, account, stamp: sampled, job });
+                self.compact.auto.making =
+                    Some(Making { tab, session, from, account, stamp: sampled, job, held: None });
                 self.toast(format!("Context at {percent}%: making a handover for a new chat…"), Instant::now());
             }
             Err(_) => self.auto_failed(tab, &session.id, "Could not start the handover worker."),
@@ -700,29 +829,38 @@ impl AppState {
         }
     }
 
-    fn take_auto_handover(&mut self) {
-        if !self.compact.auto.making.as_ref().is_some_and(|m| !m.job.running()) {
-            return;
+    /// The finished automatic summary, if any. While its tab's identity is being rechecked (the
+    /// tab has no session ID meanwhile) it is held, up to [`IDENTITY_HOLD`]: the time to look again.
+    pub(crate) fn take_auto_handover(&mut self, now: Instant) -> Option<Instant> {
+        let making = self.compact.auto.making.as_mut().filter(|m| !m.job.running())?;
+        let unverified = self.tabs.get(making.tab).is_some_and(|t| {
+            runs(t) && t.in_place.is_none() && t.pane.as_ref().is_some_and(|p| p.chat.identity_unverified)
+        });
+        if unverified {
+            let since = *making.held.get_or_insert(now);
+            if now < since + IDENTITY_HOLD {
+                return Some((now + POLL).min(since + IDENTITY_HOLD));
+            }
         }
-        let Some(Making { tab, session, from, account, stamp: sampled, job }) = self.compact.auto.making.take() else {
-            return;
-        };
+        let Making { tab, session, from, account, stamp: sampled, job, .. } = self.compact.auto.making.take()?;
         let result = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
         let result = match result {
-            Ok(Some((text, basis)))
-                if stamp(&session.file) == Some(sampled)
-                    && self.tabs.get(tab).is_some_and(|t| {
-                        t.term.running() && t.resume_id.as_deref() == Some(&session.id) && t.in_place.is_none()
-                    }) =>
-            {
-                self.open_auto_handover(&session, &from, &account, &text, basis, sampled)
-            }
             // Nothing was summarized yet: sample again at no cost.
-            Ok(None) => return self.auto_retry(tab, &session.id),
-            Ok(Some(_)) => {
-                self.auto_retry_changed(tab, &session.id);
-                return;
+            Ok(None) => {
+                self.auto_retry(tab, &session.id);
+                return None;
             }
+            Ok(Some(_)) if stamp(&session.file) != Some(sampled) => {
+                self.auto_retry_changed(tab, &session.id);
+                return None;
+            }
+            Ok(Some((text, basis))) => match self.auto_blocked(tab, &session.id) {
+                Some(why) => {
+                    self.auto_kept(tab, &session.id, why, &text);
+                    return None;
+                }
+                None => self.open_auto_handover(&session, &from, &account, &text, basis, sampled),
+            },
             Err(why) => Err(why),
         };
         match result {
@@ -732,6 +870,63 @@ impl AppState {
             }
             Err(e) => self.auto_failed(tab, &session.id, &e),
         }
+        None
+    }
+
+    /// A finished automatic summary of `session` (as at `sampled`) for `tab`, for tests.
+    #[cfg(test)]
+    pub(crate) fn finished_auto_summary(&mut self, tab: u64, session: Session, text: &str, sampled: Stamp) {
+        let text = text.to_owned();
+        let job = Job::start(|| {}, move |_, _| Ok(Some((text, 0)))).unwrap();
+        while job.running() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (from, account) = (session.title.clone(), "main".to_owned());
+        self.compact.auto.making = Some(Making { tab, session, from, account, stamp: sampled, job, held: None });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_summary_pending(&self) -> bool {
+        self.compact.auto.making.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_retries(&self, tab: u64) -> u8 {
+        self.tabs.get(tab).and_then(|t| t.auto.retries.as_ref()).map_or(0, |(_, n)| *n)
+    }
+
+    /// Why a finished summary of an unchanged session cannot go on in its tab, if it cannot.
+    fn auto_blocked(&self, tab: u64, session: &str) -> Option<&'static str> {
+        let Some(t) = self.tabs.get(tab) else { return Some("the tab was closed") };
+        if !runs(t) {
+            Some("the tab's program ended")
+        } else if t.pane.as_ref().is_some_and(|p| p.chat.identity_unverified) {
+            Some("the tab's session could not be verified")
+        } else if t.resume_id.as_deref() != Some(session) {
+            Some("the tab went on to another session")
+        } else if t.in_place.is_some() {
+            Some("another handover is continuing in that tab")
+        } else {
+            None
+        }
+    }
+
+    /// A paid summary that still covers its session but cannot go on: saved, named, and the tab
+    /// asks next time.
+    fn auto_kept(&mut self, tab: u64, session: &str, why: &str, text: &str) {
+        self.auto_ask_again(tab, session);
+        let saved = match &self.source {
+            Source::Real(roots) => compact::save(roots, session, text).map_err(|e| e.to_string()),
+            _ => Err("there is no handover folder".into()),
+        };
+        let text = match saved {
+            Ok(file) => crate::handover_in_place::failure_text(why, &file),
+            Err(e) => crate::handover_in_place::failure_text(
+                &format!("{why}, and the handover could not be saved: {e}"),
+                std::path::Path::new(""),
+            ),
+        };
+        self.warn("Automatic handover did not continue", text);
     }
 
     fn open_auto_handover(
@@ -911,69 +1106,145 @@ mod tests {
     #[test]
     fn a_tab_preserves_its_prelaunch_offset_and_discards_the_previous_sessions_cursor() {
         let mut auto = TabAuto::default();
-        auto.attach("old", || 123, None);
+        auto.attach("old", || 123, None, false);
         let cursor = auto.background_cursor.clone();
         let old_epoch = auto.attachment_epoch;
-        auto.attach("old", || panic!("rechecking identity must not advance the launch boundary"), None);
+        let file = std::path::Path::new("C:/nowhere/old.jsonl");
+        auto.attach("old", || panic!("rechecking identity must not advance the launch boundary"), Some(file), true);
         assert_eq!(auto.floor("old"), 123);
+        assert_eq!(auto.attachment.as_ref().unwrap().file.as_deref(), Some(file), "the file comes with the floor");
         assert!(Arc::ptr_eq(&auto.background_cursor, &cursor));
-        auto.attach("new", || 987, None);
-        assert!(auto.background_cursor.lock().unwrap().before.is_none(), "another process: nothing carried");
+        auto.attach("new", || 987, None, false);
+        assert!(auto.carries_from().is_empty(), "another process: nothing carried");
         assert_eq!((auto.floor("new"), auto.floor("old")), (987, 0));
         assert!(!Arc::ptr_eq(&auto.background_cursor, &cursor));
         assert_ne!(auto.attachment_epoch, old_epoch);
     }
 
+    fn launch(tool: &str, agent: &str) -> String {
+        use serde_json::json;
+        [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":tool,"name":"Agent",
+                "input":{"run_in_background":true}}]}}),
+            json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":agent},
+                "message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":"Async agent launched"}]}}),
+        ]
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect()
+    }
+
+    fn done(agent: &str, tool: &str) -> String {
+        let text = format!(
+            "<task-notification>\n<task-id>{agent}</task-id>\n<tool-use-id>{tool}</tool-use-id>\n<status>completed</status>\n</task-notification>"
+        );
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":text}})
+        )
+    }
+
+    fn append(file: &std::path::Path, text: &str) {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
     #[test]
     fn background_work_left_running_by_a_clear_holds_the_session_that_follows() {
-        use serde_json::json;
-        use std::io::Write as _;
         let folder = crate::testing::Scratch::created("cs-auto-carry");
-        let (old, new, third) = (folder.join("old.jsonl"), folder.join("new.jsonl"), folder.join("third.jsonl"));
-        let lines = |records: &[serde_json::Value]| records.iter().map(|r| format!("{r}\n")).collect::<String>();
-        let launch = |tool: &str, agent: &str| {
-            [
-                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":tool,"name":"Agent",
-                    "input":{"run_in_background":true}}]}}),
-                json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":agent},
-                    "message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":"Async agent launched"}]}}),
-            ]
-        };
-        let done = |agent: &str, tool: &str| {
-            json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":format!(
-                "<task-notification>\n<task-id>{agent}</task-id>\n<tool-use-id>{tool}</tool-use-id>\n<status>completed</status>\n</task-notification>")}})
-        };
-        std::fs::write(&old, lines(&launch("toolu_old", "agent-old"))).unwrap();
-        std::fs::write(
-            &new,
-            lines(&[json!({"type":"user","message":{"content":"<command-name>/clear</command-name>"}})]),
-        )
-        .unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|name| folder.join(format!("{name}.jsonl")));
+        std::fs::write(&a, launch("toolu_a", "agent-a")).unwrap();
+        std::fs::write(&b, "").unwrap();
         let mut auto = TabAuto::default();
-        auto.attach("old", || 0, None);
-        // The old session was never scanned (it stayed under the threshold) before /clear.
-        auto.attach("new", || 0, Some(&old));
+        auto.attach("a", || 0, Some(&a), false);
+        // A was never scanned (it stayed under the threshold) before /clear.
+        auto.attach("b", || 0, None, true);
+        assert_eq!(auto.carries_from(), std::slice::from_ref(&a));
+        auto.attach("b", || 0, Some(&b), true);
         let cursor = auto.background_cursor.clone();
-        assert!(matches!(scan_background(&cursor, &new, 0, &|| true), Background::Scanning), "the old one first");
-        assert!(matches!(scan_background(&cursor, &new, 0, &|| false), Background::Open(BackgroundWork::Agent)));
-        assert!(cursor.lock().unwrap().before.is_none(), "read once, then carried");
-        assert!(matches!(scan_background(&cursor, &new, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| true), Background::Scanning), "A first");
+        assert!(matches!(scan_background(&cursor, &b, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        assert!(auto.carries_from().is_empty(), "read once, then carried");
 
         // Another /clear: what is still open carries again, and the reports close it there.
-        let mut more = lines(&launch("toolu_new", "agent-new"));
-        more.push_str(&lines(&[done("agent-old", "toolu_old")]));
-        std::fs::OpenOptions::new().append(true).open(&new).unwrap().write_all(more.as_bytes()).unwrap();
-        std::fs::write(&third, "").unwrap();
-        auto.attach("third", || 0, Some(&new));
+        append(&b, &(launch("toolu_b", "agent-b") + &done("agent-a", "toolu_a")));
+        std::fs::write(&c, "").unwrap();
+        auto.attach("c", || 0, Some(&c), true);
         let cursor = auto.background_cursor.clone();
-        assert!(matches!(scan_background(&cursor, &third, 0, &|| false), Background::Open(BackgroundWork::Agent)));
-        std::fs::write(&third, lines(&[done("agent-new", "toolu_new")])).unwrap();
-        assert!(matches!(scan_background(&cursor, &third, 0, &|| false), Background::Clear));
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&c, &done("agent-b", "toolu_b"));
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear));
+    }
 
-        // A transcript of the left session that cannot be read is not taken as finished.
-        auto.attach("fourth", || 0, Some(&folder.join("missing.jsonl")));
+    #[test]
+    fn several_clears_stay_one_flat_list_that_the_worker_settles_and_a_lost_file_blocks_only_its_successor() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry-flat");
+        let files: Vec<_> = (0..5).map(|n| folder.join(format!("s{n}.jsonl"))).collect();
+        std::fs::write(&files[0], launch("toolu_0", "agent-0")).unwrap();
+        for file in &files[1..] {
+            std::fs::write(file, "").unwrap();
+        }
+        let mut auto = TabAuto::default();
+        auto.attach("s0", || 0, Some(&files[0]), false);
+        // Several /clears under the threshold: no scan in between, the list stays flat.
+        for (n, file) in files.iter().enumerate().skip(1).take(3) {
+            auto.attach(&format!("s{n}"), || 0, Some(file), true);
+        }
+        assert_eq!(auto.carries_from(), files[..3]);
+        // The worker reads them on its polls even before the session is due.
+        assert!(auto.settling());
+        settle_background(&auto.background_cursor, &|| false);
+        assert!(!auto.settling() && auto.carries_from().is_empty());
         let cursor = auto.background_cursor.clone();
-        assert!(matches!(scan_background(&cursor, &third, 0, &|| false), Background::Unreadable));
+        assert!(matches!(scan_background(&cursor, &files[3], 0, &|| false), Background::Open(BackgroundWork::Agent)));
+
+        // Switch deletes the left transcript after an in-place handover: it was opened at the
+        // switch, so it is still read to its end.
+        append(&files[3], &launch("toolu_3", "agent-3"));
+        auto.attach("s4", || 0, Some(&files[4]), true);
+        std::fs::remove_file(&files[3]).unwrap();
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &files[4], 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&files[4], &(done("agent-0", "toolu_0") + &done("agent-3", "toolu_3")));
+        assert!(matches!(scan_background(&cursor, &files[4], 0, &|| false), Background::Clear));
+
+        // A left transcript gone before the switch: only the attachment right after it is unverified.
+        let (gone, next, last) = (folder.join("gone.jsonl"), folder.join("next.jsonl"), folder.join("last.jsonl"));
+        std::fs::write(&next, launch("toolu_n", "agent-n")).unwrap();
+        std::fs::write(&last, "").unwrap();
+        auto.attach("gone", || 0, Some(&gone), false);
+        auto.attach("next", || 0, Some(&next), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &next, 0, &|| false), Background::Unreadable));
+        auto.attach("last", || 0, Some(&last), true);
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &last, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&last, &done("agent-n", "toolu_n"));
+        assert!(matches!(scan_background(&cursor, &last, 0, &|| false), Background::Clear), "not blocked for good");
+    }
+
+    #[test]
+    fn a_cursor_busy_in_the_worker_at_the_switch_is_taken_over_later_with_its_progress() {
+        let folder = crate::testing::Scratch::created("cs-auto-carry-busy");
+        let (a, b, c) = (folder.join("a.jsonl"), folder.join("b.jsonl"), folder.join("c.jsonl"));
+        std::fs::write(&a, launch("toolu_a", "agent-a")).unwrap();
+        std::fs::write(&b, launch("toolu_b", "agent-b")).unwrap();
+        std::fs::write(&c, "").unwrap();
+        let mut auto = TabAuto::default();
+        auto.attach("a", || 0, Some(&a), false);
+        auto.attach("b", || 0, Some(&b), true);
+        let busy = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&busy, &b, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&b, &done("agent-a", "toolu_a"));
+        {
+            let _held = busy.lock().unwrap(); // A poll for B is in flight at the switch.
+            auto.attach("c", || 0, Some(&c), true);
+        }
+        assert!(auto.settling());
+        let cursor = auto.background_cursor.clone();
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Open(BackgroundWork::Agent)));
+        append(&c, &done("agent-b", "toolu_b"));
+        assert!(matches!(scan_background(&cursor, &c, 0, &|| false), Background::Clear), "B's own and A's closed");
     }
 
     #[test]

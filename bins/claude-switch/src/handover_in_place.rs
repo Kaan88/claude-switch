@@ -42,6 +42,9 @@ pub struct InPlace {
     pub basis: u64,
     /// An unattended summary is still in memory until the tab can take `/clear`.
     pub(crate) pending_auto: Option<PendingAuto>,
+    /// An automatic summary once saved: the session's transcript as the summary saw it. Every
+    /// try of `/clear` checks it, since a refused one leaves the job waiting for the gate.
+    pub(crate) auto_basis: Option<(PathBuf, crate::auto_handover::Stamp)>,
     pub stage: Stage,
     pub since: Instant,
     /// The handover dialog's "Delete the original session afterwards": once the first message
@@ -66,7 +69,8 @@ impl PendingAuto {
 
 impl InPlace {
     pub(crate) fn save_auto(&mut self, roots: &claude_switch_core::Roots) -> Result<(), String> {
-        let Some(PendingAuto { text, .. }) = self.pending_auto.take() else { return Ok(()) };
+        let Some(PendingAuto { file, stamp, text }) = self.pending_auto.take() else { return Ok(()) };
+        self.auto_basis = Some((file, stamp));
         self.saved = claude_switch_core::compact::save(roots, &self.from_session, &text)
             .map_err(|e| format!("the handover could not be saved: {e}"))?;
         self.prompt = crate::compact_open::first_prompt(&text, &self.saved)?;
@@ -192,6 +196,7 @@ impl AppState {
             cwd: session.cwd.clone(),
             basis,
             pending_auto,
+            auto_basis: None,
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
@@ -297,6 +302,7 @@ mod tests {
                 stamp: crate::auto_handover::stamp(&snapshot).unwrap(),
                 text: text.clone(),
             }),
+            auto_basis: None,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
@@ -323,6 +329,7 @@ mod tests {
             cwd: PathBuf::from("."),
             basis: 0,
             pending_auto: None,
+            auto_basis: None,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
@@ -390,6 +397,7 @@ mod tests {
             cwd: PathBuf::from("."),
             basis: 0,
             pending_auto: None,
+            auto_basis: None,
             stage: Stage::Sending,
             since: now,
             delete_original: false,

@@ -86,6 +86,13 @@ impl BackgroundWatch {
         })
     }
 
+    /// Starts a watch opened ahead of time from `carry`, the work open before its transcript.
+    /// Only before its first poll; later the scanned records would not have seen it.
+    pub fn inherit(&mut self, carry: BackgroundCarry) {
+        self.work = carry.0.clone();
+        self.carried = carry.0;
+    }
+
     /// The work still open after the last poll, for the session that follows this one. Calls
     /// without a result are not carried: their results would be in this transcript.
     pub fn carry(&self) -> BackgroundCarry {
@@ -98,7 +105,8 @@ impl BackgroundWatch {
 
     /// Poll only appended bytes. If the budget expires, the next call resumes this scan.
     pub fn poll(&mut self, yield_now: impl Fn() -> bool) -> io::Result<BackgroundProgress> {
-        if std::fs::metadata(&self.path)?.len() > 2 * 1024 * 1024 * 1024 {
+        // The open file, not the path: a left session's transcript stays readable after a delete.
+        if self.tail.held_len()? > 2 * 1024 * 1024 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Transcript exceeds the 2 GiB handover limit"));
         }
         if self.tail.replaced()? {
@@ -203,15 +211,9 @@ impl Work {
             Call::Agent { background }
                 if structured["status"] == "async_launched"
                     || structured["isAsync"] == true
-                    || structured.is_null()
-                        && (background
-                            || chat::result_text(content)
-                                .any(|text| text.trim_start().starts_with("Async agent launched"))) =>
+                    || structured.is_null() && (background || launch_text(content).is_some()) =>
             {
-                let id = structured["agentId"]
-                    .as_str()
-                    .filter(|id| valid_id(id))
-                    .or_else(|| chat::result_text(content).find_map(launched_agent_id));
+                let id = structured["agentId"].as_str().filter(|id| valid_id(id)).or_else(|| launch_text(content));
                 self.start_agent(tool, id.unwrap_or_default(), at);
             }
             Call::Workflow => {
@@ -333,6 +335,14 @@ fn launched_task(structured: &Value) -> Option<&str> {
         .then(|| structured["taskId"].as_str().or(structured["task_id"].as_str()))
         .flatten()
         .filter(|id| valid_id(id))
+}
+
+/// The agent id of Claude Code's launch text: the first text block must start with the exact
+/// "Async agent launched successfully." and name the id on its own `agentId:` line. A foreground
+/// agent's answer that merely starts the same way names no id there.
+fn launch_text(content: &Value) -> Option<&str> {
+    let first = chat::result_text(content).next()?;
+    first.trim_start().starts_with("Async agent launched successfully.").then(|| launched_agent_id(first)).flatten()
 }
 
 /// The `agentId: <id>` line of an "Async agent launched" result.
@@ -645,10 +655,67 @@ mod tests {
         assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None), "closed by its agent id alone");
         assert_eq!(launched_agent_id("agentId: bad id"), Some("bad"));
         assert_eq!(launched_agent_id("no agent here"), None);
-        // An ordinary foreground answer is not a launch.
-        append(call("fg", "Agent", json!({})));
-        append(result("fg", json!("The answer is 4."), Value::Null));
-        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+        // An ordinary foreground answer is not a launch, nor is one that only starts like it, names
+        // an id elsewhere, or names it in a later block.
+        for (tool, content) in [
+            ("fg", json!("The answer is 4.")),
+            (
+                "fg-like",
+                json!(
+                    "Async agent launched in the fixture, as asked.
+agentId: own-id"
+                ),
+            ),
+            ("fg-no-id", json!("Async agent launched successfully. No id here.")),
+            (
+                "fg-later",
+                json!([{"type":"text","text":"Report: all good."},
+                    {"type":"text","text":"Async agent launched successfully.
+agentId: later-id"}]),
+            ),
+        ] {
+            append(call(tool, "Agent", json!({})));
+            append(result(tool, content, Value::Null));
+            assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None), "{tool}");
+        }
+        // Marked to run in the background, it is a launch, but an id only from the launch text.
+        append(call("bg", "Agent", json!({"run_in_background":true})));
+        append(result(
+            "bg",
+            json!([{"type":"text","text":"Started.
+agentId: not-from-here"}]),
+            Value::Null,
+        ));
+        append(json!({"type":"system","subtype":"task_notification","task_id":"not-from-here","status":"completed"}));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
+        append(notice("anything", Some("bg"), "completed", ""));
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None), "its call closes it");
+    }
+
+    #[test]
+    fn a_watch_opened_before_its_transcript_is_deleted_still_reads_it_to_the_end() {
+        let dir = TempDir::new("background-deleted");
+        let path = dir.0.join("left.jsonl");
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", call("agent", "Agent", json!({"run_in_background":true}))).unwrap();
+        writeln!(
+            file,
+            "{}",
+            result("agent", json!("Async agent launched"), json!({"status":"async_launched","agentId":"a1"}))
+        )
+        .unwrap();
+        drop(file);
+        let mut watch = BackgroundWatch::new(&path, 0).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
+        assert!(BackgroundWatch::new(&path, 0).is_err(), "gone before a watch opened it: unreadable");
+        // A watch opened ahead of time takes the carried work before its first poll.
+        let later = dir.0.join("later.jsonl");
+        File::create(&later).unwrap();
+        let mut ahead = BackgroundWatch::new(&later, 0).unwrap();
+        ahead.inherit(watch.carry());
+        assert_eq!(ahead.poll(|| false).unwrap(), BackgroundProgress::Ready(Some(BackgroundWork::Agent)));
     }
 
     #[test]

@@ -99,6 +99,11 @@ impl Tail {
         })
     }
 
+    /// The length of the file this tail holds open (it can outlive the path, deleted or moved).
+    pub(super) fn held_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
     /// Begin following at a process's attachment point, not inside a pre-existing record.
     pub(super) fn from_offset(path: &Path, offset: u64) -> io::Result<Self> {
         let mut tail = Self::open(path, 0)?;

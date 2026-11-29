@@ -14,15 +14,17 @@
 - Retrying an automatic in-place handover because the session changed before `/clear` no longer
   leaves unused saved revisions. Such retries stop after two for a session, then Switch asks; a
   tab whose identity is being rechecked waits instead of retrying.
-- An automatic in-place handover that stops before `/clear` keeps its summary as a saved handover
-  (and names it) while the session is unchanged, and a refused `/clear` after saving waits for the
-  gate's retry instead of failing.
+- An automatic handover that cannot go on keeps its summary as a saved handover (and names it)
+  while the session is unchanged, and a refused `/clear` after saving waits for the gate's retry
+  instead of failing, but stops if the session changes meanwhile. A tab whose session is being
+  rechecked waits before `/clear`, and a summary that finishes then is held for it.
 - A handover summary followed by a quoted partial object (such as a config's
   `{"instructions": …}`) keeps the fuller answer.
 - Automatic handover also waits for workflows and other asynchronously launched tasks, and for
   work launched before a `/clear` (or `/resume`) in the same tab that still reports into the new
-  session. A report naming no call no longer closes a revived agent, and an agent launch without
-  structured data is tracked by its text.
+  session, even after several `/clear`s or a deleted earlier transcript. A report naming no call
+  no longer closes a revived agent, and an agent launch without structured data is tracked only
+  by Claude Code's exact launch text.
 
 ## 0.1.8 (2026-11-29)
 
