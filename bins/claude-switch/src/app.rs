@@ -434,6 +434,8 @@ impl AppState {
         self.tip.press(hover);
         let bar = Bar::layout(cx.size().0);
         if let Some(p) = &mut self.palette {
+            // The toolkit deprecated the click-only route; moving to `pointer_press` is a follow-up.
+            #[allow(deprecated)]
             let o = p.press(x, y, cx.mods(), clicks.min(3) as u8);
             self.palette_outcome(cx, o);
             return;
