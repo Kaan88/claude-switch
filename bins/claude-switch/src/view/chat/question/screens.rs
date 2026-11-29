@@ -703,9 +703,7 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
     // the input and its status rows under it. The cursor is no guide (see `permission_like`).
     let footer = footer_row(screen, &lines)?;
     let hint = lines[footer].to_lowercase();
-    // Any footer that speaks of approving, even a wrapped piece of the blocked list's, gets no
-    // choices and no Esc.
-    let approves = hint.contains("approve");
+    let approves = blocked_piece(&hint);
     let esc = !approves && (hint.contains("esc") || select_footer(&lines, footer).is_some());
     let menu = if approves { None } else { walk_menu(screen) };
     let mut title = menu.as_ref().and_then(|m| m.above(4).last().map(|s| (*s).to_owned())).unwrap_or_default();
@@ -908,14 +906,52 @@ fn footer_at(lines: &[String], row: usize) -> Option<Footer> {
     None
 }
 
-/// The first row of the list's footer, offering `r` and Enter, whose last row is `end`.
-fn footer_ending(lines: &[String], end: usize) -> Option<usize> {
-    (end.saturating_sub(FOOTER_ROWS - 1)..=end)
-        .find(|&row| footer_at(lines, row).is_some_and(|footer| footer.keys && row + footer.rows - 1 == end))
+/// The first row of the list's footer whose last row is `end`. While the highlighted call cannot
+/// be marked here (its command does not fit, a withheld input, a refusal) Claude Code leaves out
+/// `r` and Enter: the footer is then the list's by what it offers Esc for (approving, retrying or
+/// telling Claude, words no other screen uses), or, offering only to close, by the list's own rows
+/// above it.
+fn footer_ending(screen: &Screen, lines: &[String], end: usize) -> Option<usize> {
+    (end.saturating_sub(FOOTER_ROWS - 1)..=end).find(|&row| {
+        footer_at(lines, row).is_some_and(|footer| {
+            row + footer.rows - 1 == end && (footer.keys || footer.esc != "close" || list_above(screen, lines, row))
+        })
+    })
+}
+
+/// Rows the list may draw between its footer and its nearest call or note: the preview's rules and
+/// hint, the line saying a call cannot be marked here, and a call's own wrapped rows on a narrow
+/// terminal.
+const LIST_ABOVE: usize = 12;
+
+/// The list's own rows right above `row` (a numbered `✘`/`✔` call, "Esc will …", the note, or a
+/// line saying why a call cannot be marked), before any rule or row only the conversation draws.
+fn list_above(screen: &Screen, lines: &[String], row: usize) -> bool {
+    let rows = (0..row).rev().filter(|&r| !lines[r].is_empty() && !screen.row_text(r).trim_start().starts_with('│'));
+    for r in rows.take(LIST_ABOVE) {
+        if dashed_rule(&screen.row_text(r)) {
+            continue;
+        }
+        if solid_rule(&lines[r]) || conversation_row(screen, r) {
+            return false;
+        }
+        if list_row(screen, &lines[r], r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Why no call can be marked here (Claude Code 2.1.332), cut at the edge with `…` or not.
+const BLOCKED_NOTICES: [&str; 2] = ["This row can't be approved here:", "Marks cleared: terminal shrank."];
+
+fn blocked_notice(line: &str) -> bool {
+    let cut = line.trim_end_matches('…').trim_end();
+    BLOCKED_NOTICES.iter().any(|notice| line.starts_with(notice) || cut.chars().count() >= 8 && notice.starts_with(cut))
 }
 
 /// Where the live list's footer would end: the last rows with anything on them above the input
-/// box (with a row or two Claude Code may draw between), or with no input box at the bottom of
+/// box (with the rows Claude Code may draw between, [`BLOCKED_GAP`]), or with no input box at the bottom of
 /// the screen (whatever a redraw left under it, but no input row). A footer anywhere else is
 /// conversation or another screen's.
 fn footer_ends(screen: &Screen, lines: &[String]) -> Vec<usize> {
@@ -936,7 +972,21 @@ fn footer_ends(screen: &Screen, lines: &[String]) -> Vec<usize> {
 
 /// The first row of a footer of the list where the live one would be.
 fn footer_placed(screen: &Screen, lines: &[String]) -> Option<usize> {
-    footer_ends(screen, lines).into_iter().find_map(|end| footer_ending(lines, end))
+    footer_ends(screen, lines).into_iter().find_map(|end| footer_ending(screen, lines, end))
+}
+
+/// A footer row, lower case, that is the blocked list's or a wrapped piece of it ("Enter to
+/// approve", "Esc to approve", "approve 2 blocked"): it gets no choices and no Esc. Other words of
+/// approving (the goal proposal's "↑ to reach the first lines, then approve") keep theirs.
+fn blocked_piece(hint: &str) -> bool {
+    let count = |at: usize| {
+        let rest = &hint[at + "approve ".len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with(" blocked")
+    };
+    hint.contains("enter to approve")
+        || hint.contains("esc to approve")
+        || hint.match_indices("approve ").any(|(at, _)| count(at))
 }
 
 fn dashed_rule(line: &str) -> bool {
@@ -944,9 +994,11 @@ fn dashed_rule(line: &str) -> bool {
     line.chars().count() >= 4 && line.chars().all(|c| matches!(c, '╌' | '┄'))
 }
 
-/// Rows besides the footer that may sit between it and a still-visible input box: a notification
-/// or the working line Claude Code draws over its input. Never more than a couple.
-const BLOCKED_GAP: usize = 2;
+/// Rows besides the footer that may sit between it and a still-visible input box: a notification,
+/// or mid-turn the working line with its tip, a few todos or a queued message. None of that is
+/// recorded under the list, so the reach is generous: a footer found here is told apart from
+/// conversation by [`footer_seen`], and one that cannot be told holds Chat all the same.
+const BLOCKED_GAP: usize = 8;
 
 /// What a footer-like row of the blocked list above a visible input box is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -999,10 +1051,14 @@ fn preview_rows(screen: &Screen, footer: usize) -> std::ops::Range<usize> {
 }
 
 /// A row of the list's own: a call ("n. ✘ …", highlighted or not), the line under the calls
-/// ("Esc will approve 1 blocked call"), a preview's dashed rule, or the note.
+/// ("Esc will approve 1 blocked call"), a preview's dashed rule, the note, or a line saying why a
+/// call cannot be marked.
 fn list_row(screen: &Screen, line: &str, row: usize) -> bool {
     let call = numbered(line).is_some_and(|(_, rest)| rest.starts_with(BLOCKED_MARKS));
-    call || line.starts_with(BLOCKED_PENDING) || dashed_rule(&screen.row_text(row)) || line == BLOCKED_NOTE
+    call || line.starts_with(BLOCKED_PENDING)
+        || dashed_rule(&screen.row_text(row))
+        || line == BLOCKED_NOTE
+        || blocked_notice(line)
 }
 
 /// What the footer-like row at `footer` is, or `None` for conversation text. Conversation only on
@@ -1151,7 +1207,8 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
     let lines: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
     let (footer, BlockedSeen::Dialog) = blocked_footer(screen, &lines)? else { return None };
-    let esc = footer_at(&lines, footer)?.esc;
+    // Without `r` and Enter no call can be marked here: read only, through the plain panel.
+    let esc = footer_at(&lines, footer).filter(|footer| footer.keys)?.esc;
     let top = (0..footer).rev().find(|&row| {
         let text = screen.row_text(row);
         let text = text.trim_end();
@@ -1753,6 +1810,21 @@ pub(in crate::view::chat) mod recorded;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_blocked_lists_approving_words_withhold_a_panels_choices() {
+        for (hint, piece) in [
+            ("↑ to reach the first lines, then approve", false),
+            ("enter to select · ↑ to reach the first lines, then approve · esc to cancel", false),
+            ("make the terminal taller to approve.", false),
+            ("enter to approve · esc to close", true),
+            ("esc to approve 2 blocked", true),
+            ("approve 2 blocked", true),
+            ("approve · esc to close", false),
+        ] {
+            assert_eq!(super::blocked_piece(hint), piece, "{hint}");
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -172,7 +172,10 @@ as the second account, Windows Terminal, the desktop hand-over.
   not: the tab row cut or wrapped, the note wrapped, and the footer word-wrapped by Ink (mid-hint,
   e.g. "… · Enter to" / "approve · Esc to close"), with and without the input box below. The
   reader's rules for them (DESIGN.md, the blocked list in "Chat over the terminal") come from
-  screens laid out by hand for every width from 20 to 60 columns, not from recordings.
+  screens laid out by hand for every width from 20 to 60 columns, not from recordings. Also
+  record it mid-turn with the spinner running, todos expanded and a queued message under it (what
+  sits between its footer and the input box; up to eight rows are allowed), and with a call whose
+  command does not fit ("This row can't be approved here", the footer without `r` and Enter).
 - In a live account with a long-context opt-in, check that a 500K configured window on a model
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short

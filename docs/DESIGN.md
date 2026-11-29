@@ -1899,41 +1899,51 @@ prompt: one Chat recognises gets a permission card (see Permission prompts), one
 like a prompt is left to the terminal (drawer, notice). The list of calls auto mode blocked
 (/permissions › Recently blocked, footer "r to retry · Enter to approve") is no menu of choices:
 Enter on a row marks that call for approval, so it has a card of its own (see Denied permissions).
-Its footer can sit just above a still-visible input box and background-agent list, with at most two
-other rows between (a notification, the working line), or with no input box at the bottom of the
-screen, where it is always the dialog's. Claude Code draws it as one line of hints ("↑/↓ to
-navigate" only while nothing is marked, "r to retry · Enter to approve" while a call can be marked,
-then "Esc to close", "Esc to approve n blocked", "Esc to retry n blocked" or "Esc to tell Claude
-next prompt"), and below about 58 columns Ink word-wraps it at any space, mid-hint too. So the
-footer is read by its words: from a row, up to six rows are joined until they read as the whole
-footer, wherever the breaks fell, and only a footer that ends where the live one would (those rows
-above the input box, or the last rows of a screen without one) counts; higher up it is
-conversation, such as Claude showing a recorded screen. Above an input box a footer is passed over
-as conversation text (an answer quoting it) only on positive evidence: a row only the conversation
-draws (an input mark, Claude's `●`, a result's `⎿`) or a solid rule between it and the dialog's tab
-row, outside the highlighted call's preview (the rows between the two dashed rules nearest the
-footer, and any row drawn after a `│`), or a visible tab row with another tab selected. The tab row
-is "Permissions" with Allow and Deny, or, cut or wrapped on a narrow terminal, with Recently
-blocked highlighted, and with no full-width rule between it and the footer (a tab row quoted higher
-up, over a live list whose own tab row is cut past knowing, is not this list's); with none the
-search stops at the nearest full-width solid rule, which may be the dialog's own top. Without such
-evidence it is the dialog when its tab row shows or when the nearest row above the footer is one of
-its own (a numbered `✘`/`✔` call, "Esc will …", a dashed rule, the note): a list taller than the
-screen puts its tab row and note into scrollback, and a narrow terminal wraps the tab row and note
-(read with their rows joined). Otherwise it cannot be told (a long reply quoting the footer with
-its `●` scrolled off, or under a Markdown rule drawn full width), and Chat still holds every key,
-with a notice of its own: a line like the list's footer is just above the input, perhaps quoted,
-and Chat cannot tell which; if no list is open, send that message from the terminal, and Chat sends
-again once Claude's answer has pushed the line up. A generic card (a question or a permission
-prompt) presses no key while that footer, wrapped anywhere, is where the live one would be; only
-the list's own card, which checks what it painted against the screen, sends keys then. Stop, Chat's
-generic Escape and every other Esc Chat writes on its own also refuse while any rows anywhere offer
-"Esc to approve n blocked", "Esc to retry n blocked" or "Esc to tell Claude next prompt", wrapped
-at any space and even quoted; the notice says such a line is on screen, perhaps quoted, and to
-press Esc in the terminal if meant. In either layout the live footer blocks ordinary Chat sends and
-Stop, even when the card cannot read the choices or is disabled. Tests lay the list out for every
-width from 20 to 60 columns, marked and not, with its top in scrollback or not, with and without
-the input box, wrapping as Ink does; none of those narrow layouts is recorded yet.
+Its footer can sit just above a still-visible input box and background-agent list, with other rows
+between (a notification; mid-turn the working line, its tip, todos, a queued message, none of them
+recorded under the list, so up to eight rows are allowed), or with no input box at the bottom of
+the screen, where it is always the dialog's. Claude Code draws it as one line of hints ("↑/↓ to
+navigate" only while nothing is marked, "r to retry · Enter to approve" while the highlighted call
+can be marked here, then "Esc to close", "Esc to approve n blocked", "Esc to retry n blocked" or
+"Esc to tell Claude next prompt"), and below about 58 columns Ink word-wraps it at any space,
+mid-hint too. So the footer is read by its words: from a row, up to six rows are joined until they
+read as the whole footer, wherever the breaks fell, and only a footer that ends where the live one
+would (those rows above the input box, or the last rows of a screen without one) counts; higher up
+it is conversation, such as Claude showing a recorded screen. While the highlighted call cannot be
+marked here (its command does not fit: "This row can't be approved here: this terminal is too short
+to show it"; a withheld input; a refusal) the footer has no `r` or Enter. It is still the list's
+when it offers Esc to approve, retry or tell Claude, words no other screen uses, or, offering only
+"Esc to close", when the list's own rows are right above it (a numbered `✘`/`✔` call, "Esc will …",
+the note, or that line, cut with `…` or not), past the preview's rules and a call's wrapped rows.
+Its card does not read such a list; it is held all the same, through a plain panel without choices.
+A generic panel withholds choices and Esc only for the list's own words ("Enter to approve", "Esc
+to approve", "approve n blocked"), not for others such as the goal proposal's "then approve". Above
+an input box a footer is passed over as conversation text (an answer quoting it) only on positive
+evidence: a row only the conversation draws (an input mark, Claude's `●`, a result's `⎿`) or a
+solid rule between it and the dialog's tab row, outside the highlighted call's preview (the rows
+between the two dashed rules nearest the footer, and any row drawn after a `│`), or a visible tab
+row with another tab selected. The tab row is "Permissions" with Allow and Deny, or, cut or wrapped
+on a narrow terminal, with Recently blocked highlighted, and with no full-width rule between it and
+the footer (a tab row quoted higher up, over a live list whose own tab row is cut past knowing, is
+not this list's); with none the search stops at the nearest full-width solid rule, which may be the
+dialog's own top. Without such evidence it is the dialog when its tab row shows or when the nearest
+row above the footer is one of its own (a numbered `✘`/`✔` call, "Esc will …", a dashed rule, the
+note, a line saying a call cannot be marked): a list taller than the screen puts its tab row and
+note into scrollback, and a narrow terminal wraps the tab row and note (read with their rows
+joined). Otherwise it cannot be told (a long reply quoting the footer with its `●` scrolled off, or
+under a Markdown rule drawn full width), and Chat still holds every key, with a notice of its own:
+a line like the list's footer is just above the input, perhaps quoted, and Chat cannot tell which;
+if no list is open, send that message from the terminal, and Chat sends again once Claude's answer
+has pushed the line up. A generic card (a question or a permission prompt) presses no key while
+that footer, wrapped anywhere, is where the live one would be; only the list's own card, which
+checks what it painted against the screen, sends keys then. Stop, Chat's generic Escape and every
+other Esc Chat writes on its own also refuse while any rows anywhere offer "Esc to approve n
+blocked", "Esc to retry n blocked" or "Esc to tell Claude next prompt", wrapped at any space and
+even quoted; the notice says such a line is on screen, perhaps quoted, and to press Esc in the
+terminal if meant. In either layout the live footer blocks ordinary Chat sends and Stop, even when
+the card cannot read the choices or is disabled. Tests lay the list out for every width from 20 to
+60 columns, marked and not, with its top in scrollback or not, with and without the input box, with
+and without `r` and Enter, wrapping as Ink does; none of those narrow layouts is recorded yet.
 
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it
 is answered or declined (checked with copies of the transcript while a question waited 30 s; a

@@ -740,11 +740,18 @@ fn cut(text: &str, cols: usize) -> String {
     text.chars().take(cols).collect()
 }
 
+/// `text` cut at the terminal's edge with an ellipsis, as Ink's `truncate-end` does.
+fn cut_end(text: &str, cols: usize) -> String {
+    if text.chars().count() <= cols { text.to_owned() } else { format!("{}…", cut(text, cols - 1)) }
+}
+
 /// The list of one blocked call laid out for a `cols`-wide terminal the way Claude Code draws
 /// it (its `Byline` footer and note word-wrapped by Ink, the tab row and single-line rows cut at
 /// the edge), marked to be approved or not, with its top (rule, tab row, note) on screen or in
-/// scrollback, over the input box or with none under it. Laid out by hand; not recorded.
-fn narrow_list(cols: usize, marked: bool, top: bool, input: bool) -> String {
+/// scrollback, over the input box or with none under it. With `hints` false the highlighted call
+/// cannot be marked here (its command does not fit): the footer leaves out `r` and Enter and a
+/// line under the preview says why. Laid out by hand; not recorded.
+fn narrow_list(cols: usize, marked: bool, top: bool, input: bool, hints: bool) -> String {
     let indent = |rows: Vec<String>, by: &str| rows.into_iter().map(|row| format!("{by}{row}")).collect::<Vec<_>>();
     let mut rows = vec![String::new(), "─".repeat(cols)];
     // The tab row, its selected tab inverse, cut at the edge.
@@ -770,11 +777,16 @@ fn narrow_list(cols: usize, marked: bool, top: bool, input: bool) -> String {
         rows.push(cut("     Esc will approve 1 blocked call", cols));
     }
     let dashed = format!("  {}", "╌".repeat(cols - 4));
-    rows.extend([dashed.clone(), cut("   │ git push --force origin main", cols), dashed, String::new()]);
-    let footer = if marked {
-        "r to retry · Enter to approve · Esc to approve 1 blocked"
-    } else {
-        "↑/↓ to navigate · r to retry · Enter to approve · Esc to close"
+    rows.extend([dashed.clone(), cut("   │ git push --force origin main", cols), dashed]);
+    if !hints {
+        rows.push(cut_end("  This row can't be approved here: this terminal is too short to show it", cols));
+    }
+    rows.push(String::new());
+    let footer = match (marked, hints) {
+        (true, true) => "r to retry · Enter to approve · Esc to approve 1 blocked",
+        (false, true) => "↑/↓ to navigate · r to retry · Enter to approve · Esc to close",
+        (true, false) => "Esc to approve 1 blocked",
+        (false, false) => "↑/↓ to navigate · Esc to close",
     };
     let footer = indent(ink_wrap(footer, cols - 2), "  ");
     let end = footer.last().unwrap().chars().count();
@@ -800,11 +812,11 @@ fn ink_wraps_the_footer_mid_hint_on_narrow_terminals() {
 }
 
 #[test]
-fn the_list_holds_every_key_at_every_width_wherever_its_footer_wraps() {
+fn the_list_holds_every_key_at_every_width_wherever_its_footer_wraps_with_or_without_its_marking_keys() {
     for cols in 20..=60 {
-        for (marked, top, input) in (0..8).map(|n| (n & 1 == 1, n & 2 == 2, n & 4 == 4)) {
-            let fixture = narrow_list(cols, marked, top, input);
-            let name = format!("{cols} columns, marked {marked}, top {top}, input box {input}");
+        for (marked, top, input, hints) in (0..16).map(|n| (n & 1 == 1, n & 2 == 2, n & 4 == 4, n & 8 == 8)) {
+            let fixture = narrow_list(cols, marked, top, input, hints);
+            let name = format!("{cols} columns, marked {marked}, top {top}, input box {input}, r and Enter {hints}");
             let screen = recorded(&fixture);
             assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Dialog), "{name}\n{fixture}");
             assert_eq!(screens::esc_may_apply_marks(&screen), marked, "{name}");
@@ -836,6 +848,9 @@ fn a_footer_quoted_high_in_the_conversation_holds_no_card_key() {
     // Claude showing a recorded screen: the footer is far above the input box, where the live
     // list never is. A question card's keys still go; an Esc offer there still stops Esc.
     let mut screen = quoted_above_input(["● Done.", "  Anything else?"]);
+    for row in 10..=17 {
+        screen.feed(format!("\x1b[{row};1H  Line {row} of the reply.").as_bytes());
+    }
     screen.feed("\x1b[8;1H  r to retry · Enter to approve · Esc to close\x1b[25;3H".as_bytes());
     assert!(!screens::blocked_footer_shown(&screen) && !screens::blocked_dialog(&screen));
     let mut f = Live::new();
@@ -871,4 +886,43 @@ fn a_tab_row_quoted_above_the_lists_own_top_never_makes_it_conversation() {
     AppState::chat_stop(f.tab(), now);
     f.send("later");
     assert!(f.writes().is_empty());
+}
+
+#[test]
+fn the_list_is_held_with_a_spinner_todos_and_a_queued_message_under_it() {
+    // Mid-turn the input box stays; between it and the list Claude Code may draw its working
+    // line, the tip under it, todos and a queued message (not recorded under the list).
+    let fixture = narrow_list(60, true, false, true, true);
+    let under = "\n✻ Working… (12s · esc to interrupt)\n  ⎿  Tip: press ctrl+t to hide todos\n     ☐ Read the plan\n     ☐ Write the test\n     ☐ Run the checks\n  ❯ queued: and then commit\n─";
+    let fixture = fixture.replacen("\n─", under, 1);
+    // Seven rows more, the cursor still in the input.
+    let mut lines: Vec<String> = fixture.lines().map(str::to_owned).collect();
+    let row: usize = lines[0].split(' ').nth(1).unwrap().parse().unwrap();
+    lines[0] = format!("cursor {} 2", row + 7);
+    let height: usize = lines[1].split(' ').nth(2).unwrap().parse().unwrap();
+    lines[1] = format!("@size 60 {}", height + 7);
+    let fixture = lines.join("\n") + "\n";
+    let screen = recorded(&fixture);
+    assert!(screens::blocked_dialog(&screen), "{fixture}");
+    assert!(screens::blocked_footer_shown(&screen));
+    let mut f = Live::new();
+    f.turn();
+    f.draw(&fixture);
+    let now = f.now;
+    AppState::chat_stop(f.tab(), now);
+    f.send("later");
+    assert!(write(f.tab(), ENTER).is_err());
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_footer_offering_only_to_close_is_the_lists_by_its_rows_above() {
+    // Without its calls above, "↑/↓ to navigate · Esc to close" is any dialog's footer.
+    let screen = quoted_without_prompt(["  Some other dialog", "  ↑/↓ to navigate · Esc to close"]);
+    assert!(!screens::blocked_footer_shown(&screen) && !screens::blocked_dialog(&screen));
+    // Over a numbered blocked call, or the line saying it cannot be marked here, it is the list.
+    for above in ["  ❯ 1. ✘ Run shell command", "  This row can't be approved here: this terminal is…"] {
+        let screen = quoted_without_prompt([above, "  ↑/↓ to navigate · Esc to close"]);
+        assert!(screens::blocked_footer_shown(&screen) && screens::blocked_dialog(&screen), "{above}");
+    }
 }
