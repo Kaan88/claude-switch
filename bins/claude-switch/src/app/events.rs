@@ -27,6 +27,7 @@ impl App for AppState {
         self.start_compact();
         self.serve_handovers();
         self.setup_notifications(cx);
+        self.autosave_start(now);
         self.timers(cx);
     }
 
@@ -215,6 +216,9 @@ impl App for AppState {
                 if self.undo_hide.take_if(|undo| undo.until <= now).is_some() {
                     cx.request_redraw_all();
                 }
+                if self.autosave_tick(now) {
+                    cx.request_redraw_all();
+                }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
                     self.save_marks();
                     if self.info.is_some() {
@@ -256,6 +260,9 @@ impl App for AppState {
             return;
         }
         self.restore_tabs_if_always(cx.now());
+        // Input can open, close, move or split a tab, or move the window: the saved tabs and
+        // window.ini follow shortly after.
+        self.autosave_soon(cx.now());
         // A written handover waits for whatever modal thing this event may have closed.
         self.open_finished_handover(cx.now());
         self.attention_tick(cx);
@@ -278,6 +285,7 @@ impl App for AppState {
         }
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
             self.capture_window(cx);
+            self.autosave_soon(cx.now());
         }
         if let winit::event::WindowEvent::DroppedFile(file) = event {
             self.terminal_drop(cx, file.clone());
@@ -285,6 +293,11 @@ impl App for AppState {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
+        // A finished job can open a tab or learn a tab's session (the running poll does); terminal
+        // output and the clipboard cannot, and the slow check covers what else comes.
+        if !matches!(m, Msg::Term | Msg::ChatClipboard) {
+            self.autosave_soon(cx.now());
+        }
         match m {
             Msg::Woke => {
                 let changed = self.take_jobs()

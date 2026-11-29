@@ -260,6 +260,8 @@ pub struct AppState {
     /// The terminal tabs, and what the last frame laid out for them.
     pub tabs: Tabs,
     pub restore: crate::resume_tabs::Restore,
+    /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
+    pub autosave: crate::resume_tabs::Autosave,
     pub session_view: crate::view::Window,
     pub cell_font: CellFont,
     pub metrics: Option<Metrics>,
@@ -384,6 +386,7 @@ impl AppState {
             list_scroll_track: None,
             tabs: Tabs::default(),
             restore: Default::default(),
+            autosave: Default::default(),
             cell_font: CellFont::new(),
             metrics: None,
             term_area: Rect::default(),

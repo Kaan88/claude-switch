@@ -1435,6 +1435,22 @@ exception is a second window that closes after the first has gone: on exit it tr
 channel, and when it gets it (no other window holds it) it is the last window, re-reads the
 snapshot the first one left and replaces it with its own tabs. With no tabs of its own it leaves
 the first window's.
+
+The snapshot and `window.ini` are also kept current while the window runs, so a frozen PC or a
+killed process reopens the tabs of that run, not those of the run before
+(`resume_tabs_autosave.rs`). An event that can change them (input, a finished background job such
+as the running poll that learns a tab's session after `/clear`, a handover or a fork, a window
+move) asks for a check 1.5 s later; a burst of changes is one check. A slow check every 10 s
+catches what came another way. A check encodes what would be saved and writes only when that
+differs from what this window last wrote, so an idle window writes nothing. It does not scan
+processes: the five-second running poll keeps each tab's identity, and a running tab whose live
+record is missing for the moment keeps the id it was opened with or last verified as, so a save
+in that gap does not drop it. Each write uses the same rules as the exit: a second window writes
+nothing, Never writes `[]`, an offer not yet answered or a restore still under way is not replaced
+by the tabs open so far, and the write replaces the file only if it still holds what this window
+last read or wrote (temporary file, flush, rename; the written text becomes the next baseline).
+A refused or failed write is reported once and tried again on the next check; the exit still
+does its own write and process scan.
 Restoration uses the normal resume warning, process scan
 and launch reservation, always targets embedded tabs, ignores a stale saved folder in favor of
 the indexed one, and reports skipped entries together.

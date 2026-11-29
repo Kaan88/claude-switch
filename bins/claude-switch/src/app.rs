@@ -57,6 +57,7 @@ impl AppState {
             self.toasts.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
+            self.autosave.due,
             self.usage_warnings.next,
             self.usage.popup.due,
             self.usage.cache_retry_at().filter(|_| self.config.show_usage),
@@ -77,12 +78,20 @@ impl AppState {
     }
 
     pub(crate) fn write_window(&mut self) -> Result<(), claude_switch_core::Refusal> {
+        let text = self.window_text();
+        winfile::save_text(self.source.window_file().as_deref(), &text)?;
+        self.autosave.window_written(text);
+        Ok(())
+    }
+
+    /// window.ini as it would be written now (the splitters' places taken in first).
+    pub(crate) fn window_text(&mut self) -> String {
         self.win_file.split = self.splitter.to_setting();
         self.win_file.session_split = self.session_view.splitter.to_setting();
         let panel = self.session_view.markdown;
         (self.win_file.markdown_split, self.win_file.markdown_reading) =
             (panel.split.to_setting(), panel.reading.key().to_owned());
-        winfile::save(self.source.window_file().as_deref(), &self.win_file)
+        winfile::to_text(&self.win_file)
     }
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target, x: f32) {

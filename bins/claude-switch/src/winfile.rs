@@ -143,9 +143,11 @@ pub fn load(path: Option<&Path>) -> WindowFile {
     path.and_then(|p| settings::read(p).ok().flatten()).map_or_else(WindowFile::default, |t| parse(&t))
 }
 
-pub fn save(path: Option<&Path>, f: &WindowFile) -> Result<(), claude_switch_core::Refusal> {
+/// Writes [`to_text`]'s text through a temporary file and a rename, so a crash leaves the old
+/// file or the new one, never a part.
+pub fn save_text(path: Option<&Path>, text: &str) -> Result<(), claude_switch_core::Refusal> {
     if let Some(p) = path {
-        claude_switch_core::write_app_file(p, to_text(f).as_bytes())?;
+        claude_switch_core::write_app_file(p, text.as_bytes())?;
     }
     Ok(())
 }
@@ -232,8 +234,8 @@ mod tests {
 
     #[test]
     fn window_ini_save_reports_a_refused_destination() {
-        assert!(save(Some(std::env::temp_dir().as_path()), &WindowFile::default()).is_err());
-        assert!(save(None, &WindowFile::default()).is_ok());
+        assert!(save_text(Some(std::env::temp_dir().as_path()), &to_text(&WindowFile::default())).is_err());
+        assert!(save_text(None, &to_text(&WindowFile::default())).is_ok());
     }
 
     #[test]

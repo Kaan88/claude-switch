@@ -17,12 +17,15 @@ use crate::winfile::RestoreTabs;
 
 const TOAST_PREFIX: &str = "Tabs not reopened: ";
 
+#[path = "resume_tabs_autosave.rs"]
+mod autosave;
 #[path = "resume_tabs_draw.rs"]
 mod drawing;
 #[path = "resume_tabs_ownership.rs"]
 mod ownership;
 #[path = "resume_tabs_process.rs"]
 mod process;
+pub use autosave::Autosave;
 pub use drawing::draw_toasts;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,8 +131,16 @@ fn path(source: &Source) -> Option<PathBuf> {
 }
 
 fn snapshot(tabs: &Tabs) -> Vec<Entry> {
+    rows(tabs, false)
+}
+
+/// The tabs to save. `launched`: a running tab whose live record is missing for the moment (the
+/// CLI has not written it yet, or is between sessions) keeps the id it was opened with or last
+/// verified as (`Tab::session`, never a guess), so a save while it runs does not drop the tab.
+fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
     let entry = |t: &crate::tabs::Tab| {
-        let id = t.resume_id.as_ref().filter(|id| valid_id(id))?.clone();
+        let kept = t.session.as_ref().filter(|_| launched && t.term.running());
+        let id = t.resume_id.as_ref().or(kept).filter(|id| valid_id(id))?.clone();
         let account = t.account.clone()?;
         let cwd = t.cwd.clone()?;
         Some(Entry {
@@ -315,11 +326,7 @@ impl AppState {
         }
         let Some(file) = path(&self.source) else { return Ok(()) };
         if self.win_file.restore_tabs == RestoreTabs::Never {
-            return claude_switch_core::replace_if_unchanged(
-                &file,
-                self.restore.baseline.as_deref().map(str::as_bytes),
-                b"[]",
-            );
+            return self.restore.write(&file, "[]".into());
         }
         if self.tabs.list.iter().any(|tab| tab.cwd.is_some())
             && let Source::Real(roots) = &self.source
@@ -360,15 +367,10 @@ impl AppState {
         if second_window {
             return;
         }
-        if let Some(file) = path(&self.source) {
-            match claude_switch_core::replace_if_unchanged(
-                &file,
-                self.restore.baseline.as_deref().map(str::as_bytes),
-                b"[]",
-            ) {
-                Ok(()) => self.restore.baseline = Some("[]".into()),
-                Err(e) => self.error("Could not clear the saved tabs", e.to_string()),
-            }
+        if let Some(file) = path(&self.source)
+            && let Err(e) = self.restore.write(&file, "[]".into())
+        {
+            self.error("Could not clear the saved tabs", e.to_string());
         }
     }
 
@@ -572,12 +574,17 @@ impl Restore {
         Ok(())
     }
 
-    fn save_snapshot(&self, file: &Path, rows: Vec<Entry>) -> Result<(), Refusal> {
-        claude_switch_core::replace_if_unchanged(
-            file,
-            self.baseline.as_deref().map(str::as_bytes),
-            encode(rows).as_bytes(),
-        )
+    fn save_snapshot(&mut self, file: &Path, rows: Vec<Entry>) -> Result<(), Refusal> {
+        self.write(file, encode(rows))
+    }
+
+    /// Replaces the file only if it still holds what this window last read or wrote (another
+    /// window's newer snapshot is refused, not overwritten); the written text is then the
+    /// baseline for the next write. The write goes through a temporary file and a rename.
+    fn write(&mut self, file: &Path, text: String) -> Result<(), Refusal> {
+        claude_switch_core::replace_if_unchanged(file, self.baseline.as_deref().map(str::as_bytes), text.as_bytes())?;
+        self.baseline = Some(text);
+        Ok(())
     }
 }
 
@@ -670,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_restore_then_save_changed_tabs_keeps_the_loaded_revision() {
+    fn finish_restore_then_save_changed_tabs_from_the_loaded_revision() {
         let scratch = crate::testing::Scratch::new("cs-restore-exit");
         let root = scratch.to_path_buf();
         let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root.clone() });
@@ -697,7 +704,11 @@ mod tests {
         app.source = disk;
         app.save_tab_restore().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
-        assert!(app.restore.save_snapshot(&file, vec![original]).is_err());
+        // The write is the new baseline; a snapshot another window wrote since is not replaced.
+        assert_eq!(app.restore.baseline.as_deref(), Some("[]"));
+        std::fs::write(&file, encode([original.clone()])).unwrap();
+        assert!(app.restore.save_snapshot(&file, vec![]).is_err());
+        assert_eq!(decode(&std::fs::read_to_string(&file).unwrap()), vec![original]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

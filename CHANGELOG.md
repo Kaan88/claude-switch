@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Switch keeps the saved terminal tabs and the window's place and size up to date while it runs,
+  not only when it closes. After a frozen PC or a crash it reopens the tabs you had open, not
+  those of the run before. A save happens shortly after something changes (a tab opened, closed,
+  moved or split, a new session after `/clear`, a handover or a fork, Chat turned on or off, the
+  window moved) and writes only when something did change. A second window still never replaces
+  the first window's tabs, and an offer or restore still under way is not overwritten.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible
