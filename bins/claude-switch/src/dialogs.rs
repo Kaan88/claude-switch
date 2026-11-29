@@ -706,6 +706,8 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             st.dialog = Some(accounts(st, now));
         }
         ACT_MASTER | ACT_SHARE => {
+            // A run planned with the old master or sharing must not write with it.
+            st.stop_memory_dirs();
             let share = &mut st.config.settings_share;
             if act == ACT_MASTER {
                 share.master = a.slug.clone();
@@ -717,7 +719,7 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             }
             st.save_config();
             match st.source.settings_sync(&st.config) {
-                Ok(report) if report.settings.is_some() || !report.prefs.is_empty() => {
+                Ok(report) if report.spread() => {
                     st.toast("Claude Code settings brought in line; the replaced files were backed up".into(), now)
                 }
                 Ok(_) => {}
@@ -773,13 +775,27 @@ impl AppState {
             return;
         }
         let (source, config) = (self.source.clone(), self.config.clone());
-        let job = mdshared_app::job::Job::start(self.wake_fn(), move |_, _| source.add_memory_dirs(&config, quick));
+        let job = mdshared_app::job::Job::start(self.wake_fn(), move |cancel, _| {
+            source.add_memory_dirs(&config, quick, &|| cancel.cancelled())
+        });
         self.memory_dirs_job = job.ok().map(|job| (job, self.memory_dirs_clears));
     }
 
-    /// The setting turned on: every file left as the user's to fix, or failed, is tried again.
+    /// Before the master, the sharing or the setting changes: a running run stops before its next
+    /// write (it checks in the sync turn, so a write it began finishes with both syncs), and the
+    /// run that follows uses the new plan.
+    pub(crate) fn stop_memory_dirs(&mut self) {
+        if let Some((job, _)) = &self.memory_dirs_job {
+            job.cancel();
+            self.memory_dirs_again = Some(false);
+        }
+    }
+
+    /// The setting turned on: every file left as the user's to fix, or failed, and every folder
+    /// noted as taken out by hand, is looked at again.
     pub(crate) fn retry_memory_dirs(&mut self) {
-        claude_switch_core::memory_dirs::clear_faults(&mut self.config.settings_share.memory_marks);
+        self.stop_memory_dirs();
+        claude_switch_core::memory_dirs::retry(&mut self.config.settings_share);
         self.memory_dirs_clears += 1;
         self.save_config();
         self.add_memory_dirs(false);
@@ -792,7 +808,8 @@ impl AppState {
         for added in &run.added {
             let files: Vec<String> = added.files.iter().map(|p| p.display().to_string()).collect();
             let text = format!(
-                "Memory without asking: {} was added to {}, so Claude Code in linked accounts no longer asks                  before memory writes. Remove it there by hand if you don't want it.",
+                "Memory without asking: {} was added to {}, so Claude Code in linked accounts no longer asks \
+                 before memory writes. Remove it there by hand if you don't want it.",
                 added.dir,
                 files.join(", ")
             );
@@ -801,12 +818,18 @@ impl AppState {
         for note in &run.notices {
             self.toast(note.clone(), now);
         }
-        // Faults found before the user cleared them are not kept: that file is being tried again.
-        let marks: Vec<_> =
-            run.marks.into_iter().filter(|m| clears == self.memory_dirs_clears || m.fault.is_none()).collect();
-        if !marks.is_empty() {
+        // Faults and removals found before the user cleared them are not kept: that file is being
+        // looked at again.
+        let current = clears == self.memory_dirs_clears;
+        let marks: Vec<_> = run.marks.into_iter().filter(|m| current || m.fault.is_none()).collect();
+        let removed: Vec<_> = run.removed.into_iter().filter(|_| current).collect();
+        if !marks.is_empty() || !removed.is_empty() {
+            let share = &mut self.config.settings_share;
             for mark in marks {
-                claude_switch_core::memory_dirs::record(&mut self.config.settings_share.memory_marks, mark);
+                claude_switch_core::memory_dirs::record(&mut share.memory_marks, mark);
+            }
+            for dir in removed {
+                claude_switch_core::memory_dirs::note_removed(&mut share.memory_removed, dir);
             }
             self.save_config();
         }

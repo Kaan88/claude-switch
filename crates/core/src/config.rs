@@ -338,6 +338,14 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
         if matches!(key.as_str(), "showUsage" | "compact") || before[key] == *value {
             continue;
         }
+        if key == "settingsShare" {
+            // Memory-folder records from two windows are joined, not refused (`Share::merge`).
+            let read = |v: &Value| crate::settings_sync::Share::read(&v[key.as_str()]);
+            let (share, clash) = crate::settings_sync::Share::merge(&read(&before), &read(&after), &read(&current));
+            conflicts.extend(clash.into_iter().map(|field| vec![key.clone(), field]));
+            merged.insert(key.clone(), share.json());
+            continue;
+        }
         // Groups whose raw object may hold keys from a newer version: merge field by field.
         let raw_group = matches!(key.as_str(), "appearance" | "chat");
         let depth = if raw_group { 2 } else { 1 };

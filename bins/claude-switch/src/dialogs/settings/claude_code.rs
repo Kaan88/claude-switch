@@ -119,6 +119,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
             // Off and on again: files left as the user's to fix are tried again.
             st.retry_memory_dirs();
         } else {
+            st.stop_memory_dirs();
             st.save_config();
         }
         refresh(st);
@@ -137,13 +138,24 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     };
     let Some((setting, value)) = change else { return };
     match st.source.set_claude_setting(&st.config, setting, value) {
-        // Another account's change since the last sync was brought in first, not overwritten.
-        Ok(saved) if saved.first.settings.is_some() || !saved.first.prefs.is_empty() => st.toast(
-            "Another account's Claude Code settings had changed; they were brought in line before saving, and the              replaced files were backed up."
-                .into(),
-            std::time::Instant::now(),
-        ),
-        Ok(_) => {}
+        Ok(saved) => {
+            // Another account's change since the last sync was brought in first, not overwritten.
+            if saved.first.spread() {
+                let text = "Another account's Claude Code settings had changed; they were brought in line before \
+                            saving, and the replaced files were backed up.";
+                st.toast(text.into(), std::time::Instant::now());
+            }
+            // Saved; an account that could not be written gets it at a later sync.
+            let failed: Vec<&str> =
+                saved.first.failed.iter().chain(&saved.then.failed).map(|f| f.why.as_str()).collect();
+            if !failed.is_empty() {
+                let text = format!(
+                    "Saved in the master account; not every account got it yet (they get it at the next sync): {}",
+                    failed.join(" ")
+                );
+                st.warn("Not shared yet", text);
+            }
+        }
         Err(e) => st.error("Claude Code's setting was not saved", e.to_string()),
     }
     refresh(st);

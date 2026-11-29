@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::settings_sync::{Report, backup_bytes, master_account};
+use crate::settings_sync::{Part, Report, backup_bytes, master_account};
 use crate::util::{APP_FILE_LIMIT, json_bytes, read_bounded};
 use crate::{Account, Config, Refusal, Roots};
 
@@ -103,6 +103,9 @@ pub struct Mark {
     pub dir: String,
     /// None: done (written, or listed already), and never written again.
     pub fault: Option<Fault>,
+    /// The file was the shared settings (the master's, with another account sharing) when this
+    /// was recorded.
+    pub shared: bool,
 }
 
 /// Why a file has no entry yet.
@@ -141,11 +144,14 @@ impl Mark {
             (_, Some(seen)) => Some(Fault::Again(seen.to_owned())),
             _ => None,
         };
-        Some(Mark { file, dir, fault })
+        Some(Mark { file, dir, fault, shared: value["shared"].as_bool().unwrap_or(false) })
     }
 
     pub(crate) fn json(&self) -> Value {
         let mut value = serde_json::json!({"file": self.file, "dir": self.dir});
+        if self.shared {
+            value["shared"] = Value::Bool(true);
+        }
         match &self.fault {
             None => {}
             Some(Fault::Left) => value["left"] = Value::Bool(true),
@@ -165,9 +171,23 @@ pub fn record(marks: &mut Vec<Mark>, mark: Mark) {
     marks.push(mark);
 }
 
-/// Forgets every fault, so each such file is tried and said again (the setting turned off and on).
+/// Forgets every fault, so each such file is tried and said again.
 pub fn clear_faults(marks: &mut Vec<Mark>) {
     marks.retain(|m| m.fault.is_none());
+}
+
+/// The setting turned off and on: every fault is forgotten, and so is every folder noted as taken
+/// out by hand (it is noted again if a file it was added to still lacks it).
+pub fn retry(share: &mut crate::settings_sync::Share) {
+    clear_faults(&mut share.memory_marks);
+    share.memory_removed.clear();
+}
+
+/// Notes `dir` as taken out by hand, once.
+pub fn note_removed(removed: &mut Vec<String>, dir: String) {
+    if !removed.iter().any(|d| same(d, &dir)) {
+        removed.push(dir);
+    }
 }
 
 /// A folder added to files.
@@ -186,6 +206,8 @@ pub struct Run {
     pub added: Vec<Added>,
     /// New records, for the caller to put in its config with [`record`].
     pub marks: Vec<Mark>,
+    /// Folders found taken out of a file by hand, for the caller to note with [`note_removed`].
+    pub removed: Vec<String>,
     /// What the window says, each naming the feature.
     pub notices: Vec<String>,
 }
@@ -213,11 +235,15 @@ impl<'a> Plan<'a> {
         self.members.len() >= 2
     }
 
+    fn member(&self, account: &Account) -> bool {
+        self.sharing() && self.members.iter().any(|m| m.slug == account.slug)
+    }
+
     /// The account whose `settings.json` holds `account`'s settings: the master's when it shares
     /// them, else its own.
     fn owner(&self, account: &'a Account) -> &'a Account {
         match self.master {
-            Some(master) if self.sharing() && self.members.iter().any(|m| m.slug == account.slug) => master,
+            Some(master) if self.member(account) => master,
             _ => account,
         }
     }
@@ -236,15 +262,24 @@ fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Whether the file lists `dir`; None when it is missing, empty or not a JSON object.
+fn lists(path: &Path, dir: &str, home: &Path) -> Option<bool> {
+    let bytes = read_bounded(path, APP_FILE_LIMIT).ok()?;
+    let body = bytes.strip_prefix(BOM).unwrap_or(&bytes);
+    let value = serde_json::from_slice::<Value>(body).ok().filter(Value::is_object)?;
+    Some(listed(&value, dir, home))
+}
+
 /// Adds each folder linked accounts point to, once per settings file that needs it (module docs).
 /// Does nothing while the setting is off. With `quick` (at start), nothing on disk is looked at
-/// when every further account's file is settled in `config` already. The caller puts
-/// [`Run::marks`] in its config.
+/// when every further account's file is settled in `config` already. `stop` is asked before each
+/// write: true (the master or the sharing changed meanwhile) ends the run there. The caller puts
+/// [`Run::marks`] and [`Run::removed`] in its config.
 ///
 /// Records from builds that noted a folder rather than a file are read as nothing, so their
 /// files are looked at once more: one that lists the folder is recorded as done without a write,
 /// one that does not is written.
-pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
+pub fn add_once(roots: &Roots, config: &Config, quick: bool, stop: &dyn Fn() -> bool) -> Run {
     let share = &config.settings_share;
     let mut run = Run::default();
     if !share.memory_dirs {
@@ -261,7 +296,8 @@ pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
     }
     let home = &roots.home;
     // Another window's records count too.
-    let on_disk = crate::config::load(roots).settings_share.memory_marks;
+    let disk = crate::config::load(roots).settings_share;
+    let marks: Vec<&Mark> = share.memory_marks.iter().chain(&disk.memory_marks).collect();
     let config_dirs: Vec<PathBuf> = config
         .accounts
         .iter()
@@ -276,7 +312,29 @@ pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
             pairs.push((owner, dir));
         }
     }
-    let mut first: Option<Result<Report, Refusal>> = None;
+    // A folder the user took out of a file it was added to is their choice: not added to further
+    // files. A file counts while it still holds what it was recorded as: shared settings, or the
+    // own settings of an account that still keeps its own (a file that joined the shared
+    // settings since lost the entry to the sync, not to the user).
+    let mut removed: Vec<String> = share.memory_removed.iter().chain(&disk.memory_removed).cloned().collect();
+    for (_, dir) in &pairs {
+        if removed.iter().any(|d| same(d, dir)) {
+            continue;
+        }
+        let taken_out = marks.iter().filter(|m| m.fault.is_none() && same(&m.dir, dir)).any(|m| {
+            let counts =
+                m.shared || config.accounts.iter().any(|a| same(&text(&file_of(a)), &m.file) && !plan.member(a));
+            counts && lists(Path::new(&m.file), dir, home) == Some(false)
+        });
+        if taken_out {
+            removed.push(dir.clone());
+            run.removed.push(dir.clone());
+        }
+    }
+    // The syncs and writes below take this process's sync turn, so no other sync runs between the
+    // sync before the master's file is written and the one after.
+    let _turn = crate::settings_sync::turn();
+    let mut first: Option<Report> = None;
     let mut then = None;
     let mut shared_dirs: Vec<String> = Vec::new();
     for (owner, dir) in pairs {
@@ -284,7 +342,7 @@ pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
         let file = text(&path);
         let mut settled = false;
         let mut seen_before = None;
-        for m in share.memory_marks.iter().chain(&on_disk).filter(|m| m.is(&file, &dir)) {
+        for m in marks.iter().filter(|m| m.is(&file, &dir)) {
             settled |= m.settled();
             if let Some(Fault::Again(s)) = &m.fault {
                 seen_before = Some(s.clone());
@@ -293,24 +351,32 @@ pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
         if settled {
             continue;
         }
-        if let Some(why) = too_broad(&dir, home, &config_dirs) {
-            run.notices.push(format!("Memory without asking: {dir} was not added to Claude Code's settings: {why}."));
-            run.marks.push(Mark { file, dir, fault: Some(Fault::Left) });
-            continue;
+        if stop() {
+            break;
         }
         let shared = plan.shared(owner);
+        let left = |fault| Mark { file: file.clone(), dir: dir.clone(), fault, shared };
+        if let Some(why) = too_broad(&dir, home, &config_dirs) {
+            run.notices.push(format!("Memory without asking: {dir} was not added to Claude Code's settings: {why}."));
+            run.marks.push(left(Some(Fault::Left)));
+            continue;
+        }
+        if removed.iter().any(|d| same(d, &dir)) {
+            run.notices.push(format!(
+                "Memory without asking: {dir} was not added to {file}, because it was taken out of another \
+                 settings file by hand. To have it added, put it back there, then turn the setting off and on."
+            ));
+            run.marks.push(left(Some(Fault::Left)));
+            continue;
+        }
         let outcome = if shared {
             // Bring in any other account's change first, so the sync after the write cannot undo
-            // it (the master's file wins when several changed).
-            match first.get_or_insert_with(|| crate::settings_sync::sync(roots, config, share)) {
-                Ok(_) => add(roots, owner, &path, &dir),
-                Err(e) => Err(Failure::Again {
-                    why: format!(
-                        "the accounts' settings could not be brought in line first ({})",
-                        e.to_string().trim_end_matches('.')
-                    ),
-                    seen: format!("sync {e}"),
-                }),
+            // it (the master's file wins when several changed), and fill a missing or empty
+            // master file with the shared settings rather than make one from nothing.
+            let first = first.get_or_insert_with(|| crate::settings_sync::sync_in_turn(roots, config, share));
+            match crate::settings_sync::unsafe_to_write(config, first, owner, Part::Settings) {
+                Some(why) => Err(Failure::Again { seen: format!("unsafe {why}"), why }),
+                None => add(roots, owner, &path, &dir),
             }
         } else {
             add(roots, owner, &path, &dir)
@@ -326,14 +392,14 @@ pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
                         shared_dirs.push(dir.clone());
                     }
                 }
-                run.marks.push(Mark { file, dir, fault: None });
+                run.marks.push(left(None));
             }
             Err(Failure::Left(why)) => {
                 run.notices.push(format!(
                     "Memory without asking: {dir} was not added to {file}: {why}. Fix it, then turn the setting off \
                      and on to try again."
                 ));
-                run.marks.push(Mark { file, dir, fault: Some(Fault::Left) });
+                run.marks.push(left(Some(Fault::Left)));
             }
             Err(Failure::Again { why, seen }) => {
                 if seen_before.as_deref() != Some(seen.as_str()) {
@@ -342,55 +408,69 @@ pub fn add_once(roots: &Roots, config: &Config, quick: bool) -> Run {
                          next start."
                     ));
                 }
-                run.marks.push(Mark { file, dir, fault: Some(Fault::Again(seen)) });
+                run.marks.push(left(Some(Fault::Again(seen))));
             }
         }
     }
     if !shared_dirs.is_empty() {
         // Shared as any change of the master's is.
-        match crate::settings_sync::sync(roots, config, share) {
-            Ok(report) => then = Some(report),
-            Err(e) => run.notices.push(format!(
-                "Memory without asking: {} was added to {}'s settings; sharing it with the other accounts waits \
-                 for the next sync: {e}",
-                shared_dirs.join(", "),
-                plan.master.map_or("", |m| m.name.as_str())
-            )),
-        }
+        then = Some(crate::settings_sync::sync_in_turn(roots, config, share));
     }
-    let first = first.and_then(Result::ok);
-    run.notices.extend(said(config, first.as_ref(), then.as_ref()));
+    run.notices.extend(said(config, first.as_ref(), then.as_ref(), &shared_dirs));
     run
 }
 
-/// What the syncs around a write did that the user did not ask for.
-fn said(config: &Config, first: Option<&Report>, then: Option<&Report>) -> Vec<String> {
+/// What the syncs around a write did besides the entry: every account a sync wrote to, and every
+/// account it could not. The sync before is said only when the entry was shared after it: while
+/// it waits, that sync runs at every start and has nothing new to say after its first run.
+fn said(config: &Config, first: Option<&Report>, then: Option<&Report>, shared_dirs: &[String]) -> Vec<String> {
     let name = |slug: &String| {
         config.accounts.iter().find(|a| &a.slug == slug).map_or_else(|| slug.clone(), |a| a.name.clone())
     };
+    let names = |slugs: &[String]| slugs.iter().map(name).collect::<Vec<_>>().join(", ");
     let mut notices = Vec::new();
-    if let Some((from, to)) = first.and_then(|r| r.settings.as_ref()) {
-        notices.push(format!(
-            "Memory without asking: {}'s newer Claude Code settings went to {} first; the replaced files were \
-             backed up.",
-            name(from),
-            to.iter().map(name).collect::<Vec<_>>().join(", ")
-        ));
-    }
-    // From the sync that shares the entry only: the one before runs again at every start while a
-    // fault lasts, and the master's own unreadable file is said as that fault.
-    let mut unreadable: Vec<String> = Vec::new();
-    for slug in then.into_iter().flat_map(|r| &r.unreadable) {
-        let n = name(slug);
-        if !unreadable.contains(&n) {
-            unreadable.push(n);
+    let mut failed = Vec::new();
+    for (report, first) in
+        first.filter(|_| !shared_dirs.is_empty()).into_iter().map(|r| (r, true)).chain(then.map(|r| (r, false)))
+    {
+        if let Some((from, to)) = &report.settings {
+            notices.push(if first {
+                format!(
+                    "Memory without asking: {}'s newer Claude Code settings went to {} first; the replaced files \
+                     were backed up.",
+                    name(from),
+                    names(to)
+                )
+            } else {
+                format!(
+                    "Memory without asking: the shared Claude Code settings, now with {}, went to {}; the replaced \
+                     files were backed up.",
+                    shared_dirs.join(", "),
+                    names(to)
+                )
+            });
         }
+        if !report.filled.is_empty() {
+            notices.push(format!(
+                "Memory without asking: {} had no Claude Code settings (a missing or empty settings.json) and got the \
+                 shared settings.",
+                names(&report.filled)
+            ));
+        }
+        if !first && !report.unreadable.is_empty() {
+            notices.push(format!(
+                "Memory without asking: the Claude Code settings of {} could not be read just now (Claude Code may \
+                 have been saving them, or they are not valid JSON), so the shared settings reach them at a later \
+                 sync.",
+                names(&report.unreadable)
+            ));
+        }
+        failed.extend(report.failed.iter().map(|f| f.why.trim_end_matches('.').to_owned()));
     }
-    if !unreadable.is_empty() {
+    if !failed.is_empty() {
         notices.push(format!(
-            "Memory without asking: the Claude Code settings of {} could not be read as JSON, so the shared \
-             settings were not copied there.",
-            unreadable.join(", ")
+            "Memory without asking: not every account got the shared settings; they get them at the next sync: {}.",
+            failed.join("; ")
         ));
     }
     notices

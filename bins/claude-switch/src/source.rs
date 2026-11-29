@@ -236,9 +236,14 @@ impl Source {
 
     /// "Memory without asking": the folder linked accounts point to, added once to each file
     /// that needs it (`memory_dirs::add_once`). Runs on a worker thread.
-    pub fn add_memory_dirs(&self, c: &Config, quick: bool) -> claude_switch_core::memory_dirs::Run {
+    pub fn add_memory_dirs(
+        &self,
+        c: &Config,
+        quick: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> claude_switch_core::memory_dirs::Run {
         match self {
-            Source::Real(roots) => claude_switch_core::memory_dirs::add_once(roots, c, quick),
+            Source::Real(roots) => claude_switch_core::memory_dirs::add_once(roots, c, quick, stop),
             Source::Demo => Default::default(),
         }
     }

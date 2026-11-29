@@ -9,16 +9,29 @@
   it again and never removes it, so if you take it out it stays out. Turn this off in
   Settings › Claude Code › Memory without asking.
   - It is done once for each settings file that needs it, so an account linked later still gets
-    it, whether it shares settings or keeps its own.
+    it, whether it shares settings or keeps its own. Once you have taken it out of a file, it is
+    not added to further files either; put it back and turn the setting off and on to change that.
   - Before it changes the shared settings, Switch first brings in any change another account made
-    since the last sync, so that change is not lost. Saving a setting on the Claude Code page does
-    the same, and says so when it happens.
+    since the last sync, so that change is not lost. While another account's settings cannot be
+    read (Claude Code may be saving them), it waits. Everything the sync copies is said.
   - An empty settings file counts as empty settings, and a byte-order mark is kept. A file that is
     not valid JSON, perhaps because Claude Code was saving it, is tried again at the next start. A
     file Switch leaves for you to fix is tried again when you turn the setting off and on.
   - A problem is said once, starting with "Memory without asking", and a read-only file is said
     again only when it changed. A settings file that is a link is left alone.
-  - It runs in the background, and at start it reads nothing when every file is done.
+  - It runs in the background, and at start it reads nothing when every file is done. Changing
+    the master or the sharing stops a run before it writes with the old choice.
+  - Two Switch windows no longer refuse each other's records of it.
+- Settings shared between accounts are safer:
+  - A missing or empty `settings.json` in a sharing account, the master's included, is filled with
+    the shared settings. It can no longer replace every account's settings with almost nothing.
+  - A settings file from an account that had none at the last sync, such as one Claude Code just
+    made, no longer replaces the shared settings.
+  - Saving on the Claude Code page, and on its Advanced page, first brings in another account's
+    unsynced change instead of overwriting it, and says so. It waits while another account's
+    settings cannot be read. A read-only file in some other account no longer stops the save: the
+    accounts it did not reach are named.
+  - A `settings.json` that starts with a byte-order mark is shared, and keeps its mark.
 - Chat shows a permission request taller than the terminal, such as creating a memory file, as a
   card. Before, it said "Answer the permission question in the terminal." While the terminal is
   hidden, Chat gives it room to draw the whole request, then checks every row as usual. Claude

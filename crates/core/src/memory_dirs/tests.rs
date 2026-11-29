@@ -52,13 +52,19 @@ fn note(config: &mut Config, run: &Run) {
 }
 
 fn run(roots: &Roots, config: &mut Config) -> Run {
-    let run = add_once(roots, config, false);
+    let run = add_once(roots, config, false, &|| false);
     note(config, &run);
     run
 }
 
 fn done(account: &Account, dir: &str) -> Mark {
-    Mark { file: settings(account).to_string_lossy().into_owned(), dir: dir.to_owned(), fault: None }
+    // The first account is the master in these tests, and shares when another does.
+    Mark {
+        file: settings(account).to_string_lossy().into_owned(),
+        dir: dir.to_owned(),
+        fault: None,
+        shared: account.primary,
+    }
 }
 
 #[test]
@@ -82,18 +88,23 @@ fn the_shared_settings_get_it_once_through_the_ordinary_sync_and_it_is_never_add
     let first = run(&roots, &mut config);
     assert_eq!(first.added, [Added { dir: target.clone(), files: vec![settings(main)] }], "only the shared settings");
     assert_eq!(first.marks, [done(main, &target)]);
-    assert!(first.notices.is_empty(), "{first:?}");
+    // The second sync's copies are said.
+    assert_eq!(first.notices.len(), 1, "{first:?}");
+    assert!(first.notices[0].starts_with("Memory without asking: the shared Claude Code settings, now with"));
+    assert!(first.notices[0].contains("went to Work, Home"));
     for account in [main, work, home] {
         assert_eq!(entries(account), json!([target]), "{}", account.slug);
     }
     assert_eq!(read_json(&settings(work)).unwrap()["model"], "opus");
-    assert_eq!(add_once(&roots, &config, false), Run::default(), "done once");
-    assert_eq!(add_once(&roots, &config, true), Run::default());
+    assert_eq!(add_once(&roots, &config, false, &|| false), Run::default(), "done once");
+    assert_eq!(add_once(&roots, &config, true, &|| false), Run::default());
 
     // Taken out by hand: it stays out.
     put(&settings(main), r#"{"model":"opus"}"#);
     crate::settings_sync::sync(&roots, &config, &config.settings_share).unwrap();
-    assert_eq!(add_once(&roots, &config, false), Run::default());
+    assert_eq!(add_once(&roots, &config, true, &|| false), Run::default(), "nothing looked at");
+    let full = add_once(&roots, &config, false, &|| false);
+    assert_eq!(full, Run { removed: vec![target.clone()], ..Run::default() }, "noted as the user's choice");
     assert_eq!(entries(work), Value::Null);
 }
 
@@ -121,7 +132,7 @@ fn an_account_linked_later_gets_the_file_it_needs_whichever_comes_first() {
     assert_eq!(entries(&home), Value::Null);
     // At start the quick check sees Home's file is not recorded and looks.
     crate::share::apply(&roots, &home).unwrap();
-    let later = add_once(&roots, &config, true);
+    let later = add_once(&roots, &config, true, &|| false);
     assert_eq!(later.added, [Added { dir: target.clone(), files: vec![settings(&home)] }]);
     assert_eq!(read_json(&settings(&home)).unwrap()["model"], "haiku");
 }
@@ -188,7 +199,7 @@ fn files_that_already_list_it_in_any_spelling_are_not_written_and_are_recorded()
     crate::settings_sync::sync(&roots, &config, &config.settings_share).unwrap();
     let before: Vec<String> = config.accounts.iter().map(text).collect();
     let files = backups(&roots);
-    let run = add_once(&roots, &config, false);
+    let run = add_once(&roots, &config, false, &|| false);
     assert_eq!(run, Run { marks: vec![done(&config.accounts[0], &target)], ..Run::default() });
     assert_eq!(before, config.accounts.iter().map(text).collect::<Vec<_>>(), "nothing written");
     assert_eq!(backups(&roots), files);
@@ -202,7 +213,7 @@ fn an_account_with_its_own_settings_gets_its_own_and_the_shared_ones_only_when_a
     config.settings_share = Share { off: vec!["home".into()], ..Share::default() };
     let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
     put(&settings(home), "{\n  \"model\": \"haiku\"\n}\n");
-    let run = add_once(&roots, &config, false);
+    let run = add_once(&roots, &config, false, &|| false);
     assert_eq!(run.added, [Added { dir: target.clone(), files: vec![settings(home)] }]);
     assert_eq!(entries(home), json!([target]));
     assert_eq!(read_json(&settings(home)).unwrap()["model"], "haiku");
@@ -214,7 +225,7 @@ fn an_account_with_its_own_settings_gets_its_own_and_the_shared_ones_only_when_a
 fn off_or_recorded_by_another_window_does_nothing() {
     let (_t, roots, mut config, target) = three();
     config.settings_share.memory_dirs = false;
-    assert_eq!(add_once(&roots, &config, false), Run::default());
+    assert_eq!(add_once(&roots, &config, false, &|| false), Run::default());
     config.settings_share.memory_dirs = true;
     // Another window recorded it in the config on disk, in another spelling.
     let mut other = config.clone();
@@ -222,8 +233,11 @@ fn off_or_recorded_by_another_window_does_nothing() {
     mark.file = mark.file.to_uppercase();
     other.settings_share.memory_marks.push(mark);
     crate::config::save(&roots, &other).unwrap();
-    assert_eq!(add_once(&roots, &config, false), Run::default());
+    let run = add_once(&roots, &config, false, &|| false);
+    assert_eq!((run.added, run.marks, run.notices), (vec![], vec![], vec![]));
     assert_eq!(entries(&config.accounts[0]), Value::Null);
+    // The recorded file does not list it: that is read as taken out by hand.
+    assert_eq!(run.removed, std::slice::from_ref(&target));
 }
 
 #[test]
@@ -231,9 +245,9 @@ fn at_start_nothing_is_looked_at_when_every_file_is_recorded() {
     let (_t, roots, mut config, target) = three();
     // Recorded for another folder: the quick check does not look further, a full run does.
     config.settings_share.memory_marks.push(done(&config.accounts[0], r"D:\elsewhere\projects"));
-    assert_eq!(add_once(&roots, &config, true), Run::default());
+    assert_eq!(add_once(&roots, &config, true, &|| false), Run::default());
     assert_eq!(entries(&config.accounts[0]), Value::Null);
-    assert_eq!(add_once(&roots, &config, false).added.len(), 1);
+    assert_eq!(add_once(&roots, &config, false, &|| false).added.len(), 1);
     assert_eq!(entries(&config.accounts[0]), json!([target]));
 }
 
@@ -285,8 +299,8 @@ fn a_file_of_another_shape_is_left_until_the_setting_is_turned_off_and_on() {
     let first = run(&roots, &mut config);
     assert_eq!(first.marks[0].fault, Some(Fault::Left));
     assert!(first.notices[0].contains("not an object") && first.notices[0].contains("off and on"));
-    assert_eq!(add_once(&roots, &config, false), Run::default(), "left: not looked at again");
-    assert_eq!(add_once(&roots, &config, true), Run::default());
+    assert_eq!(add_once(&roots, &config, false, &|| false), Run::default(), "left: not looked at again");
+    assert_eq!(add_once(&roots, &config, true, &|| false), Run::default());
     // Fixed by hand, then off and on.
     put(&settings(&main), r#"{"permissions":{}}"#);
     clear_faults(&mut config.settings_share.memory_marks);
@@ -314,7 +328,7 @@ fn a_read_only_file_costs_no_backup_is_said_once_and_again_only_when_it_changed(
     assert!(first.notices[0].starts_with("Memory without asking: ") && first.notices[0].contains("read-only"));
     assert_eq!(backups(&roots), files, "no backup for a write that cannot happen");
     assert!(run(&roots, &mut config).notices.is_empty(), "said once");
-    assert!(add_once(&roots, &config, true).notices.is_empty(), "nor at the next start");
+    assert!(add_once(&roots, &config, true, &|| false).notices.is_empty(), "nor at the next start");
     // Changed, still read-only: said again.
     readonly(false);
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -347,21 +361,25 @@ fn a_settings_file_that_is_a_link_is_left_and_said_once() {
     let first = run(&roots, &mut config);
     assert_eq!(first.marks[0].fault, Some(Fault::Left));
     assert!(first.notices[0].starts_with("Memory without asking: ") && first.notices[0].contains("a link"));
-    assert_eq!(add_once(&roots, &config, false), Run::default(), "not said again");
+    assert_eq!(add_once(&roots, &config, false, &|| false), Run::default(), "not said again");
     assert_eq!(std::fs::read_to_string(&real_file).unwrap(), r#"{"model":"opus"}"#);
 }
 
 #[test]
 fn records_keep_done_over_a_fault_and_survive_the_config() {
-    let mut marks = vec![Mark { file: r"C:\a\settings.json".into(), dir: r"C:\x\projects".into(), fault: None }];
+    let mut marks =
+        vec![Mark { file: r"C:\a\settings.json".into(), dir: r"C:\x\projects".into(), fault: None, shared: false }];
     let mut fault = marks[0].clone();
     fault.file = fault.file.to_uppercase();
     fault.fault = Some(Fault::Left);
     record(&mut marks, fault);
     assert_eq!(marks.len(), 1);
     assert_eq!(marks[0].fault, None, "a fault never replaces done");
-    record(&mut marks, Mark { file: "b".into(), dir: "d".into(), fault: Some(Fault::Again("ro 1 2 true".into())) });
-    record(&mut marks, Mark { file: "c".into(), dir: "d".into(), fault: Some(Fault::Left) });
+    record(
+        &mut marks,
+        Mark { file: "b".into(), dir: "d".into(), fault: Some(Fault::Again("ro 1 2 true".into())), shared: false },
+    );
+    record(&mut marks, Mark { file: "c".into(), dir: "d".into(), fault: Some(Fault::Left), shared: false });
     let share = Share { memory_marks: marks.clone(), ..Share::default() };
     assert_eq!(Share::read(&share.json()).memory_marks, marks);
     clear_faults(&mut marks);
@@ -399,5 +417,133 @@ fn a_target_broader_than_a_projects_folder_is_refused() {
     assert!(first.added.is_empty());
     assert_eq!(first.marks[0].fault, Some(Fault::Left));
     assert!(first.notices[0].contains("not a projects folder"));
-    assert_eq!(add_once(&roots, &config, false), Run::default());
+    assert_eq!(add_once(&roots, &config, false, &|| false), Run::default());
+}
+
+/// Every account's settings, past the entry.
+fn without_entry(account: &Account) -> Value {
+    let mut value = read_json(&settings(account)).unwrap_or(Value::Null);
+    if let Some(map) = value.as_object_mut() {
+        map.shift_remove("permissions");
+    }
+    value
+}
+
+#[test]
+fn a_missing_or_empty_master_file_is_filled_with_the_shared_settings_before_the_entry_is_added() {
+    let full = json!({"model": "opus", "hooks": {"Stop": []}, "env": {"A": "1"}, "statusLine": {"type": "command"}});
+    for how in ["deleted", "emptied", "a new master that never ran Claude Code"] {
+        let (_t, roots, mut config, target) = three();
+        for account in &config.accounts {
+            put(&settings(account), &full.to_string());
+        }
+        crate::settings_sync::sync(&roots, &config, &config.settings_share).unwrap();
+        let master = match how {
+            "deleted" => {
+                std::fs::remove_file(settings(&config.accounts[0])).unwrap();
+                0
+            }
+            "emptied" => {
+                put(&settings(&config.accounts[0]), "");
+                0
+            }
+            _ => {
+                config.settings_share.master = "work".into();
+                std::fs::remove_file(settings(&config.accounts[1])).unwrap();
+                1
+            }
+        };
+        let run = run(&roots, &mut config);
+        assert_eq!(run.added[0].files, [settings(&config.accounts[master])], "{how}");
+        for account in &config.accounts {
+            assert_eq!(without_entry(account), full, "{how}: {}", account.slug);
+            assert_eq!(entries(account), json!([target]), "{how}: {}", account.slug);
+        }
+        let name = &config.accounts[master].name;
+        assert!(
+            run.notices.iter().any(|n| n.contains(&format!("{name} had no Claude Code settings"))),
+            "{how}: {run:?}"
+        );
+    }
+}
+
+#[test]
+fn the_masters_file_waits_while_a_sharing_account_cannot_be_read() {
+    let (_t, roots, mut config, target) = three();
+    let [main, work, _] = [0, 1, 2].map(|i| config.accounts[i].clone());
+    // Claude Code is saving Work's file: its change must not lose to the master's.
+    put(&settings(&work), "{ \"model\": \"opus\", \"effortLevel\": ");
+    let before = text(&main);
+    let first = run(&roots, &mut config);
+    assert!(first.added.is_empty());
+    assert!(matches!(first.marks[0].fault, Some(Fault::Again(_))), "{first:?}");
+    assert_eq!(first.notices.len(), 1, "{first:?}");
+    assert!(first.notices[0].starts_with("Memory without asking: ") && first.notices[0].contains("Work"));
+    assert_eq!(text(&main), before, "not written");
+    assert!(run(&roots, &mut config).notices.is_empty(), "said once");
+    // Saved: Work's change goes everywhere, then the entry.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    put(&settings(&work), r#"{"model":"opus","effortLevel":"high"}"#);
+    assert_eq!(run(&roots, &mut config).added.len(), 1);
+    for account in &config.accounts {
+        assert_eq!(read_json(&settings(account)).unwrap()["effortLevel"], "high", "{}", account.slug);
+        assert_eq!(entries(account), json!([target]));
+    }
+}
+
+#[test]
+fn a_run_told_to_stop_writes_nothing() {
+    let (_t, roots, config, _) = three();
+    let before: Vec<String> = config.accounts.iter().map(text).collect();
+    let run = add_once(&roots, &config, false, &|| true);
+    assert!(run.added.is_empty() && run.marks.is_empty(), "{run:?}");
+    assert_eq!(before, config.accounts.iter().map(text).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_entry_taken_out_by_hand_is_not_added_to_the_file_of_a_new_master() {
+    let (_t, roots, mut config, target) = three();
+    let [main, work, _] = [0, 1, 2].map(|i| config.accounts[i].clone());
+    run(&roots, &mut config);
+    // Taken out of the shared settings by hand, then Work made the master.
+    put(&settings(&main), r#"{"model":"opus"}"#);
+    crate::settings_sync::sync(&roots, &config, &config.settings_share).unwrap();
+    config.settings_share.master = "work".into();
+    let next = add_once(&roots, &config, true, &|| false);
+    assert!(next.added.is_empty(), "{next:?}");
+    assert_eq!(next.removed, std::slice::from_ref(&target));
+    assert_eq!(next.marks, [Mark { fault: Some(Fault::Left), shared: true, ..done(&work, &target) }]);
+    assert!(next.notices[0].contains("taken out of another settings file by hand"));
+    assert_eq!(entries(&work), Value::Null);
+    // Put back by hand, then the setting off and on: added.
+    note(&mut config, &next);
+    config.settings_share.memory_removed = next.removed.clone();
+    put(
+        &settings(&main),
+        &format!("{{\"model\":\"opus\",\"permissions\":{{\"additionalDirectories\":[{}]}}}}", json!(target)),
+    );
+    retry(&mut config.settings_share);
+    let again = run(&roots, &mut config);
+    assert!(again.removed.is_empty(), "{again:?}");
+    assert_eq!(again.marks, [Mark { shared: true, ..done(&work, &target) }], "listed already: the sync shared it");
+}
+
+#[test]
+fn an_own_file_that_joined_the_shared_settings_is_no_removal() {
+    // Home keeps its own settings and gets the entry; Work is not linked.
+    let (_t, roots, mut config, target) = setup(&[2]);
+    config.settings_share = Share { off: vec!["home".into()], ..Share::default() };
+    let [main, _, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+    put(&settings(&home), r#"{"model":"haiku"}"#);
+    crate::settings_sync::sync(&roots, &config, &config.settings_share).unwrap();
+    run(&roots, &mut config);
+    assert_eq!(entries(&home), json!([target]));
+    // Home now shares: the sync gives it the shared settings, without the entry.
+    config.settings_share.off.clear();
+    crate::settings_sync::sync(&roots, &config, &config.settings_share).unwrap();
+    assert_eq!(entries(&home), Value::Null);
+    let next = add_once(&roots, &config, true, &|| false);
+    assert!(next.removed.is_empty(), "{next:?}");
+    assert_eq!(next.added, [Added { dir: target.clone(), files: vec![settings(&main)] }]);
+    assert_eq!(entries(&home), json!([target]));
 }

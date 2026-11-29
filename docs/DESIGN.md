@@ -113,6 +113,26 @@ A hard-linked file stops being a link when a program saves it by writing a tempo
 it. Before every launch missing links are provisioned. Existing copies, even identical ones, are left
 as conflicts rather than risking loss of a concurrent edit.
 
+**The settings sync never spreads an empty file.** A sharing account's `settings.json` that is
+missing, empty or white space only has no settings of its own: it never wins, and it is filled with
+the winner's copy, or else with the settings as last synced (`settings-sync.json`), before anything
+else. The sync also notes which accounts had settings (`present`); a copy from an account that had
+none at the last sync (one that just joined, or a file Claude Code made from nothing) is not a
+change of the shared settings, so it is replaced by them (backed up) rather than replacing everyone's.
+A file that is not valid JSON is read once more a moment later (Claude Code may have been saving it)
+and then left alone, as before; that account keeps its place, so its next copy is still a change. A
+UTF-8 byte-order mark is read past and kept when the file is written back.
+
+**A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
+(`settings_sync::set`), on its Advanced page (`cc_config::save`) and the memory step below each sync
+first, write, then sync again (`settings_sync::around_master`), while holding the sync turn of this
+process, so no other sync in the process (the UI's or the memory worker's) runs in between. Nothing
+is written when that could still lose another account's change (`unsafe_to_write`): a sharing
+account's file could not be read just now, the first sync could not write the master, or the
+master's `settings.json` is still missing or empty while another account has settings. Any other
+failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
+change: it is saved, shared where it can be, and the accounts it did not reach are named.
+
 **Memory without asking: what Switch adds to `settings.json`, once.** Claude Code resolves a
 file's real path before a file tool writes, and asks when that path is outside the working
 directories. A further account's auto-memory (`<config dir>\projects\<project>\memory\*.md`) goes
@@ -141,13 +161,17 @@ Code › Memory without asking** (under Accounts, on by default; the `memoryDirs
   change of the master's (it is no special entry: nothing in the sync treats it differently). A
   file that already lists the folder in any spelling (either slash, a trailing one, `~`, `\\?\`,
   case aside) is not written.
-- **Sync around the write.** Before the master's file is touched, the accounts are brought in line,
-  so a change another account made since the last sync is brought in rather than overwritten when
-  the master's file wins the sync after the write. If that first sync fails, the master's file is
-  not written and is tried again later. What the syncs did besides the entry is said: another
-  account's newer settings brought in first, and accounts whose file could not be read as JSON.
-  Saving a setting on the Claude Code page (`settings_sync::set`) works the same way: a failed first
-  sync leaves the setting unsaved, and a toast says when another account's change was brought in.
+- **Sync around the write.** The master's file is written between two syncs in the sync turn (see
+  above), so a change another account made since the last sync is brought in rather than
+  overwritten, and a missing or empty master file is filled with the shared settings first rather
+  than made from nothing. When writing could still lose a change (an account's file could not be
+  read just now, and the like), the master's file is not written and is tried again at the next
+  start, said once. Everything the syncs wrote is said: another account's newer settings brought in
+  first, accounts filled because they had no settings, the accounts the shared settings went to with
+  the entry, and the accounts they did not reach.
+- **A change of plan stops the run.** Changing the master or the sharing in the Accounts dialog, or
+  turning the setting off, cancels a running run first; it checks before each write, in the sync
+  turn, and the run that follows uses the new plan.
 - **How.** The file is read (at most 8 MiB), only the list changes (made when missing), the file as
   it was goes to `settings-backups`, and the new file is written beside it and renamed over it only
   if the file still holds what was read. An empty file counts as `{}`; a UTF-8 byte-order mark is
@@ -160,15 +184,25 @@ Code › Memory without asking** (under Accounts, on by default; the `memoryDirs
   account linked later, or one that moves between shared and own settings, still gets the file it
   needs, because that file has no record yet. Records from before this was per file named only the
   folder; they are read as nothing, so a file that lists the folder is recorded without a write and
-  one that does not is written.
+  one that does not is written. Two windows' records are joined when the config is saved
+  (`Share::merge`), not refused.
+- **Taken out by hand.** When a file recorded as done no longer lists the folder, the user took it
+  out: the folder is noted in `settingsShare.memoryDirsRemoved` and not added to any further file
+  (each such file is recorded as left, said once). A record counts only while its file still holds
+  what it was recorded as: the shared settings (`shared` in the record), or the own settings of an
+  account that still keeps its own; an own file that has since joined the shared settings lost the
+  entry to the sync, not to the user. Trade-off, chosen: an account linked after such a removal, or
+  a new master, asks at memory writes again, because the user's removal wins over the earlier rule
+  that every account gets the file it needs. Putting the entry back by hand and turning the setting
+  off and on clears the note.
 - **Faults** (`settingsShare.memoryDirsFaults`). Left as the user's to fix, recorded and not tried
   again: a `settings.json` that is a link, is not a file, does not hold a JSON object, or whose
   `permissions` or list has another shape, and a folder refused above. Tried again at every start:
   a file that is not valid JSON (perhaps caught while Claude Code was saving it), read-only, busy,
   or changed while it was written. Each fault is said once; one tried again is said again only when
   the file changed (its size, write time or read-only flag). Turning the setting off and on clears
-  every fault record, so those files are tried and said again. Every notice starts "Memory without
-  asking:".
+  every fault record and every removal note, so those files are looked at and said again. Every
+  notice starts "Memory without asking:".
 - **Cost at start.** When every further account's file is recorded already, the start run looks at
   nothing on disk (no link check, no path resolution, no config read).
 - **Said.** A notice names the folder and the files it was added to. On a computer whose files list
