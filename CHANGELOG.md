@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Chat no longer stops with "Claude Code may be waiting for your answer in the terminal" at an
+  idle prompt whose last tool call was cut off, as in a tab restored after the app closed while a
+  command was running. A command, a message of several lines or one with a picture now goes
+  there too. A permission prompt, a question, a menu or the "Recently blocked" list still stops
+  Chat.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible

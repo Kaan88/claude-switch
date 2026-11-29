@@ -284,6 +284,11 @@ pub struct Chat {
     next_floor: Option<u64>,
     stopped: Option<(u64, u64)>,
     pending: Option<(u64, Instant)>,
+    /// The transcript's pending call that the screen showed to be over: while it was the pending
+    /// one, the CLI's input was idle (`settle`). A call cut off by an Esc or by the end of the
+    /// program has no result in the transcript until Claude Code writes one, which for a session
+    /// that ended mid-call is only with the next prompt after it is resumed (2.1.332).
+    call_over: Option<u64>,
     bell: bool,
     slash: bool,
     last_output: Option<Instant>,
@@ -438,23 +443,53 @@ impl Chat {
     }
 
     /// An idle input ends what was noted about the screen before it: a bell asked for nothing that
-    /// is still there, and the last message was not put back on the input.
-    pub(super) fn settle(&mut self, idle: bool) {
+    /// is still there, the last message was not put back on the input, and a call the transcript
+    /// has shown pending for a moment is over (a call that runs shows the working line, and one
+    /// that asks for permission has no input box). A working line (`working`) starts anew: what
+    /// pends then is the running turn's.
+    pub(super) fn settle(&mut self, idle: bool, working: bool, now: Instant) {
+        if working {
+            self.call_over = None;
+        }
         if idle {
             self.bell = false;
             self.sent = None;
             self.forget_sent();
+            if let Some((call, since)) = self.pending
+                && now.saturating_duration_since(since) >= QUIET
+            {
+                self.call_over = Some(call);
+            }
         }
+    }
+
+    /// The call the transcript shows pending, unless the screen showed it to be over
+    /// ([`Chat::settle`]) and still shows the CLI's input with no working line: a permission
+    /// prompt, a menu, a question or the alternate screen in its place, or a turn working, and
+    /// the transcript's word counts again.
+    pub(super) fn pending_call(&self, info: &ChatInfo, screen: &mdshared_term::Screen) -> Option<u64> {
+        info.pending.filter(|call| !(self.call_over == Some(*call) && submission::screen::at_input(screen)))
+    }
+
+    /// The transcript's pending call is over, as the screen showed ([`Chat::pending_call`]).
+    pub(super) fn call_is_over(&self, info: &ChatInfo, screen: &mdshared_term::Screen) -> bool {
+        info.pending.is_some() && self.pending_call(info, screen).is_none()
     }
 
     /// When the screen's rest could next change what Chat says: the end of the quiet time after
     /// the last output or input, and of the silence that makes a turn look stuck.
     pub(super) fn next_settle(&self, now: Instant) -> Option<Instant> {
         let after = |at: Option<Instant>, time: Duration| at.map(|at| at + time).filter(|at| *at > now);
-        [after(self.last_output, QUIET), after(self.last_input, QUIET), after(self.last_output, TOOL_WAIT)]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            after(self.last_output, QUIET),
+            after(self.last_input, QUIET),
+            after(self.last_output, TOOL_WAIT),
+            // A pending call counts as over at an idle input once it has been known this long.
+            after(self.pending.map(|(_, since)| since), QUIET),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Chat wrote Enter after a message or command.
@@ -488,6 +523,8 @@ impl Chat {
                     self.fresh = false;
                     self.require_prompt = Some(info.prompt);
                     self.pending = None;
+                    // Another transcript, or this one read again: its offsets are not the same calls.
+                    self.call_over = None;
                     self.input_floor = self.next_floor.take();
                 }
             }
@@ -501,6 +538,9 @@ impl Chat {
             if self.suppressed == Some(Reason::Tool) {
                 self.suppressed = None;
             }
+        }
+        if self.call_over.is_some() && self.call_over != info.pending {
+            self.call_over = None;
         }
     }
 
@@ -544,10 +584,12 @@ impl Chat {
         // No transcript yet, so no turn has started and no old completion can mislead. The
         // composer still needs a quiet, visibly empty prompt (`submission::blocked`).
         let first = self.first_send_open(info);
+        // A call the screen showed to be over waits for nothing.
+        let pending = self.pending_call(info, &term.screen);
         let mut decision = assess(Signals {
             phase: if first { Some(ChatPhase::EndTurn) } else { info.latest.map(|(_, phase)| phase) },
             fresh: self.fresh || first,
-            pending_for: info.pending.map(|id| {
+            pending_for: pending.map(|id| {
                 self.pending
                     .filter(|(known, _)| *known == id)
                     .map_or(Duration::ZERO, |(_, at)| now.saturating_duration_since(at))
@@ -566,6 +608,7 @@ impl Chat {
         });
         if self.reason == Some(Reason::Tool)
             && self.pending.is_some()
+            && !self.call_is_over(info, &term.screen)
             && decision.1.is_none()
             && decision.0 != Gate::Ready
             && !(!self.demo && submission::screen::working(&term.screen))
@@ -601,6 +644,7 @@ impl Chat {
         self.first_sent = false;
         self.stopped = None;
         self.pending = None;
+        self.call_over = None;
         self.watermark_input(info, Some(end));
         self.next_floor = Some(end);
     }

@@ -230,10 +230,20 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
     })
 }
 
+/// The cursor is in the CLI's input (empty or not) and no working line shows: no permission
+/// prompt, menu or alternate screen has its place, and no turn is seen running.
+pub(in crate::view::chat) fn at_input(screen: &Screen) -> bool {
+    !working(screen) && (prompt(screen).is_some() || shows_some_input(screen))
+}
+
+/// The row Claude Code draws under a call that was cut off, a few rows above the input:
+/// "⎿  Interrupted · What should Claude do instead?" (2.1.332 draws a no-break space before the
+/// word, which kept this from ever matching).
 pub(super) fn interrupted(screen: &Screen) -> bool {
     let row = screen.cursor().row;
-    (row.saturating_sub(5)..row)
-        .any(|i| screen.row_text(i).trim_start_matches([' ', '⎿', '✻', '✽', '·']).starts_with("Interrupted ·"))
+    (row.saturating_sub(5)..row).any(|i| {
+        screen.row_text(i).trim_start_matches([' ', '\u{a0}', '⎿', '✻', '✽', '·']).starts_with("Interrupted ·")
+    })
 }
 
 pub(in crate::view::chat) fn idle_slash_prompt(screen: &Screen, quiet: bool) -> bool {

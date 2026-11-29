@@ -327,7 +327,7 @@ impl AppState {
             let listed = super::question::listed_agents(&pane.model, &tab.term.screen);
             let card = card | listed.is_some_and(|listed| pane.model.set_listed(listed));
             let idle = chat.screen_idle(&tab.term, now);
-            chat.settle(idle);
+            chat.settle(idle, super::submission::screen::working(&tab.term.screen), now);
             let queued = chat.reconcile_queued(&pane.model, idle, now);
             let decision = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
             // An ended program has no queue left: its bubbles (and the poll for them) end too.

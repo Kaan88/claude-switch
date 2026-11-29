@@ -144,6 +144,10 @@ pub(in crate::view::chat) const QUEUED_NOW_SENT: &str = include_str!("../fixture
 pub(in crate::view::chat) const DECLINED_WRAPPED: &str = include_str!("../fixtures/declined_wrapped.ansi");
 pub(in crate::view::chat) const STATUS_FOOTER: &str = include_str!("../fixtures/status_footer.ansi");
 pub(in crate::view::chat) const PLAIN_INTERRUPTED: &str = include_str!("../fixtures/plain_interrupted.ansi");
+/// A resumed session whose last call was cut off by the session's end: from a screen report of
+/// 2026-11-29 (Claude Code 2.1.332, 252 x 34 cells, a named session), the conversation's text
+/// replaced. The call shows as interrupted over the idle input.
+pub(in crate::view::chat) const RESUMED_INTERRUPTED: &str = include_str!("../fixtures/resumed_interrupted.ansi");
 pub(in crate::view::chat) const PLAIN_BG_SHELL: &str = include_str!("../fixtures/plain_bg_shell.ansi");
 pub(in crate::view::chat) const NARROW_WORKING: &str = include_str!("../fixtures/narrow_working.ansi");
 pub(in crate::view::chat) const PLAIN_PASTED_MARKER: &str = include_str!("../fixtures/plain_pasted_marker.ansi");

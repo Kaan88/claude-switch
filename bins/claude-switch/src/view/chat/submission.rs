@@ -409,9 +409,11 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
     // input: Claude Code waits for no answer (a permission question has no input box and is read
     // above), so the refusal says a turn runs, not that Claude Code may wait in the terminal.
     let call_running = gate == Gate::Running && chat.call_running(&tab.term, now);
+    // A call the screen showed to be over (interrupted, its result not written yet) holds nothing.
+    let pending = chat.pending_call(&pane.model.chat, &tab.term.screen).is_some();
     match intent {
-        Intent::Slash if pane.model.chat.pending.is_some() && call_running => Some(BUSY_CMD),
-        Intent::Interrupted if pane.model.chat.pending.is_some() => Some(Reason::Tool.label()),
+        Intent::Slash if pending && call_running => Some(BUSY_CMD),
+        Intent::Interrupted if pending => Some(Reason::Tool.label()),
         Intent::Interrupted if !idle_slash_prompt(&tab.term.screen, chat.quiet(now)) => Some(CHECK),
         Intent::Draft if gate != Gate::Ready => Some(CHECK),
         // A call the turn runs, which the screen shows running (its working line) and has for a
@@ -419,14 +421,12 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
         // time of the turn. One just written may still ask for permission, and Override is for
         // an input no turn holds.
         // A prompt drawn the same instant would take a lone `1`, `2` or `y` as its answer.
-        Intent::Now if pane.model.chat.pending.is_some() && answer_like(&chat.editor.text) => Some(ANSWER_LIKE),
-        Intent::Now if pane.model.chat.pending.is_some() && !chat.call_running(&tab.term, now) => {
-            Some(Reason::Tool.label())
-        }
-        Intent::Override if pane.model.chat.pending.is_some() && !call_running => Some(Reason::Tool.label()),
+        Intent::Now if pending && answer_like(&chat.editor.text) => Some(ANSWER_LIKE),
+        Intent::Now if pending && !chat.call_running(&tab.term, now) => Some(Reason::Tool.label()),
+        Intent::Override if pending && !call_running => Some(Reason::Tool.label()),
         Intent::Override if gate == Gate::Running => Some("A turn is running. Use Queue to send after it ends."),
         Intent::Now if !chat.demo && !clean_prompt(&tab.term.screen) => Some(NOT_EMPTY),
-        Intent::Slash if pane.model.chat.pending.is_some() => Some(Reason::Tool.label()),
+        Intent::Slash if pending => Some(Reason::Tool.label()),
         // The transcript's running turn counts only while the screen shows one: a command's own
         // record stays the newest and Active when the turn before it had no `end_turn` (Claude
         // Code 2.1.332), while the CLI is plainly at rest. Over an idle input not yet quiet
@@ -468,7 +468,7 @@ fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clip
     // use Send now's checks rather than holding the draft until the whole turn ends.
     let young_call = intent == Intent::Draft
         && chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
-        && pane.model.chat.pending.is_some()
+        && chat.pending_call(&pane.model.chat, &tab.term.screen).is_some()
         && !chat.call_running(&tab.term, now)
         && !chat.shell_mode
         && clean_prompt(&tab.term.screen);
@@ -1250,7 +1250,7 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             // against the limit, so the line still comes off once the turn is over.
             let running = screen::working(screen)
                 || busy_title(&tab.program_title)
-                || !owned.rename && pane.model.chat.pending.is_some();
+                || !owned.rename && pane.chat.pending_call(&pane.model.chat, screen).is_some();
             if running {
                 if !rename {
                     let chat = &mut tab.pane.as_mut().unwrap().chat;
@@ -1803,6 +1803,8 @@ pub(in crate::view::chat) fn owned_entered(tab: &mut Tab, now: Instant, line: &s
 
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod interrupted_call_tests;
 #[cfg(test)]
 pub(in crate::view::chat) mod ready_tests;
 #[cfg(test)]
