@@ -220,19 +220,25 @@ impl Handover {
         Ok(())
     }
 
-    pub fn make<E>(
+    pub fn make(
         &self,
         focus: &str,
         budget: usize,
-        mut summarize: impl FnMut(&str) -> Result<String, E>,
-    ) -> Result<String, E> {
+        mut summarize: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
         let mut levels = Vec::<Vec<[String; FIELDS]>>::new();
-        let merge = |parts: &[[String; FIELDS]], summarize: &mut dyn FnMut(&str) -> Result<String, E>| {
+        let mut part_no = 0;
+        let mut merge_no = 0;
+        let mut merge = |parts: &[[String; FIELDS]], summarize: &mut _| {
+            merge_no += 1;
             let evidence = serde_json::to_string(parts).expect("strings serialize");
-            summarize(&request(focus, "partial summaries in chronological order", &evidence)).map(|s| fields(&s))
+            let input = request(focus, "partial summaries in chronological order", &evidence);
+            summarize_step(&format!("Summary merge {merge_no}"), &input, summarize)
         };
-        self.visit_parts(budget, |part| {
-            let mut item = fields(&summarize(&request(focus, "assistant work between prompts", part))?);
+        self.visit_parts(budget, |part| -> Result<(), String> {
+            part_no += 1;
+            let input = request(focus, "assistant work between prompts", part);
+            let mut item = summarize_step(&format!("Summary part {part_no}"), &input, &mut summarize)?;
             for i in 0.. {
                 if levels.len() == i {
                     levels.push(Vec::new());
@@ -409,11 +415,53 @@ fn request(focus: &str, kind: &str, evidence: &str) -> String {
     }
 }
 
-fn fields(answer: &str) -> [String; FIELDS] {
-    let answer = answer.trim();
-    let answer = answer.strip_prefix("```json").and_then(|s| s.strip_suffix("```")).unwrap_or(answer);
-    let value: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
-    KEYS.map(|key| value[key].as_str().filter(|s| !s.trim().is_empty()).map_or_else(|| "unknown".into(), cut_field))
+fn summarize_step(
+    step: &str,
+    input: &str,
+    summarize: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<[String; FIELDS], String> {
+    for retry in [false, true] {
+        let attempt = if retry { " (retry)" } else { "" };
+        let answer = summarize(input).map_err(|why| format!("{step}{attempt} failed: {why}"))?;
+        if let Some(fields) = fields(&answer) {
+            return Ok(fields);
+        }
+    }
+    Err(format!("{step} returned no usable handover fields after two attempts."))
+}
+
+fn fields(mut answer: &str) -> Option<[String; FIELDS]> {
+    // Some models put their reasoning in the text stream, including example objects.
+    loop {
+        answer = answer.trim_start();
+        let Some(tag) = ["think", "thinking", "reasoning", "analysis"]
+            .into_iter()
+            .find(|tag| answer.starts_with(&format!("<{tag}>")))
+        else {
+            break;
+        };
+        (_, answer) = answer.split_once(&format!("</{tag}>"))?;
+    }
+    // Parse a complete object at a time rather than treating the first/last brace as a pair.
+    // This also handles fences (with or without a language) and braces inside JSON strings.
+    while let Some(at) = answer.find('{') {
+        let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
+        if let Some(Ok(object)) = json.next() {
+            let fields = KEYS.map(|key| {
+                object[key]
+                    .as_str()
+                    .map(cut_field)
+                    .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
+            });
+            if fields.iter().any(Option::is_some) {
+                return Some(fields.map(|field| field.unwrap_or_else(|| "unknown".into())));
+            }
+            answer = &answer[at + json.byte_offset()..];
+        } else {
+            answer = &answer[at + 1..];
+        }
+    }
+    None
 }
 
 /// At most [`FIELD_CUT`] characters, cut at the last line break before it with a visible mark.

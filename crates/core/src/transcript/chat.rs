@@ -13,6 +13,8 @@ pub struct ChatInfo {
     pub generation: u64,
     pub latest: Option<(u64, Phase)>,
     pub prompt: Option<u64>,
+    /// The transcript's local `/clear` command, which Claude Code can write into the new session.
+    pub local_clear: Option<u64>,
     pub pending: Option<u64>,
     pub model: Option<String>,
     pub context: Option<u64>,

@@ -458,6 +458,11 @@ pub(super) fn permission_rows(screen: &Screen, prompt: &Permission) -> Option<Ve
 /// Physical rows of the body, including blanks, for checks that need the original row boundaries.
 pub(super) fn permission_body(screen: &Screen, prompt: &Permission) -> Option<std::ops::Range<usize>> {
     let first = prompt.menu.entries.first()?.row;
+    // A two-choice Read file prompt also has its own dashed box, which proves the complete
+    // request even when the solid separator above its title is absent.
+    if let Some(body) = two_choice_read_body(screen, prompt, first) {
+        return Some(body);
+    }
     let top_rule = |row: usize| {
         let text = screen.row_text(row);
         let text = text.trim_end();
@@ -466,6 +471,24 @@ pub(super) fn permission_body(screen: &Screen, prompt: &Permission) -> Option<st
     let top = (0..first).rev().find(|&row| top_rule(row))?;
     let question = (top + 1..first).rev().find(|&row| !screen.row_text(row).trim().is_empty())?;
     (collapse(&screen.row_text(question)) == prompt.question).then_some(top + 1..question)
+}
+
+fn two_choice_read_body(screen: &Screen, prompt: &Permission, first: usize) -> Option<std::ops::Range<usize>> {
+    if prompt.question != "Do you want to proceed?"
+        || !prompt.menu.entries.iter().map(|entry| entry.text.as_str()).eq(["Yes", "No"])
+        || prompt.menu.footer_text() != "esc to cancel · tab to amend"
+    {
+        return None;
+    }
+    let text = |row| screen.row_text(row).trim().to_owned();
+    let question = (first.saturating_sub(BODY_ROWS)..first).rev().find(|&row| !text(row).is_empty())?;
+    (text(question) == prompt.question).then_some(())?;
+    let close = question.checked_sub(1)?;
+    let rule = text(close);
+    (rule.chars().count() >= 20 && rule.chars().all(|c| matches!(c, '╌' | '┄'))).then_some(())?;
+    let open = (close.saturating_sub(BODY_ROWS)..close).rev().find(|&row| text(row) == rule)?;
+    let title = open.checked_sub(1)?;
+    (close > open + 1 && text(title) == "Read file" && text(open + 1).starts_with("Read(")).then_some(title..question)
 }
 
 pub(super) fn permission_row(screen: &Screen, row: usize) -> Option<String> {

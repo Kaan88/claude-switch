@@ -1424,8 +1424,13 @@ fn handover_call(model: &Model, saved: &Path) -> Option<ItemId> {
     (call.alone && name == "Read" && prompt::same_read_path(path, saved)).then_some(call.item)
 }
 
-pub(super) fn handover_read_shown(model: &Model, screen: &Screen, saved: &Path) -> bool {
-    handover_call(model, saved).is_some() && prompt::handover_read(screen, saved).is_some()
+pub(super) fn handover_read_blocker(model: &Model, screen: &Screen, saved: &Path) -> Option<&'static str> {
+    if handover_call(model, saved).is_none() {
+        return Some("the transcript did not show a lone pending Read of the handover file");
+    }
+    prompt::handover_read(screen, saved)
+        .is_none()
+        .then_some("the terminal did not show the complete permission prompt for the exact file")
 }
 
 /// The in-place handover authorizes only a one-time Read of its saved file. Use the same
@@ -1464,18 +1469,16 @@ pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
             | Hit::Approve
             | Hit::Retry
     ) {
-        disarm_handover_read(chat);
+        disarm_handover_read(chat, "the user answered the permission card");
     }
 }
 
-pub(super) fn disarm_handover_read(chat: &mut Chat) {
-    chat.handover_read = None;
-    if chat
-        .question
-        .step
-        .as_ref()
-        .is_some_and(|step| matches!(step.subject, Subject::HandoverRead { .. }) && step.stage != Stage::Sent)
+pub(super) fn disarm_handover_read(chat: &mut Chat, why: &str) {
+    chat.drop_handover_read(why);
+    if let Some(Step { subject: Subject::HandoverRead { path, .. }, stage, .. }) = &chat.question.step
+        && *stage != Stage::Sent
     {
+        super::in_place::read_gave_up(path, why);
         chat.question.step = None;
     }
 }
@@ -1801,7 +1804,12 @@ fn start(tab: &mut Tab, now: Instant, mut step: Step, from: usize) -> bool {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
         Ok(()) => chat.question.step = Some(step),
-        Err(error) => chat.question_failed(error),
+        Err(error) => {
+            if let Subject::HandoverRead { path, .. } = &step.subject {
+                super::in_place::read_gave_up(path, error);
+            }
+            chat.question_failed(error);
+        }
     }
     true
 }
@@ -1992,7 +2000,12 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
         Ok(()) => chat.question.step = Some(step),
-        Err(error) => chat.question_failed(error),
+        Err(error) => {
+            if let Subject::HandoverRead { path, .. } = &step.subject {
+                super::in_place::read_gave_up(path, error);
+            }
+            chat.question_failed(error);
+        }
     }
     true
 }

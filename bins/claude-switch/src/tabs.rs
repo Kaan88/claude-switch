@@ -83,7 +83,11 @@ impl Tab {
         // A record still naming the session the transcript left stands for the one it went on in.
         let went_on = pane.live_session(found);
         let found = went_on.as_deref().or(found);
-        let pane_changed = pane.update_identity(found);
+        let handover = self
+            .in_place
+            .as_ref()
+            .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
+        let pane_changed = pane.update_identity(found, handover);
         // A session awaiting its first transcript is not yet one to route, mark or resume.
         let verified = found.filter(|_| !pane.chat.identity_unverified && !pane.chat.awaiting_transcript);
         // An absent PID record must not permit a duplicate resume of an already open tab.
@@ -459,7 +463,11 @@ pub fn draw(
             let warn = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 8.0, 7.0, 7.0, 7.0), 3.5, warn);
         }
-        if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.cli_rename_status.is_some()) {
+        if tw >= 28.0
+            && tabs.get(*id).is_some_and(|t| {
+                t.cli_rename_status.is_some() || t.auto.background_status(t.resume_id.as_deref()).is_some()
+            })
+        {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
             p.rbox(Rect::new(x + 19.0, 7.0, 6.0, 6.0), 3.0, ink);
         }

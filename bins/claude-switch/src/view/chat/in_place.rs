@@ -31,41 +31,94 @@ pub(super) struct FirstRead {
     prompt: String,
     epoch: u64,
     due: Instant,
+    blocker: &'static str,
 }
 
 impl FirstRead {
     pub(super) fn submitted(tab: &Tab, text: &str) -> Option<Self> {
         let h = tab.in_place.as_ref()?;
-        let pane = tab.pane.as_ref()?;
-        if !h.file_prompt
-            || !matches!(h.stage, Stage::Prompt | Stage::Sending)
-            || text != h.prompt
-            || pane.chat.first_sent
-            || pane.model.chat.prompt.is_some()
-        {
+        if !h.file_prompt || h.stage != Stage::Sending || text != h.prompt {
             return None;
         }
+        let pane = tab.pane.as_ref()?;
+        if pane.chat.first_sent
+            || pane.model.has_earlier
+            || pane.model.agent.is_some()
+            || pane.model.chat.prompt.is_some_and(|at| Some(at) != pane.model.chat.local_clear)
+            || real_prompts(&pane.model).next().is_some()
+        {
+            read_gave_up(&h.saved, "the handover would not be the first message");
+            return None;
+        }
+        let Some(session) = followed(pane, tab.resume_id.as_deref(), &h.from_session) else {
+            read_gave_up(&h.saved, "the tab had not followed /clear to the new session");
+            return None;
+        };
+        let Ok(saved) = std::path::absolute(&h.saved) else {
+            read_gave_up(&h.saved, "the file path could not be resolved");
+            return None;
+        };
         Some(Self {
-            session: followed(pane, tab.resume_id.as_deref(), &h.from_session)?,
-            saved: std::path::absolute(&h.saved).ok()?,
+            session,
+            saved,
             prompt: text.to_owned(),
             epoch: pane.chat.output_epoch,
             due: Instant::now() + READ_WAIT,
+            blocker: "the submitted first message was not yet recorded",
         })
     }
 
     fn is_first_prompt(&self, model: &crate::view::model::Model) -> bool {
-        let mut prompts = model.items.values().filter_map(|item| match &item.kind {
-            ItemKind::Prompt { text, synthetic: false, queued: false, .. } => Some(text),
+        let mut prompts = real_prompts(model);
+        !model.has_earlier
+            && model.agent.is_none()
+            && prompts.next().is_some_and(|(at, text)| Some(at) == model.chat.prompt && text == self.prompt)
+            && prompts.next().is_none()
+    }
+}
+
+/// `/clear` itself can already be in the new transcript, before any model turn. Skip only a
+/// single leading record with the CLI's local command envelope, not a user message that says it.
+fn real_prompts(model: &crate::view::model::Model) -> impl Iterator<Item = (u64, &str)> {
+    let mut prompts = model
+        .items
+        .iter()
+        .filter_map(|(id, item)| match &item.kind {
+            ItemKind::Prompt { text, synthetic: false, queued: false, .. } => Some((id.offset, text.as_str())),
             _ => None,
-        });
-        prompts.next().is_some_and(|first| first == &self.prompt) && prompts.next().is_none()
+        })
+        .peekable();
+    if prompts.peek().is_some_and(|&(at, text)| Some(at) == model.chat.local_clear && text == "/clear") {
+        prompts.next();
+    }
+    prompts
+}
+
+pub(super) fn read_gave_up(saved: &std::path::Path, why: &str) {
+    let name = saved.file_name().unwrap_or_default();
+    let line = format!("Claude Switch: automatic handover Read gave up for {name:?}: {why}\n");
+    #[cfg(windows)]
+    {
+        let line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        // SAFETY: the UTF-16 string is NUL-terminated and lives through the call.
+        unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(line.as_ptr()) };
+    }
+    #[cfg(not(windows))]
+    eprint!("{line}");
+}
+
+impl super::Chat {
+    pub(super) fn drop_handover_read(&mut self, why: &str) {
+        if let Some(read) = self.handover_read.take() {
+            read_gave_up(&read.saved, why);
+        }
     }
 }
 
 enum Step {
     Wait,
     Fail(&'static str),
+    RetryAuto,
     Done(String),
 }
 
@@ -76,23 +129,46 @@ impl AppState {
             let Some(pane) = &mut tab.pane else { continue };
             let Some(read) = pane.chat.handover_read.as_ref() else { continue };
             let first_prompt = read.is_first_prompt(&pane.model);
-            if now >= read.due && pane.model.chat.prompt.is_none()
-                || tab.term.ended.is_some()
-                || pane.pinned_id() != Some(read.session.as_str())
-                || pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn)
-                || pane.model.chat.prompt.is_some() && !first_prompt
-            {
-                pane.chat.handover_read = None;
+            let ended = pane.model.chat.latest.is_some_and(|(_, phase)| phase == super::ChatPhase::EndTurn);
+            let abandon = if tab.term.ended.is_some() {
+                Some("the tab's program ended")
+            } else if pane.pinned_id() != Some(read.session.as_str()) {
+                Some("the tab no longer shows the handover session")
+            } else if pane.model.has_earlier {
+                Some("the first message was outside the transcript read limit")
+            } else if real_prompts(&pane.model).next().is_some() && !first_prompt {
+                Some("the transcript did not show this handover as its first message")
+            } else if first_prompt && ended {
+                Some("the first turn ended")
+            } else {
+                None
+            };
+            if let Some(why) = abandon {
+                pane.chat.drop_handover_read(why);
                 continue;
             }
-            if may_write
-                && pane.chat.output_epoch != read.epoch
-                && first_prompt
-                && pane.chat.quiet(now)
-                && pane.chat.question_notice().is_none()
-                && super::question::handover_read_shown(&pane.model, &tab.term.screen, &read.saved)
-            {
-                candidates.push((tab.id, read.session.clone()));
+            let blocker = if !may_write {
+                "the window did not allow writes"
+            } else if !first_prompt {
+                "the submitted first message was not yet recorded"
+            } else if pane.chat.output_epoch == read.epoch || !pane.chat.quiet(now) {
+                "the terminal had not drawn a fresh, quiet screen"
+            } else if pane.chat.question_notice().is_some() {
+                "another answer was in progress"
+            } else {
+                match super::question::handover_read_blocker(&pane.model, &tab.term.screen, &read.saved) {
+                    Some(why) => why,
+                    None if now < read.due => {
+                        candidates.push((tab.id, read.session.clone()));
+                        "the live session or permission could not be rechecked"
+                    }
+                    None => read.blocker,
+                }
+            };
+            if now >= read.due {
+                pane.chat.drop_handover_read(blocker);
+            } else {
+                pane.chat.handover_read.as_mut().unwrap().blocker = blocker;
             }
         }
         let mut changed = false;
@@ -124,6 +200,13 @@ impl AppState {
                 Step::Fail(reason) => {
                     self.in_place_failed(id, reason);
                     changed = true;
+                }
+                Step::RetryAuto => {
+                    if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
+                        self.auto_retry(id, &job.from_session);
+                        self.toast("Automatic handover paused: the old session changed before /clear.".into(), now);
+                        changed = true;
+                    }
                 }
                 Step::Done(new) => {
                     self.in_place_done(id, &new);
@@ -161,6 +244,11 @@ impl AppState {
                 }
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
+                }
+                if let Some(stamp) = job.auto_stamp
+                    && pane.verified_transcript().and_then(crate::auto_handover::stamp) != Some(stamp)
+                {
+                    return Step::RetryAuto;
                 }
                 if pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
                     return Step::Fail(STALE);
@@ -229,6 +317,9 @@ impl AppState {
                     return Step::Wait; // Never replace the user's draft; the deadline says why.
                 }
                 let prompt = tab.in_place.as_ref().map(|j| j.prompt.clone()).unwrap_or_default();
+                // Only the send initiated here (including its staged Enter) can arm a Read.
+                let job = tab.in_place.as_mut().unwrap();
+                job.stage = Stage::Sending;
                 let pane = tab.pane.as_mut().unwrap();
                 pane.chat.editor.set(prompt);
                 Self::chat_send(tab, now, false);
@@ -239,11 +330,11 @@ impl AppState {
                 if chat.error.is_none() && chat.locked() {
                     // Taken: the gate stages it (or queues it behind a turn) and enters it itself.
                     if let Some(job) = &mut tab.in_place {
-                        job.stage = Stage::Sending;
                         job.since = now;
                     }
                     return Step::Wait;
                 }
+                tab.in_place.as_mut().unwrap().stage = Stage::Prompt;
                 chat.editor.set(String::new()); // Refused: leave the box as it was.
                 Step::Wait
             }
@@ -277,6 +368,7 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("C:/"),
             basis: u64::MAX,
+            auto_stamp: None,
             stage,
             since,
             delete_original: false,
@@ -511,6 +603,74 @@ mod tests {
 
     const HANDOVER_PATH: &str = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md";
 
+    #[test]
+    fn first_read_uses_the_live_two_choice_box_with_a_verbatim_drive_path() {
+        use serde_json::json;
+
+        const SAVED: &str = r"\\?\C:\Users\user1\AppData\Roaming\claude-switch\handover\aaaaaaaa-0000-4000-8000-000000000001-01795914157162215000.md";
+        for clear_seen_before_send in [true, false] {
+            let mut r = Real::new("read-verbatim");
+            let now = Instant::now();
+            let mut handover = job(Stage::Follow, now);
+            handover.from_session = OLD.into();
+            handover.saved = SAVED.into();
+            handover.file_prompt = true;
+            handover.prompt = crate::compact_open::first_prompt(&"long ".repeat(4000), &handover.saved).unwrap();
+            let file = crate::view::handover_transcript(&r.root, &r.root, NEW);
+            let clear = json!({"type":"user","cwd":r.root,"message":{"role":"user","content":
+                "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"}});
+            let initial = format!("{clear}\n");
+            if clear_seen_before_send {
+                Real::transcript_at(&r.root, NEW);
+                std::fs::write(&file, &initial).unwrap();
+            }
+            let snapshot = |r: &mut Real| {
+                let model = &mut r.tab().pane.as_mut().unwrap().model;
+                model.poll();
+                let until = Instant::now() + Duration::from_secs(3);
+                while !model.collect() {
+                    assert!(Instant::now() < until, "transcript update");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(model.error.is_none(), "{:?}", model.error);
+            };
+            let first = json!({"type":"user","cwd":r.root,"message":{"role":"user","content":handover.prompt}});
+            let request = json!({"type":"api-request-blob","data":"x".repeat(270 * 1024)});
+            let call = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+                {"type":"tool_use","id":"one-read","name":"Read","input":{"file_path":SAVED}}]}});
+            r.tab().in_place = Some(handover);
+            r.tab().apply_live_identity(Some(NEW));
+            if clear_seen_before_send {
+                snapshot(&mut r);
+                assert_eq!(r.tab().pane.as_ref().unwrap().model.chat.local_clear, Some(0));
+            }
+            r.chat().last_output = Some(now - super::super::QUIET);
+            r.st.in_place_tick(now); // Follow -> Prompt.
+            assert!(r.st.in_place_tick(now));
+            assert!(r.chat().handover_read.is_some(), "a local /clear is not an earlier message");
+            std::fs::write(&file, format!("{initial}{first}\n{request}\n{call}\n")).unwrap();
+            r.tab().apply_live_identity(Some(NEW));
+            snapshot(&mut r);
+            assert!(!r.tab().pane.as_ref().unwrap().model.has_earlier, "the initial read kept the first message");
+
+            let mut screen = mdshared_term::Screen::new(150, 12, 0);
+            let dash = "╌".repeat(149);
+            screen.feed(
+                format!(
+                    " Read file\r\n{dash}\r\n Read({SAVED})\r\n{dash}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend"
+                )
+                .as_bytes(),
+            );
+            r.tab().term.screen = screen;
+            r.chat().output(now, true, false);
+            r.chat().writes.clear();
+            let settled = now + super::super::QUIET;
+            assert!(r.st.handover_reads_tick(settled, true));
+            assert_eq!(r.chat().writes, [b"\r".to_vec()]);
+            assert!(!r.st.handover_reads_tick(settled, true));
+        }
+    }
+
     fn prepared_read(tag: &str, saved: &str) -> (Real, Instant) {
         use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, recorded};
         use claude_switch_core::transcript::{Item, ItemId};
@@ -668,6 +828,30 @@ mod tests {
         assert!(r.chat().writes.is_empty(), "never clears with a stale handover");
         assert!(r.tab().in_place.is_none());
         assert!(r.st.info.is_some() || r.st.dialog.is_some(), "says why");
+    }
+
+    #[test]
+    fn an_automatic_handover_resamples_activity_after_its_snapshot_without_sending_clear() {
+        use std::io::Write as _;
+
+        let mut r = Real::new("auto-resample");
+        let now = Instant::now();
+        let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+        let mut job = job(Stage::Clear, now);
+        job.from_session = OLD.into();
+        job.auto_stamp = crate::auto_handover::stamp(&file);
+        assert!(job.auto_stamp.is_some());
+        r.tab().in_place = Some(job);
+        r.tab().auto.done = Some(OLD.into());
+        // Activity need not be a human prompt: an older turn can deliver a result or a task.
+        let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        writeln!(file, r#"{{"type":"system","subtype":"task_notification","status":"completed","task_id":"task1"}}"#)
+            .unwrap();
+        r.chat().last_output = Some(now - super::super::QUIET);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.chat().writes.is_empty());
+        assert!(r.tab().in_place.is_none() && r.tab().auto.done.is_none());
+        assert!(!r.tab().auto.ask, "resume automatic watching, not a permanent downgrade");
     }
 
     #[test]

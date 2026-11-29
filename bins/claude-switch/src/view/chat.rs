@@ -373,7 +373,7 @@ impl Chat {
 
     pub(super) fn invalidate_input(&mut self, info: &ChatInfo, end: Option<u64>) {
         self.last_terminal_input = Some(Instant::now());
-        self.handover_read = None;
+        question::disarm_handover_read(self, "the user sent terminal input");
         self.interrupt_submission();
         // Keys typed in the terminal may have picked another agent or gone back to main: what Chat
         // picked is no longer known (sends then go by what the screen shows).
@@ -594,7 +594,7 @@ impl Chat {
     /// The tab now follows another session of the same process: nothing staged carries over.
     /// `end` is the followed transcript's length then: only records after it count as new.
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
-        self.handover_read = None;
+        question::disarm_handover_read(self, "the tab followed another session");
         self.interrupt_submission();
         self.forget_queued();
         self.screen_context = screen_context::Context::default();

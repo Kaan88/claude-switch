@@ -228,7 +228,7 @@ fn the_lone_pending_call_must_match_and_is_rechecked_before_automatic_enter() {
 
 #[test]
 fn a_screen_form_is_not_a_handover_read_and_its_in_flight_answer_blocks_one() {
-    use super::super::{advance, approve_handover_read, handover_read_shown};
+    use super::super::{advance, approve_handover_read, handover_read_blocker};
     use screens::recorded::{PERM_READ_OUTSIDE, PREVIEW_FORM};
 
     let path = RECORDED_READ.strip_prefix("Read(").unwrap().strip_suffix(')').unwrap();
@@ -252,7 +252,7 @@ fn a_screen_form_is_not_a_handover_read_and_its_in_flight_answer_blocks_one() {
     f.show(PERM_READ_OUTSIDE);
     advance(f.tab(), now + TICK, true);
     let tab = f.tab();
-    assert!(handover_read_shown(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved));
+    assert_eq!(handover_read_blocker(&tab.pane.as_ref().unwrap().model, &tab.term.screen, saved), None);
     assert!(!approve_handover_read(tab, now + TICK, saved));
     assert!(f.writes().is_empty());
 

@@ -694,7 +694,7 @@ impl AppState {
             was_working: busy_title(&tab.program_title) || screen::working(&tab.term.screen),
             was_interrupted: screen::interrupted(&tab.term.screen),
         };
-        chat.handover_read = None;
+        super::question::disarm_handover_read(chat, "the user stopped the turn");
         chat.stopped = pane.model.chat.prompt.map(|p| (pane.model.chat.generation, p));
         match write(tab, b"\x1b", "Stopped") {
             Ok(()) => {
@@ -1684,6 +1684,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)));
     let generation = pane.model.chat.generation;
     let chat = &mut pane.chat;
+    super::question::disarm_handover_read(chat, "another message or command was submitted");
     chat.handover_read = first_read;
     chat.note_sent();
     match input.completion {

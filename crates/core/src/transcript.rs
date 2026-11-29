@@ -18,7 +18,9 @@ const EARLIER_PROMPTS: usize = 3;
 mod active;
 mod background;
 mod chat;
-pub use background::{BackgroundShell, McpStatus, McpTask, ResultDetails, ShellStatus};
+pub use background::{
+    BackgroundShell, BackgroundWork, McpStatus, McpTask, ResultDetails, ShellStatus, open_background_work,
+};
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
@@ -216,7 +218,17 @@ impl Reader {
     /// Open a session (or an agent transcript). The initial transcript read is bounded by `chunk_bytes`.
     /// A zero bound is allowed; historical loads have their own budget.
     pub fn open(path: impl AsRef<Path>, chunk_bytes: usize) -> io::Result<Self> {
-        let path = path.as_ref();
+        let mut reader = Self::open_transcript(path.as_ref(), chunk_bytes)?;
+        reader.refresh_agents(&mut Changes::default())?;
+        Ok(reader)
+    }
+
+    /// Only the bounded main transcript tail, with no subagent or sidecar reads.
+    pub fn chat_tail(path: &Path, chunk_bytes: usize) -> io::Result<ChatInfo> {
+        Ok(Self::open_transcript(path, chunk_bytes)?.chat())
+    }
+
+    fn open_transcript(path: &Path, chunk_bytes: usize) -> io::Result<Self> {
         let is_agent = path.parent().and_then(Path::file_name).is_some_and(|name| name == "subagents");
         let subagent_dir = (!is_agent).then(|| path.with_extension("").join("subagents"));
         let mut reader = Self {
@@ -226,7 +238,6 @@ impl Reader {
             subagent_dir,
         };
         reader.initial(&mut Changes::default())?;
-        reader.refresh_agents(&mut Changes::default())?;
         Ok(reader)
     }
 
@@ -734,6 +745,13 @@ impl View {
                 if !texts.is_empty() || !pictures.is_empty() {
                     let synthetic = flag(&value, "isMeta");
                     if !synthetic {
+                        if let Some(raw) = content.as_str()
+                            && raw.trim_start().starts_with("<command-name>/clear</command-name>")
+                            && let Some((_, args)) = raw.split_once("<command-args>")
+                            && args.split_once("</command-args>").is_some_and(|(args, _)| args.trim().is_empty())
+                        {
+                            self.chat.local_clear = Some(self.chat.local_clear.map_or(offset, |old| old.max(offset)));
+                        }
                         self.chat.prompt = Some(self.chat.prompt.map_or(offset, |old| old.max(offset)));
                         self.chat.observe(offset, ChatPhase::Active);
                     }

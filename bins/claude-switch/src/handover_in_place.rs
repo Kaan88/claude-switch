@@ -40,6 +40,8 @@ pub struct InPlace {
     /// The transcript's length when the handover was made: a prompt recorded at or past it means
     /// the user sent something since, and the handover no longer covers the session.
     pub basis: u64,
+    /// Automatic handovers also recheck the background-work snapshot immediately before `/clear`.
+    pub(crate) auto_stamp: Option<crate::auto_handover::Stamp>,
     pub stage: Stage,
     pub since: Instant,
     /// The handover dialog's "Delete the original session afterwards": once the first message
@@ -126,6 +128,7 @@ impl AppState {
             file_prompt: crate::compact_open::uses_file(text),
             cwd: session.cwd.clone(),
             basis,
+            auto_stamp: None,
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
@@ -210,6 +213,7 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
+            auto_stamp: None,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
@@ -276,6 +280,7 @@ mod tests {
             file_prompt: false,
             cwd: PathBuf::from("."),
             basis: 0,
+            auto_stamp: None,
             stage: Stage::Sending,
             since: now,
             delete_original: false,

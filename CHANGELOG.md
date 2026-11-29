@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Handovers no longer save or continue from an empty summary. Each unreadable part or merge is
+  retried once; if it still has no usable fields, Switch says which step failed.
+- Long in-place handovers can give the one-time Yes on Claude Code's two-choice Read prompt for
+  the exact saved Windows path, even when Claude Code records `/clear` before the first message.
+- Automatic handover waits for background agents, shells and MCP tasks. The tab says why it is
+  waiting, and Switch offers a manual handover after two minutes without dropping the automatic
+  one when the work eventually finishes.
+
 ## 0.1.8 (2026-11-29)
 
 - **Load earlier** in Chat, the Session view, and subagent conversations loads a page of visible

@@ -13,6 +13,9 @@ use serde_json::Value;
 use super::incoming::{field, result};
 use super::{AgentEnd, ItemId, ToolState, chat};
 
+mod watch;
+pub use watch::{BackgroundWork, open_background_work};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellStatus {
     Running,

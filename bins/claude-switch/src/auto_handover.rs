@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{self, AutoHandover};
-use claude_switch_core::transcript::{ChatPhase as Phase, Reader};
+use claude_switch_core::transcript::{BackgroundWork, ChatPhase as Phase, Reader, open_background_work};
 use claude_switch_core::{Roots, Session};
 use mdshared_app::job::Job;
 use mdshared_ui::host::Cx;
@@ -25,6 +25,8 @@ use crate::state::{AppState, Msg};
 pub const ENV: (&str, &str) = ("DISABLE_AUTO_COMPACT", "1");
 const POLL: Duration = Duration::from_secs(5);
 const TAIL: usize = 512 * 1024;
+const BACKGROUND_SCAN: Duration = Duration::from_secs(3);
+const BACKGROUND_WAIT: Duration = Duration::from_secs(120);
 /// The context window when nothing says otherwise, and the long-context one.
 const WINDOW: u64 = 200_000;
 const LONG_WINDOW: u64 = 1_000_000;
@@ -37,7 +39,8 @@ pub const CLAUDE_PERCENT: u8 = 95;
 pub struct TabAuto {
     /// Started with Claude Code's own compaction off; only these tabs are watched.
     pub managed: bool,
-    stamp: u64,
+    stamp: Option<Stamp>,
+    background: Option<Waiting>,
     /// Asked or handed over for this session; never again for it.
     pub done: Option<String>,
     /// An automatic handover failed here: ask with the dialog from now on.
@@ -46,7 +49,7 @@ pub struct TabAuto {
 
 #[derive(Default)]
 pub struct Watcher {
-    job: Option<Job<Vec<Sample>>>,
+    job: Option<Job<Vec<(PathBuf, Sample, Limits)>>>,
     next: Option<Instant>,
     making: Option<Making>,
 }
@@ -56,17 +59,94 @@ struct Making {
     session: Session,
     from: String,
     account: String,
-    job: Job<Result<(String, u64), String>>,
+    stamp: Stamp,
+    job: Job<Result<Option<(String, u64)>, String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp(std::time::SystemTime, u64);
+
+pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some(Stamp(meta.modified().ok()?, meta.len()))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Background {
+    Unchecked,
+    Clear,
+    Open(BackgroundWork),
+    Unreadable,
+}
+
+impl Background {
+    fn why(self) -> Option<&'static str> {
+        match self {
+            Self::Open(BackgroundWork::Agent) => Some("a background subagent is still running"),
+            Self::Open(BackgroundWork::Shell) => Some("a background shell is still running"),
+            Self::Open(BackgroundWork::Mcp) => Some("an MCP background task is still running"),
+            Self::Unreadable => Some("Switch could not verify that background work has ended"),
+            _ => None,
+        }
+    }
+}
+
+struct Waiting {
+    session: String,
+    why: &'static str,
+    until: Instant,
+    paused: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackgroundGate {
+    Clear,
+    Wait,
+    Paused(&'static str),
+}
+
+impl TabAuto {
+    pub fn background_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
+        self.background
+            .as_ref()
+            .filter(|w| Some(w.session.as_str()) == session)
+            .map(|w| (if w.paused { "Automatic handover paused" } else { "Automatic handover waiting" }, w.why))
+    }
+
+    /// Never age a task into "finished". At the deadline tell the user once, then keep watching
+    /// for a change without repeatedly checking an unchanged transcript or consuming the handover.
+    fn wait_for_background(&mut self, session: &str, background: Background, now: Instant) -> BackgroundGate {
+        if matches!(background, Background::Unchecked) {
+            self.stamp = None;
+            return BackgroundGate::Wait;
+        }
+        let Some(why) = background.why() else {
+            self.background = None;
+            return BackgroundGate::Clear;
+        };
+        if self.background_status(Some(session)).is_none() {
+            self.background =
+                Some(Waiting { session: session.to_owned(), why, until: now + BACKGROUND_WAIT, paused: false });
+        }
+        let waiting = self.background.as_mut().unwrap();
+        waiting.why = why;
+        if now >= waiting.until && !std::mem::replace(&mut waiting.paused, true) {
+            BackgroundGate::Paused(why)
+        } else {
+            BackgroundGate::Wait
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Sample {
     tab: u64,
     session: String,
-    stamp: u64,
+    stamp: Stamp,
     context: u64,
     model: Option<String>,
     ended: bool,
+    background: Background,
 }
 
 /// Whether the model runs with a 1M window without a `[1m]` suffix (Claude Code's model docs:
@@ -237,7 +317,7 @@ fn due(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> Option
 }
 
 fn read(file: &std::path::Path) -> Option<(u64, Option<String>, bool)> {
-    let chat = Reader::open(file, TAIL).ok()?.chat();
+    let chat = Reader::chat_tail(file, TAIL).ok()?;
     let ended = chat.pending.is_none() && chat.latest.is_some_and(|(_, phase)| phase == Phase::EndTurn);
     Some((chat.context?, chat.model, ended))
 }
@@ -245,7 +325,11 @@ fn read(file: &std::path::Path) -> Option<(u64, Option<String>, bool)> {
 /// A tab whose current session is watched: started with compaction off, running, verified, and
 /// not yet asked or handed over for this session.
 fn watching(tab: &crate::tabs::Tab) -> bool {
-    tab.auto.managed && tab.term.running() && tab.resume_id.is_some() && tab.auto.done != tab.resume_id
+    tab.auto.managed
+        && tab.term.running()
+        && tab.resume_id.is_some()
+        && tab.auto.done != tab.resume_id
+        && tab.in_place.is_none()
 }
 
 impl AppState {
@@ -260,7 +344,9 @@ impl AppState {
 
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
-        self.take_auto_samples();
+        if self.take_auto_samples(now) {
+            cx.request_redraw_all();
+        }
         self.take_auto_handover();
         // Tabs started with compaction off stay watched even after the setting goes Off.
         let watched = self.tabs.list.iter().any(watching);
@@ -268,6 +354,9 @@ impl AppState {
             return;
         }
         if self.compact.auto.job.is_none() && self.compact.auto.next.is_none_or(|at| at <= now) {
+            let prefs = self.config.compact.clone();
+            let can_auto = prefs.auto == AutoHandover::Automatic
+                && compact::provider(&prefs.model).is_some_and(|provider| prefs.consents.contains(provider));
             let watch: Vec<_> = self
                 .tabs
                 .list
@@ -275,7 +364,16 @@ impl AppState {
                 .filter(|t| watching(t))
                 .filter_map(|t| {
                     let file = t.pane.as_ref()?.verified_transcript()?.to_owned();
-                    Some((t.id, t.resume_id.clone()?, file, t.auto.stamp))
+                    let session = t.resume_id.clone()?;
+                    let elapsed =
+                        t.auto.background.as_ref().is_some_and(|w| w.session == session && !w.paused && w.until <= now);
+                    let old = if elapsed { None } else { t.auto.stamp };
+                    let cli_dir = t
+                        .account
+                        .as_deref()
+                        .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+                        .map(|a| a.cli_dir.clone());
+                    Some((t.id, session, file, old, cli_dir, can_auto && !t.auto.ask))
                 })
                 .collect();
             self.compact.auto.next = Some(now + POLL);
@@ -283,13 +381,35 @@ impl AppState {
                 watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
-                    .filter_map(|(tab, session, file, old): (u64, String, PathBuf, u64)| {
-                        let stamp = claude_switch_core::modified_ms(&file);
-                        if stamp == 0 || stamp == old {
+                    .filter_map(|(tab, session, file, old, cli_dir, check)| {
+                        let sampled = stamp(&file)?;
+                        if Some(sampled) == old {
                             return None;
                         }
                         let (context, model, ended) = read(&file)?;
-                        Some(Sample { tab, session, stamp, context, model, ended })
+                        let mut sample = Sample {
+                            tab,
+                            session,
+                            stamp: sampled,
+                            context,
+                            model,
+                            ended,
+                            background: Background::Unchecked,
+                        };
+                        let limits = cli_dir
+                            .as_deref()
+                            .map(|dir| account_limits(dir, sample.model.as_deref()))
+                            .unwrap_or_default();
+                        if check && due(&sample, &prefs, &limits).is_some() {
+                            let until = Instant::now() + BACKGROUND_SCAN;
+                            sample.background =
+                                match open_background_work(&file, || cancel.cancelled() || Instant::now() >= until) {
+                                    Ok(Some(work)) => Background::Open(work),
+                                    Ok(None) => Background::Clear,
+                                    Err(_) => Background::Unreadable,
+                                };
+                        }
+                        (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
                     .collect()
             })
@@ -300,59 +420,95 @@ impl AppState {
         }
     }
 
-    fn take_auto_samples(&mut self) {
+    fn take_auto_samples(&mut self, now: Instant) -> bool {
         if !self.compact.auto.job.as_ref().is_some_and(|job| !job.running()) {
-            return;
+            return false;
         }
+        let mut changed = false;
         let samples = self.compact.auto.job.take().and_then(|job| job.take()).unwrap_or_default();
-        for sample in samples {
+        for (file, sample, limits) in samples {
+            let automatic = self.auto_can_run(sample.tab);
             let Some(tab) = self.tabs.get_mut(sample.tab) else { continue };
-            if tab.resume_id.as_deref() != Some(sample.session.as_str()) {
+            if !watching(tab)
+                || tab.resume_id.as_deref() != Some(sample.session.as_str())
+                || tab.pane.as_ref().and_then(|p| p.verified_transcript()) != Some(file.as_path())
+                || stamp(&file) != Some(sample.stamp)
+            {
                 continue;
             }
-            tab.auto.stamp = sample.stamp;
-            let limits = tab
-                .account
-                .as_deref()
-                .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-                .map(|a| account_limits(&a.cli_dir, sample.model.as_deref()))
-                .unwrap_or_default();
+            let status = tab.auto.background_status(Some(&sample.session));
+            tab.auto.stamp = Some(sample.stamp);
             if let Some(percent) = due(&sample, &self.config.compact, &limits) {
-                self.auto_handover_due(sample.tab, &sample.session, percent);
+                let decide = if automatic {
+                    tab.auto.wait_for_background(&sample.session, sample.background, now)
+                } else {
+                    tab.auto.background = None;
+                    BackgroundGate::Clear
+                };
+                changed |= status != tab.auto.background_status(Some(&sample.session));
+                match decide {
+                    BackgroundGate::Clear => {
+                        self.auto_handover_due(sample.tab, &sample.session, percent);
+                        changed = true;
+                    }
+                    BackgroundGate::Paused(why) => self.toast(
+                        format!("Automatic handover paused: {why}. Use Compact and open… to continue manually."),
+                        now,
+                    ),
+                    BackgroundGate::Wait => {}
+                }
+            } else {
+                changed |= tab.auto.background.take().is_some();
             }
         }
+        changed
+    }
+
+    fn wants_auto(&self, tab: u64) -> bool {
+        self.config.compact.auto == AutoHandover::Automatic && self.tabs.get(tab).is_some_and(|t| !t.auto.ask)
+    }
+
+    fn auto_can_run(&self, tab: u64) -> bool {
+        self.wants_auto(tab)
+            && compact::provider(&self.config.compact.model)
+                .is_some_and(|provider| self.config.compact.consents.contains(provider))
     }
 
     fn auto_handover_due(&mut self, tab: u64, session: &str, percent: u8) {
-        let automatic =
-            self.config.compact.auto == AutoHandover::Automatic && self.tabs.get(tab).is_some_and(|t| !t.auto.ask);
-        if self.compact.auto.making.is_some() || !automatic && (self.dialog.is_some() || !self.nothing_over()) {
+        let wanted = self.wants_auto(tab);
+        let automatic = self.auto_can_run(tab);
+        let manual = self.compact.jobs.of(session).is_some()
+            || matches!(&self.dialog, Some(crate::dialogs::Dialog::Compact(d)) if d.session_id() == session);
+        if self.compact.auto.making.is_some() || manual || !automatic && (self.dialog.is_some() || !self.nothing_over())
+        {
             // Read it again at the next poll, even if the transcript does not change meanwhile.
             if let Some(t) = self.tabs.get_mut(tab) {
-                t.auto.stamp = 0;
+                t.auto.stamp = None;
             }
             return;
         }
-        let Some(t) = self.tabs.get(tab) else { return };
-        let Some(account) = t.account.clone() else { return };
-        let Some(source) = self.by_id.get(session).and_then(|&i| self.sessions.get(i)).cloned() else { return };
-        let ready = compact::provider(&self.config.compact.model)
-            .is_some_and(|provider| self.config.compact.consents.contains(provider));
-        if let Some(t) = self.tabs.get_mut(tab) {
-            t.auto.done = Some(session.to_owned());
-        }
-        if automatic && ready {
-            self.start_auto_handover(tab, source, account, percent);
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        let Some((account, source)) =
+            t.account.clone().zip(self.by_id.get(session).and_then(|&i| self.sessions.get(i)).cloned())
+        else {
+            t.auto.stamp = None;
+            return;
+        };
+        t.auto.done = Some(session.to_owned());
+        t.auto.background = None;
+        if automatic {
+            let Some(sampled) = t.auto.stamp else { return self.auto_retry(tab, session) };
+            self.start_auto_handover(tab, source, account, percent, sampled);
         } else {
             self.ask_tab_compact(tab, Some(&account));
-            let why = if automatic { " Approve a summary model once to let it run by itself." } else { "" };
+            let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
             self.compact_notice(format!(
                 "The context is at {percent}% of its window. Make a handover to continue in a new chat.{why}"
             ));
         }
     }
 
-    fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8) {
+    fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8, sampled: Stamp) {
         let Source::Real(roots) = &self.source else { return };
         let roots: Roots = roots.clone();
         let program = match crate::compact_runner::opencode() {
@@ -365,15 +521,22 @@ impl AppState {
         let name = from.clone();
         let prefs = self.config.compact.clone();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
+            let file = data_session.file.clone();
+            if stamp(&file) != Some(sampled) {
+                return Ok(None);
+            }
             let data = compact::Handover::read_cancel(data_session, name, || cancel.cancelled())
                 .map_err(|e| format!("Could not read the transcript: {e}"))?;
+            if data.basis() != sampled.1 || stamp(&file) != Some(sampled) {
+                return Ok(None);
+            }
             let focus = data.chosen_focus(&prefs).1;
             crate::compact_runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled())
-                .map(|text| (text, data.basis()))
+                .map(|text| Some((text, data.basis())))
         });
         match job {
             Ok(job) => {
-                self.compact.auto.making = Some(Making { tab, session, from, account, job });
+                self.compact.auto.making = Some(Making { tab, session, from, account, stamp: sampled, job });
                 self.toast(format!("Context at {percent}%: making a handover for a new chat…"), Instant::now());
             }
             Err(_) => self.auto_failed(tab, &session.id, "Could not start the handover worker."),
@@ -395,9 +558,17 @@ impl AppState {
         if let Some(t) = self.tabs.get_mut(tab)
             && t.auto.done.as_deref() == Some(session)
         {
-            t.auto.done = None;
-            t.auto.stamp = 0;
             t.auto.ask = true;
+        }
+        self.auto_retry(tab, session);
+    }
+
+    pub(crate) fn auto_retry(&mut self, tab: u64, session: &str) {
+        if let Some(t) = self.tabs.get_mut(tab)
+            && t.auto.done.as_deref() == Some(session)
+        {
+            t.auto.done = None;
+            t.auto.stamp = None;
         }
     }
 
@@ -405,11 +576,22 @@ impl AppState {
         if !self.compact.auto.making.as_ref().is_some_and(|m| !m.job.running()) {
             return;
         }
-        let Some(Making { tab, session, from, account, job }) = self.compact.auto.making.take() else { return };
-        let result = job
-            .take()
-            .unwrap_or_else(|| Err("The handover worker stopped.".into()))
-            .and_then(|(text, basis)| self.open_auto_handover(&session, &from, &account, &text, basis));
+        let Some(Making { tab, session, from, account, stamp: sampled, job }) = self.compact.auto.making.take() else {
+            return;
+        };
+        let result = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
+        let result = match result {
+            Ok(Some((text, basis)))
+                if stamp(&session.file) == Some(sampled)
+                    && self.tabs.get(tab).is_some_and(|t| {
+                        t.term.running() && t.resume_id.as_deref() == Some(&session.id) && t.in_place.is_none()
+                    }) =>
+            {
+                self.open_auto_handover(&session, &from, &account, &text, basis, sampled)
+            }
+            Ok(_) => return self.auto_retry(tab, &session.id),
+            Err(why) => Err(why),
+        };
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -426,6 +608,7 @@ impl AppState {
         account: &str,
         text: &str,
         basis: u64,
+        sampled: Stamp,
     ) -> Result<bool, String> {
         let Source::Real(roots) = &self.source else { return Err("Demo".into()) };
         let roots = roots.clone();
@@ -436,6 +619,7 @@ impl AppState {
         // In place by default: the same tab and process continue (`handover_in_place`).
         if let Some(tab) = self.in_place_target(&session.id, Some(account)) {
             self.continue_in_place(tab, session, (from.to_owned(), name), text, (saved, basis))?;
+            self.tabs.get_mut(tab).unwrap().in_place.as_mut().unwrap().auto_stamp = Some(sampled);
             return Ok(true);
         }
         let agent = self.config.compact.default_agent.clone().filter(|default| {
@@ -506,7 +690,15 @@ mod tests {
     }
 
     fn sample(context: u64, ended: bool) -> Sample {
-        Sample { tab: 1, session: "s".into(), stamp: 1, context, model: Some("claude-opus".into()), ended }
+        Sample {
+            tab: 1,
+            session: "s".into(),
+            stamp: Stamp(std::time::UNIX_EPOCH, 1),
+            context,
+            model: Some("claude-opus".into()),
+            ended,
+            background: Background::Unchecked,
+        }
     }
 
     #[test]
@@ -555,6 +747,54 @@ mod tests {
             Some(95),
             "a tab started with compaction off still asks"
         );
+    }
+
+    #[test]
+    fn background_wait_pauses_once_at_the_deadline_without_consuming_the_handover() {
+        let mut auto = TabAuto::default();
+        let now = Instant::now();
+        let mcp = Background::Open(BackgroundWork::Mcp);
+        let shell = Background::Open(BackgroundWork::Shell);
+        assert_eq!(auto.wait_for_background("old", mcp, now), BackgroundGate::Wait);
+        assert_eq!(auto.background_status(Some("old")), Some(("Automatic handover waiting", mcp.why().unwrap())));
+        assert_eq!(auto.background_status(Some("next")), None);
+        assert_eq!(auto.done, None);
+
+        let almost = now + BACKGROUND_WAIT - Duration::from_secs(1);
+        assert_eq!(auto.wait_for_background("old", shell, almost), BackgroundGate::Wait);
+        let until = now + BACKGROUND_WAIT;
+        assert_eq!(auto.wait_for_background("old", shell, until), BackgroundGate::Paused(shell.why().unwrap()));
+        assert_eq!(auto.background_status(Some("old")), Some(("Automatic handover paused", shell.why().unwrap())));
+        assert_eq!(auto.wait_for_background("old", shell, until + POLL), BackgroundGate::Wait, "no repeat notice");
+        assert_eq!(
+            auto.wait_for_background("old", Background::Clear, until + POLL * 2),
+            BackgroundGate::Clear,
+            "a late notification still allows automatic handover"
+        );
+        assert_eq!(auto.background_status(Some("old")), None);
+        assert_eq!(auto.done, None);
+    }
+
+    #[test]
+    fn a_manual_handover_blocks_an_automatic_one_without_consuming_its_trigger() {
+        use crate::{dialogs::Dialog, tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
+        auto.stamp = Some(Stamp(std::time::UNIX_EPOCH, 1));
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.model = "fake/model".into();
+        st.config.compact.consents.insert("fake".into());
+        st.ask_tab_compact(tab, Some("main"));
+        assert!(matches!(st.dialog, Some(Dialog::Compact(_))));
+        st.auto_handover_due(tab, &session, 96);
+        assert!(st.tabs.get(tab).unwrap().auto.stamp.is_none(), "recheck unchanged transcripts too");
+        assert!(st.tabs.get(tab).unwrap().auto.done.is_none());
+        assert!(st.compact.auto.making.is_none(), "never started a worker");
     }
 
     #[test]
