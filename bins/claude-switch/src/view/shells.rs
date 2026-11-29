@@ -1,5 +1,5 @@
 //! The only terminal input for Shells is one Down key at a verified management footer.
-use claude_switch_core::transcript::{ChatPhase, ItemId, ShellStatus};
+use claude_switch_core::transcript::{ChatInfo, ChatPhase, ItemId, ShellStatus};
 use mdshared_term::{Screen, input};
 
 use super::chat::submission::screen::clean_prompt;
@@ -28,6 +28,16 @@ fn manager_key(screen: &Screen) -> Option<Vec<u8>> {
         .any(|i| footer(&screen.row_text(i)))
         .then(|| input::encode_key(input::Key::Down, input::Mods::default(), &modes))
         .filter(|key| !key.is_empty())
+}
+
+/// A turn holds the terminal, as far as the transcript and the title say: a pending call, a
+/// running turn, or a busy title. A call the idle input showed to be over (cut off, its result
+/// never written) is not pending while the screen still shows the CLI's input box with no working
+/// line (`Chat::pending_call`): the one Down key then meets that input, as `manager_key` checks.
+pub(in crate::view) fn turn_holds(chat: &super::chat::Chat, info: &ChatInfo, screen: &Screen, title: &str) -> bool {
+    chat.pending_call(info, screen).is_some()
+        || info.latest.is_some_and(|(_, phase)| phase == ChatPhase::Active)
+        || matches!(title, "Claude Code — Working" | "Claude Code — Running")
 }
 
 impl AppState {
@@ -66,9 +76,7 @@ impl AppState {
             return;
         }
         let ready = pane.chat.shell_manager_focus();
-        let blocked = pane.model.chat.pending.is_some()
-            || pane.model.chat.latest.is_some_and(|(_, phase)| phase == ChatPhase::Active)
-            || matches!(tab.program_title.as_str(), "Claude Code — Working" | "Claude Code — Running");
+        let blocked = turn_holds(&pane.chat, &pane.model.chat, &tab.term.screen, &tab.program_title);
         let sent = if ready
             && !blocked
             && pane.verified_transcript().is_some()

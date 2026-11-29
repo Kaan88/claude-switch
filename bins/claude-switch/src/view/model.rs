@@ -475,6 +475,13 @@ impl Model {
         self.session.as_deref()
     }
 
+    /// Tests: the reader named its session, so the window's tick takes the transcript's word
+    /// (`Chat::observe`) as for a live tab.
+    #[cfg(test)]
+    pub(in crate::view) fn name_session(&mut self, id: &str) {
+        self.session = Some(id.to_owned());
+    }
+
     /// Where a branch at the message `item` cuts the transcript ([`branch_cut`]); `None` in a
     /// subagent's transcript, whose items are not the session's.
     pub fn branch_cut(&self, item: ItemId) -> Option<claude_switch_core::branch::Cut> {

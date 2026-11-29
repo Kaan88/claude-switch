@@ -230,10 +230,15 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
     })
 }
 
-/// The cursor is in the CLI's input (empty or not) and no working line shows: no permission
-/// prompt, menu or alternate screen has its place, and no turn is seen running.
+/// The CLI's input box is on the screen with the cursor in it (empty or not) and no working line
+/// shows: no permission prompt, menu or alternate screen has its place, and no turn is seen
+/// running. The box itself has to show (its rule, the mark under it, the rule that closes it):
+/// the cursor readers alone also take an earlier prompt echoed in the conversation for the
+/// input, as above a permission prompt too tall for the terminal to show its footer.
 pub(in crate::view::chat) fn at_input(screen: &Screen) -> bool {
-    !working(screen) && (prompt(screen).is_some() || shows_some_input(screen))
+    !working(screen)
+        && crate::view::chat::question::screens::input_box(screen).is_some()
+        && (prompt(screen).is_some() || shows_some_input(screen))
 }
 
 /// The row Claude Code draws under a call that was cut off, a few rows above the input:

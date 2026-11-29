@@ -413,9 +413,16 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
     let pending = chat.pending_call(&pane.model.chat, &tab.term.screen).is_some();
     match intent {
         Intent::Slash if pending && call_running => Some(BUSY_CMD),
+        // The idle input (the gate reads Ready from the screen) while the pending call has not
+        // been seen over yet: first seen under 750 ms ago, or since the last look at the screen
+        // (`Chat::settle`). It may still draw its prompt, and the checks before Enter would stop
+        // a message between its paste and its Enter, its text left on the CLI's input. The
+        // command or draft waits for that moment instead (`CommandWait`, a held draft).
+        Intent::Slash if pending && gate == Gate::Ready => Some(NO_QUIET_PROMPT),
         Intent::Interrupted if pending => Some(Reason::Tool.label()),
         Intent::Interrupted if !idle_slash_prompt(&tab.term.screen, chat.quiet(now)) => Some(CHECK),
         Intent::Draft if gate != Gate::Ready => Some(CHECK),
+        Intent::Draft if pending => Some(CHECK),
         // A call the turn runs, which the screen shows running (its working line) and has for a
         // moment, waits for no answer: a message goes into Claude Code's queue as at any other
         // time of the turn. One just written may still ask for permission, and Override is for
