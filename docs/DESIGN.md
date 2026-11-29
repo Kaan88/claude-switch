@@ -1634,8 +1634,9 @@ rows under the input, or the CLI's own spinner line right above it: never those 
 no recognized menu, question, permission prompt or alternate screen; bracketed-paste mode; and at least
 750 ms without terminal output or input. A message Chat just submitted must have shown first (newer
 output, or five seconds). The transcript only hints: it shows no completion for a resumed session,
-its last record after an Esc reads as a running turn, and a command or a key in the terminal leaves
-it stale. It still says a turn runs (a newer prompt with no end, a pending tool) while the screen
+its last record after an Esc reads as a running turn, a call cut off by the program's end stays
+pending in it until the next prompt (below, "A call that was cut off"), and a command or a key in
+the terminal leaves it stale. It still says a turn runs (a newer prompt with no end, a pending tool) while the screen
 does not show an input at rest, and a newly observed `end_turn` still makes a quiet demo or test
 screen ready. The OSC title is no protocol: explicit busy labels only veto a send. A successful
 write only means input was handed to the terminal, and there is still a race between observing the
@@ -1732,6 +1733,38 @@ and never reaches the CLI that way). An automatically opened drawer closes on ob
 progress; a manually opened one stays open, except the one **Answer in terminal** opened (below).
 Chat sends dialog keys only after a click (see Questions and Permission prompts), except for the
 exact one-time Read that Switch authorizes for the first turn of its own in-place handover.
+
+**A call that was cut off.** A call with no result in the transcript reads as pending, and a
+pending call may be a permission question. It is not one while Claude Code sits at its idle
+input: a call that runs shows the working line, and one that asks has no input box. Yet the
+transcript can show such a call for a long time. Claude Code 2.1.332 writes results for the open
+calls when a turn is interrupted with Esc (an error result for each, then its
+"[Request interrupted by user for tool use]" text: read from its code and from transcripts of an
+Esc at a permission prompt and at an MCP call; an Esc at a running command has not been recorded
+with its transcript). When the program ends while a call runs
+(the window closed, a crash, a reboot) nothing is written; on `--resume` it gives the call the
+result "[Tool call interrupted: the session ended before this call's result was recorded …]" and
+a "No response requested." answer in memory, draws "⎿  Interrupted · What should Claude do
+instead?" under the call (as after an Esc), and writes both to the transcript only with the next
+prompt. Until then every restored tab whose turn was cut off mid-call has a transcript that ends
+with the call (screen report of 2026-11-29). The idle input was ready all the same, but Chat's
+own first key unsettles the screen for a moment, and in that moment the gate fell back on the
+transcript: "Claude Code may be waiting for your answer in the terminal". A command was refused
+with those words, and a message of several lines or with a picture stopped between its paste and
+its Enter, leaving its text on the input.
+So Chat notes the call the screen showed to be over (`Chat::call_over`): the pending call, known
+for at least 750 ms, while the input read idle (quiet, visibly empty, no working line, no menu or
+prompt). That call then counts as not pending (`Chat::pending_call`) for the gate, for the
+checks before a send, a command, the override and a take-back, and for the staged steps between
+a paste and its Enter, but only while the screen still shows the CLI's input (empty or with
+text) and no working line. A permission prompt, a question, a menu, the "Recently blocked" list,
+the alternate screen or anything else in the input's place makes the transcript's word count
+again, so Chat stops as before; a working line, another pending call or another transcript drops
+the note. A call first seen less than 750 ms ago is not noted (it may still draw its prompt).
+The conversation still shows the call as running until Claude Code writes its result.
+`screen::interrupted` (the "Interrupted ·" row above the input, used to release a draft held
+across a Stop) never matched Claude Code's row, which has a no-break space before the word; it
+does now. A screen report says whether the pending call counted as over.
 
 **The terminal card** (`view/chat/terminal_card.rs`). While Claude Code may be waiting, the bell
 rang, an unreadable question or permission prompt is shown with the drawer closed, or a send is

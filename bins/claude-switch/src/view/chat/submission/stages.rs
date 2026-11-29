@@ -249,7 +249,7 @@ pub(super) fn recovery_ready(tab: &Tab, now: Instant, recovery: Recovery) -> boo
         && clean_prompt(&tab.term.screen)
         && !screen::working(&tab.term.screen)
         && !busy_title(&tab.program_title)
-        && tab.pane.as_ref().unwrap().model.chat.pending.is_none()
+        && chat.pending_call(&tab.pane.as_ref().unwrap().model.chat, &tab.term.screen).is_none()
         && !chat.identity_unverified
         && !chat.bell
         && !chat.slash
@@ -277,7 +277,7 @@ fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool)
         && (pane.chat.demo || modes.bracketed_paste)
         // A call the running turn records meanwhile is the turn's: it does not stop a message
         // going into it (a permission prompt, a menu or the alternate screen still do).
-        && (into_turn || pane.model.chat.pending.is_none())
+        && (into_turn || pane.chat.pending_call(&pane.model.chat, &tab.term.screen).is_none())
         && !screen::menu(&tab.term.screen)
         && (into_turn || !(busy_title(&tab.program_title) || screen::working(&tab.term.screen)))
 }

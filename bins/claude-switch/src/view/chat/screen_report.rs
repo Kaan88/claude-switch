@@ -75,6 +75,8 @@ fn note(tab: &Tab, now: Instant, why: &str) -> String {
     let quiet_for = chat.last_output.map(|at| now.saturating_duration_since(at));
     let _ = writeln!(s, "quiet {} (for {quiet_for:?})", chat.quiet(now));
     let _ = writeln!(s, "transcript: latest {:?}, prompt {:?}, pending {:?}", info.latest, info.prompt, info.pending);
+    let _ = writeln!(s, "pending call over {} (shown over {:?})", chat.call_is_over(info, screen), chat.call_over);
+    let _ = writeln!(s, "settled {}, fresh {}", chat.settled(now), chat.fresh);
     let _ = writeln!(s, "queued {}, title {:?}", chat.queue.is_some(), tab.program_title);
     s
 }
