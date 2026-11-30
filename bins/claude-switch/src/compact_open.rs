@@ -226,17 +226,16 @@ impl AppState {
         // Persist under the exact UUID, never infer it from file creation time.
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&request.parent).map(str::to_owned);
-        let pinned = self.marks.pinned(&request.parent);
         if !self.marks.set_handover_from(&request.id, &request.from)
             || !self.marks.set_parent(&request.id, &request.parent)
             || !self.marks.set_handover_launch_name(&request.id, &request.name, claude_switch_core::usage::now_ms())
             || !self.marks.set_handed_over_to(&request.parent, &request.id)
-            || (pinned && !self.move_pin(&request.parent, &request.id, &request.pin_file))
+            || !self.marks.await_handover_pin(&request.id, &request.pin_file)
         {
             self.marks = old;
             return Err("Could not record the new session's provenance.".into());
         }
-        // One save for the links and the pin: the file never has the pin on neither session.
+        // Reserve the links now. The pin stays on the original until a scan sees this transcript.
         if let Err(e) = self.marks.save(roots) {
             self.marks = old;
             return Err(e.to_string());
@@ -248,13 +247,18 @@ impl AppState {
             self.tabs.place_after(tab, source);
         }
         if let Ok(tab) = result {
-            // The goal Switch keeps for the old session goes on in the new tab.
-            self.carry_goal(&request.parent, &request.id, tab, Some(&request.handover));
-        }
-        if result.is_err() {
-            self.undo_handover_tab(&request, &old, earlier.as_deref(), pinned);
-        } else if pinned {
-            self.rebuild_view();
+            self.compact.launched.insert(
+                request.id.clone(),
+                LaunchFollow {
+                    tab,
+                    parent: request.parent,
+                    file: request.pin_file,
+                    goal: request.handover,
+                    delete: None,
+                },
+            );
+        } else {
+            self.undo_handover_tab(&request, &old, earlier.as_deref());
         }
         result.map(drop).map_err(|_| "Could not start Claude Code in a terminal tab.".into())
     }
@@ -262,31 +266,75 @@ impl AppState {
     /// The new tab did not start: only what `open_handover_tab` added is taken back, each mark by
     /// itself (the save may have brought in another window's changes, which stay). `before` is
     /// the marks before the links were set, `earlier` the session `parent` was handed over to
-    /// then, `pinned` whether its pin was moved.
-    pub(crate) fn undo_handover_tab(
-        &mut self,
-        request: &NewHandover,
-        before: &Marks,
-        earlier: Option<&str>,
-        pinned: bool,
-    ) {
-        // The new session never started: its entry (links, reserved name, the pin and the file
-        // noted with it) is as it was, which is none for a new id.
+    /// then.
+    pub(crate) fn undo_handover_tab(&mut self, request: &NewHandover, before: &Marks, earlier: Option<&str>) {
+        // Remove the reservation for the new id. No pin was moved.
         self.marks.restore_entry(&request.id, before);
         // An earlier handover of the same session keeps its mark.
         match earlier {
             Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
             None => self.marks.clear_handed_over_to(&request.parent),
         }
-        // The pin goes back to the session it came from.
-        if pinned {
-            let file = self.by_id.get(&request.parent).map(|&i| self.sessions[i].file.clone()).unwrap_or_default();
-            self.marks.pin(&request.parent, &file, true);
-        }
-        // Until this is saved the file has the pin on a session that does not exist: a save that
-        // fails is tried again, and the exit saves it.
+        // A failed save of the rollback is tried again, including at exit.
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
         self.save_marks();
+    }
+}
+
+/// Operations belonging to this launch, never replayed as a new prompt after a restart.
+pub(crate) struct LaunchFollow {
+    tab: u64,
+    parent: String,
+    file: PathBuf,
+    goal: claude_switch_core::goal::Handover,
+    pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
+}
+
+impl AppState {
+    pub(crate) fn finish_launched_handovers(&mut self) {
+        let Source::Real(roots) = &self.source else { return };
+        if self.marks_read_only {
+            return;
+        }
+        for s in &self.sessions {
+            if self.marks.awaits_handover_pin(&s.id, &s.file)
+                && let Err(e) = self.marks.finish_handover_pin(roots, &s.id, &s.file)
+            {
+                self.error("Could not save the handover pin", e.to_string());
+                return; // A later scan retries with fresh marks.
+            }
+        }
+        self.compact.launched.retain(|_, job| self.tabs.get(job.tab).is_some_and(|tab| tab.term.running()));
+        let ready: Vec<_> = self
+            .compact
+            .launched
+            .iter()
+            .filter_map(|(id, job)| {
+                self.by_id.get(id).filter(|&&i| self.sessions[i].file == job.file).map(|_| id.clone())
+            })
+            .collect();
+        for id in ready {
+            let Some(job) = self.compact.launched.remove(&id) else { continue };
+            if self.marks.handed_over_to(&job.parent) != Some(&id) {
+                continue;
+            }
+            // Do not attach a goal to a tab that has since switched sessions.
+            if self.tabs.get(job.tab).is_some_and(|tab| tab.session.as_ref() == Some(&id)) {
+                self.carry_goal(&job.parent, &id, job.tab, Some(&job.goal));
+            }
+            if let Some((name, stamp)) = job.delete {
+                let unchanged = self
+                    .by_id
+                    .get(&job.parent)
+                    .is_some_and(|&i| crate::auto_handover::stamp(&self.sessions[i].file) == Some(stamp));
+                let result = if unchanged {
+                    self.delete_session(&job.parent)
+                } else {
+                    crate::delete::Deleted::Kept("the original changed while the new session was starting.".into())
+                };
+                self.report_delete(std::time::Instant::now(), &name, result, Some("The handover session started."));
+            }
+        }
     }
 }
 

@@ -421,6 +421,7 @@ impl App for AppState {
 
 /// What stopped the exit's saves: the close does not go on.
 pub(crate) enum ExitStop {
+    Handover(String),
     Window(claude_switch_core::Refusal),
     Tabs(claude_switch_core::Refusal),
 }
@@ -464,6 +465,19 @@ impl AppState {
     /// first window's place when its channel can be claimed) the saved tabs. Each is tried once
     /// per close: after a failure the next close skips it, as its message says.
     pub(crate) fn exit_saves(&mut self) -> Result<(), ExitStop> {
+        self.keep_finished_auto_on_exit();
+        if let crate::source::Source::Real(roots) = &self.source {
+            while let Some((id, text)) = self.compact.unsaved.last() {
+                claude_switch_core::compact::save_unopened(roots, id, text)
+                    .map_err(|e| ExitStop::Handover(e.to_string()))?;
+                self.compact.unsaved.pop();
+            }
+            for job in self.tabs.list.iter_mut().filter_map(|t| t.in_place.as_mut()) {
+                if job.pending_auto.as_ref().is_some_and(|p| p.current()) {
+                    job.save_auto(roots).map_err(ExitStop::Handover)?;
+                }
+            }
+        }
         if self.restore.second_window && !self.source.is_demo() {
             self.claim_first_window();
         }
@@ -503,6 +517,7 @@ impl AppState {
         if let Err(stop) = self.exit_saves() {
             self.quit = false;
             match stop {
+                ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
                 ExitStop::Window(error) => {
                     self.error(
                         "Could not save window settings",

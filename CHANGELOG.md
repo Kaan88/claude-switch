@@ -55,6 +55,21 @@
   next time instead of repeating the launch.
 - A finished handover is marked for recovery before it is published. An automatic handover
   about to clear a tab gets the same protection, and saving later revisions leaves it alone.
+- A new Claude tab must appear in Sessions before a handover moves the pin or deletes the
+  original. A terminal that starts but never writes a Claude transcript leaves the original alone.
+- An in-place handover follows only after Switch enters its own `/clear`, and it stops if the
+  tab changes session again. It leaves a draft of spaces alone and waits for the main composer
+  before pasting. A cancelled paste cannot send itself later.
+- Closing a handover tab keeps a current automatic summary and rolls back its unfinished link
+  without removing a pin the user just set. Pending handover files survive revision cleanup.
+  If the folder is busy on tab close, Switch keeps the text and retries the save on window exit.
+- Switching Chat off after `/clear` was typed still lets the gate finish the command. A stopped
+  job takes back only the exact `/clear` line and leaves keyboard focus where you put it.
+- Rewriting a handover keeps the previous copy until the replacement is saved. The `[cut]`
+  note at the end of a long field no longer makes an otherwise empty summary usable.
+- Two sessions waiting on half-written transcript records no longer make each other wait over
+  and over. Time spent verifying the tab no longer uses up the wait for a record to finish.
+
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest
@@ -92,8 +107,7 @@
   - A handover now takes the keyboard from the drawer when it starts, and waits (naming the reason
     at its deadline) if you put it back before `/clear` is typed.
   - A `/clear` that was typed and is not entered within 20 seconds, for any reason, stops the
-    handover, takes the line back off the input and names the saved file; the session is untouched.
-  - Chat switched off after `/clear` was typed no longer holds its Enter.
+    handover and names the saved file. Switch takes back only its own exact line.
   - A handover that ends because its tab was closed is kept like a stopped one, no longer marked
     for a next start that does not come while the window runs.
 - **Crash safety**, from the reviews of 0.1.9:

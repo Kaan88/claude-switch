@@ -42,6 +42,9 @@ const PAGE: usize = 7;
 
 #[derive(Default)]
 pub struct Cache {
+    pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
+    /// Paid summaries that could not be written. Retry the file save on exit, never the send.
+    pub(crate) unsaved: Vec<(String, String)>,
     models: Option<Vec<String>>,
     pub(crate) retiring: Vec<Work>,
     /// Handovers being written, or written, behind the window (`handover_jobs`).
@@ -609,8 +612,18 @@ impl Compact {
         )?
         .with_agent(self.agent_name())?;
         self.saved = Some(saved);
+        let id = request.id.clone();
+        let original = self.delete_original.then(|| crate::auto_handover::stamp(&self.session.file)).flatten();
         st.open_handover_tab(request)?;
-        self.delete_original_now(st, now);
+        if self.delete_original {
+            if let Some(stamp) = original
+                && let Some(job) = st.compact.launched.get_mut(&id)
+            {
+                job.delete = Some((self.name.clone(), stamp));
+            } else {
+                st.warn("The original session was kept", "Its transcript could not be checked.".into());
+            }
+        }
         Ok(())
     }
 
@@ -870,13 +883,12 @@ impl Compact {
     /// Open or Keep loses nothing. A handover written again replaces the earlier unopened copy.
     fn keep_on_arrival(&mut self, st: &AppState) {
         let Source::Real(roots) = &st.source else { return };
-        if let Some(earlier) = self.arrived.take() {
-            let _ = compact::discard_unopened(roots, &earlier);
-        }
         match compact::save_unopened(roots, &self.session.id, &self.preview.text) {
             Ok(file) => {
                 self.saved = Some(file.clone());
-                self.arrived = Some(file);
+                if let Some(earlier) = self.arrived.replace(file) {
+                    let _ = compact::discard_unopened(roots, &earlier);
+                }
             }
             Err(e) => self.error(format!("Could not keep a copy of the handover: {e}. Open it before closing Switch.")),
         }

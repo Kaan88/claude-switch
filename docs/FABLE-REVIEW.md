@@ -54,6 +54,39 @@ Entries are added here as each branch lands.
   kill during automatic launch and takeover; hard power loss on NTFS; input latency with a slow
   disk or very large drafts. A snapshot over 128 MiB is refused, not truncated. Older builds
   don't understand the large-snapshot header.
+- **Handover review (`astra/handover`, Astra).** Read `view/chat/input.rs::chat_input_tick`
+  first: the submission gate advances *before* the in-place job. Then read `exact_clear`,
+  `follow_owned`, `in_place_step`, and `compact_open.rs::finish_launched_handovers`. The
+  focused regression is `a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input`:
+  it checks the bytes for Enter and Ctrl+U and uses the actual Chat layout switch. For a
+  shell that starts but writes no transcript, see `delete/tests.rs` (the original stays
+  pinned). The in-place `Real` fixture uses real tab identity and transcript code with simulated
+  writes. `ready_tests` uses recorded screens and scripted writes, not an end-to-end CLI run.
+  Still to verify: the owner's live 2.1.332 drawer/skill sequence and ConPTY redraw timing.
+  A screen that no longer proves which text Switch typed is intentionally left alone.
+  A launch that produces no transcript can leave a reserved link; no delete is replayed on restart.
+
+  Three short reproductions from the review (test names are Cargo filters):
+
+  | Filter | Before the fix | Required result |
+  |---|---|---|
+  | `a_split_or_padded_clear` | `/cl` followed by `ear` on the next row produced `[13]` (Enter). | No terminal write for any split or padded variant. |
+  | `a_regeneration_that_cannot_be_saved` | Holding `retention.lock` during regeneration left zero unopened copies. | The first copy remains on disk and is still offered. |
+  | `exit_keeps_a_finished_worker` | Exiting after the worker finished but before a tab took the result saved zero files. | One marked file containing the worker's text, no terminal write. |
+
+  `cargo test -p claude-switch -- review_ a_split_or_padded_clear a_regeneration_that_cannot_be_saved exit_keeps_a_finished_worker --test-threads=2`
+  runs those cases and the tab/identity regressions. `cargo test -p claude-switch-core -- review_retention`
+  checks that 20 newer saves cannot evict a file still in delivery.
+
+  For the live check, use a disposable session and a handover with a unique first line. Run the
+  skill from Chat's terminal drawer. Try returning focus to the drawer after `/clear` appears,
+  and, on a fresh run, switching Chat off at that point. Capture the input row, cursor, focus
+  and both transcript IDs. An unentered command must not change sessions; taking it back must
+  leave the drawer focused. After a successful clear, look for exactly one user turn containing
+  that first line in the new transcript and none in the old one. For a file-based handover,
+  look for the single prompt naming the saved file instead. A successful Enter write in a
+  fixture does not establish any of those facts about a live CLI.
+
 - **MCP servers synced across accounts** (`todo/mcp-sync`, bd2ebe8, Sonnet). Read first:
   `settings_sync.rs`, the `PREFS ... chain([MCP])` loop and the `value:` filter above it; DESIGN's
   "user-scope MCP servers". Open points: the list is one value (two changes between syncs: one is
@@ -132,7 +165,123 @@ Entries are added here as each branch lands.
   linked worktree or has a long path (one rejects folders inside a worktree, one checks a pane label
   that wraps). Not changed; worth checking whether the tests or the code are wrong.
 
-## What Astra reviewed and did (2026-11-30, `astra/lists`)
+## Pull requests merged at the owner's word without a review (2026-11-30)
+
+- **#6 toolkit pin 48eedb8 to 7613c96**: DirectWrite glyphs by default on Windows
+  (`MDSHARED_DIRECTWRITE=0` opts out), K9 textarea, popup `route_pointer`, background host
+  windows, R3 fixes. The toolkit diff itself was added to the audited list in
+  `tools/write-third-party-notices.ps1` without being read; read it, then the app's palette and
+  pointer changes in the PR.
+- **#4 lost focus ends every drag; the question card's answer field takes the mouse**: input
+  wiring (`fieldmouse.rs`, `app/pointer.rs`, `app/events.rs`, question card).
+- **#3 getrandom 0.3.4 to 0.4.3** (Dependabot, major bump).
+- **#5 toolkit guide** in `CLAUDE.md`/`AGENTS.md` (docs only).
+- How they were merged (Sonnet, main 234e088): #4's question-card edits re-applied in
+  `question/cards.rs` (main had moved the painters; `chat.question.hit` recorded there); #4's CI
+  failure was the TLS stand-in test fixed on main in 6cdfdc5, not the PR; #6's Cargo.lock
+  regenerated over main's (getrandom 0.4.3 kept) and the recorder's lock regenerated; one
+  `#[allow(deprecated)]` on #4's palette drag test for #6's deprecations. DirectWrite was never
+  looked at in the running app.
+
+## Reviewed by GPT-6.2 Astra (high), for Fable to check (2026-11-30)
+
+Astra reviewed each area above in place of Fable and fixed what it found, one branch per area
+(`astra/*`). Fable should read Astra's changes as well as the original work: an Astra review is
+not a Fable review, and every entry above stays on this list.
+
+One sub-entry per area, in the order the branches were merged for 0.1.10. Severity is the
+merge's reading of each fix's effect on the user (High: a wrong action, a lost message or lost
+work; Medium: a wrong state or a hang; Low: appearance or an edge), not Astra's own label.
+
+### Hand merges and the toolkit pin (`astra/merges`, ca11028)
+
+Compared the merge results with both parents in `64cef24..ecc2454` (0.1.9),
+`5fd743f..b366e7d` (follow-ups), and `6e9c5c2..234e088` (PRs #3–6). In the follow-ups
+the hand resolution in `view/ui/rows.rs` keeps message times alongside the new agent cards;
+the other remerge differences were in the changelog and TODO. In #4, both the preview
+press and the answer-field press survived; the field geometry moved with the painter to
+`view/chat/question/cards.rs`. The older test supplied that geometry itself. The new one
+presses and drags the field from a painted frame, then replaces the card.
+
+Fixed:
+
+- **Handover:** Reproduced losing a user's new pin and name when an early link was rolled
+  back. Rollback now compares just the installed fields. Successful delivery still moves
+  the old pin; linking immediately after `/clear` does not. The two clocks are now tested
+  together: block the window with `/clear` typed, unblock it without an echo, then echo
+  it. Enter must go once; a permanently focused drawer still times out.
+- **Submission:** A dialog that closed before a new paste could lend that paste an hour
+  of extra echo time. The wait now owns its pause. `follow_owned` still distinguishes
+  an exact goal marker from a managed rename's wrapped rows; a goal paste expires
+  behind a dialog but its Ctrl+U waits. The cut-off-call tests check the `Menu` reason on
+  a Recently blocked screen even with answer cards off, as well as which bytes were written.
+- **Background work:** Reproduced a goal pressing Enter when a shell appeared after paste,
+  a goal overlooking a shell without an output path or treating an agent's intermediate
+  report as final, and the streaming handover watcher believing printed foreground output
+  or closing a revived run on an older enveloped notification. The tests use recorded-screen
+  fixtures, transcript records and captured writes. The ten-minute shell exception remains.
+- **Input:** Focus loss now disarms a button, a split terminal selection and divider, and
+  the Sessions details reader. The palette uses the toolkit's full pointer route and its
+  edit menu, timer and cancellation. The app already masks base hover while a menu is up;
+  drawing a popup over a row is not permission to hover or click the row.
+- **Toolkit `48eedb8..7613c96`:** Reviewed the change inventory and the Windows paths used
+  here: DirectWrite and its fallback, press loss and popup routing, ConPTY close, and the
+  boundary between host defaults and opt-ins (background HWND, textarea, native children).
+  Inspected the updater/engine environment gates, fetch restrictions, atomic saves and
+  package/asset changes. The reviewed-git list in `tools/write-third-party-notices.ps1`
+  is a license/asset allowlist, not a runtime safety certificate. The viewer still
+  brings its own older toolkit revision. No toolkit source was changed.
+
+Severity: handover rollback losing the user's pin and name, and a goal pressing Enter when a
+shell appeared after the paste, are High; the hour of echo time, the watcher believing foreground
+output or closing a revived run, an overlooked shell or an agent's interim report taken as final,
+and a drag left armed after focus loss are Medium; the palette's pointer route is Low.
+
+**Left for Fable.**
+
+- Start with `handover_in_place.rs::in_place_failed` and `marks.rs::undo_continuation`.
+  Try two real windows editing the continuation's marks while `/clear` and the first
+  message are in flight; the regression uses one window.
+- Read `submission.rs::follow_owned`, `stages.rs::hold_echo` and `goal.rs::open_tasks`
+  beside `transcript/background.rs` and `background/watch.rs`. The tail reader and the
+  streaming watcher deliberately have different history. Get a real revival/late report
+  and a legacy shell result without structured metadata; the tests use constructed records.
+- On Windows try native capture loss, a palette edit menu at the edge of a translucent
+  terminal, and the actual terminal drawer during `/clear`. Frame and state tests do not
+  establish what the desktop compositor or a live Claude Code process showed.
+- Toolkit, report only, at `7613c96`: `crates/mdshared-text/src/text/directwrite.rs:228–241`
+  clears the maps but keeps the old loader if creating/registering its replacement fails.
+  Repeated failure could retain font blobs beyond the cache reset; no COM failure was induced.
+  At `:389–392` and `:418`, extreme native bounds can overflow the area check or top
+  negation; no installed font was shown to return such bounds.
+  `crates/mdshared-ui/src/platform/background.rs:119–122` does not check the style write
+  before returning success. Switch does not request this host mode. On pre-24H2 Windows
+  check the documented synchronous fallback in `crates/mdshared-pty/src/windows.rs:110–117`
+  when terminating a still-live process fails.
+
+### Chat redesign (`astra/redesign`, 0cf99de)
+
+Reviewed: the Chat cards of the 0.1.5 redesign, painted at 500 px and wide, in light and dark
+(a second review after the one in TODO.md), with their queue, copy and diff paths.
+
+Fixed:
+
+- High: a held click could answer another turn or permission prompt after a redraw; Stop held
+  across a turn change stopped the next turn. Input is now bound to the painted subject.
+- Medium: fast scrolling counted a request as read before its rows reached the screen; long
+  grant labels hid the folder or command they would allow (now wrapped); a short window could
+  not scroll to the choices and Open terminal; drawing a queued message in a sliver of space
+  crashed.
+- Low: the toolbar left narrow columns; opening a file kept the old buttons; two identical
+  queued messages merged; copied code lost indentation of fences and zero-width characters;
+  measured headings and code headers were not reused when repainting; invalid patch line
+  numbers did not fall back to the edit summary.
+
+**Left for Fable.** A live pass with the subagent permission card in a short window, two
+identical queued drafts, and Stop held while a turn ends. The regression tests use the painted
+frames and recorded fixtures only. TODO.md's list of what was never tried in a real session stands.
+
+### Search, Chat footers and agent panes (`astra/lists`, 66f23da)
 
 Read the three 0.1.9 search commits and `fda7f7a`, the Chat footer change `79dedc3`, and both
 agent-pane changes (`1e5bd5d`, `528fe27`). The entries above are still waiting for Fable.
@@ -169,7 +318,12 @@ agent-pane changes (`1e5bd5d`, `528fe27`). The entries above are still waiting f
   the fixed click hit a blank row when the folder label was short. The test now places known
   text at the selected cell and checks that it really selected the right pane's text.
 
-### Left for Fable
+Severity: a resumed session showing an old call as running, a click opening a card from a
+different session, and a Branch press carrying into another transcript are High (a wrong
+action); search missing what was typed, the 2.5 s footer scan on a long chat and the missing
+Copied/queue/pasted-message coverage are Medium; the temp-path test fixes are Low.
+
+**Left for Fable.**
 
 1. Try a live resume with a quiet agent. The call and process have wall-clock times, not a
    shared process ID; a copied undated transcript or a changed system clock can mislead. The
@@ -180,92 +334,23 @@ agent-pane changes (`1e5bd5d`, `528fe27`). The entries above are still waiting f
 3. Compare a cold scan of a real long transcript with the synthetic run, especially a single
    large Unicode prompt. The benchmark is mostly ASCII and is not a worst-case latency bound.
 
-## Pull requests merged at the owner's word without a review (2026-11-30)
+### Goal (`astra/goal`, 5be19e7)
 
-- **#6 toolkit pin 48eedb8 to 7613c96**: DirectWrite glyphs by default on Windows
-  (`MDSHARED_DIRECTWRITE=0` opts out), K9 textarea, popup `route_pointer`, background host
-  windows, R3 fixes. The toolkit diff itself was added to the audited list in
-  `tools/write-third-party-notices.ps1` without being read; read it, then the app's palette and
-  pointer changes in the PR.
-- **#4 lost focus ends every drag; the question card's answer field takes the mouse**: input
-  wiring (`fieldmouse.rs`, `app/pointer.rs`, `app/events.rs`, question card).
-- **#3 getrandom 0.3.4 to 0.4.3** (Dependabot, major bump).
-- **#5 toolkit guide** in `CLAUDE.md`/`AGENTS.md` (docs only).
-- How they were merged (Sonnet, main 234e088): #4's question-card edits re-applied in
-  `question/cards.rs` (main had moved the painters; `chat.question.hit` recorded there); #4's CI
-  failure was the TLS stand-in test fixed on main in 6cdfdc5, not the PR; #6's Cargo.lock
-  regenerated over main's (getrandom 0.4.3 kept) and the recorder's lock regenerated; one
-  `#[allow(deprecated)]` on #4's palette drag test for #6's deprecations. DirectWrite was never
-  looked at in the running app.
+Reviewed: the goal's reading of the reminder's own turn, its wait for background work, and the
+echo check and Enter in `submission.rs`.
 
-## Reviewed by GPT-6.2 Astra (high), for Fable to check (2026-11-30)
+Fixed:
 
-Astra reviewed each area above in place of Fable and fixed what it found, one branch per area
-(`astra/*`). Fable should read Astra's changes as well as the original work: an Astra review is
-not a Fable review, and every entry above stays on this list.
+- High: a goal reminder typed or entered over running background work (a launch older than the
+  visible chat, or a shell seen after the paste); a status line or idle prompt belonging to a
+  different turn taken as the answer. Both now pause when the evidence is missing.
+- Medium: a handover waiting for its first reply; the goal-over notice counted before Enter
+  succeeded and lost with files or pictures attached.
+- Merge note (0.1.10): the pause after the ten-minute wait now covers a running shell too, so the
+  earlier test "a shell that the goal already waited out allows the echo Enter" was rewritten as
+  "a shell that outlasts the goal wait pauses the goal and sends nothing".
 
-Results are added here as each area reports.
-
-## What Astra reviewed and did (2026-11-30)
-
-Compared the merge results with both parents in `64cef24..ecc2454` (0.1.9),
-`5fd743f..b366e7d` (follow-ups), and `6e9c5c2..234e088` (PRs #3–6). In the follow-ups
-the hand resolution in `view/ui/rows.rs` keeps message times alongside the new agent cards;
-the other remerge differences were in the changelog and TODO. In #4, both the preview
-press and the answer-field press survived; the field geometry moved with the painter to
-`view/chat/question/cards.rs`. The older test supplied that geometry itself. The new one
-presses and drags the field from a painted frame, then replaces the card.
-
-- **Handover:** Reproduced losing a user's new pin and name when an early link was rolled
-  back. Rollback now compares just the installed fields. Successful delivery still moves
-  the old pin; linking immediately after `/clear` does not. The two clocks are now tested
-  together: block the window with `/clear` typed, unblock it without an echo, then echo
-  it. Enter must go once; a permanently focused drawer still times out.
-- **Submission:** A dialog that closed before a new paste could lend that paste an hour
-  of extra echo time. The wait now owns its pause. `follow_owned` still distinguishes
-  an exact goal marker from a managed rename's wrapped rows; a goal paste expires
-  behind a dialog but its Ctrl+U waits. The cut-off-call tests check the `Menu` reason on
-  a Recently blocked screen even with answer cards off, as well as which bytes were written.
-- **Background work:** Reproduced a goal pressing Enter when a shell appeared after paste,
-  a goal overlooking a shell without an output path or treating an agent's intermediate
-  report as final, and the streaming handover watcher believing printed foreground output
-  or closing a revived run on an older enveloped notification. The tests use recorded-screen
-  fixtures, transcript records and captured writes. The ten-minute shell exception remains.
-- **Input:** Focus loss now disarms a button, a split terminal selection and divider, and
-  the Sessions details reader. The palette uses the toolkit's full pointer route and its
-  edit menu, timer and cancellation. The app already masks base hover while a menu is up;
-  drawing a popup over a row is not permission to hover or click the row.
-- **Toolkit `48eedb8..7613c96`:** Reviewed the change inventory and the Windows paths used
-  here: DirectWrite and its fallback, press loss and popup routing, ConPTY close, and the
-  boundary between host defaults and opt-ins (background HWND, textarea, native children).
-  Inspected the updater/engine environment gates, fetch restrictions, atomic saves and
-  package/asset changes. The reviewed-git list in `tools/write-third-party-notices.ps1`
-  is a license/asset allowlist, not a runtime safety certificate. The viewer still
-  brings its own older toolkit revision. No toolkit source was changed.
-
-### Left for Fable
-
-- Start with `handover_in_place.rs::in_place_failed` and `marks.rs::undo_continuation`.
-  Try two real windows editing the continuation's marks while `/clear` and the first
-  message are in flight; the regression uses one window.
-- Read `submission.rs::follow_owned`, `stages.rs::hold_echo` and `goal.rs::open_tasks`
-  beside `transcript/background.rs` and `background/watch.rs`. The tail reader and the
-  streaming watcher deliberately have different history. Get a real revival/late report
-  and a legacy shell result without structured metadata; the tests use constructed records.
-- On Windows try native capture loss, a palette edit menu at the edge of a translucent
-  terminal, and the actual terminal drawer during `/clear`. Frame and state tests do not
-  establish what the desktop compositor or a live Claude Code process showed.
-- Toolkit, report only, at `7613c96`: `crates/mdshared-text/src/text/directwrite.rs:228–241`
-  clears the maps but keeps the old loader if creating/registering its replacement fails.
-  Repeated failure could retain font blobs beyond the cache reset; no COM failure was induced.
-  At `:389–392` and `:418`, extreme native bounds can overflow the area check or top
-  negation; no installed font was shown to return such bounds.
-  `crates/mdshared-ui/src/platform/background.rs:119–122` does not check the style write
-  before returning success. Switch does not request this host mode. On pre-24H2 Windows
-  check the documented synchronous fallback in `crates/mdshared-pty/src/windows.rs:110–117`
-  when terminating a still-live process fails.
-
-## Goal review handoff (Astra; still for Fable)
+**Left for Fable.**
 
 Read `view/chat/goal.rs` (`read`, `current_sample`, `work_hold`) and the `review_` tests in
 `view/chat/goal/tests.rs` first. Follow `work_hold` to `TabAuto::goal_background` and the
@@ -281,6 +366,96 @@ hand-typed replacement for a lost reminder cannot be positively identified from 
 Check responsiveness on a large transcript with embedded pictures: the goal's incremental
 scan yields between records, so one large record can take longer than its four-millisecond budget.
 The one-time end notice is session-scoped in memory and does not survive a restart.
+
+### Screen readers and the send gate (`astra/screens`, 8a4b44d)
+
+Reviewed: which Claude input owns each Chat key, and the Recently blocked list's readers (the
+generator of 7,392 layouts, the cut-off-call protections, the queue hints).
+
+Fixed:
+
+- High: Send now and Enter going into an input that was not the main composer (a clipped
+  permission prompt, a Rewind choice, an agent's input, a selected queued message), or without
+  the full echo; redraws turning blocked-list hints into approval controls.
+- Medium: Recently blocked acting while the tab header had focus, the marks disagreed with the
+  footer, or Ctrl+C hid what Esc would do; a command with hidden lines marked from the card;
+  multiline drafts with terminal marks or borders losing their Enter.
+
+**Left for Fable.** The blocked-list generator: read `blocked/tests.rs` first (readers on all
+layouts, keys at nine sampled widths); the Ctrl+C case on Allow and the last page of a command
+preview are edits of recordings, not new captures. Record those, a focused tab below 24
+columns, the mixed approve/retry footer, what remains visible when the tab row scrolls off, a
+complete interrupt/resume with the frames between paste and Enter, and a selected queue entry
+at narrow and normal widths. The details are in the "Blocked list" and "Chat after a cut-off
+call" entries under 0.1.9 above.
+
+### Crash safety (`astra/crash`, 431765c)
+
+Reviewed: Windows crash recovery of tabs, drafts and handovers, on `234e088`.
+
+Fixed:
+
+- High: tabs and draft text lost when a crash followed typing or a tab click (now saved before
+  input returns); a second window's close overwriting the owner's tabs and settings; a handover
+  not yet delivered being claimed or pruned by another window or by revision cleanup.
+- Medium: long pastes silently cut; a dismissed offer coming back after a crash during cleanup;
+  a crash during automatic reopening repeating the launch; damaged files overwritten.
+
+**Left for Fable.** Read the `crash_review_*`, `crash_boundary_*` and `two_window_*` cases in
+`resume_tabs_autosave_tests.rs` first; then `checkpoint_input` to `tabs_plan` / `side_plan` to
+`resume_tabs_disk::write`, and `offer_loaded` to `partition`; for handovers `compact/storage.rs`
+(`save_revision`, `check_mark_owner`, `unopened_left`) and `InPlace::save_auto`. Try a real
+two-process kill during automatic launch and takeover, hard power loss on NTFS, and input
+latency with a slow disk or very large drafts. A snapshot over 128 MiB is refused, not
+truncated, and older builds do not understand the large-snapshot header. (Also in the "Windows
+crash recovery" entry under "After 0.1.9".)
+
+### Handover (`astra/handover`, 7f30244)
+
+Reviewed: in-place and automatic handovers, from the `/clear` the gate types to the first message
+and the kept summary.
+
+Fixed:
+
+- High: a pin moved or the original deleted before the new Claude tab had a transcript; an
+  in-place handover following a session that Switch's own `/clear` had not made, or pasting
+  into a draft of spaces or a non-composer; a cancelled paste sending itself later; a paid
+  summary lost on tab close or a busy folder; rewriting a handover deleting the old copy first.
+- Medium: Switching Chat off after `/clear` was typed; a stopped job leaving or taking more than
+  its own `/clear` line and moving keyboard focus; two sessions on half-written records waiting
+  on each other; time spent verifying the tab using up the wait for a record; a `[cut]` note making
+  an empty summary usable.
+
+**Left for Fable.** The live 2.1.332 drawer and skill sequence and ConPTY redraw timing: start
+with `view/chat/input.rs::chat_input_tick` (the gate advances before the in-place job), then
+`exact_clear`, `follow_owned`, `in_place_step` and `compact_open.rs::finish_launched_handovers`.
+A screen that no longer proves which text Switch typed is intentionally left alone. A launch
+that produces no transcript can leave a reserved link; no delete is replayed on restart. The
+full reproduction table and the live-check recipe are in the "Handover review" entry under
+"After 0.1.9". Merge note (0.1.10): `astra/merges` and this branch both fixed the rollback of
+an early link; the merge kept the merges version (`EarlyLink`, `undo_continuation`) and this
+branch's gate that withdraws its own `/clear` without moving focus.
+
+### Accounts and settings sync (`astra/accounts`, 4b1ca71)
+
+Reviewed: the settings sync across accounts (7be4a76, caa0198, bd2ebe8) and the primary memory root.
+
+Fixed:
+
+- High: a missed write turning an old copy into the next sync winner and putting everyone's old
+  settings back; syncing the whole MCP list discarding another account's edit to a different
+  server (now merged by server name); shared files changed without Claude Code's lock.
+- Medium: losing the sync record treated stale files as new (now stops sharing); a new account with
+  sharing off getting servers; a byte-order mark breaking sign-in detection and Advanced settings.
+- Low: a link to a file named `projects` setting the memory folder.
+
+**Left for Fable.** Read `settings_sync/plan.rs` (`choose_pref`, the record saved before account
+writes and its cleanup), `cc_config/lock.rs`, then `settings_sync/review_tests.rs`. Test a kill
+between the record and the copies, including after a successful copy but before cleanup, and a
+disposable CLI 2.1.332 actually saving at exit. Not every possible writer honors
+`.claude.json.lock`. Empty server lists are not deletion votes; sharing copies definitions,
+including secrets and local paths. A Keep-own comparison display is still a UI question. Do not
+use real profiles.
 
 ## Done
 

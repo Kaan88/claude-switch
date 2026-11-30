@@ -531,7 +531,8 @@ fn usable(text: &str) -> bool {
 /// nothing ("None.", "No open items.", "Nothing yet", "(none)", a dash, a list of those). Such a
 /// field is true by itself, but a summary that says nothing else is empty.
 fn says_something(field: &str) -> bool {
-    usable(field) && field.lines().any(|line| !says_nothing(line))
+    let content = field.strip_suffix("\n[cut]").unwrap_or(field);
+    usable(content) && content.lines().any(|line| !says_nothing(line))
 }
 
 /// Words that deny, and words that only go with them. A line counts as saying nothing when it is

@@ -378,6 +378,8 @@ fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() 
         "open":"N/A","not_verified":"unknown"}"#;
     let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
     assert_eq!(error, "The final summary contains no usable handover fields.");
+    let long_empty = json!({"goal": "None.\n".repeat(500)});
+    assert!(data.make("", PART_CHARS, |_| Ok(long_empty.to_string())).is_err(), "the [cut] marker is not content");
     // "None" beside a real field stays as the model wrote it, and the summary says it is sparse.
     let one = r#"{"goal":"Ship 0.1.9","in_flight":"None"}"#;
     let text = data.make("", PART_CHARS, |_| Ok(one.into())).unwrap();
@@ -774,6 +776,17 @@ fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
     fs::remove_file(&third).unwrap();
     assert!(unopened(&roots).unwrap().is_empty());
     assert!(!third.with_extension("unopened").exists());
+}
+
+#[test]
+fn review_retention_keeps_a_handover_still_being_delivered() {
+    let t = TempDir::new("retention-pending");
+    let roots = t.roots();
+    let pending = save_unopened(&roots, "source", "only copy").unwrap();
+    for _ in 0..21 {
+        save(&roots, "source", "later revision").unwrap();
+    }
+    assert_eq!(unopened(&roots).unwrap(), [("source".into(), pending)]);
 }
 
 #[test]

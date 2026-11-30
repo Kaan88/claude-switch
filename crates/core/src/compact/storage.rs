@@ -236,7 +236,6 @@ fn save_revision(roots: &Roots, id: &str, text: &str, unopened: bool) -> io::Res
             {
                 return Err(e);
             }
-            let _ = fs::remove_file(old.with_extension(UNOPENED));
         }
         return Ok(path);
     }
@@ -352,8 +351,12 @@ pub fn save_unopened(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf>
 pub fn mark_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
     let dir = directory(roots, false)?;
     let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(io::Error::other)?;
-    if kept_id(roots, path).is_none() || !fs::symlink_metadata(path)?.is_file() {
+    if kept_id(roots, path).is_none() {
         return Err(io::Error::other("Not a kept handover"));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || reparse(&meta) {
+        return Err(io::Error::other("The saved handover is not a regular file"));
     }
     check_mark_owner(&dir, path)?;
     write_mark(path)

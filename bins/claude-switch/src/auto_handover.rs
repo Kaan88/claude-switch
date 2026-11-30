@@ -75,6 +75,7 @@ struct Making {
     job: Job<Result<Option<(String, u64)>, String>>,
     /// Finished while the tab's identity was being rechecked: held since then.
     held: Option<Instant>,
+    partial: Option<Instant>,
 }
 
 /// How long a finished summary waits for its tab's identity to settle.
@@ -181,12 +182,12 @@ impl Covers {
         let key = (file.to_owned(), sampled);
         read.clock += 1;
         let clock = read.clock;
-        let (last, still) = match read.entries.get_mut(&key) {
+        let (last, still, waited) = match read.entries.get_mut(&key) {
             Some(entry) => {
                 entry.used = clock;
-                (entry.last, entry.still)
+                (entry.last, entry.still, entry.waited)
             }
-            None => (sampled, true),
+            None => (sampled, true, None),
         };
         if !still {
             return Cover::Changed;
@@ -197,25 +198,36 @@ impl Covers {
         // Not grown since the last read (shorter, or as long but written again), or grown past what
         // is read through: a change for good.
         let mut tries = 0;
-        let ok = loop {
+        let result = loop {
             if now.1 <= last.1 || now.1 - sampled.1 > COVER_READ {
-                break false;
+                break Cover::Changed;
+            }
+            if waited == Some(now) {
+                return Cover::Unsettled;
             }
             if let Some(ok) = appended_bookkeeping(file, last.1, now.1) {
-                break ok;
+                break if ok { Cover::Yes } else { Cover::Changed };
             }
             // A record still being written (or bytes that could not be read): a change for now,
             // read again once complete. Wait a moment for it first, once per state of the file.
-            let state = (file.to_owned(), now);
-            if tries == PARTIAL_TRIES || read.waited.as_ref() == Some(&state) {
-                read.waited = Some(state);
-                return Cover::Unsettled;
+            if tries == PARTIAL_TRIES {
+                break Cover::Unsettled;
             }
             tries += 1;
             let Some(next) = again() else { return Cover::Changed };
             now = next;
         };
-        read.entries.insert(key, Covered { last: now, still: ok, used: clock });
+        // Keep the last fully parsed offset, as well as the exact state already waited for.
+        let partial = result == Cover::Unsettled;
+        read.entries.insert(
+            key,
+            Covered {
+                last: if partial { last } else { now },
+                still: result != Cover::Changed,
+                used: clock,
+                waited: partial.then_some(now),
+            },
+        );
         // Summaries still in use are checked every tick, so the least recently checked go first.
         while read.entries.len() > COVERS_KEPT {
             let Some(oldest) = read.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| key.clone())
@@ -224,7 +236,7 @@ impl Covers {
             };
             read.entries.remove(&oldest);
         }
-        if ok { Cover::Yes } else { Cover::Changed }
+        result
     }
 }
 
@@ -234,11 +246,10 @@ struct Covers {
     entries: std::collections::HashMap<(PathBuf, Stamp), Covered>,
     /// Counts checks: the order entries were last used in.
     clock: u64,
-    /// The file state last waited for in vain (it still ended mid-record): not waited for again.
-    waited: Option<(PathBuf, Stamp)>,
 }
 
 struct Covered {
+    waited: Option<Stamp>,
     /// The file as last read through.
     last: Stamp,
     /// Whether it still covers the summary (false for good).
@@ -1104,7 +1115,7 @@ impl AppState {
         match job {
             Ok(job) => {
                 self.compact.auto.making =
-                    Some(Making { tab, session, from, account, stamp: sampled, job, held: None });
+                    Some(Making { tab, session, from, account, stamp: sampled, job, held: None, partial: None });
                 self.toast(format!("Context at {percent}%: making a handover for a new chat…"), Instant::now());
             }
             Err(_) => self.auto_failed(tab, &session.id, "Could not start the handover worker."),
@@ -1166,6 +1177,17 @@ impl AppState {
         }
     }
 
+    /// At exit a finished result may not yet belong to a tab. Keep it for review without
+    /// running the normal completion handler, which would start a handover.
+    pub(crate) fn keep_finished_auto_on_exit(&mut self) {
+        if let Some(making) = self.compact.auto.making.take_if(|m| !m.job.running())
+            && let Some(Ok(Some((text, _)))) = making.job.take()
+            && coverage(&making.session.file, making.stamp) != Cover::Changed
+        {
+            self.compact.unsaved.push((making.session.id, text));
+        }
+    }
+
     /// The finished automatic summary, if any. While its tab's identity is being rechecked (the
     /// tab has no session ID meanwhile) it is held, up to [`IDENTITY_HOLD`]: the time to look again.
     pub(crate) fn take_auto_handover(&mut self, now: Instant) -> Option<Instant> {
@@ -1176,9 +1198,14 @@ impl AppState {
         // A record Claude Code is still writing is no change yet: the paid summary waits a few
         // seconds for it rather than being dropped (and counted as a retry) on that one look.
         let unsettled = coverage(&making.session.file, making.stamp) == Cover::Unsettled;
-        if unverified || unsettled {
-            let since = *making.held.get_or_insert(now);
-            let (hold, look) = if unverified { (IDENTITY_HOLD, POLL) } else { (UNSETTLED_HOLD, UNSETTLED_LOOK) };
+        for (active, start, hold, look) in [
+            (unverified, &mut making.held, IDENTITY_HOLD, POLL),
+            (unsettled, &mut making.partial, UNSETTLED_HOLD, UNSETTLED_LOOK),
+        ] {
+            if !active {
+                continue;
+            }
+            let since = *start.get_or_insert(now);
             if now < since + hold {
                 return Some((now + look).min(since + hold));
             }
@@ -1223,7 +1250,8 @@ impl AppState {
             std::thread::sleep(Duration::from_millis(2));
         }
         let (from, account) = (session.title.clone(), "main".to_owned());
-        self.compact.auto.making = Some(Making { tab, session, from, account, stamp: sampled, job, held: None });
+        self.compact.auto.making =
+            Some(Making { tab, session, from, account, stamp: sampled, job, held: None, partial: None });
     }
 
     #[cfg(test)]
@@ -1288,10 +1316,13 @@ impl AppState {
         };
         let text = match saved {
             Ok(file) => crate::handover_in_place::failure_text(why, &file),
-            Err(e) => crate::handover_in_place::failure_text(
-                &format!("{why}, and the handover could not be saved: {e}"),
-                std::path::Path::new(""),
-            ),
+            Err(e) => {
+                self.compact.unsaved.push((session.into(), text.into()));
+                crate::handover_in_place::failure_text(
+                    &format!("{why}, and the handover could not be saved: {e}; Switch will retry the save on exit"),
+                    std::path::Path::new(""),
+                )
+            }
         };
         self.warn("Automatic handover did not continue", text);
     }
@@ -1676,6 +1707,33 @@ mod tests {
         assert!(!covers(&file, sampled), "shorter");
         std::fs::remove_file(&file).unwrap();
         assert!(!covers(&file, sampled), "gone");
+    }
+
+    #[test]
+    fn two_unfinished_transcripts_each_wait_only_once() {
+        let folder = crate::testing::Scratch::created("cs-auto-two-partials");
+        let mut cache = Covers::default();
+        let files = ["one", "two"].map(|name| {
+            let path = folder.join(name);
+            std::fs::write(&path, "{}\n").unwrap();
+            let basis = stamp(&path).unwrap();
+            append(&path, "{\"type\"");
+            (path, basis)
+        });
+        let mut looks = 0;
+        for _ in 0..2 {
+            for (file, basis) in &files {
+                let now = stamp(file).unwrap();
+                assert_eq!(
+                    cache.check(file, *basis, now, &mut || {
+                        looks += 1;
+                        Some(now)
+                    }),
+                    Cover::Unsettled
+                );
+            }
+        }
+        assert_eq!(looks, 2 * PARTIAL_TRIES);
     }
 
     #[test]

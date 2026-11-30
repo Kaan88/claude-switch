@@ -867,7 +867,8 @@ or sends `/clear`. The finished handover has line breaks as LF and no other cont
 gate's paste refuse those, and a refusal after `/clear` would leave the session cleared. A final summary with just one usable field gets a coverage notice (no specific
 field is required). The fixed prompt asks for at most 800 characters
 a field; a longer one is cut at the last line break before 1,500 characters and ends with a
-visible `[cut]`. It tells the summarizer that it sees assistant text and tool categories only,
+visible `[cut]`. That marker does not make an otherwise empty field usable. The prompt tells the
+summarizer that it sees assistant text and tool categories only,
 that the user's prompts are appended verbatim afterwards, and never to infer that a permission
 was given or a rule lifted; it defines "instructions" as the user's rules still in force (no
 tasks or next steps), and "in flight" as jobs, workers and reviews still running or unread with
@@ -1100,7 +1101,8 @@ handovers, even when another window saves twenty later revisions. The handover i
 file when the text was not edited (an edited text is kept as a new file and the arrival copy is
 deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the strip, or going
 back to the setup and closing the dialog; a handover written again replaces the unopened copy of
-the one before. Only a file of the handover folder that still has its mark is deleted.
+the one before only after the replacement is saved. Only a file of the handover folder that
+still has its mark is deleted.
 
 A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
 to take `/clear`, follow Claude Code to the new session and get the text as its first message. Its
@@ -1109,18 +1111,27 @@ is taken, or until the handover stops with its notice, which names the file. A c
 leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
 among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`). A handover that ends
 with its tab (closing the tab while the window goes on) is settled the same way: the file is kept
-and no longer marked.
+and no longer marked. The limit of 20 revisions never removes a marked file; it can be pruned
+on a later save once the mark is gone.
 
-The handover's own `/clear` is written only while the gate may write: Chat writes nothing while the
-keyboard is in the terminal drawer (`Chat::drawer_focus`). A handover therefore takes the keyboard
+Switch checks that a manually kept file can be marked before starting `/clear`. Closing a tab or
+window saves a current automatic summary that was waiting to start. On exit this includes a
+finished worker whose result has not reached the tab yet. If the handover folder is
+busy when a tab closes, the window keeps the text in memory and tries the save again on exit.
+If that save fails, the window stays open. Recovery offers a file to review; it does not send it.
+
+The handover does not type or enter `/clear` while the keyboard is in the terminal drawer
+(`Chat::drawer_focus`). A handover takes the keyboard
 from the drawer when it starts (`show_in_place_tab`; the skill is typed there, in a tab that
 already shows Chat) and does not type `/clear` while the drawer has it again (its deadline names
 that reason). Once `/clear` is typed the session is untouched until its Enter, so that wait is
 bounded: if the gate has not entered it within `ENTER_WAIT` (20 s, held time not counted) the
-handover stops, the keyboard is released so the gate can take the line back off the input
-(Ctrl+U, as for any `/clear` it withdraws), and the notice names the saved file. A job's `/clear`
-in the gate's hands is advanced even when Chat is switched off meanwhile, so it is entered or taken
-back and never left typed. The transcript check of an automatic summary (`covers`) is not involved
+handover stops and the notice names the saved file. Only the gate's exact line can be taken
+back (Ctrl+U); other text is left alone. That withdrawal does not move keyboard focus. A split
+or space-padded `/clear` does not count as the command Switch typed. A job's `/clear`
+in the gate's hands is advanced even when Chat is switched off meanwhile. If another input or
+an unreadable screen prevents safe take-back, Switch stops without clearing that input.
+The transcript check of an automatic summary (`covers`) is not involved
 for a handover saved by the skill: it has no basis to compare.
 
 A mark names the window that wrote it: its text is the name of a lock file in the handover folder
@@ -1304,7 +1315,9 @@ it back off (Claude Code did not take it, or its Enter could not be written), th
 be on the CLI input; either way, that if the user's own Enter ran `/clear`, the session was
 cleared without the handover. Only after its Enter does another notice in the box (a command of the user's refused
 meanwhile) not stop it, since stopping once `/clear` ran would leave the session cleared without
-the handover. The handover is sent only into the session that `/clear` started: one that had no
+the handover. A change of session before Switch writes its own `/clear` Enter is not a handover.
+After that Enter the first verified destination is the only one that may receive the message.
+The handover is sent only into the session that `/clear` started: one that had no
 transcript when the tab followed it, or one read and found to hold no message of its own; a
 session the user went on to meanwhile (`/resume`) that holds messages stops it, and one not read
 yet is waited for. When an automatic in-place handover stops for
@@ -1353,7 +1366,8 @@ then puts the handover in the empty composer and sends it with the
 composer's own send as that new chat's first message, so its checks, refusals and staging apply:
 a handover of several lines is entered by the gate once the input line shows it, and a staging
 the gate gives up on stops the handover with the draft left for the gate's recovery (up to 60
-seconds). A draft in the composer is never replaced. The handover counts as sent only once the
+seconds). A draft, even just spaces, is never replaced. The first paste waits while the drawer
+has the keyboard or a subagent's conversation is shown. The handover counts as sent only once the
 gate has written the Enter of that very message: a box that is merely empty again (the queued
 send cancelled, its text removed) marks nothing as handed over and deletes nothing: a send that was cancelled stops the handover at once, saying so. A handover still queued when its job stops leaves the queue and stays in
 the box. If the paste went and only its Enter could not be written, the job stays with it: the
@@ -1374,9 +1388,9 @@ tray notice (a click shows the tab), since the session is cleared and nothing ha
 tab is shown in the Chat view with no dialog or menu open. Handovers continue one at a time: one
 that starts while another is in progress in another tab does not take the front; its tab is
 shown, and its clock starts, once the other has ended. Closing a tab or the window with a
-handover still continuing there says in the confirmation what becomes of it (the saved file
-stays and is named; an automatic summary still in memory is lost). After a crash nothing offers
-it again: the saved file is in the old session's Handovers list. Up to the same 15,000 UTF-16 units as a new
+handover still continuing there says what becomes of it. The saved file stays and is named;
+a paid automatic summary is kept on close if it still covers its source. A crash after the file
+is saved leaves its unopened mark for the next start. Up to the same 15,000 UTF-16 units as a new
 tab's first message the handover goes whole, pasted on the input (script `long-paste` of
 `recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
 wait); above it the first message asks the session to read the saved file, as for a new tab, since
@@ -2566,7 +2580,8 @@ copy's first message). Until then the original is kept; if the copy's tab ends f
 and a notice says why (a copy in an external terminal is waited for while the window runs). The check runs with the running poll. Plain **Open a copy** is unchanged and
 deletes nothing. The handover dialog's review step has a checkbox **Delete the original session
 afterwards** (Alt+D), off each time the dialog opens. It acts only after the handover fully
-succeeded: a new handover tab (or OpenCode tab) started, or, continuing in place, the first
+succeeded: the expected Claude transcript appears in the session list (or the OpenCode tab
+started), or, continuing in place, the first
 message taken and the tab following the new session; there it also refuses unless the tab follows a
 session other than the original. Every case uses the same checks, Recycle Bin path and mark
 cleanup as Delete session…; when a check fails then, the original is kept with a notice naming
@@ -2577,18 +2592,20 @@ have no such option.
 **A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
 dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other
 (the pin is not one of them any more, because it has moved). When a handover of a pinned session
-succeeds, that is when the new session is linked to the old one (a new tab started, or, in place,
-the first message taken), the pin moves to the new session and the old one is unpinned, whether or
+succeeds, that is when the session list sees the new tab's expected transcript or, in place,
+the first message is taken, the pin moves to the new session and the old one is unpinned, whether or
 not it is deleted. Its other marks and links stay. The early link of an in-place handover (made when the tab follows the new session, before the
-first message) moves no pin, so taking it back has none to put back. A new tab that fails to start puts the pin back
-with the other links; a handover that stops or is cancelled changes no pin and deletes nothing. A
+first message) moves no pin; rolling it back restores only fields the handover changed, leaving
+the user's other marks alone. A new tab that fails to start leaves the pin on the original. A
 handover into OpenCode makes no new Claude session to pin, so a pinned original is kept there and
 the notice says it is pinned.
 
-The pin is never on neither session and never on both because of the move:
+Moving a pin never leaves a saved state with it missing from both sessions or added to both:
 
-- The move is part of the same save of `marks.json` as the links. The file is replaced in one
-  step, so it holds the pin on the old session or on the new one.
+- For a new tab, the links reserve the new ID and record the expected transcript path. A scan
+  that finds that ID at that path takes the marks lock, checks the link and current pin, and
+  writes both pin changes together. This part can finish after a restart. In place, the links
+  and pin move together when the gate writes the first message's Enter.
 - The pin moves only with the link. A handover that would end in the session it left links
   nothing and moves nothing. A new session the user already pinned keeps that pin, and the old one
   still loses its own.
@@ -2599,13 +2616,12 @@ The pin is never on neither session and never on both because of the move:
   window was writing), the file still says the old session is pinned and it is kept with a notice;
   the save is tried again.
 - When a new tab fails to start, the new session's whole entry is removed (it never existed) and
-  the old session gets back its pin and its earlier link, each mark by itself, so changes another
+  the old session keeps its pin and gets back its earlier link, so changes another
   window saved in between stay. If that save fails, it is tried again and the exit saves it.
 
-Left as it is: a new tab counts as started once its terminal runs. If Claude Code then never
-writes the new session (the tab is closed at once, or Switch is killed between the save and the
-tab's start), the pin stays with the new session's id, which the list never shows, and the old one
-is unpinned, as its handover link says.
+If only the shell starts and no transcript appears, the original stays pinned. Its reserved
+link may outlive that launch. A request to delete the original is not replayed after a restart;
+in the launching window a changed original is also kept.
 
 ## Background notices and notification area
 
