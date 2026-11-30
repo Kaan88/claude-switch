@@ -2906,6 +2906,16 @@ Code would take it; one sent that way is first shown so, with a notice, and goes
 Shell mode with no command yet counts as a draft: the in-place handover, text a card leaves for
 the box and a message given back after a stop wait for it; the suggested next prompt and a start
 under a new session's box (clicks of the user's) leave it.
+
+**Attachments and slash commands.** A slash command run from the message box takes the attached
+files after it as argument text: `/cmd <args> <paths>`, a path with spaces in quotes, as a plain
+message puts them in front. A pasted picture is first saved as a PNG file in `claude-switch-pictures`
+under the temporary folder (files over a day old are removed at the next start) and passed by that
+path. Claude Code's own commands (`/rename`, `/model`, `/add-dir`, `/resume`, `/clear` and the rest of
+`CLI_COMMANDS`) refuse attachments, because the extra text would change what they do: "This command
+takes no attachments: /name would use them as its argument." Skills, plugin and custom commands
+take them. A shell line (`!`) still has none, and plain messages and the `@` file list are unchanged.
+
 **Slash commands.** An initial `/` opens Switch’s list, never writes a bare slash to the PTY.
 The list filters a reference catalog of built-ins and read-only names and frontmatter descriptions
 from the selected account, the launch folder’s `.claude` directory, and installed plugin caches.

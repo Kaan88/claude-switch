@@ -128,6 +128,12 @@ pub(super) const NO_TRANSCRIPT: &str =
     "Waiting for Claude Code to write this chat's transcript. Check the terminal before sending again.";
 const BUSY_CMD: &str = "A turn is running. Wait for it to finish before running this command.";
 pub(super) const REMOVE_ATTACHMENTS: &str = "Remove attachments before running a slash command.";
+
+/// A refusal that goes away when the last attachment is removed.
+pub(super) fn attachment_error(error: &str) -> bool {
+    error == REMOVE_ATTACHMENTS || error.starts_with("This command takes no attachments")
+}
+
 pub(super) const BAD_COMMAND: &str = "Choose a command or enter a single slash command without control characters.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,7 +412,7 @@ impl Chat {
         }
     }
 
-    fn refused(&mut self, error: &'static str, retry: Option<Intent>) {
+    pub(super) fn refused(&mut self, error: &'static str, retry: Option<Intent>) {
         self.error = Some(error);
         self.retry = retry;
     }
@@ -1256,8 +1262,8 @@ impl AppState {
         if !rename {
             chat.recall.end();
         }
-        if from_editor && !chat.chips.is_empty() {
-            chat.refused(REMOVE_ATTACHMENTS, None);
+        if from_editor && let Some(why) = attachment_refusal(&chat.chips, line) {
+            chat.refused(why, None);
             return;
         }
         let Some(bytes) = slash_bytes(line) else {
@@ -1299,6 +1305,23 @@ impl AppState {
             chat.refused(CLEAR_CHANGED, None);
             return;
         }
+        // Attached files and pictures go after the command as its argument text. The pictures are
+        // saved only now, once the command is really going out.
+        let full;
+        let (line, bytes) = if from_editor && !chat.chips.is_empty() {
+            match attached_line(&chat.chips, line).and_then(|l| slash_bytes(&l).map(|b| (l, b)).ok_or(BAD_COMMAND)) {
+                Ok((l, b)) => {
+                    full = l;
+                    (full.as_str(), b)
+                }
+                Err(error) => {
+                    chat.refused(error, None);
+                    return;
+                }
+            }
+        } else {
+            (line, bytes)
+        };
         pane.note_composer_input();
         if let Err(error) = write(tab, &bytes, line) {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
@@ -1892,6 +1915,65 @@ pub(super) fn slash_bytes(line: &str) -> Option<Vec<u8>> {
     }
     // Never include Enter: the next stage must see this exact text in the live input row.
     Some(line.as_bytes().to_vec())
+}
+
+const NO_PICTURE_FILE: &str = "Chat couldn’t save a pasted picture as a file. Remove it or try again.";
+const NO_ATTACH_PATH: &str = "Chat can’t pass these attachments to a command. Remove them or rename the files.";
+const PICTURE_LOADING: &str = "Wait for the picture to finish loading before running a command.";
+
+/// Why a slash command in the box cannot take the attached files and pictures, if it cannot: it is
+/// one of Claude Code's own commands (the argument would change what it does) or a picture is not
+/// ready. Skills, plugin and custom commands take them as text after the command.
+pub(super) fn attachment_refusal(chips: &[Chip], line: &str) -> Option<&'static str> {
+    if chips.is_empty() {
+        return None;
+    }
+    let name = line.trim().strip_prefix('/').and_then(|s| s.split_ascii_whitespace().next()).unwrap_or("");
+    if super::commands::is_cli_command(name) {
+        return Some(no_attachments(name));
+    }
+    chips.iter().find_map(|chip| match chip {
+        Chip::Loading(_) => Some(PICTURE_LOADING),
+        Chip::PictureFailed => Some("Remove or repaste the picture Chat couldn’t prepare."),
+        _ => None,
+    })
+}
+
+/// "This command takes no attachments: /name would use them as its argument." One text per
+/// built-in name, kept for the life of the process (the box holds `&'static str`).
+fn no_attachments(name: &str) -> &'static str {
+    use std::sync::Mutex;
+    static TEXTS: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+    let name = name.to_ascii_lowercase();
+    let mut texts = TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, text)) = texts.iter().find(|(n, _)| *n == name) {
+        return text;
+    }
+    let text: &'static str = Box::leak(
+        format!("This command takes no attachments: /{name} would use them as its argument.").into_boxed_str(),
+    );
+    texts.push((name, text));
+    text
+}
+
+/// The command with the attached files after it, a pasted picture first saved as a file.
+fn attached_line(chips: &[Chip], line: &str) -> Result<String, &'static str> {
+    let mut paths = Vec::new();
+    for chip in chips {
+        match chip {
+            Chip::Path(path) => paths.push(path.clone()),
+            Chip::Clipboard(picture) => {
+                let png = picture.to_png().ok_or(NO_PICTURE_FILE)?;
+                paths.push(super::super::attach::save_picture(&png).map_err(|_| NO_PICTURE_FILE)?);
+            }
+            Chip::Loading(_) | Chip::PictureFailed => return Err(PICTURE_LOADING),
+        }
+    }
+    let paths = super::super::attach::paths(&paths);
+    if paths.is_empty() {
+        return Err(NO_ATTACH_PATH);
+    }
+    Ok(format!("{} {paths}", line.trim_end()))
 }
 
 /// Built-in commands that only change settings or show a panel and never start a model turn. Any

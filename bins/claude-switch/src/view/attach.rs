@@ -26,6 +26,49 @@ pub fn paths(paths: &[PathBuf]) -> String {
         .join(" ")
 }
 
+/// Pasted pictures handed to a slash command are files for as long as the command may read them.
+fn pictures_dir() -> PathBuf {
+    std::env::temp_dir().join("claude-switch-pictures")
+}
+
+/// Saves a PNG as a new file in Switch's own temporary folder and returns its path.
+pub fn save_picture(png: &[u8]) -> std::io::Result<PathBuf> {
+    save_picture_in(&pictures_dir(), png)
+}
+
+fn save_picture_in(dir: &std::path::Path, png: &[u8]) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    std::fs::create_dir_all(dir)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let path = dir.join(format!("picture-{}-{stamp}-{}.png", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, png)?;
+    Ok(path)
+}
+
+/// Removes saved pictures older than a day: only `picture-*.png` plain files in that folder.
+pub fn clean_old_pictures() {
+    let _ = clean_pictures_in(&pictures_dir(), std::time::SystemTime::now(), std::time::Duration::from_secs(24 * 3600));
+}
+
+fn clean_pictures_in(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    age: std::time::Duration,
+) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta.modified().is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d >= age));
+        if name.starts_with("picture-") && name.ends_with(".png") && meta.is_file() && old {
+            removed += usize::from(std::fs::remove_file(entry.path()).is_ok());
+        }
+    }
+    Ok(removed)
+}
+
 #[derive(Default)]
 pub struct DropBatch {
     next: Option<(std::time::Instant, u64, Vec<PathBuf>)>,
@@ -121,6 +164,20 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_pictures_are_cleaned_only_when_old_and_only_by_name() {
+        let dir = std::env::temp_dir().join(format!("cs-pictures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved = save_picture_in(&dir, b"png").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        let now = std::time::SystemTime::now();
+        assert_eq!(clean_pictures_in(&dir, now, std::time::Duration::from_secs(3600)).unwrap(), 0);
+        let later = now + std::time::Duration::from_secs(2 * 3600);
+        assert_eq!(clean_pictures_in(&dir, later, std::time::Duration::from_secs(3600)).unwrap(), 1);
+        assert!(!saved.exists() && dir.join("notes.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pastes_image_keystroke_without_wrapping_and_preserves_text_paste() {

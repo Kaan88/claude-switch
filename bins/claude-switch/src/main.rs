@@ -142,6 +142,7 @@ fn main() {
     if !demo {
         // Background handover jobs a process never read (it died first); off the startup path.
         std::thread::spawn(compact_cli::clean_old_jobs);
+        std::thread::spawn(view::attach::clean_old_pictures);
     }
     let mut win_file = winfile::load(source.window_file().as_deref());
     if demo && demo_offscreen {

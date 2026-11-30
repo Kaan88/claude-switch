@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A slash command can take attached files.** In Chat, a skill, plugin or custom command with files
+  or pasted pictures attached now runs with their paths after your text (`/cmd args path`); a
+  pasted picture is saved as a temporary PNG first. Claude Code's own commands (`/rename`,
+  `/model`, `/clear` and so on) still refuse attachments, now with the command's name in the
+  message. Shell lines and plain messages are unchanged.
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest
