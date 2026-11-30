@@ -28,7 +28,7 @@ use claude_switch_core::transcript::{ItemId, ItemKind, Question, ToolCard, ToolS
 use mdshared_term::Screen;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::textfield::{FieldColors, TextField};
+use mdshared_ui::textfield::{FieldColors, FieldHit, TextField};
 use mdshared_ui::theme::Palette;
 
 use super::{Chat, Control, Drawer};
@@ -484,6 +484,8 @@ pub(super) struct Shown {
 #[derive(Default)]
 pub(super) struct Card {
     pub(super) field: TextField,
+    /// The field's text rectangle as last drawn, for the pointer.
+    hit: Option<FieldHit>,
     pub(super) focus: bool,
     step: Option<Step>,
     error: Option<&'static str>,
@@ -679,6 +681,16 @@ impl Card {
     /// the context strip, even when its call supplied the card's details.
     pub(super) fn has_screen_context(&self, model: &Model) -> bool {
         self.asks(model) || rewind_shown(self, model)
+    }
+
+    /// The answer field and where it was last drawn, for the pointer.
+    pub(super) fn field_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {
+        (&mut self.field, self.hit)
+    }
+
+    /// The answer field's text changed through its menu: what an edit by a key does next.
+    pub(super) fn field_edited(&mut self) {
+        self.error = None;
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

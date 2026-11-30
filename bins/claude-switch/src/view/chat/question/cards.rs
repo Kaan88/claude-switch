@@ -953,6 +953,7 @@ impl Draw<'_> {
         let text = Rect::new(r.x + 14.0, r.y + 8.0, (right - r.x - 14.0).max(0.0), r.h - 16.0);
         let colors = FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
         chat.question.field.draw(p, text, Face::Ui, 13.5, &colors, placeholder, focus, focus);
+        chat.question.hit = crate::fieldmouse::hit(p, text, 13.5);
         hits.push((Rect::new(r.x, r.y, (right - r.x).max(0.0), r.h), Self::target(Hit::Field)));
     }
 
