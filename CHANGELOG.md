@@ -11,6 +11,13 @@
 - Chat shows a quiet local time below each message that has a recorded time, before its buttons.
   Messages from today show the hour and minute; older ones show the date too.
 - Scrolling to the end of a long reply in Chat now shows its full Copy and Branch buttons.
+- In conversations, chips show which fields pick sessions. Picking a chip makes a real filter
+  even when the spaced form, such as `name: code-review`, was being searched as text.
+- Empty filters and empty quotes now show the same hint as an empty search box. A folder
+  filter such as `in: cornell` waits for a word before scanning transcripts.
+- Conversation search treats `/` and `\` alike without changing the displayed excerpt.
+- Sessions search no longer reads the `Ses` in `OSes` as a separate word. `HTTPServer` still
+  matches "server".
 
 ## 0.1.9 (2026-11-29)
 

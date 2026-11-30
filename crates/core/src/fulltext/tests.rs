@@ -77,6 +77,27 @@ fn searches_mixed_case_in_any_order_on_one_decoded_line() {
 }
 
 #[test]
+fn either_slash_finds_and_highlights_the_path_as_written() {
+    let ascii = r"Open SRC\App now.";
+    let unicode = format!("{} İ \t SRC/App then {}", "好".repeat(40), "a".repeat(300));
+    let mut body = String::new();
+    for line in [ascii, &unicode, "Open SRC-App instead."] {
+        body.push_str(&format!("{}\n", serde_json::json!({"type":"assistant","message":{"content":line}})));
+    }
+    for text in ["src/app", r"src\app"] {
+        let mut hits = Hits::default();
+        Query::new(text).unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        let [ascii_hit, unicode_hit] = hits.shown.as_slice() else { panic!("expected two hits for {text}: {hits:?}") };
+        assert_eq!(ascii_hit.line, ascii);
+        assert!(unicode_hit.line.starts_with('…') && unicode_hit.line.ends_with('…'));
+        for (hit, path) in [(ascii_hit, r"SRC\App"), (unicode_hit, "SRC/App")] {
+            assert_eq!(hit.matches.len(), 1);
+            assert_eq!(&hit.line[hit.matches[0].clone()], path);
+        }
+    }
+}
+
+#[test]
 fn skips_non_conversation_blocks_and_bad_records_and_caps_hits() {
     let src = concat!(
         r#"{"type":"api-request-blob","message":{"type":"user","content":"needle"}}"#,

@@ -134,11 +134,6 @@ detects "owner GONE" but does not close the job by itself.
 
 Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
-- **Search**
-  - In conversations, the Name chip lights for a fallback word.
-  - The "Add a word" text shows when no filter is in effect.
-  - `/` and `\` are not treated as the same In conversations.
-  - "ses" matches "OSes".
 - **Crash safety**
   - L1: a claim whose read fails strands a window as a second window.
   - L2: a draft is lost when its row fails to reopen.
