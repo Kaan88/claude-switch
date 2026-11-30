@@ -217,6 +217,40 @@ as the second account, Windows Terminal, the desktop hand-over.
   - After a handover the new session often stays locked, asking to read the handover `.md`
     (a permission prompt for the file). The handover must not need a prompt the user has to
     answer: put the summary where Claude Code reads it without asking, or allow that one file.
+  - **Evidence (2026-12-01, read from the 56 handover files of 11-28 to 12-01 and the
+    transcripts).** Setup: `compact.auto = {mode: automatic, percent: 40}`, `continueIn: thisTab`;
+    every source ran `claude-opus-5-5` without `[1m]`, which `long_by_default`
+    (auto_handover.rs:671-687) counts as 1M, so `threshold()` (:702) is 400k.
+    - Early: about 50 of 56 files were written below 40% of 1M (127k to 533k; only 6 at 400k or
+      more), yet the automatic path cannot fire below 400k and `due()` (:827-834) needs an ended
+      turn. So either these were manual handovers (dialog, plugin skill, `compact_cli`), which the
+      file does not record, or something else starts them. The owner also hands over by hand and
+      those work fine, so the early starts the owner sees are automatic ones: find which path
+      fires below the threshold (another window's reading, a stale usage, `compact_cli`, the
+      plugin's hook), and record in the file or `marks.json` which path made each handover, with
+      the context and window it used. Running work: 5
+      sources went on writing after the file (8142fc20, f7c49508, 38c0b871, ae870ddb twice;
+      ae870ddb's second file was written during a tool call). `due()` takes an `EndTurn` as idle
+      with background shells or agents live, and `BACKGROUND_WAIT` (:33, `wait_for_background`
+      :631) gives up after 120 s; it should not start while background work runs.
+    - Empty window: 4 confirmed sessions with only a `/clear` and no first message (a9ad9065,
+      372aa96a, 88f17392, 44927957), matching the handovers of 452d4f85, 83b8289c, 3595ff5e and
+      ae870ddb; two were delivered by a retry minutes later. About 16 more files have no receiver
+      found (some may have gone inline, under 15k characters). Likely: after `/clear` the prompt
+      step times out (`PROMPT_WAIT` 60 s, `FOLLOW_WAIT` 30 s, handover_in_place.rs:16-23, 206-209)
+      and `auto_in_place_or_keep` (auto_handover.rs:1269-1284) keeps the old session but leaves
+      the cleared tab empty. Fix: on any failure after `/clear`, resume the source in that tab or
+      send the prompt again.
+    - Read prompt: 6 receivers waited 15 s to 101 min for the Read result, all continued in place.
+      Only a new process gets `--allowedTools=Read(//c/…)` (`first_args`, compact_open.rs:87-95);
+      the in-place path sends just `first_prompt` (handover_in_place.rs:188, 288) and the running
+      process has no rule for the handover folder, which is outside the project. The in-place
+      prompt also carries a raw `\\?\C:\…` path (`read_rule` strips it, `first_prompt`,
+      compact_open.rs:118-126, does not). Fix: for in place, inline the text or copy the file
+      into a folder Claude Code already allows, and strip `\\?\`.
+    - Not determined: prompts are not in transcripts (waits are inferred from gaps); which
+      handovers were automatic. No new screen captures exist (the newest screen report is from
+      11-29); record the next failure with Report screen.
 
 - Try the goal kept by Switch in the running app (2026-11-29, DESIGN.md "A goal kept by Switch":
   built and tested over the recorded screens and model items, the chip's pictures looked at, never
