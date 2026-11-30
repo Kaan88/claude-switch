@@ -224,7 +224,9 @@ impl Recorder {
                 cmd = cmd.env_remove(name);
             }
         } else {
-            cmd = cmd.env("TERM", "xterm-256color");
+            // An inherited NO_COLOR can suppress even SGR dim. The screen readers need that
+            // attribute to tell placeholders from text; record it on styled runs.
+            cmd = cmd.env("TERM", "xterm-256color").env_remove("NO_COLOR");
         }
         for (name, value) in launch.env {
             cmd = cmd.env(name, value);

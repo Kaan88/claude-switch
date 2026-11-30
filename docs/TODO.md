@@ -30,6 +30,17 @@ Written 2026-11-26, when work was stopped for the night. Read `DESIGN.md` first.
   picture (its marker was not recorded). A new Claude Code version is checked with
   `tools/cli-compat.ps1` (by hand) or the `cli-compat` workflow (needs an `ANTHROPIC_API_KEY` secret).
 
+## Fresh compatibility recordings needed
+
+- `queued`, `queued-esc`, `queued-now`, `queued-text`: the 2026-11-29 run has no dim attribute on
+  the queue hint. Record again with styling; check the six empty-input states, including Stop
+  and Send now. The old recordings cannot distinguish the hint from typed text.
+- `context`: the old transcript passes the plain-output check. Record again to see whether
+  Claude Code also writes the coloured grid under the recorder's styled launch.
+- `symlink-write`: the old run never made the junction. Record again in manual (`default`)
+  permission mode and check the whole prompt, its clipped and regrown forms, and the declined
+  state. The native junction setup is tested separately without Claude Code.
+
 ## Review later: the Chat redesign (released in 0.1.5 unreviewed)
 
 The ten changes of the redesign study (branch `design/chat-redesign`, `docs/chat-redesign.md`) were

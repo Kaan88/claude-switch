@@ -2627,8 +2627,12 @@ an ordinary send if the turn ends first). While a call is pending a message that
 the same instant would take as its answer (one character, or a number of up to three digits) is
 held until no call is pending. A command or the override is then refused as during any running turn, not as an answer
 Claude Code may wait for: a permission question has no input box and is read first.
-While messages wait in Claude Code's queue its input reads empty ("Press up to edit queued
-messages" is faint); Esc then sends them at once as the next turn (recorded from 2.1.332).
+While messages wait in Claude Code's queue, its exact "Press up to edit queued messages" hint
+reads as empty input when drawn faint (SGR dim). It is neither a draft echo nor a prompt
+suggestion. With no dim attribute the same words count as text: Chat cannot tell them apart
+from typing. An empty input during a turn can take another queued draft, but it does not make
+the turn idle or let a slash command through. Esc (Stop) still interrupts the running turn;
+Claude Code then sends the queued messages as the next turn (recorded from 2.1.332).
 **Queued messages.** A message whose Enter went into a running turn waits in Claude Code's queue
 (the screen shows it with "⎿ Queued · ctrl+x ctrl+s to send now" under the queue) until Claude
 Code hands it to the turn at its next step, recorded as a `queued_command` (a prompt "during a
@@ -2806,9 +2810,10 @@ escape sequences and surrounding blank lines removed, the first line's indent ke
 64 KiB (`/context` colours each cell of its grid). The card draws that copy as the terminal draws
 it (`view/ui/grid.rs`, cmd-output): fed into an off-screen `mdshared_term` screen as wide as the
 box and painted with `termview` in the terminal's font, cell grid and theme colours, so
-`/context`'s grid and the legend beside it line up and keep their colours. Text the program gave
-no colour is drawn part way to the background, as other tool output is muted. Only text, line
-ends, tabs and SGR reach the emulator (other escapes and control characters are dropped, so
+`/context`'s grid and the legend beside it line up and keep the colours Claude Code recorded.
+Some transcripts have a plain `/context` result; Chat does not guess missing colours. Text the
+program gave no colour is drawn part way to the background, as other tool output is muted.
+Only text, line ends, tabs and SGR reach the emulator (other escapes and control characters are dropped, so
 output that moves the cursor or clears the screen still reads top to bottom); lines wider than
 the box wrap; selection and Copy give the grid's plain text. The Session view draws it the same
 way. Without the escaped copy (older records) the plain text is drawn in the same grid. They never count as pending calls. Interactive panels that print their

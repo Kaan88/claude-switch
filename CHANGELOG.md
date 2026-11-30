@@ -18,6 +18,10 @@
 - Conversation search treats `/` and `\` alike without changing the displayed excerpt.
 - Sessions search no longer reads the `Ses` in `OSes` as a separate word. `HTTPServer` still
   matches "server".
+- Chat treats Claude Code's dim “Press up to edit queued messages” hint as empty input, not
+  as a draft or a suggestion. Typing those same words still counts as text.
+- The compatibility check accepts a plain `/context` result when the CLI writes no colours.
+  It also prepares the junction for the symlink permission check before starting Claude Code.
 
 ## 0.1.9 (2026-11-29)
 

@@ -34,7 +34,8 @@ Environment:
 
 - `REC_PLAIN=1`: no `TERM` and none of a shell's other terminal variables, as in a tab of a program
   started from the Start menu before 0.1.3. Claude Code then draws without Unicode (`>`, `[ ]`,
-  `√`). Without it the recorder sets `TERM=xterm-256color`, as the app now does.
+  `√`). Without it the recorder sets `TERM=xterm-256color`, as the app now does, and clears
+  inherited `NO_COLOR` so it can capture dim placeholders as well as colours.
 - `REC_ENV="NAME=value;NAME=value"`: more variables for `claude`.
 - `REC_PROGRAM=<program>`: record this program instead of `claude` (the recorder's own `compat`
   screen was looked at this way).
@@ -75,7 +76,7 @@ Lines that start with `#:` are for `recorder compat` (comments to a plain run): 
 arguments for `claude`; `{scripts}` is this folder's `scripts`), `#: size COLS ROWS` (100 x 40
 without it), `#: seconds N` (about how long the script takes, for the time left), `#: env
 NAME=value` (a variable for `claude`, one per line; a name in capitals, never `CLAUDE_CONFIG_DIR` or
-an `ANTHROPIC_*` one) and `#: memory-root`.
+an `ANTHROPIC_*` one), `#: memory-root` and `#: write-junction`.
 
 `#: memory-root` starts `claude` with `CLAUDE_CODE_REMOTE_MEMORY_DIR`, the variable Claude Switch
 sets for a session of a further account whose `projects` folder is a link to the first account's.
@@ -174,10 +175,9 @@ check those too:
 - `long-paste`: a handover continued in place is pasted as one message of many lines, up to
   15,000 characters (a longer one is read from its file). Claude Code shows it as its paste
   marker within the 5 seconds Chat waits for it before Enter, and answers it once entered.
-- `context`: `/context` after one turn. The transcript still records its output inside
-  `<local-command-stdout>` with the colour codes (SGR) of its grid, which Chat draws as the
-  terminal does (command output in the grid renderer); output without them would show as plain
-  text.
+- `context`: `/context` after one turn. Chat must find its `<local-command-stdout>` result.
+  Chat keeps the transcript's grid colours (SGR) when present and renders plain output when
+  Claude Code writes none.
 - `queued-now`: two messages waiting in Claude Code's queue, then Ctrl+X Ctrl+S (Chat's Send now
   on a queued message). The screen names that key under the queue ("Queued · ctrl+x ctrl+s to
   send now"); the key hands both to the running turn at once (moving the running command to the
@@ -191,8 +191,9 @@ check those too:
   prompt reads "This will modify <real path> (outside working directory) via a symlink" above
   the file's rows, which Chat marks as a warning; that in a terminal shorter than the prompt its
   top is off the screen; and that after the terminal grows Claude Code draws it again whole (Chat
-  gives a closed drawer's terminal rows for that). The shell command that makes the junction runs
-  in Claude Code's shell mode, without the model.
+  gives a closed drawer's terminal rows for that). With `#: write-junction` the recorder sets up
+  and verifies the scratch junction before starting Claude Code, skipping with a reason if it
+  cannot. The script starts in `default` (manual) permission mode and still requires the prompt.
 - `memory-write`: a memory file written while Claude Code is told where its memory is
   (`#: memory-root`). The variable is internal to Claude Code and may change with any version, so
   this is what guards it: the turn must end at the input, not at a permission prompt, and the file

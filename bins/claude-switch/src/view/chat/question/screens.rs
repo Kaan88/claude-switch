@@ -199,8 +199,8 @@ const INPUT_BOX_ROWS: usize = 40;
 
 /// The CLI's live input box, the lowest on the screen: its top rule (plain or with the session's
 /// name), a row starting with the input mark right under it, the rows of a longer input, and the
-/// solid rule closing it (rows of the top and the bottom rule). Whatever the input holds (a draft
-/// of numbered lines, `❯ 1. fix a`) is the user's text: a menu takes the input box's place and
+/// solid rule closing it (rows of the top and the bottom rule). Its shape does not depend on
+/// whether it holds a draft (`❯ 1. fix a`) or a placeholder: a menu takes the input box's place and
 /// is never drawn inside it. The box's own shape tells it from a dialog or the conversation: the
 /// mark in the first column, and down to the closing rule only the input's further rows, blank or
 /// indented under its text (2.1.332). A question's highlighted `❯ 5. Chat about this` under its

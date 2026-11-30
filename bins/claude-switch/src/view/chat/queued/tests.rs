@@ -221,7 +221,7 @@ fn send_now_never_sends_text_on_claude_codes_input() {
     let mut screen = recorded(QUEUED_TWO);
     assert!(screen::send_now_offered(&screen));
     // The user types in the terminal: the input holds text under the queue.
-    screen.feed(b"typed in the terminal");
+    screen.feed(screen::QUEUED_HINT.as_bytes());
     let pane = f.tab();
     pane.term.screen = screen;
     let now = f.now;
