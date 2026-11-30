@@ -663,7 +663,14 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
     ]
     .into_iter()
     .enumerate()
-    .map(|(i, item)| (id(i as u64), item))
+    .map(|(i, mut item)| {
+        item.timestamp = match i {
+            0..=2 => Some("2026-11-30T23:07:45.321Z".into()),
+            3 => Some("not a timestamp".into()),
+            _ => None,
+        };
+        (id(i as u64), item)
+    })
     .collect();
     model.groups = super::super::super::model::group(&model.items);
     let pal = &mdshared_ui::theme::DARK;
@@ -683,7 +690,15 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
             cells: cells(),
         };
         rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new());
-        let actions = |i| rows.list.iter().find(|r| r.id == Id::Message(id(i))).unwrap().actions;
+        let row = |i| rows.list.iter().find(|r| r.id == Id::Message(id(i))).unwrap();
+        let actions = |i| row(i).actions;
+        let recorded = chat.then_some(1_796_080_065);
+        assert_eq!(row(0).message_time, recorded);
+        assert_eq!(row(1).message_time, recorded, "the time shows even when an answer has no buttons");
+        assert_eq!(row(1).footer_room(), if chat { ACTIONS_ROOM } else { 0.0 });
+        assert!(rows.list.iter().find(|r| r.id == Id::Tool(id(2))).unwrap().message_time.is_none());
+        assert!(row(3).message_time.is_none(), "invalid timestamp");
+        assert!(row(4).message_time.is_none(), "missing timestamp");
         if !chat || agent {
             // The Session view is as it was; a subagent's transcript has no buttons (its items are
             // not the session's).
@@ -704,9 +719,8 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
         assert_eq!(actions(5), Some(Actions { rewind: false, newest: false, branch: true }));
         assert_eq!(actions(7), Some(Actions { rewind: false, newest: true, branch: false }));
         // Their room is kept under the message, shown or not.
-        let row = |i| rows.list.iter().find(|r| r.id == Id::Message(id(i))).unwrap();
         let next = |i: u64| rows.list.iter().find(|r| r.id == Id::Message(id(i + 1))).unwrap();
-        assert!(next(0).top - (row(0).top + row(0).h) >= ACTIONS_ROOM);
-        assert!(next(4).top - (row(4).top + row(4).h) >= ACTIONS_ROOM);
+        assert!(next(0).top >= row(0).bottom());
+        assert!(next(4).top >= row(4).bottom());
     }
 }

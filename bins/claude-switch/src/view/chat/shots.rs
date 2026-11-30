@@ -270,6 +270,18 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             let later = shots::show(&mut st, id, shots::QUESTION, now);
             (demo, st, later)
         }
+        "long-final-reply" => {
+            let demo = Transcript::new_long_reply().unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            let later = shots::show(&mut st, id, shots::IDLE, now);
+            let mut anim = mdshared_ui::anim::Animator::new();
+            shots::frame_at(&mut st, &mut anim, later, size);
+            let area = pane(&mut st, id).chat.layout.conversation;
+            pane(&mut st, id).ui.wheel(area.cx(), area.cy(), 200.0);
+            shots::frame_at(&mut st, &mut anim, later, size);
+            pane(&mut st, id).ui.wheel(area.cx(), area.cy(), -10_000.0);
+            (demo, st, later)
+        }
         "preview" | "preview-hover" => {
             // A question whose options have previews, from the transcript's pending call: the
             // first option's preview, or (hover) the one under the pointer.
@@ -665,6 +677,7 @@ fn chat_shots() {
         "goal-paused",
         "goal-blocked",
         "goal-met",
+        "long-final-reply",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {

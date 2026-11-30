@@ -8,6 +8,9 @@
   `.claude.json` is now synced with the other shared settings: the master wins at first, a change
   in one account goes to the others, a missing, empty or unreadable file never spreads, and only
   that key is written. Project-scope servers are not touched.
+- Chat shows a quiet local time below each message that has a recorded time, before its buttons.
+  Messages from today show the hour and minute; older ones show the date too.
+- Scrolling to the end of a long reply in Chat now shows its full Copy and Branch buttons.
 
 ## 0.1.9 (2026-11-29)
 

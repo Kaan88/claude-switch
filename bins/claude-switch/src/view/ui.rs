@@ -602,7 +602,7 @@ impl Ui {
         let key = (m.revision, self.body.w, scale, *pal);
         if self.cache.as_ref() != Some(&key) {
             let anchor =
-                self.rows.iter().find(|r| r.top + r.h > self.offset).map(|r| (r.id.clone(), self.offset - r.top));
+                self.rows.iter().find(|r| r.bottom() > self.offset).map(|r| (r.id.clone(), self.offset - r.top));
             let previous =
                 if self.cache.is_some_and(|(_, w, s, colors)| w == self.body.w && s == scale && colors == *pal) {
                     self.rows.drain(..).filter_map(|r| Some((r.id, r.body?))).collect()
@@ -663,7 +663,7 @@ impl Ui {
 
     /// Where the conversation's rows end, with a little air under the last.
     fn rows_end(&self) -> f32 {
-        self.rows.last().map_or(0.0, |r| r.top + r.h + 4.0)
+        self.rows.last().map_or(0.0, |r| r.bottom() + 4.0)
     }
 
     /// Chat's working line after the last message, where the next text will appear.

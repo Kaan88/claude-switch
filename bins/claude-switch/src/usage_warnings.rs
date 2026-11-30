@@ -157,7 +157,7 @@ impl AppState {
             let reset = limit.reset.map_or_else(
                 || "reset time unavailable".into(),
                 |at| {
-                    let civil = crate::usage_fetch::local_time(at);
+                    let civil = crate::local_clock::at(at);
                     let day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][usize::from(civil.weekday)];
                     format!("resets {day} {:02}:{:02}", civil.hour, civil.minute)
                 },

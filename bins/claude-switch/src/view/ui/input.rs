@@ -211,7 +211,7 @@ impl Ui {
             return None;
         }
         let yy = y - self.body.y + self.offset;
-        let row = self.rows.iter().find(|r| yy >= r.top && yy < r.top + r.h + super::rows::ACTIONS_ROOM)?;
+        let row = self.rows.iter().find(|r| yy >= r.top && yy < r.bottom())?;
         match (row.actions, &row.id) {
             (Some(_), Id::Message(id)) => Some(*id),
             _ => None,
@@ -963,6 +963,50 @@ mod tests {
             ui.draw(&mut p, pal, area, &mut model, (-1.0, -1.0), Instant::now(), false);
             let copies = ui.hits.iter().filter(|(_, a)| matches!(a, Action::CopyMessage(_))).count();
             assert_eq!((copies, branches(&ui)), (1, 0));
+        }
+    }
+
+    #[test]
+    fn a_long_final_replys_copy_and_branch_are_fully_visible_at_scroll_end() {
+        let demo = crate::demo::Transcript::new_long_reply().unwrap();
+        let (wake, events) = std::sync::mpsc::channel();
+        let mut model =
+            Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), move || {
+                let _ = wake.send(());
+            });
+        model.poll();
+        events.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert!(model.collect());
+        let id = *model.items.keys().next_back().unwrap();
+        assert!(model.branch_cut(id).is_some(), "the transcript records a completed turn");
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(760, 420));
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 760.0, 420.0);
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        let mut draw = |ui: &mut Ui, model: &mut Model| {
+            ui.draw(&mut p, &mdshared_ui::theme::DARK, area, model, (-1.0, -1.0), Instant::now(), false);
+        };
+        draw(&mut ui, &mut model);
+        assert!(ui.rows.last().unwrap().h > ui.body.h);
+        assert_eq!(ui.offset, ui.max, "Chat opens at the end");
+        let (x, y) = (ui.body.cx(), ui.body.cy());
+        ui.wheel(x, y, 150.0);
+        draw(&mut ui, &mut model);
+        assert!(!ui.follow.active());
+        ui.wheel(x, y, -10_000.0);
+        draw(&mut ui, &mut model);
+        assert!(ui.follow.active());
+        assert_eq!(ui.offset, ui.max, "wheel scrolling also reaches the end");
+        for action in [Action::CopyMessage(id), Action::Branch(id)] {
+            let (r, _) = ui.hits.iter().find(|(_, a)| *a == action).expect("the final reply's button is visible");
+            assert_eq!(r.h, super::super::rows::ACTION_H, "not clipped at the foot of the viewport");
+            let (x, y) = (r.cx(), r.cy());
+            ui.press(x, y, 1, Mods::default(), &mut model);
+            assert!(ui.pressed.as_ref() == Some(&action));
+            if action == Action::Branch(id) {
+                assert_eq!(ui.release(x, y, Mods::default(), &mut model), Release::Branch(id));
+            }
         }
     }
 
