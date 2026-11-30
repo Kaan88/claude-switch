@@ -19,7 +19,7 @@ pub(crate) fn valid_name(s: &str) -> bool {
         })
 }
 
-/// Claude Code's own commands (not skills, plugin or custom commands, which take free text). Text
+/// Claude Code's own commands whose argument is not free text for the model (not skills, plugin or custom commands, and not `/btw`, `/goal`, `/plan`, `/compact`, `/init`, `/recap`, `/insights`, `/bug`, `/feedback` or `/ultraplan`, which take it). Text
 /// after one of these changes what it does, so Chat does not add attached files to it.
 const CLI_COMMANDS: &[&str] = &[
     "add-dir",
@@ -29,13 +29,10 @@ const CLI_COMMANDS: &[&str] = &[
     "autocompact",
     "background",
     "branch",
-    "btw",
-    "bug",
     "cd",
     "chrome",
     "clear",
     "color",
-    "compact",
     "config",
     "context",
     "copy",
@@ -47,15 +44,12 @@ const CLI_COMMANDS: &[&str] = &[
     "exit",
     "export",
     "fast",
-    "feedback",
     "focus",
     "fork",
-    "goal",
     "help",
     "hooks",
     "ide",
     "import",
-    "init",
     "install-github-app",
     "install-slack-app",
     "list-agents",
@@ -69,7 +63,6 @@ const CLI_COMMANDS: &[&str] = &[
     "output-style",
     "passes",
     "permissions",
-    "plan",
     "plugin",
     "powerup",
     "privacy-settings",
@@ -109,9 +102,6 @@ const CLI_COMMANDS: &[&str] = &[
     "voice",
     "web-setup",
     "workflows",
-    "recap",
-    "insights",
-    "ultraplan",
     "ultrareview",
 ];
 

@@ -1255,3 +1255,17 @@ fn a_shell_line_still_has_no_attachments() {
     assert!(chat.writes.is_empty());
     assert_eq!(chat.error, Some(submission::REMOVE_ATTACHMENTS));
 }
+
+#[test]
+fn a_built_in_that_takes_free_text_takes_attached_files_too() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\a.txt")));
+    chat.editor.insert("/btw what is this");
+    AppState::submit_slash(tab, now, "/btw what is this", true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.writes, [br"/btw what is this C:\a.txt".to_vec()]);
+}
