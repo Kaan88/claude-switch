@@ -411,6 +411,9 @@ as the second account, Windows Terminal, the desktop hand-over.
     Shells, Files, Outputs) with count badges. Where the two differ, keep the better one: the
     terminal's Files view is plainer than Chat's (which has diffs), so match both to the better
     design and implementation.
+  - Windows notifications: the app label and the title both say "Claude Switch", and only the
+    third line names the session. Put the session's name in the title and what happened in the
+    body; the app label alone says Claude Switch.
   - Workers tab: show MCP-task agents (OpenCode jobs) together with normal agents. OpenCode agents
     already give message output like normal agents, so they can share one list and one card.
 
