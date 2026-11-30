@@ -10,8 +10,8 @@
 //! - with nothing known about the last sync (the first run), the master's version wins.
 //!
 //! A file that is not valid JSON is never copied and never replaced, every replaced
-//! `settings.json` is backed up first, and from `.claude.json` only the [`PREFS`] are touched,
-//! and only when their value differs.
+//! `settings.json` is backed up first, and from `.claude.json` only the [`PREFS`] and the user-scope
+//! `mcpServers` ([`MCP`]) are touched, and only when their value differs.
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -38,6 +38,11 @@ pub const PREFS: [&str; 14] = [
     "todoFeatureEnabled",
     "verbose",
 ];
+
+/// The user-scope MCP servers in `.claude.json`, kept the same like a preference, as one value (the
+/// master's entries win as a whole). Project-scope servers (under `projects`) are never touched.
+/// An empty list, or anything but an object, is no copy: it never spreads, it is filled in.
+pub const MCP: &str = "mcpServers";
 
 /// How many backups of replaced `settings.json` files are kept.
 const BACKUPS: usize = 30;
@@ -433,7 +438,7 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
     // The preferences this sync sets in each file, and the values it replaces there.
     let mut set: Vec<Vec<&str>> = vec![Vec::new(); files.len()];
     let mut replaced: Vec<Map<String, Value>> = vec![Map::new(); files.len()];
-    for key in PREFS {
+    for key in PREFS.iter().copied().chain([MCP]) {
         let stale: Vec<bool> = files
             .iter()
             .map(|(account, _, map)| {
@@ -446,7 +451,11 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
             .zip(&stale)
             .map(|((account, path, map), stale)| Copy {
                 account,
-                value: map.get(key).cloned().filter(|_| !stale),
+                value: map
+                    .get(key)
+                    .cloned()
+                    .filter(|v| key != MCP || v.as_object().is_some_and(|o| !o.is_empty()))
+                    .filter(|_| !stale),
                 written: written(path),
                 exists: true,
                 bom: false,
@@ -502,7 +511,7 @@ pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Rep
             }
         }
     }
-    for key in PREFS {
+    for key in PREFS.iter().copied().chain([MCP]) {
         let to: Vec<String> =
             wrote.iter().filter(|(_, set)| set.contains(&key)).map(|(slug, _)| (*slug).to_owned()).collect();
         if !to.is_empty() {
@@ -1298,5 +1307,111 @@ mod fill_tests {
         put(&file(&home), r#"{"verbose":false,"numStartups":1}"#);
         sync(&roots, &config, &config.settings_share).unwrap();
         assert_eq!(pref(&main), json!(false));
+    }
+
+    fn mcp_file(roots: &Roots, account: &Account) -> PathBuf {
+        crate::accounts::claude_json(roots, account)
+    }
+
+    fn mcp_of(roots: &Roots, account: &Account) -> Value {
+        read_json_bom(&mcp_file(roots, account)).unwrap().0["mcpServers"].clone()
+    }
+
+    fn opencode(env: bool) -> Value {
+        let mut server = json!({"command": "node", "args": ["opencode.js"]});
+        if env {
+            server["env"] = json!({"OPENCODE_TASKS": "1"});
+        }
+        json!({"opencode": server})
+    }
+
+    #[test]
+    fn the_user_scope_mcp_servers_follow_the_master_and_a_change_anywhere_and_nothing_else_moves() {
+        let (_t, roots, config) = shared();
+        let [main, work, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+        let projects = json!({"C:/x": {"mcpServers": {"own": {"command": "p"}}, "n": 1}});
+        put(&mcp_file(&roots, &main), &json!({"mcpServers": opencode(true), "numStartups": 9}).to_string());
+        put(
+            &mcp_file(&roots, &work),
+            &json!({"mcpServers": opencode(false), "numStartups": 2, "projects": projects}).to_string(),
+        );
+        // A file with a byte-order mark: kept.
+        let mut bytes = BOM.to_vec();
+        bytes.extend(json!({"numStartups": 3}).to_string().into_bytes());
+        std::fs::write(mcp_file(&roots, &home), bytes).unwrap();
+
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(report.prefs, [(MCP.to_owned(), vec!["work".to_owned(), "home".to_owned()])]);
+        assert!([&main, &work, &home].iter().all(|a| mcp_of(&roots, a) == opencode(true)), "the master's won");
+        let w = read_json(&mcp_file(&roots, &work)).unwrap();
+        assert_eq!((&w["numStartups"], &w["projects"]), (&json!(2), &projects), "the rest of the file");
+        assert!(std::fs::read(mcp_file(&roots, &home)).unwrap().starts_with(BOM));
+        assert_eq!(read_json_bom(&mcp_file(&roots, &home)).unwrap().0["numStartups"], 3);
+        assert_eq!(sync(&roots, &config, &config.settings_share).unwrap(), Report::default());
+
+        // A server added in Work goes to the others.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut servers = opencode(true);
+        servers["web"] = json!({"type": "http", "url": "https://example.invalid"});
+        let mut w = read_json(&mcp_file(&roots, &work)).unwrap();
+        w["mcpServers"] = servers.clone();
+        put(&mcp_file(&roots, &work), &w.to_string());
+        sync(&roots, &config, &config.settings_share).unwrap();
+        assert!([&main, &home].iter().all(|a| mcp_of(&roots, a) == servers));
+        // The variable lost again in Home (as happened): that is a change, and goes everywhere too.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut h = read_json_bom(&mcp_file(&roots, &home)).unwrap().0;
+        h["mcpServers"]["opencode"].as_object_mut().unwrap().remove("env");
+        put(&mcp_file(&roots, &home), &h.to_string());
+        sync(&roots, &config, &config.settings_share).unwrap();
+        assert!(mcp_of(&roots, &main)["opencode"].get("env").is_none());
+    }
+
+    #[test]
+    fn mcp_servers_never_spread_from_a_missing_empty_or_unreadable_file() {
+        let (_t, roots, config) = shared();
+        let [main, work, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+        for account in [&main, &work, &home] {
+            put(&mcp_file(&roots, account), &json!({"mcpServers": opencode(true)}).to_string());
+        }
+        sync(&roots, &config, &config.settings_share).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Main (the master) has no key, Work an empty list, Home a file that is not JSON.
+        put(&mcp_file(&roots, &main), r#"{"numStartups":1}"#);
+        put(&mcp_file(&roots, &work), r#"{"mcpServers":{}}"#);
+        put(&mcp_file(&roots, &home), "{ not json");
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(report.unreadable_prefs, ["home"]);
+        assert_eq!(std::fs::read_to_string(mcp_file(&roots, &home)).unwrap(), "{ not json");
+        // Nothing spread from them (Main and Work are left as they are), and Home is untouched.
+        assert!(!report.spread());
+        assert_eq!(read_json(&mcp_file(&roots, &main)).unwrap(), json!({"numStartups": 1}));
+        assert_eq!(read_json(&mcp_file(&roots, &work)).unwrap(), json!({"mcpServers": {}}));
+        // Home is readable again, still holding the old list: it is no change, and nothing is spread.
+        put(&mcp_file(&roots, &home), &json!({"mcpServers": opencode(true)}).to_string());
+        assert!(!sync(&roots, &config, &config.settings_share).unwrap().spread());
+        assert_eq!(read_json(&mcp_file(&roots, &main)).unwrap(), json!({"numStartups": 1}));
+    }
+
+    #[test]
+    fn mcp_servers_in_a_file_that_could_not_be_written_are_behind_and_do_not_undo_the_change() {
+        let (_t, roots, config) = shared();
+        let [main, work, home] = [0, 1, 2].map(|i| config.accounts[i].clone());
+        for account in [&main, &work, &home] {
+            put(&mcp_file(&roots, account), &json!({"mcpServers": opencode(false)}).to_string());
+        }
+        sync(&roots, &config, &config.settings_share).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&mcp_file(&roots, &main), &json!({"mcpServers": opencode(true)}).to_string());
+        read_only(&mcp_file(&roots, &home), true);
+        let first = sync(&roots, &config, &config.settings_share).unwrap_err();
+        let again = sync_in_turn(&roots, &config, &config.settings_share);
+        read_only(&mcp_file(&roots, &home), false);
+        assert!(matches!(first, Refusal::Io(_)));
+        assert!(again.failed.iter().any(|f| f.slug == "home" && f.part == Part::Prefs));
+        assert_eq!(mcp_of(&roots, &main), opencode(true), "Home's old list did not come back");
+        assert_eq!(mcp_of(&roots, &work), opencode(true));
+        sync(&roots, &config, &config.settings_share).unwrap();
+        assert_eq!(mcp_of(&roots, &home), opencode(true));
     }
 }

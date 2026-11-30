@@ -105,7 +105,8 @@ A further account **shares** with the first, so nothing has to be kept in step b
   `CLAUDE.md`, `keybindings.json`;
 - copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
   (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
-- the first account's `mcpServers` seeds a missing secondary `.claude.json`; existing Claude-owned
+- the user-scope `mcpServers` of `.claude.json`: seeded into a missing secondary file, then kept the
+  same by the settings sync (below); existing Claude-owned
   files are never overwritten, since Claude doesn't participate in the app's locks;
 - never shared: `.credentials.json`, `oauthAccount`, `sessions`.
 
@@ -122,6 +123,19 @@ change of the shared settings, so it is replaced by them (backed up) rather than
 A file that is not valid JSON is read once more a moment later (Claude Code may have been saving it)
 and then left alone, as before; that account keeps its place, so its next copy is still a change. A
 UTF-8 byte-order mark is read past and kept when the file is written back.
+
+**The user-scope MCP servers are kept the same too.** `mcpServers` of `.claude.json` is synced as
+one more value beside the `/config` choices (`settings_sync::MCP`), under the same rules: the
+master's list wins the first sync, a list changed in one account goes to the others, and a
+`.claude.json` that could not be written is behind, not changed. Only that key is written, after
+reading the file again, its byte-order mark kept; every other key stays, the `projects` entries
+(project-scope servers) included. A missing key, an empty `{}` or a file that is not JSON is no
+copy: it never spreads, and nothing is written for it (so removing the last server in one account
+does not remove it elsewhere; remove it in each). The list is one value: two accounts that changed
+it between syncs do not merge, the master's (else the newest) list wins whole, and the other's
+change is lost; this was chosen over a per-server merge, which could not tell a deleted server from
+one the others never had. An account with no `.claude.json` yet is seeded by `share::sync_mcp`,
+then synced.
 
 **A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
 (`settings_sync::set`) and on its Advanced page (`cc_config::save`) each sync first, write, then
