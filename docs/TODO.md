@@ -347,6 +347,13 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **MCP servers drift between accounts** (owner, 2026-11-30: "this shouldn't happen"). Switch
+  copies `mcpServers` from the first account's `.claude.json` into a further account only once
+  (`share.rs`, before that account has its own file) and never again. kaankasim's `opencode` entry
+  had lost `OPENCODE_TASKS=1`, so its sessions ran OpenCode jobs without MCP tasks and got no
+  notice when a job ended. Fixed by hand in that file. Sync `mcpServers` like the shared settings
+  (the master's entries win, under the same safety rules as settings sync), or at least show on the
+  Claude Code page when an account's servers differ from the master's.
 - **A time on each message in Chat** (owner, 2026-11-30). Put the message's time before its Copy
   and Branch buttons, small and in a muted colour, so it does not draw the eye.
 - **Copy and Branch missing on the last message** (owner, 2026-11-30, defect). When the last reply
