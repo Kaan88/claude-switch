@@ -125,6 +125,23 @@ Entries are added here as each branch lands.
 - **#5 toolkit guide** in `CLAUDE.md`/`AGENTS.md` (docs only).
 - How each was rebased onto main and any conflict resolutions (Sonnet).
 
+## Goal review handoff (Astra; still for Fable)
+
+Read `view/chat/goal.rs` (`read`, `current_sample`, `work_hold`) and the `review_` tests in
+`view/chat/goal/tests.rs` first. Follow `work_hold` to `TabAuto::goal_background` and the
+incremental background watcher. The original ten-minute shell release and the MCP Resume
+exemption no longer apply. Then read the echo check and `submit_enter_kind` in `submission.rs`:
+the session's goal-over notice counts at Enter, including sends with file paths or pictures.
+
+The regression cases use synthetic transcripts and recorded screens. Still worth exercising
+against CLI 2.1.332: `/btw`, a permission dialog appearing during echo, a long job reporting
+across `/clear`, and a real multiline paste with an attachment. ConPTY writes and CLI state
+changes have no shared transaction. An unreported asynchronous Stop hook and an identical
+hand-typed replacement for a lost reminder cannot be positively identified from the records.
+Check responsiveness on a large transcript with embedded pictures: the goal's incremental
+scan yields between records, so one large record can take longer than its four-millisecond budget.
+The one-time end notice is session-scoped in memory and does not survive a restart.
+
 ## Done
 
 (none yet)

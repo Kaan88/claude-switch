@@ -402,11 +402,15 @@ impl Cursor {
             match front {
                 Left::Cursor(previous) => {
                     let previous = previous.clone();
-                    self.lefts.pop_front();
-                    let Ok(mut old) = previous.lock() else {
-                        self.uncertain = true; // Its entries are unknown.
-                        continue;
+                    let mut old = match previous.try_lock() {
+                        Ok(old) => old,
+                        Err(std::sync::TryLockError::WouldBlock) => return Some(Background::Scanning),
+                        Err(_) => {
+                            self.lost_front();
+                            continue;
+                        }
                     };
+                    self.lefts.pop_front();
                     // It was first in line, so its carry is where this one starts.
                     self.carry = std::mem::take(&mut old.carry);
                     self.uncertain |= old.uncertain;
@@ -484,6 +488,10 @@ fn scan_background(
     yield_now: &dyn Fn() -> bool,
 ) -> Background {
     let Ok(mut cursor) = cursor.lock() else { return Background::Unreadable };
+    scan_locked(&mut cursor, file, floor, yield_now)
+}
+
+fn scan_locked(cursor: &mut Cursor, file: &std::path::Path, floor: u64, yield_now: &dyn Fn() -> bool) -> Background {
     if let Some(scanning) = cursor.settle(yield_now) {
         return scanning;
     }
@@ -527,6 +535,27 @@ enum BackgroundGate {
 }
 
 impl TabAuto {
+    /// The same incremental journal as automatic handover. On the UI thread a busy
+    /// worker or an unfinished scan means wait, never assume the process is clear.
+    pub(crate) fn goal_background(&self, file: Option<&std::path::Path>, awaiting: bool) -> Option<&'static str> {
+        let until = Instant::now() + Duration::from_millis(4);
+        let yield_now = || Instant::now() >= until;
+        let Ok(mut cursor) = self.background_cursor.try_lock() else { return Background::Scanning.why() };
+        if let Some(file) = file {
+            let floor = self.attachment.as_ref().map_or(0, |a| a.floor);
+            return scan_locked(&mut cursor, file, floor, &yield_now).why();
+        }
+        if awaiting {
+            if let Some(state) = cursor.settle(&yield_now) {
+                return state.why();
+            }
+            if cursor.uncertain {
+                return Background::Unreadable.why();
+            }
+            return cursor.carry.open().and_then(|work| Background::Open(work).why());
+        }
+        None
+    }
     /// Attaches the tab to `session`, with its verified transcript `file` once known. `follows`:
     /// the same process went on from the attached session (`/clear`, `/resume`, an in-place
     /// handover), so the work it launched there carries into this attachment.
@@ -852,13 +881,8 @@ impl AppState {
         forget_covers_except(&self.summaries_in_use());
         // Tabs started with compaction off stay watched even after the setting goes Off.
         let watched = self.tabs.list.iter().any(watching);
-        let settling: Vec<_> = self
-            .tabs
-            .list
-            .iter()
-            .filter(|t| t.auto.managed && t.auto.settling())
-            .map(|t| t.auto.background_cursor.clone())
-            .collect();
+        let settling: Vec<_> =
+            self.tabs.list.iter().filter(|t| t.auto.settling()).map(|t| t.auto.background_cursor.clone()).collect();
         if !watched && settling.is_empty() || self.source.is_demo() {
             return;
         }

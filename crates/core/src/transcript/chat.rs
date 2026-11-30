@@ -9,7 +9,7 @@ const TURN_BOUNDARIES: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnBoundary {
     Delivery,
-    AssistantEnd,
+    AssistantEnd(Option<usize>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,8 @@ pub enum Phase {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatInfo {
+    /// File position and modification time of the last complete main transcript sample.
+    pub sample: Option<(u64, std::time::SystemTime)>,
     pub generation: u64,
     pub latest: Option<(u64, Phase)>,
     pub prompt: Option<u64>,
@@ -74,7 +76,7 @@ impl ChatInfo {
         }
         self.boundaries
             .range((std::ops::Bound::Excluded(prompt), std::ops::Bound::Excluded(next)))
-            .take_while(|(_, kind)| **kind == TurnBoundary::AssistantEnd)
+            .take_while(|(_, kind)| matches!(kind, TurnBoundary::AssistantEnd(_)))
             .map(|(&at, _)| at)
             .last()
             .map_or(PriorTurn::Missing, PriorTurn::Ended)
@@ -87,6 +89,14 @@ impl ChatInfo {
         {
             self.boundaries_evicted_through = self.boundaries_evicted_through.max(Some(at));
         }
+    }
+
+    /// A recorded end speaks only through its actual last block, including invisible blocks.
+    pub fn ends_with(&self, id: super::ItemId) -> bool {
+        self.boundaries.get(&id.offset).map_or(
+            self.sample.is_none(),
+            |kind| matches!(kind, TurnBoundary::AssistantEnd(Some(block)) if *block == id.block),
+        )
     }
 
     pub fn usage_offset(&self) -> Option<u64> {

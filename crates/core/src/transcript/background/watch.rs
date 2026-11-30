@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{agent_waiting, mcp_start, start_tolerant as start, status, status_xml, stopped_id, valid_id};
+use super::{agent_waiting, mcp_start, start, status, status_xml, stopped_id, valid_id};
 use crate::transcript::{LineKind, blocks, chat, flag, incoming, message_line_with_meta, tail, tool_use};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum BackgroundWork {
 #[derive(Clone)]
 enum Call {
     Agent { background: bool },
-    Shell,
+    Shell { background: bool },
     Mcp,
     Workflow,
     Other,
@@ -53,6 +53,12 @@ struct Work {
 /// in-place handover): it keeps running and reports into the session that follows.
 #[derive(Clone, Default)]
 pub struct BackgroundCarry(Work);
+
+impl BackgroundCarry {
+    pub fn open(&self) -> Option<BackgroundWork> {
+        self.0.open()
+    }
+}
 
 pub struct BackgroundWatch {
     path: PathBuf,
@@ -151,7 +157,8 @@ impl BackgroundWatch {
 impl Work {
     fn record(&mut self, kind: LineKind, record: &Value) {
         if let Some(payload) = incoming::task_payload(kind, record) {
-            let field = |name| incoming::field(payload, name);
+            let header = super::header(payload);
+            let field = |name| incoming::field(header, name);
             if !agent_waiting(field("summary")) && field("status").and_then(|s| status(s, None)).is_some() {
                 self.ended(field("task-id"), field("tool-use-id"));
             }
@@ -178,7 +185,7 @@ impl Work {
             for (tool, name, input) in blocks(content).filter_map(tool_use) {
                 let call = match name {
                     "Agent" | "Task" => Call::Agent { background: input["run_in_background"] == true },
-                    "Bash" | "PowerShell" => Call::Shell,
+                    "Bash" | "PowerShell" => Call::Shell { background: input["run_in_background"] == true },
                     "SendMessage" => {
                         let Some(target) = input["to"].as_str().or(input["recipient"].as_str()).filter(|s| valid_id(s))
                         else {
@@ -259,10 +266,8 @@ impl Work {
                     }
                 }
             }
-            Call::Shell => {
-                if let Some(shell) =
-                    chat::result_text(content).find_map(|s| start(s, structured)).or_else(|| start("", structured))
-                {
+            Call::Shell { background } => {
+                if let Some(shell) = start(content, structured).filter(|s| background || s.sure) {
                     self.shells.insert(shell.id);
                 }
             }
@@ -394,6 +399,101 @@ mod tests {
             BackgroundProgress::Ready(open) => Ok(open),
             _ => panic!("an unbudgeted scan must finish"),
         }
+    }
+
+    #[test]
+    fn review_chat_and_watch_agree_on_id_only_moves_and_terminal_reports() {
+        use crate::transcript::{Reader, ShellStatus};
+        let dir = TempDir::new("goal-parity");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |r| writeln!(file, "{r}").unwrap();
+        append(call("ps", "PowerShell", json!({"command":"build"})));
+        append(result("ps", json!("no output path"), json!({"backgroundTaskId":"b1"})));
+        let chat =
+            || Reader::open(&path, 8192).unwrap().background_shells().iter().any(|s| s.status == ShellStatus::Running);
+        assert!(chat() && open(&path).unwrap() == Some(BackgroundWork::Shell));
+        append(call("stop", "TaskStop", json!({"task_id":"b1"})));
+        append(result("stop", json!("stopped"), json!({"task_id":"b1","task_type":"local_bash"})));
+        assert!(!chat() && open(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn review_progress_and_agent_wait_reports_leave_the_launch_open_in_both_readers() {
+        use crate::transcript::Reader;
+        let dir = TempDir::new("goal-agent-progress");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |r| writeln!(file, "{r}").unwrap();
+        append(call("a", "Agent", json!({})));
+        append(result("a", json!("started"), json!({"agentId":"fixture","status":"async_launched"})));
+        for (status, summary) in
+            [("running", "running"), ("completed", "Agent \"fixture\" is waiting on its own background work")]
+        {
+            append(notice("fixture", Some("a"), status, summary));
+            assert_eq!(open(&path).unwrap(), Some(BackgroundWork::Agent));
+            assert!(Reader::open(&path, 8192).unwrap().launched()[0].open);
+        }
+        append(notice("fixture", Some("a"), "completed", "finished"));
+        assert_eq!(open(&path).unwrap(), None);
+        assert!(!Reader::open(&path, 8192).unwrap().launched()[0].open);
+    }
+
+    #[test]
+    fn review_report_body_and_unrelated_stop_result_cannot_close_work() {
+        use crate::transcript::Reader;
+        let dir = TempDir::new("goal-task-header");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |r| writeln!(file, "{r}").unwrap();
+        append(call("wf", "Workflow", json!({})));
+        append(result(
+            "wf",
+            json!("started"),
+            json!({"status":"async_launched","taskId":"fixture","taskType":"local_workflow"}),
+        ));
+        append(json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":
+            "<task-notification><task-id>other</task-id><status>completed</status><result>Example: <tool-use-id>wf</tool-use-id></result></task-notification>"}}));
+        assert_eq!(open(&path).unwrap(), Some(BackgroundWork::Workflow));
+        append(call("stop", "TaskStop", json!({"task_id":"other"})));
+        append(result("stop", json!("not this task"), json!({"task_id":"fixture","task_type":"local_workflow"})));
+        assert!(Reader::open(&path, 8192).unwrap().launched()[0].open);
+    }
+
+    #[test]
+    fn review_task_output_is_not_a_completion_header() {
+        use crate::transcript::{Reader, ShellStatus};
+        let dir = TempDir::new("goal-observe-output");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        for record in [
+            call("shell", "Bash", json!({"command":"build"})),
+            result("shell", json!("started"), json!({"backgroundTaskId":"b1"})),
+            call("query", "TaskOutput", json!({"task_id":"b1"})),
+            result(
+                "query",
+                json!(
+                    "<retrieval_status>not_ready</retrieval_status>\n<task_id>b1</task_id>\n<output>example: <status>completed</status></output>"
+                ),
+                Value::Null,
+            ),
+        ] {
+            writeln!(file, "{record}").unwrap();
+        }
+        let chat = Reader::open(&path, 8192).unwrap().background_shells()[0].status;
+        assert_eq!((chat, open(&path).unwrap()), (ShellStatus::Running, Some(BackgroundWork::Shell)));
+        for record in [
+            call("again", "TaskOutput", json!({"task_id":"b1"})),
+            result(
+                "again",
+                json!("<task_id>b1</task_id><status>completed</status><output>still running</output>"),
+                Value::Null,
+            ),
+        ] {
+            writeln!(file, "{record}").unwrap();
+        }
+        let chat = Reader::open(&path, 8192).unwrap().background_shells()[0].status;
+        assert_eq!((chat, open(&path).unwrap()), (ShellStatus::Finished(None), None));
     }
 
     #[test]

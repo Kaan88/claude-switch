@@ -299,6 +299,7 @@ impl Reader {
 
     pub fn chat(&self) -> ChatInfo {
         let mut info = self.view.chat.clone();
+        info.sample = self.tail.sample();
         info.generation = self.view.generation;
         let newest = self.view.active.newest();
         info.continued_in =
@@ -672,8 +673,7 @@ impl View {
         // origins that are not the user's. `turnOrigin` is on a turn's first record, and on the
         // summary of a compaction made inside the turn, which starts none.
         let starts_turn = match value["turnOrigin"].as_str() {
-            Some("peer" | "task_notification") => incoming_user,
-            Some("scheduled" | "auto_continuation" | "host_synthetic" | "system") => {
+            Some("peer" | "task_notification" | "scheduled" | "auto_continuation" | "host_synthetic" | "system") => {
                 kind == LineKind::User && !flag(&value, "isCompactSummary")
             }
             _ => false,
@@ -848,10 +848,9 @@ impl View {
                     if self.results.get(tool).is_none_or(|(previous, _)| *previous < at) {
                         // The command was moved to the background while it ran: the notice is
                         // in the result's own text, after what the command had printed.
-                        let moved = (result.state == ToolState::Ok && structured["backgroundTaskId"].is_string())
-                            .then(|| blocks(content).find(|block| block["type"] == "tool_result"))
-                            .flatten()
-                            .and_then(|block| background::moved(&block["content"], structured));
+                        let moved = (result.state == ToolState::Ok)
+                            .then(|| &content[at.block]["content"])
+                            .and_then(|content| background::start(content, structured));
                         if let Some(start) = moved {
                             self.background.moved(tool, start);
                         }
@@ -877,7 +876,12 @@ impl View {
                 };
                 self.chat.observe(offset, phase);
                 if phase == ChatPhase::EndTurn {
-                    self.chat.boundary(offset, chat::TurnBoundary::AssistantEnd);
+                    let last = if content.is_string() {
+                        Some(0)
+                    } else {
+                        content.as_array().and_then(|blocks| blocks.len().checked_sub(1))
+                    };
+                    self.chat.boundary(offset, chat::TurnBoundary::AssistantEnd(last));
                 }
                 if let Some(markdown) = content.as_str().filter(|s| !s.is_empty()) {
                     self.add(

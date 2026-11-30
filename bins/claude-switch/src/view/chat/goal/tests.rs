@@ -129,7 +129,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     set(&mut f);
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "kept with the session");
     reminded(&mut f);
-    turn(&mut f, 100, "All 41 tests pass.\n\n**GOAL STATUS: MET**");
+    turn(&mut f, 100, "All 41 tests pass.\n\nGOAL STATUS: MET");
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).status, Status::Met);
@@ -825,7 +825,7 @@ fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
     let mut f = live();
     f.app.config.chat.goal_nudges = 1;
     set(&mut f);
-    ends_with(&mut f, "**GOAL STATUS: WAITING** — the worker has not reported");
+    ends_with(&mut f, "GOAL STATUS: WAITING - the worker has not reported");
     assert_eq!(line(&goal(&mut f), 1).label, "Goal · waiting");
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
     assert!(f.tab().goal_watches(), "a hidden waiting tab observes its deliveries");
@@ -902,7 +902,7 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
 }
 
 #[test]
-fn resuming_an_mcp_pause_bypasses_the_timed_out_ids_in_both_send_gates_but_not_new_jobs() {
+fn resuming_an_mcp_pause_still_waits_for_the_job_to_report() {
     let mut f = live();
     set(&mut f);
     let model = &mut f.tab().pane.as_mut().unwrap().model;
@@ -910,11 +910,12 @@ fn resuming_an_mcp_pause_bypasses_the_timed_out_ids_in_both_send_gates_but_not_n
     tick(&mut f, SECOND);
     tick(&mut f, goal::BACKGROUND_WAIT);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
-    // The transcript has gone on past the task's call by the time the user resumes. Resume skips
-    // the task the goal timed out on (only that one: see the test after this one).
     answer(&mut f, 50, "The task is still running.");
     let id = f.tab().id;
     f.app.toggle_goal(id);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks[0].status = McpStatus::Completed;
     reminded(&mut f);
     turn(&mut f, 100, "I started a new job.");
     f.tab().pane.as_mut().unwrap().model.mcp_tasks.push(mcp_task(120, "k-new"));
@@ -1031,7 +1032,7 @@ fn a_carried_goal_in_a_new_tab_waits_at_idle_for_the_handover_prompt() {
     f.tab().resume_id = Some(NEW.into());
     f.tab().pane.as_mut().unwrap().model.chat = Default::default();
     tick(&mut f, SECOND);
-    tick(&mut f, goal::RECORD_WAIT * 2);
+    tick(&mut f, goal::RECORD_WAIT / 2);
     assert_eq!(goal(&mut f).status, Status::Active);
     assert_eq!(goal(&mut f).hold, Some("waiting for the handover's first message"));
     assert!(f.writes().is_empty());
@@ -1238,7 +1239,7 @@ fn a_status_line_before_a_tool_call_or_a_thinking_only_end_is_not_the_turns_word
 }
 
 #[test]
-fn an_mcp_task_skipped_once_stays_skipped_when_the_goal_is_edited_but_new_ones_hold() {
+fn an_edit_still_waits_for_the_original_task_after_another_job_reports() {
     let mut f = live();
     set(&mut f);
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-stuck")];
@@ -1253,9 +1254,12 @@ fn an_mcp_task_skipped_once_stays_skipped_when_the_goal_is_edited_but_new_ones_h
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
     f.tab().pane.as_mut().unwrap().model.mcp_tasks[1].status = McpStatus::Reported;
-    // Edited: the stuck task stays skipped.
+    // Edited: the original task is still open.
     let now = f.now;
     f.app.set_goal(now, id, "Make the tile cache tests pass, then ship");
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "an edit cannot bypass the running task");
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks[0].status = McpStatus::Completed;
     tick(&mut f, SECOND);
     assert_eq!(f.writes().len(), 1, "the edited goal's reminder goes");
 }
@@ -1383,6 +1387,276 @@ fn handed_over(f: &mut Live, told: Option<&goal::Handover>) {
 
 fn told(goal_text: &str) -> goal::Handover {
     goal::Handover::new(&format!("{HANDOVER}\n\n{}", goal::handover_section(goal_text)), HANDOVER.into())
+}
+
+#[test]
+fn review_handover_prompt_before_any_answer_is_safe() {
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    transcript(&mut f, "goal-first-only", &[rows::user(HANDOVER)]);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn review_handover_does_not_read_past_an_invisible_final_record() {
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    transcript(
+        &mut f,
+        "goal-first-hidden",
+        &[
+            rows::user(HANDOVER),
+            rows::text("GOAL STATUS: MET"),
+            serde_json::json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"redacted_thinking","data":"opaque"}]}}),
+        ],
+    );
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_ne!(goal(&mut f).status, Status::Met);
+}
+
+#[test]
+fn review_a_thought_after_the_status_in_the_same_answer_invalidates_it() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    transcript(
+        &mut f,
+        "goal-last-block",
+        &[
+            rows::user(&goal::nudge(GOAL)),
+            serde_json::json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[
+            {"type":"text","text":"GOAL STATUS: MET"},{"type":"thinking","thinking":"Still working"}]}}),
+        ],
+    );
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_ne!(goal(&mut f).status, Status::Met);
+}
+
+#[test]
+fn review_active_shell_during_echo_cannot_receive_enter() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        tool: ItemId { offset: 5, block: 0 },
+        id: "b1".into(),
+        command: "build".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    input_holds(&mut f, &goal::nudge(GOAL));
+    tick(&mut f, SECOND / 10);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn review_notice_belongs_to_the_session_that_heard_the_goal() {
+    let mut f = cleared_after_a_reminder();
+    f.tab().session = Some(NEW.into());
+    f.tab().resume_id = Some(NEW.into());
+    assert_eq!(user_sends(&mut f, "hello"), "hello");
+}
+
+#[test]
+fn review_notice_precedes_file_arguments_and_is_spent_only_on_enter() {
+    let mut f = cleared_after_a_reminder();
+    f.chat().chips.push(crate::view::chat::Chip::Path("C:/fixture".into()));
+    f.send("read this");
+    let writes = f.writes();
+    let paste = String::from_utf8_lossy(&writes[0]);
+    assert!(paste.starts_with(&format!("\x1b[200~{}\r\r", goal::OVER_NOTICE)), "{paste:?}");
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
+    f.show(crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER);
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+}
+
+#[test]
+fn review_clear_after_resume_or_informed_handover_retracts_the_protocol() {
+    for carried in [false, true] {
+        let mut f = live();
+        set(&mut f);
+        let id = f.tab().id;
+        if carried {
+            handed_over(&mut f, Some(&told(GOAL)));
+        } else {
+            reminded(&mut f);
+            f.app.toggle_goal(id);
+            f.app.toggle_goal(id);
+        }
+        f.app.clear_goal(id);
+        assert_eq!(f.tab().goal_over, goal::Over::Pending(if carried { NEW } else { OLD }.into()));
+    }
+}
+
+#[test]
+fn review_unread_transcript_suffix_holds_status_and_paste() {
+    use claude_switch_core::transcript::Reader;
+    use std::io::Write;
+    let root = crate::testing::Scratch::created("goal-unread");
+    let path = root.join("session.jsonl");
+    for reply in ["GOAL STATUS: MET", "More to do."] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "{}\n{}", rows::user(&goal::nudge(GOAL)), rows::text(reply)).unwrap();
+        let mut reader = Reader::open(&path, 8192).unwrap();
+        let pane = f.tab().pane.as_mut().unwrap();
+        pane.verified_path = Some(path.clone());
+        pane.model.chat = reader.chat();
+        pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+        assert!(current_sample(pane));
+        write!(file, "{{\"type\":").unwrap();
+        // Even if the reader has seen these bytes, they are not a complete record yet.
+        reader.poll().unwrap();
+        pane.model.chat = reader.chat();
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_eq!(goal(&mut f).status, Status::Active);
+        assert!(f.writes().is_empty());
+        tick(&mut f, goal::RECORD_WAIT);
+        assert!(matches!(goal(&mut f).status, Status::Paused(_)));
+        assert!(f.writes().is_empty());
+    }
+}
+
+#[test]
+fn review_launch_outside_chat_tail_still_holds_then_releases() {
+    use serde_json::json;
+    use std::io::Write;
+    let root = crate::testing::Scratch::created("goal-before-tail");
+    let path = root.join("session.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    for row in [
+        rows::tool_use(),
+        json!({"type":"user","toolUseResult":{"backgroundTaskId":"b1"},"message":{"content":[
+        {"type":"tool_result","tool_use_id":"toolu_1","content":"started"}]}}),
+        rows::text(&"x".repeat(9000)),
+        rows::text("Waiting."),
+    ] {
+        writeln!(file, "{row}").unwrap();
+    }
+    let reader = claude_switch_core::transcript::Reader::open(&path, 1024).unwrap();
+    let mut f = live();
+    f.tab().auto.attach(OLD, || 0, Some(&path), false);
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.verified_path = Some(path.clone());
+    pane.model.chat = reader.chat();
+    assert!(reader.background_shells().is_empty());
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "the chat tail missed the launch");
+    writeln!(file, "{}", json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}))
+        .unwrap();
+    let reader = claude_switch_core::transcript::Reader::open(&path, 1024).unwrap();
+    f.tab().pane.as_mut().unwrap().model.chat = reader.chat();
+    reminded(&mut f);
+}
+
+#[test]
+fn review_origin_without_a_renderable_envelope_still_starts_a_turn() {
+    for origin in ["task_notification", "peer"] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        transcript(
+            &mut f,
+            "goal-hidden-origin",
+            &[
+                rows::user(&goal::nudge(GOAL)),
+                rows::text("Not done."),
+                serde_json::json!({"type":"user","isMeta":true,"turnOrigin":origin,"message":{"content":"background update"}}),
+                rows::text("GOAL STATUS: MET"),
+            ],
+        );
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_ne!(goal(&mut f).status, Status::Met, "{origin}");
+    }
+}
+
+#[test]
+fn review_a_hidden_wakeup_is_not_an_empty_new_session() {
+    let mut f = live();
+    transcript(
+        &mut f,
+        "goal-wakeup-only",
+        &[serde_json::json!({"type":"user","isMeta":true,"turnOrigin":"scheduled",
+        "message":{"content":"check the job"}})],
+    );
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn review_a_second_copy_of_an_entered_reminder_cannot_supply_its_status() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let nudge = rows::user(&goal::nudge(GOAL));
+    transcript(
+        &mut f,
+        "goal-second-copy",
+        &[nudge.clone(), rows::text("Not finished."), nudge, rows::text("GOAL STATUS: MET")],
+    );
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn review_a_lost_first_handover_prompt_eventually_pauses() {
+    let mut f = live();
+    set(&mut f);
+    handed_over(&mut f, Some(&told(GOAL)));
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::BACKGROUND_WAIT);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn review_a_session_change_in_agent_view_detaches_the_goal() {
+    let mut f = live();
+    set(&mut f);
+    f.tab().pane.as_mut().unwrap().model.agent = Some("fixture".into());
+    f.tab().session = Some(NEW.into());
+    f.tab().resume_id = Some(NEW.into());
+    tick(&mut f, SECOND);
+    assert!(f.tab().goal.is_none());
+}
+
+#[test]
+fn review_a_goal_on_an_exited_process_does_not_stay_active() {
+    let mut f = live();
+    set(&mut f);
+    f.tab().term.ended = Some(mdshared_pty::Exit { code: Some(0), signal: None });
+    tick(&mut f, SECOND);
+    assert!(!goal(&mut f).active());
+}
+
+#[test]
+fn review_notice_paste_without_enter_is_still_pending() {
+    let mut f = cleared_after_a_reminder();
+    f.send("hello");
+    assert_eq!(pasted_notices(&f.writes()), 1);
+    f.show(PERM_READ_OUTSIDE);
+    f.pass(SECOND);
+    assert!(f.writes().is_empty());
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
 }
 
 #[test]
@@ -2082,7 +2356,7 @@ fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_i
         reminded(&mut f);
         assert_eq!(goal(&mut f).nudges, 2, "{name}");
     }
-    // A workflow that never reports pauses the goal after the wait, and Resume stops waiting for it.
+    // A workflow that never reports pauses the goal after the wait, and resume after it finishes.
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
@@ -2097,13 +2371,14 @@ fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_i
     tick(&mut f, SECOND);
     tick(&mut f, goal::BACKGROUND_WAIT);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
-    let note = "a background task has not reported; Resume stops waiting for it";
+    let note = "a background task has not reported; resume after it finishes";
     assert_eq!(goal(&mut f).state_note().as_deref(), Some(note));
     assert!(f.writes().is_empty());
     let id = f.tab().id;
     f.app.toggle_goal(id);
     idle(&mut f);
-    reminded(&mut f);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
     // One that was stopped (TaskStop) holds nothing.
     let mut f = live();
     set(&mut f);
@@ -2113,7 +2388,7 @@ fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_i
         rows::user(&goal::nudge(GOAL)),
         call("toolu_bg", "Workflow"),
         launched("toolu_bg", workflow),
-        call("toolu_stop", "TaskStop"),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_stop","name":"TaskStop","input":{"task_id":"wflow1"}}]}}),
         launched("toolu_stop", stop),
         rows::text("I stopped the workflow."),
     ];
@@ -2195,10 +2470,10 @@ fn a_met_goal_is_told_to_claude_once_with_the_users_next_message_and_never_alone
     turn(&mut f, 100, "All 41 tests pass.\n\nGOAL STATUS: MET");
     assert!(tick(&mut f, SECOND));
     assert_eq!(goal(&mut f).status, Status::Met);
-    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     // Nothing goes by itself, however long it rests.
     assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "never a turn of its own");
-    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     // The user's next message carries it.
     let sent = user_sends(&mut f, "Thanks, what changed?");
     assert_eq!(sent, goal::with_over_notice("Thanks, what changed?"));
@@ -2217,7 +2492,7 @@ fn a_cleared_goal_is_told_once_but_one_never_reminded_is_not() {
     let id = f.tab().id;
     f.app.clear_goal(id);
     assert!(f.tab().goal.is_none());
-    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "never a turn of its own");
     assert_eq!(user_sends(&mut f, "never mind"), goal::with_over_notice("never mind"));
     assert_eq!(f.tab().goal_over, goal::Over::Told);
@@ -2269,7 +2544,14 @@ fn a_slash_command_or_a_shell_line_does_not_use_up_the_notice() {
     let (now, tab) = (f.now, f.tab());
     tab.pane.as_mut().unwrap().chat.editor.set("/status".into());
     AppState::chat_send(tab, now, false);
-    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
+    let mut f = cleared_after_a_reminder();
+    user_turn(&mut f, 100, "previous", "done");
+    f.chat().shell_mode = true;
+    f.send("echo fixture");
+    let writes = f.writes();
+    assert!(!writes.is_empty() && pasted_notices(&writes) == 0);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
 }
 
 /// A goal that was reminded and cleared: the notice is pending.
@@ -2279,7 +2561,7 @@ fn cleared_after_a_reminder() -> Live {
     reminded(&mut f);
     let id = f.tab().id;
     f.app.clear_goal(id);
-    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     f
 }
 
@@ -2297,9 +2579,9 @@ fn a_draft_held_for_the_input_carries_the_notice_once_when_it_goes() {
     f.pass(SECOND);
     f.send("mine");
     assert!(f.chat().queue.is_some() && f.writes().is_empty());
-    assert_eq!(f.tab().goal_over, goal::Over::Pending, "waiting uses nothing up");
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()), "waiting uses nothing up");
     f.pass(SECOND);
-    assert!(f.writes().is_empty() && f.tab().goal_over == goal::Over::Pending);
+    assert!(f.writes().is_empty() && f.tab().goal_over == goal::Over::Pending(OLD.into()));
     // The input empties: the draft goes by itself, with the notice, once.
     f.show(PLAIN_IDLE);
     let mut all = Vec::new();
@@ -2332,7 +2614,7 @@ fn a_message_with_a_picture_carries_the_notice_once_or_leaves_it_pending() {
     AppState::chat_send(f.tab(), now, false);
     // Preparing the picture writes nothing, and uses nothing up.
     assert!(f.chat().image_wait.is_some() && f.writes().is_empty());
-    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
     let mut all = Vec::new();
     for round in 0..12 {
@@ -2348,9 +2630,10 @@ fn a_message_with_a_picture_carries_the_notice_once_or_leaves_it_pending() {
         all.extend(written);
         assert!(pasted_notices(&all) <= 1, "round {round}: {all:?}");
     }
+    assert_eq!(all.iter().filter(|w| w.as_slice() == b"\r").count(), 1);
     match f.tab().goal_over {
         goal::Over::Told => assert_eq!(pasted_notices(&all), 1, "{all:?}"),
-        goal::Over::Pending => panic!("still pending: {all:?}"),
+        goal::Over::Pending(_) => panic!("still pending: {all:?}"),
         goal::Over::None => panic!("the notice is never dropped"),
     }
 }

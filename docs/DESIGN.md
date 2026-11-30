@@ -1437,13 +1437,14 @@ its replies with the status line. When a goal that was reminded at least once en
 MET, or the user chose Clear goal), Switch tells Claude once, with the user's next message and
 never as a turn of its own: that message is sent with `[Claude Switch: the goal is over. Do not end
 your replies with a GOAL STATUS line any more.]` and a blank line in front of it (`goal::OVER_NOTICE`;
-`Tab::goal_over` is Pending, then Told). Nothing is sent while no message goes. A message that
+`Tab::goal_over` remembers the session). Nothing is sent while no message goes. A message that
 starts with `/`, a shell line, a message with attachments only and the goal's own reminders do
-not carry it and leave it pending; it counts as told once the paste has gone into the CLI's
-input, so a message given back to the box afterwards loses it rather than sending it twice. A
+not carry it and leave it pending. The notice comes before any attached file paths. It counts
+as told when Enter succeeds; a paste interrupted before Enter does not use it up. A
 goal set or taken up again forgets a notice not yet sent. Pause, the limit, BLOCKED and a
 WAITING sleep are not the end: the goal may go on, and no notice goes. A goal cleared before any
-reminder went has nothing to take back. A status line in a reply after the end changes nothing:
+reminder went has nothing to take back unless the session learned the protocol from its
+handover or an earlier reminder before a pause or edit. A status line after the end changes nothing:
 only an active goal reads one. Not kept across a restart of Switch. The
 notice is not the user's text: the transcript reader, the history list, search and handovers
 take it off the front of a prompt (`goal::without_over_notice`), so the bubble, copies, recall
@@ -1482,9 +1483,8 @@ the terminal within the last three seconds; a subagent's conversation open in th
 then sends to that agent and the model holds its records: nothing is read or sent until ‹ Back);
 and anything else that keeps the input from reading idle.
 
-**Background work.** After a turn ends, a running background shell holds the reminder for up to
-ten minutes. If the shell is still running then, Switch sends the reminder once the usual gate
-allows it; a server left running must not hold the goal for good. A background shell is a
+**Background work.** After a turn ends, a running background shell holds the reminder. After
+ten minutes Switch pauses instead of typing; Resume checks for open work again. A background shell is a
 `Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
 while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
 one the user sent there with Ctrl+B (a long build or test run most often gets there the first
@@ -1492,7 +1492,7 @@ way, and Claude then ends its turn to wait for it). A subagent still listed as
 running after the wait pauses the goal instead, since the agent may ask for permission. Switch
 also holds reminders while an MCP background task of the goal's is open. The result of a
 recorded MCP call names the task it moved to the background, and a notification with that task
-ID closes it regardless of status (a recorded stop also closes it). A task is the goal's when its
+ID and a terminal status closes it (a confirmed stop also closes it). A task is the goal's when its
 call is recorded at or past the goal's MCP point. A new goal takes that point from where the
 current Claude Code process attached to the session (the transcript's length when the tab first
 verified it, where a `/clear` or `/resume` in the same process found it, 0 for a new chat); when
@@ -1501,32 +1501,21 @@ task started by the turn running when the goal is set or edited, or by an earlie
 process, holds it, while one a process that is gone started (before a `/resume`) never does,
 however long it stays open without a notification. In a handover's new session the point is 0.
 It moves forward only on Resume of a goal read back after a restart (to where the current
-process attached, else the transcript's end). Resume from the MCP pause below skips exactly the
-task IDs the goal timed out on, so a task the user started while the goal was paused still holds
-it. Any other Resume skips nothing: a task the user's own turn started just before Resume still
-holds the reminder, and the submission gate still withdraws a reminder staged while it runs.
-Editing the goal (or setting another for the same session) keeps the skipped tasks, and the
-ones the goal had paused for if it was paused for MCP, so a stuck task does not hold every new
-wording of the goal for another ten minutes. The edited goal's MCP point is its own (where the
-process attached), never the old goal's. Tasks are matched by ID and start together, and a
-skipped task is forgotten once it is seen closed (reported, failed or stopped). Merely dropping
-out of the list does not count: a transcript read again from a later point (the reader keeps a
-bounded slice) may no longer hold a running task's start, and it would otherwise hold the goal
-again for ten minutes when it comes back. A wake from WAITING moves where answers are read from, not this point. The
+process attached, else the transcript's end). Resume and edit never exempt a task from the
+check. The safety check before paste and Enter uses the handover watcher, which can see work
+started before the chat reader's bounded history and work carried across `/clear`. An
+unreadable or unfinished record is not an all-clear. A wake from WAITING moves where answers are read from, not this point. The
 offsets are the main session's file only: with a subagent's conversation open, a goal is set or
 resumed only when that file can be measured (the model then holds the agent's records). A
 handover in place carries the goal only once the tab has followed the new session, and following
-replaces the model, so the old session's open tasks are gone by the new session's first step.
+replaces the chat model. The process watcher keeps work still open in the old session.
 Each task has its own ten-minute wait, from when it first holds a reminder (matched by ID and
 start), so one stuck task times out on time while others start and report around it. When any
-task's wait is over Switch pauses with a note instead of prompting Claude to poll; Resume then
-skips the tasks whose wait was over, and a task still within its wait holds the goal again with
-the time it has already waited (an edit of the goal keeps those times as well), so Resume or an
-edit never gives a task a fresh ten minutes. Tasks started later still hold it. If a notification starts a turn, Switch waits
+task's wait is over Switch pauses with a note instead of prompting Claude to poll. If a notification starts a turn, Switch waits
 for that turn to end before it sends.
 
 Workflows and background agents hold a reminder the same way, by the same rules and clocks as an
-MCP task (its point, the ten-minute wait of its own, the pause, what Resume and an edit skip).
+MCP task (its point, its ten-minute wait and the pause).
 The transcript records the launch in the call's result (`toolUseResult.status:
 "async_launched"`, with `taskId` and `taskType: "local_workflow"` for a workflow, `agentId` for
 an agent, also one Ctrl+B moved to the background), and the task is open until a
@@ -1539,8 +1528,8 @@ subagent (above, with its pause), one that ended is over, and only an agent neit
 anything about is held from the transcript. The terminal's list does not show a workflow, and
 cannot always be read. Monitors and wake-ups Claude scheduled hold nothing: a monitor may never
 end, and for a wake-up the reminder's WAITING is the answer. The goal's line then says "waiting
-for background tasks to report", and the pause "a background task has not reported; Resume stops
-waiting for it".
+for background tasks to report". A notice that an agent is waiting on its own work is not its
+completion, even if the envelope says `completed`.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
@@ -1573,8 +1562,8 @@ message (a `queued_command` record) into a turn something else started, such as 
 notification's, and that turn has ended. The reminder then started no turn of its own, so after
 the same minute it is sent once more; that turn gives no status, since the reminder did not start
 it. This happens once in a row: absorbed again before a reminder's own turn is seen, the goal
-pauses as before. A carried goal waiting for the handover's first prompt is not yet waiting
-for a missing turn end.
+pauses as before. A carried goal also pauses if its first prompt never arrives at an idle
+input. A goal on a terminal whose Claude Code process exited pauses.
 
 **How it stops by itself.** Each is a state of its own, shown on the chip:
 
@@ -1583,11 +1572,10 @@ for a missing turn end.
   on says nothing). Whose turn it is decides first, simply and strictly: outside a handover's
   first turn, a status counts only from a turn whose own starting prompt is this goal's reminder
   for its current text, recorded at or after the goal's start (where it was set, edited or
-  resumed), and only once Switch itself entered such a reminder since then. Reminders are told
-  apart by their text alone, so a copy of the reminder's words typed by hand cannot be told from
-  Switch's own: before Switch has entered a reminder since the goal was set, edited or resumed,
-  such a copy gives no status, but once Switch has entered one, a hand-typed copy recorded after
-  it reads as that reminder. A turn the user, a task notification, a peer message, a reminder for an older
+  resumed), and only once Switch itself entered such a reminder since then. Two starting
+  prompts with the same words after one Enter mean somebody else took over. If the real
+  reminder was lost, an identical hand-typed replacement has no distinguishing mark.
+  A turn the user, a task notification, a peer message, a reminder for an older
   wording or anything else started never gives a status, whatever it ends with; its end only lets
   the next reminder go. So an edit while a reminder is held, a new goal after a met one, or an
   edit racing an old reminder's record cannot be met by words about what was asked before. The
@@ -1675,16 +1663,10 @@ for a missing turn end.
     read: instructions repeated back, recaps ("Last time I wrote: GOAL STATUS: MET"),
     checklists, headings and negations anywhere else cannot trigger anything, and a status line
     followed by any other line says nothing.
-  - The line is `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or `GOAL STATUS: WAITING -
-    <what for>`, keyword and value in any case and spacing aside. It may be wrapped in `**…**`,
-    `_…_` or single backticks, whole or around `GOAL STATUS: <value>` (`**GOAL STATUS:
-    BLOCKED** - no key`), and may end in spaces. Before the reason the separator is `-`, `—`, `–`
-    or `:`. BLOCKED needs a reason (shown on the chip's line, at most 200 characters plus an
-    ellipsis); WAITING may have one. A question mark inside a BLOCKED reason is fine: Claude
-    often asks the user which way to go.
-  - MET counts only with nothing after it but a full stop or exclamation mark. Anything else
-    (`GOAL STATUS: MET — not yet`, `MET when…`, `MET?`, `NOT MET`, `METRICS`), a list marker,
-    heading mark, emoji, quotation mark or word before `GOAL`, or any other value says nothing.
+  - The plain line is exactly `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED - <why>` or
+    `GOAL STATUS: WAITING - <what for>`, with a real reason in the latter two cases.
+    Capitalization, spaces and the ASCII dash are part of the protocol. Markdown decoration,
+    list examples, HTML comments, extra punctuation and a bare WAITING do not count.
 
   Nothing read is one more reminder, bounded by the limits below, so a status line Claude got
   slightly wrong costs a reminder, never the goal. A reply whose last line is a whole BLOCKED or
