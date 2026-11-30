@@ -993,6 +993,10 @@ impl Chat {
     pub(super) fn detail_side(&self) -> Option<Side> {
         (self.enabled && !self.side_hidden && self.layout.side.w > 0.0).then_some(self.side)
     }
+
+    pub(super) fn agent_timer_area(&self) -> Option<mdshared_ui::gfx::Rect> {
+        (self.details.visible_agent_timer && self.detail_side().is_some()).then_some(self.layout.side)
+    }
 }
 
 #[cfg(test)]

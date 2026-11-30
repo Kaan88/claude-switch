@@ -501,6 +501,41 @@ fn subagent_without_meta_follows_activity_and_links_when_meta_appears() {
     assert_eq!(reader.subagents().count(), 0);
 }
 
+#[test]
+fn recent_agent_writes_expire_on_poll_and_never_hide_an_end() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let dir = path.with_extension("").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("agent-abc.jsonl");
+    let launch = record(json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":"abc"},
+        "message":{"content":[{"type":"tool_result","tool_use_id":"spawn","content":"Launched"}]}}));
+    fs::write(&path, tool("spawn", "Agent", json!({"run_in_background":true})) + &launch).unwrap();
+    // A partial record still counts as a write. No timestamp or sidecar is required.
+    fs::write(&child, b"{").unwrap();
+    let modified = fs::metadata(&child).unwrap().modified().unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    let recent = |r: &Reader| r.subagents().next().unwrap().recently_written;
+    assert!(recent(&reader));
+    let mut changes = Changes::default();
+    reader.refresh_agents(&mut changes, modified + AGENT_FRESHNESS).unwrap();
+    assert!(changes.subagents_changed);
+    assert!(!recent(&reader), "a launch without an end does not keep an old agent running");
+    assert!(reader.launched().iter().any(|task| task.id == "abc" && task.open));
+
+    append(&child, "}\n");
+    assert!(reader.poll().unwrap().subagents_changed);
+    assert!(recent(&reader));
+    append(
+        &path,
+        record(json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":
+            "<task-notification><task-id>abc</task-id><status>completed</status></task-notification>"}})),
+    );
+    assert!(reader.poll().unwrap().subagents_changed);
+    assert_eq!(reader.subagents().next().unwrap().end, Some((AgentEnd::Finished, EndSource::Notification)));
+    assert!(!recent(&reader));
+}
+
 /// Each shape an agent's end comes in (Claude Code 2.1.332): the sidecar's marks (only ever
 /// `true`), a background agent's `<task-notification>` (a user record, or a `queued_command`
 /// attachment while a turn ran), a foreground call's result, and the agent's own transcript.

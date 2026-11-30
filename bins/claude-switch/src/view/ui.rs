@@ -633,7 +633,7 @@ impl Ui {
                         );
                     }
                 }
-                Page::Agents => r.agents(&m.agents, |a| m.agent_status(a)),
+                Page::Agents => r.agents(m),
                 Page::Tasks => r.tasks(&m.tasks),
                 Page::Details(_) => unreachable!("shared Details draws outside transcript rows"),
             }

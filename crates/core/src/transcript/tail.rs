@@ -109,6 +109,10 @@ impl Tail {
         Ok(self.file.metadata()?.len())
     }
 
+    pub(super) fn modified(&self) -> Option<std::time::SystemTime> {
+        self.file.metadata().ok()?.modified().ok()
+    }
+
     /// Begin following at a process's attachment point, not inside a pre-existing record.
     pub(super) fn from_offset(path: &Path, offset: u64) -> io::Result<Self> {
         let mut tail = Self::open(path, 0)?;

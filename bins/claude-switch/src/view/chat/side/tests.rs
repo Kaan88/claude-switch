@@ -113,7 +113,7 @@ fn file_history_groups_named_successful_writes_and_edits_in_reverse_order() {
 }
 
 #[test]
-fn task_and_agent_hits_expand_detail_and_refuse_reassigned_rows() {
+fn task_rows_expand_and_agent_cards_open_without_stale_targets() {
     let demo = crate::demo::Transcript::new_chat().unwrap();
     let mut model = Model::new(Source::File(demo.path().into()), demo.cwd().into(), || {});
     model.tasks = vec![
@@ -142,25 +142,18 @@ fn task_and_agent_hits_expand_detail_and_refuse_reassigned_rows() {
     assert_eq!(side.action(&model, TAB + 1, Side::Tasks, task), None);
     assert_eq!(side.action(&model, TAB, Side::Agents, task), None);
 
-    let closed = draw(&mut side, &model, Side::Agents);
-    assert_eq!(closed.len(), 2, "the arrow expands and the name opens the agent's transcript");
-    assert_eq!(
-        side.action(&model, TAB, Side::Agents, hit(&model, Side::Agents, 0, Part::Open)),
-        Some(Action::AgentTranscript("scout".into()))
-    );
-    let agent = hit(&model, Side::Agents, 0, Part::Expand);
-    let Some(Action::Expand(key)) = side.action(&model, TAB, Side::Agents, agent) else { panic!() };
-    side.toggle(key);
-    let expanded = draw(&mut side, &model, Side::Agents);
-    let transcript = hit(&model, Side::Agents, 0, Part::AgentTranscript);
-    assert_eq!(expanded[2].1, Target::Chat(Control::Detail(transcript)));
+    let cards = draw(&mut side, &model, Side::Agents);
+    let transcript = hit(&model, Side::Agents, 0, Part::Open);
+    assert_eq!(cards.len(), 1, "the whole card opens the agent's transcript");
+    assert_eq!(cards[0].1, Target::Chat(Control::Detail(transcript)));
+    assert!(cards[0].0.h > super::paint::ROW, "details are visible without expanding");
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), Some(Action::AgentTranscript("scout".into())));
     model.revision += 1;
     model.agents[0].id = "replacement".into();
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), None);
-    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 2);
+    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
     model.agent = Some("replacement".into());
-    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1, "the agent being shown does not open itself");
+    assert!(draw(&mut side, &model, Side::Agents).is_empty(), "the agent being shown does not open itself");
 }
 
 #[test]
@@ -355,7 +348,7 @@ fn chats_panel_lists_the_sections_that_have_something_and_each_folds() {
     );
     // In Background the running agent comes first; each keeps its own index.
     assert_eq!(
-        hits.iter().filter(|h| h.0 == Side::Agents && h.2 == Part::Expand).map(|h| h.1).collect::<Vec<_>>(),
+        hits.iter().filter(|h| h.0 == Side::Agents && h.2 == Part::Open).map(|h| h.1).collect::<Vec<_>>(),
         [1, 0]
     );
     // A changed file's name opens it and its arrow lists its edits.

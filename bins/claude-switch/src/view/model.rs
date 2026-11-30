@@ -479,6 +479,10 @@ impl Model {
         Status::of(agent, self.listed.get(&agent.id).copied())
     }
 
+    pub fn recorded_agent_status(&self, agent: &Subagent) -> Status {
+        Status::recorded(agent, self.listed.get(&agent.id).copied())
+    }
+
     /// The terminal's agent list as just read; true when that changed what Chat shows.
     pub fn set_listed(&mut self, listed: BTreeMap<String, Listed>) -> bool {
         if self.listed == listed {

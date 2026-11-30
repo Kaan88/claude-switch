@@ -3,10 +3,10 @@
 //! view's header, the Agents page).
 //!
 //! The files tell how an agent ended (`transcript::AgentEnd`: a notification, its call's result,
-//! its sidecar, its own transcript's end). None of them says it still runs: Claude Code marks only
-//! an end. While the session runs in a tab, the terminal's agent list under the input does: a row
+//! its sidecar, its own transcript's end). While the session runs in a tab, the terminal's list
+//! under the input can say it is still running: a row
 //! whose status starts with how long it has run is running, "stopped …" stopped. That list shows
-//! background agents only.
+//! background agents only. Without a row or a recorded end, recent transcript writes suggest it runs.
 
 use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent};
 use mdshared_ui::gfx::Rgb;
@@ -61,12 +61,24 @@ pub struct Status {
     pub why: &'static str,
 }
 
-pub const UNKNOWN_WHY: &str = "Nothing tells: the loaded files record no end for it, its transcript stops \
-     mid-step, and the terminal's agent list does not show it. It may still run, or it was cut off \
-     without a record (a closed session).";
+pub const UNKNOWN_WHY: &str = "No end is recorded, the transcript has no recent writes, and the terminal's \
+     agent list does not show it. It may still run or have been cut off.";
 
 impl Status {
     pub fn of(agent: &Subagent, listed: Option<Listed>) -> Self {
+        let recorded = Self::recorded(agent, listed);
+        if recorded.state == State::Unknown && agent.recently_written {
+            return Self {
+                state: State::Running,
+                word: "Running",
+                why: "Its transcript was written in the past two minutes, and no end is recorded.",
+            };
+        }
+        recorded
+    }
+
+    /// Explicit evidence only, for decisions that should not depend on a file's freshness.
+    pub fn recorded(agent: &Subagent, listed: Option<Listed>) -> Self {
         let status = |state, word, why| Status { state, word, why };
         match (listed, agent.end) {
             (Some(Listed::Running), _) => {
@@ -133,5 +145,16 @@ mod tests {
         let unknown = Status::of(&agent(None), None);
         assert_eq!((unknown.state, unknown.mark(), unknown.why), (State::Unknown, "?", UNKNOWN_WHY));
         assert!(!unknown.ended() && !unknown.running());
+    }
+
+    #[test]
+    fn recent_writes_fill_an_evidence_gap_without_overriding_a_stop_or_end() {
+        let mut live = agent(None);
+        live.recently_written = true;
+        assert_eq!(Status::recorded(&live, None).state, State::Unknown);
+        assert_eq!(Status::of(&live, None).state, State::Running);
+        assert_eq!(Status::of(&live, Some(Listed::Stopped)).state, State::Stopped);
+        live.end = Some((AgentEnd::Finished, EndSource::Notification));
+        assert_eq!(Status::of(&live, None).state, State::Finished);
     }
 }

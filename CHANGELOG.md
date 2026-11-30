@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Chat's Background section now shows the same agent cards as the terminal's Agents tab. Both
+  lists show running agents first and sort by newest start within each group.
+- An agent whose transcript was written in the past two minutes now shows as Running when there
+  is no terminal-list entry or recorded ending.
+
 ## 0.1.9 (2026-11-29)
 
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session

@@ -363,15 +363,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   earlier reminders stay in the conversation and Claude goes on following them. Make the reminder
   ask for the line only in its own reply, and when a goal ends, tell Claude once (with the next
   message, not as a turn of its own) that the goal is over and the line is no longer wanted.
-- **Chat's details pane is plainer than the terminal's** (owner, 2026-11-30, screenshots
-  `Screenshot 2026-11-30 044332.png` and `044338.png` in the owner's Pictures\Screenshots). The
-  terminal view's Agents tab has a card per agent (type, model, depth, tool calls, time, last step);
-  Chat's "Background" section is one line per agent. Give Chat the same detail and look.
-- **An agent still working shows "? Unknown"** (owner, 2026-11-30, defect). In both panes an agent
-  that was running read as "Unknown: … may still run, or it was cut off". A live agent must read as
-  running.
-- **Agents are not sorted by date** (owner, 2026-11-30). Sort the Background and Agents lists by
-  start time, newest first, with running ones at the top.
 - **MCP servers drift between accounts** (owner, 2026-11-30: "this shouldn't happen"). Switch
   copies `mcpServers` from the first account's `.claude.json` into a further account only once
   (`share.rs`, before that account has its own file) and never again. kaankasim's `opencode` entry
