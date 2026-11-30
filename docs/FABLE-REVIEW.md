@@ -123,7 +123,20 @@ Entries are added here as each branch lands.
   wiring (`fieldmouse.rs`, `app/pointer.rs`, `app/events.rs`, question card).
 - **#3 getrandom 0.3.4 to 0.4.3** (Dependabot, major bump).
 - **#5 toolkit guide** in `CLAUDE.md`/`AGENTS.md` (docs only).
-- How each was rebased onto main and any conflict resolutions (Sonnet).
+- How they were merged (Sonnet, main 234e088): #4's question-card edits re-applied in
+  `question/cards.rs` (main had moved the painters; `chat.question.hit` recorded there); #4's CI
+  failure was the TLS stand-in test fixed on main in 6cdfdc5, not the PR; #6's Cargo.lock
+  regenerated over main's (getrandom 0.4.3 kept) and the recorder's lock regenerated; one
+  `#[allow(deprecated)]` on #4's palette drag test for #6's deprecations. DirectWrite was never
+  looked at in the running app.
+
+## Reviewed by GPT-6.2 Astra (high), for Fable to check (2026-11-30)
+
+Astra reviewed each area above in place of Fable and fixed what it found, one branch per area
+(`astra/*`). Fable should read Astra's changes as well as the original work: an Astra review is
+not a Fable review, and every entry above stays on this list.
+
+Results are added here as each area reports.
 
 ## Done
 
