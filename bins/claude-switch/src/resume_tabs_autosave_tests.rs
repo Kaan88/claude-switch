@@ -63,6 +63,435 @@ fn row(id: &str) -> Entry {
 }
 
 #[test]
+fn dismissing_the_next_manual_batch_does_not_discard_a_previously_failed_draft() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-manual-dismiss");
+    let failed = crate::view::chat::Draft { text: "keep this one".into(), ..Default::default() };
+    app.restore.kept.push(Entry { draft: Some(failed.clone()), ..row(A) });
+    app.restore.deferred.push_back(Entry { offered: super::super::offer::MANUAL, ..row(B) });
+    app.dismiss_tab_restore();
+    let rows = decode(&super::super::disk::read(&file).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].draft.as_ref(), Some(&failed));
+}
+
+#[test]
+fn replacing_a_private_receipt_preserves_its_still_existing_ancestor() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-receipt-chain");
+    let grandparent = "terminal-tabs-window-1-1.json";
+    let parent = "terminal-tabs-window-2-1.json";
+    let gp = file.with_file_name(grandparent);
+    std::fs::write(&gp, encode([row(A)])).unwrap();
+    let held = claude_switch_core::hold_lock(&gp.with_extension("json.lock")).unwrap();
+    let receipt = super::super::disk::with_receipts(encode([row(B)]), &[grandparent.to_owned()].into());
+    std::fs::write(file.with_file_name(parent), receipt).unwrap();
+    app.load_tab_restore();
+    app.dismiss_tab_restore();
+    drop(held);
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert!(next.restore.pending.is_empty());
+}
+
+#[test]
+fn two_window_close_keeps_only_the_second_windows_unsent_work() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-second-close-text");
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    app.source = Source::Demo;
+    let tab = new_conversation(&mut app);
+    let draft = crate::view::chat::Draft { text: "unsent in second window".into(), ..Default::default() };
+    box_of(&mut app, tab).restore_draft(draft.clone());
+    app.source = app_source(&file);
+    app.restore.second_window = true;
+    open_tab(&mut app, B);
+    assert!(app.exit_saves().is_ok());
+    app.autosave_closed();
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert_eq!(next.restore.pending.len(), 2);
+    assert!(next.restore.pending.iter().any(|r| r.fresh() && r.draft.as_ref() == Some(&draft)));
+    assert!(!next.restore.pending.iter().any(|r| r.id == B));
+}
+
+#[test]
+fn two_window_takeover_inherits_side_files_and_the_owners_restore_preference() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-inherit-side");
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    std::fs::write(app.source.window_file().unwrap(), "restore_tabs=ask\n").unwrap();
+    std::fs::write(file.with_file_name("terminal-tabs-window-2-1.json"), encode([row(B)])).unwrap();
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    app.restore.second_window = true;
+    app.inherit_tab_restore();
+    assert_eq!(app.win_file.restore_tabs, RestoreTabs::Ask);
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [A, B]);
+}
+
+#[test]
+fn two_window_conflict_cannot_delete_an_adopted_draft_that_is_not_in_the_private_file() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-adopt-conflict");
+    let orphan = file.with_file_name("terminal-tabs-window-2-1.json");
+    std::fs::write(&orphan, encode([row(B)])).unwrap();
+    app.load_tab_restore();
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    open_tab(&mut app, "33333333-0000-0000-0000-000000000000");
+    app.checkpoint_input(Instant::now());
+    assert!(app.autosave.blocked);
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert!(next.restore.pending.iter().any(|r| r.id == B));
+}
+
+#[test]
+#[cfg(windows)]
+fn restoring_a_fresh_row_launches_a_pty_and_delivers_its_draft_to_the_new_pane() {
+    let Fixture { _scratch: _keep, file, .. } = fixture("cs-fresh-pty");
+    let mut app = AppState::new(app_source(&file), None, Default::default());
+    let draft = crate::view::chat::Draft { text: "do not send this".into(), ..Default::default() };
+    let fresh = Entry {
+        id: String::new(),
+        cwd: file.parent().unwrap().to_owned(),
+        draft: Some(draft.clone()),
+        active: true,
+        chat: Some(true),
+        ..row(A)
+    };
+    std::fs::write(&file, encode([fresh])).unwrap();
+    app.load_tab_restore();
+    app.scanned = true;
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    app.begin_tab_restore(Instant::now());
+    assert!(!crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.get()));
+    let tab = app.tabs.shown().unwrap();
+    assert!(tab.term.pty.is_some());
+    assert_eq!(tab.cwd.as_deref(), file.parent());
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.enabled);
+    assert_eq!(chat.draft(), Some(draft));
+}
+
+#[test]
+fn overflow_snapshot_opens_with_every_draft_and_can_be_replaced_again() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-overflow");
+    let draft = crate::view::chat::Draft { text: "é".repeat(4 * 1024 * 1024), ..Default::default() };
+    app.restore.pending = [Entry { draft: Some(draft.clone()), ..row(A) }].into();
+    app.save_tab_restore().unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() < claude_switch_core::APP_FILE_LIMIT as u64);
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert!(next.restore.pending[0].draft.as_ref() == Some(&draft));
+    open_tab(&mut next, B);
+    next.dismiss_tab_restore();
+    assert_eq!(saved(&file), [B]);
+}
+
+#[test]
+fn crash_boundary_duplicate_incarnation_retains_the_inactive_draft() {
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let first = new_conversation(&mut app);
+    let draft = crate::view::chat::Draft { text: "inactive tab".into(), ..Default::default() };
+    box_of(&mut app, first).restore_draft(draft.clone());
+    app.tabs.get_mut(first).unwrap().resume_id = Some(A.into());
+    let second = open_tab(&mut app, A);
+    app.tabs.active = Some(second);
+    assert!(rows(&app.tabs, true).iter().any(|r| r.draft.as_ref() == Some(&draft)));
+}
+
+#[test]
+fn crash_boundary_a_busy_reopened_box_keeps_both_drafts() {
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let id = new_conversation(&mut app);
+    let draft = |text: &str| crate::view::chat::Draft { text: text.into(), ..Default::default() };
+    box_of(&mut app, id).restore_draft(draft("typed meanwhile"));
+    app.restore_tab_extras(id, &Entry { draft: Some(draft("saved")), ..row(A) });
+    let text = encode(app.rows_to_save(rows(&app.tabs, true)));
+    assert!(text.contains("typed meanwhile") && text.contains("\"saved\""));
+}
+
+#[test]
+fn crash_boundary_private_save_fails_visibly_when_its_lock_cannot_be_created() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-no-side-lock");
+    app.restore.second_window = true;
+    let parent = file.parent().unwrap();
+    std::fs::remove_dir(parent).unwrap();
+    std::fs::write(parent, "not a directory").unwrap();
+    open_tab(&mut app, A);
+    app.checkpoint_input(Instant::now());
+    assert!(app.info.as_ref().is_some_and(|bar| bar.title().contains("Could not save")));
+}
+
+#[test]
+fn crash_boundary_repair_does_not_offer_a_dismissed_orphan_again() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-reread-dismiss");
+    std::fs::write(&file, encode([row(A), row(B)])).unwrap();
+    std::fs::write(file.with_file_name("terminal-tabs-window-2-1.json"), encode([row(B)])).unwrap();
+    READ_FAILS.with(|n| n.set(3));
+    app.load_tab_restore();
+    app.dismiss_tab_restore();
+    app.autosave_reread(Instant::now(), false);
+    assert_eq!(app.restore.pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+}
+
+#[test]
+fn crash_boundary_auto_launch_is_disarmed_before_starting_the_program() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-auto-before-launch");
+    let draft = crate::view::chat::Draft { text: "at launch".into(), ..Default::default() };
+    std::fs::write(&file, encode([Entry { draft: Some(draft), ..row(A) }])).unwrap();
+    app.win_file.restore_tabs = RestoreTabs::Always;
+    app.load_tab_restore();
+    app.scanned = true;
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    // No following input or autosave: the process died in the launch batch.
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.win_file.restore_tabs = RestoreTabs::Always;
+    next.load_tab_restore();
+    next.scanned = true;
+    assert!(!next.restore_tabs_if_always(Instant::now()));
+    next.begin_tab_restore(Instant::now());
+    assert!(next.restore.kept.iter().any(|r| r.draft.as_ref().is_some_and(|d| d.text == "at launch")));
+}
+
+#[test]
+fn crash_review_completed_input_survives_without_a_timer_tick() {
+    for second in [false, true] {
+        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-before-next-tick");
+        app.source = Source::Demo;
+        let tab = new_conversation(&mut app);
+        app.source = app_source(&file);
+        let draft = crate::view::chat::Draft { text: "last keystroke".into(), ..Default::default() };
+        box_of(&mut app, tab).restore_draft(draft.clone());
+        app.restore.second_window = second;
+        app.checkpoint_input(Instant::now());
+        drop(app);
+        let mut next = AppState::new(Source::Demo, None, Default::default());
+        next.source = app_source(&file);
+        next.load_tab_restore();
+        assert!(next.restore.pending.iter().any(|r| r.draft.as_ref() == Some(&draft)));
+    }
+}
+
+#[test]
+fn crash_review_dismiss_commits_the_open_tabs_before_returning() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-dismiss-open");
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    app.load_tab_restore();
+    open_tab(&mut app, B);
+    app.dismiss_tab_restore();
+    assert_eq!(saved(&file), [B]);
+}
+
+#[test]
+fn crash_review_damaged_json_is_never_consumed_as_an_empty_snapshot() {
+    for damaged in ["[{", "{}"] {
+        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-malformed");
+        std::fs::write(&file, damaged).unwrap();
+        app.load_tab_restore();
+        open_tab(&mut app, B);
+        assert!(!app.autosave_tabs().unwrap());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn crash_review_damaged_orphan_is_left_for_repair() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-bad-orphan");
+    let left = file.with_file_name("terminal-tabs-window-1-2.json");
+    std::fs::write(&left, "[{").unwrap();
+    app.load_tab_restore();
+    app.autosave_tabs().unwrap();
+    assert_eq!(std::fs::read_to_string(left).unwrap(), "[{");
+}
+
+#[test]
+fn crash_review_repair_during_a_restore_question_keeps_both_sources() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-repair-mid-restore");
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    std::fs::write(file.with_file_name("terminal-tabs-window-2-1.json"), encode([row(B)])).unwrap();
+    READ_FAILS.with(|n| n.set(3));
+    app.load_tab_restore();
+    app.restore.started = true;
+    app.restore.waiting = app.restore.pending.pop_front();
+    assert_eq!(app.restore.waiting.as_ref().unwrap().id, B);
+    app.autosave_reread(Instant::now(), false);
+    app.autosave_tabs().unwrap();
+    let mut ids = saved(&file);
+    ids.sort();
+    assert_eq!(ids, [A, B]);
+}
+
+#[test]
+fn crash_review_blocked_exit_keeps_latest_local_tabs_aside() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-blocked-exit");
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    open_tab(&mut app, B);
+    assert!(app.autosave_tabs().is_err() && app.autosave.blocked);
+    app.autosave.due = Some(Instant::now());
+    app.autosave_tick(Instant::now());
+    let c = "33333333-0000-0000-0000-000000000000";
+    open_tab(&mut app, c);
+    let _ = app.exit_saves();
+    assert!(app.exit_saves().is_ok());
+    app.autosave_closed();
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert_eq!(next.restore.pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A, B, c]);
+}
+
+#[test]
+fn crash_review_second_exit_and_settings_leave_the_owners_window_ini_alone() {
+    let Fixture { _scratch: _keep, mut app, .. } = fixture("cs-ini-owner");
+    let ini = app.source.window_file().unwrap();
+    std::fs::write(&ini, "width=900\n").unwrap();
+    app.restore.second_window = true;
+    app.save_window();
+    assert!(app.exit_saves().is_ok());
+    assert_eq!(std::fs::read_to_string(ini).unwrap(), "width=900\n");
+}
+
+#[test]
+fn crash_review_takeover_does_not_resurrect_its_last_closed_tab_on_exit() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-last-closed");
+    app.restore.second_window = true;
+    app.inherit_tab_restore();
+    open_tab(&mut app, B);
+    app.autosave_tabs().unwrap();
+    app.tabs.list.clear();
+    app.save_tab_restore().unwrap();
+    assert!(saved(&file).is_empty());
+}
+
+#[test]
+fn crash_review_ended_conversation_keeps_unsent_text_past_the_shutdown_grace() {
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let tab = new_conversation(&mut app);
+    box_of(&mut app, tab).restore_draft(crate::view::chat::Draft { text: "unfinished".into(), ..Default::default() });
+    let term = &mut app.tabs.get_mut(tab).unwrap().term;
+    term.finish(mdshared_pty::Exit { code: Some(0), signal: None });
+    term.ended_at = Some(Instant::now() - Duration::from_secs(120));
+    let saved = decode(&encode(rows(&app.tabs, true)));
+    assert!(saved.iter().any(|row| row.draft.as_ref().is_some_and(|d| d.text == "unfinished")));
+}
+
+#[test]
+fn crash_review_an_unanswered_session_draft_survives_a_colliding_tab() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-conflicting-draft");
+    let draft = crate::view::chat::Draft { text: "previous window".into(), ..Default::default() };
+    std::fs::write(&file, encode([Entry { draft: Some(draft.clone()), ..row(A) }])).unwrap();
+    app.load_tab_restore();
+    open_tab(&mut app, A);
+    app.autosave_tabs().unwrap();
+    let back = decode(&std::fs::read_to_string(file).unwrap());
+    assert!(back.iter().any(|r| r.draft.as_ref() == Some(&draft)));
+}
+
+#[test]
+fn crash_review_duplicate_open_tabs_from_a_single_source_survive_an_unanswered_offer() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-open-twice");
+    let code = Entry::opencode(std::env::temp_dir(), false);
+    std::fs::write(&file, encode([code.clone(), code])).unwrap();
+    app.load_tab_restore();
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file).len(), 2);
+}
+
+#[test]
+fn crash_review_always_does_not_retry_a_known_failed_launch_at_every_start() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-always-loop");
+    let draft = crate::view::chat::Draft { text: "still mine".into(), ..Default::default() };
+    let item = Entry { id: String::new(), account: "nobody".into(), draft: Some(draft.clone()), ..row(A) };
+    std::fs::write(&file, encode([item])).unwrap();
+    app.win_file.restore_tabs = RestoreTabs::Always;
+    app.load_tab_restore();
+    app.scanned = true;
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    app.save_tab_restore().unwrap();
+    drop(app);
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.win_file.restore_tabs = RestoreTabs::Always;
+    next.load_tab_restore();
+    next.scanned = true;
+    assert!(!next.restore_tabs_if_always(Instant::now()));
+    assert!(decode(&std::fs::read_to_string(file).unwrap()).iter().any(|r| r.draft.as_ref() == Some(&draft)));
+}
+
+#[test]
+fn crash_review_only_one_automatic_batch_when_main_snapshot_is_temporarily_unreadable() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-always-reread");
+    std::fs::write(&file, encode([row(A)])).unwrap();
+    std::fs::write(file.with_file_name("terminal-tabs-window-2-1.json"), encode([row(B)])).unwrap();
+    READ_FAILS.with(|n| n.set(3));
+    app.win_file.restore_tabs = RestoreTabs::Always;
+    app.load_tab_restore();
+    app.scanned = true;
+    assert!(!app.restore_tabs_if_always(Instant::now()), "wait for the main batch; manual reopen is still possible");
+    app.autosave_reread(Instant::now(), false);
+    assert_eq!(app.restore.pending.len(), 2);
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    assert!(!app.restore_tabs_if_always(Instant::now()));
+}
+
+#[test]
+fn crash_review_full_draft_round_trip_including_large_pastes() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-large-draft");
+    let draft = crate::view::chat::Draft { text: "line\n".repeat(80_000), ..Default::default() };
+    app.restore.pending = [Entry { draft: Some(draft.clone()), ..row(A) }].into();
+    app.save_tab_restore().unwrap();
+    let back = decode(&std::fs::read_to_string(file).unwrap());
+    assert!(back[0].draft.as_ref() == Some(&draft), "the end of the paste must survive too");
+}
+
+#[test]
+fn crash_review_expiring_a_draft_offer_does_not_delete_the_text() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-expired-draft");
+    let draft = crate::view::chat::Draft { text: "forgotten but not discarded".into(), ..Default::default() };
+    std::fs::write(&file, encode([Entry { offered: 3, draft: Some(draft.clone()), ..row(A) }])).unwrap();
+    app.load_tab_restore();
+    app.save_tab_restore().unwrap();
+    assert!(decode(&std::fs::read_to_string(file).unwrap()).iter().any(|e| e.draft.as_ref() == Some(&draft)));
+}
+
+#[test]
+fn crash_review_crash_between_dismiss_and_orphan_cleanup_does_not_reoffer_it() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-orphan-receipt");
+    let left = file.with_file_name("terminal-tabs-window-7-1.json");
+    let bytes = encode([row(B)]);
+    std::fs::write(&left, &bytes).unwrap();
+    app.load_tab_restore();
+    assert_eq!(app.restore.pending.len(), 1);
+    app.dismiss_tab_restore();
+    drop(app);
+    // Exact disk state when the main replace reached disk and the following unlink didn't.
+    std::fs::write(&left, bytes).unwrap();
+    let mut next = AppState::new(Source::Demo, None, Default::default());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert!(next.restore.pending.is_empty());
+}
+
+#[test]
+fn crash_review_multiple_orphans_do_not_push_old_offers_over_the_cap() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-orphan-cap");
+    let old = (1..=20).map(|i| Entry { offered: 1, ..row(&format!("{i:08x}-0000-0000-0000-000000000000")) });
+    std::fs::write(&file, encode(old)).unwrap();
+    std::fs::write(file.with_file_name("terminal-tabs-window-2-1.json"), encode([row(B)])).unwrap();
+    app.load_tab_restore();
+    assert_eq!(app.restore.pending.len(), 20);
+    assert!(app.restore.pending.iter().any(|r| r.id == B));
+}
+
+#[test]
 fn a_change_is_written_after_the_settle_time_and_the_exit_save_still_succeeds() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-change");
     let now = Instant::now();
@@ -542,6 +971,7 @@ fn a_window_that_never_could_read_the_saved_tabs_leaves_its_own_at_its_close() {
     // Tabs are opened and the window is closed before any check ran: its file holds them.
     open_tab(&mut app, A);
     open_tab(&mut app, B);
+    assert!(app.exit_saves().is_ok());
     app.autosave_closed();
     drop(app);
     assert_eq!(side_files(&file).len(), 2);
@@ -641,16 +1071,18 @@ fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run(
     assert!(offered[4..].iter().all(|&n| n == 7), "{offered:?}");
     let text = std::fs::read_to_string(&file).unwrap();
     let rows = decode(&text);
-    assert_eq!(rows.len(), 9, "{text}");
+    assert_eq!(rows.len(), 10, "{text}");
     assert_eq!(rows.iter().filter(|r| r.opencode).count(), 1, "one OpenCode tab for the folder");
-    assert!(!rows.iter().any(|r| r.fresh() || r.id == A), "what was ignored three times has left");
-    let counts: Vec<u8> = rows.iter().map(|r| r.offered).collect();
+    assert!(!rows.iter().any(|r| r.id == A));
+    assert!(rows.iter().any(|r| r.fresh() && r.offered >= 3), "expired text is available for manual recovery");
+    let counts: Vec<u8> = rows.iter().filter(|r| !r.fresh()).map(|r| r.offered).collect();
     assert_eq!(counts, [0, 0, 0, 1, 1, 2, 2, 3, 3], "the open tabs first, then the older the later");
 }
 
 #[test]
 fn the_offer_leaves_out_rows_ignored_before_for_its_limit_and_rows_whose_session_is_gone() {
-    use super::super::offer::{OFFER_CAP, OFFERS_MAX, bound};
+    use super::super::offer::{OFFER_CAP, OFFERS_MAX, partition};
+    let bound = |rows| partition(rows, &mut Default::default());
     let numbered = |n: usize, offered: u8| Entry { offered, ..row(&format!("{n:08x}-0000-0000-0000-000000000000")) };
     // Tabs that were open when a window last ended are all offered, however many.
     let open: Vec<Entry> = (0..OFFER_CAP + 10).map(|n| numbered(n, 0)).collect();

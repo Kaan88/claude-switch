@@ -45,6 +45,15 @@ reviewed an entry and its findings are fixed, move it to "Done" with the date an
 
 Entries are added here as each branch lands.
 
+- **Windows crash recovery** (`astra/crash`, local review on `234e088`). Read the
+  `crash_review_*`, `crash_boundary_*` and `two_window_*` cases in `resume_tabs_autosave_tests.rs`
+  first. Then follow `checkpoint_input` → `tabs_plan` / `side_plan` → `resume_tabs_disk::write`
+  and `offer_loaded` → `partition`. For handovers, read `compact/storage.rs` (`save_revision`,
+  `check_mark_owner`, `unopened_left`) and `InPlace::save_auto`. The fresh-tab test starts a
+  Windows PTY with a local child in place of Claude. Still worth exercising: a real two-process
+  kill during automatic launch and takeover; hard power loss on NTFS; input latency with a slow
+  disk or very large drafts. A snapshot over 128 MiB is refused, not truncated. Older builds
+  don't understand the large-snapshot header.
 - **MCP servers synced across accounts** (`todo/mcp-sync`, bd2ebe8, Sonnet). Read first:
   `settings_sync.rs`, the `PREFS ... chain([MCP])` loop and the `value:` filter above it; DESIGN's
   "user-scope MCP servers". Open points: the list is one value (two changes between syncs: one is

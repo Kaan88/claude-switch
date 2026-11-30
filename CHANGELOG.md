@@ -46,6 +46,15 @@
 - In Recently blocked, Chat waits when the tab header has focus, the marks disagree with
   the footer, or Ctrl+C temporarily hides what Esc will do. A command with hidden lines
   cannot be marked from the card.
+- Switch saves changed tabs and draft text before returning from typing or a tab click. Dismissing
+  yesterday's tabs keeps today's. Long pastes are no longer silently cut, and a draft survives
+  an ended session, a busy message box, or another window with the same session open.
+- Closing a second window keeps its unsent work and leaves the owner's tabs and settings alone.
+  Damaged files are left for repair. A crash during cleanup cannot bring back a dismissed offer.
+  Older drafts can be recovered separately; a crash during automatic reopening waits for a click
+  next time instead of repeating the launch.
+- A finished handover is marked for recovery before it is published. An automatic handover
+  about to clear a tab gets the same protection, and saving later revisions leaves it alone.
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest

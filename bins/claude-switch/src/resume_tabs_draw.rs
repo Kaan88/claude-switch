@@ -13,8 +13,15 @@ use super::TOAST_PREFIX;
 
 impl AppState {
     pub fn draw_tab_restore(&mut self, p: &mut Painter, top: f32, w: f32) -> f32 {
-        let n = self.restore.pending.len();
-        if n == 0 || self.restore.started || self.win_file.restore_tabs != RestoreTabs::Ask || !self.scanned {
+        let drafts = self.restore.pending.is_empty();
+        let n =
+            if drafts { self.restore.deferred.len().min(super::offer::OFFER_CAP) } else { self.restore.pending.len() };
+        if n == 0
+            || self.restore.started
+            || self.win_file.restore_tabs == RestoreTabs::Never
+            || (self.win_file.restore_tabs == RestoreTabs::Always && !drafts && !self.autosave.unread)
+            || !self.scanned
+        {
             return top;
         }
         let tabs = if n == 1 { "tab" } else { "tabs" };
@@ -44,7 +51,7 @@ impl AppState {
             12.5,
             14.0,
             r.cy(),
-            &format!("Reopen {n} {tabs} from last time"),
+            &if drafts { format!("Recover {n} saved {tabs}") } else { format!("Reopen {n} {tabs} from last time") },
             pal.muted,
             (x - 14.0).max(0.0),
         );

@@ -6,7 +6,7 @@
 //!   conversation with the same draft in the same folder is not kept twice ([`key`]);
 //! - a row whose session no longer exists leaves the offer ([`AppState::prune_tab_offer`]);
 //! - a row that was offered in [`OFFERS_MAX`] runs and each time left unanswered while other tabs
-//!   were opened is no longer offered ([`bound`]). A run in which nothing was opened does not
+//!   were opened leaves the ordinary offer ([`partition`]). A run in which nothing was opened does not
 //!   count: nothing grows then, and a start that crashed at once must not use the tabs up;
 //! - at most [`OFFER_CAP`] rows are offered. Only rows ignored before are left out for it, the
 //!   oldest first: every tab that was open when a window last ended is always offered.
@@ -18,6 +18,7 @@ use crate::state::AppState;
 
 /// A row offered and ignored in this many runs is not offered again.
 pub(super) const OFFERS_MAX: u8 = 3;
+pub(super) const MANUAL: u8 = u8::MAX;
 /// The most rows offered at once, counting those ignored before.
 pub(super) const OFFER_CAP: usize = 20;
 
@@ -28,7 +29,7 @@ pub(super) fn key(row: &Entry) -> String {
     } else if row.id.is_empty() {
         let draft = row.draft.as_ref();
         let (text, files) = (draft.map_or("", |d| d.text.as_str()), draft.map(|d| &d.files));
-        format!("new\n{}\n{}\n{files:?}\n{text}", folder_key(&row.cwd), row.account)
+        format!("new\n{}\n{}\n{}\n{files:?}\n{text}", folder_key(&row.cwd), row.account, draft.is_some_and(|d| d.shell))
     } else {
         row.id.to_ascii_lowercase()
     }
@@ -37,16 +38,24 @@ pub(super) fn key(row: &Entry) -> String {
 /// The rows of a saved file that are offered: in their order (the tabs of the last run first),
 /// without those ignored often enough, and at most [`OFFER_CAP`] where rows ignored before can be
 /// left out for it.
-pub(super) fn bound(rows: Vec<Entry>) -> Vec<Entry> {
-    let mut rows: Vec<Entry> = rows.into_iter().filter(|row| row.offered < OFFERS_MAX).collect();
-    let mut at = rows.len();
-    while rows.len() > OFFER_CAP && at > 0 {
-        at -= 1;
-        if rows[at].offered > 0 {
-            rows.remove(at);
-        }
-    }
-    rows
+pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDeque<Entry>) -> Vec<Entry> {
+    let mut room = OFFER_CAP.saturating_sub(rows.iter().filter(|r| r.offered == 0).count());
+    rows.into_iter()
+        .filter_map(|mut row| {
+            if row.offered == 0 {
+                Some(row)
+            } else if row.offered < OFFERS_MAX && room > 0 {
+                room -= 1;
+                Some(row)
+            } else {
+                if row.draft.is_some() || row.offered == MANUAL {
+                    row.offered = MANUAL;
+                    deferred.push_back(row);
+                }
+                None
+            }
+        })
+        .collect()
 }
 
 impl AppState {
@@ -69,7 +78,14 @@ impl AppState {
             .pending
             .iter()
             .map(|row| Entry { offered: row.offered.saturating_add(ignored), ..row.clone() });
-        let rest = self.restore.waiting.iter().chain(&self.restore.kept).chain(self.autosave.carried()).cloned();
+        let rest = self
+            .restore
+            .waiting
+            .iter()
+            .chain(&self.restore.kept)
+            .chain(&self.restore.deferred)
+            .chain(self.autosave.carried())
+            .cloned();
         super::autosave::union(own, offer.chain(rest))
     }
 

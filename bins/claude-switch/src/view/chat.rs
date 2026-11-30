@@ -449,7 +449,7 @@ impl Chat {
             })
             .collect();
         let text = &self.editor.text;
-        (!text.trim().is_empty() || !files.is_empty() || self.shell_mode).then(|| Draft {
+        (!text.is_empty() || !files.is_empty() || self.shell_mode).then(|| Draft {
             text: text.clone(),
             files,
             shell: self.shell_mode,
@@ -458,9 +458,9 @@ impl Chat {
 
     /// Puts a saved draft back into an empty box. It is only shown there: nothing is queued or
     /// sent, and the user sends it, or not, as any draft.
-    pub fn restore_draft(&mut self, draft: Draft) {
-        if self.has_draft() || self.locked() {
-            return;
+    pub fn restore_draft(&mut self, draft: Draft) -> bool {
+        if !self.editor.text.is_empty() || self.has_draft() || self.locked() {
+            return false;
         }
         self.editor.set(draft.text);
         let end = self.editor.text.len();
@@ -468,6 +468,7 @@ impl Chat {
         self.chips = draft.files.into_iter().map(Chip::Path).collect();
         self.chip_page = 0;
         self.shell_mode = draft.shell;
+        true
     }
 
     /// Adds a saved draft after what the box holds (a blank line between the texts, its files
@@ -477,15 +478,18 @@ impl Chat {
         if self.locked() || self.shell_mode {
             return false;
         }
-        if !self.has_draft() {
+        if self.editor.text.is_empty() && !self.has_draft() {
             self.restore_draft(draft);
             return true;
         }
+        if draft.shell {
+            return false;
+        }
         let (old, new) = (self.editor.text.clone(), draft.text);
-        let text = match (old.trim().is_empty(), new.trim().is_empty()) {
+        let text = match (old.is_empty(), new.is_empty()) {
             (_, true) => old,
             (true, false) => new,
-            (false, false) => format!("{}\n\n{new}", old.trim_end()),
+            (false, false) => format!("{old}\n\n{new}"),
         };
         self.editor.set(text);
         let end = self.editor.text.len();

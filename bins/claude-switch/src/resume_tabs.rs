@@ -31,6 +31,8 @@ const UNREAD_TITLE: &str = "Could not read saved terminal tabs";
 
 #[path = "resume_tabs_autosave.rs"]
 mod autosave;
+#[path = "resume_tabs_disk.rs"]
+mod disk;
 #[path = "resume_tabs_draw.rs"]
 mod drawing;
 #[path = "resume_tabs_offer.rs"]
@@ -75,19 +77,11 @@ struct Entry {
 /// shutdown of Windows, which ends the programs first and Switch a little later.
 const ENDED_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One draft's text is cut to this many bytes in the saved tabs.
-const DRAFT_TEXT_MAX: usize = 256 * 1024;
-/// All drafts together; a draft that would go over it is not saved (the tabs always are).
-const DRAFTS_MAX: usize = 2 * 1024 * 1024;
 /// Attached files saved with one draft.
 const DRAFT_FILES_MAX: usize = 64;
 
-/// The draft as it is saved: cut to the limits, files absolute and named in UTF-8 only.
+/// Preserve the text exactly; only bounded, absolute UTF-8 file references are portable.
 fn bounded(draft: &Draft) -> Option<Draft> {
-    let mut end = draft.text.len().min(DRAFT_TEXT_MAX);
-    while !draft.text.is_char_boundary(end) {
-        end -= 1;
-    }
     let files: Vec<PathBuf> = draft
         .files
         .iter()
@@ -95,8 +89,11 @@ fn bounded(draft: &Draft) -> Option<Draft> {
         .take(DRAFT_FILES_MAX)
         .cloned()
         .collect();
-    let text = draft.text[..end].to_owned();
-    (!text.trim().is_empty() || !files.is_empty() || draft.shell).then_some(Draft { text, files, shell: draft.shell })
+    (!draft.text.is_empty() || !files.is_empty() || draft.shell).then(|| Draft {
+        text: draft.text.clone(),
+        files,
+        shell: draft.shell,
+    })
 }
 
 fn draft_of(row: &Value) -> Option<Draft> {
@@ -125,9 +122,8 @@ fn rename_of(t: &crate::tabs::Tab, id: &str) -> Option<(String, bool)> {
 pub struct Restore {
     /// Another Claude Switch window holds the handover channel: that one restores the saved tabs.
     pub second_window: bool,
-    /// This window was a second one and took the saved tabs over as the last to close.
-    inherited: bool,
     pub save_failed: bool,
+    pub(crate) private_save_failed: bool,
     pub window_save_failed: bool,
     baseline: Option<String>,
     pending: VecDeque<Entry>,
@@ -135,6 +131,10 @@ pub struct Restore {
     /// Rows that could not be reopened and held a draft (`keep_draft`): saved beside the open
     /// tabs until they reopen or the offer is dismissed.
     kept: Vec<Entry>,
+    /// Expired or previously failed drafts. Only an explicit recovery request opens them.
+    deferred: VecDeque<Entry>,
+    /// Exact orphan rows already handled while the main snapshot was unreadable.
+    answered_unread: HashSet<String>,
     failures: Vec<String>,
     active: Option<u64>,
     initial: Option<u64>,
@@ -150,6 +150,15 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Entry {
+    fn detach_session(&mut self) {
+        self.id.clear();
+        self.rename = None;
+        self.unverified = false;
+    }
+
+    fn answer_key(&self) -> String {
+        encode([Entry { active: false, offered: 0, ..self.clone() }])
+    }
     /// A Claude tab whose conversation had not started (no session to resume) and whose message
     /// box held a draft: it reopens as a new session in its folder with the draft in the box.
     fn fresh(&self) -> bool {
@@ -202,7 +211,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                 let cwd = PathBuf::from(row["folder"].as_str()?);
                 let active = row["active"].as_bool()?;
                 // Kept for its draft alone: without one there is nothing to reopen.
-                let draft = draft_of(&row).filter(|d| !d.text.trim().is_empty() || !d.files.is_empty())?;
+                let draft = draft_of(&row)?;
                 return cwd.is_absolute().then(|| Entry {
                     account: account.into(),
                     chat: row["chat"].as_bool(),
@@ -236,24 +245,19 @@ fn decode(text: &str) -> VecDeque<Entry> {
         .collect()
 }
 
-/// The saved tabs' text. Drafts take at most [`DRAFTS_MAX`] bytes together, in the rows' order: a
-/// draft past that is left out, never a tab with a session, so the file stays far below its size
-/// limit.
+/// The saved tabs' text. Storage chooses inline or staged rows after encoding.
 fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
-    let mut room = DRAFTS_MAX;
     Value::Array(
         rows.into_iter()
             .filter_map(|row| {
-                let draft = row.draft.as_ref().and_then(bounded).and_then(|d| {
-                    let size = d.text.len() + d.files.iter().filter_map(|f| f.to_str()).map(str::len).sum::<usize>();
-                    room = room.checked_sub(size)?;
+                let draft = row.draft.as_ref().and_then(bounded).map(|d| {
                     let files: Vec<&str> = d.files.iter().filter_map(|f| f.to_str()).collect();
-                    Some(json!({"text": d.text, "files": files, "shell": d.shell}))
+                    json!({"text": d.text, "files": files, "shell": d.shell})
                 });
                 let mut v = if row.opencode {
                     json!({"kind": "opencode", "folder": row.cwd.to_str()?, "active": row.active})
                 } else if row.id.is_empty() {
-                    // A new conversation is saved for its draft: none (left out for room), no row.
+                    // A new conversation is saved for its draft.
                     draft.as_ref()?;
                     json!({"kind": "new", "account": row.account, "folder": row.cwd.to_str()?, "active": row.active,
                     "chat": row.chat})
@@ -304,7 +308,10 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
     // A tab whose program ended stays in a save while the window runs only for [`ENDED_KEPT`]
     // after that (a tab that ended before it was dated, never in this build, stays).
     let kept = |t: &crate::tabs::Tab| {
-        !launched || t.term.ended.is_none() || t.term.ended_at.is_none_or(|at| at.elapsed() <= ENDED_KEPT)
+        !launched
+            || t.term.ended.is_none()
+            || t.term.ended_at.is_none_or(|at| at.elapsed() <= ENDED_KEPT)
+            || draft_of_tab(t).is_some()
     };
     let entry = |t: &crate::tabs::Tab| {
         let id = saved_id(t, launched)?.clone();
@@ -335,7 +342,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             return None;
         }
         let id = t.session.as_ref().or(t.last_verified.as_ref()).filter(|id| valid_id(id))?.clone();
-        let draft = draft_of_tab(t).filter(|d| !d.text.trim().is_empty() || !d.files.is_empty())?;
+        let draft = draft_of_tab(t)?;
         Some(Entry {
             id,
             account: t.account.clone()?,
@@ -356,7 +363,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             return None;
         }
         let pane = t.pane.as_ref().filter(|_| !t.signing_in)?;
-        let draft = draft_of_tab(t).filter(|d| !d.text.trim().is_empty() || !d.files.is_empty())?;
+        let draft = draft_of_tab(t)?;
         Some(Entry {
             account: t.account.clone()?,
             chat: Some(pane.chat.enabled),
@@ -379,9 +386,13 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             Some(_) => None,
             None => entry(t).or_else(|| unverified(t)).or_else(|| fresh(t)),
         })
-        .filter(|t| {
+        .filter_map(|mut t| {
             let key = t.id.to_ascii_lowercase();
-            key.is_empty() || (t.active || active.as_ref() != Some(&key)) && ids.insert(key)
+            if !key.is_empty() && (!(t.active || active.as_ref() != Some(&key)) || !ids.insert(key)) {
+                t.draft.as_ref()?;
+                t.detach_session();
+            }
+            Some(t)
         })
         .collect()
 }
@@ -509,6 +520,9 @@ impl AppState {
     }
 
     pub fn load_tab_restore(&mut self) {
+        if self.restore.second_window {
+            return;
+        }
         if let Some(file) = path(&self.source) {
             // Another program may hold the file for a moment (a scanner, a backup): tried again
             // before it counts as unreadable, and then again while the window runs.
@@ -563,14 +577,27 @@ impl AppState {
             && let Some(text) = &self.restore.baseline
         {
             // Without the rows that were offered and ignored often enough, and at most so many.
-            let rows = offer::bound(decode(text).into());
+            let answered = std::mem::take(&mut self.restore.answered_unread);
+            let rows = decode(text).into_iter().filter(|r| !answered.contains(&r.answer_key())).collect();
             self.restore.pending = autosave::union(rows, std::mem::take(&mut self.restore.pending)).into();
         }
-        for (text, left) in file.iter().flat_map(|file| side::orphans(file)) {
+        let orphans: Vec<_> = file.iter().flat_map(|file| side::orphans(file)).collect();
+        let mut retired = self.restore.baseline.as_deref().map(disk::receipts).unwrap_or_default();
+        for (text, _) in &orphans {
+            self.autosave.absorbed.extend(disk::receipts(text));
+        }
+        retired.extend(self.autosave.absorbed.iter().cloned());
+        for (text, left) in orphans {
+            if retired.contains(left.name()) {
+                left.remove();
+                continue;
+            }
             self.restore.pending =
                 autosave::union(std::mem::take(&mut self.restore.pending).into(), decode(&text)).into();
             self.autosave.adopt(left);
         }
+        self.restore.pending =
+            offer::partition(std::mem::take(&mut self.restore.pending).into(), &mut self.restore.deferred).into();
     }
 
     pub fn recheck_tab_identity(&mut self, tab: u64) -> Option<String> {
@@ -589,12 +616,12 @@ impl AppState {
         self.autosave_drain();
         // The saved tabs are the first window's: a second one neither restores nor replaces them
         // while the first runs, so they survive whichever window closes first.
-        if self.restore.second_window {
+        if self.restore.second_window || self.autosave.blocked || self.autosave.unread {
             return Ok(());
         }
         let Some(file) = path(&self.source) else { return Ok(()) };
         if self.win_file.restore_tabs == RestoreTabs::Never {
-            return self.restore.write(&file, "[]".into());
+            return self.commit_tab_rows(&file, Vec::new());
         }
         if self.tabs.list.iter().any(|tab| tab.cwd.is_some())
             && let Source::Real(roots) = &self.source
@@ -611,11 +638,13 @@ impl AppState {
         // ended without closing. Each stays until it is reopened or dismissed, or was offered and
         // ignored in too many runs (`offer`).
         let rows = self.rows_to_save(snapshot(&self.tabs));
-        // A last window with nothing to save leaves what the first window saved.
-        if rows.is_empty() && self.restore.inherited {
-            return Ok(());
-        }
-        self.restore.save_snapshot(&file, rows)?;
+        self.commit_tab_rows(&file, rows)
+    }
+
+    fn commit_tab_rows(&mut self, file: &Path, rows: Vec<Entry>) -> Result<(), Refusal> {
+        self.autosave.retire_own_side();
+        let text = self.autosave.stamp(encode(rows), file, self.restore.baseline.as_deref());
+        self.restore.write(file, text)?;
         self.autosave.saved_adopted();
         Ok(())
     }
@@ -639,7 +668,11 @@ impl AppState {
         }
         let read = self.restore.load_snapshot_retrying(&file);
         self.restore.second_window = false;
-        self.restore.inherited = true;
+        if let Some(path) = self.source.window_file()
+            && let Ok(Some(text)) = mdshared_app::settings::read(&path)
+        {
+            self.win_file.restore_tabs = crate::winfile::parse(&text).restore_tabs;
+        }
         if read.is_ok() {
             // Read now, whatever the start made of it.
             self.autosave.unread = false;
@@ -654,24 +687,43 @@ impl AppState {
 
     /// The saved tabs as just read, which the first window left, are kept beside this window's.
     fn carry_baseline(&mut self) {
-        let left = self.restore.baseline.as_deref().map(decode).map(Vec::from).unwrap_or_default();
-        self.autosave.carry(offer::bound(left));
+        self.offer_loaded();
+        self.autosave.carry(std::mem::take(&mut self.restore.pending).into());
     }
 
     pub fn dismiss_tab_restore(&mut self) {
         self.autosave_drain();
-        let baseline = self.restore.baseline.take();
-        let (second_window, inherited) = (self.restore.second_window, self.restore.inherited);
-        self.restore = Restore { baseline, second_window, inherited, ..Restore::default() };
-        if second_window {
+        let reset_all = self.win_file.restore_tabs == RestoreTabs::Never
+            || self.restore.pending.is_empty() && self.restore.deferred.is_empty();
+        if self.autosave.unread {
+            self.restore.answered_unread.extend(self.restore.pending.iter().map(Entry::answer_key));
+        }
+        if self.win_file.restore_tabs == RestoreTabs::Never {
+            self.restore.deferred.clear();
+        } else if self.restore.pending.is_empty() {
+            let n = self.restore.deferred.len().min(offer::OFFER_CAP);
+            self.restore.deferred.drain(..n);
+        }
+        self.restore.pending.clear();
+        self.restore.waiting = None;
+        if reset_all {
+            self.restore.kept.clear();
+            self.autosave.forget_carried();
+        }
+        self.restore.started = false;
+        if self.restore.second_window {
             return;
         }
-        // Dismissed: the tabs a crashed first window left go with the offer.
-        self.autosave.forget_carried();
-        if let Some(file) = path(&self.source) {
-            match self.restore.write(&file, "[]".into()) {
-                Ok(()) => self.autosave.saved_adopted(),
-                Err(e) => self.error("Could not clear the saved tabs", e.to_string()),
+        if self.autosave.unread || self.autosave.blocked {
+            self.checkpoint_input(Instant::now());
+        } else if let Some(file) = path(&self.source) {
+            let own = if self.win_file.restore_tabs == RestoreTabs::Never {
+                Vec::new()
+            } else {
+                self.rows_to_save(rows(&self.tabs, true))
+            };
+            if let Err(e) = self.commit_tab_rows(&file, own) {
+                self.error("Could not clear the saved tabs", e.to_string());
             }
         }
     }
@@ -682,9 +734,24 @@ impl AppState {
             && self.nothing_over()
             && !self.picture_overlay()
             && !self.restore.started
+            && !self.autosave.unread
+            && !self.autosave.blocked
             && !self.restore.pending.is_empty()
             && self.win_file.restore_tabs == RestoreTabs::Always
         {
+            // A crash inside a launch must not launch the same batch at every startup.
+            // Commit a manual-only copy first; if that fails, leave the offer manual.
+            if let Some(file) = path(&self.source) {
+                for row in &mut self.restore.pending {
+                    row.offered = offer::MANUAL;
+                }
+                let snapshot = self.rows_to_save(rows(&self.tabs, true));
+                if let Err(e) = self.commit_tab_rows(&file, snapshot) {
+                    self.restore.deferred.append(&mut self.restore.pending);
+                    self.error("Could not prepare automatic reopen", e.to_string());
+                    return false;
+                }
+            }
             self.begin_tab_restore(now);
             return true;
         }
@@ -692,6 +759,10 @@ impl AppState {
     }
 
     pub fn begin_tab_restore(&mut self, now: Instant) {
+        if !self.restore.started && self.scanned && self.restore.pending.is_empty() {
+            let count = self.restore.deferred.len().min(offer::OFFER_CAP);
+            self.restore.pending.extend(self.restore.deferred.drain(..count));
+        }
         if !self.scanned || self.restore.started || self.restore.pending.is_empty() {
             return;
         }
@@ -702,6 +773,9 @@ impl AppState {
 
     fn next_restore_tab(&mut self, now: Instant) {
         while let Some(entry) = self.restore.pending.pop_front() {
+            if self.autosave.unread {
+                self.restore.answered_unread.insert(entry.answer_key());
+            }
             if entry.opencode {
                 self.restore_opencode(&entry);
                 continue;
@@ -734,11 +808,10 @@ impl AppState {
         let failures = std::mem::take(&mut self.restore.failures);
         // Rows kept for their drafts are saved beside the tabs now open.
         self.autosave_soon(now);
-        self.restore = Restore {
-            baseline: self.restore.baseline.take(),
-            kept: std::mem::take(&mut self.restore.kept),
-            ..Restore::default()
-        };
+        self.restore.started = false;
+        self.restore.active = None;
+        self.restore.initial = None;
+        self.restore.opencode_continued.clear();
         if !failures.is_empty() {
             self.toast(format!("{TOAST_PREFIX}{}", failures.join("; ")), now);
         }
@@ -831,11 +904,14 @@ impl AppState {
         let Some(draft) = &item.draft else { return };
         if let Some(pane) = tab.pane.as_mut() {
             let files = draft.files.iter().filter(|f| f.is_file()).cloned().collect();
-            pane.chat.restore_draft(Draft { files, ..draft.clone() });
-        } else if self.keep_draft(item, NO_PANE) {
+            if pane.chat.restore_draft(Draft { files, ..draft.clone() }) {
+                return;
+            }
+        }
+        if self.keep_draft(item, NO_PANE) {
             // A tab with no message box (Chat is not there) cannot take the text: it is kept.
             let folder = claude_switch_core::sessions::folder_name(&item.cwd);
-            self.restore.failures.push(format!("{folder} (no message box to put its draft in; the draft is kept)"));
+            self.restore.failures.push(format!("{folder} (message box unavailable; the draft is kept)"));
         }
     }
 
@@ -932,7 +1008,7 @@ impl AppState {
     /// resume), and one that is open in another tab gives the draft to that tab's empty box.
     /// True when the draft was kept or put in a box.
     fn keep_draft(&mut self, item: &Entry, reason: &str) -> bool {
-        let Some(draft) = item.draft.clone().filter(|d| !d.text.trim().is_empty() || !d.files.is_empty()) else {
+        let Some(draft) = item.draft.clone() else {
             return false;
         };
         if item.opencode {
@@ -947,12 +1023,13 @@ impl AppState {
             }
         }
         let mut row = item.clone();
+        if self.win_file.restore_tabs == RestoreTabs::Always {
+            row.offered = offer::OFFERS_MAX;
+        }
         // No session to resume, or none that this row may take: a new conversation in its folder
         // with the draft, which no open tab can shadow.
         if [GONE, ALREADY_OPEN, NO_PANE].contains(&reason) {
-            row.id.clear();
-            row.rename = None;
-            row.unverified = false;
+            row.detach_session();
         }
         self.restore.kept.push(row);
         true
@@ -1002,14 +1079,15 @@ impl Restore {
         if READ_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
             return Err(io::Error::other("held by another program"));
         }
-        self.baseline = match claude_switch_core::read_bounded(file, claude_switch_core::APP_FILE_LIMIT) {
-            Ok(bytes) => Some(String::from_utf8(bytes).map_err(io::Error::other)?),
+        self.baseline = match disk::read(file) {
+            Ok(text) => Some(text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         Ok(())
     }
 
+    #[cfg(test)]
     fn save_snapshot(&mut self, file: &Path, rows: Vec<Entry>) -> Result<(), Refusal> {
         self.write(file, encode(rows))
     }
@@ -1018,7 +1096,7 @@ impl Restore {
     /// window's newer snapshot is refused, not overwritten); the written text is then the
     /// baseline for the next write. The write goes through a temporary file and a rename.
     fn write(&mut self, file: &Path, text: String) -> Result<(), Refusal> {
-        claude_switch_core::replace_if_unchanged(file, self.baseline.as_deref().map(str::as_bytes), text.as_bytes())?;
+        disk::write(file, &text, Some(self.baseline.as_deref()))?;
         self.baseline = Some(text);
         Ok(())
     }
@@ -1513,34 +1591,24 @@ mod tests {
         let text = encode([row.clone()]);
         assert_eq!(decode(&text)[0], row);
         // Relative attachments and an empty draft are not saved.
-        row.draft = Some(Draft { text: "  ".into(), files: vec!["relative.txt".into()], shell: false });
+        row.draft = Some(Draft { text: String::new(), files: vec!["relative.txt".into()], shell: false });
         assert!(!encode([row.clone()]).contains("draft"));
         assert!(!encode([entry(A)]).contains("draft") && !encode([entry(A)]).contains("rename"));
     }
 
     #[test]
-    fn huge_drafts_are_cut_or_left_out_and_never_cost_a_tab() {
-        let ids: Vec<String> = (0..40).map(|i| format!("{i:08x}-0000-0000-0000-000000000000")).collect();
-        let rows: Vec<Entry> = ids
-            .iter()
-            .map(|id| Entry {
-                draft: Some(Draft { text: "é".repeat(4 * 1024 * 1024), files: vec![], shell: false }),
-                ..entry(id)
-            })
-            .collect();
-        let text = encode(rows);
-        assert!(text.len() < claude_switch_core::APP_FILE_LIMIT / 2, "{}", text.len());
-        let back = decode(&text);
-        assert_eq!(back.iter().map(|r| &r.id).collect::<Vec<_>>(), ids.iter().collect::<Vec<_>>(), "every tab");
-        let kept: Vec<_> = back.iter().filter_map(|r| r.draft.as_ref()).collect();
-        assert!(!kept.is_empty() && kept.len() < ids.len(), "later drafts are left out");
-        assert!(kept.iter().all(|d| d.text.len() <= DRAFT_TEXT_MAX && d.text.chars().all(|c| c == 'é')));
-        // Through the autosave's own write as well: the file is written, under the limit.
+    fn an_uncommitted_large_snapshot_cannot_replace_the_last_good_snapshot() {
         let scratch = crate::testing::Scratch::created("cs-draft-cap");
         let file = scratch.join("terminal-tabs.json");
         let mut restore = Restore::default();
-        restore.save_snapshot(&file, decode(&text).into()).unwrap();
-        assert!(restore.load_snapshot(&file).is_ok());
+        restore.save_snapshot(&file, vec![entry(A)]).unwrap();
+        let draft = Draft { text: "\0".repeat(claude_switch_core::APP_FILE_LIMIT / 6 + 1), ..Default::default() };
+        let large = vec![Entry { draft: Some(draft), ..entry(B) }];
+        std::fs::write(file.with_extension("json.large-0"), encode(large.clone())).unwrap();
+        assert_eq!(decode(&disk::read(&file).unwrap())[0].id, A);
+        restore.save_snapshot(&file, large).unwrap();
+        std::fs::write(file.with_extension("json.large-1"), "not committed").unwrap();
+        assert_eq!(decode(&disk::read(&file).unwrap())[0].id, B);
     }
 
     #[test]

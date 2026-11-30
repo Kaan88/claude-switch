@@ -81,6 +81,9 @@ impl AppState {
     }
 
     pub(crate) fn write_window(&mut self) -> Result<(), claude_switch_core::Refusal> {
+        if self.restore.second_window {
+            return Ok(());
+        }
         self.autosave_drain();
         let text = self.window_text();
         winfile::save_text(self.source.window_file().as_deref(), &text)?;

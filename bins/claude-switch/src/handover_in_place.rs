@@ -178,7 +178,7 @@ impl InPlace {
     pub(crate) fn save_auto(&mut self, roots: &claude_switch_core::Roots) -> Result<(), String> {
         let Some(PendingAuto { file, stamp, text }) = self.pending_auto.take() else { return Ok(()) };
         self.auto_basis = Some((file, stamp));
-        self.saved = claude_switch_core::compact::save(roots, &self.from_session, &text)
+        self.saved = claude_switch_core::compact::save_unopened(roots, &self.from_session, &text)
             .map_err(|e| format!("the handover could not be saved: {e}"))?;
         self.prompt = sendable(crate::compact_open::first_prompt(&text, &self.saved)?);
         Ok(())
@@ -301,8 +301,11 @@ impl AppState {
         // Kept already, and from here until the first message is taken (or the handover stops
         // with a notice) marked as not yet opened: a crash in between offers it at the next
         // start instead of leaving it unmentioned among the kept ones.
-        if let crate::source::Source::Real(roots) = &self.source {
-            claude_switch_core::compact::mark_unopened(roots, &saved);
+        if let crate::source::Source::Real(roots) = &self.source
+            && pending_auto.is_none()
+        {
+            claude_switch_core::compact::mark_unopened(roots, &saved)
+                .map_err(|e| format!("Could not mark the handover for recovery: {e}"))?;
         }
         t.in_place = Some(InPlace {
             from_session: session.id.clone(),
@@ -365,7 +368,6 @@ impl AppState {
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
-        self.in_place_settled(&job);
         // Its `/clear` still in the gate's hands is taken back off the input (or entered, if it
         // already went): the gate does that only while the keyboard is not in the drawer.
         if let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.pane.as_mut())
@@ -409,6 +411,7 @@ impl AppState {
             }
         }
         self.warn("The handover did not continue here", failure_text(&reason, &job.saved));
+        self.in_place_settled(&job);
     }
 
     /// The tab followed Claude Code to the new session after `/clear`: the new session is linked
@@ -524,7 +527,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_automatic_summary_is_saved_only_when_prepared_for_clear() {
+    fn crash_review_automatic_summary_is_recoverable_when_prepared_for_clear() {
         let folder = crate::testing::Scratch::created("auto-save-before-clear");
         let roots = claude_switch_core::Roots { home: folder.join("home"), appdata: folder.join("appdata") };
         let snapshot = folder.join("transcript.jsonl");
@@ -557,6 +560,8 @@ mod tests {
         assert!(claude_switch_core::compact::list(&roots, "old").unwrap().is_empty());
         assert!(!failure_text("the prompt was busy", &job.saved).contains("is saved at"));
         job.save_auto(&roots).unwrap();
+        assert_eq!(claude_switch_core::compact::unopened(&roots).unwrap(), [("old".into(), job.saved.clone())]);
+        claude_switch_core::compact::release_owner(&roots);
         assert_eq!(std::fs::read_to_string(&job.saved).unwrap(), text);
         assert!(job.prompt.starts_with("Read the handover file"));
         job.save_auto(&roots).unwrap();
@@ -693,7 +698,7 @@ mod tests {
         let start = |st: &mut AppState, text: &str| {
             // As `continue_in_place` leaves it: kept, marked, and the tab's job names the file.
             let saved = compact::save(&roots, old, text).unwrap();
-            compact::mark_unopened(&roots, &saved);
+            compact::mark_unopened(&roots, &saved).unwrap();
             st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
                 from_session: old.into(),
                 from_name: "Old".into(),
