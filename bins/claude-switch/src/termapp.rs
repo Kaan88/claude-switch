@@ -233,6 +233,11 @@ impl AppState {
 
     /// Closes a tab; dropping its terminal ends the program.
     pub fn close_tab_now(&mut self, id: u64) {
+        // A handover that ends with its tab was not opened, and the window goes on: its file is no
+        // longer one for the next start to offer (the closing question named it).
+        if let Some(job) = self.tabs.get(id).and_then(|t| t.in_place.as_ref()) {
+            self.in_place_settled(job);
+        }
         let before = self.tabs.active;
         if before == Some(id) {
             self.tabs.close(id);

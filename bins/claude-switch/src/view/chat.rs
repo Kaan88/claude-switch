@@ -540,6 +540,16 @@ impl Chat {
         self.watermark_input(info, end);
     }
 
+    /// The keyboard leaves the terminal drawer (a handover starting here takes Chat's side).
+    pub(crate) fn release_drawer_focus(&mut self) {
+        self.drawer_focus = false;
+    }
+
+    /// The keyboard is in the terminal drawer: the gate writes nothing meanwhile.
+    pub(crate) fn drawer_has_keyboard(&self) -> bool {
+        self.drawer_focus
+    }
+
     /// The user typed in the terminal or the composer sent keys after `at`.
     pub(super) fn input_since(&self, at: Instant) -> bool {
         self.last_terminal_input.is_some_and(|t| t > at) || self.last_input.is_some_and(|t| t > at)

@@ -353,17 +353,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
-- **In-place handover stops with `/clear` typed and never entered** (owner, 2026-11-30, defect in
-  0.1.9). Twice from the skill `/switch-handover:switch-compact` ("continue in this tab"): Switch
-  wrote the summary (marked `.unopened`, held by the running window), typed `/clear` on the input
-  and never pressed Enter; no `/clear` in the transcript. "Compact and open" in a new tab from the
-  Sessions pane worked. Suspect first: the 0.1.9 hold on a typed `/clear`'s Enter while `covers()`
-  sees a record still being written (b6b05b8), with the skill's own just-ended turn still adding
-  records; also `ClearGuard`/`WITHHELD_CHANGED`, the hold while the tab is not in front, and one
-  handover at a time. Wanted: the skill-started case goes through; if it cannot, it fails within a
-  bounded time, takes `/clear` back off the input and names the saved file. Summaries whose job
-  ended without opening them should be offered, not left marked unopened.
-
 - **Chat's details pane is plainer than the terminal's** (owner, 2026-11-30, screenshots
   `Screenshot 2026-11-30 044332.png` and `044338.png` in the owner's Pictures\Screenshots). The
   terminal view's Agents tab has a card per agent (type, model, depth, tool calls, time, last step);

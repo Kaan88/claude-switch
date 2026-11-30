@@ -32,6 +32,13 @@ const BOX_BUSY: &str = "the message box held a draft or a send in progress, so /
 /// The gate no longer holds the handover's first message and never entered it.
 const SEND_CANCELLED: &str = "the handover's send was cancelled before Switch entered it";
 
+/// The keyboard stayed in Claude Code's terminal drawer: the gate writes nothing then, so `/clear`
+/// was never sent.
+const DRAWER: &str = "the keyboard stayed in Claude Code's terminal, so /clear was not sent (click the message box)";
+
+/// `/clear` was typed and Claude Code did not take it in time: it was taken back off the input.
+const NOT_ENTERED: &str = "Claude Code did not take /clear in time; it was taken back off the input";
+
 /// How long a job is held after its `/clear` before it says so.
 const HELD_NOTE: Duration = Duration::from_secs(5);
 
@@ -415,6 +422,7 @@ impl AppState {
             let behind = !shown || chat.is_some_and(|chat| !chat.enabled);
             // What this job itself last met, never a notice someone else left in the box.
             let busy = chat.is_some_and(|chat| chat.has_draft() || chat.locked());
+            let drawer = chat.is_some_and(|chat| chat.drawer_has_keyboard());
             // Its own Enter went (done below), or the user is asked to press it: no deadline.
             let sending = job.stage == Stage::Sending;
             let waits_enter = sending && (job.seen.entered || chat.is_some_and(Chat::enter_only));
@@ -423,6 +431,7 @@ impl AppState {
                     Stage::Clear if unverified || job.seen.unchecked => UNVERIFIED,
                     Stage::Clear if behind => NOT_IN_FRONT,
                     Stage::Clear if busy => BOX_BUSY,
+                    Stage::Clear if drawer => DRAWER,
                     _ => job.timeout_reason(),
                 });
             }
@@ -465,7 +474,14 @@ impl AppState {
                 // notice in the box (an earlier handover's, a taken-back command's, a session
                 // check that could not be read) is not waited for: nothing would ever clear it,
                 // and the gate checks the screen again for this /clear anyway.
-                if !shown || !pane.chat.enabled || pane.chat.locked() || pane.chat.gate_retries() {
+                // Nor while the keyboard is in the terminal drawer: the gate writes nothing then, so
+                // a typed `/clear` would never get its Enter.
+                if !shown
+                    || !pane.chat.enabled
+                    || pane.chat.locked()
+                    || pane.chat.gate_retries()
+                    || pane.chat.drawer_has_keyboard()
+                {
                     return Step::Wait;
                 }
                 if pane.chat.has_draft() {
@@ -519,6 +535,7 @@ impl AppState {
                     } else {
                         job.stage = Stage::Follow;
                         job.since = now;
+                        job.seen.typed = Some(now);
                     }
                 }
                 // A refusal (new output since the check, say) waits for the gate's own retry, as
@@ -535,6 +552,15 @@ impl AppState {
                     return Step::Fail(why);
                 }
                 let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
+                // Typed and still not entered: whatever holds the gate (the keyboard in the
+                // drawer, Chat switched off, a screen it cannot read), the session is untouched
+                // until the Enter, so the job stops and `/clear` is taken back off the input.
+                let typed = tab.in_place.as_ref().and_then(|job| job.seen.typed);
+                if pane.chat.job_clear.is_some()
+                    && typed.is_some_and(|at| now >= at + crate::handover_in_place::ENTER_WAIT)
+                {
+                    return Step::Fail(NOT_ENTERED);
+                }
                 match followed(pane, current.as_deref(), &from) {
                     Some(new) => {
                         if let Some(job) = &mut tab.in_place {
@@ -881,6 +907,76 @@ mod tests {
         assert!(r.chat().writes.iter().any(|w| w == b"\r"));
         assert!(!r.st.send_cli_rename(now));
         assert!(r.tab().cli_rename.is_none(), "taken");
+    }
+
+    /// A handover the skill `/switch-handover:switch-compact` started, typed in the terminal drawer
+    /// of a tab that already shows Chat: the keyboard is still in the drawer, where the gate writes
+    /// nothing, not even the Enter of `/clear`. Started the way a request starts it
+    /// (`show_in_place_tab`), `/clear` goes through.
+    #[test]
+    fn a_handover_started_from_the_terminal_drawer_takes_the_keyboard_and_goes_through() {
+        use crate::handover_in_place::CLEAR_WAIT;
+        let start = |r: &mut Real, now: Instant| {
+            let mut first = job(Stage::Clear, now);
+            first.from_session = OLD.into();
+            first.cwd = r.root.clone();
+            r.tab().in_place = Some(first);
+            r.chat().last_output = Some(now - super::super::QUIET);
+        };
+        let mut r = Real::new("drawer-start");
+        let now = Instant::now();
+        r.chat().drawer_focus = true;
+        start(&mut r, now);
+        r.st.show_in_place_tab(r.id);
+        assert!(!r.chat().drawer_has_keyboard(), "the handover takes Chat's side");
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
+        r.settle(now);
+        assert!(r.chat().writes.iter().any(|w| w == b"\r"), "entered");
+        assert_eq!(r.stage(), Some(Stage::Follow));
+
+        // The keyboard moved into the drawer after the start: nothing is typed, and the reason says so.
+        let mut r = Real::new("drawer-later");
+        start(&mut r, now);
+        r.chat().drawer_focus = true;
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.chat().writes.is_empty());
+        assert!(r.st.in_place_tick(now + CLEAR_WAIT));
+        assert!(r.notice().contains("the keyboard stayed in Claude Code's terminal"), "{}", r.notice());
+        assert!(r.chat().writes.is_empty() && r.tab().in_place.is_none());
+    }
+
+    /// `/clear` typed and the gate then held for good (the keyboard went into the drawer): within
+    /// `ENTER_WAIT` the job stops and names the saved file; nothing is entered, the session is
+    /// untouched. (The line coming off the input is checked with the gate, in `ready_tests`: the
+    /// demo has nothing to take off.)
+    #[test]
+    fn a_clear_typed_and_never_entered_stops_the_handover_within_a_bounded_time() {
+        use crate::handover_in_place::ENTER_WAIT;
+        let mut r = Real::new("never-entered");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        first.cwd = r.root.clone();
+        r.tab().in_place = Some(first);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes, [b"/clear".to_vec()]);
+        r.chat().drawer_focus = true;
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.progress_chat_tabs(now, true);
+        assert!(!r.st.in_place_tick(now));
+        assert_eq!(r.chat().writes, [b"/clear".to_vec()], "nothing entered while the gate is held");
+        let almost = now + ENTER_WAIT - Duration::from_secs(1);
+        r.st.progress_chat_tabs(almost, true);
+        assert!(!r.st.in_place_tick(almost) && r.tab().in_place.is_some());
+        let late = now + ENTER_WAIT;
+        assert!(r.st.in_place_tick(late), "stopped");
+        assert!(r.tab().in_place.is_none());
+        let notice = r.notice();
+        assert!(notice.contains("did not take /clear") && notice.contains("old-1.md"), "{notice}");
+        assert!(!r.chat().writes.iter().any(|w| w == b"\r"), "never entered");
+        assert!(!r.chat().drawer_has_keyboard(), "the gate may take its line back");
     }
 
     #[test]

@@ -27,6 +27,17 @@
   tells Claude once, in front of your next message and never as a message of its own, that the goal
   is over and the line is no longer wanted. A status line in a later reply starts and shows
   nothing.
+- **An in-place handover no longer stops with `/clear` typed and never entered.** Started from the
+  skill `/switch-handover:switch-compact` typed in the terminal drawer of a tab that already showed
+  Chat, the keyboard stayed in the drawer, where Chat writes nothing (not even the Enter of
+  `/clear`), so the line sat on Claude Code's input.
+  - A handover now takes the keyboard from the drawer when it starts, and waits (naming the reason
+    at its deadline) if you put it back before `/clear` is typed.
+  - A `/clear` that was typed and is not entered within 20 seconds, for any reason, stops the
+    handover, takes the line back off the input and names the saved file; the session is untouched.
+  - Chat switched off after `/clear` was typed no longer holds its Enter.
+  - A handover that ends because its tab was closed is kept like a stopped one, no longer marked
+    for a next start that does not come while the window runs.
 
 ## 0.1.9 (2026-11-29)
 

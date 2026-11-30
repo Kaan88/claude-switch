@@ -339,6 +339,7 @@ impl AppState {
                 && chat.question_notice().is_none()
                 && !chat.managed_rename_in_flight()
                 && !chat.goal_withdrawing()
+                && chat.job_clear.is_none()
             {
                 // The tab shows the terminal: Chat does nothing more, but a goal still reads when
                 // the screen settles, so a turn end's bell is let go as in Chat (an idle input, or
