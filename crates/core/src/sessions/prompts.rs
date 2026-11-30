@@ -50,7 +50,10 @@ pub fn turn_activity(file: &Path) -> Option<TurnActivity> {
 pub(super) fn activity(lines: &Lines) -> (String, bool) {
     let (mut latest, mut ended) = (None, None);
     for line in lines.recent() {
-        if ![b"\"user\"".as_slice(), b"\"assistant\"", b"\"last-prompt\""].iter().any(|needle| contains(line, needle)) {
+        if ![b"\"user\"".as_slice(), b"\"assistant\"", b"\"last-prompt\"", b"\"queued_command\""]
+            .iter()
+            .any(|needle| contains(line, needle))
+        {
             continue;
         }
         let Some(v) = parse(line) else { continue };
@@ -65,6 +68,9 @@ pub(super) fn activity(lines: &Lines) -> (String, bool) {
                     .next()
                     .map(|s| squeeze(&s, 500))
                     .filter(|s| !s.is_empty())
+            } else if let Some(content) = crate::prompt_clean::queued_human(&v) {
+                let parts = crate::prompt_clean::prompt_blocks(super::content_texts(content)).collect::<Vec<_>>();
+                (!parts.is_empty()).then(|| squeeze(&parts.join(" "), 500))
             } else {
                 prompt.clone()
             };

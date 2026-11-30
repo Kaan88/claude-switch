@@ -127,7 +127,7 @@ pub fn collect(input: impl io::Read, cancelled: impl Fn() -> bool) -> io::Result
     let (mut messages, mut tools) = (HashMap::<u64, Output>::new(), HashSet::<u64>::new());
     let mut exceeded = false;
     records(input, cancelled, |kind, message| {
-        if exceeded {
+        if exceeded || kind == LineKind::Attachment {
             return;
         }
         if kind == LineKind::System {

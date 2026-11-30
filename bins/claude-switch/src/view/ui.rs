@@ -396,6 +396,8 @@ impl Ui {
         self.mouse = mouse;
         self.busy_visible = false;
         if self.generation.replace(m.generation).is_some_and(|g| g != m.generation) {
+            self.pointer_lost();
+            self.copied = None;
             self.expanded.clear();
             self.tool_expanded.clear();
             self.tool_jump = None;

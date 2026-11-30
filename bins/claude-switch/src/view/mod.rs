@@ -567,7 +567,7 @@ impl AppState {
         let parent = if tab.term.ended.is_some() || (tab.term.pty.is_some() && !running) {
             Parent::Exited
         } else if pane.verified_transcript().is_some() && running {
-            Parent::Running
+            Parent::Running(tab.term.started_ms)
         } else {
             Parent::Unverified
         };

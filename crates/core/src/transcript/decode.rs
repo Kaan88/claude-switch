@@ -1,17 +1,19 @@
-use std::collections::HashSet;
-
 use super::*;
 
 #[derive(Default)]
 pub(super) struct AgentCalls {
     /// Claude Code may write the blocks of one assistant message as separate records.
     message: Option<String>,
-    pending: HashSet<String>,
+    pending: HashMap<String, Option<i64>>,
 }
 
 impl AgentCalls {
     pub(super) fn pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    pub(super) fn newest_pending_ms(&self) -> Option<i64> {
+        self.pending.values().flatten().copied().max()
     }
 
     fn begin_message(&mut self, id: Option<&str>) {
@@ -27,7 +29,13 @@ impl AgentCalls {
 /// One record of an agent's own transcript. `end` follows its newest message: an answer that
 /// ended its turn (`stop_reason` `end_turn` or `stop_sequence`, no tool call) is its final report,
 /// Claude Code's "[Request interrupted by user]" an Esc; anything else means it was mid-step.
-pub(super) fn agent_line(info: &mut Subagent, end: &mut Option<AgentEnd>, tools: &mut AgentCalls, bytes: &[u8]) {
+pub(super) fn agent_line(
+    info: &mut Subagent,
+    end: &mut Option<AgentEnd>,
+    tools: &mut AgentCalls,
+    floor_ms: Option<i64>,
+    bytes: &[u8],
+) {
     let Some((kind, line)) = message_line_with_meta(bytes) else { return };
     let message = &line["message"];
     let content = &message["content"];
@@ -52,7 +60,10 @@ pub(super) fn agent_line(info: &mut Subagent, end: &mut Option<AgentEnd>, tools:
             tools.begin_message(message["id"].as_str());
             let mut calls = 0;
             for (id, name, input) in blocks(content).filter_map(tool_use) {
-                tools.pending.insert(id.to_owned());
+                tools
+                    .pending
+                    .entry(id.to_owned())
+                    .or_insert_with(|| line["timestamp"].as_str().and_then(timestamp_ms).or(floor_ms));
                 info.tool_calls += 1;
                 info.last_tool_summary = Some(tool_summary(name, input));
                 calls += 1;

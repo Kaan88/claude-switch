@@ -204,13 +204,7 @@ impl Details {
                 break;
             }
             let mut button = |r: Rect, index, part| {
-                let t = Target::Chat(Control::Detail(Hit {
-                    tab: f.tab,
-                    revision: f.model.revision,
-                    side: *side,
-                    index,
-                    part,
-                }));
+                let t = Target::Chat(Control::Detail(Hit::new(f.model, f.tab, *side, index, part)));
                 let y = r.y.max(body.y);
                 let h = r.bottom().min(body.bottom()) - y;
                 if h > 0.0 {

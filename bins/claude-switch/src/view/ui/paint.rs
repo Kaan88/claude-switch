@@ -262,14 +262,13 @@ impl Ui {
             let top = y + row.h + 3.0;
             if row.footer_room() > 0.0
                 && top < body.bottom()
-                && top + super::rows::ACTION_H > body.y
+                && top + row.footer_step() + super::rows::ACTION_H > body.y
                 && let Id::Message(id) = row.id
             {
                 let mut buttons = Vec::new();
                 if let Some(actions) = row.actions {
-                    let text = row.body.as_ref().map(|b| b.text());
-                    if text.is_some() {
-                        let word = if self.copied.as_deref() == text { "Copied" } else { "Copy" };
+                    if let Some(body) = &row.body {
+                        let word = if self.copied.as_deref() == Some(body.raw()) { "Copied" } else { "Copy" };
                         buttons.push((mdshared_ui::glyph::COPY, word, Action::CopyMessage(id)));
                     }
                     if actions.rewind {
@@ -279,7 +278,7 @@ impl Ui {
                         buttons.push((crate::view::look::BRANCH, "Branch", Action::Branch(id)));
                     }
                 }
-                let widths: Vec<f32> =
+                let mut widths: Vec<f32> =
                     buttons.iter().map(|(_, word, _)| p.measure(Face::Ui, 11.5, word) + 32.0).collect();
                 let time = row.message_time.map(|secs| {
                     let today =
@@ -287,13 +286,22 @@ impl Ui {
                     message_time(crate::local_clock::at(secs), *today)
                 });
                 let time_w = time.as_ref().map_or(0.0, |time| p.measure(Face::Ui, 11.0, time) + 2.0);
-                let time_room = time_w + if time.is_some() && !buttons.is_empty() { 6.0 } else { 0.0 };
-                let total = time_room + widths.iter().sum::<f32>() + 2.0 * widths.len().saturating_sub(1) as f32;
+                let stacked = row.footer_step() > 0.0;
+                let time_room =
+                    if stacked { 0.0 } else { time_w + if time.is_some() && !buttons.is_empty() { 6.0 } else { 0.0 } };
+                let gap = 2.0 * widths.len().saturating_sub(1) as f32;
+                let compact = time_room + widths.iter().sum::<f32>() + gap > body.w;
+                if compact && !widths.is_empty() {
+                    let w = ((body.w - time_room - gap) / widths.len() as f32).clamp(0.0, 28.0);
+                    widths.fill(w);
+                }
+                let total = time_room + widths.iter().sum::<f32>() + gap;
                 // At the right under your bubble, at the left under an answer.
                 let mut x = if row.style == Style::Prompt { frame.right() - total } else { frame.x };
                 if let Some(time) = time {
                     let cy = top + super::rows::ACTION_H / 2.0;
-                    p.text(Face::Ui, 11.0, x, cy, &time, legible(pal.muted, pal.page, 4.5), time_w);
+                    let tx = if stacked && row.style == Style::Prompt { frame.right() - time_w.min(body.w) } else { x };
+                    p.text(Face::Ui, 11.0, tx, cy, &time, legible(pal.muted, pal.page, 4.5), time_w.min(body.w));
                     x += time_room;
                 }
                 // The time is always shown. Only the buttons depend on the pointer.
@@ -302,15 +310,17 @@ impl Ui {
                     || body.contains(mouse.0, mouse.1) && band.contains(mouse.0, mouse.1)
                 {
                     for ((icon, word, action), w) in buttons.into_iter().zip(widths) {
-                        let r = Rect::new(x, top, w, super::rows::ACTION_H);
+                        let r = Rect::new(x, top + row.footer_step(), w, super::rows::ACTION_H);
                         x += w + 2.0;
                         let hot = frame_hit(r, action);
                         if hot {
                             p.rbox(r, 5.0, pal.hover);
                         }
                         let ink = if hot { pal.text } else { pal.muted };
-                        p.icon(icon, 13.0, r.x + 13.0, r.cy(), ink);
-                        p.text(Face::Ui, 11.5, r.x + 24.0, r.cy(), word, ink, w);
+                        p.icon(icon, 13.0, if compact { r.cx() } else { r.x + 13.0 }, r.cy(), ink);
+                        if !compact {
+                            p.text(Face::Ui, 11.5, r.x + 24.0, r.cy(), word, ink, w - 24.0);
+                        }
                     }
                 }
             }

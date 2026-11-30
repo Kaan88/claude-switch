@@ -281,8 +281,9 @@ fn a_drag_selection_stays_in_the_pane_it_started_in() {
     let (mut st, id, window) = app();
     st.tabs.get_mut(id).unwrap().term.feed(b"left pane text\r\nsecond line");
     st.split_pane(Instant::now(), id, Axis::Right);
-    st.tabs.get_mut(id).unwrap().panes.get_mut(1).unwrap().feed(b"\r\nright pane text");
     st.layout_terminals(window, window, 1.0);
+    // Put the text at a known cell, independent of how many lines the demo's folder label took.
+    st.tabs.get_mut(id).unwrap().panes.get_mut(1).unwrap().feed(b"\x1b[2J\x1b[Hright pane text");
     let rects = st.tabs.get(id).unwrap().panes.rects.clone();
     let (left, right) = (rects[0].1, rects[1].1);
     // From the left pane across the divider, deep into the right one and below the window.
@@ -299,15 +300,15 @@ fn a_drag_selection_stays_in_the_pane_it_started_in() {
     assert_eq!(from, Point::new(main.screen.screen_start(), 0));
     assert!(tab.panes.get(1).unwrap().selection.is_none(), "nothing selected in the other pane");
     // The other way round: from the right pane leftwards past the window's edge.
-    st.term_press(right.x + 30.0, right.y + 30.0, Button::Left, 1, Mods::default());
-    st.term_move(-40.0, right.y + 30.0, Mods::default());
-    st.term_release(-40.0, right.y + 30.0, Button::Left, Mods::default());
+    st.term_press(right.x + 30.0, right.y + 10.0, Button::Left, 1, Mods::default());
+    st.term_move(-40.0, right.y + 10.0, Mods::default());
+    st.term_release(-40.0, right.y + 10.0, Button::Left, Mods::default());
     let tab = st.tabs.get(id).unwrap();
     assert_eq!(tab.focused_pane(), 1);
     let (a, b) = tab.panes.get(1).unwrap().selection.unwrap().range();
     assert_eq!((a.col, b.line), (0, a.line), "to its own first column, on the same line");
     let text = st.tabs.get(id).unwrap().focused_term().selected_text().unwrap();
-    assert!(!text.contains("left pane"), "no text of the other pane: {text:?}");
+    assert!(!text.is_empty() && "right pane text".starts_with(&text), "selected the other pane's text: {text:?}");
     assert!(st.tabs.get(id).unwrap().term.selection.is_none(), "one selection in the tab, the focused pane's");
 }
 

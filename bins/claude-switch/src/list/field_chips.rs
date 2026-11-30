@@ -39,7 +39,8 @@ impl AppState {
     }
 
     /// The chip is drawn lit.
-    pub fn field_chip_lit(&self, field: Option<Field>) -> bool {
+    #[cfg(test)]
+    fn field_chip_lit(&self, field: Option<Field>) -> bool {
         self.lit_field() == Some(field)
     }
 
@@ -141,10 +142,11 @@ pub fn draw(st: &mut AppState, p: &mut Painter, r: Rect, y: f32) {
     let total = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
     let scale = ((r.w - 24.0) / total).clamp(0.0, 1.0);
     let mut x = r.x + 12.0;
+    let lit = st.lit_field();
     for (&field, width) in chips.iter().zip(widths) {
         let rect = Rect::new(x, y, width * scale, 22.0);
         let target = Target::SearchField(field);
-        let on = st.field_chip_lit(field);
+        let on = lit == Some(field);
         let fill = if on {
             pal.on
         } else if st.hover == Some(target) {
@@ -173,6 +175,20 @@ mod tests {
     fn typed(st: &mut AppState, text: &str) {
         st.search.set_text(text);
         st.after_search();
+    }
+
+    #[test]
+    fn review_chip_rewrites_do_not_create_filters_from_their_values() {
+        let mut st = demo();
+        typed(&mut st, "in: title:splitter");
+        st.toggle_conversation_search(std::time::Instant::now());
+        let (filters, words) = search::conversation_split(st.search.text());
+        assert!(filters.is_empty() && words == "splitter", "{}", st.search.text());
+        typed(&mut st, "title:in:cornell");
+        st.pick_field(None);
+        assert_eq!(st.lit_field(), Some(None));
+        let (filters, words) = search::conversation_split(st.search.text());
+        assert!(filters.is_empty() && words == "in:cornell");
     }
 
     #[test]

@@ -653,6 +653,8 @@ and sidecar metadata over 1 MiB is ignored.
 title, type and model when known, depth, tool-call count, elapsed time, last tool and status.
 Click a card to open the agent's transcript. Both lists put running agents first, then sort each
 group by start time, newest first. Agents without a recorded start go last in their group.
+An update elsewhere in the conversation does not cancel a press on an agent card. Releasing
+over a different agent after the cards move, or after following a different session, opens nothing.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
 conversation, the Agents page) says one of running, finished or stopped (the word "Interrupted"
@@ -674,8 +676,11 @@ running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
 with no list under it clears what the list said; a screen that covers the input keeps it.
 If neither the list nor a recorded end tells, an unfinished tool call in the agent's own transcript
-shows it as Running as long as the verified session's tab process is alive. Calls are matched to
-results by tool use id, so one result doesn't close other calls in the same batch. Otherwise a
+shows it as Running as long as the verified session's tab process is alive and the call dates
+from that process. Resuming a session doesn't restart a call left open by the previous process.
+For a call without a timestamp the reader uses file creation, or the last poll before the record
+was appended. A later write does not change a call's date. Calls are matched to results by tool
+use id, so one result doesn't close other calls in the same batch. Otherwise a
 write to the agent's transcript in the past two minutes suggests it is still running. A background
 launch alone cannot tell whether an agent survived a closed session. Once the tab's process exits,
 neither a pending call, a recent write, nor a stale Running row can keep the agent marked Running.
@@ -706,8 +711,10 @@ top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a small, muted time sits under each prompt and answer with a valid transcript timestamp. It uses
 the local clock: hour and minute today, with the date on other days. Where there are buttons, the
 time comes first. Buttons sit under your messages and each turn's last answer, shown while the
-pointer is over the message or its footer and always under the newest answer. Their room is kept
-even when hidden, and the conversation scrolls through the full footer of its last message.
+pointer is over the message or its footer and always under the newest answer, even while the
+next prompt is waiting for an answer. In a narrow column the buttons can show just their icons.
+Their room is kept even when hidden, and the conversation scrolls through the full footer of its
+last message. A press on one conversation cannot activate a button in its replacement.
 **Copy** copies the message's Markdown source (as Copy message does).
 **Rewind** is "Rewind to here…" of the menu, through the same
 start and checks, under a prompt the CLI's rewind list shows. **Branch** starts a new session,
@@ -2100,7 +2107,7 @@ are not resolved separately. See [Session organization](#session-organization) f
 Only the visible rows and sticky heading are drawn. Mode and Show hidden are config preferences.
 
 Rows show the latest `last-prompt` record (`lastPrompt`) or real user message found in the
-bounded transcript tail.
+bounded transcript tail, including a human message delivered from Claude Code's queue.
 
 **Search** (the box above the list, `list/search.rs`) and the quick switcher share one matcher.
 The search splits into words and `"quoted phrases"`; every word must match somewhere in the
@@ -2111,13 +2118,14 @@ whole words with the separators dropped ("turkishsub" for "Turkish subtitle"; a 
 join, and a search word with a single letter or digit, such as `c++`, is never taken as such a
 run). Quotes and brackets around a typed word (`'turkish'`, `` `parser` ``, curly quotes,
 `(draft)`) and sentence punctuation after it (`parser.`, `B,`) are not looked for. A search word
-that then begins with `. # - @ $ ~ / +`, a symbol or an emoji (`.env`, `#42`, `--resume`) matches
+that then begins with `. # - @ $ ~ / \ +`, a symbol or an emoji (`.env`, `#42`, `--resume`) matches
 as written, anywhere, after a path's start (`~/`, `./`, `../`) is dropped and with either slash
 matching either; so does a word with no letter or digit at all (`&` in "R & D", `=>`); other
 punctuation in front (`_private`) reaches the letters after it.
 Short labels (the local name, the folder name, the branch, the
 topic and, where the list groups by project, the project name) take those and also the toolkit's
-fuzzy match, but only one whose runs of consecutive matched letters each begin a word or are at
+fuzzy match for ordinary words (never for a literal such as `.env`), but only one whose runs of
+consecutive matched letters each begin a word or are at
 least three letters long ("tdk" for "turkish-dub-kit", "claudeswitch" for "claude-switch"), so
 letters scattered through a long text never count. A phrase matches as a substring, runs of
 whitespace as one space. A word or phrase may be limited to a field: `title:` (the local name or
@@ -2222,7 +2230,10 @@ the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` 
 chip, and a typed `title:`, `name:` or `branch:`, leaves its words plain, so they are what the
 conversations are searched for, as the button says. The scanner reads in
 64 KiB chunks, checks the top-level type before JSON parsing, and uses the transcript reader's
-48 MiB record cap. Incomplete and oversized records are skipped.
+48 MiB record cap. Incomplete and oversized records are skipped. A record too complex to decode
+counts the file as unreadable, but later replies in the file are still searched. Human prompts
+delivered during a running turn and text inside Claude Code's paste markers are searchable too.
+A highlight that runs off the end of an excerpt still covers the part on screen.
 
 **Conversation size** reads only the selected session on a worker. It counts user prompt records,
 tool calls (unique by tool ID when present), picture blocks including tool-result pictures, and

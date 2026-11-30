@@ -23,6 +23,16 @@
 - Copied code keeps its original text, including indented fences and zero-width characters.
   Chat reuses measured headings and code-header positions when repainting. An invalid set of
   patch line numbers falls back to the edit summary.
+- Resuming a session no longer makes an old, unfinished agent call look like work the new
+  process is running. Clicking an agent card still works through an unrelated update and
+  cannot open a card from a different session.
+- Chat keeps the latest reply's buttons available while the next prompt waits. The buttons
+  fit narrow columns, and laying them out no longer rescans earlier turns for every message.
+  Copy shows “Copied” for Markdown too; a Branch press cannot carry into a different transcript.
+- Conversation search finds queued and pasted messages, keeps reading after a record it cannot
+  decode within its limits, and highlights the visible part of long matches.
+- Session search handles punctuation after quoted phrases and either slash at the start of a
+  path. Changing a chip no longer turns a literal `in:…` into an unintended folder filter.
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest

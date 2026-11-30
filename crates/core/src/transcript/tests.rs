@@ -580,6 +580,35 @@ fn an_agents_unmatched_tool_calls_survive_quiet_and_close_by_id() {
     assert!(!pending(&reader));
 }
 
+#[test]
+fn undated_appends_date_only_the_call_that_was_observed() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let dir = path.with_extension("").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&path, "").unwrap();
+    let child = dir.join("agent-abc.jsonl");
+    let call = |id, timestamp: Option<&str>| {
+        record(json!({"type":"assistant","timestamp":timestamp,
+        "message":{"id":"batch","content":[{"type":"tool_use","id":id,"name":"Read","input":{}}]}}))
+    };
+    let old = "2020-01-01T00:00:00Z";
+    fs::write(&child, call("old", Some(old))).unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    let newest = |r: &Reader| r.subagents().next().unwrap().pending_call_ms;
+    let poll = SystemTime::now() + Duration::from_secs(5);
+    reader.refresh_agents(&mut Changes::default(), poll).unwrap();
+    append(&child, call("fresh", None));
+    reader.refresh_agents(&mut Changes::default(), poll + Duration::from_secs(1)).unwrap();
+    assert_eq!(newest(&reader), epoch_ms(poll));
+    append(&child, record(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"fresh"}]}})));
+    reader.poll().unwrap();
+    assert_eq!(newest(&reader), timestamp_ms(old));
+    append(&child, call("old", None)); // Replaying the same undated block isn't a new call.
+    reader.poll().unwrap();
+    assert_eq!(newest(&reader), timestamp_ms(old));
+}
+
 /// Each shape an agent's end comes in (Claude Code 2.1.332): the sidecar's marks (only ever
 /// `true`), a background agent's `<task-notification>` (a user record, or a `queued_command`
 /// attachment while a turn ran), a foreground call's result, and the agent's own transcript.

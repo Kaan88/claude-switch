@@ -336,15 +336,7 @@ impl MessageActions {
             return Self::default();
         }
         let (answers, newest) = answer_actions(&m.items);
-        let branch = m
-            .items
-            .iter()
-            .filter(|(_, item)| {
-                matches!(item.kind, ItemKind::Prompt { synthetic: false, .. } | ItemKind::Assistant { .. })
-            })
-            .filter(|(id, _)| m.branch_cut(**id).is_some())
-            .map(|(id, _)| *id)
-            .collect();
+        let branch = super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect();
         Self { on: true, answers, newest, branch }
     }
 }
@@ -475,8 +467,17 @@ pub(super) struct Row {
 }
 
 impl Row {
+    pub fn footer_step(&self) -> f32 {
+        // Prompt and answer frames both end at the right edge of the reading column.
+        if self.actions.is_some() && self.message_time.is_some() && self.geo.x + self.geo.w < 220.0 {
+            ACTION_H
+        } else {
+            0.0
+        }
+    }
+
     pub fn footer_room(&self) -> f32 {
-        if self.actions.is_some() || self.message_time.is_some() { ACTIONS_ROOM } else { 0.0 }
+        if self.actions.is_some() || self.message_time.is_some() { ACTIONS_ROOM + self.footer_step() } else { 0.0 }
     }
 
     /// The end of the whole row, including any footer outside the message body.
@@ -633,7 +634,8 @@ pub(super) fn answer_actions(items: &BTreeMap<ItemId, Item>) -> (BTreeSet<ItemId
         }
     }
     set.extend(last);
-    (set, last)
+    let newest = set.last().copied();
+    (set, newest)
 }
 
 impl Rows<'_> {

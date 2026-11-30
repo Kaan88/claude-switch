@@ -17,6 +17,7 @@ pub(in crate::view) use paint::Frame;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
     tab: u64,
+    generation: u64,
     revision: u64,
     side: Side,
     index: usize,
@@ -38,6 +39,15 @@ enum Part {
 }
 
 impl Hit {
+    fn new(model: &Model, tab: u64, side: Side, index: usize, part: Part) -> Self {
+        let revision = if side == Side::Agents && part == Part::Open { model.agent_roster } else { model.revision };
+        Self { tab, generation: model.generation, revision, side, index, part }
+    }
+
+    fn current(self, model: &Model) -> bool {
+        self == Self::new(model, self.tab, self.side, self.index, self.part)
+    }
+
     /// The page the target belongs to: in Chat's panel every section has its own.
     pub(in crate::view::chat) fn side(&self) -> Side {
         self.side
@@ -177,7 +187,7 @@ impl Details {
 
     /// The tooltip of an agent's row: its state and where that was read, or why nothing tells.
     pub(in crate::view) fn tip(model: &Model, hit: Hit) -> Option<String> {
-        if hit.side != Side::Agents || hit.revision != model.revision || hit.part != Part::Open {
+        if hit.side != Side::Agents || hit.part != Part::Open || !hit.current(model) {
             return None;
         }
         let status = model.agent_status(model.agents.get(hit.index)?);
@@ -185,11 +195,7 @@ impl Details {
     }
 
     fn action(&self, model: &Model, tab: u64, side: Side, hit: Hit) -> Option<Action> {
-        if hit.tab != tab
-            || hit.side != side
-            || hit.revision != model.revision
-            || self.generation != Some(model.generation)
-        {
+        if hit.tab != tab || hit.side != side || !hit.current(model) || self.generation != Some(model.generation) {
             return None;
         }
         let i = hit.index;

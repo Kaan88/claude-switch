@@ -121,9 +121,13 @@ fn flag(v: &Value, key: &str) -> bool {
 
 /// The text blocks of a message's content (a string, or blocks of which the `text` ones count).
 fn texts(v: &Value) -> Vec<&str> {
-    match v.get("message").and_then(|m| m.get("content")) {
-        Some(Value::String(s)) => vec![s.as_str()],
-        Some(Value::Array(blocks)) => blocks
+    content_texts(&v["message"]["content"])
+}
+
+fn content_texts(content: &Value) -> Vec<&str> {
+    match content {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(blocks) => blocks
             .iter()
             .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|b| b.get("text").and_then(Value::as_str))

@@ -88,6 +88,7 @@ struct Token<'a> {
     field: Option<Field>,
     key: std::ops::Range<usize>,
     word_at: usize,
+    end: usize,
     value: &'a str,
     phrase: bool,
     /// A `"phrase` whose closing quote is not typed yet: it runs to the end of the text.
@@ -118,16 +119,24 @@ const WRAPPERS: &[char] =
 /// ("parser.", "plan B,"), unless nothing would be left.
 fn bare_word(word: &str) -> &str {
     let word = word.trim_matches(WRAPPERS);
-    match word.trim_end_matches(['.', ',', ';', ':', '!', '?']).trim_end_matches(WRAPPERS) {
+    match word.trim_end_matches(|c| WRAPPERS.contains(&c) || sentence_mark(c)) {
         "" => word,
         bare => bare,
     }
 }
 
+fn sentence_mark(c: char) -> bool {
+    matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+}
+
 /// The field filter `text` begins with (`title:`), and the key's length with its colon.
 fn key_at(text: &str) -> Option<(Field, usize)> {
-    let (k, _) = text.split_once(':')?;
-    (!k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic())).then_some(())?;
+    // Don't search the rest of a pasted paragraph for a colon at every word.
+    let len = text.bytes().take(7).take_while(u8::is_ascii_alphabetic).count();
+    if text.as_bytes().get(len) != Some(&b':') {
+        return None;
+    }
+    let k = &text[..len];
     Some((Field::parse(k)?, k.len() + 1))
 }
 
@@ -156,13 +165,19 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
         let body = &text[start..];
         let (value, phrase, open, used) = if let Some(after) = body.strip_prefix('"') {
             let end = after.find('"').unwrap_or(after.len());
-            (&after[..end], true, end == after.len(), 1 + end + usize::from(end < after.len()))
+            let mut used = 1 + end + usize::from(end < after.len());
+            let suffix = &body[used..];
+            let rest = suffix.trim_start_matches(sentence_mark);
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                used += suffix.len() - rest.len();
+            }
+            (&after[..end], true, end == after.len(), used)
         } else {
             let end = body.find(char::is_whitespace).unwrap_or(body.len());
             (bare_word(&body[..end]), false, false, end)
         };
-        out.push(Token { field, key, word_at: start, value, phrase, open });
         at = start + used;
+        out.push(Token { field, key, word_at: start, end: at, value, phrase, open });
     }
     out
 }
@@ -171,11 +186,30 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
 /// (with the blanks between a dropped key and its word). A tight rewrite also drops those blanks.
 fn rekey(text: &str, which: impl Fn(&Token) -> bool, to: Option<Field>, tight: bool) -> String {
     let mut out = String::with_capacity(text.len());
+    let content_end = text.trim_end().len();
     let mut at = 0;
-    for t in tokens(text).iter().filter(|t| which(t)) {
+    for t in tokens(text) {
         out.push_str(&text[at..t.key.start]);
-        out.push_str(to.map_or("", Field::key));
-        at = if tight || to.is_none() { t.word_at } else { t.key.end };
+        if which(&t) {
+            out.push_str(to.map_or("", Field::key));
+            let start = if tight || to.is_none() { t.word_at } else { t.key.end };
+            let body = &text[start..t.end];
+            if to.is_none() && key_at(body).is_some() {
+                // Keep a literal value like `in:cornell` a plain word when its outer key goes.
+                out.push('`');
+                out.push_str(body);
+                out.push('`');
+            } else {
+                out.push_str(body);
+            }
+        } else {
+            out.push_str(&text[t.key.start..t.end]);
+            if to.is_none() && t.field.is_some() && t.end == t.key.end && t.end < content_end {
+                // Don't let a retained empty key claim the next word when that word loses its key.
+                out.push_str("\"\"");
+            }
+        }
+        at = t.end;
     }
     out.push_str(&text[at..]);
     out
@@ -353,7 +387,12 @@ fn without_path_start(low: &str) -> &str {
 }
 
 /// A word that begins with one of these, or with a symbol or emoji, matches as written.
-const LITERAL_START: &str = ".#-@$~/+";
+const LITERAL_START: &str = ".#-@$~/\\+";
+
+fn literal(word: &str) -> bool {
+    word.starts_with(|c: char| !c.is_alphanumeric() && (LITERAL_START.contains(c) || !c.is_ascii()))
+        || !word.contains(char::is_alphanumeric)
+}
 
 fn starts_with_folded(text: &str, low: &str) -> bool {
     let mut t = folded(text);
@@ -394,11 +433,10 @@ fn joined_words(text: &str, low: &str) -> bool {
 /// `~/` is dropped; other punctuation in front (`_private`) reaches the letters after it.
 fn word_match(text: &str, low: &str) -> bool {
     let low = without_path_start(low);
-    let literal_start = low.starts_with(|c: char| !c.is_alphanumeric() && (LITERAL_START.contains(c) || !c.is_ascii()));
-    // A word with no letter or digit at all (`&` in "R & D", `=>`, a French `?`) has none to reach.
-    if literal_start || !low.contains(char::is_alphanumeric) {
+    if literal(low) {
         return phrase_match(text, low);
     }
+    let low = low.trim_start_matches(|c: char| !c.is_alphanumeric());
     let mut prev = None;
     text.char_indices().any(|(i, c)| {
         let rest = &text[i..];
@@ -445,7 +483,11 @@ impl Term {
     /// A short label: words, or failing that a fuzzy match of good quality.
     fn label(&self, text: Option<&str>, word: i32, fuzzy: i32) -> Option<i32> {
         let text = text?;
-        if self.matches(text) { Some(word) } else { (!self.phrase && fuzzy_match(text, &self.text)).then_some(fuzzy) }
+        if self.matches(text) {
+            Some(word)
+        } else {
+            (!self.phrase && !literal(without_path_start(&self.text)) && fuzzy_match(text, &self.text)).then_some(fuzzy)
+        }
     }
 
     fn long(&self, text: &str, tier: i32) -> Option<i32> {
@@ -537,6 +579,22 @@ mod tests {
 
     fn term(field: Option<Field>, text: &str, phrase: bool) -> Term {
         Term { field, text: text.into(), phrase }
+    }
+
+    #[test]
+    fn review_wrapped_and_single_letter_words_and_rooted_paths() {
+        let f = fields(None, "Read parser notes for _x and C++ under /a", "", "work");
+        let lost: Vec<_> = [r#""parser notes","#, "_x", r"\a", "(`C++!`)."]
+            .into_iter()
+            .filter(|q| Query::parse(q).score(&f).is_none())
+            .collect();
+        assert!(lost.is_empty(), "{lost:?}");
+        assert!(Query::parse(r"\a").score(&fields(None, "another place", "", "")).is_none());
+    }
+
+    #[test]
+    fn review_literal_prefix_is_not_a_fuzzy_label() {
+        assert!(Query::parse("name:.env").score(&fields(Some(".en-name-vault"), "", "", "")).is_none());
     }
 
     #[test]
