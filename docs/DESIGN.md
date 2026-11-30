@@ -1401,7 +1401,10 @@ input, so a message given back to the box afterwards loses it rather than sendin
 goal set or taken up again forgets a notice not yet sent. Pause, the limit, BLOCKED and a
 WAITING sleep are not the end: the goal may go on, and no notice goes. A goal cleared before any
 reminder went has nothing to take back. A status line in a reply after the end changes nothing:
-only an active goal reads one. Not kept across a restart of Switch.
+only an active goal reads one. Not kept across a restart of Switch. The
+notice is not the user's text: the transcript reader, the history list, search and handovers
+take it off the front of a prompt (`goal::without_over_notice`), so the bubble, copies, recall
+and the queued-message match show and use only what was written.
 
 "Ended" is read from the transcript (the newest record is an `end_turn` with no call pending)
 and "may send" from the gate ("What counts as ready": the screen's idle, quiet input, no card,

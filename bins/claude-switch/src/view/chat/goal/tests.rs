@@ -2271,3 +2271,86 @@ fn a_slash_command_or_a_shell_line_does_not_use_up_the_notice() {
     AppState::chat_send(tab, now, false);
     assert_eq!(f.tab().goal_over, goal::Over::Pending);
 }
+
+/// A goal that was reminded and cleared: the notice is pending.
+fn cleared_after_a_reminder() -> Live {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let id = f.tab().id;
+    f.app.clear_goal(id);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    f
+}
+
+fn pasted_notices(writes: &[Vec<u8>]) -> usize {
+    let all: String = writes.iter().map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+    all.matches(goal::OVER_NOTICE).count()
+}
+
+#[test]
+fn a_draft_held_for_the_input_carries_the_notice_once_when_it_goes() {
+    use crate::view::chat::question::screens::recorded::{PLAIN_PASTED_MARKER, PLAIN_TYPED};
+    let mut f = cleared_after_a_reminder();
+    // Text of someone else's is on the CLI's input: the draft waits, and nothing is spent.
+    f.show(PLAIN_TYPED);
+    f.pass(SECOND);
+    f.send("mine");
+    assert!(f.chat().queue.is_some() && f.writes().is_empty());
+    assert_eq!(f.tab().goal_over, goal::Over::Pending, "waiting uses nothing up");
+    f.pass(SECOND);
+    assert!(f.writes().is_empty() && f.tab().goal_over == goal::Over::Pending);
+    // The input empties: the draft goes by itself, with the notice, once.
+    f.show(PLAIN_IDLE);
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        f.pass(SECOND);
+        all.extend(f.writes());
+    }
+    f.show(PLAIN_PASTED_MARKER);
+    for _ in 0..3 {
+        f.pass(SECOND / 10);
+        all.extend(f.writes());
+    }
+    assert_eq!(pasted_notices(&all), 1, "{all:?}");
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+    assert!(f.chat().queue.is_none());
+    // The next message is plain.
+    user_turn(&mut f, 300, "mine", "ok");
+    assert_eq!(user_sends(&mut f, "next"), "next");
+}
+
+#[test]
+fn a_message_with_a_picture_carries_the_notice_once_or_leaves_it_pending() {
+    use crate::view::chat::clipboard;
+    let mut f = cleared_after_a_reminder();
+    f.chat().editor.set("caption".into());
+    f.chat().chips.push(crate::view::chat::Chip::Clipboard(clipboard::Picture::sample(42)));
+    let (ready, task) = clipboard::worker::Task::controlled();
+    f.chat().handoff_tasks.push_back(task);
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, false);
+    // Preparing the picture writes nothing, and uses nothing up.
+    assert!(f.chat().image_wait.is_some() && f.writes().is_empty());
+    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
+    let mut all = Vec::new();
+    for round in 0..12 {
+        let now = f.now;
+        AppState::advance_submission(f.tab(), now, true);
+        f.pass(SECOND / 2);
+        let written = f.writes();
+        if written.iter().any(|w| w == b"\x1bv") {
+            input_holds(&mut f, "[Image #1]");
+        } else if pasted_notices(&written) > 0 {
+            input_holds(&mut f, "[Image #1] [Pasted text #1 +2 lines]");
+        }
+        all.extend(written);
+        assert!(pasted_notices(&all) <= 1, "round {round}: {all:?}");
+    }
+    match f.tab().goal_over {
+        goal::Over::Told => assert_eq!(pasted_notices(&all), 1, "{all:?}"),
+        goal::Over::Pending => panic!("still pending: {all:?}"),
+        goal::Over::None => panic!("the notice is never dropped"),
+    }
+}

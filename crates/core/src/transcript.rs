@@ -1239,6 +1239,8 @@ fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
 /// `queued-text`); the tags go, the text stays. `None` for what is no prompt (see `prompt_text`).
 fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
+    // What Switch put in front of the message is not the user's text.
+    let text = crate::goal::without_over_notice(text);
     match unwrap_pastes(text) {
         Cow::Borrowed(text) => prompt_text(text).map(Cow::Borrowed),
         Cow::Owned(text) => prompt_text(&text).is_some().then_some(Cow::Owned(text)),

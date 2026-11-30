@@ -49,6 +49,14 @@ pub const OVER_NOTICE: &str =
 pub fn with_over_notice(text: &str) -> String {
     format!("{OVER_NOTICE}\n\n{text}")
 }
+
+/// `text` without the notice [`with_over_notice`] put in front of it: what the user wrote. Text
+/// that does not start with the notice and a blank line is returned as it is.
+pub fn without_over_notice(text: &str) -> &str {
+    let Some(rest) = text.trim_start().strip_prefix(OVER_NOTICE) else { return text };
+    ["\n\n", "\r\n\r\n"].iter().find_map(|gap| rest.strip_prefix(gap)).unwrap_or(text)
+}
+
 /// Earlier reminders' tails (before 0.1.9's status line): still Switch's own reminders, never
 /// the user's messages.
 const LEGACY_TAIL: &str = "When it is met, start a line with GOAL MET. If you are blocked or need me, start a line \

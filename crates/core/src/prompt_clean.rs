@@ -43,6 +43,13 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
         offset = open + close + "</system-reminder>".len();
     }
     keep(offset, text.len());
+    for block in &mut result {
+        // Switch's own notice in front of a message is not the user's text.
+        let own = crate::goal::without_over_notice(block).len();
+        if own != block.len() {
+            block.drain(..block.len() - own);
+        }
+    }
     result
 }
 
