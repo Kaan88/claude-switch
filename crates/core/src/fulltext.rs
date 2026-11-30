@@ -244,7 +244,7 @@ impl Query {
 }
 
 fn fold(text: &str) -> String {
-    if text.is_ascii() {
+    if text.is_ascii() && !text.contains('\\') {
         return text.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(text.len());
@@ -252,9 +252,10 @@ fn fold(text: &str) -> String {
     out
 }
 
-/// Appends `c` lowercased. The dot that lowercasing `İ` leaves after its `i` (U+0307) is dropped,
-/// as the Sessions search does, so "istanbul", "İstanbul" and "ISTANBUL" find each other.
+/// Appends `c` lowercased, treating both slashes as `/`. The dot that lowercasing `İ` leaves
+/// after its `i` (U+0307) is dropped, as in the Sessions search.
 fn push_folded(out: &mut String, c: char) {
+    let c = if c == '\\' { '/' } else { c };
     for l in c.to_lowercase() {
         if !(l == '\u{307}' && out.ends_with('i')) {
             out.push(l);
@@ -264,6 +265,7 @@ fn push_folded(out: &mut String, c: char) {
 
 fn source_range(text: &str, range: Range<usize>) -> Range<usize> {
     if text.is_ascii() {
+        // Lowercasing and slash folding both preserve ASCII byte offsets.
         return range;
     }
     let mut folded = String::new();

@@ -2036,8 +2036,8 @@ bounded transcript tail.
 The search splits into words and `"quoted phrases"`; every word must match somewhere in the
 session, case aside (Unicode case folding). Long texts (the original title, the last prompt and
 the path) match a word only where one of their words, or a camelCase part of one, begins with it
-("server" in "HTTPServer" too, but not "s" in "PDFs" or "APIs"), or begins a run of whole words
-with the separators dropped ("turkishsub" for "Turkish subtitle"; a one-letter word does not
+("server" in "HTTPServer" too, but not "fs" in "PDFs" or "ses" in "OSes"), or begins a run of
+whole words with the separators dropped ("turkishsub" for "Turkish subtitle"; a one-letter word does not
 join, and a search word with a single letter or digit, such as `c++`, is never taken as such a
 run). Quotes and brackets around a typed word (`'turkish'`, `` `parser` ``, curly quotes,
 `(draft)`) and sentence punctuation after it (`parser.`, `B,`) are not looked for. A search word
@@ -2126,21 +2126,28 @@ uses the app's current account for Same, the next account for Other, or the conf
 
 **In conversations** (Ctrl+Shift+F in Sessions) is separate from the list's search. After a
 220 ms typing pause, the worker scans the indexed transcripts newest first. It searches case-insensitive
-literal terms in any order on one decoded text line (the dot lowercasing `İ` leaves is dropped, as
-in the list, so "istanbul" finds "İstanbul"), excluding metadata, sidechains, thinking, tool
-outputs and pictures. It streams up to three highlighted excerpts per session and reports the remaining
+literal terms in any order on one decoded text line. Either slash matches either, but excerpts
+show the original slash. The dot lowercasing `İ` leaves is dropped, as in the list, so
+"istanbul" finds "İstanbul". The scan skips metadata, sidechains, thinking, tool outputs and
+pictures. It streams up to three highlighted excerpts per session and reports the remaining
 count when that file finishes. The list still honors visibility and status filters. Escape, clearing
 the field, or switching modes cancels the scan; there is no persistent index.
 The search takes the list's `title:`, `name:`, `folder:`/`in:` and `branch:` filters to pick which
 sessions are scanned, matched as in the list; the other words (a `prompt:` word among them, since
 the conversation holds the prompts) are the terms, so `in:cornell caustica` scans only sessions in
-a folder matching "cornell" for "caustica". Filters with no other word scan nothing and the status
-asks for a word, except that a word given to a filter across a space (`name: code-review`) is
-then looked for instead, as before that form took a word. The field
-chips show here too without Prompt: one lights when the filters all name its field, picking it
-rewrites them (mixed ones too), picking one with no filter typed adds its prefix at the end for the value to type (closing an open `"` first),
-and All drops the prefixes, the words becoming terms. Switching from the list keeps the box's
-text, but only a folder limit carries over as a filter: a Folder chip picked in the list becomes
+a folder matching "cornell" for "caustica". A folder filter stays a filter with or without a
+space after the colon. Without a separate search word, spaced `title:`, `name:` and `branch:`
+values are looked for instead (`name: code-review` searches for "code-review"). With no search
+words, nothing is scanned: the status asks for a word only if there is a filter with a value,
+and otherwise shows the empty-box message.
+
+The field chips show here too without Prompt. A chip lights when the filter prefixes all name
+its field; a prefix whose value is being searched for instead does not count. Picking a chip
+rewrites the prefixes, mixed ones too, and joins the values to the colons so they become
+filters. If there is no prefix to rewrite, the chip adds its prefix at the end for the value
+to type (closing an open `"` first). All drops the prefixes, the words becoming terms.
+Switching from the list keeps the box's text, but only a folder limit carries over as a filter:
+a Folder chip picked in the list becomes
 the `in:` prefix of each word typed without one, and a typed `in:` or `folder:` stays. Any other
 chip, and a typed `title:`, `name:` or `branch:`, leaves its words plain, so they are what the
 conversations are searched for, as the button says. The scanner reads in

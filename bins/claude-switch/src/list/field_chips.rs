@@ -241,6 +241,32 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_word_lights_all_until_a_chip_makes_it_a_filter() {
+        let mut st = demo();
+        st.toggle_conversation_search(std::time::Instant::now());
+        typed(&mut st, "name: code-review");
+        assert_eq!(st.lit_field(), Some(None));
+        let (filters, words) = search::conversation_split(st.search.text());
+        assert!(filters.is_empty());
+        assert_eq!(words, "code-review");
+        for (field, key) in [(Field::Name, "name:"), (Field::Title, "title:"), (Field::Folder, "in:")] {
+            typed(&mut st, "name: code-review");
+            st.pick_field(Some(field));
+            assert_eq!(st.search.text(), format!("{key}code-review"));
+            assert_eq!(st.lit_field(), Some(Some(field)));
+            let (filters, words) = search::conversation_split(st.search.text());
+            assert!(!filters.is_empty() && words.is_empty());
+        }
+        typed(&mut st, "name: code-review in: cornell");
+        assert_eq!(st.lit_field(), Some(Some(Field::Folder)), "only the folder actually filters");
+        typed(&mut st, "name: code-review splitter");
+        assert_eq!(st.lit_field(), Some(Some(Field::Name)), "a separate search word makes name: a filter");
+        typed(&mut st, "name: code-review");
+        st.pick_field(None);
+        assert_eq!((st.search.text(), st.lit_field()), ("code-review", Some(None)));
+    }
+
+    #[test]
     fn only_a_folder_limit_carries_into_conversations_the_other_chips_leave_words_plain() {
         for field in [Field::Title, Field::Name, Field::Branch] {
             let mut st = demo();

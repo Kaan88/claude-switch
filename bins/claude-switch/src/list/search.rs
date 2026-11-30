@@ -94,6 +94,21 @@ struct Token<'a> {
     open: bool,
 }
 
+impl Token<'_> {
+    fn session_field(&self) -> Option<Field> {
+        self.field.filter(|f| f.picks_sessions())
+    }
+
+    fn conversation_field(&self, fallback: bool) -> Option<Field> {
+        self.session_field().filter(|&f| !fallback || f == Field::Folder || self.word_at == self.key.end)
+    }
+}
+
+/// Without an ordinary search word, spaced non-folder filters supply the words to look for.
+fn conversation_fallback(tokens: &[Token<'_>]) -> bool {
+    !tokens.iter().any(|t| t.session_field().is_none() && !t.value.trim().is_empty())
+}
+
 /// Quotes and brackets a word is wrapped in (`'turkish'`, `` `parser` ``, `“draft”`, `(draft)`):
 /// not part of what is looked for.
 const WRAPPERS: &[char] =
@@ -153,14 +168,14 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
 }
 
 /// `text` with the `key:` prefixes of the words `which` picks replaced by `to`'s, or dropped
-/// (with the blanks between a dropped key and its word).
-fn rekey(text: &str, which: impl Fn(&Token) -> bool, to: Option<Field>) -> String {
+/// (with the blanks between a dropped key and its word). A tight rewrite also drops those blanks.
+fn rekey(text: &str, which: impl Fn(&Token) -> bool, to: Option<Field>, tight: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for t in tokens(text).iter().filter(|t| which(t)) {
         out.push_str(&text[at..t.key.start]);
         out.push_str(to.map_or("", Field::key));
-        at = if to.is_none() { t.word_at } else { t.key.end };
+        at = if tight || to.is_none() { t.word_at } else { t.key.end };
     }
     out.push_str(&text[at..]);
     out
@@ -177,9 +192,10 @@ pub fn is_blank(text: &str) -> bool {
 /// sessions count, the rest being what to look for.
 pub fn typed_field(text: &str, conversations: bool) -> Option<Field> {
     let toks = tokens(text);
+    let fallback = conversations && conversation_fallback(&toks);
     let mut fields = toks.iter().filter_map(|t| {
         if conversations {
-            t.field.filter(|f| f.picks_sessions()).map(Some)
+            t.conversation_field(fallback).map(Some)
         } else if t.field.is_none() && fold(t.value).is_empty() {
             None
         } else {
@@ -193,25 +209,29 @@ pub fn typed_field(text: &str, conversations: bool) -> Option<Field> {
 /// Some word has a field prefix that applies (In conversations, one that picks sessions) other
 /// than `field`'s (any prefix, for `None`).
 pub fn other_prefix(text: &str, conversations: bool, field: Option<Field>) -> bool {
-    tokens(text).iter().any(|t| t.field.is_some_and(|f| (!conversations || f.picks_sessions()) && Some(f) != field))
+    let toks = tokens(text);
+    let fallback = conversations && conversation_fallback(&toks);
+    toks.iter().any(|t| {
+        let prefix = if conversations { t.conversation_field(fallback) } else { t.field };
+        prefix.is_some() && prefix != field
+    })
 }
 
-/// `text` with every prefix that applies (In conversations, those that pick sessions, `prompt:`
-/// being a plain word there) changed to `to`'s, or dropped for `None`: a picked chip rewrites
-/// them all, so the box and the lit chip agree.
+/// Rewrite all prefixes the chips can target. In conversations, join keys to their values so a
+/// chip makes a real filter even when the spaced form was a fallback search word.
 pub fn retarget(text: &str, conversations: bool, to: Option<Field>) -> String {
-    rekey(text, |t| t.field.is_some_and(|f| !conversations || f.picks_sessions()), to)
+    rekey(text, |t| if conversations { t.session_field().is_some() } else { t.field.is_some() }, to, conversations)
 }
 
-/// Some word has a prefix that applies (see [`retarget`]).
+/// Some word has a prefix the chips can rewrite, including a fallback word (see [`retarget`]).
 pub fn has_prefix(text: &str, conversations: bool) -> bool {
-    other_prefix(text, conversations, None)
+    tokens(text).iter().any(|t| if conversations { t.session_field().is_some() } else { t.field.is_some() })
 }
 
 /// Entering In conversations: the filters that are not a folder become plain words again, which
 /// the conversations are searched for, as the button promises.
 pub fn keep_folders_only(text: &str) -> String {
-    rekey(text, |t| t.field.is_some_and(|f| f.picks_sessions() && f != Field::Folder), None)
+    rekey(text, |t| t.session_field().is_some_and(|f| f != Field::Folder), None, false)
 }
 
 /// `text` with `field`'s prefix before each word that has none.
@@ -233,32 +253,23 @@ pub fn open_quote(text: &str) -> bool {
 }
 
 /// In conversations: the words that pick sessions (title, name, folder, branch), and the rest,
-/// which are what to look for inside them (a `prompt:` word among them). A word given to a filter
-/// across a space (`name: code-review`) stays a word to look for when nothing else would be
-/// left to look for, as it was before that form took a word.
+/// which are what to look for inside them (a `prompt:` word among them). A spaced non-folder
+/// filter (`name: code-review`) supplies a search word when there is no ordinary search word.
 pub fn conversation_split(text: &str) -> (Query, String) {
+    let toks = tokens(text);
+    let fallback = conversation_fallback(&toks);
     let mut filters = Vec::new();
-    let mut spaced = Vec::new();
     let mut words = Vec::new();
-    for t in tokens(text) {
+    for t in toks {
         let value = fold(t.value);
         if value.is_empty() {
             continue;
         }
-        match t.field {
-            Some(f) if f.picks_sessions() => {
-                spaced.push(t.word_at > t.key.end);
-                filters.push(Term { field: t.field, text: value, phrase: t.phrase });
-            }
-            _ => words.push(value),
+        if let Some(field) = t.conversation_field(fallback) {
+            filters.push(Term { field: Some(field), text: value, phrase: t.phrase });
+        } else {
+            words.push(value);
         }
-    }
-    if words.is_empty() && spaced.contains(&true) {
-        let mut kept = Vec::new();
-        for (term, spaced) in filters.into_iter().zip(spaced) {
-            if spaced { words.push(term.text) } else { kept.push(term) }
-        }
-        filters = kept;
     }
     (Query { raw: String::new(), terms: filters }, words.join(" "))
 }
@@ -315,12 +326,13 @@ fn fold(text: &str) -> String {
 /// `rest` begins a word after `prev`: after a separator or the start, a lower to upper case
 /// change, or a letter to digit change (as the toolkit's fuzzy matcher sees words), or at the
 /// last capital of a run of capitals that lower-case letters follow ("Server" in "HTTPServer"),
-/// but not one a plural's lone "s" follows ("PDFs", "APIs").
+/// but not one a plural's "s" or word-final "es" follows ("PDFs", "APIs", "OSes").
 fn word_start(prev: Option<char>, rest: &str) -> bool {
     let mut ahead = rest.chars();
     let Some(c) = ahead.next() else { return false };
     let (next, after) = (ahead.next(), ahead.next());
-    let plural = next == Some('s') && !after.is_some_and(char::is_lowercase);
+    let plural = (next == Some('s') && !after.is_some_and(char::is_lowercase))
+        || (next == Some('e') && after == Some('s') && !ahead.next().is_some_and(char::is_alphanumeric));
     c.is_alphanumeric()
         && prev.is_none_or(|p| {
             !p.is_alphanumeric()
@@ -411,7 +423,7 @@ fn fuzzy_match(text: &str, word: &str) -> bool {
     let Some(m) = fuzzy::score(word, text) else { return false };
     let chars: Vec<char> = text.chars().take(fuzzy::MAX_CANDIDATE).collect();
     let begins = |j: usize| {
-        let rest: String = chars[j..].iter().take(3).collect();
+        let rest: String = chars[j..].iter().take(4).collect();
         word_start(j.checked_sub(1).map(|p| chars[p]), &rest)
     };
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -709,6 +721,18 @@ mod tests {
     }
 
     #[test]
+    fn word_final_es_does_not_split_an_acronym() {
+        for text in ["OSes", "Try OSes first", "Try OSes."] {
+            assert!(!word_match(text, "ses"), "{text}");
+            assert!(word_match(text, "oses"), "{text}");
+        }
+        assert!(!fuzzy_match("OSes", "se"), "not a word start in a label either");
+        for (text, word) in [("HTTPServer", "server"), ("XMLParser", "parser"), ("HTTPSession", "session")] {
+            assert!(word_match(text, word), "{text}");
+        }
+    }
+
+    #[test]
     fn quoted_or_bracketed_words_are_found_by_their_letters() {
         let f = fields(None, "Turkish subtitle draft for the parser", "", "a");
         let hit = |q: &str| Query::parse(q).score(&f).is_some();
@@ -756,8 +780,10 @@ mod tests {
         assert_eq!(conversation_split("title: Foo").1, "foo");
         let (filters, words) = conversation_split("branch: main caustica");
         assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Branch), "main", false)], "caustica"));
-        let (filters, words) = conversation_split("in:cornell");
-        assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Folder), "cornell", false)], ""), "no space");
+        for text in ["in:cornell", "in: cornell", "folder: cornell"] {
+            let (filters, words) = conversation_split(text);
+            assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Folder), "cornell", false)], ""), "{text}");
+        }
         let (filters, words) = conversation_split("in:cornell name: parser");
         assert_eq!((filters.terms, words.as_str()), (vec![term(Some(Folder), "cornell", false)], "parser"));
     }
