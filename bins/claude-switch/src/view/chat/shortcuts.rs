@@ -278,6 +278,11 @@ impl AppState {
             chat.editor.set(line.to_owned());
             chat.editor.move_to(line.len(), false);
         }
+        // Refused before a confirmation is asked for a command that could not run anyway.
+        if from_editor && let Some(why) = super::submission::attachment_refusal(&chat.chips, line) {
+            chat.refused(why, None);
+            return None;
+        }
         if let Some(action) = commands::confirm_name(line) {
             Some(Dialog::Confirm {
                 title: format!("{action} this conversation?"),

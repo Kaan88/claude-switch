@@ -1178,3 +1178,95 @@ fn a_queued_send_is_saved_as_its_draft_text_and_a_restored_draft_is_never_sent()
     assert_eq!(chat.editor.text, "Keep this");
     assert!(!chat.shell_mode);
 }
+
+#[test]
+fn a_skill_command_takes_attached_files_as_its_argument_text() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\my notes.md")));
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\a.txt")));
+    chat.editor.insert("/code-review fast");
+    AppState::submit_slash(tab, now, "/code-review fast", true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.writes, [br#"/code-review fast "C:\my notes.md" C:\a.txt"#.to_vec()]);
+    assert!(AppState::advance_submission(tab, now, true));
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.writes.last().unwrap(), b"\r");
+    assert!(chat.editor.text.is_empty() && chat.chips.is_empty());
+}
+
+#[test]
+fn a_built_in_command_refuses_attachments_and_says_why() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\a.txt")));
+    chat.editor.insert("/rename work");
+    AppState::submit_slash(tab, now, "/rename work", true);
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    assert!(chat.writes.is_empty());
+    assert_eq!(chat.error, Some("This command takes no attachments: /rename would use them as its argument."));
+    assert_eq!(chat.chips.len(), 1);
+    // Removing the attachment takes the notice away.
+    chat.remove_chip(0);
+    assert_eq!(chat.error, None);
+    // A command that needs a confirmation is refused before the question.
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\a.txt")));
+    assert!(AppState::prepare_slash(tab, now, "/clear", true).is_none());
+    assert!(tab.pane.as_ref().unwrap().chat.error.is_some_and(|e| e.contains("/clear")));
+}
+
+#[test]
+fn a_pasted_picture_becomes_a_file_for_a_command() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Clipboard(clipboard::Picture::sample_png(5)));
+    chat.editor.insert("/code-review");
+    AppState::submit_slash(tab, now, "/code-review", true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    let typed = String::from_utf8(chat.writes[0].clone()).unwrap();
+    let path = typed.strip_prefix("/code-review ").expect(&typed);
+    assert!(path.ends_with(".png") && path.contains("claude-switch-pictures"), "{path}");
+    let saved = std::fs::read(path).unwrap();
+    assert!(saved.starts_with(b"\x89PNG\r\n\x1a\n"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_shell_line_still_has_no_attachments() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.shell_mode = true;
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\a.txt")));
+    chat.editor.insert("dir");
+    AppState::chat_send(tab, now, true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.writes.is_empty());
+    assert_eq!(chat.error, Some(submission::REMOVE_ATTACHMENTS));
+}
+
+#[test]
+fn a_built_in_that_takes_free_text_takes_attached_files_too() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Path(PathBuf::from(r"C:\a.txt")));
+    chat.editor.insert("/btw what is this");
+    AppState::submit_slash(tab, now, "/btw what is this", true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.writes, [br"/btw what is this C:\a.txt".to_vec()]);
+}

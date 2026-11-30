@@ -171,6 +171,11 @@ Entries are added here as each branch lands.
 - **Test setup (seen by three Sol jobs):** two existing tests fail when the temp folder sits inside a
   linked worktree or has a long path (one rejects folders inside a worktree, one checks a pane label
   that wraps). Not changed; worth checking whether the tests or the code are wrong.
+- **Slash commands with attachments** (`todo/cmd-attach`, fc71974 and 69e49cb, Sonnet). The built-in list
+  `CLI_COMMANDS` and the free-text built-ins that take attachments (/btw, /goal, /plan, /compact,
+  /init, /recap, /insights, /bug, /feedback, /ultraplan) were not checked against 2.1.332. Pictures
+  are PNG-encoded on the UI thread and saved under %TEMP%\claude-switch-pictures (cleaned after a
+  day). The 4096-byte line limit applies to the line with the paths.
 
 ## Pull requests merged at the owner's word without a review (2026-11-30)
 

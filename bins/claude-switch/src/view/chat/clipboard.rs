@@ -106,6 +106,28 @@ impl Picture {
         self.format.bytes.len()
     }
 
+    /// The picture as PNG bytes: the clipboard's own PNG, or a DIB encoded again. `None` for a
+    /// format Chat cannot read.
+    pub fn to_png(&self) -> Option<Vec<u8>> {
+        let data = &self.format.bytes;
+        if png_dimensions(data).is_some() {
+            return Some(data.to_vec());
+        }
+        encode_png(&dib(data)?)
+    }
+
+    #[cfg(test)]
+    pub fn sample_png(red: u8) -> Self {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&[red, 0, 0]).unwrap();
+        Self {
+            format: Arc::new(Format { id: 8, bytes: bytes.into(), charge: None }),
+            thumbnail: Some(Thumbnail { rgba: vec![red, 0, 0, 255], w: 1, h: 1 }),
+        }
+    }
+
     #[cfg(test)]
     pub fn sample(red: u8) -> Self {
         Self {
@@ -286,10 +308,14 @@ fn png_thumbnail(data: &[u8]) -> Option<Thumbnail> {
 /// Encode rows rather than allocating a second full-size pixel buffer. Keep the DIB if the
 /// encoder cannot make it smaller, or it has a colour space we cannot carry over.
 fn smaller_png(dib: &Dib<'_>, original: usize) -> Option<Vec<u8>> {
-    use std::io::Write;
     if !dib.srgb {
         return None;
     }
+    encode_png(dib).filter(|bytes| bytes.len() < original)
+}
+
+fn encode_png(dib: &Dib<'_>) -> Option<Vec<u8>> {
+    use std::io::Write;
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, dib.w, dib.h);
     let channels = if dib.alpha { 4 } else { 3 };
@@ -307,7 +333,7 @@ fn smaller_png(dib: &Dib<'_>, original: usize) -> Option<Vec<u8>> {
     }
     stream.finish().ok()?;
     writer.finish().ok()?;
-    (bytes.len() < original).then_some(bytes)
+    Some(bytes)
 }
 
 /// Windows synthesizes CF_BITMAP from a DIB, but not from a registered PNG format.

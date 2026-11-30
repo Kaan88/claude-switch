@@ -1131,7 +1131,7 @@ impl Chat {
         self.clear_clipboard_offer();
         self.chips.remove(i);
         self.chip_page = self.chip_page.min(self.attachment_pages() - 1);
-        if self.chips.is_empty() && self.error == Some(submission::REMOVE_ATTACHMENTS) {
+        if self.chips.is_empty() && self.error.is_some_and(submission::attachment_error) {
             self.error = None;
         }
     }
