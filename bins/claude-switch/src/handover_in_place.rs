@@ -714,6 +714,37 @@ Third.",
     }
 
     #[test]
+    fn continue_in_place_itself_marks_the_kept_handover_unopened_only_once_it_goes_on() {
+        use crate::{source::Source, tabs::NewTab, term::Term};
+        use claude_switch_core::{Roots, compact};
+        let scratch = crate::testing::Scratch::new("cs-in-place-marks-unopened");
+        let root = scratch.to_path_buf();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let session = crate::demo::scan(&st.config).sessions[0].clone();
+        // A tab that really runs a program (a shell), so that its identity can be rechecked.
+        let shell = claude_switch_core::launch::shell(&std::env::temp_dir());
+        std::fs::create_dir_all(&root).unwrap();
+        let term = Term::spawn(&crate::term::command(&shell), (80, 24), || {}).unwrap();
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(session.id.clone()), account: None };
+        let tab = st.tabs.open(new, term);
+        st.tabs.get_mut(tab).unwrap().resume_id = Some(session.id.clone());
+        let names = || ("Old".to_owned(), "Old".to_owned());
+        // Kept and opened (as a saved handover is once reviewed): not offered at the next start.
+        let saved = compact::save(&roots, &session.id, "## Goal\n\nKeep going.").unwrap();
+        compact::mark_opened(&roots, &saved);
+        assert!(compact::unopened(&roots).unwrap().is_empty());
+        // One that is refused before it starts is not marked.
+        assert!(st.continue_in_place(tab, &session, names(), "/clear", (saved.clone(), 0)).is_err());
+        assert!(compact::unopened(&roots).unwrap().is_empty());
+        // It starts: `continue_in_place` itself marks the file, so a crash from here finds it.
+        st.continue_in_place(tab, &session, names(), "## Goal\n\nKeep going.", (saved.clone(), 0)).unwrap();
+        assert_eq!(compact::unopened(&roots).unwrap(), [(session.id.clone(), saved)]);
+        st.tabs.list.clear();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_new_tab_setting_or_another_account_means_no_in_place_target() {
         use crate::{source::Source, tabs::NewTab, term::Term};
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());

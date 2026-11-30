@@ -145,15 +145,6 @@ detects "owner GONE" but does not close the job by itself.
 
 Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
-- **Crash safety**
-  - L1: a claim whose read fails strands a window as a second window.
-  - L2: a draft is lost when its row fails to reopen.
-  - L3: the exit save can turn a session tab into a new-conversation row.
-  - L4: an in-place handover's staged prompt counts as the tab's draft.
-  - L5: ended tabs never leave the running save.
-  - L6: files left aside are not offered while the tabs file is unreadable.
-  - Weak tests: `restore_fresh` in the demo, `mark_unopened` in `continue_in_place`, and the
-    `finish_exit` wiring.
 - **Handover pin**
   - The "ghost pin" when a new tab never writes its session.
   - A misleading "pinned" notice after a failed in-place save.

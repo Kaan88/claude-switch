@@ -112,6 +112,9 @@ pub struct Autosave {
     /// The saved tabs could not be read at the start: nothing is written over them until a
     /// read succeeds (tried again at every slow check, and from the info bar).
     pub(crate) unread: bool,
+    /// This window took a first window's place (`inherit_tab_restore`) while it could not read
+    /// the saved tabs: once it can, they are carried beside its own.
+    pub(super) carry_when_read: bool,
     next_reread: Option<Instant>,
     /// This window's own tabs file while it is a second window (`side`).
     side: Option<Side>,
@@ -375,7 +378,11 @@ impl AppState {
                 if self.info.as_ref().is_some_and(|bar| [BLOCKED_TITLE, UNREAD_TITLE].contains(&bar.title())) {
                     self.info = None;
                 }
-                if !self.restore.started && self.restore.pending.is_empty() {
+                if std::mem::take(&mut self.autosave.carry_when_read) {
+                    // A window that took a first window's place: its rows are kept, not offered.
+                    self.carry_baseline();
+                } else if !self.restore.started {
+                    // Beside what `offer_loaded` took in meanwhile (files other windows left).
                     self.offer_loaded();
                 }
                 self.autosave.due = Some(now);
@@ -416,12 +423,20 @@ impl AppState {
             return;
         }
         self.autosave.next_claim = Some(now + SAFETY);
-        let Some(listener) = claim_channel() else { return };
+        self.claim_first_window();
+    }
+
+    /// Claims the handover channel when no other window holds it, and takes the first window's
+    /// place (`inherit_tab_restore`). The exit does the same for a second window that is closed
+    /// after the first one has gone. True when the channel was claimed.
+    pub(crate) fn claim_first_window(&mut self) -> bool {
+        let Some(listener) = claim_channel() else { return false };
         if let Some(listener) = listener {
             self.compact.listener = Some(listener);
             self.serve_handovers();
         }
         self.inherit_tab_restore();
+        true
     }
 
     /// The saved tabs as they would be written now; `None` when this window must not write them.

@@ -69,7 +69,7 @@ impl AppState {
             .pending
             .iter()
             .map(|row| Entry { offered: row.offered.saturating_add(ignored), ..row.clone() });
-        let rest = self.restore.waiting.iter().chain(self.autosave.carried()).cloned();
+        let rest = self.restore.waiting.iter().chain(&self.restore.kept).chain(self.autosave.carried()).cloned();
         super::autosave::union(own, offer.chain(rest))
     }
 

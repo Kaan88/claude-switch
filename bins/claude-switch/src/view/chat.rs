@@ -469,6 +469,30 @@ impl Chat {
         self.chip_page = 0;
         self.shell_mode = draft.shell;
     }
+
+    /// Adds a saved draft after what the box holds (a blank line between the texts, its files
+    /// beside the attached ones). False, with the box untouched, when it cannot take it: a send is
+    /// under way, or the box is in shell mode, where more text would change a command.
+    pub fn append_draft(&mut self, draft: Draft) -> bool {
+        if self.locked() || self.shell_mode {
+            return false;
+        }
+        if !self.has_draft() {
+            self.restore_draft(draft);
+            return true;
+        }
+        let (old, new) = (self.editor.text.clone(), draft.text);
+        let text = match (old.trim().is_empty(), new.trim().is_empty()) {
+            (_, true) => old,
+            (true, false) => new,
+            (false, false) => format!("{}\n\n{new}", old.trim_end()),
+        };
+        self.editor.set(text);
+        let end = self.editor.text.len();
+        self.editor.move_to(end, false);
+        self.chips.extend(draft.files.into_iter().map(Chip::Path));
+        true
+    }
 }
 
 impl Chat {

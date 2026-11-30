@@ -2254,10 +2254,13 @@ verified as, so a save in that gap does not drop it. After `/clear` or `/fork` t
 session counts as verified only once its transcript exists; until then the tab is saved as the
 session it last had verified (`Tab::last_verified`), a conversation the user had in that tab, so
 a crash in that gap reopens that conversation rather than losing the tab. A tab whose program has
-ended stays in these saves as it was while it ran, an OpenCode tab too, for as long as it is in
-the strip: when Windows shuts down or restarts it ends the programs in the tabs first, and a save
-in the moments before Switch itself is ended must not take those tabs for closed ones (the exit's
-own save, after its scan, still keeps only verified sessions and running OpenCode tabs). A resize
+ended stays in these saves as it was while it ran, an OpenCode tab too, for a minute after it ended
+(`Term::ended_at`, set when the end is noticed): when Windows shuts down or restarts it ends the
+programs in the tabs first, and a save in the moments before Switch itself is ended must not take
+those tabs for closed ones. After that minute the tab leaves the saves made while the window runs
+(the slow check sees it), so a tab that ended hours ago does not stay in the file for the whole
+run (the exit's own save, after its scan, still keeps only verified sessions and running OpenCode
+tabs). A resize
 sends no move event, so a check that is due first reads the window's place again (not while the
 window is minimized or hidden).
 
@@ -2267,7 +2270,26 @@ saved, while the window runs and at the exit, when Chat's message box holds a dr
 Reopening it starts a new session in that folder as that account, as **New session** does, and
 puts the draft back in the box. Nothing is sent. Without a draft there is nothing to keep. A new
 conversation whose first message was just sent is saved once the running poll has verified its
-session (up to a few seconds later).
+session (up to a few seconds later). Only a tab that never had a session is such a row. A tab that
+has one (opened with it, or last verified as it) but is not verified in the exit's save is saved
+only when its box holds typed text: as a session row under that id with `"unverified": true` (rows
+without the mark are verified, so "the exit keeps only verified sessions" holds for them).
+Reopening resumes that session with the draft in its box; if the session is gone, the draft is
+kept as a new conversation in its folder (below). It is never turned into a new-conversation row
+at the exit itself, which would reopen as another conversation. The text an
+in-place handover has staged in the box to send as the new session's first message is Switch's
+own, not a draft (it is kept as a handover marked unopened) and is left out of the saved draft.
+
+Typed text is never dropped silently when a row does not reopen. A row with a draft that could not
+be reopened (the session is gone, the user cancelled the question, it runs elsewhere, a new
+session could not be started) is kept with its draft: saved beside the open tabs, so the next
+start offers it again, until it is reopened or the offer is dismissed, and the notice "Tabs not
+reopened" says that its draft is kept. A session that is gone is kept as a new conversation in its
+folder with the draft. A session that is already open in a tab gives its draft to that tab's box,
+after what the box holds with a blank line between (files beside the attached ones); a box that
+cannot take it (a send under way, shell mode) leaves the draft kept as a new conversation instead.
+A tab that opens with no message box (no Chat pane) cannot take its draft either: it is kept as a
+new conversation in the folder, and the notice says so.
 
 The writes themselves (temporary file, flush to disk, rename) run on a thread of their own, one
 write at a time, so a busy disk never holds up a frame; the UI thread only builds and compares
@@ -2310,7 +2332,10 @@ shutdown the file stays and Windows has released its lock. The next first window
 takes the rows of every such file whose lock is free into what it offers to reopen, beside the
 first window's and each session once, and removes the file only once `terminal-tabs.json` holds
 those rows (or the offer was dismissed); a file whose lock is held belongs to a running window and
-is left alone. With Never, such files are only removed. Only names of that exact form in Switch's
+is left alone. This is done whether or not `terminal-tabs.json` could be read: while it cannot,
+only these files' rows are offered, and the file's own rows join them once it can be read, each
+tab once (a file this window took in holds its lock, so a second look does not take it again).
+With Never, such files are only removed. Only names of that exact form in Switch's
 own folder are ever read or removed. A lock file found free and without its tabs file is removed;
 the lock is held while its name is removed, and a window that takes a lock looks its name up again
 afterwards and starts over when it is gone (`core::util::hold_lock`), so no window ends up
@@ -2321,6 +2346,12 @@ the handover channel. Once it has it, it is the first window: it serves handover
 and `window.ini`, and keeps the saved tabs of the window that ended beside its own, also in the
 save of its own exit. One of those sessions opened in this window is this window's tab from then
 on (closing it takes it out of the file), and dismissing the offer or choosing Never drops them.
+A window holding the channel is never a second window: when the saved tabs cannot be read at the
+claim (tried three times), it is the first window that could not read them at its start. It writes
+nothing over the file, keeps its tabs in its own file, shows the bar with **Try again**, and reads
+the file at every slow check; once it can, the first window's rows are kept beside its own. The
+exit does the same claim, so a second window closed after the first has gone saves (or, when the
+file cannot be read, leaves its own file for the next start) by the one path (`exit_saves`).
 
 **Keeping the offer small** (`resume_tabs_offer.rs`). Because an unanswered offer is saved again
 beside the tabs opened meanwhile, each run would add its tabs to the offer, and one Reopen would
