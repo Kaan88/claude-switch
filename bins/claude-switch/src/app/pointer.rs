@@ -101,6 +101,8 @@ impl AppState {
 
     fn move_in_layer(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
         match self.pointer_layer() {
+            // The toolkit deprecated the click-only route; moving to `pointer_motion` is a follow-up.
+            #[allow(deprecated)]
             Layer::Palette => return self.palette.as_mut().unwrap().pointer_move(x, y),
             Layer::Accounts => return self.accounts_dd.pointer(x, y),
             Layer::Menu => return self.menu.as_mut().unwrap().1.pointer(x, y),

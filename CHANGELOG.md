@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
+  back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
+  multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest
+  environment checks.
+- Dependency: `getrandom` 0.3.4 to 0.4.3.
 - **MCP servers stay the same in every account that shares settings.** A further account used to
   get the first account's `mcpServers` once and never again, so an entry could lose a setting (an
   `opencode` entry lost `OPENCODE_TASKS`, and its jobs gave no notices). The user-scope list in

@@ -685,7 +685,8 @@ mod tests {
                 );
                 assert!(ui.hits.iter().all(|(_, a)| !matches!(a, Action::Stop(_))), "Stop is the composer's");
                 let (left, _) = ink(&bitmap, 9.0, 24.0, width);
-                assert!(left >= body.x && left <= body.x + 4.0, "{width} {reading:?}: the error at {left}");
+                // DirectWrite glyphs (the default on Windows) may overhang the origin by a pixel.
+                assert!(left >= body.x - 1.0 && left <= body.x + 4.0, "{width} {reading:?}: the error at {left}");
             }
         }
     }
