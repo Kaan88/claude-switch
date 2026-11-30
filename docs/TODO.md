@@ -379,11 +379,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   notice when a job ended. Fixed by hand in that file. Sync `mcpServers` like the shared settings
   (the master's entries win, under the same safety rules as settings sync), or at least show on the
   Claude Code page when an account's servers differ from the master's.
-- **A time on each message in Chat** (owner, 2026-11-30). Put the message's time before its Copy
-  and Branch buttons, small and in a muted colour, so it does not draw the eye.
-- **Copy and Branch missing on the last message** (owner, 2026-11-30, defect). When the last reply
-  fills the whole Chat view, its Copy and Branch buttons do not show (seen on a long reply at the
-  end of a turn, scrolled to the bottom). Cause not looked into; the buttons should show there too.
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own
   processes not counted: the same CLI on both sides, ~600-950 MB each). CPU was not comparable:

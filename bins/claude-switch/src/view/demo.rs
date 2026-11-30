@@ -52,6 +52,23 @@ impl Transcript {
         Ok(demo)
     }
 
+    /// A finished reply taller than the conversation viewport, with an older recorded time.
+    #[cfg(test)]
+    pub fn new_long_reply() -> io::Result<Self> {
+        let demo = Self::new_empty()?;
+        let mut file = fs::OpenOptions::new().append(true).open(&demo.path)?;
+        let prompt = json!({"timestamp":"2025-03-04T10:32:00Z", "type":"user",
+            "message":{"role":"user", "content":"How does the cache handle eviction?"}});
+        let answer = (1..=45)
+            .map(|i| format!("{i}. Compare the use counters before evicting the oldest tile.\n\n"))
+            .collect::<String>();
+        let reply = json!({"timestamp":"2025-03-04T10:34:00Z", "type":"assistant",
+            "message":{"role":"assistant", "stop_reason":"end_turn",
+                "content":[{"type":"text", "text":answer}]}});
+        writeln!(file, "{prompt}\n{reply}")?;
+        Ok(demo)
+    }
+
     /// The showcase with another turn that asks: its prompt, the start of the answer, and an
     /// `AskUserQuestion` call with `input` that waits for its answer.
     #[cfg(test)]

@@ -1,9 +1,29 @@
+use mdshared_app::fmt::Civil;
 use mdshared_ui::gfx::mix;
 use mdshared_ui::tokens::legible;
 
 use super::rows::{CHIP_H, Thumb, chip_rect, chips_height, thumb_rect, thumbs_height};
 use super::*;
 use crate::view::preview::code_ground;
+
+fn message_time(at: Civil, today: Civil) -> String {
+    let Civil { year, month, day, hour, minute, .. } = at;
+    if (year, month, day) == (today.year, today.month, today.day) {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    }
+}
+
+#[test]
+fn message_time_uses_the_local_day_not_the_utc_day() {
+    use claude_switch_core::transcript::timestamp_ms;
+    let local = |stamp| Civil::from_unix(timestamp_ms(stamp).unwrap().div_euclid(1000), 120);
+    let today = local("2026-12-01T02:00:00Z");
+    assert_eq!(message_time(local("2026-11-30T23:07:45.321Z"), today), "01:07");
+    assert_eq!(message_time(local("2026-11-30T21:59:00Z"), today), "2026-11-30 23:59");
+    assert_eq!(message_time(local("2025-12-01T01:00:00+01:00"), today), "2025-12-01 02:00");
+}
 
 impl Ui {
     pub(super) fn conversation_footer(&mut self, p: &mut Painter, pal: &Palette, r: Rect, visible: bool, main: bool) {
@@ -35,8 +55,9 @@ impl Ui {
         // Rows are laid out in the whole body, and drawn above the jump button's foot.
         let body = self.shown_body();
         let clip = p.clip(body);
-        let start = self.rows.partition_point(|r| r.top + r.h < self.offset);
+        let start = self.rows.partition_point(|r| r.bottom() < self.offset);
         let mouse = self.mouse;
+        let mut today = None;
         let ends = self.selection.as_ref().and_then(|s| s.ends(&self.rows));
         for (index, row) in self.rows.iter().enumerate().skip(start) {
             let y = body.y + row.top - self.offset;
@@ -235,30 +256,48 @@ impl Ui {
                 frame_hit(r, action);
             }
             py += thumbs_height(geo.tw, row.pictures.len());
-            if let (Some(actions), Id::Message(id)) = (row.actions, &row.id) {
-                // Under the message, on pointing at it (or its buttons), and always under the
-                // newest answer.
-                let band = Rect::new(body.x, y, body.w, row.h + super::rows::ACTIONS_ROOM);
-                if actions.newest || band.contains(mouse.0, mouse.1) {
+            let top = y + row.h + 3.0;
+            if row.footer_room() > 0.0
+                && top < body.bottom()
+                && top + super::rows::ACTION_H > body.y
+                && let Id::Message(id) = row.id
+            {
+                let mut buttons = Vec::new();
+                if let Some(actions) = row.actions {
                     let text = row.body.as_ref().map(|b| b.text());
-                    let copied = text.is_some() && self.copied.as_deref() == text;
-                    let mut buttons = Vec::new();
                     if text.is_some() {
-                        let word = if copied { "Copied" } else { "Copy" };
-                        buttons.push((mdshared_ui::glyph::COPY, word, Action::CopyMessage(*id)));
+                        let word = if self.copied.as_deref() == text { "Copied" } else { "Copy" };
+                        buttons.push((mdshared_ui::glyph::COPY, word, Action::CopyMessage(id)));
                     }
                     if actions.rewind {
-                        buttons.push((mdshared_ui::glyph::UNDO, "Rewind", Action::Rewind(*id)));
+                        buttons.push((mdshared_ui::glyph::UNDO, "Rewind", Action::Rewind(id)));
                     }
                     if actions.branch {
-                        buttons.push((crate::view::look::BRANCH, "Branch", Action::Branch(*id)));
+                        buttons.push((crate::view::look::BRANCH, "Branch", Action::Branch(id)));
                     }
-                    let widths: Vec<f32> =
-                        buttons.iter().map(|(_, word, _)| p.measure(Face::Ui, 11.5, word) + 32.0).collect();
-                    let total = widths.iter().sum::<f32>() + 2.0 * (widths.len() as f32 - 1.0);
-                    // Your message's under its bubble, at the right; an answer's at the left.
-                    let mut x = if row.style == Style::Prompt { frame.right() - total } else { frame.x - 6.0 };
-                    let top = y + row.h + 3.0;
+                }
+                let widths: Vec<f32> =
+                    buttons.iter().map(|(_, word, _)| p.measure(Face::Ui, 11.5, word) + 32.0).collect();
+                let time = row.message_time.map(|secs| {
+                    let today =
+                        today.get_or_insert_with(|| crate::local_clock::at((crate::list::now_ms() / 1000) as i64));
+                    message_time(crate::local_clock::at(secs), *today)
+                });
+                let time_w = time.as_ref().map_or(0.0, |time| p.measure(Face::Ui, 11.0, time) + 2.0);
+                let time_room = time_w + if time.is_some() && !buttons.is_empty() { 6.0 } else { 0.0 };
+                let total = time_room + widths.iter().sum::<f32>() + 2.0 * widths.len().saturating_sub(1) as f32;
+                // At the right under your bubble, at the left under an answer.
+                let mut x = if row.style == Style::Prompt { frame.right() - total } else { frame.x };
+                if let Some(time) = time {
+                    let cy = top + super::rows::ACTION_H / 2.0;
+                    p.text(Face::Ui, 11.0, x, cy, &time, legible(pal.muted, pal.page, 4.5), time_w);
+                    x += time_room;
+                }
+                // The time is always shown. Only the buttons depend on the pointer.
+                let band = Rect::new(body.x, y, body.w, row.h + row.footer_room());
+                if row.actions.is_some_and(|a| a.newest)
+                    || body.contains(mouse.0, mouse.1) && band.contains(mouse.0, mouse.1)
+                {
                     for ((icon, word, action), w) in buttons.into_iter().zip(widths) {
                         let r = Rect::new(x, top, w, super::rows::ACTION_H);
                         x += w + 2.0;

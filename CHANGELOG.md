@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Chat shows a quiet local time below each message that has a recorded time, before its buttons.
+  Messages from today show the hour and minute; older ones show the date too.
+- Scrolling to the end of a long reply in Chat now shows its full Copy and Branch buttons.
+
 ## 0.1.9 (2026-11-29)
 
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session

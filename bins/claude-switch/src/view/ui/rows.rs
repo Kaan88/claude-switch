@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use claude_switch_core::transcript::{
-    Item, ItemId, ItemKind, NoticeKind, Subagent, Task, TaskStatus, ToolCard, ToolState,
+    Item, ItemId, ItemKind, NoticeKind, Subagent, Task, TaskStatus, ToolCard, ToolState, timestamp_ms,
 };
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::theme::Palette;
@@ -301,8 +301,8 @@ const BUBBLE_TOP: f32 = 10.0;
 const AFTER_TOOLS: f32 = 8.0;
 /// A little more air between an answer and the tool lines under it.
 const UNDER_ANSWER: f32 = 3.0;
-/// The row of buttons under a message in Chat (Copy, Rewind, Branch): its buttons' height, and
-/// the room kept for it under the message, shown or not, so pointing moves nothing.
+/// The footer under a message in Chat: the button height and the room kept for the time and
+/// buttons, whether the buttons show or not.
 pub(super) const ACTION_H: f32 = 24.0;
 pub(super) const ACTIONS_ROOM: f32 = ACTION_H + 8.0;
 
@@ -471,6 +471,19 @@ pub(super) struct Row {
     pub diff: Diff,
     /// The buttons under a message (Chat only).
     pub actions: Option<Actions>,
+    /// Unix seconds from the message's transcript record (Chat only).
+    pub message_time: Option<i64>,
+}
+
+impl Row {
+    pub fn footer_room(&self) -> f32 {
+        if self.actions.is_some() || self.message_time.is_some() { ACTIONS_ROOM } else { 0.0 }
+    }
+
+    /// The end of the whole row, including any footer outside the message body.
+    pub fn bottom(&self) -> f32 {
+        self.top + self.h + self.footer_room()
+    }
 }
 
 /// Reuse unchanged shaping across appends and prepended history.
@@ -714,6 +727,7 @@ impl Rows<'_> {
             counts: (0, 0),
             diff: Diff::default(),
             actions: None,
+            message_time: None,
         }
     }
 
@@ -750,9 +764,8 @@ impl Rows<'_> {
             Style::Card => (HEAD + content + 12.0, 7.0),
         };
         row.h = h;
-        // The buttons under a message keep their room, so that pointing at it moves nothing.
-        let gap = if row.actions.is_some() { f32::min(gap, 10.0) + ACTIONS_ROOM } else { gap };
-        self.end += h + gap;
+        let gap = if row.footer_room() > 0.0 { f32::min(gap, 10.0) } else { gap };
+        self.end = row.bottom() + gap;
         self.list.push(row);
     }
 
@@ -910,7 +923,7 @@ impl Rows<'_> {
 
     fn item(&mut self, id: ItemId, item: &Item, line: Line, files: Option<&Files>) {
         let open = line.open;
-        let row = match &item.kind {
+        let mut row = match &item.kind {
             ItemKind::Prompt { text, pictures, synthetic, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Prompt);
                 let rewind = crate::view::chat::question::rewind::listed(text);
@@ -1042,6 +1055,9 @@ impl Rows<'_> {
                 row
             }
         };
+        if self.chat && matches!(row.style, Style::Prompt | Style::Answer) {
+            row.message_time = item.timestamp.as_deref().and_then(timestamp_ms).map(|ms| ms.div_euclid(1000));
+        }
         self.put(row);
     }
 

@@ -74,7 +74,7 @@ fn reset_at(reset: Option<i64>, now: i64, local: impl Fn(i64) -> Civil) -> Strin
 }
 
 fn reset(limit: &Limit, now: u64) -> String {
-    reset_at(limit.reset, (now / 1000) as i64, crate::usage_fetch::local_time)
+    reset_at(limit.reset, (now / 1000) as i64, crate::local_clock::at)
 }
 
 fn state(reading: Option<&Reading>, attempt: Option<&Attempt>, signed_in: Option<bool>, now: u64) -> String {
