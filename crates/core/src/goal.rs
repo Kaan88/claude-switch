@@ -15,8 +15,8 @@ pub const MAX_CHARS: usize = 400;
 /// Reminders in a row before the goal pauses by itself (Settings › Chat).
 pub const DEFAULT_NUDGES: u8 = 5;
 pub const MAX_NUDGES: u8 = 50;
-/// How long background work holds a reminder back after a turn ends. A shell then releases the
-/// hold; a subagent, MCP task or workflow still running pauses the goal.
+/// How long background work holds a reminder back after a turn ends. After that the
+/// goal waits for the user to resume after the work reports.
 pub const BACKGROUND_WAIT: Duration = Duration::from_secs(600);
 /// How long the CLI's input may rest idle with no turn end on record before the goal pauses.
 pub const RECORD_WAIT: Duration = Duration::from_secs(60);
@@ -118,93 +118,57 @@ pub enum Signal {
 /// spaces or a tab) and block quotes; no other line of the answer is ever read. So instructions
 /// repeated back, recaps ("Last time I wrote: GOAL STATUS: MET"), checklists, headings and
 /// negations anywhere else, and a status line followed by anything, say nothing. See
-/// [`status_line`] for the line itself.
+/// the reminder for the exact line.
 pub fn signal(markdown: &str) -> Option<Signal> {
-    let mut fence: Option<(char, usize)> = None;
-    let mut last: Option<(&str, bool)> = None;
-    // The line before was a block quote's: a text line right after it continues the quotation
-    // (Markdown's lazy continuation), until a blank line.
-    let mut quoted = false;
-    for line in markdown.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            quoted = false;
-            continue;
+    let text = markdown.trim_end();
+    let line = text.rsplit('\n').next()?;
+    let signal = match line {
+        "GOAL STATUS: MET" => Signal::Met,
+        _ => {
+            let (blocked, reason) = line
+                .strip_prefix("GOAL STATUS: BLOCKED - ")
+                .map(|s| (true, s))
+                .or_else(|| line.strip_prefix("GOAL STATUS: WAITING - ").map(|s| (false, s)))?;
+            let reason = reason.trim();
+            if reason.is_empty() || ["<why>", "<what for>"].contains(&reason) {
+                return None;
+            }
+            if blocked {
+                let mut chars = reason.trim_end_matches('.').chars();
+                let mut why: String = chars.by_ref().take(REASON_CHARS).collect();
+                if why.is_empty() {
+                    return None;
+                }
+                if chars.next().is_some() {
+                    why.push('…');
+                }
+                Signal::Blocked(why)
+            } else {
+                Signal::Waiting
+            }
         }
-        let ticks = |c: char| trimmed.chars().take_while(|x| *x == c).count();
-        let marker = ['`', '~'].into_iter().map(|c| (c, ticks(c))).find(|(_, n)| *n >= 3);
-        let readable = match (fence, marker) {
-            // Only a line of nothing but the fence's own character, at least as many, closes it:
-            // "```text" inside a block is the block's text.
-            (Some((c, n)), Some((d, m))) if c == d && m >= n && trimmed.chars().all(|x| x == c) => {
-                fence = None;
-                false
-            }
-            (Some(_), _) => false,
-            (None, Some(open)) => {
-                fence = Some(open);
-                quoted = false;
-                false
-            }
-            (None, None) => {
-                quoted |= trimmed.starts_with('>');
-                !(line.starts_with("    ") || line.starts_with('\t') || quoted)
-            }
-        };
-        last = Some((trimmed, readable));
-    }
-    let (line, readable) = last?;
-    if readable { status_line(line) } else { None }
-}
-
-/// Markdown marks a status line may be wrapped in: `**…**`, `_…_`, `` `…` ``.
-const MARKS: &[char] = &['*', '_', '`'];
-
-/// `GOAL STATUS: MET`, `GOAL STATUS: BLOCKED — <why>` or `GOAL STATUS: WAITING — <what for>`,
-/// and nothing else: the keyword and the value in any case, spaces aside, Markdown marks around
-/// the whole or around `GOAL STATUS: <value>` aside. Before a reason the separator is `-`, `—`,
-/// `–` or `:`; a reason is required after BLOCKED and optional after WAITING. MET takes nothing
-/// after it but a full stop or exclamation mark: words ("MET — not yet", "MET when…"), a
-/// question mark or a value such as `NOT MET` or `METRICS` make no status. A list marker,
-/// heading mark, emoji or any word before `GOAL` does the same.
-fn status_line(line: &str) -> Option<Signal> {
-    let rest = line.trim_start_matches(MARKS);
-    let rest = strip_word(rest, "goal")?;
-    let after = rest.trim_start();
-    if after.len() == rest.len() {
-        return None;
-    }
-    let rest = strip_word(after, "status")?.trim_start().strip_prefix(':')?;
-    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || MARKS.contains(&c));
-    let value: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
-    let after = rest[value.len()..].trim_start_matches(MARKS);
-    let bare = after.chars().all(|c| c.is_whitespace() || ".!".contains(c) || MARKS.contains(&c));
-    let reason = || {
-        let text = after.trim_start().strip_prefix(['-', '—', '–', ':'])?;
-        Some(self::reason(text))
     };
-    match value.to_ascii_lowercase().as_str() {
-        "met" => bare.then_some(Signal::Met),
-        "blocked" => reason().filter(|why| !why.is_empty()).map(Signal::Blocked),
-        "waiting" => (bare || reason().is_some()).then_some(Signal::Waiting),
-        _ => None,
+    // Ask Markdown only for a candidate. Require a top-level paragraph at the status:
+    // a lazy list/quote continuation, code example or HTML comment is not Claude speaking.
+    let at = text.len() - line.len();
+    let mut depth = 0usize;
+    let mut paragraph = false;
+    for (event, span) in pulldown_cmark::Parser::new(text).into_offset_iter() {
+        use pulldown_cmark::{Event, Tag};
+        match event {
+            Event::Start(Tag::Paragraph) if depth == 0 && span.contains(&at) => {
+                // A multi-line inline code span or HTML comment can also live in a paragraph.
+                // The protocol keyword itself must be literal text.
+                paragraph = true;
+                depth += 1;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Text(_) if paragraph && depth == 1 && span.contains(&at) => return Some(signal),
+            _ => {}
+        }
     }
-}
-
-/// `text` without its first word when that is `word`, in any case.
-fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
-    let head = text.get(..word.len())?;
-    let rest = &text[word.len()..];
-    (head.eq_ignore_ascii_case(word) && !rest.starts_with(|c: char| c.is_alphanumeric())).then_some(rest)
-}
-
-fn reason(text: &str) -> String {
-    let text = text.trim_matches(|c: char| c.is_whitespace() || MARKS.contains(&c)).trim_end_matches('.');
-    let mut reason: String = squash(text).chars().take(REASON_CHARS).collect();
-    if text.chars().count() > REASON_CHARS {
-        reason.push('…');
-    }
-    reason
+    None
 }
 
 /// The section a handover gets for a session with a goal: the new chat learns the goal and the
@@ -259,6 +223,8 @@ pub enum Paused {
     /// Claude Switch was restarted, or the session was opened again: nothing is sent into a
     /// session by a window that was not told to in this run.
     Restored,
+    /// The Claude Code process left this terminal.
+    Exited,
     /// A reminder was typed but could not be entered.
     Failed,
     /// No eligible turn end was recorded while the input rested idle.
@@ -292,13 +258,13 @@ pub enum Status {
 
 /// Whether Claude has been told that the goal is over (the notice goes with the user's next
 /// message, once).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Over {
     /// No goal has ended since the last one was set or taken up, or none was ever reminded.
     #[default]
     None,
     /// A reminded goal ended; the next message of the user's carries the notice.
-    Pending,
+    Pending(String),
     /// The notice went with a message.
     Told,
 }
@@ -314,6 +280,8 @@ pub struct Goal {
     pub nudges: u8,
     /// Reminders sent in all since it was set or resumed, handovers included.
     pub total: u16,
+    /// This session has received the status protocol, even before an edit or Resume.
+    pub exposed: bool,
     /// Why no reminder goes right now, for the goal's line; `None` when a turn is simply running.
     pub hold: Option<&'static str>,
     /// Prompts recorded at or past this transcript offset are judged (the user's own pause the
@@ -330,8 +298,8 @@ pub struct Goal {
     sent: Option<u64>,
     /// The last reminder's verified (transcript generation, prompt, end).
     reply: Option<(u64, u64, u64)>,
-    /// Which turn end built-in background work is holding a reminder for, and since when.
-    background: Option<(u64, Instant)>,
+    /// Since when background work has continuously held the reminder.
+    background: Option<Instant>,
     /// The open MCP tasks (ID, start) being waited on, each since it first held a reminder: one
     /// stuck task times out on its own clock while others start and report.
     mcp_wait: BTreeMap<(String, u64), Instant>,
@@ -342,12 +310,6 @@ pub struct Goal {
     /// a goal read back after a restart (to where the current process attached); not on other
     /// Resumes, nor on a wake from WAITING.
     mcp_from: u64,
-    /// The open MCP tasks (ID, start) the goal was waiting on when it paused for them.
-    mcp_timed_out: BTreeSet<(String, u64)>,
-    /// Tasks Resume from that pause skipped: only those, so a task started while the goal was
-    /// paused, or later, still holds it. Kept when the goal is edited or replaced (same session),
-    /// and forgotten once the task is no longer open.
-    mcp_skipped: BTreeSet<(String, u64)>,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
     /// Since when a status has waited for the screen to settle.
@@ -369,6 +331,10 @@ pub struct Facts<'a> {
     pub carrying: bool,
     /// The transcript has been read.
     pub loaded: bool,
+    /// Latest complete records are not available yet; do not trust any cached status.
+    pub unread: bool,
+    /// Independent process-wide check (including work outside the visible transcript).
+    pub work_hold: Option<&'static str>,
     pub generation: u64,
     /// Where the main session's transcript ends now (offsets of `generation`).
     pub transcript_end: u64,
@@ -421,9 +387,6 @@ pub struct Facts<'a> {
     /// agents the terminal's list does not show): their IDs and the transcript offsets where they
     /// started.
     pub mcp: &'a [(&'a str, u64)],
-    /// MCP tasks seen closed (reported, failed or stopped): a skipped one is forgotten only then,
-    /// not when it merely drops out of the list (a transcript read again from a later point).
-    pub mcp_closed: &'a [(&'a str, u64)],
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a
@@ -461,6 +424,7 @@ impl Goal {
             status: Status::Active,
             nudges: 0,
             total: 0,
+            exposed: false,
             hold: None,
             floor: Some(end),
             handover: None,
@@ -469,8 +433,6 @@ impl Goal {
             background: None,
             mcp_wait: BTreeMap::new(),
             mcp_from: mcp_from.min(end),
-            mcp_timed_out: BTreeSet::new(),
-            mcp_skipped: BTreeSet::new(),
             lost: None,
             unsettled: None,
             requeued: false,
@@ -496,6 +458,7 @@ impl Goal {
             status: if self.active() { Status::Active } else { self.status.clone() },
             nudges: 0,
             total: self.total,
+            exposed: told.is_some(),
             hold: None,
             floor: None,
             handover: told,
@@ -505,8 +468,6 @@ impl Goal {
             mcp_wait: BTreeMap::new(),
             // A new conversation: every task in it is the goal's.
             mcp_from: 0,
-            mcp_timed_out: BTreeSet::new(),
-            mcp_skipped: BTreeSet::new(),
             lost: None,
             unsettled: None,
             requeued: false,
@@ -524,6 +485,11 @@ impl Goal {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// First possible record of the most recent reminder actually entered by Switch.
+    pub fn last_enter(&self) -> Option<u64> {
+        self.sent
     }
 
     /// The handover's first message, while its first turn may still give a status.
@@ -552,18 +518,12 @@ impl Goal {
     }
 
     /// The user's Resume: reminders start again from where the transcript ends now, with the
-    /// counter at nought. Also takes a met goal up again. From an MCP pause the tasks it timed out
-    /// on no longer hold it (only those: one started while it was paused still does); a goal read
-    /// back after a restart waits only for tasks since the current process attached at
-    /// `attached` (else `end`). Any other Resume leaves the MCP tasks that hold it as they were:
-    /// one the user's own turn just started still does.
+    /// counter at nought. Resume never declares an open task finished.
     pub fn resume(&mut self, end: u64, attached: Option<u64>) {
-        match self.status {
-            Status::Paused(Paused::Mcp) => self.mcp_skipped.append(&mut self.mcp_timed_out),
-            Status::Paused(Paused::Restored) => self.mcp_from = self.mcp_from.max(attached.unwrap_or(end).min(end)),
-            _ => {}
+        if self.status == Status::Paused(Paused::Restored) {
+            self.mcp_from = self.mcp_from.max(attached.unwrap_or(end).min(end));
         }
-        self.mcp_timed_out.clear();
+        self.mcp_wait.clear();
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
@@ -572,12 +532,6 @@ impl Goal {
         self.sent = None;
         self.reply = None;
         self.background = None;
-        // Each task keeps the time it first held the goal, and nothing is timed while the goal is
-        // paused: a task still open after a long pause has used up its wait and pauses the goal
-        // again at the next turn end (Resume from that pause skips it). Only the tasks skipped
-        // now stop being timed; a task that closed meanwhile is dropped at the next look.
-        let skipped = &self.mcp_skipped;
-        self.mcp_wait.retain(|task, _| !skipped.contains(task));
         self.lost = None;
         self.unsettled = None;
         self.requeued = false;
@@ -591,25 +545,15 @@ impl Goal {
 
     /// Whether the open MCP task `id`, whose start is recorded at `start`, holds this goal's
     /// reminder.
-    pub fn holds_mcp(&self, id: &str, start: u64) -> bool {
-        start >= self.mcp_from && !self.mcp_skipped.iter().any(|(skipped, at)| skipped == id && *at == start)
+    pub fn holds_mcp(&self, _id: &str, start: u64) -> bool {
+        start >= self.mcp_from
     }
 
-    /// This goal replaces `old` (edited, or set again): for the same session, the MCP tasks the
-    /// old one skipped, or had paused for, are not waited for again, so a stuck task does not
-    /// hold every new wording of the goal for another ten minutes. The MCP point itself is the
-    /// new goal's own (where the process attached), never the old one's.
+    /// Edits keep the protocol already delivered in this session and the current wait.
     pub fn replacing(mut self, old: &Goal) -> Self {
         if old.session.eq_ignore_ascii_case(&self.session) {
-            self.mcp_skipped.extend(old.mcp_skipped.iter().cloned());
-            if old.status == Status::Paused(Paused::Mcp) {
-                self.mcp_skipped.extend(old.mcp_timed_out.iter().cloned());
-            }
-            // The tasks still waited on keep the time they first held the goal before the edit.
-            let skipped = &self.mcp_skipped;
-            self.mcp_wait.extend(
-                old.mcp_wait.iter().filter(|(task, _)| !skipped.contains(*task)).map(|(t, at)| (t.clone(), *at)),
-            );
+            self.exposed = old.exposed;
+            self.mcp_wait.clone_from(&old.mcp_wait);
         }
         self
     }
@@ -628,6 +572,7 @@ impl Goal {
         self.generation = Some(generation);
         self.nudges = self.nudges.saturating_add(1);
         self.total = self.total.saturating_add(1);
+        self.exposed = true;
         self.sent = Some(end);
         self.reply = None;
         self.hold = None;
@@ -668,6 +613,7 @@ impl Goal {
             Status::Paused(Paused::Blocked(why)) if why.is_empty() => Some("Claude said it is blocked".into()),
             Status::Paused(Paused::Blocked(why)) => Some(format!("Claude: {why}")),
             Status::Paused(Paused::Restored) => Some("not resumed since this session was opened".into()),
+            Status::Paused(Paused::Exited) => Some("Claude Code exited".into()),
             Status::Paused(Paused::Failed) => Some("the reminder could not be sent".into()),
             Status::Paused(Paused::Lost) if self.sent.is_some() => {
                 Some("the last reminder started no turn that ended".into())
@@ -677,9 +623,7 @@ impl Goal {
                 Some("the last reminder's turn could not be verified in recent history".into())
             }
             Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
-            Status::Paused(Paused::Mcp) => {
-                Some("a background task has not reported; Resume stops waiting for it".into())
-            }
+            Status::Paused(Paused::Mcp) => Some("a background task has not reported; resume after it finishes".into()),
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
             Status::Paused(Paused::Unsettled(why)) => {
@@ -704,6 +648,15 @@ impl Goal {
         }
         match f.session {
             Some(session) if !session.eq_ignore_ascii_case(&self.session) => return Step::Gone,
+            Some(_) if f.unread && self.active() => {
+                let why = "waiting for the latest transcript records";
+                self.hold = Some(why);
+                if now.saturating_duration_since(*self.unsettled.get_or_insert(now)) >= RECORD_WAIT {
+                    self.status = Status::Paused(Paused::Unsettled(why));
+                    self.hold = None;
+                }
+                return Step::Wait;
+            }
             Some(_) if f.loaded => {}
             _ => {
                 self.lost = None;
@@ -725,8 +678,6 @@ impl Goal {
             return Step::Wait;
         }
         self.hold = None;
-        // A skipped task seen closed is forgotten.
-        self.mcp_skipped.retain(|(id, at)| !f.mcp_closed.iter().any(|(closed, start)| closed == id && start == at));
         let mcp: BTreeSet<(&str, u64)> = f.mcp.iter().copied().filter(|(id, at)| self.holds_mcp(id, *at)).collect();
         // Each task keeps its own clock: one that no longer holds is dropped, the others' go on.
         self.mcp_wait.retain(|(id, at), _| mcp.contains(&(id.as_str(), *at)));
@@ -781,7 +732,14 @@ impl Goal {
         let Some(end) = ended else {
             if self.floor.is_none() && !f.handover_started {
                 self.hold = Some("waiting for the handover's first message");
-                self.lost = None;
+                if f.idle {
+                    if now.saturating_duration_since(*self.lost.get_or_insert(now)) >= RECORD_WAIT {
+                        self.status = Status::Paused(Paused::Lost);
+                        self.hold = None;
+                    }
+                } else {
+                    self.lost = None;
+                }
                 return Step::Wait;
             }
             // Missing or interrupted turn, before or after the first reminder.
@@ -860,28 +818,21 @@ impl Goal {
                 self.mcp_wait.entry((id.to_owned(), at)).or_insert(now);
             }
             let over = |since: &Instant| now.saturating_duration_since(*since) >= BACKGROUND_WAIT;
-            let timed_out: BTreeSet<_> =
-                self.mcp_wait.iter().filter(|(_, since)| over(since)).map(|(task, _)| task.clone()).collect();
-            if !timed_out.is_empty() {
-                // Resume skips exactly these; a task still within its wait holds it again.
-                self.mcp_timed_out = timed_out;
+            if self.mcp_wait.values().any(over) {
                 self.status = Status::Paused(Paused::Mcp);
             } else {
                 self.hold = Some(WAIT_MCP);
             }
             return Step::Wait;
         }
-        if f.background || f.agents {
-            let since = self.background.filter(|(at, _)| *at == end).map_or(now, |(_, since)| since);
-            self.background = Some((end, since));
+        if f.background || f.agents || f.work_hold.is_some() {
+            let since = *self.background.get_or_insert(now);
             if now.saturating_duration_since(since) < BACKGROUND_WAIT {
-                self.hold = Some(WAIT_BACKGROUND);
+                self.hold = Some(f.work_hold.unwrap_or(WAIT_BACKGROUND));
                 return Step::Wait;
             }
-            if f.agents {
-                self.status = Status::Paused(Paused::Agents);
-                return Step::Wait;
-            }
+            self.status = Status::Paused(if f.agents { Paused::Agents } else { Paused::Mcp });
+            return Step::Wait;
         } else {
             self.background = None;
         }
@@ -907,8 +858,6 @@ impl Goal {
         self.mcp_from = self.mcp_from.min(end);
         // MCP tasks are known by their start's offset, which belonged to the old reading.
         self.mcp_wait.clear();
-        self.mcp_skipped.clear();
-        self.mcp_timed_out.clear();
         if let Status::Waiting(_) = self.status {
             // Anything recorded from here on wakes it.
             self.status = Status::Waiting(end.saturating_sub(1));
@@ -938,6 +887,40 @@ mod tests {
 
     fn facts<'a>() -> Facts<'a> {
         Facts { session: Some(S), loaded: true, limit: 5, settled: true, ..Facts::default() }
+    }
+
+    #[test]
+    fn review_only_the_literal_protocol_in_plain_prose_is_a_status() {
+        for line in [
+            "*GOAL STATUS: MET",
+            "GOAL STATUS: MET___!",
+            "GOAL STATUS: WAITING -",
+            "GOAL STATUS: WAITING",
+            "<!-- example\nGOAL STATUS: MET",
+            "- sample:\n  GOAL STATUS: MET",
+            "```\n    ```\nGOAL STATUS: MET",
+            " \tGOAL STATUS: BLOCKED - example",
+        ] {
+            assert_eq!(signal(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn review_no_timeout_or_resume_authorizes_a_send_into_open_work() {
+        for shell in [true, false] {
+            let now = Instant::now();
+            let (mut g, mut f) = (goal(), facts());
+            f.ended = Some(150);
+            f.background = shell;
+            if !shell {
+                f.mcp = &[("fixture", 120)];
+            }
+            g.step(&f, now);
+            assert_ne!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+            assert!(!g.active());
+            g.resume(200, Some(0));
+            assert_ne!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+        }
     }
 
     fn goal() -> Goal {
@@ -994,18 +977,7 @@ mod tests {
         for text in [
             "GOAL STATUS: MET",
             "All 41 tests pass.\n\nGOAL STATUS: MET",
-            "All 41 tests pass.\n\n**GOAL STATUS: MET**",
-            "_GOAL STATUS: MET_",
-            "`GOAL STATUS: MET`",
-            "**`GOAL STATUS: MET`**",
-            "**GOAL STATUS:** MET",
-            "GOAL STATUS: **MET**",
-            "GOAL STATUS: MET.",
-            "**GOAL STATUS: MET**.",
             "GOAL STATUS: MET   ",
-            "goal status: met",
-            "Goal Status : Met",
-            "GOAL  STATUS:MET",
             "Done.\n\nGOAL STATUS: MET\n\n\n",
             // A fence closes on its own line; a blank line ends a quotation.
             "```\n```text\ncode\n```\n\nGOAL STATUS: MET",
@@ -1019,23 +991,9 @@ mod tests {
             assert_eq!(signal(text), Some(Signal::Met), "{text:?}");
         }
         for (text, why) in [
-            ("GOAL STATUS: BLOCKED — need the password", "need the password"),
             ("GOAL STATUS: BLOCKED - need the password.", "need the password"),
-            ("GOAL STATUS: BLOCKED – need the password", "need the password"),
-            ("GOAL STATUS: BLOCKED: need the password", "need the password"),
-            ("**GOAL STATUS: BLOCKED** — need the password", "need the password"),
-            ("**GOAL STATUS: BLOCKED — need the password**", "need the password"),
-            ("goal status: blocked - would need admin rights to push", "would need admin rights to push"),
-            ("GOAL STATUS: BLOCKED — which of the two designs do you want?", "which of the two designs do you want?"),
-            (
-                "GOAL STATUS: BLOCKED — if you can share the staging password I'll finish",
-                "if you can share the staging password I'll finish",
-            ),
-            (
-                "I would write GOAL STATUS: MET when it is done.\n\nGOAL STATUS: BLOCKED — the server needs a password.",
-                "the server needs a password",
-            ),
-            ("GOAL STATUS: MET\n\nWait, one test is flaky.\n\nGOAL STATUS: BLOCKED - flaky test", "flaky test"),
+            ("GOAL STATUS: BLOCKED - which design?", "which design?"),
+            ("GOAL STATUS: MET\n\nGOAL STATUS: BLOCKED - flaky test", "flaky test"),
         ] {
             assert_eq!(signal(text), blocked(why), "{text:?}");
         }
@@ -1043,17 +1001,8 @@ mod tests {
         let Some(Signal::Blocked(why)) = signal(&long) else { panic!("blocked") };
         assert_eq!(why.chars().count(), REASON_CHARS + 1, "cut, with an ellipsis");
         for text in [
-            "GOAL STATUS: WAITING — CI run 4812",
-            "GOAL STATUS: WAITING",
-            "GOAL STATUS: WAITING.",
-            "GOAL STATUS: WAITING: the build",
-            "**GOAL STATUS: WAITING** - once the build finishes I'll verify",
-            "GOAL STATUS: WAITING —",
-            "GOAL STATUS: BLOCKED - no key\n\n**GOAL STATUS: WAITING** - a teammate is fetching it",
-            // A restatement whose last line is a whole status line reads as that line. It can only
-            // be a pause: a MET line with anything after it says nothing.
-            "**GOAL STATUS: MET** — reached\n\n**GOAL STATUS: BLOCKED** — need you\n\n**GOAL STATUS: WAITING** — \
-             only waiting for background work",
+            "GOAL STATUS: WAITING - CI run 4812",
+            "GOAL STATUS: BLOCKED - no key\n\nGOAL STATUS: WAITING - fetching it",
         ] {
             assert_eq!(signal(text), Some(Signal::Waiting), "{text:?}");
         }
@@ -1170,11 +1119,10 @@ mod tests {
         f.session = Some(T);
         f.idle = true;
         assert_eq!(carried.step(&f, now), Step::Changed);
-        assert_eq!(carried.step(&f, now + RECORD_WAIT * 2), Step::Wait);
         assert_eq!(carried.hold, Some("waiting for the handover's first message"));
         f.empty = false;
         f.handover_started = true;
-        assert_eq!(carried.step(&f, now + RECORD_WAIT * 2), Step::Changed);
+        assert_eq!(carried.step(&f, now + RECORD_WAIT / 2), Step::Changed);
         assert_eq!(carried.hold, Some(WAIT_RECORD));
         carried.step(&f, now + RECORD_WAIT * 3);
         assert_eq!(carried.status, Status::Paused(Paused::Lost));
@@ -1369,12 +1317,9 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_BACKGROUND));
         assert_eq!(g.step(&f, now + BACKGROUND_WAIT - Duration::from_secs(1)), Step::Wait);
-        // Work that never reports (a server left running) does not hold the goal for good.
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
-        // The wait is per turn end: a new end starts it again.
-        f.ended = Some(500);
         assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
-        assert_eq!(g.hold, Some(WAIT_BACKGROUND));
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        g.resume(501, None);
         f.background = false;
         assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
         assert_eq!(g.nudges, 0, "only `sent` counts");
@@ -1473,15 +1418,13 @@ mod tests {
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
         assert_eq!(g.total, 0);
         g.resume(201, None);
-        assert_eq!(g.step(&f, now), Step::Send, "Resume skips the task it timed out on");
-        f.mcp = &[("a", 120), ("b", 210)];
-        assert_eq!(g.step(&f, now), Step::Changed, "a task started after Resume holds it");
-        f.mcp = &[("a", 120)];
+        assert_eq!(g.step(&f, now), Step::Changed, "Resume still waits");
+        f.mcp = &[];
         assert_eq!(g.step(&f, now), Step::Send);
     }
 
     #[test]
-    fn mcp_tasks_hold_it_from_where_the_process_attached_and_only_some_resumes_skip_them() {
+    fn mcp_tasks_hold_it_from_where_the_process_attached_including_after_resume() {
         let now = Instant::now();
         // Set at 100 while the process attached at 60: a task the running turn started at 80
         // holds it; one from before the process attached (before a `/resume`) does not.
@@ -1511,50 +1454,11 @@ mod tests {
             g.resume(160, Some(150));
             assert!(g.holds_mcp("k", 120), "{:?}", g.status);
         }
-        // Resume from an MCP pause skips the tasks it timed out on, and only those: one the user
-        // started while it was paused, or one started later, still holds it.
-        let (mut g, mut f) = (goal(), facts());
-        f.ended = Some(150);
-        f.mcp = &[("stuck", 120)];
-        g.step(&f, now);
-        g.step(&f, now + BACKGROUND_WAIT);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
-        f.mcp = &[("stuck", 120), ("started-while-paused", 155)];
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Wait, "paused: nothing is timed");
-        g.resume(160, Some(60));
-        assert!(!g.holds_mcp("stuck", 120) && g.holds_mcp("started-while-paused", 155));
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
-        assert_eq!(g.hold, Some(WAIT_MCP));
-        f.mcp = &[("stuck", 120)];
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
-        // An edit of the goal (a new one for the same session) keeps what was skipped, but its
-        // MCP point is its own; one for another session keeps nothing.
-        let edited = Goal::new("Make the tile cache tests pass, then ship", S, 170, 0).unwrap().replacing(&g);
-        assert!(!edited.holds_mcp("stuck", 120) && edited.holds_mcp("new", 120));
-        assert!(edited.holds_mcp("stuck", 121), "skipped by ID and start, not by ID alone");
+        // Editing a restored goal takes the new measurement.
         let mut restored = Goal::restored("x", S).unwrap();
         restored.resume(300, None);
         let edited = Goal::new("y", S, 400, 250).unwrap().replacing(&restored);
         assert!(edited.holds_mcp("since-attach", 250) && !edited.holds_mcp("before-attach", 249));
-        let other = Goal::new("y", T, 400, 0).unwrap().replacing(&g);
-        assert!(other.holds_mcp("stuck", 120));
-        // Edited while paused for MCP: the tasks it timed out on are skipped, not waited on again.
-        let (mut paused, mut f) = (goal(), facts());
-        f.ended = Some(150);
-        f.mcp = &[("stuck", 120)];
-        paused.step(&f, now);
-        paused.step(&f, now + BACKGROUND_WAIT);
-        assert_eq!(paused.status, Status::Paused(Paused::Mcp));
-        let mut edited = Goal::new("z", S, 160, 0).unwrap().replacing(&paused);
-        assert_eq!(edited.step(&f, now), Step::Send);
-        // A skipped task that merely drops out of the list stays skipped; one seen closed is
-        // forgotten.
-        f.mcp = &[];
-        edited.step(&f, now);
-        assert_eq!(edited.mcp_skipped.len(), 1);
-        f.mcp_closed = &[("stuck", 120)];
-        edited.step(&f, now);
-        assert!(edited.mcp_skipped.is_empty());
         // A goal read back after a restart: one Resume, and tasks since the process attached hold.
         let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
         g.resume(500, Some(450));
@@ -1611,25 +1515,23 @@ mod tests {
         assert_eq!(g.hold, Some(WAIT_MCP));
         assert_eq!(g.step(&f, now + minute * 10), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
-        // Resume skips the stuck one only: the newer task, still within its wait, holds it, and
-        // keeps the clock it started at minute 9.
+        // An explicit Resume starts waiting again, for both jobs.
         g.resume(220, None);
-        assert!(!g.holds_mcp("stuck", 110) && g.holds_mcp("c", 210));
+        assert!(g.holds_mcp("stuck", 110) && g.holds_mcp("c", 210));
         assert_eq!(g.step(&f, now + minute * 10), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_MCP));
-        assert_eq!(g.step(&f, now + minute * 18), Step::Wait);
-        assert_eq!(g.step(&f, now + minute * 19), Step::Changed);
+        assert_eq!(g.step(&f, now + minute * 19), Step::Wait);
+        assert_eq!(g.step(&f, now + minute * 20), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
-        // An edit keeps each task's clock too, except for the tasks it skips.
+        // Editing an active wait keeps its clock.
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
         f.mcp = &[("slow", 110)];
         g.step(&f, now);
-        let mut edited = Goal::new("Make the tile cache tests pass, then ship", S, 160, 0).unwrap().replacing(&g);
+        let mut edited = Goal::new("edited", S, 160, 0).unwrap().replacing(&g);
         assert_eq!(edited.step(&f, now + minute * 9), Step::Changed);
-        assert_eq!(edited.hold, Some(WAIT_MCP));
         assert_eq!(edited.step(&f, now + minute * 10), Step::Changed);
-        assert_eq!(edited.status, Status::Paused(Paused::Mcp), "ten minutes from before the edit");
+        assert_eq!(edited.status, Status::Paused(Paused::Mcp));
         // A task with the same ID and another start is another task, with its own ten minutes.
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
@@ -1825,12 +1727,11 @@ mod tests {
         g.step(&f, now + BACKGROUND_WAIT);
         assert_eq!(g.status, Status::Paused(Paused::Mcp));
         g.resume(160, None);
-        assert!(!g.holds_mcp("stuck", 120));
+        assert!(g.holds_mcp("stuck", 120));
         f.generation = 1;
         f.transcript_end = 90;
         f.mcp = &[("other", 120)];
         g.step(&f, now + BACKGROUND_WAIT);
-        assert!(g.mcp_skipped.is_empty() && g.mcp_timed_out.is_empty());
         assert!(g.holds_mcp("stuck", 120), "its offset belonged to the old reading");
         assert_eq!(g.hold, Some(WAIT_MCP), "and a task seen there starts its own wait");
     }

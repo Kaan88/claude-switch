@@ -666,7 +666,9 @@ impl AppState {
             pane.chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
         };
         // The goal ended and Claude is not told yet: the notice goes in front of this message.
-        let goal_over = tab.goal_over == goal::Over::Pending;
+        let goal_over = matches!(&tab.goal_over, goal::Over::Pending(session) if super::goal::matches_session(tab, session))
+            && !super::in_place::own_first_message(tab)
+            && tab.pane.as_ref().is_some_and(|p| p.model.agent.is_none());
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
         if chat.waiting().is_some() || chat.enter_only() || chat.queue.is_some() && intent == Intent::Draft {
@@ -688,7 +690,6 @@ impl AppState {
             return;
         }
         let shell_text;
-        let noticed;
         let text = if chat.shell_mode {
             if chat.editor.text.trim().contains('\n') {
                 chat.refused(super::shell::ONE_LINE, None);
@@ -700,17 +701,15 @@ impl AppState {
             }
             shell_text = format!("!{}", chat.editor.text.trim());
             shell_text.as_str()
-        } else if goal_over
-            && !chat.echo_first
-            && !chat.editor.text.trim().is_empty()
-            && !chat.editor.text.trim_start().starts_with('/')
-        {
-            noticed = goal::with_over_notice(&chat.editor.text);
-            noticed.as_str()
         } else {
             chat.editor.text.as_str()
         };
-        let Some(bytes) = send_bytes(&chat.chips, text) else {
+        let notice = goal_over
+            && !chat.shell_mode
+            && !chat.echo_first
+            && !text.trim().is_empty()
+            && !text.trim_start().starts_with('/');
+        let Some(bytes) = message_bytes(&chat.chips, text, notice) else {
             chat.refused(BAD_TEXT, None);
             return;
         };
@@ -898,6 +897,8 @@ impl AppState {
                         .take(pane.model.running_shells())
                         .any(|s| !paste.shells.contains(&s.tool))
                     || super::goal::agents_running(pane)
+                    || pane.model.running_shells() != 0
+                    || super::goal::work_hold(tab).is_some()
                     || super::question::screens::list_has_keys(&tab.term.screen)
                     || super::question::screens::agent_shown(&tab.term.screen)
                     || chat.question.cli_agent.is_some()
@@ -945,6 +946,9 @@ impl AppState {
                         if let Some(paste) = wait.goal {
                             let chat = &mut tab.pane.as_mut().unwrap().chat;
                             if entered {
+                                if let Some(goal) = &mut tab.goal {
+                                    goal.exposed = true;
+                                }
                                 chat.staging.goal_outcome = Some(GoalOutcome::Entered);
                                 tab.goal_sending = end;
                                 let sent = chat.staging.sent.last_mut().unwrap();
@@ -1934,6 +1938,10 @@ fn local_command(line: &str) -> bool {
 }
 
 pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
+    message_bytes(chips, text, false)
+}
+
+fn message_bytes(chips: &[Chip], text: &str, notice: bool) -> Option<Vec<u8>> {
     if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
         return None;
     }
@@ -1952,6 +1960,9 @@ pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
         payload.push(' ');
     }
     payload.push_str(&text);
+    if notice {
+        payload = goal::with_over_notice(&payload);
+    }
     if payload.is_empty() && !chips.iter().any(|chip| chip.picture_bytes().is_some()) {
         return None;
     }
@@ -2167,10 +2178,6 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         chat.refused(error, None);
         return;
     }
-    // The notice that the goal is over went in with this message: never sent again.
-    if tab.goal_over == goal::Over::Pending && expected.starts_with(goal::OVER_NOTICE) {
-        tab.goal_over = goal::Over::Told;
-    }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     // Into a running turn, a permission prompt or a menu may be drawn between the paste and Enter
     // (its default is Yes): Enter goes only once the input line shows the text. So it does for
@@ -2223,6 +2230,11 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
     }
     // The in-place handover's own first message, sent by its step: only this Enter ends its job
     // as handed over, and only it can arm the one-time Read of its saved file.
+    if matches!(&tab.goal_over, goal::Over::Pending(session) if super::goal::matches_session(tab, session))
+        && input.expected.strip_prefix(goal::OVER_NOTICE).is_some_and(|rest| rest.starts_with("\n\n"))
+    {
+        tab.goal_over = goal::Over::Told;
+    }
     let own = matches!(input.completion, Completion::Message(_)) && super::in_place::own_first_message(tab);
     let first_read = if own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
     if own && let Some(job) = &mut tab.in_place {

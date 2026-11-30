@@ -33,6 +33,12 @@
   decode within its limits, and highlights the visible part of long matches.
 - Session search handles punctuation after quoted phrases and either slash at the start of a
   path. Changing a chip no longer turns a literal `in:…` into an unintended folder filter.
+- A goal waits for background jobs even when the launch is older than the visible chat. A
+  ten-minute timeout pauses the goal; Resume checks again before anything is typed.
+- Goal status must be the plain last line of the reminder's own answer. A handover can wait
+  safely for its first reply. The goal-over notice goes with a message in the same session,
+  including one with files attached, and counts only when Enter succeeds.
+
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest

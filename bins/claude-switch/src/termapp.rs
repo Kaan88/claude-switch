@@ -134,11 +134,13 @@ impl AppState {
         }
         l.program = crate::run::native_program(&l.program)?;
         let managed = pane.is_some() && !signing_in && self.auto_handover_env(&mut l);
-        let offset = if managed && session.is_some() { pane.as_ref().unwrap().launch_transcript_offset() } else { 0 };
+        let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;
-            if managed && let Some(session) = session {
+            if pane.is_some()
+                && let Some(session) = session
+            {
                 tab.auto.attach(session, || offset, None, false);
             }
             tab.cwd = pane.as_ref().and(l.cwd.clone());

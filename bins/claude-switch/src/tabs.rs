@@ -104,8 +104,7 @@ impl Tab {
             .as_ref()
             .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
         let pane_changed = pane.update_identity(found, handover);
-        if self.auto.managed
-            && !pane.chat.identity_unverified
+        if !pane.chat.identity_unverified
             && let Some(id) = pane.pinned_id()
         {
             let floor = || if !was_pinned || handover { 0 } else { pane.launch_transcript_offset() };

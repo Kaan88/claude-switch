@@ -104,6 +104,10 @@ impl Tail {
         self.cursor
     }
 
+    pub(super) fn sample(&self) -> Option<(u64, std::time::SystemTime)> {
+        self.modified.map(|time| (self.pending_start, time))
+    }
+
     /// The length of the file this tail holds open (it can outlive the path, deleted or moved).
     pub(super) fn held_len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
