@@ -43,7 +43,7 @@ fn the_task_progress_on_the_working_line_shows_only_where_the_panel_can_open() {
     let narrow = Size { w: 820.0, h: 900.0, scale: 1.0 };
     // Closed by the user in a wide window: the progress opens it.
     let (_demo, st, id) = running_window(wide, Some(false));
-    assert!(panel_hits(&st) >= 1);
+    assert_eq!(panel_hits(&st), 2, "the progress control as well as the Details button");
     drop((st, id));
     let (_demo, mut st, id) = running_window(narrow, Some(false));
     assert_eq!(panel_hits(&st), 0, "no progress pill and no Details button where the panel cannot open");
@@ -83,12 +83,23 @@ fn the_composers_stop_remembers_the_turn_it_was_drawn_for() {
     pane.ui.set_working(Some(crate::view::working::Footer { label: WORKING_LINE.into(), stop }));
     let later = Instant::now() + Duration::from_secs(3);
     shots::frame_at(&mut st, &mut mdshared_ui::anim::Animator::new(), later, wide);
-    let drawn = st.hits.iter().any(|(_, t)| *t == Target::Chat(Control::Stop));
+    let drawn = st.hits.iter().any(|(_, t)| *t == Target::Chat(Control::Stop(generation, prompt)));
     let pane = shots::tab(&mut st, id).pane.as_ref().unwrap();
     let info = &pane.model.chat;
     let turn = pane.chat.stop_turn.expect("Stop is drawn for the running turn");
     assert!(drawn);
     assert_eq!((turn.0, Some(turn.1)), (info.generation, info.prompt));
+    let (r, held) = *st.hits.iter().find(|(_, t)| *t == Target::Chat(Control::Stop(generation, prompt))).unwrap();
+    let pane = shots::tab(&mut st, id).pane.as_mut().unwrap();
+    pane.model.chat.prompt = Some(prompt + 1);
+    pane.ui.set_working(Some(crate::view::working::Footer {
+        label: WORKING_LINE.into(),
+        stop: Some(crate::view::working::Turn(generation, prompt + 1)),
+    }));
+    shots::frame_at(&mut st, &mut mdshared_ui::anim::Animator::new(), later, wide);
+    let released = st.hits.iter().rev().find(|(at, _)| at.contains(r.cx(), r.cy())).unwrap().1;
+    assert_eq!(released, Target::Chat(Control::Stop(generation, prompt + 1)));
+    assert_ne!(held, released, "a release over the next turn's Stop must not match the press");
 }
 
 /// Chat's 28 px side padding gives way to the window's own 12 px under a 560 px column.

@@ -198,6 +198,7 @@ impl Draw<'_> {
             .map(|(i, entry)| cards::Choice {
                 number: Some(i + 1),
                 label: entry.clone(),
+                wrapped: None,
                 note: String::new(),
                 hit: Hit::Option(i),
                 on: false,

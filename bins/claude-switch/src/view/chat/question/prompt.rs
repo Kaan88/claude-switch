@@ -255,12 +255,30 @@ pub(super) struct View {
     mono: f32,
     /// The card is short: its choices are drawn low, so that they and its foot stay in it.
     tight: bool,
+    /// Even one row and the controls do not fit together: scroll the whole card.
+    whole_card: bool,
+    flow_key: Option<(usize, u32, u32)>,
+    choices: Vec<cards::Choice>,
 }
 
 impl View {
     /// Wraps the prompt's rows for a card `width` wide.
-    fn flow(&mut self, prompt: &Prompt, width: f32) {
+    fn flow(&mut self, prompt: &Prompt, width: f32, scale: f32) {
         let per = ((width / if self.mono > 0.0 { self.mono } else { MONO_W }).floor() as usize).max(MIN_CHARS);
+        let key = (per, width.to_bits(), scale.to_bits());
+        if self.flow_key == Some(key) {
+            return;
+        }
+        self.flow_key = Some(key);
+        self.choices = prompt
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| cards::Choice::permission(i, c, width + 2.0 * WELL.0, scale))
+            .collect();
+        self.scroll = 0;
+        self.clipped = false;
+        self.revealed = 0;
         let mut lines = Vec::new();
         let warning = screens::warning(&prompt.rows).unwrap_or_default();
         for (i, row) in prompt.rows.iter().enumerate() {
@@ -291,7 +309,7 @@ impl View {
 
     fn scroll_by(&mut self, down: bool, rows: usize) {
         let to = if down { self.scroll + rows } else { self.scroll.saturating_sub(rows) };
-        self.scroll = to.min(self.last_scroll());
+        self.scroll = to.min(self.last_scroll()).min(self.revealed);
     }
 
     /// The card has shown every line.
@@ -302,7 +320,9 @@ impl View {
     /// The card paints its lines from `scroll` now.
     fn show(&mut self, now: Instant) {
         self.scroll = self.scroll.min(self.last_scroll());
-        self.revealed = self.revealed.max((self.scroll + self.room).min(self.lines.len()));
+        if !self.whole_card && self.scroll <= self.revealed {
+            self.revealed = self.revealed.max((self.scroll + self.room).min(self.lines.len()));
+        }
         self.painted.get_or_insert(now);
     }
 }
@@ -320,7 +340,7 @@ impl Card {
 
     /// The wheel over the card scrolls a prompt longer than the card.
     pub(in crate::view::chat) fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if self.prompt.is_none() || !self.rect.contains(x, y) {
+        if self.prompt.is_none() || self.prompt_view.whole_card || !self.rect.contains(x, y) {
             return false;
         }
         self.prompt_view.scroll_by(dy < 0.0, WHEEL);
@@ -352,31 +372,41 @@ pub(super) fn text_width(card_w: f32) -> f32 {
 
 /// The card's height around the prompt's own rows: its head, the well's padding, the question,
 /// the choices, a row for a notice and the foot.
-fn chrome(prompt: &Prompt, tight: bool) -> f32 {
+fn chrome(view: &View, tight: bool) -> f32 {
     let head = cards::INSET + cards::HEAD + 10.0;
     let well = 2.0 * WELL.1 + 12.0;
     let question = LINE + 10.0;
-    let row = if tight { cards::TIGHT_ROW } else { cards::CHOICE_ROW };
-    let choices = prompt.choices.len() as f32 * row + 10.0;
+    let density = if tight { cards::Density::Tight } else { cards::Density::Plain };
+    let choices = view.choices.iter().map(|c| cards::choice_height(c, density)).sum::<f32>() + 10.0;
     head + well + question + choices + STATUS + cards::FOOT + cards::INSET - 6.0
 }
 
 /// The card's whole height for the prompt wrapped at `width`.
 pub(super) fn height(card: &mut Card, width: f32) -> f32 {
     let Some(prompt) = &card.prompt else { return 0.0 };
-    card.prompt_view.flow(prompt, width);
-    chrome(prompt, false) + card.prompt_view.lines.len() as f32 * LINE
+    card.prompt_view.flow(prompt, width, card.scale());
+    chrome(&card.prompt_view, false) + card.prompt_view.lines.len() as f32 * LINE
 }
 
 /// The card got its rectangle: how many lines fit. A short card draws its choices low first, so
 /// that every choice and the foot keep their place in it while the rows scroll.
 pub(super) fn fit(card: &mut Card) {
-    let Some(prompt) = &card.prompt else { return };
+    if card.prompt.is_none() {
+        return;
+    }
     let h = card.rect.h - card.denied_row;
-    let tight = h < chrome(prompt, false) + 3.0 * LINE;
-    let room = (h - chrome(prompt, tight)) / LINE;
+    let tight = h < chrome(&card.prompt_view, false) + 3.0 * LINE;
+    let chrome = chrome(&card.prompt_view, tight);
+    let room = (h - chrome) / LINE;
     card.prompt_view.tight = tight;
-    card.prompt_view.room = room.floor().max(0.0) as usize;
+    card.prompt_view.whole_card = room < 1.0;
+    if room < 1.0 {
+        card.prompt_view.room = card.prompt_view.lines.len();
+        card.prompt_view.scroll = 0;
+        card.natural = chrome + card.denied_row + card.prompt_view.room as f32 * LINE;
+    } else {
+        card.prompt_view.room = room.floor() as usize;
+    }
 }
 
 /// A click in the card. A choice goes only for a prompt the card has shown whole, and only while
@@ -437,12 +467,17 @@ impl Draw<'_> {
     /// the choices.
     pub(super) fn prompt(&self, p: &mut Painter, chat: &mut Chat, card: Rect, hits: &mut Vec<(Rect, Target)>) {
         let pal = self.pal;
-        let Some(prompt) = chat.question.prompt.clone() else { return };
         let notice = chat.question.error.or_else(|| chat.question_notice()).or_else(|| chat.question.typed_hint());
         // Esc declines without reading on: the prompt's footer always offers it.
         let close = chat.question.prompt_answers() && chat.question.step.is_none();
         let (x, w) = (card.x + cards::INSET, (card.w - 2.0 * cards::INSET).max(1.0));
-        let mut y = card.y + cards::INSET;
+        let lift = if chat.question.prompt_view.whole_card {
+            chat.question.scroll_parts(chat.question.natural - chat.question.rect.h)
+        } else {
+            0.0
+        };
+        let mut y = card.y + cards::INSET - lift;
+        let Some(prompt) = &chat.question.prompt else { return };
         let title = ("Claude Code asks for permission", crate::view::look::TERMINAL);
         self.head(p, hits, Rect::new(x, y, w, cards::HEAD), "", title, "", close);
         y += cards::HEAD + 10.0;
@@ -456,9 +491,17 @@ impl Draw<'_> {
         let inner = Rect::new(well.x + WELL.0, well.y + WELL.1, (well.w - 2.0 * WELL.0).max(1.0), well.h);
         let mut clipped = false;
         let mut ly = inner.y;
-        for line in view.lines.iter().skip(view.scroll).take(view.room) {
+        for (index, line) in view.lines.iter().enumerate().skip(view.scroll).take(view.room) {
             let cy = ly + LINE / 2.0;
             ly += LINE;
+            if view.whole_card {
+                if ly - LINE < card.y || ly > card.bottom() {
+                    continue;
+                }
+                if index == view.revealed {
+                    view.revealed += 1;
+                }
+            }
             let (face, text, size, ink) = match line {
                 Line::Rule => {
                     p.fill(Rect::new(inner.x, cy, inner.w, p.px()), pal.line);
@@ -475,7 +518,7 @@ impl Draw<'_> {
             clipped |= p.measure(face, size, text) > inner.w;
             p.text(face, size, inner.x, cy, text, ink, inner.w);
         }
-        view.clipped = clipped;
+        view.clipped |= clipped;
         let more = view.lines.len().saturating_sub(view.scroll + view.room);
         let can_answer = prompt.whole && view.read_all() && !view.clipped;
         let status = notice.or(match () {
@@ -489,20 +532,8 @@ impl Draw<'_> {
         p.text(Face::Semibold, 14.0, x, y + LINE / 2.0, &prompt.question, pal.text, w);
         y += LINE + 10.0;
         // Nothing is pre-selected: the terminal's highlight is not shown as a choice.
-        let rows: Vec<cards::Choice> = prompt
-            .choices
-            .iter()
-            .enumerate()
-            .map(|(i, choice)| cards::Choice {
-                number: Some(i + 1),
-                label: choice.clone(),
-                note: String::new(),
-                hit: Hit::Option(i),
-                on: false,
-            })
-            .collect();
-        let density = if chat.question.prompt_view.tight { cards::Density::Tight } else { cards::Density::Plain };
-        y += self.choices(p, hits, x, y, w, &rows, can_answer, density) + 10.0;
+        let density = if view.tight { cards::Density::Tight } else { cards::Density::Plain };
+        y += self.choices(p, hits, x, y, w, &view.choices, can_answer, density) + 10.0;
         if let Some(status) = status {
             let ink = if chat.question.error.is_some() { pal.warn } else { pal.muted };
             p.text(Face::Ui, 12.0, x, y + STATUS / 2.0 - 2.0, status, ink, w);
@@ -519,6 +550,15 @@ impl Draw<'_> {
             right.push(("Esc to cancel", Hit::Escape));
         }
         self.foot(p, hits, Rect::new(x, y, w, cards::FOOT), &[], "", &right);
+        if chat.question.prompt_view.whole_card {
+            let over = (chat.question.natural - chat.question.rect.h).max(0.0);
+            let track = Rect::new(card.right() - 7.0, card.y + 8.0, 3.0, (card.h - 16.0).max(0.0));
+            if over > 0.0 && track.h > 0.0 {
+                let h = (track.h * card.h / (over + card.h)).max(12.0).min(track.h);
+                let y = track.y + (track.h - h) * lift / over;
+                p.rbox(Rect::new(track.x, y, track.w, h), 1.5, pal.thumb);
+            }
+        }
     }
 }
 
@@ -528,7 +568,7 @@ impl Card {
     pub(super) fn prompt_painted(&mut self, at: Instant) {
         let width = text_width(752.0);
         if let Some(prompt) = &self.prompt {
-            self.prompt_view.flow(prompt, width);
+            self.prompt_view.flow(prompt, width, self.scale());
         }
         self.prompt_view.room = self.prompt_view.lines.len();
         self.prompt_view.show(at);

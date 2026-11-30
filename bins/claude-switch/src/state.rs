@@ -256,6 +256,8 @@ pub struct AppState {
     pub hits: Vec<(Rect, Target)>,
     pub hover: Option<Target>,
     pub pressed: Option<Target>,
+    /// A Chat press belongs to this tab and, on a card, to the painted revision and page.
+    pub chat_press_subject: Option<(u64, Option<(u64, usize)>)>,
     pub mouse: (f32, f32),
     pub blink: Option<Duration>,
     pub win_file: WindowFile,
@@ -383,6 +385,7 @@ impl AppState {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            chat_press_subject: None,
             mouse: (-1.0, -1.0),
             blink: mdshared_ui::platform::caret_blink_time(),
             session_view: crate::view::Window::new(&win_file),

@@ -55,7 +55,7 @@ pub enum Control {
     Popup(usize),
     /// The CLI's suggested next prompt.
     NextPrompt,
-    Stop,
+    Stop(u64, u64),
     /// The chip of the goal Switch keeps for the session: its menu (`goal`).
     Goal,
     /// Pause or Resume beside that chip.
@@ -671,6 +671,7 @@ impl AppState {
                 true
             }
             Some(Target::Chat(_)) => {
+                self.chat_press_subject = target.and_then(|target| self.chat_subject(target));
                 self.pressed = target;
                 true
             }
@@ -725,14 +726,25 @@ impl AppState {
         true
     }
 
+    pub(super) fn chat_subject(&self, target: Target) -> Option<(u64, Option<(u64, usize)>)> {
+        self.tabs.shown().map(|tab| {
+            let card = if matches!(target, Target::Chat(Control::Question(_))) {
+                tab.pane.as_ref().and_then(|p| p.chat.question.painted_revision)
+            } else {
+                None
+            };
+            (tab.id, card)
+        })
+    }
+
+    pub(crate) fn same_chat_press(&self, target: Target) -> bool {
+        self.chat_press_subject.is_some() && self.chat_press_subject == self.chat_subject(target)
+    }
+
     pub fn chat_control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
         match control {
-            Control::Stop => {
-                // The turn the button was drawn for: the same check as the working line's Stop.
-                let expected = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|p| p.chat.stop_turn);
-                if expected.is_some() {
-                    self.stop_conversation(cx, expected);
-                }
+            Control::Stop(generation, prompt) => {
+                self.stop_conversation(cx, Some(crate::view::working::Turn(generation, prompt)));
                 return;
             }
             Control::Detail(hit) => return self.detail_control(hit),

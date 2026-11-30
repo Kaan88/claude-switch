@@ -2646,6 +2646,19 @@ behaviors with synthetic data and start no child programs.
 
 ## Chat over the terminal
 
+**Clicks belong to what was shown.** A Chat press and release must name the same tab and
+control. Stop also names the turn. A question button names the card and page last drawn;
+if the screen changes before the key is written, the old click or Esc does nothing. For a
+permission read from the screen, only rows actually drawn count as read. A clipped row
+keeps approval in the terminal even after it scrolls away. When the choices and one row
+cannot fit together, the whole permission card scrolls, including Open terminal. Permission
+choices wrap onto as many lines as they need: the scope of a lasting grant stays readable.
+
+Chat measures a heading again when its text, width, font size, scale or ink changes. An
+answer keeps its code-header positions from layout. Copy leaves out only the space Chat
+inserted for a header, not lookalike text in a reply. One recorded prompt takes at most
+one matching message off the queue, even when later messages have exactly the same text.
+
 Chat uses the same ConPTY and the same verified, incremental transcript reader as Session view.
 It adds no API, launch path, or second Claude client. The layout is saved per restorable tab,
 with the last explicitly selected layout as the new-tab default in `window.ini`. The message box's

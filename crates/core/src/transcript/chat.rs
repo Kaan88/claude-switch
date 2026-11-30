@@ -308,6 +308,15 @@ pub(super) fn patch(structured: &Value) -> Vec<Hunk> {
             return Vec::new();
         };
         let mut texts = Vec::new();
+        let (Ok(old_start), Ok(new_start)) = (usize::try_from(old_start), usize::try_from(new_start)) else {
+            return Vec::new();
+        };
+        if lines.is_empty()
+            || old_start.checked_add(lines.len()).is_none()
+            || new_start.checked_add(lines.len()).is_none()
+        {
+            return Vec::new();
+        }
         for line in lines {
             let Some(line) = line.as_str().filter(|l| l.starts_with([' ', '-', '+'])) else { return Vec::new() };
             texts.push(line);
@@ -322,8 +331,8 @@ pub(super) fn patch(structured: &Value) -> Vec<Hunk> {
         let more = texts.len().saturating_sub(room);
         kept += texts.len().min(room);
         out.push(Hunk {
-            old_start: old_start as usize,
-            new_start: new_start as usize,
+            old_start,
+            new_start,
             lines: texts.into_iter().take(room).map(|line| short(line, 240)).collect(),
             more,
         });
@@ -530,6 +539,14 @@ mod tests {
         let input = json!({"file_path":"a","content":"hello\n".repeat(100)});
         assert!(matches!(ToolCard::from_input("Write", &input),
             Some(ToolCard::Edit { added: 100, removed: 0, lines, .. }) if lines.len() == 10));
+    }
+
+    #[test]
+    fn impossible_line_numbers_and_empty_hunks_are_not_diff_rows() {
+        assert!(
+            patch(&json!({"structuredPatch":[{"oldStart":u64::MAX,"newStart":1,"lines":["-old","-next"]}]})).is_empty()
+        );
+        assert!(patch(&json!({"structuredPatch":[{"oldStart":1,"newStart":1,"lines":[]}]})).is_empty());
     }
 
     #[test]

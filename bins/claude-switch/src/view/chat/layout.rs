@@ -57,7 +57,14 @@ impl Layout {
 
     /// The Details panel's width in `area`: nothing when it is hidden or the window too narrow.
     pub fn panel_width(area: Rect, panel: bool, reveal: bool) -> f32 {
-        if panel && Self::panel_room(area, reveal) { (area.w * 0.24).clamp(252.0, 300.0) } else { 0.0 }
+        if panel && Self::panel_room(area, reveal) {
+            // A section can reveal Details below the usual breakpoint. Leave the second
+            // toolbar line (Attach through Send) inside the conversation.
+            let main = super::composer::toolbar_one_line(true, 0.0) + 2.0 * (BOX_PAD + 12.0) + 13.0;
+            (area.w * 0.24).clamp(252.0, 300.0).min((area.w - main).max(0.0))
+        } else {
+            0.0
+        }
     }
 
     /// Whether the Details panel can show in `area`: a wide window, or a section that reveals it.

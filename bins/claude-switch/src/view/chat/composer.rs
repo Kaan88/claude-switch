@@ -490,15 +490,21 @@ impl Draw<'_> {
             }
             if chat.queue.is_some() {
                 add("Send now", 76.0, Control::SendNow);
-                if chat.last_gate == Some(Gate::Running) && chat.can_stop(info) {
-                    add("Stop", 47.0, Control::Stop);
+                if chat.last_gate == Some(Gate::Running)
+                    && chat.can_stop(info)
+                    && let Some(turn) = chat.stop_turn
+                {
+                    add("Stop", 47.0, Control::Stop(turn.0, turn.1));
                 }
             }
         } else if chat.error == Some(submission::CHECK) && chat.last_gate == Some(Gate::Check) && chat.reason.is_none()
         {
             add("Send anyway", 100.0, Control::Override);
-        } else if chat.last_gate == Some(Gate::Running) && chat.can_stop(info) {
-            add("Stop", 47.0, Control::Stop);
+        } else if chat.last_gate == Some(Gate::Running)
+            && chat.can_stop(info)
+            && let Some(turn) = chat.stop_turn
+        {
+            add("Stop", 47.0, Control::Stop(turn.0, turn.1));
         }
         p.text(Face::Ui, 11.5, r.x + 7.0, r.cy(), note, self.pal.text, (x - r.x - 11.0).max(0.0));
     }
@@ -541,6 +547,9 @@ impl Draw<'_> {
                 _ => "/ …",
             };
             let w = chip_width(control);
+            if x + w > r.right() - right {
+                continue;
+            }
             let chip = Rect::new(x, top, w, 24.0);
             if control == Control::Effort {
                 self.effort_pill(p, chip, &effort, level);
@@ -578,7 +587,7 @@ impl Draw<'_> {
         // pointer into Stop.
         self.send(p, chat, rsend);
         if let Some(ready) = self.stop {
-            self.stop_button(p, Rect::new(x + 1.0, y, 24.0, 24.0), ready);
+            self.stop_button(p, Rect::new(x + 1.0, y, 24.0, 24.0), chat.stop_turn.filter(|_| ready));
         }
         if self.wide {
             x -= 58.0;
@@ -601,17 +610,17 @@ impl Draw<'_> {
 
     /// Stop: a small plain button with a square, beside Send. It is dimmed and takes no click
     /// while its checks fail; a click goes the way every Stop does.
-    fn stop_button(&mut self, p: &mut Painter, r: Rect, ready: bool) {
+    fn stop_button(&mut self, p: &mut Painter, r: Rect, turn: Option<crate::view::working::Turn>) {
         let pal = self.pal;
-        let target = Target::Chat(Control::Stop);
-        let hot = ready && self.hover == Some(target);
+        let target = turn.map(|turn| Target::Chat(Control::Stop(turn.0, turn.1)));
+        let hot = target.is_some() && self.hover == target;
         let side = 9.0;
         let square = Rect::new(r.cx() - side / 2.0, r.cy() - side / 2.0, side, side);
         if hot {
             p.rbox(r, 6.0, pal.hover);
         }
-        p.rbox(square, 2.0, if ready { pal.text } else { pal.faint });
-        if ready {
+        p.rbox(square, 2.0, if turn.is_some() { pal.text } else { pal.faint });
+        if let Some(target) = target {
             self.hits.push((r, target));
         }
     }
@@ -932,7 +941,8 @@ mod tests {
         let chips = chips_of(&claude_switch_core::config::ChatPrefs::default());
         assert!(chips.contains(&Control::Handover));
         // Every 20 px, and around where the Details panel appears and the measure reaches its cap.
-        let widths = (760..=1600).step_by(20).chain([899, 900, 901, 1010, 1019, 1020, 1021, 1047, 1048, 1049]);
+        let widths =
+            (760..=1600).step_by(20).chain([480, 500, 520, 899, 900, 901, 1010, 1019, 1020, 1021, 1047, 1048, 1049]);
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for width in widths.clone() {
                 let area = Rect::new(0.0, 0.0, width as f32, 480.0);
@@ -984,6 +994,24 @@ mod tests {
 
     /// Settings › Chat: the chips in the chosen order, hidden ones absent, own commands after them
     /// only where they fit whole, and fewer chips keep the row on one line at a narrower width.
+    #[test]
+    fn a_revealed_details_panel_does_not_push_toolbar_hits_out_of_view() {
+        let size = super::super::readme_shots::Size { w: 500.0, h: 720.0, scale: 1.0 };
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let (mut st, id) = super::super::readme_shots::chat_window(true, &demo);
+        let chat = &mut super::super::readme_shots::tab(&mut st, id).pane.as_mut().unwrap().chat;
+        chat.side_choice = Some(true);
+        chat.side = super::super::Side::Shells;
+        let mut animator = mdshared_ui::anim::Animator::new();
+        super::super::readme_shots::frame_at(&mut st, &mut animator, std::time::Instant::now(), size);
+        let l = super::super::readme_shots::tab(&mut st, id).pane.as_ref().unwrap().chat.layout;
+        assert!(l.side.w > 0.0);
+        for control in [Control::Panel, Control::Drawer, Control::Attach] {
+            let r = st.hits.iter().find(|(_, t)| *t == Target::Chat(control)).unwrap().0;
+            assert!(r.x >= l.toolbar.x && r.right() <= l.toolbar.right(), "{control:?} {r:?} vs {:?}", l.toolbar);
+        }
+    }
+
     #[test]
     fn configured_chips_follow_their_order_and_own_commands_fit_or_stay_away() {
         let mut gfx = Gfx::new();
@@ -1075,9 +1103,10 @@ mod tests {
         let mut bitmap = Bitmap::new(1100, 480);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let layout = Layout::new(Rect::new(0.0, 0.0, 1100.0, 480.0), true, false, None, false, false);
-        let (send, stop) = (Target::Chat(Control::Send), Target::Chat(Control::Stop));
+        let (send, stop) = (Target::Chat(Control::Send), Target::Chat(Control::Stop(1, 2)));
         let mut hits_for = |draft: &str, turn: Option<bool>| {
             let mut chat = Chat { layout, last_gate: Some(Gate::Running), ..Default::default() };
+            chat.stop_turn = Some(crate::view::working::Turn(1, 2));
             chat.editor.set(draft.into());
             let mut hits = Vec::new();
             Draw {

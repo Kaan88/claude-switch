@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Holding Stop across a turn change no longer stops the next turn. A click or Esc on a
+  permission card cannot answer the request that replaces it. Fast scrolling cannot skip
+  unread rows, and even a short window can scroll to the choices and Open terminal. A long
+  permission choice wraps so you can read the full folder or command it would allow.
+- Chat keeps its toolbar inside narrow columns. Opening a file over the conversation clears
+  its old buttons. Two identical queued messages now stay separate until both appear in the
+  transcript, and drawing a queued message in a sliver of space no longer crashes.
+- Copied code keeps its original text, including indented fences and zero-width characters.
+  Chat reuses measured headings and code-header positions when repainting. An invalid set of
+  patch line numbers falls back to the edit summary.
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest

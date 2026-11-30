@@ -94,11 +94,11 @@ impl Selection {
         let ((first, _), (last, _)) = ends;
         let mut parts = Vec::new();
         for (index, row) in rows.iter().enumerate().take(last + 1).skip(first) {
-            if let Some(text) = text_of(row)
-                && let Some(range) = Self::range_in(ends, index, text)
+            if let Some(body) = &row.body
+                && let Some(range) = Self::range_in(ends, index, body.text())
                 && !range.is_empty()
             {
-                parts.push(&text[range]);
+                parts.push(body.copy_range(range));
             }
         }
         parts.join("\n\n")
@@ -108,8 +108,6 @@ impl Selection {
 impl Ui {
     pub(super) fn selected_text(&self) -> Option<String> {
         let text = self.selection.as_ref()?.text(&self.rows);
-        // The room kept above a code block for its header is not text.
-        let text = crate::view::preview::copyable(&text).into_owned();
         (!text.is_empty()).then_some(text)
     }
 

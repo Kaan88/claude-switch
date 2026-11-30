@@ -18,8 +18,8 @@ use crate::demo::Transcript;
 use crate::state::AppState;
 
 const WIDE: Size = Size { w: 1280.0, h: 980.0, scale: 1.5 };
-/// The narrowest window Chat is drawn in.
-const NARROW: Size = Size { w: 760.0, h: 720.0, scale: 1.0 };
+/// A narrow reading-column stress case, below the native window minimum.
+const NARROW: Size = Size { w: 500.0, h: 720.0, scale: 1.0 };
 
 pub(super) const WORKING: &str = "cursor 33 2
 @size 100 40
@@ -160,7 +160,7 @@ fn layout_question() -> serde_json::Value {
 }
 
 /// A window only just tall enough for Chat.
-const TINY: Size = Size { w: 760.0, h: 400.0, scale: 1.0 };
+const TINY: Size = Size { w: 500.0, h: 400.0, scale: 1.0 };
 const TINY_WIDE: Size = Size { w: 1280.0, h: 420.0, scale: 1.25 };
 /// Scales other than 100 % and 150 %.
 const WIDE_125: Size = Size { w: 1280.0, h: 900.0, scale: 1.25 };
@@ -168,7 +168,7 @@ const NARROW_200: Size = Size { w: 760.0, h: 720.0, scale: 2.0 };
 
 /// A window too short for a tall card (the room a 1080p screen at 150 % leaves, or the drawer).
 const SHORT_WIDE: Size = Size { w: 1280.0, h: 560.0, scale: 1.5 };
-const SHORT_NARROW: Size = Size { w: 760.0, h: 520.0, scale: 1.0 };
+const SHORT_NARROW: Size = Size { w: 500.0, h: 520.0, scale: 1.0 };
 
 fn pane(st: &mut AppState, id: u64) -> &mut crate::view::Pane {
     shots::tab(st, id).pane.as_mut().unwrap()
@@ -362,6 +362,13 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             let (mut st, id) = shots::chat_window(dark, &demo);
             shots::running(&mut st, id, "Waiting for your approval");
             let later = shots::show(&mut st, id, shots::PERMISSION, now);
+            (demo, st, later)
+        }
+        "screen-permission" => {
+            let demo = Transcript::new_showcase(None).unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            let later = shots::show(&mut st, id, super::question::screens::recorded::PERM_AGENT_BASH, now);
+            assert!(pane(&mut st, id).chat.question.prompt_answers());
             (demo, st, later)
         }
         "denied-under-card" => {
@@ -678,11 +685,12 @@ fn chat_shots() {
         "goal-blocked",
         "goal-met",
         "long-final-reply",
+        "screen-permission",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {
             "tall-permission" => [(SHORT_WIDE, "wide"), (SHORT_NARROW, "narrow")],
-            "very-short" => [(TINY_WIDE, "wide"), (TINY, "narrow")],
+            "very-short" | "screen-permission" => [(TINY_WIDE, "wide"), (TINY, "narrow")],
             "scale-125" | "scale-200" => [(WIDE_125, "wide"), (NARROW_200, "narrow")],
             _ => [(WIDE, "wide"), (NARROW, "narrow")],
         };

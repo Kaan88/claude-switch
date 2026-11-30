@@ -325,8 +325,14 @@ impl Live {
             bmp.write_png(&std::path::Path::new(&dir).join(name)).unwrap();
         }
         let card = self.chat().question.rect;
+        assert!(
+            hits.iter().all(|(r, _)| r.x >= card.x
+                && r.right() <= card.right() + 0.01
+                && r.y >= card.y
+                && r.bottom() <= card.bottom() + 0.01),
+            "{hits:?} outside {card:?}"
+        );
         hits.into_iter()
-            .filter(|(r, _)| r.bottom() <= card.bottom() + 0.5)
             .filter_map(|(_, target)| match target {
                 Target::Chat(Control::Question(hit)) => Some(hit),
                 _ => None,
@@ -526,6 +532,91 @@ fn tall(lines: usize) -> String {
         [" Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel · Tab to amend"].map(str::to_owned),
     );
     rows.join("\r\n")
+}
+
+#[test]
+fn escape_from_the_painted_permission_prompt_does_not_decline_its_replacement() {
+    let mut f = Live::new();
+    f.turn();
+    f.show(PERM_AGENT_BASH);
+    f.pass(QUIET);
+    assert!(f.read_card().contains(&Hit::Escape));
+    f.tab().term.screen = recorded(PERM_AGENT_WRITE);
+    f.click(Hit::Escape);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_held_option_does_not_follow_the_next_prompt_through_a_repaint() {
+    let mut f = Live::new();
+    let hit = Hit::Option(0);
+    let target = Target::Chat(Control::Question(hit));
+    f.show(PERM_AGENT_BASH);
+    f.pass(QUIET);
+    assert!(f.read_card().contains(&hit));
+    f.app.chat_press_subject = f.app.chat_subject(target);
+    assert!(f.app.same_chat_press(target));
+    f.show(PERM_AGENT_WRITE);
+    f.pass(QUIET);
+    assert!(f.read_card().contains(&hit));
+    assert!(!f.app.same_chat_press(target));
+}
+
+#[test]
+fn redesign_review_a_clipped_first_page_cannot_be_approved_from_the_last_page() {
+    let mut f = Live::new();
+    f.turn();
+    let now = f.now;
+    f.tab().term.screen = Screen::new(100, 40, 0);
+    f.tab().term.screen.feed(tall(24).replace("echo step 1\r", &format!("{}\r", "界".repeat(45))).as_bytes());
+    f.chat().output(now, true, false);
+    f.pass(QUIET);
+    let (w, h) = (500.0, 430.0);
+    let mut saw_clip = false;
+    for _ in 0..40 {
+        let hits = f.paint(w, h);
+        saw_clip |= f.card().prompt_view.clipped;
+        if !hits.contains(&Hit::More) {
+            assert!(saw_clip, "the first page had a row wider than the well");
+            assert!(!hits.contains(&Hit::Option(0)), "part of the request was never visible");
+            return;
+        }
+        f.click(Hit::More);
+    }
+    panic!("never reached the end of the prompt");
+}
+
+#[test]
+fn fast_wheel_events_do_not_count_unpainted_prompt_rows_as_read() {
+    let mut f = Live::new();
+    f.turn();
+    let now = f.now;
+    f.tab().term.screen = Screen::new(100, 40, 0);
+    f.tab().term.screen.feed(tall(24).as_bytes());
+    f.chat().output(now, true, false);
+    f.pass(QUIET);
+    let hits = f.paint(500.0, 430.0);
+    assert!(hits.contains(&Hit::More));
+    let card = f.card().rect;
+    for _ in 0..30 {
+        f.chat().question_wheel(card.cx(), card.cy(), -1.0);
+    }
+    assert!(!f.paint(500.0, 430.0).contains(&Hit::Option(0)));
+}
+
+#[test]
+fn a_short_screen_only_prompt_can_scroll_through_its_command_choices_and_foot() {
+    let mut f = Live::new();
+    f.turn();
+    f.show(PERM_AGENT_BASH);
+    f.pass(QUIET);
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        seen.extend(f.paint(500.0, 285.0));
+        let r = f.card().rect;
+        f.chat().question_wheel(r.cx(), r.cy(), -1.0);
+    }
+    assert!(seen.contains(&Hit::Option(3)) && seen.contains(&Hit::Open), "{seen:?}");
 }
 
 #[test]
