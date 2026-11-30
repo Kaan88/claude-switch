@@ -221,7 +221,7 @@ impl Ui {
             return None;
         }
         let yy = y - self.body.y + self.offset;
-        let row = self.rows.iter().find(|r| yy >= r.top && yy < r.bottom())?;
+        let row = self.rows.get(self.rows.partition_point(|r| r.bottom() <= yy)).filter(|r| yy >= r.top)?;
         match (row.actions, &row.id) {
             (Some(_), Id::Message(id)) => Some(*id),
             _ => None,
@@ -276,6 +276,10 @@ impl Ui {
     }
 
     pub(in crate::view) fn release(&mut self, x: f32, y: f32, mods: Mods, m: &mut Model) -> Release {
+        if self.generation.is_some_and(|generation| generation != m.generation) {
+            self.pointer_lost();
+            return Release::Handled;
+        }
         if self.divider_release() {
             return Release::Handled;
         }
@@ -994,8 +998,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_long_final_replys_copy_and_branch_are_fully_visible_at_scroll_end() {
+    fn long_reply() -> (crate::demo::Transcript, Model) {
         let demo = crate::demo::Transcript::new_long_reply().unwrap();
         let (wake, events) = std::sync::mpsc::channel();
         let mut model =
@@ -1005,6 +1008,90 @@ mod tests {
         model.poll();
         events.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
         assert!(model.collect());
+        (demo, model)
+    }
+
+    #[test]
+    fn review_narrow_chat_keeps_both_last_reply_actions_clickable() {
+        let (_demo, mut model) = long_reply();
+        let id = *model.items.keys().next_back().unwrap();
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(210, 420));
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.draw(
+            &mut p,
+            &mdshared_ui::theme::DARK,
+            Rect::new(0.0, 0.0, 210.0, 420.0),
+            &mut model,
+            (-1.0, -1.0),
+            Instant::now(),
+            false,
+        );
+        for action in [Action::CopyMessage(id), Action::Branch(id)] {
+            let (r, _) = ui.hits.iter().find(|(_, a)| *a == action).expect("both actions fit with the timestamp");
+            assert!(r.w >= 24.0 && ui.hit(r.cx(), r.cy()) == Some(action));
+        }
+    }
+
+    #[test]
+    fn copied_footer_recognizes_markdown_source() {
+        let (_demo, mut model) = long_reply();
+        let id = *model.items.keys().next_back().unwrap();
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(760, 420));
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        let mut draw = |ui: &mut Ui| {
+            ui.draw(
+                &mut p,
+                &mdshared_ui::theme::DARK,
+                Rect::new(0.0, 0.0, 760.0, 420.0),
+                &mut model,
+                (-1.0, -1.0),
+                Instant::now(),
+                false,
+            );
+            ui.hits.iter().find(|(_, a)| *a == Action::CopyMessage(id)).unwrap().0.w
+        };
+        let copy = draw(&mut ui);
+        ui.copied = Some(ui.message_source(&Id::Message(id)).unwrap().to_owned());
+        assert!(draw(&mut ui) > copy, "the button now reads Copied");
+    }
+
+    #[test]
+    fn changed_transcript_cancels_a_pressed_branch_even_if_the_new_row_has_the_same_offset() {
+        let (_demo, mut model) = long_reply();
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(760, 420));
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        let mut draw = |ui: &mut Ui, model: &mut Model| {
+            ui.draw(
+                &mut p,
+                &mdshared_ui::theme::DARK,
+                Rect::new(0.0, 0.0, 760.0, 420.0),
+                model,
+                (-1.0, -1.0),
+                Instant::now(),
+                false,
+            );
+        };
+        for repaint in [false, true] {
+            draw(&mut ui, &mut model);
+            let r = ui.hits.iter().find(|(_, a)| matches!(a, Action::Branch(_))).unwrap().0;
+            ui.press(r.cx(), r.cy(), 1, Mods::default(), &mut model);
+            model.generation += 1;
+            if repaint {
+                draw(&mut ui, &mut model);
+            }
+            assert_eq!(ui.release(r.cx(), r.cy(), Mods::default(), &mut model), Release::Handled);
+        }
+    }
+
+    #[test]
+    fn a_long_final_replys_copy_and_branch_are_fully_visible_at_scroll_end() {
+        let (_demo, mut model) = long_reply();
         let id = *model.items.keys().next_back().unwrap();
         assert!(model.branch_cut(id).is_some(), "the transcript records a completed turn");
         let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(760, 420));

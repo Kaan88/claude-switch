@@ -195,6 +195,8 @@ fn worker_sessions_count_only_while_the_list_shows_them() {
 fn a_folder_that_is_not_on_disk_is_dropped_once_the_worker_has_looked() {
     let scratch = crate::testing::Scratch::new("cs-recent-folders");
     let root = scratch.to_path_buf();
+    // This test needs ordinary folders even when TEMP itself is in a linked checkout.
+    std::fs::create_dir_all(root.join(".git")).unwrap();
     let (kept, gone) = (root.join("kept"), root.join("gone"));
     std::fs::create_dir_all(&kept).unwrap();
     std::fs::create_dir_all(&gone).unwrap();

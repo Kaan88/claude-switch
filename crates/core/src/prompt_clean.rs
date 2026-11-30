@@ -14,6 +14,16 @@ pub(crate) fn incoming_origin(record: &Value) -> bool {
     matches!(record["origin"]["kind"].as_str(), Some("peer" | "task-notification"))
 }
 
+pub(crate) fn queued_human(record: &Value) -> Option<&Value> {
+    (record["type"] == "attachment"
+        && !incoming_origin(record)
+        && ["isMeta", "isSidechain", "isCompactSummary", "isApiErrorMessage"].iter().all(|k| record[*k] != true)
+        && record["parent_tool_use_id"].is_null()
+        && record["parentToolUseId"].is_null())
+    .then_some(())?;
+    crate::transcript::queued_prompt(&record["attachment"], false)
+}
+
 pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut text = String::new();
     let ends: Vec<_> = blocks
@@ -79,6 +89,11 @@ pub(crate) fn user_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl
 /// Index, naming, search and stats do not treat other blocks of an internal record as prompts.
 pub(crate) fn prompt_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
     let mut cleaned = strip_blocks(blocks);
+    for block in &mut cleaned {
+        if let std::borrow::Cow::Owned(text) = crate::transcript::unwrap_pastes(block) {
+            *block = text;
+        }
+    }
     if cleaned.iter().any(|block| block.trim_start().starts_with('<')) {
         cleaned.clear();
     }

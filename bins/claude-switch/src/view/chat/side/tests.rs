@@ -69,7 +69,31 @@ fn put_tool(model: &mut Model, cwd: &Path, offset: u64, name: &str, path: &str, 
 }
 
 fn hit(model: &Model, side: Side, index: usize, part: Part) -> Hit {
-    Hit { tab: TAB, revision: model.revision, side, index, part }
+    Hit::new(model, TAB, side, index, part)
+}
+
+#[test]
+fn agent_card_presses_survive_an_unrelated_update_but_not_a_card_moving_under_the_pointer() {
+    let mut m = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+    m.agents = ["a", "b"].map(|id| Subagent { id: id.into(), ..Default::default() }).into();
+    let mut details = Details::default();
+    let (mut bmp, mut gfx) = (Bitmap::new(180, 460), Gfx::new());
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let mut draw = |details: &mut Details, m: &Model| {
+        details.draw(
+            &mut p,
+            &DARK,
+            Frame::page(TAB, Rect::new(0.0, 0.0, 180.0, 460.0), Side::Agents, m, std::path::Path::new("."), None),
+        )
+    };
+    let (r, pressed) = draw(&mut details, &m)[0];
+    m.revision += 1;
+    // Use the heading: when a card starts running, its Unknown explanation disappears and
+    // its old centre can now lie on the card *below* the new first card.
+    let under = |hits: Vec<(Rect, Target)>| hits.into_iter().find(|(h, _)| h.contains(r.cx(), r.y + 5.0)).unwrap().1;
+    assert_eq!(under(draw(&mut details, &m)), pressed);
+    m.set_listed([("b".into(), crate::view::agent_status::Listed::Running)].into());
+    assert_ne!(under(draw(&mut details, &m)), pressed, "a different agent now occupies the spot");
 }
 
 #[test]
@@ -149,11 +173,19 @@ fn task_rows_expand_and_agent_cards_open_without_stale_targets() {
     assert!(cards[0].0.h > super::paint::ROW, "details are visible without expanding");
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), Some(Action::AgentTranscript("scout".into())));
     model.revision += 1;
-    model.agents[0].id = "replacement".into();
+    model.replace_agents(vec![Subagent { id: "replacement".into(), ..Default::default() }]);
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), None);
     assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
     model.agent = Some("replacement".into());
     assert!(draw(&mut side, &model, Side::Agents).is_empty(), "the agent being shown does not open itself");
+    // A followed session has a new model; revision numbers can repeat. Repaint between
+    // the press and release with a different agent at the same position.
+    model.agent = None;
+    let old = hit(&model, Side::Agents, 0, Part::Open);
+    model.generation += 1;
+    model.agents[0].id = "other-session".into();
+    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
+    assert_eq!(side.action(&model, TAB, Side::Agents, old), None);
 }
 
 #[test]
@@ -491,6 +523,6 @@ fn an_agent_row_names_its_state_and_its_tooltip_says_why() {
     // Another section's target has no tooltip; a stale one neither.
     assert_eq!(Details::tip(&model, hit(&model, Side::Tasks, 0, Part::Open)), None);
     let stale = hit(&model, Side::Agents, 0, Part::Open);
-    model.revision += 1;
+    model.replace_agents(vec![]);
     assert_eq!(Details::tip(&model, stale), None);
 }

@@ -174,6 +174,8 @@ pub struct Subagent {
     pub recently_written: bool,
     /// The latest turn in its own transcript has a tool call without a matching result.
     pub tool_pending: bool,
+    /// Newest still-unmatched call's time (a known lower bound for an undated call).
+    pub pending_call_ms: Option<i64>,
     pub spawn_depth: Option<u64>,
     pub tool_use_id: Option<String>,
     pub started_at: Option<String>,
@@ -496,8 +498,25 @@ impl Reader {
             agent.info.spawn_depth = meta["spawnDepth"].as_u64();
             agent.info.tool_use_id = string(&meta["toolUseId"]);
             let (info, end) = (&mut agent.info, &mut agent.transcript_end);
-            agent.tail.append(|_, line| agent_line(info, end, &mut agent.calls, line))?;
-            agent.info.tool_pending = agent.calls.pending();
+            let floor_ms = agent.read_floor_ms;
+            let mut appended = false;
+            let complete = agent.tail.append_until(
+                || false,
+                |_, line| {
+                    if let Some(line) = line {
+                        agent_line(info, end, &mut agent.calls, floor_ms, line);
+                        appended = true;
+                    }
+                },
+            )?;
+            // Don't date the first half of an undated record by a later poll of its second half.
+            if complete {
+                agent.read_floor_ms = epoch_ms(now);
+            }
+            if appended {
+                agent.info.tool_pending = agent.calls.pending();
+                agent.info.pending_call_ms = agent.calls.newest_pending_ms();
+            }
             agent.info.end = agent.end(&self.view);
             agent.info.recently_written = agent.info.end.is_none()
                 && agent
@@ -543,12 +562,26 @@ struct AgentFollow {
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
     calls: decode::AgentCalls,
+    /// Undated records existed no earlier than file creation, or the poll before their append.
+    read_floor_ms: Option<i64>,
+}
+
+fn epoch_ms(time: SystemTime) -> Option<i64> {
+    time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis().try_into().ok()
 }
 
 impl AgentFollow {
     fn new(tail: Tail, id: &str) -> Self {
         let info = Subagent { id: id.into(), ..Subagent::default() };
-        Self { tail, info, sidecar_end: None, transcript_end: None, calls: decode::AgentCalls::default() }
+        let read_floor_ms = tail.created().and_then(epoch_ms);
+        Self {
+            tail,
+            info,
+            read_floor_ms,
+            sidecar_end: None,
+            transcript_end: None,
+            calls: decode::AgentCalls::default(),
+        }
     }
 
     /// The session's notification first (a background agent's own report), then its foreground
@@ -1245,7 +1278,7 @@ fn message_text(value: &Value) -> String {
 /// row) waits in Claude Code's memory and is written into the agent's own transcript when it is
 /// handed in at the agent's next step, as a `queued_command` without `commandMode` (2.1.332's
 /// bundle; `recorder compat`'s `agent-message`): in an agent's transcript that is a prompt too.
-fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
+pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
     let mode = &attachment["commandMode"];
     let human = attachment["origin"]["kind"] == "human" || agent && attachment["origin"].is_null();
     (attachment["type"] == "queued_command" && (mode == "prompt" || agent && mode.is_null()) && human)
@@ -1266,7 +1299,7 @@ fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 /// The text with every `<pasted_content …>` tag pair taken out around what it holds.
-fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
     const OPEN: &str = "<pasted_content";
     const CLOSE: &str = "</pasted_content";
     if !text.contains(OPEN) {

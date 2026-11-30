@@ -97,6 +97,8 @@ impl CursorMark {
 pub struct Term {
     /// `None` for a terminal with no program (the tests').
     pub pty: Option<Pty>,
+    /// Wall clock immediately before spawning the process, for dating transcript evidence.
+    pub started_ms: i64,
     /// Set by the launch executable, not the title, transcript, or terminal output.
     pub keyboard: Keyboard,
     pub screen: Screen,
@@ -125,9 +127,11 @@ impl Term {
     /// Starts `command` in a terminal of `cols` by `rows`. `wake` is called from another thread
     /// on output and at the end.
     pub fn spawn(command: &Command, size: (u16, u16), wake: impl Fn() + Send + Sync + 'static) -> io::Result<Term> {
+        let started_ms = claude_switch_core::usage::now_ms() as i64;
         let pty = Pty::spawn(command, size.0, size.1, wake)?;
         let mut t = Term::for_command(command, size);
         t.pty = Some(pty);
+        t.started_ms = started_ms;
         Ok(t)
     }
 
@@ -144,6 +148,7 @@ impl Term {
     pub fn empty(size: (u16, u16)) -> Term {
         Term {
             pty: None,
+            started_ms: 0,
             keyboard: Keyboard::Classic,
             screen: Screen::new(size.0.into(), size.1.into(), SCROLLBACK),
             scroll: 0,

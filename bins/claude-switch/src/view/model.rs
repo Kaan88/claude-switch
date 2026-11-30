@@ -226,6 +226,9 @@ pub struct Model {
     pub items: BTreeMap<ItemId, Item>,
     pub groups: Vec<Group>,
     pub agents: Vec<Subagent>,
+    /// An agent hit names an index in this roster. Status and unrelated transcript updates
+    /// need a repaint but don't change the index's meaning.
+    pub(super) agent_roster: u64,
     /// The agents the terminal's agent list shows, by id, as Chat last read it (only while the
     /// session runs in this tab).
     pub listed: BTreeMap<String, Listed>,
@@ -332,6 +335,7 @@ impl Model {
             items: Default::default(),
             groups: vec![],
             agents: vec![],
+            agent_roster: 0,
             listed: BTreeMap::new(),
             parent: Default::default(),
             tasks: vec![],
@@ -430,7 +434,7 @@ impl Model {
                         self.groups = group(&self.items);
                     }
                     if let Some(agents) = u.agents {
-                        self.agents = agents;
+                        self.replace_agents(agents);
                     }
                     if let Some(tasks) = u.tasks {
                         self.tasks = tasks;
@@ -479,6 +483,13 @@ impl Model {
     /// What Chat says about an agent: see `agent_status`.
     pub fn agent_status(&self, agent: &Subagent) -> Status {
         Status::of(agent, self.listed.get(&agent.id).copied(), self.parent)
+    }
+
+    pub(super) fn replace_agents(&mut self, next: Vec<Subagent>) {
+        if !self.agents.iter().map(|a| &a.id).eq(next.iter().map(|a| &a.id)) {
+            self.agent_roster += 1;
+        }
+        self.agents = next;
     }
 
     pub(super) fn set_agent_parent(&mut self, parent: super::agent_status::Parent) -> bool {
@@ -820,38 +831,43 @@ pub(crate) fn branch_cut(
     chat: &claude_switch_core::transcript::ChatInfo,
     item: ItemId,
 ) -> Option<claude_switch_core::branch::Cut> {
+    branch_points(items, chat).find_map(|(id, cut)| (id == item).then_some(cut))
+}
+
+/// All safe message footers, in reverse order. The same pass serves layout and activation:
+/// don't rescan every preceding call and every following answer once per message.
+pub(super) fn branch_points<'a>(
+    items: &'a BTreeMap<ItemId, Item>,
+    chat: &claude_switch_core::transcript::ChatInfo,
+) -> impl Iterator<Item = (ItemId, claude_switch_core::branch::Cut)> + 'a {
     use claude_switch_core::branch::Cut;
     use claude_switch_core::transcript::ChatPhase;
-    use std::ops::Bound::{Excluded, Unbounded};
-    let answer = match &items.get(&item)?.kind {
-        ItemKind::Prompt { synthetic: false, .. } => false,
-        ItemKind::Assistant { .. } => true,
-        _ => return None,
-    };
-    // Every call the copy holds has its result.
-    let whole = |end: ItemId| {
-        !items.range(..end).any(|(_, i)| matches!(i.kind, ItemKind::Tool { state: ToolState::Running, .. }))
-    };
+    let open = items
+        .iter()
+        .find_map(|(&id, i)| matches!(i.kind, ItemKind::Tool { state: ToolState::Running, .. }).then_some(id));
+    let mut cut = chat.latest.and_then(|(at, phase)| {
+        (phase == ChatPhase::EndTurn && chat.pending.is_none() && open.is_none_or(|id| id.offset > at))
+            .then_some(Cut::After(at))
+    });
     let mut answered = false;
-    for (id, next) in items.range((Excluded(item), Unbounded)) {
-        match next.kind {
-            ItemKind::Prompt { synthetic: false, queued: false, .. } => {
-                return (!(answer && answered) && whole(*id)).then_some(Cut::Before(id.offset));
+    items.iter().rev().filter_map(move |(&id, item)| {
+        let here = cut.filter(|c| !matches!(c, Cut::After(at) if *at < id.offset));
+        let target = match item.kind {
+            ItemKind::Prompt { synthetic: false, queued, .. } => {
+                if !queued {
+                    cut = open.is_none_or(|open| open >= id).then_some(Cut::Before(id.offset));
+                    answered = false;
+                } else if here.is_none() {
+                    // A queued prompt after the newest end belongs to this still-running turn.
+                    cut = None;
+                }
+                here
             }
-            ItemKind::Assistant { .. } => answered = true,
-            _ => {}
-        }
-    }
-    if answer && answered {
-        return None;
-    }
-    let (at, phase) = chat.latest?;
-    let prompt_after = items
-        .range(ItemId { offset: at.saturating_add(1), block: 0 }..)
-        .any(|(_, i)| matches!(i.kind, ItemKind::Prompt { synthetic: false, .. }));
-    let ended = phase == ChatPhase::EndTurn && chat.pending.is_none() && !prompt_after && at >= item.offset;
-    let end = ItemId { offset: at.saturating_add(1), block: 0 };
-    (ended && whole(end)).then_some(Cut::After(at))
+            ItemKind::Assistant { .. } if !std::mem::replace(&mut answered, true) => here,
+            _ => None,
+        };
+        target.map(|cut| (id, cut))
+    })
 }
 
 #[cfg(test)]

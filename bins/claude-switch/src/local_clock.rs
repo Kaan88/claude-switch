@@ -3,14 +3,17 @@ use mdshared_app::fmt::Civil;
 
 pub fn at(secs: i64) -> Civil {
     #[cfg(windows)]
-    if let Some(local) = windows_time(secs) {
+    if let Some(local) = windows_time(secs, None) {
         return local;
     }
     Civil::from_unix(secs, claude_switch_core::clock::local_offset_minutes())
 }
 
 #[cfg(windows)]
-fn windows_time(secs: i64) -> Option<Civil> {
+fn windows_time(
+    secs: i64,
+    zone: Option<&windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>,
+) -> Option<Civil> {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
 
@@ -25,8 +28,9 @@ fn windows_time(secs: i64) -> Option<Civil> {
         ..Default::default()
     };
     let mut output = SYSTEMTIME::default();
-    // SAFETY: null selects the system zone; input and output are distinct live SYSTEMTIME values.
-    if unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &input, &mut output) } == 0 {
+    let zone = zone.map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: zone is borrowed or null (the system zone); input and output are distinct live values.
+    if unsafe { SystemTimeToTzSpecificLocalTimeEx(zone, &input, &mut output) } == 0 {
         return None;
     }
     Some(Civil {
@@ -38,4 +42,28 @@ fn windows_time(secs: i64) -> Option<Civil> {
         second: output.wSecond as u8,
         weekday: ((output.wDayOfWeek + 6) % 7) as u8,
     })
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn a_messages_own_instant_selects_the_windows_daylight_saving_offset() {
+    use windows_sys::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation};
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    for i in 0.. {
+        // SAFETY: one writable zone structure; enumeration only reads the installed zone database.
+        assert_eq!(unsafe { EnumDynamicTimeZoneInformation(i, &mut zone) }, 0, "Eastern Standard Time not found");
+        let key = zone.TimeZoneKeyName.split(|c| *c == 0).next().unwrap();
+        if key.iter().copied().eq("Eastern Standard Time".encode_utf16()) {
+            break;
+        }
+    }
+    let clock = |utc| {
+        let secs = claude_switch_core::transcript::timestamp_ms(utc).unwrap() / 1000;
+        let local = windows_time(secs, Some(&zone)).unwrap();
+        (local.hour, local.minute)
+    };
+    assert_eq!(clock("2026-03-08T06:59:00Z"), (1, 59));
+    assert_eq!(clock("2026-03-08T07:00:00Z"), (3, 0));
+    assert_eq!(clock("2026-11-01T05:30:00Z"), (1, 30));
+    assert_eq!(clock("2026-11-01T06:30:00Z"), (1, 30));
 }

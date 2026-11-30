@@ -47,7 +47,7 @@ pub enum Listed {
 pub(super) enum Parent {
     #[default]
     Unverified,
-    Running,
+    Running(i64),
     Exited,
 }
 
@@ -84,7 +84,8 @@ impl Status {
         if parent == Parent::Exited {
             return Self { why: "Claude Code exited without recording how the agent ended.", ..recorded };
         }
-        let why = if parent == Parent::Running && agent.tool_pending {
+        let why = if matches!(parent, Parent::Running(start) if agent.pending_call_ms.is_some_and(|call| call >= start))
+        {
             "Its transcript shows a tool call without a result, and the tab's Claude Code process is still running."
         } else if agent.recently_written {
             "Its transcript was written in the past two minutes, and no end is recorded."
@@ -155,6 +156,34 @@ mod tests {
     }
 
     #[test]
+    fn review_a_resumed_process_does_not_inherit_an_old_pending_call() {
+        use claude_switch_core::transcript::Reader;
+        use std::{
+            fs,
+            time::{Duration, SystemTime},
+        };
+        let demo = crate::demo::Transcript::new_empty().unwrap();
+        let dir = demo.path().with_extension("").join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent-scout.jsonl");
+        fs::write(&path, concat!(
+            r#"{"type":"assistant","timestamp":"2020-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"Bash","id":"old","input":{}}]}}"#, "\n"
+        )).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        let reader = Reader::open(demo.path(), 4096).unwrap();
+        let child = reader.subagents().next().unwrap();
+        assert!(!child.recently_written);
+        let call = claude_switch_core::transcript::timestamp_ms("2020-01-01T00:00:00Z").unwrap();
+        assert_eq!(Status::of(child, None, Parent::Running(call - 1)).state, State::Running);
+        assert_eq!(Status::of(child, None, Parent::Running(call + 1)).state, State::Unknown);
+    }
+
+    #[test]
     fn the_list_wins_then_the_files_and_unknown_only_without_either() {
         let finished = agent(Some((AgentEnd::Finished, EndSource::Sidecar)));
         assert_eq!(shown(&finished, None).word, "Finished");
@@ -181,11 +210,12 @@ mod tests {
 
     #[test]
     fn an_old_pending_call_keeps_its_agent_running_only_with_a_live_parent() {
-        let mut quiet = Subagent { tool_pending: true, ..agent(None) };
+        let mut quiet = Subagent { tool_pending: true, pending_call_ms: Some(100), ..agent(None) };
         assert_eq!(shown(&quiet, None).state, State::Unknown);
-        assert_eq!(Status::of(&quiet, None, Parent::Running).state, State::Running);
+        assert_eq!(Status::of(&quiet, None, Parent::Running(90)).state, State::Running);
         quiet.tool_pending = false;
-        assert_eq!(Status::of(&quiet, None, Parent::Running).state, State::Unknown);
+        quiet.pending_call_ms = None;
+        assert_eq!(Status::of(&quiet, None, Parent::Running(90)).state, State::Unknown);
     }
 
     #[test]
@@ -193,7 +223,7 @@ mod tests {
         use crate::view::model::{Model, Source};
         let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
         let mut busy = Subagent { tool_pending: true, recently_written: true, ..agent(None) };
-        model.set_agent_parent(Parent::Running);
+        model.set_agent_parent(Parent::Running(90));
         model.set_listed([(busy.id.clone(), Listed::Running)].into());
         assert!(model.agent_status(&busy).running());
         let revision = model.revision;

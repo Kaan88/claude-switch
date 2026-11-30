@@ -6,6 +6,32 @@ fn id(offset: u64) -> ItemId {
     ItemId { offset, block: 0 }
 }
 
+#[test]
+fn review_newest_answer_keeps_its_footer_while_the_next_prompt_waits() {
+    let items = BTreeMap::from([
+        (id(1), item(ItemKind::Assistant { thought: false, markdown: "Done".into() })),
+        (id(2), item(ItemKind::Prompt { text: "Next?".into(), pictures: vec![], synthetic: false, queued: false })),
+    ]);
+    assert_eq!(answer_actions(&items).1, Some(id(1)));
+}
+
+#[test]
+fn review_many_short_turns_do_not_block_the_window_on_footer_layout() {
+    use std::time::{Duration, Instant};
+    let mut model = Model::new(crate::view::model::Source::File("fixture.jsonl".into()), ".".into(), || {});
+    for i in 0..6000 {
+        model.items.insert(
+            id(2 * i),
+            item(ItemKind::Prompt { text: "Go".into(), pictures: vec![], synthetic: false, queued: false }),
+        );
+        model.items.insert(id(2 * i + 1), item(ItemKind::Assistant { thought: false, markdown: "Done".into() }));
+    }
+    let start = Instant::now();
+    let actions = MessageActions::of(&model, true);
+    assert_eq!(actions.branch.len(), 11998);
+    assert!(start.elapsed() < Duration::from_secs(2), "footer projection took {:?}", start.elapsed());
+}
+
 fn item(kind: ItemKind) -> Item {
     Item { kind, timestamp: None }
 }

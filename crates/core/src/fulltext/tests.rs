@@ -6,6 +6,52 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
+fn review_highlight_includes_a_clipped_term_even_beside_a_short_hit() {
+    let long = "İ".repeat(320);
+    let line = format!("{} x {long}", "好".repeat(80));
+    let q = Query::new(&format!("{long} x")).unwrap();
+    let hit = q.excerpt(&line, &fold(&line));
+    assert!(hit.line.ends_with('…'));
+    let marked: Vec<_> = hit.matches.iter().map(|r| &hit.line[r.clone()]).collect();
+    assert_eq!(marked, ["x", hit.line.split("x ").nth(1).unwrap().trim_end_matches('…')]);
+}
+
+#[test]
+fn review_search_finds_human_queued_and_pasted_prompts_only() {
+    use serde_json::json;
+    let queued = |origin, prompt| {
+        json!({"type":"attachment","attachment":{"type":"queued_command",
+        "commandMode":"prompt","origin":{"kind":origin},"prompt":prompt}})
+    };
+    let body: String = [
+        queued("human", json!("needle one")),
+        queued("human", json!([{"type":"text","text":"needle two"},{"type":"image","source":{"data":"private"}}])),
+        queued("peer", json!("needle private")),
+        json!({"type":"user","message":{"content":"<pasted_content id=\"1\">\nneedle three\n</pasted_content id=\"1\">"}}),
+        json!({"type":"assistant","parentToolUseId":"nested","message":{"content":"needle private"}}),
+    ].iter().map(|r| format!("{r}\n")).collect();
+    let mut hits = Hits::default();
+    Query::new("needle").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    assert_eq!(
+        hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(),
+        ["needle one", "needle two", "needle three"]
+    );
+    assert_eq!(hits.more, 0);
+}
+
+#[test]
+fn review_list_indexes_the_last_human_queue_delivery_as_the_last_prompt() {
+    let folder = Folder::new();
+    let file = folder.0.join("session.jsonl");
+    fs::write(&file, concat!(
+        "{\"type\":\"user\",\"cwd\":\"C:/fixture\",\"message\":{\"content\":\"start\"}}\n",
+        "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"commandMode\":\"prompt\",\"origin\":{\"kind\":\"human\"},\"prompt\":\"add a regression\"}}\n",
+        "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"commandMode\":\"prompt\",\"origin\":{\"kind\":\"peer\"},\"prompt\":\"private\"}}\n"
+    )).unwrap();
+    assert_eq!(crate::sessions::read_transcript(&file).unwrap().last_prompt, "add a regression");
+}
+
+#[test]
 fn index_search_and_stats_agree_on_the_clean_main_prompt() {
     let folder = Folder::new();
     let file = folder.0.join("session.jsonl");
@@ -37,6 +83,19 @@ fn a_record_with_extreme_json_width_fails_instead_of_reporting_a_partial_scan() 
     let error = records(input.as_bytes(), || false, |_, _| panic!("oversized structure reached parser")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(bounded_structure(br#"{"message": "commas, braces { and escaped quote \" in a string"}"#, 2));
+}
+
+#[test]
+fn review_a_wide_tool_result_does_not_hide_later_replies() {
+    let padding = "0,".repeat(65_536);
+    let input = format!(
+        "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":[{padding}0]}}]}}}}\n\
+        {{\"type\":\"assistant\",\"message\":{{\"content\":\"needle\"}}}}\n"
+    );
+    let mut hits = Hits::default();
+    let result = Query::new("needle").unwrap().scan(input.as_bytes(), || false, |h| hits = h.clone());
+    assert!(result.is_err(), "still report the unreadable record");
+    assert_eq!(hits.shown.len(), 1);
 }
 
 pub(crate) struct Folder(pub PathBuf);

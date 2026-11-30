@@ -20,6 +20,12 @@ pub(crate) fn records(
     let mut reader = BufReader::with_capacity(CHUNK, input);
     let mut line = Vec::new();
     let mut over = false;
+    let mut unreadable = None;
+    let mut visit_line = |bytes: &[u8]| {
+        if let Err(err) = record(bytes, &mut visit) {
+            unreadable = Some(err);
+        }
+    };
     while !cancelled() {
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
@@ -34,10 +40,10 @@ pub(crate) fn records(
             if end.is_some() {
                 if !over {
                     if line.is_empty() {
-                        record(part, &mut visit)?;
+                        visit_line(part);
                     } else {
                         line.extend_from_slice(part);
-                        record(&line, &mut visit)?;
+                        visit_line(&line);
                     }
                 }
                 line.clear();
@@ -53,7 +59,7 @@ pub(crate) fn records(
         let len = chunk.len();
         reader.consume(len);
     }
-    Ok(())
+    unreadable.map_or(Ok(()), Err)
 }
 
 fn record(bytes: &[u8], visit: &mut impl FnMut(LineKind, &Value)) -> io::Result<()> {
@@ -64,7 +70,7 @@ fn record(bytes: &[u8], visit: &mut impl FnMut(LineKind, &Value)) -> io::Result<
             "Conversation record exceeds the JSON structure budget",
         ));
     }
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else { return Ok(()) };
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else { return Ok(()) };
     // A compaction of the main conversation is passed on as a `System` record: the boundary's
     // `compactMetadata`, or null for the summary.
     let compaction = value["type"] == "system" && value["subtype"] == "compact_boundary"
@@ -77,12 +83,22 @@ fn record(bytes: &[u8], visit: &mut impl FnMut(LineKind, &Value)) -> io::Result<
     if kind == LineKind::System {
         return Ok(());
     }
+    if kind == LineKind::Attachment {
+        if crate::prompt_clean::queued_human(&value).is_some() {
+            // Move the blocks rather than copying a possibly large picture.
+            let content = value["attachment"]["prompt"].take();
+            value["attachment"]["content"] = content;
+            visit(kind, &value["attachment"]);
+        }
+        return Ok(());
+    }
     let expected = if kind == LineKind::User { "user" } else { "assistant" };
     let message = &value["message"];
     if value["type"] == expected
         && (kind != LineKind::User || crate::prompt_clean::main_user(&value))
         && ["isMeta", "isSidechain", "isCompactSummary", "isApiErrorMessage"].into_iter().all(|k| value[k] != true)
         && value["parent_tool_use_id"].is_null()
+        && value["parentToolUseId"].is_null()
         && message.is_object()
     {
         visit(kind, message);
@@ -162,7 +178,7 @@ impl Query {
             if kind == LineKind::System {
                 return;
             }
-            let parts: Vec<_> = if kind == LineKind::User {
+            let parts: Vec<_> = if matches!(kind, LineKind::User | LineKind::Attachment) {
                 prompts(message).map(std::borrow::Cow::Owned).collect()
             } else {
                 text(message).map(std::borrow::Cow::Borrowed).collect()
@@ -191,7 +207,7 @@ impl Query {
 
     fn excerpt(&self, line: &str, folded: &str) -> Hit {
         let first = self.0.iter().filter_map(|word| folded.find(word)).min().unwrap_or_default();
-        let first = source_range(line, first..first + 1).start;
+        let (first, folded_start) = source_start(line, first);
         let from = line[..first].char_indices().rev().nth(31).map_or(0, |(i, _)| i);
         let tail = &line[from..];
         let to = from + tail.char_indices().nth(256).map_or(tail.len(), |(i, _)| i);
@@ -199,36 +215,44 @@ impl Query {
         if from > 0 {
             excerpt.push('…');
         }
-        let prefix = excerpt.len();
+        let shown = |c: char| if c.is_control() { ' ' } else { c };
+        excerpt.extend(line[from..first].chars().map(shown));
         // Keep character-to-byte mapping in the rendered excerpt, including tabs/control text.
         let mut offsets = Vec::with_capacity(257);
-        let mut folded_excerpt = String::new();
-        for c in line[from..to].chars() {
-            offsets.push((folded_excerpt.len(), excerpt.len()));
-            push_folded(&mut folded_excerpt, c);
-            excerpt.push(if c.is_control() { ' ' } else { c });
+        let mut pos = folded_start;
+        let mut after_i = false;
+        for c in line[first..to].chars() {
+            offsets.push((pos, excerpt.len()));
+            pos += folded_chars(c, &mut after_i).map(char::len_utf8).sum::<usize>();
+            excerpt.push(shown(c));
         }
-        offsets.push((folded_excerpt.len(), excerpt.len()));
+        offsets.push((pos, excerpt.len()));
         if to < line.len() {
             excerpt.push('…');
         }
         let mut ranges = Vec::new();
         for word in &self.0 {
-            for (start, part) in folded_excerpt.match_indices(word) {
+            // Include matches crossing the right edge, without searching the whole line again.
+            let end = folded.floor_char_boundary(pos.saturating_add(word.len() - 1).min(folded.len()));
+            let mut cursor = folded_start;
+            while let Some(i) = folded[cursor..end].find(word) {
+                let start = cursor + i;
+                if start >= pos {
+                    break;
+                }
                 let a = offsets.partition_point(|&(pos, _)| pos <= start) - 1;
-                let mut b = offsets.partition_point(|&(pos, _)| pos < start + part.len());
+                let mut b = offsets.partition_point(|&(p, _)| p < (start + word.len()).min(pos));
                 // A char that folded to nothing right after the match (the dot of a decomposed
                 // `I` + U+0307) belongs to it.
                 while b + 1 < offsets.len() && offsets[b + 1].0 == offsets[b].0 {
                     b += 1;
                 }
                 ranges.push(offsets[a].1..offsets[b].1);
+                if start + word.len() >= pos {
+                    break;
+                }
+                cursor = folded.ceil_char_boundary(start + 1);
             }
-        }
-        // A query term can itself exceed the excerpt: still emphasize its visible start.
-        if ranges.is_empty() {
-            let at = line[from..first].chars().count();
-            ranges.push(offsets[at].1.max(prefix)..offsets.last().map_or(prefix, |p| p.1));
         }
         ranges.sort_unstable_by_key(|r| r.start);
         let mut matches: Vec<Range<usize>> = Vec::new();
@@ -244,43 +268,46 @@ impl Query {
 }
 
 fn fold(text: &str) -> String {
-    if text.is_ascii() && !text.contains('\\') {
-        return text.to_ascii_lowercase();
+    if text.is_ascii() {
+        let low = text.to_ascii_lowercase();
+        return if low.contains('\\') { low.replace('\\', "/") } else { low };
     }
     let mut out = String::with_capacity(text.len());
-    text.chars().for_each(|c| push_folded(&mut out, c));
+    let mut after_i = false;
+    for c in text.chars() {
+        out.extend(folded_chars(c, &mut after_i));
+    }
     out
 }
 
-/// Appends `c` lowercased, treating both slashes as `/`. The dot that lowercasing `İ` leaves
+/// Fold `c`, treating both slashes as `/`. The dot that lowercasing `İ` leaves
 /// after its `i` (U+0307) is dropped, as in the Sessions search.
-fn push_folded(out: &mut String, c: char) {
+fn folded_chars(c: char, after_i: &mut bool) -> impl Iterator<Item = char> {
     let c = if c == '\\' { '/' } else { c };
-    for l in c.to_lowercase() {
-        if !(l == '\u{307}' && out.ends_with('i')) {
-            out.push(l);
+    c.to_lowercase().filter(move |&l| {
+        if l == '\u{307}' && *after_i {
+            return false;
         }
-    }
+        *after_i = l == 'i';
+        true
+    })
 }
 
-fn source_range(text: &str, range: Range<usize>) -> Range<usize> {
+/// Source and folded byte at the beginning of the character containing the first hit.
+fn source_start(text: &str, at: usize) -> (usize, usize) {
     if text.is_ascii() {
         // Lowercasing and slash folding both preserve ASCII byte offsets.
-        return range;
+        return (at, at);
     }
-    let mut folded = String::new();
-    let mut start = None;
+    let (mut pos, mut after_i) = (0, false);
     for (i, c) in text.char_indices() {
-        push_folded(&mut folded, c);
-        let offset = folded.len();
-        if offset > range.start {
-            start.get_or_insert(i);
+        let len = folded_chars(c, &mut after_i).map(char::len_utf8).sum::<usize>();
+        if pos + len > at {
+            return (i, pos);
         }
-        if offset >= range.end {
-            return start.unwrap_or(i)..i + c.len_utf8();
-        }
+        pos += len;
     }
-    text.len()..text.len()
+    (text.len(), pos)
 }
 
 #[cfg(test)]
