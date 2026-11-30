@@ -3,7 +3,7 @@
 //! A program can break a hard link by saving a new file under the old name. Existing copies
 //! and directories are never replaced, even when they appear identical.
 
-use crate::util::{io_refusal, publish_new, read_json};
+use crate::util::{io_refusal, publish_new};
 use crate::{Account, Refusal, Roots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -140,7 +140,7 @@ pub fn linked_memory_root(primary: &Path, cli_dir: &Path) -> Option<PathBuf> {
     // Claude Code adds `projects` to the folder it is given and compares paths as text, so the
     // real folder must be exactly that: no link on the way, nothing spelled another way.
     let root = std::fs::canonicalize(primary).ok()?;
-    if std::fs::canonicalize(&link).ok()? != root.join("projects") {
+    if !link.is_dir() || std::fs::canonicalize(&link).ok()? != root.join("projects") {
         return None;
     }
     plain_path(&root)
@@ -237,7 +237,6 @@ pub(crate) fn prepare_cli(roots: &Roots, account: &Account, session: Option<&cra
     if account.primary {
         return check_transcript(&projects, account, session);
     }
-    sync_mcp(roots, account)?;
     let primary = roots.primary_cli_dir().join("projects");
     std::fs::create_dir_all(&primary).map_err(|e| io_refusal("create projects", &primary, &e))?;
     let applied = apply(roots, account);
@@ -275,31 +274,15 @@ fn transcript_reachable(projects: &Path, file: &Path, id: &str) -> bool {
     matches!((std::fs::canonicalize(expected), std::fs::canonicalize(file)), (Ok(a), Ok(b)) if a == b && a.is_file())
 }
 
-/// Seeds `mcpServers` before the secondary profile has its own `.claude.json`. Never replaces
-/// an existing file: Claude might change it while we work and does not honor our locks.
-pub fn sync_mcp(roots: &Roots, account: &Account) -> Result<bool, Refusal> {
-    if account.primary {
-        return Ok(false);
-    }
-    let Some(servers) =
-        read_json(&roots.home.join(".claude.json")).and_then(|mut v| v.get_mut("mcpServers").map(Value::take))
-    else {
-        return Ok(false);
-    };
-    let path = crate::accounts::claude_json(roots, account);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => return Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_refusal("inspect", &path, &e)),
-    }
-    let text = format!("{}\n", serde_json::json!({"mcpServers": servers}));
-    publish_new(&path, text.as_bytes())?;
-    Ok(true)
+/// Publish only the elected user-scope servers. A racing Claude-created file wins.
+pub(crate) fn seed_mcp(path: &Path, servers: &Value) -> Result<(), Refusal> {
+    publish_new(path, &crate::util::json_bytes(path, &serde_json::json!({"mcpServers": servers}))?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::read_json;
     use crate::util::testing::{TempDir, further, put};
 
     fn states(rows: &[ShareState]) -> Vec<(&'static str, LinkState)> {
@@ -498,6 +481,27 @@ mod tests {
     }
 
     #[test]
+    fn a_projects_link_to_a_file_cannot_select_the_memory_root() {
+        let t = TempDir::new("memory-file");
+        let roots = t.roots();
+        let projects = roots.primary_cli_dir().join("projects");
+        put(&projects, "not a directory");
+        let work = further(&roots, "work", "Work");
+        std::fs::create_dir_all(&work.cli_dir).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_file(&projects, work.cli_dir.join("projects")) {
+            if error.raw_os_error() != Some(1314) {
+                panic!("{error}");
+            }
+            // Without symlink privilege we can still exercise a broken directory junction.
+            make_junction(&work.cli_dir.join("projects"), &projects).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&projects, work.cli_dir.join("projects")).unwrap();
+        assert_eq!(memory_root(&roots, &work), None);
+    }
+
+    #[test]
     fn a_plain_path_has_a_drive_letter_and_no_long_path_prefix() {
         assert_eq!(plain_path(Path::new("relative")), None);
         #[cfg(windows)]
@@ -511,35 +515,16 @@ mod tests {
     }
 
     #[test]
-    fn sync_mcp_changes_only_mcp_servers() {
+    fn seeding_publishes_only_the_elected_servers_and_never_replaces_an_existing_file() {
         let t = TempDir::new("sh-mcp");
-        let roots = t.roots();
-        let work = further(&roots, "work", "Work");
-        let main = crate::config::load(&roots).accounts.remove(0);
-        assert_eq!(sync_mcp(&roots, &work), Ok(false), "the first account has no file yet");
-        put(&roots.home.join(".claude.json"), r#"{"numStartups":3,"mcpServers":{"a":{"command":"run-a"}}}"#);
-        assert_eq!(sync_mcp(&roots, &main), Ok(false));
-        assert_eq!(sync_mcp(&roots, &work), Ok(true));
-        let v = read_json(&work.cli_dir.join(".claude.json")).unwrap();
-        assert_eq!(v, serde_json::json!({"mcpServers":{"a":{"command":"run-a"}}}));
-        put(
-            &work.cli_dir.join(".claude.json"),
-            r#"{"oauthAccount":{"accountUuid":"u"},"mcpServers":{"old":{}},"projects":{"C:/x":{"n":1}}}"#,
-        );
-        assert_eq!(sync_mcp(&roots, &work), Ok(false));
-        let v = read_json(&work.cli_dir.join(".claude.json")).unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({"oauthAccount":{"accountUuid":"u"},"mcpServers":{"old":{}},
-                               "projects":{"C:/x":{"n":1}}})
-        );
-        assert_eq!(sync_mcp(&roots, &work), Ok(false), "already the same");
-        put(&work.cli_dir.join(".claude.json"), "[]");
-        assert_eq!(sync_mcp(&roots, &work), Ok(false));
-        assert_eq!(std::fs::read_to_string(work.cli_dir.join(".claude.json")).unwrap(), "[]");
-        // A first account's file without the key changes nothing.
-        put(&roots.home.join(".claude.json"), r#"{"numStartups":3}"#);
-        put(&work.cli_dir.join(".claude.json"), r#"{"mcpServers":{"own":{}}}"#);
-        assert_eq!(sync_mcp(&roots, &work), Ok(false));
+        let path = t.0.join("cli/.claude.json");
+        let servers = serde_json::json!({"a":{"command":"run-a"}});
+        seed_mcp(&path, &servers).unwrap();
+        assert_eq!(read_json(&path).unwrap(), serde_json::json!({"mcpServers":servers}));
+        for own in [r#"{"oauthAccount":{},"projects":{}}"#, "[]", "{ broken"] {
+            put(&path, own);
+            assert!(seed_mcp(&path, &servers).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        }
     }
 }

@@ -418,23 +418,28 @@ pub fn get<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
 /// Sets or (with `None`) removes `key` in `root`, making the objects on its path. Everything else
 /// is kept as it is.
 pub fn put(root: &mut Value, key: &str, value: Option<Value>) {
-    let parts: Vec<&str> = key.split('.').collect();
-    let (last, parents) = parts.split_last().expect("a key");
+    let _ = edit(root, key, value);
+}
+
+pub(crate) fn edit(root: &mut Value, key: &str, value: Option<Value>) -> Result<(), Refusal> {
+    let invalid = || Refusal::Invalid("The setting's parent is not an object, so it was left unchanged.".into());
+    let mut parts = key.split('.').peekable();
     let mut node = root;
-    for part in parents {
-        if !node.get(*part).is_some_and(Value::is_object) {
-            if value.is_none() {
-                return;
+    while let Some(part) = parts.next() {
+        let map = node.as_object_mut().ok_or_else(invalid)?;
+        if parts.peek().is_none() {
+            match value {
+                Some(value) => _ = map.insert(part.into(), value),
+                None => _ = map.shift_remove(part),
             }
-            node[*part] = Value::Object(Map::new());
+            return Ok(());
         }
-        node = node.get_mut(*part).expect("just made");
+        if !map.contains_key(part) && value.is_none() {
+            return Ok(());
+        }
+        node = map.entry(part).or_insert_with(|| Value::Object(Map::new()));
     }
-    let Some(map) = node.as_object_mut() else { return };
-    match value {
-        Some(value) => _ = map.insert((*last).to_owned(), value),
-        None => _ = map.shift_remove(*last),
-    }
+    Ok(())
 }
 
 /// The account whose file holds `store`'s entries: the master for `settings.json`.
@@ -456,8 +461,8 @@ pub fn file(roots: &Roots, account: &Account, store: Store) -> PathBuf {
 /// A file as a JSON object: `Ok(None)` when it does not exist, an error when it is not an object.
 pub fn read(path: &Path) -> Result<Option<Value>, Refusal> {
     match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v @ Value::Object(_)) => Ok(Some(v)),
+        Ok(bytes) => match settings_sync::parse_object(&bytes) {
+            Some(v) => Ok(Some(v)),
             _ => Err(Refusal::Invalid(format!(
                 "{} is not valid JSON, so it was left as it is. Fix it or remove it first.",
                 path.display()
@@ -468,59 +473,12 @@ pub fn read(path: &Path) -> Result<Option<Value>, Refusal> {
     }
 }
 
-/// How old Claude Code's lock folder must be before it is taken as left behind. Claude Code's
-/// own `proper-lockfile` call passes no `stale`, so it takes over a lock after the library's 10 s
-/// (a live holder touches the folder every 5 s); this waits much longer.
-pub const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Claude Code's lock for its config file (a folder beside it, as `proper-lockfile` makes it),
-/// held while the file is replaced, and removed when dropped.
-struct ConfigLock(PathBuf);
-
-impl ConfigLock {
-    /// The lock, and whether a lock left behind (older than [`STALE_LOCK`]) was taken over.
-    fn take(path: &Path) -> Result<(ConfigLock, bool), Refusal> {
-        Self::take_after(path, STALE_LOCK)
-    }
-
-    fn take_after(path: &Path, stale: std::time::Duration) -> Result<(ConfigLock, bool), Refusal> {
-        let mut lock = path.as_os_str().to_owned();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
-        let busy =
-            || Refusal::Invalid(format!("Claude Code is saving {} right now; try again in a moment.", path.display()));
-        match std::fs::create_dir(&lock) {
-            Ok(()) => return Ok((ConfigLock(lock), false)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io_refusal("lock", path, &e)),
-        }
-        let age = std::fs::symlink_metadata(&lock)
-            .ok()
-            .filter(|m| m.is_dir())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok());
-        if !age.is_some_and(|age| age > stale) {
-            return Err(busy());
-        }
-        // Left behind: take it over as Claude Code would. Only an empty folder is removed, and
-        // another taker in between makes the create fail.
-        std::fs::remove_dir(&lock).map_err(|_| busy())?;
-        std::fs::create_dir(&lock).map_err(|_| busy())?;
-        Ok((ConfigLock(lock), true))
-    }
-}
-
-impl Drop for ConfigLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
-    }
-}
+mod lock;
+pub(crate) use lock::ConfigLock;
 
 /// What a save did besides saving.
 #[derive(Debug, Default)]
 pub struct Saved {
-    /// A `.claude.json.lock` older than [`STALE_LOCK`] was taken over.
-    pub stale_lock: bool,
     /// `settings.json` was saved in the master account, but bringing the sharing accounts in line
     /// failed (they get it at the next sync).
     pub sync_error: Option<Refusal>,
@@ -562,7 +520,7 @@ pub fn refuse_if_running(
 }
 
 /// Claude Code makes `.claude.json` on its first run, and the sharing seeds a further account's
-/// (`share::sync_mcp`) only while there is none: never made here.
+/// (`share::seed_mcp`) only while there is none: never made here.
 fn no_claude_json(account: &Account) -> Refusal {
     Refusal::Invalid(format!(
         "{} has no .claude.json yet. Start Claude Code with this account once, then change this.",
@@ -597,15 +555,15 @@ pub fn save(
             if !path.exists() {
                 return Err(no_claude_json(account));
             }
-            let (lock, stale) = ConfigLock::take(&path)?;
-            saved.stale_lock = stale;
-            Some(lock)
+            Some(ConfigLock::take(&path)?)
         }
         Store::Settings => None,
     };
     // settings.json is the master's: the accounts are brought in line first, in this process's
     // sync turn until the sync after the save (`settings_sync::around_master`).
     let turn = (entry.store == Store::Settings).then(settings_sync::turn);
+    let _sync_lock =
+        turn.as_ref().map(|_| settings_sync::sync_lock(roots, config, &config.settings_share)).transpose()?;
     let first = match turn {
         Some(_) => {
             let first = settings_sync::sync_in_turn(roots, config, &config.settings_share);
@@ -621,9 +579,12 @@ pub fn save(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_refusal("read", &path, &e)),
     };
+    if entry.store == Store::Settings {
+        settings_sync::check_master(roots, config, before.as_deref())?;
+    }
     let mut root = match &before {
-        Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
-            Ok(v @ Value::Object(_)) => v,
+        Some(bytes) => match settings_sync::parse_object(bytes) {
+            Some(v) => v,
             _ => {
                 return Err(Refusal::Invalid(format!(
                     "{} is not valid JSON, so it was left as it is. Fix it or remove it first.",
@@ -644,11 +605,14 @@ pub fn save(
     if get(&root, entry.key) != expected.filter(|v| !v.is_null()) {
         return Err(changed());
     }
-    put(&mut root, entry.key, value);
+    edit(&mut root, entry.key, value)?;
     for key in entry.also_remove {
-        put(&mut root, key, None);
+        edit(&mut root, key, None)?;
     }
-    let bytes = json_bytes(&path, &root)?;
+    let mut bytes = json_bytes(&path, &root)?;
+    if before.as_deref().is_some_and(|b| b.starts_with(settings_sync::BOM)) {
+        bytes.splice(0..0, settings_sync::BOM.iter().copied());
+    }
     if let Some(before) = &before {
         let name = match entry.store {
             Store::Settings => "settings.json",
@@ -658,7 +622,12 @@ pub fn save(
     }
     replace_if_same(&path, before.as_deref(), &bytes).map_err(|e| e.unwrap_or_else(changed))?;
     if let Some(first) = first {
-        let then = settings_sync::sync_in_turn(roots, config, &config.settings_share);
+        let intent = if root.as_object().is_some_and(Map::is_empty) {
+            settings_sync::Intent::ResetSettings
+        } else {
+            settings_sync::Intent::Sync
+        };
+        let then = settings_sync::sync_after(roots, config, &config.settings_share, intent);
         saved.sync_error = then.failed.first().map(|f| Refusal::Io(f.why.clone()));
         saved.brought_in = first.spread();
     }
@@ -668,18 +637,21 @@ pub fn save(
 
 /// Writes `bytes` beside `path`, then replaces `path` only if it still holds `before` (absent for
 /// `None`): the compare is the last thing before the rename. `Err(None)` when it changed.
-fn replace_if_same(path: &Path, before: Option<&[u8]>, bytes: &[u8]) -> Result<(), Option<Refusal>> {
+pub(crate) fn replace_if_same(path: &Path, before: Option<&[u8]>, bytes: &[u8]) -> Result<(), Option<Refusal>> {
     use std::io::Write as _;
+    if before.is_none() {
+        return crate::util::publish_new(path, bytes).map_err(Some);
+    }
+    crate::util::ensure_parent(path).map_err(Some)?;
     regular_target(path).map_err(Some)?;
     let tmp = temp_beside(path);
-    let written = std::fs::File::create_new(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()));
+    let mut file = std::fs::File::create_new(&tmp).map_err(|e| Some(io_refusal("create", &tmp, &e)))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
     let result = match written {
         Err(e) => Err(Some(io_refusal("write", &tmp, &e))),
         Ok(()) => match std::fs::read(path) {
             Ok(now) if Some(now.as_slice()) == before => {
-                std::fs::rename(&tmp, path).map_err(|e| Some(io_refusal("replace", path, &e)))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && before.is_none() => {
                 std::fs::rename(&tmp, path).map_err(|e| Some(io_refusal("replace", path, &e)))
             }
             Ok(_) => Err(None),
@@ -910,18 +882,17 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_left_behind_is_taken_over_and_a_fresh_one_is_not() {
+    fn age_is_not_proof_a_lock_is_abandoned() {
         let t = TempDir::new("ccc-lock");
         let path = t.0.join(".claude.json");
         put_file(&path, "{}");
         let lock = t.0.join(".claude.json.lock");
-        std::fs::create_dir(&lock).unwrap();
+        let owner = ConfigLock::take(&path).unwrap();
         assert!(ConfigLock::take(&path).is_err(), "fresh: someone holds it");
         assert!(lock.is_dir(), "and it is not removed");
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let (held, stale) = ConfigLock::take_after(&path, std::time::Duration::from_millis(10)).unwrap();
-        assert!(stale && lock.is_dir());
-        drop(held);
+        #[cfg(windows)]
+        assert!(std::fs::remove_dir(&lock).is_err(), "even a taker that thinks it stale cannot unlink it");
+        drop(owner);
         assert!(!lock.exists());
     }
 }

@@ -1,6 +1,6 @@
 //! The accounts: what the files say about each login, and adding, renaming and removing one.
 
-use crate::util::{io_refusal, read_json, str_field};
+use crate::util::{io_refusal, str_field};
 use crate::{Account, AccountStatus, Config, Refusal, Roots, WorkersUse};
 use std::path::PathBuf;
 
@@ -31,7 +31,7 @@ pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
     if !account.cli_dir.join(".credentials.json").exists() {
         return status;
     }
-    let Some(json) = read_json(&claude_json(roots, account)) else { return status };
+    let Ok(Some(json)) = crate::cc_config::read(&claude_json(roots, account)) else { return status };
     let Some(oauth) = json.get("oauthAccount").filter(|v| v.is_object()) else { return status };
     let field = |k: &str| str_field(oauth, k).map(str::to_string);
     status.cli_logged_in = true;

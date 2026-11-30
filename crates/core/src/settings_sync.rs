@@ -17,8 +17,15 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
-use crate::util::{io_refusal, read_json, write_atomic, write_json};
+#[cfg(test)]
+use crate::util::read_json;
+use crate::util::{io_refusal, write_atomic};
+mod plan;
 use crate::{Account, Config, Refusal, Roots};
+pub(crate) use plan::check_master;
+
+#[cfg(test)]
+mod review_tests;
 
 /// The choices `/config` keeps in `.claude.json` rather than `settings.json`, which every sharing
 /// account gets too. Account details, counters and per-project state are never among them.
@@ -39,9 +46,8 @@ pub const PREFS: [&str; 14] = [
     "verbose",
 ];
 
-/// The user-scope MCP servers in `.claude.json`, kept the same like a preference, as one value (the
-/// master's entries win as a whole). Project-scope servers (under `projects`) are never touched.
-/// An empty list, or anything but an object, is no copy: it never spreads, it is filled in.
+/// User-scope MCP servers in `.claude.json`, merged by name. Project-scope servers
+/// (under `projects`) are never touched. An empty list cannot vote to delete other copies.
 pub const MCP: &str = "mcpServers";
 
 /// How many backups of replaced `settings.json` files are kept.
@@ -133,18 +139,6 @@ impl Report {
     }
 }
 
-/// One account's copy of a value, with when its file was last written.
-#[derive(Clone)]
-struct Copy<'a> {
-    account: &'a Account,
-    value: Option<Value>,
-    written: SystemTime,
-    /// The file exists (backed up before it is replaced).
-    exists: bool,
-    /// The file starts with a UTF-8 byte-order mark, kept when it is written.
-    bom: bool,
-}
-
 fn state_file(roots: &Roots) -> PathBuf {
     roots.config_file().with_file_name("settings-sync.json")
 }
@@ -157,80 +151,22 @@ fn written(path: &Path) -> SystemTime {
     std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// The copy that goes to the others, if any: see the module's rules.
-fn winner<'a>(copies: &'a [Copy<'a>], last: Option<&Value>, master: &str) -> Option<&'a Copy<'a>> {
-    // A missing file or key is no change to spread: it takes the value the others have.
-    let changed: Vec<&Copy> =
-        copies.iter().filter(|c| c.value.is_some() && (last.is_none() || c.value.as_ref() != last)).collect();
-    let master_copy = copies.iter().find(|c| c.account.slug == master);
-    match (last, changed.as_slice()) {
-        (_, []) => None,
-        (None, _) => {
-            master_copy.filter(|c| c.value.is_some()).or_else(|| changed.iter().copied().find(|c| c.value.is_some()))
-        }
-        (Some(_), [one]) => Some(*one),
-        (Some(_), several) => several
-            .iter()
-            .copied()
-            .find(|c| c.account.slug == master)
-            .or_else(|| several.iter().copied().max_by_key(|c| c.written)),
-    }
-    .filter(|c| c.value.is_some())
-}
-
 pub(crate) const BOM: &[u8] = b"\xEF\xBB\xBF";
 
-/// An account's `settings.json` as the sync reads it.
-enum Read {
-    /// Missing, empty or white space only: no settings of its own, filled with the shared ones.
-    Blank {
-        exists: bool,
-        bom: bool,
-    },
-    Object {
-        value: Value,
-        bom: bool,
-    },
-    /// Not a JSON object, or not readable: left alone.
-    Unreadable,
+fn changed() -> Refusal {
+    Refusal::Invalid("The settings file changed while Switch was saving it; try again.".into())
 }
 
-/// Reads `settings.json`, past a byte-order mark. A file that is not JSON is read once more a
-/// moment later, as Claude Code may have been saving it.
-fn read_settings(path: &Path) -> Read {
-    for attempt in 0..2 {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Blank { exists: false, bom: false },
-            Err(_) => return Read::Unreadable,
-        };
-        let bom = bytes.starts_with(BOM);
-        let body = bytes.strip_prefix(BOM).unwrap_or(&bytes);
-        if body.trim_ascii().is_empty() {
-            return Read::Blank { exists: true, bom };
-        }
-        match serde_json::from_slice::<Value>(body) {
-            Ok(value @ Value::Object(_)) => return Read::Object { value, bom },
-            Ok(_) => return Read::Unreadable,
-            Err(_) if attempt == 0 => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(_) => {}
-        }
-    }
-    Read::Unreadable
+pub(crate) fn parse_object(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<Value>(bytes.strip_prefix(BOM).unwrap_or(bytes)).ok().filter(Value::is_object)
 }
 
-/// The file is missing, empty or white space only (past a byte-order mark).
-pub(crate) fn blank(path: &Path) -> bool {
-    matches!(read_settings(path), Read::Blank { .. })
-}
-
-/// Writes `value` as JSON, after a byte-order mark when `bom`.
-pub(crate) fn write_json_bom(path: &Path, value: &Value, bom: bool) -> Result<(), Refusal> {
+fn replace_json(path: &Path, before: Option<&[u8]>, value: &Value) -> Result<(), Refusal> {
     let mut bytes = crate::util::json_bytes(path, value)?;
-    if bom {
+    if before.is_some_and(|b| b.starts_with(BOM)) {
         bytes.splice(0..0, BOM.iter().copied());
     }
-    write_atomic(path, &bytes)
+    crate::cc_config::replace_if_same(path, before, &bytes).map_err(|e| e.unwrap_or_else(changed))
 }
 
 /// Reads a JSON file past a byte-order mark, and says whether it has one.
@@ -250,27 +186,39 @@ const JOIN_DEPTH: usize = 2;
 /// changes are kept; where both changed the same setting, the account's value, the newer edit,
 /// stays, and the setting is named.
 fn join_behind(held: &Value, now: &Value, synced: &Value) -> (Value, Vec<String>) {
-    let merged = crate::merge::three_way(Some(held), Some(now), Some(synced), JOIN_DEPTH);
-    let mut value = merged.value.unwrap_or_else(|| Value::Object(Map::new()));
-    let mut kept = Vec::new();
-    for path in merged.conflicts {
-        let Some((last, parents)) = path.split_last() else { return (now.clone(), vec![String::new()]) };
-        let ours = path.iter().try_fold(now, |node, key| node.get(key)).cloned();
-        let mut node = &mut value;
-        for key in parents {
-            if !node.get(key).is_some_and(Value::is_object) {
-                node[key.as_str()] = Value::Object(Map::new());
+    // three_way keeps its last argument on a conflict. Let it keep the account's newer edit.
+    let merged = crate::merge::three_way(Some(held), Some(synced), Some(now), JOIN_DEPTH);
+    // Object keys are user data too (an environment key or plugin name, for example).
+    // Reports can be displayed or logged. Only name known settings, never arbitrary paths.
+    let kept = merged
+        .conflicts
+        .iter()
+        .map(|p| match p.as_slice() {
+            [parent, child]
+                if parent == "permissions"
+                    && matches!(child.as_str(), "allow" | "deny" | "ask" | "defaultMode" | "additionalDirectories") =>
+            {
+                p.join(".")
             }
-            node = node.get_mut(key).expect("just made");
-        }
-        let map = node.as_object_mut().expect("an object");
-        match ours {
-            Some(ours) => _ = map.insert(last.clone(), ours),
-            None => _ = map.shift_remove(last),
-        }
-        kept.push(path.join("."));
-    }
-    (value, kept)
+            [key, ..]
+                if matches!(
+                    key.as_str(),
+                    "theme"
+                        | "model"
+                        | "effortLevel"
+                        | "permissions"
+                        | "env"
+                        | "hooks"
+                        | "enabledPlugins"
+                        | "statusLine"
+                ) =>
+            {
+                key.clone()
+            }
+            _ => "other setting".into(),
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    (merged.value.unwrap_or_else(|| now.clone()), kept.into_iter().collect())
 }
 
 /// Syncs in this process take turns, and a caller that changes the master's file holds it from
@@ -291,8 +239,22 @@ fn members<'a>(config: &'a Config, share: &Share) -> (&'a str, Vec<&'a Account>)
 /// Brings every sharing account's settings to the same state (module docs). Errors writing one
 /// account do not stop the others; the first is returned after all were tried.
 pub fn sync(roots: &Roots, config: &Config, share: &Share) -> Result<Report, Refusal> {
+    sync_for(roots, config, share, None)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Intent<'a> {
+    Sync,
+    Seed(&'a str),
+    ResetSettings,
+    ResetPref(&'a str),
+}
+
+pub(crate) fn sync_for(roots: &Roots, config: &Config, share: &Share, seed: Option<&str>) -> Result<Report, Refusal> {
     let _turn = turn();
-    let report = sync_in_turn(roots, config, share);
+    let _lock = sync_lock(roots, config, share)?;
+    let mut report = Report::default();
+    plan::run(roots, config, share, seed.map_or(Intent::Sync, Intent::Seed), &mut report)?;
     match report.failed.first() {
         Some(failed) => Err(Refusal::Io(failed.why.clone())),
         None => Ok(report),
@@ -301,251 +263,43 @@ pub fn sync(roots: &Roots, config: &Config, share: &Share) -> Result<Report, Ref
 
 /// [`sync`], for a caller holding [`turn`]. Every failed write is in the report.
 pub(crate) fn sync_in_turn(roots: &Roots, config: &Config, share: &Share) -> Report {
-    let (master, members) = members(config, share);
+    sync_after(roots, config, share, Intent::Sync)
+}
+
+pub(crate) fn sync_after(roots: &Roots, config: &Config, share: &Share, intent: Intent<'_>) -> Report {
     let mut report = Report::default();
-    if members.len() < 2 {
-        return report;
-    }
-    let state = read_json(&state_file(roots)).unwrap_or(Value::Null);
-
-    // settings.json
-    let mut copies = Vec::new();
-    for account in &members {
-        let path = account.cli_dir.join("settings.json");
-        match read_settings(&path) {
-            Read::Object { value, bom } => {
-                copies.push(Copy { account, value: Some(value), written: written(&path), exists: true, bom })
-            }
-            Read::Blank { exists, bom } => {
-                copies.push(Copy { account, value: None, written: SystemTime::UNIX_EPOCH, exists, bom })
-            }
-            Read::Unreadable => report.unreadable.push(account.slug.clone()),
-        }
-    }
-    let last_settings = state.get("settings").filter(|v| v.is_object());
-    // The accounts that had settings at the last sync. A copy from any other (an account that
-    // had none, or just joined) is not a change of the shared settings: a file Claude Code makes
-    // from nothing holds a key or two, and must never replace everyone's settings.
-    let had: Option<Vec<&str>> =
-        state.get("present").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect());
-    // An account whose file could not be written at an earlier sync, with what it held then.
-    // While it still holds that it is behind, not changed: its copy must not win as the one
-    // change since the last sync and undo what the others got. It is written again instead.
-    // Once it holds something else, that is a change made on top of the old settings: it is joined
-    // with the change the account missed, so neither undoes the other.
-    let behind = state.get("behind").and_then(Value::as_object);
-    let mut joined: Vec<(&str, Vec<String>)> = Vec::new();
-    let eligible: Vec<Copy> = copies
-        .iter()
-        .map(|c| {
-            let slug = c.account.slug.as_str();
-            let known = last_settings.is_none() || had.as_ref().is_none_or(|h| h.contains(&slug));
-            let value = match (&c.value, behind.and_then(|b| b.get(slug)), last_settings) {
-                (Some(now), Some(held), _) if now == held => None,
-                (Some(now), Some(held), Some(last)) if known => {
-                    let (value, kept) = join_behind(held, now, last);
-                    joined.push((slug, kept));
-                    Some(value)
-                }
-                (value, ..) => value.clone().filter(|_| known),
-            };
-            Copy { value, ..c.clone() }
-        })
-        .collect();
-    let win = winner(&eligible, last_settings, master);
-    if let Some(win) = win
-        && let Some((slug, kept)) = joined.into_iter().find(|(slug, _)| *slug == win.account.slug)
-        && !kept.is_empty()
-    {
-        report.kept = Some((slug.to_owned(), kept));
-    }
-    // What every account should hold: the winner's, or else the settings as last synced (to fill
-    // an account whose file went missing or empty).
-    let value = win.and_then(|w| w.value.clone()).or_else(|| last_settings.cloned());
-    let mut present: Vec<String> = Vec::new();
-    let mut now_behind = Map::new();
-    // The accounts whose file holds the shared settings after this sync.
-    let mut in_line: Vec<&str> = Vec::new();
-    if let Some(value) = &value {
-        let mut to = Vec::new();
-        for copy in &copies {
-            if copy.value.as_ref() == Some(value) {
-                present.push(copy.account.slug.clone());
-                in_line.push(&copy.account.slug);
-                continue;
-            }
-            let path = copy.account.cli_dir.join("settings.json");
-            let result = if copy.exists { backup(roots, copy.account, &path) } else { Ok(()) }
-                .and_then(|()| write_json_bom(&path, value, copy.bom));
-            match result {
-                Ok(()) => {
-                    present.push(copy.account.slug.clone());
-                    in_line.push(&copy.account.slug);
-                    if copy.value.is_some() { &mut to } else { &mut report.filled }.push(copy.account.slug.clone());
-                }
-                Err(e) => {
-                    if let Some(held) = &copy.value {
-                        present.push(copy.account.slug.clone());
-                        now_behind.insert(copy.account.slug.clone(), held.clone());
-                    }
-                    report.failed.push(Failed {
-                        slug: copy.account.slug.clone(),
-                        part: Part::Settings,
-                        why: e.to_string(),
-                    })
-                }
-            }
-        }
-        if !to.is_empty() {
-            report.settings = Some((win.map_or(master, |w| w.account.slug.as_str()).to_owned(), to));
-        }
-    } else {
-        present.extend(copies.iter().filter(|c| c.value.is_some()).map(|c| c.account.slug.clone()));
-    }
-    // An account not read just now keeps its place: its next copy is still a change.
-    for slug in &report.unreadable {
-        if had.as_ref().is_none_or(|h| h.contains(&slug.as_str())) {
-            present.push(slug.clone());
-        }
-    }
-    // An account that was behind and was not brought in line now (not read, or not written)
-    // is still behind: without its record its old copy would be the one change at the next sync.
-    for (slug, held) in behind.into_iter().flatten() {
-        let member = members.iter().any(|m| &m.slug == slug);
-        if member && !in_line.contains(&slug.as_str()) && !now_behind.contains_key(slug) {
-            now_behind.insert(slug.clone(), held.clone());
-        }
-    }
-    let synced_settings = value;
-
-    // The preferences in .claude.json.
-    let mut files: Vec<(&Account, PathBuf, Map<String, Value>)> = Vec::new();
-    for account in &members {
-        let path = crate::accounts::claude_json(roots, account);
-        // No .claude.json yet: Claude Code makes it on first use; nothing to bring in line.
-        if path.exists() {
-            match read_json_bom(&path) {
-                Some((Value::Object(map), _)) => files.push((account, path, map)),
-                _ => report.unreadable_prefs.push(account.slug.clone()),
-            }
-        }
-    }
-    let last_prefs = state.get("prefs").and_then(Value::as_object).cloned().unwrap_or_default();
-    let mut synced_prefs = last_prefs.clone();
-    // As `behind`, for a `.claude.json` that could not be written: each preference with the value
-    // the file held then.
-    let behind_prefs = state.get("behindPrefs").and_then(Value::as_object);
-    // The preferences this sync sets in each file, and the values it replaces there.
-    let mut set: Vec<Vec<&str>> = vec![Vec::new(); files.len()];
-    let mut replaced: Vec<Map<String, Value>> = vec![Map::new(); files.len()];
-    for key in PREFS.iter().copied().chain([MCP]) {
-        let stale: Vec<bool> = files
-            .iter()
-            .map(|(account, _, map)| {
-                let held = behind_prefs.and_then(|b| b.get(&account.slug)).and_then(|keys| keys.get(key));
-                held.is_some() && held == map.get(key)
-            })
-            .collect();
-        let copies: Vec<Copy> = files
-            .iter()
-            .zip(&stale)
-            .map(|((account, path, map), stale)| Copy {
-                account,
-                value: map
-                    .get(key)
-                    .cloned()
-                    .filter(|v| key != MCP || v.as_object().is_some_and(|o| !o.is_empty()))
-                    .filter(|_| !stale),
-                written: written(path),
-                exists: true,
-                bom: false,
-            })
-            .collect();
-        let last = last_prefs.get(key);
-        let win = winner(&copies, last, master).and_then(|win| win.value.clone());
-        // Without a change, an account that is behind still gets the value as last synced.
-        let (value, won) = match (win, last) {
-            (Some(value), _) => (value, true),
-            (None, Some(last)) if stale.contains(&true) => (last.clone(), false),
-            _ => continue,
-        };
-        for (i, (_, _, map)) in files.iter_mut().enumerate() {
-            if map.get(key) != Some(&value) && (won || stale[i]) {
-                if let Some(held) = map.insert(key.to_owned(), value.clone()) {
-                    replaced[i].insert(key.to_owned(), held);
-                }
-                set[i].push(key);
-            }
-        }
-        synced_prefs.insert(key.to_owned(), value);
-    }
-    let mut now_behind_prefs = Map::new();
-    // Each file's preferences that were written, to say only those.
-    let mut wrote: Vec<(&str, Vec<&str>)> = Vec::new();
-    let read: Vec<&str> = files.iter().map(|(account, ..)| account.slug.as_str()).collect();
-    for (((account, path, map), set), replaced) in files.into_iter().zip(set).zip(replaced) {
-        if set.is_empty() {
-            continue;
-        }
-        // Read again just before the write: Claude Code may have saved meanwhile. Only the
-        // preferences this sync sets change; everything else is taken from the file as it is now,
-        // its byte-order mark too.
-        let result = match read_json_bom(&path) {
-            Some((Value::Object(mut now), bom)) => {
-                for key in &set {
-                    if let Some(value) = map.get(*key) {
-                        now.insert((*key).to_owned(), value.clone());
-                    }
-                }
-                write_json_bom(&path, &Value::Object(now), bom)
-            }
-            _ => Err(Refusal::Invalid(format!("{}'s .claude.json could not be read again.", account.name))),
-        };
-        match result {
-            Ok(()) => wrote.push((&account.slug, set)),
-            Err(e) => {
-                report.failed.push(Failed { slug: account.slug.clone(), part: Part::Prefs, why: e.to_string() });
-                if !replaced.is_empty() {
-                    now_behind_prefs.insert(account.slug.clone(), Value::Object(replaced));
-                }
-            }
-        }
-    }
-    for key in PREFS.iter().copied().chain([MCP]) {
-        let to: Vec<String> =
-            wrote.iter().filter(|(_, set)| set.contains(&key)).map(|(slug, _)| (*slug).to_owned()).collect();
-        if !to.is_empty() {
-            report.prefs.push((key.to_owned(), to));
-        }
-    }
-    // As for `settings.json`: an account whose file was not read this time is still behind.
-    for (slug, held) in behind_prefs.into_iter().flatten() {
-        if members.iter().any(|m| &m.slug == slug) && !read.contains(&slug.as_str()) {
-            now_behind_prefs.insert(slug.clone(), held.clone());
-        }
-    }
-
-    let state = serde_json::json!({
-        "settings": synced_settings,
-        "prefs": synced_prefs,
-        "present": present,
-        "behind": now_behind,
-        "behindPrefs": now_behind_prefs,
-    });
-    if let Err(e) = write_json(&state_file(roots), &state) {
+    if let Err(e) = plan::run(roots, config, share, intent, &mut report) {
         report.failed.push(Failed { slug: String::new(), part: Part::State, why: e.to_string() });
     }
     report
 }
 
-/// Why writing the master's `part` now could lose another account's change, if it could: an
-/// account whose file could not be read just now (its change would lose to the master's at the
-/// next sync), a master the first sync could not bring in line, or a master `settings.json` that
-/// is still missing or empty while another account has settings (a file made from nothing would
-/// replace them).
+pub(crate) fn sync_lock(
+    roots: &Roots,
+    config: &Config,
+    share: &Share,
+) -> Result<(std::fs::File, std::fs::File), Refusal> {
+    let lock = crate::util::lock_beside(&state_file(roots))?;
+    let membership = crate::util::lock_beside(&roots.config_file())?;
+    if let Some(saved) = crate::config::saved_config(roots)? {
+        let slugs = |cfg: &Config| cfg.accounts.iter().map(|a| a.slug.as_str().to_owned()).collect::<Vec<_>>();
+        if saved.settings_share != *share || slugs(&saved) != slugs(config) {
+            return Err(Refusal::Invalid(
+                "The sharing accounts changed in another window. Refresh before syncing.".into(),
+            ));
+        }
+    }
+    Ok((lock, membership))
+}
+
+/// Refuse an edit if the sync record could not be saved, a member was unreadable,
+/// or the master's own copy did not catch up.
 pub(crate) fn unsafe_to_write(config: &Config, first: &Report, master: &Account, part: Part) -> Option<String> {
+    if let Some(failure) = first.failed.iter().find(|f| f.part == Part::State) {
+        return Some(failure.why.clone());
+    }
     let (_, members) = members(config, &config.settings_share);
-    if members.len() < 2 || !members.iter().any(|m| m.slug == master.slug) {
+    if !members.iter().any(|m| m.slug == master.slug) {
         return None;
     }
     let names = |slugs: &[String]| {
@@ -574,22 +328,7 @@ pub(crate) fn unsafe_to_write(config: &Config, first: &Report, master: &Account,
             failed.why.trim_end_matches('.')
         ));
     }
-    if part == Part::Settings
-        && blank(&master.cli_dir.join("settings.json"))
-        && members.iter().any(|m| m.slug != master.slug && !blank(&m.cli_dir.join("settings.json")))
-    {
-        return Some(format!(
-            "{}'s settings.json is missing or empty and could not be filled with the shared settings",
-            master.name
-        ));
-    }
     None
-}
-
-/// Keeps a copy of `path` before it is replaced; the newest [`BACKUPS`] are kept.
-pub(crate) fn backup(roots: &Roots, account: &Account, path: &Path) -> Result<(), Refusal> {
-    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
-    backup_bytes(roots, account, "settings.json", &bytes)
 }
 
 /// Keeps `bytes` as a backup named after `name` (`settings.json`, `claude.json`); the newest
@@ -598,12 +337,24 @@ pub(crate) fn backup_bytes(roots: &Roots, account: &Account, name: &str, bytes: 
     let dir = backup_dir(roots);
     std::fs::create_dir_all(&dir).map_err(|e| io_refusal("create the folder", &dir, &e))?;
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    write_atomic(&dir.join(format!("{stamp}-{}-{name}", account.slug)), bytes)?;
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
+    backup_at(&dir, account, name, bytes, stamp)
+}
+
+fn backup_at(dir: &Path, account: &Account, name: &str, bytes: &[u8], stamp: u128) -> Result<(), Refusal> {
+    // A second write in the same clock tick must not overwrite the only copy of the first.
+    let mut dest = dir.join(format!("{stamp}-{}-{name}", account.slug));
+    for n in 1..=BACKUPS {
+        if !dest.try_exists().map_err(|e| io_refusal("inspect", &dest, &e))? {
+            break;
+        }
+        dest = dir.join(format!("{stamp}-{n}-{}-{name}", account.slug));
+    }
+    crate::util::publish_new(&dest, bytes)?;
+    let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
     let suffix = format!("-{name}");
-    names.retain(|n| n.ends_with(&suffix));
+    names.retain(|n| n.ends_with(&suffix) && n.split_once('-').is_some_and(|(t, _)| t.parse::<u128>().is_ok()));
     names.sort_by_key(|n| n.split('-').next().and_then(|s| s.parse::<u128>().ok()).unwrap_or(0));
     for old in &names[..names.len().saturating_sub(BACKUPS)] {
         let _ = std::fs::remove_file(dir.join(old));
@@ -652,8 +403,8 @@ mod tests {
         assert_eq!(sync(&roots, &config, &share).unwrap(), Report::default());
 
         // Two changed at once: the master's wins.
-        write(home, json!({"model": "haiku"}));
         write(main, json!({"model": "fable"}));
+        write(home, json!({"model": "haiku"}));
         sync(&roots, &config, &share).unwrap();
         assert!([work, home].iter().all(|a| settings(a)["model"] == "fable"));
     }
@@ -777,22 +528,23 @@ pub struct Saved {
 /// master's changed file would otherwise win over and lose; the second shares the change. Refused,
 /// with nothing written, when writing now could still lose a change ([`unsafe_to_write`]); any
 /// other failure of the syncs is reported, and does not stop the change.
-pub(crate) fn around_master<T>(
+fn around_master(
     roots: &Roots,
     config: &Config,
     master: &Account,
     part: Part,
-    write: impl FnOnce() -> Result<T, Refusal>,
-) -> Result<(T, Saved), Refusal> {
+    write: impl FnOnce() -> Result<Intent<'static>, Refusal>,
+) -> Result<Saved, Refusal> {
     let _turn = turn();
     let share = &config.settings_share;
+    let _lock = sync_lock(roots, config, share)?;
     let first = sync_in_turn(roots, config, share);
     if let Some(why) = unsafe_to_write(config, &first, master, part) {
         return Err(Refusal::Invalid(format!("Nothing was changed, because {why}. Try again in a moment.")));
     }
-    let out = write()?;
-    let then = sync_in_turn(roots, config, share);
-    Ok((out, Saved { first, then }))
+    let intent = write()?;
+    let then = sync_after(roots, config, share, intent);
+    Ok(Saved { first, then })
 }
 
 /// Sets (or, with `None`, removes) the setting in the master account, then brings the sharing
@@ -804,14 +556,23 @@ pub fn set(roots: &Roots, config: &Config, setting: Setting, value: Option<Value
     let (in_settings, path) = setting.place();
     let part = if in_settings { Part::Settings } else { Part::Prefs };
     let file = file_of(roots, account, in_settings);
-    let ((), saved) = around_master(roots, config, account, part, || {
+    around_master(roots, config, account, part, || {
+        let _lock = if in_settings {
+            None
+        } else {
+            crate::cc_config::refuse_if_running(roots, config, account, false)?;
+            crate::util::ensure_parent(&file)?;
+            Some(crate::cc_config::ConfigLock::take(&file)?)
+        };
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_refusal("read", &file, &e)),
         };
-        let bom = bytes.as_deref().is_some_and(|b| b.starts_with(BOM));
         let body = bytes.as_deref().map(|b| b.strip_prefix(BOM).unwrap_or(b)).filter(|b| !b.trim_ascii().is_empty());
+        if in_settings {
+            check_master(roots, config, bytes.as_deref())?;
+        }
         let mut root = match body {
             Some(body) => match serde_json::from_slice::<Value>(body) {
                 Ok(v @ Value::Object(_)) => v,
@@ -822,27 +583,30 @@ pub fn set(roots: &Roots, config: &Config, setting: Setting, value: Option<Value
                     )));
                 }
             },
+            None if !in_settings => {
+                return Err(Refusal::Invalid("The account has no readable .claude.json yet.".into()));
+            }
             None => Value::Object(Map::new()),
         };
-        let (last, parents) = path.split_last().expect("a path");
-        let mut node = &mut root;
-        for key in parents {
-            if !node.get(*key).is_some_and(Value::is_object) {
-                node[*key] = Value::Object(Map::new());
-            }
-            node = node.get_mut(*key).expect("just made");
+        let reset = value.is_none();
+        crate::cc_config::edit(&mut root, &path.join("."), value)?;
+        if in_settings && let Some(before) = &bytes {
+            backup_bytes(roots, account, "settings.json", before)?;
         }
-        let map = node.as_object_mut().expect("an object");
-        match value {
-            Some(value) => _ = map.insert((*last).to_owned(), value),
-            None => _ = map.shift_remove(*last),
-        }
-        if in_settings {
-            backup(roots, account, &file)?;
-        }
-        write_json_bom(&file, &root, bom)
-    })?;
-    Ok(saved)
+        replace_json(&file, bytes.as_deref(), &root)?;
+        Ok(
+            if reset
+                && !in_settings
+                && let [key] = path
+            {
+                Intent::ResetPref(key)
+            } else if reset && in_settings && root.as_object().is_some_and(Map::is_empty) {
+                Intent::ResetSettings
+            } else {
+                Intent::Sync
+            },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1387,10 +1151,14 @@ mod fill_tests {
         assert!(!report.spread());
         assert_eq!(read_json(&mcp_file(&roots, &main)).unwrap(), json!({"numStartups": 1}));
         assert_eq!(read_json(&mcp_file(&roots, &work)).unwrap(), json!({"mcpServers": {}}));
-        // Home is readable again, still holding the old list: it is no change, and nothing is spread.
-        put(&mcp_file(&roots, &home), &json!({"mcpServers": opencode(true)}).to_string());
+        std::fs::remove_file(mcp_file(&roots, &home)).unwrap();
         assert!(!sync(&roots, &config, &config.settings_share).unwrap().spread());
-        assert_eq!(read_json(&mcp_file(&roots, &main)).unwrap(), json!({"numStartups": 1}));
+        assert!(!mcp_file(&roots, &home).exists(), "ordinary sync does not make a missing file");
+        // Home is readable again: it supplies a healthy copy to fill the two gaps.
+        put(&mcp_file(&roots, &home), &json!({"mcpServers": opencode(true)}).to_string());
+        assert!(sync(&roots, &config, &config.settings_share).unwrap().spread());
+        assert_eq!(read_json(&mcp_file(&roots, &main)).unwrap(), json!({"numStartups": 1,"mcpServers":opencode(true)}));
+        assert_eq!(mcp_of(&roots, &work), opencode(true));
     }
 
     #[test]
