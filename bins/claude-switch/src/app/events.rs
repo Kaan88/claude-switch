@@ -408,6 +408,12 @@ impl App for AppState {
     }
 }
 
+/// What stopped the exit's saves: the close does not go on.
+pub(crate) enum ExitStop {
+    Window(claude_switch_core::Refusal),
+    Tabs(claude_switch_core::Refusal),
+}
+
 impl AppState {
     fn exit_if_requested(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.quit {
@@ -443,40 +449,50 @@ impl AppState {
         }
     }
 
-    fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.marks_flush_at.is_some() {
-            self.save_marks();
-        }
-        self.capture_window(cx);
+    /// The exit's writes, in their order: `window.ini`, then (a second window first takes the
+    /// first window's place when its channel can be claimed) the saved tabs. Each is tried once
+    /// per close: after a failure the next close skips it, as its message says.
+    pub(crate) fn exit_saves(&mut self) -> Result<(), ExitStop> {
         if !self.restore.window_save_failed
             && let Err(error) = self.write_window()
         {
             self.restore.window_save_failed = true;
-            self.quit = false;
-            self.error("Could not save window settings", format!("{error} Close again to exit without saving them."));
-            cx.request_redraw_all();
-            return;
+            return Err(ExitStop::Window(error));
         }
         // The first window has gone if its channel can be claimed: this one is then the last to
         // close and its tabs are the ones to restore. Should the exit stop below, it serves the
         // channel like a first window.
-        if self.restore.second_window
-            && !self.source.is_demo()
-            && let crate::handover_pipe::Claim::Mine(listener) = crate::handover_pipe::claim()
-        {
-            self.compact.listener = Some(listener);
-            self.serve_handovers();
-            self.inherit_tab_restore();
+        if self.restore.second_window && !self.source.is_demo() {
+            self.claim_first_window();
         }
         if !self.restore.save_failed
             && let Err(error) = self.save_tab_restore()
         {
             self.restore.save_failed = true;
+            return Err(ExitStop::Tabs(error));
+        }
+        Ok(())
+    }
+
+    fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.marks_flush_at.is_some() {
+            self.save_marks();
+        }
+        self.capture_window(cx);
+        if let Err(stop) = self.exit_saves() {
             self.quit = false;
-            self.error(
-                "Could not save terminal tabs",
-                format!("{error} Close again to leave the saved snapshot unchanged."),
-            );
+            match stop {
+                ExitStop::Window(error) => {
+                    self.error(
+                        "Could not save window settings",
+                        format!("{error} Close again to exit without saving them."),
+                    );
+                }
+                ExitStop::Tabs(error) => self.error(
+                    "Could not save terminal tabs",
+                    format!("{error} Close again to leave the saved snapshot unchanged."),
+                ),
+            }
             cx.request_redraw_all();
             return;
         }

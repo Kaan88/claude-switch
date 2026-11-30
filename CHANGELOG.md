@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Crash safety**, from the reviews of 0.1.9:
+  - A window that takes a crashed first window's place but cannot read the saved tabs no longer
+    stays a second window while it holds the handover channel. It tries the read three times, and
+    if that fails it behaves like a first window that could not read them at its start: it writes
+    nothing over the file, keeps its tabs in a file of its own, and takes the first window's rows
+    in beside its own once it can read them.
+  - A draft is no longer lost when its row does not reopen (the session is gone, the question was
+    cancelled, it runs elsewhere, a new session could not be started). The row stays saved with its
+    draft until it reopens or you dismiss the offer, and the notice says so.
+  - Closing Switch no longer turns a session tab that was not verified at that moment into a new
+    conversation row.
+  - The first message an in-place handover has staged in the message box is no longer saved as the
+    tab's draft.
+  - A tab whose program ended stays in the saves made while the window runs for a minute only
+    (enough for a Windows shutdown), instead of for the whole run.
+  - Tab files that ended windows left are offered also while the saved tabs cannot be read.
+
 ## 0.1.9 (2026-11-29)
 
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session

@@ -112,6 +112,8 @@ pub struct Term {
     pub wheel_rest: f32,
     /// How the program ended, once it has and its last output is on the screen.
     pub ended: Option<Exit>,
+    /// When it ended (`finish`). The saved tabs keep an ended tab only for a while after this.
+    pub ended_at: Option<std::time::Instant>,
     pub ended_lines: Range<u64>,
     /// The find bar, while it is open (`termfind`).
     pub find: Option<crate::termfind::Find>,
@@ -151,6 +153,7 @@ impl Term {
             last_cell: None,
             wheel_rest: 0.0,
             ended: None,
+            ended_at: None,
             ended_lines: 0..0,
             find: None,
             changes: 0,
@@ -199,6 +202,7 @@ impl Term {
 
     pub fn finish(&mut self, exit: Exit) {
         self.ended = Some(exit);
+        self.ended_at = Some(std::time::Instant::now());
         self.stop_pointer();
         let line = ended_line(exit);
         let line_count = line.len().div_ceil(self.screen.cols()) as u64;

@@ -18,6 +18,8 @@ use crate::topbar::{self, Bar};
 use crate::{list, winfile};
 
 mod events;
+#[cfg(test)]
+pub(crate) use events::ExitStop;
 mod pointer;
 
 impl AppState {
