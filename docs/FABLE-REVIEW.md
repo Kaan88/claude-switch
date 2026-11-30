@@ -37,13 +37,13 @@ reviewed an entry and its findings are fixed, move it to "Done" with the date an
 
 Entries are added here as each branch lands.
 
-- **MCP servers synced across accounts** (`todo/mcp-sync`, bd2ebe8, Sonnet). Read first:
-  `settings_sync.rs`, the `PREFS ... chain([MCP])` loop and the `value:` filter above it; DESIGN's
-  "user-scope MCP servers". Open points: the list is one value (two changes between syncs: one is
-  lost; a three-way merge as `join_behind` does would be better); emptying the list does not
-  spread; the first sync lets the master's list replace a deliberately different one, and copies
-  account-specific paths or secrets in `env`; the race with Claude Code's own writes is narrowed,
-  not closed; no "differs" display for accounts with sharing off. Temp-folder tests only.
+- **Accounts and settings sync** (7be4a76, caa0198, bd2ebe8; follow-up on `astra/accounts`).
+  Read `settings_sync/plan.rs` (`choose_pref`, the record saved before account writes and its
+  cleanup), `cc_config/lock.rs`, then `settings_sync/review_tests.rs`. Test a kill between the
+  record and the copies, including after a successful copy but before cleanup, and a disposable
+  CLI 2.1.332 actually saving at exit. Not every possible writer honors `.claude.json.lock`.
+  Empty server lists are not deletion votes; sharing copies definitions, including secrets and
+  local paths. A Keep-own comparison display is still a UI question. Do not use real profiles.
 - **Message times and the last reply's buttons** (`todo/msg-times`, 79dedc3, GPT-6.2 Sol). Read
   first: `rows_end()` in `view/ui.rs` (scroll limit now counts the button row) and the long-reply
   test in `view/ui/input.rs`. Not exercised: a live session, a daylight-saving change, the clipboard

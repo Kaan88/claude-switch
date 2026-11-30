@@ -227,6 +227,20 @@ pub fn load_checked(roots: &Roots) -> (Config, bool) {
     (parse(roots, loaded.unwrap_or(Value::Null), damaged), damaged)
 }
 
+/// The saved membership for a sync holding the config lock. Corruption is never a default opt-in.
+pub(crate) fn saved_config(roots: &Roots) -> Result<Option<Config>, Refusal> {
+    let raw = read_settings(&roots.config_file())
+        .map_err(|_| Refusal::Invalid("The sharing accounts could not be read; nothing was synced.".into()))?;
+    if let Some(share) = raw.get("settingsShare")
+        && (!share.is_object()
+            || share.get("master").is_some_and(|m| !m.is_string())
+            || share.get("off").is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
+    {
+        return Err(Refusal::Invalid("The saved sharing choices could not be read; nothing was synced.".into()));
+    }
+    Ok((!raw.is_null()).then(|| parse(roots, raw, false)))
+}
+
 fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
     let entries: &[Value] = file.get("accounts").and_then(Value::as_array).map_or(&[], Vec::as_slice);
     let main_entry = entries.iter().find(|e| str_field(e, "slug") == Some("main"));

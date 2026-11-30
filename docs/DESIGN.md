@@ -105,9 +105,8 @@ A further account **shares** with the first, so nothing has to be kept in step b
   `CLAUDE.md`, `keybindings.json`;
 - copied: `settings.json` and a few `/config` choices of `.claude.json`, by the settings sync
   (`settings_sync`), since Claude Code saves `settings.json` as a new file, which breaks a link;
-- the user-scope `mcpServers` of `.claude.json`: seeded into a missing secondary file, then kept the
-  same by the settings sync (below); existing Claude-owned
-  files are never overwritten, since Claude doesn't participate in the app's locks;
+- the user-scope `mcpServers` of `.claude.json`: shared by the settings sync below. A launch can
+  seed a missing secondary file, but only for a sharing account and only with the chosen servers;
 - never shared: `.credentials.json`, `oauthAccount`, `sessions`.
 
 A hard-linked file stops being a link when a program saves it by writing a temporary file and renaming
@@ -115,59 +114,68 @@ it. Before every launch missing links are provisioned. Existing copies, even ide
 as conflicts rather than risking loss of a concurrent edit.
 
 **The settings sync never spreads an empty file.** A sharing account's `settings.json` that is
-missing, empty or white space only has no settings of its own: it never wins, and it is filled with
+missing, empty, white space only or just `{}` has no settings of its own: it never wins, and it is filled with
 the winner's copy, or else with the settings as last synced (`settings-sync.json`), before anything
 else. The sync also notes which accounts had settings (`present`); a copy from an account that had
 none at the last sync (one that just joined, or a file Claude Code made from nothing) is not a
 change of the shared settings, so it is replaced by them (backed up) rather than replacing everyone's.
-A file that is not valid JSON is read once more a moment later (Claude Code may have been saving it)
-and then left alone, as before; that account keeps its place, so its next copy is still a change. A
-UTF-8 byte-order mark is read past and kept when the file is written back.
+A reset on Switch's settings page is different: Switch knows which key was removed, even when
+it was the last one. Switch retries invalid JSON once in case Claude Code was saving the file.
+If it still cannot read it, it leaves the file alone. A UTF-8 byte-order mark is kept.
 
-**The user-scope MCP servers are kept the same too.** `mcpServers` of `.claude.json` is synced as
-one more value beside the `/config` choices (`settings_sync::MCP`), under the same rules: the
-master's list wins the first sync, a list changed in one account goes to the others, and a
-`.claude.json` that could not be written is behind, not changed. Only that key is written, after
-reading the file again, its byte-order mark kept; every other key stays, the `projects` entries
-(project-scope servers) included. A missing key, an empty `{}` or a file that is not JSON is no
-copy: it never spreads, and nothing is written for it (so removing the last server in one account
-does not remove it elsewhere; remove it in each). The list is one value: two accounts that changed
-it between syncs do not merge, the master's (else the newest) list wins whole, and the other's
-change is lost; this was chosen over a per-server merge, which could not tell a deleted server from
-one the others never had. An account with no `.claude.json` yet is seeded by `share::sync_mcp`,
-then synced.
+**The user-scope MCP servers are kept the same too.** On the first sync, servers with different
+names are kept; for the same name, the master wins. After that Switch compares each list with
+what that account last held. If Work removes a server from a nonempty list while Main adds a
+different server, both edits survive. For conflicting edits to the same name, the master wins
+if it changed that server, otherwise the most recently written file wins. A server's command,
+arguments and environment always come from one definition. Project-scope servers stay private.
+
+A missing key, an empty list or a malformed list is not evidence that anyone deleted a server.
+With a healthy shared copy, Switch fills the gap; removing the last server in one account does
+not remove it elsewhere. A launch cannot seed a list from an old record alone. Shared definitions can
+contain local paths, headers and secrets. Sharing copies them intact to the participating
+accounts and into Switch's local sync record; use **Keep own** for separate configurations.
+Reports do not need server names, commands or values.
 
 **A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
-(`settings_sync::set`) and on its Advanced page (`cc_config::save`) each sync first, write, then
-sync again (`settings_sync::around_master`), while holding the sync turn of this process, so no
-other sync in the process runs in between. Nothing
-is written when that could still lose another account's change (`unsafe_to_write`): a sharing
+(`settings_sync::set`) and saving `settings.json` on its Advanced page (`cc_config::save`) sync first, write, then
+sync again while holding the sync turn and the on-disk lock, so another Switch window cannot
+interleave its own sync. Switch also checks the saved sharing choices under the config lock:
+a window using an old account list cannot copy a newly private account's settings. The edit
+is refused when it could still lose another account's change (`unsafe_to_write`): a sharing
 account's file could not be read just now, the first sync could not write the master, or the
 master's `settings.json` is still missing or empty while another account has settings. Any other
 failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
 change: it is saved, shared where it can be, and the accounts it did not reach are named.
 
-**An account a sync could not write is behind, not changed.** Its file still holds the old
-settings, which differ from the ones just synced. Read plainly at the next sync that would be the
-one changed copy, and it would win: the change would be undone in every account. So the sync
-records what such an account held when the write failed (`behind` in `settings-sync.json`, and
-`behindPrefs` for the `/config` choices of a `.claude.json`). While its copy still equals that
-record it is not a change and is written again. The record stays while the account is not
-brought in line: also over a sync that could not read its file, or found no `.claude.json`. It
-goes when the account leaves the sharing.
+**An account a sync could not write is behind, not changed.** Switch records the decision
+*before* copying files. If it cannot read or save that record, it stops. A separate file,
+`settings-sync.started`, remembers that a record existed: losing `settings-sync.json` alone
+is not a first run either. Restore the record before continuing. Without a backup, reconcile
+the account copies by hand before deliberately starting over; removing both files makes Switch
+treat the next sync as the first. If Switch stops halfway through, the next sync can retry the unfinished
+copies. This includes a preference that had no value before the failed write. An account
+that was unreadable when the others changed keeps its earlier base too. An old copy that matches
+`behind` (or `behindPrefs` for `.claude.json`) is retried, not treated as an edit. Switch forgets
+the account's base when it catches up or leaves sharing.
 
 Once the account holds something else, that is a change made on top of its old settings. It is
 joined with the change the account missed (`join_behind`, a three-way merge: the record is the
 base), so both survive: each side keeps what only it changed, down to the entries of a setting
 that is an object (`permissions.allow`, `env.NAME`, a hook event). Where both changed the same
 setting, the account's value stays, as the newer edit, and the sync's report names the account
-and the setting (`kept`). The joined settings then go to every account as any change does, the
+and the known setting (`kept`), without quoting user-defined keys. The joined settings then go to every account as any change does, the
 account itself included. A `/config` choice in `.claude.json` is one value, so there the
 account's new value simply wins.
 
-A `.claude.json` is written only for the keys the sync changed, so a failure there never
-rewrites the others, and the report names a preference only for the files that were written. A
-byte-order mark at its start is read past and kept, as in `settings.json`.
+A `.claude.json` write waits for a later sync if the account has a known live session or its
+session scan is incomplete. Switch takes Claude Code's `.claude.json.lock`, reads the file
+again, and checks that the keys it plans to change still match the first read. It carries
+forward all other keys and the byte-order mark, stages the result, and compares the bytes once
+more before renaming it. A newly created file never overwrites one that appeared meanwhile.
+This protects writers that honor the lock. A program that ignores it can still rename the file
+in the last compare/rename gap; a CLI process not yet visible in the scan can later save an
+old in-memory copy. The report names only the files actually written.
 
 **Memory without asking: Claude Code is told where the memory is.** Claude Code keeps a
 project's auto-memory in `<config dir>\projects\<project>\memory\*.md`. In a further account that
@@ -2030,7 +2038,7 @@ this.", and **Check again** reads again after they were closed. "May run" is any
 
 The write checks all of it again, and also refuses when the account has no `.claude.json` yet:
 Claude Code makes it on first use, and the sharing seeds a further account's `mcpServers` only
-while there is none (`share::sync_mcp`), so a file of one key would stop that.
+while there is none (`share::seed_mcp`), so a file of one key would stop that.
 
 Every write (`cc_config::save`) reads the file again and compares the key with the value the page
 showed; when another program changed it since, nothing is written, an error says so, and the
@@ -2044,10 +2052,10 @@ compare is the last step before the rename. A file that is not a JSON object is 
 
 For `.claude.json` the write holds Claude Code's own lock folder `.claude.json.lock`, which Claude
 Code takes with `proper-lockfile` when that lock is on (its call passes no `stale`, so the
-library's 10 s apply; a holder touches the folder every 5 s). A lock folder younger than a minute
-refuses the write with "try again"; an older one was left behind by a Claude Code that ended, and
-is taken over (only an empty folder is removed, and a racing taker makes the create fail), and the
-page says so. When a `settings.json` save reaches the master but the sync to the other accounts
+library's 10 s apply; a holder touches the folder every 5 s). Switch never steals an existing
+lock by age: a paused writer may still own it. On Windows its own lock directory is created and
+held in one operation. It cannot be removed while held, and Windows removes it when the handle
+closes, including on process exit. When a `settings.json` save reaches the master but the sync to the other accounts
 fails, the page says that the setting was saved in the master account and not shared yet.
 
 Reads and writes run off the window thread (a background job per page); the page shows the

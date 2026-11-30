@@ -144,10 +144,6 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
             if let Some(e) = saved.sync_error {
                 let text = format!("Saved in the master account; bringing the other accounts in line failed: {e}");
                 st.warn("Not shared yet", text);
-            } else if saved.stale_lock {
-                let text = "Claude Code's lock .claude.json.lock was over a minute old, left by a Claude Code \
-                            that ended; it was taken over.";
-                st.note("Saved", text.into());
             } else if saved.brought_in {
                 let text = "Another account's Claude Code settings had changed; they were brought in line before \
                             saving, and the replaced files were backed up.";

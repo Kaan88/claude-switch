@@ -10,9 +10,15 @@
 - **MCP servers stay the same in every account that shares settings.** A further account used to
   get the first account's `mcpServers` once and never again, so an entry could lose a setting (an
   `opencode` entry lost `OPENCODE_TASKS`, and its jobs gave no notices). The user-scope list in
-  `.claude.json` is now synced with the other shared settings: the master wins at first, a change
-  in one account goes to the others, a missing, empty or unreadable file never spreads, and only
-  that key is written. Project-scope servers are not touched.
+  `.claude.json` is now shared by server name. Changing one server no longer undoes another
+  account's change to a different server. A new account with sharing off gets no servers.
+  Project-scope servers and sign-in details stay with their account.
+- Switch records what it is about to copy before writing account files. A busy account can miss
+  a sync and catch up later without putting everyone's old settings back. Switch checks Claude
+  Code's lock and rereads its file before changing shared preferences. Losing the sync record
+  stops sharing rather than treating stale files as new. Files with a byte-order mark also work
+  for sign-in detection and Advanced settings. A link to a file named `projects` no longer sets
+  the memory folder.
 - Chat shows a quiet local time below each message that has a recorded time, before its buttons.
   Messages from today show the hour and minute; older ones show the date too.
 - Scrolling to the end of a long reply in Chat now shows its full Copy and Branch buttons.
