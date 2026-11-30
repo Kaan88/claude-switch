@@ -485,6 +485,33 @@ fn new_tab_request(r: &Real, program_ok: bool) -> crate::compact_open::NewHandov
 }
 
 #[test]
+fn a_pending_pin_survives_restart_and_retries_only_for_the_expected_transcript() {
+    let mut r = pinned_old("pin-restart", true);
+    let req = new_tab_request(&r, true);
+    let file = req.pin_file.clone();
+    r.st.open_handover_tab(req).unwrap();
+    r.st.compact.launched.clear();
+    r.st.marks = Marks::load(&r.roots).unwrap();
+    let other = r.root.join("other-account").join("new.jsonl");
+    put(&other, "{}\n");
+    let idx = r.st.sessions.len();
+    r.st.sessions.push(session(&r.st, NEW, &other));
+    r.st.by_id.insert(NEW.into(), idx);
+    r.st.finish_launched_handovers();
+    assert!(Marks::load(&r.roots).unwrap().pinned(ID));
+    put(&file, "{}\n");
+    r.st.sessions[idx].file = file;
+    let lock = another_window_writing(&r);
+    r.st.finish_launched_handovers();
+    assert!(Marks::load(&r.roots).unwrap().pinned(ID), "a failed save leaves both halves alone");
+    drop(lock);
+    r.st.finish_launched_handovers();
+    let saved = Marks::load(&r.roots).unwrap();
+    assert!(saved.pinned(NEW) && !saved.pinned(ID));
+    r.kept();
+}
+
+#[test]
 fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
     let mut r = pinned_old("pin-new-tab", true);
     let request = new_tab_request(&r, false);
@@ -496,11 +523,18 @@ fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
 
     let request = new_tab_request(&r, true);
     r.st.open_handover_tab(request).unwrap();
+    assert!(Marks::load(&r.roots).unwrap().pinned(ID), "a running shell has written no Claude session");
+    r.st.compact.launched.get_mut(NEW).unwrap().delete =
+        Some(("original".into(), crate::auto_handover::stamp(&r.transcript).unwrap()));
+    let file = r.root.join("new.jsonl");
+    put(&file, "{\"type\":\"user\"}\n");
+    let mut scan = crate::demo::scan(&r.st.config);
+    scan.sessions = r.st.sessions.clone();
+    scan.sessions.push(session(&r.st, NEW, &file));
+    r.st.apply_scan(scan);
     let disk = Marks::load(&r.roots).unwrap();
-    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW));
-    // The original is no longer pinned, so the handover's own Delete box may remove it.
-    r.st.tabs.list.clear();
-    assert_eq!(r.st.delete_session(ID), Deleted::Done);
+    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.parent(NEW) == Some(ID));
+    // The pending Delete choice is completed by the scan, not by a second user action.
     r.deleted();
     assert!(r.st.marks.pinned(NEW));
 }
@@ -580,10 +614,10 @@ fn an_undo_that_cannot_be_saved_keeps_the_pin_on_the_original_and_is_saved_later
     let before = r.st.marks.clone();
     // Linked and saved, as it is when the tab is about to start.
     r.st.open_handover_tab(new_tab_request(&r, true)).unwrap();
-    assert!(Marks::load(&r.roots).unwrap().pinned(NEW));
+    assert!(Marks::load(&r.roots).unwrap().pinned(ID));
     let writing = another_window_writing(&r);
     let request = new_tab_request(&r, true);
-    r.st.undo_handover_tab(&request, &before, None, true);
+    r.st.undo_handover_tab(&request, &before, None);
     assert!(r.st.marks.pinned(ID) && !r.st.marks.pinned(NEW), "back in this window");
     assert!(r.st.marks_flush_at.is_some(), "the save is tried again, and the exit saves it");
     drop(writing);

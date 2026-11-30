@@ -198,6 +198,10 @@ pub fn list(roots: &Roots, id: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
+    save_revision(roots, id, text, false)
+}
+
+fn save_revision(roots: &Roots, id: &str, text: &str, unopened: bool) -> io::Result<PathBuf> {
     if !valid_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
     }
@@ -212,13 +216,18 @@ pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
         export(&path, text)?;
+        if unopened {
+            write_mark(&path)?;
+        }
         for old in list(roots, id)?.into_iter().filter(|p| p != &path).skip(19) {
+            if old.with_extension(UNOPENED).try_exists()? {
+                continue;
+            }
             if let Err(e) = fs::remove_file(&old)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 return Err(e);
             }
-            let _ = fs::remove_file(old.with_extension(UNOPENED));
         }
         return Ok(path);
     }
@@ -302,17 +311,22 @@ fn write_mark(path: &Path) -> io::Result<()> {
 /// Saves a handover the moment it is written, marked as not yet opened, so a crash before it is
 /// opened or kept loses nothing: [`unopened`] finds it again. Returns its file.
 pub fn save_unopened(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
-    let path = save(roots, id, text)?;
-    write_mark(&path)?;
-    Ok(path)
+    save_revision(roots, id, text, true)
 }
 
 /// Marks the kept handover at `path` as not yet opened again: an in-place handover took it and
 /// has not delivered it yet, so a crash before it does offers it at the next start.
-pub fn mark_unopened(roots: &Roots, path: &Path) {
-    if kept_id(roots, path).is_some() {
-        let _ = write_mark(path);
+pub fn mark_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
+    let dir = directory(roots, false)?;
+    if kept_id(roots, path).is_none() {
+        return Err(io::Error::other("Not a kept handover file"));
     }
+    let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(io::Error::other)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || reparse(&meta) {
+        return Err(io::Error::other("The saved handover is not a regular file"));
+    }
+    write_mark(path)
 }
 
 /// The handover at `path` was opened or kept: it is no longer offered at the next start.

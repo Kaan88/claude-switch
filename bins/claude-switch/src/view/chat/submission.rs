@@ -281,7 +281,10 @@ impl Chat {
         // A command Chat typed on its own is no longer followed (and never cleared): the input
         // may hold the user's own text now, or belong to another session.
         // After its Enter it most likely went; before (being withdrawn), it did not.
-        if let Some(owned) = self.staging.owned.take_if(|owned| !keep_rename || !(owned.rename || owned.goal.is_some()))
+        if let Some(owned) = self
+            .staging
+            .owned
+            .take_if(|owned| !keep_rename || !(owned.rename || owned.goal.is_some() || self.job_clear.is_some()))
         {
             self.staging.result = Some(match owned.step {
                 OwnedStep::Entered => CommandResult::Unknown,
@@ -294,7 +297,7 @@ impl Chat {
                 self.staging.goal_outcome = Some(GoalOutcome::Failed);
             }
         }
-        let echo = self.staging.echo.take_if(|wait| !keep_rename || !wait.rename);
+        let echo = self.staging.echo.take_if(|wait| !keep_rename || !(wait.rename || self.job_clear.is_some()));
         let lines = self.staging.lines.take();
         let retry = self.staging.retry.take();
         if let Some(wait) = echo.as_ref().filter(|wait| wait.rename) {
@@ -397,6 +400,11 @@ impl Chat {
     }
 
     pub(super) fn stop_waiting(&mut self) {
+        if self.job_clear.is_some() && self.staging.echo.is_some() {
+            // Cancel the job, retaining the echo only for checked withdrawal, never Enter.
+            self.clear_withheld = Some(WITHHELD_NOT_TAKEN);
+            return;
+        }
         if self.managed_rename_in_flight() && !self.cancellable_wait() {
             return;
         }
@@ -849,6 +857,12 @@ impl AppState {
     }
 
     fn advance_submission_steps(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
+        if super::in_place::own_first_message(tab) && super::in_place::first_target_changed(tab) {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            chat.interrupt_submission();
+            chat.refused("The handover destination changed. Draft kept.", None);
+            return true;
+        }
         let drop_rename = tab.term.ended.is_some()
             || tab.cli_rename.as_ref().is_none_or(|job| tab.session.as_deref() != Some(job.session.as_str()));
         let dropped = drop_rename && tab.pane.as_mut().unwrap().chat.clear_managed_rename();
@@ -963,7 +977,9 @@ impl AppState {
             // transcript is to the summary now.
             let guard = chat.job_clear.as_ref().map(|clear| (clear.guard.waits(job), clear.guard.cover()));
             let unsettled = guard == Some((true, Cover::Unsettled));
-            let result = if wait.rename {
+            let result = if guard.is_some_and(|(waits, _)| !waits || chat.clear_withheld.is_some()) {
+                Some(Err(CLEAR_STOPPED))
+            } else if wait.rename {
                 // A tick can see a transient redraw, stale transcript state or a paused window
                 // between the two keys. Check the actual echo before expiring this wait, even
                 // on a late tick. On timeout, keep ownership for checked take-back.
@@ -979,7 +995,10 @@ impl AppState {
                 Some(Err(COMMAND_INTERRUPTED))
             } else if may_write && now >= wait.due {
                 Some(Err(if unsettled { CLEAR_CHANGED } else { COMMAND_TIMEOUT }))
-            } else if may_write && !unsettled && chat.output_epoch != wait.stamp.epoch && shown_exactly(tab, &wait.line)
+            } else if may_write
+                && !unsettled
+                && chat.output_epoch != wait.stamp.epoch
+                && if guard.is_some() { screen::exact_clear(&tab.term.screen) } else { shown_exactly(tab, &wait.line) }
             {
                 Some(Ok(()))
             } else {
@@ -987,8 +1006,13 @@ impl AppState {
             };
             if let Some(result) = result {
                 let screen = &tab.term.screen;
-                let shows =
-                    if wait.rename { screen::rename_echo(screen, &wait.line) } else { shown_exactly(tab, &wait.line) };
+                let shows = if wait.rename {
+                    screen::rename_echo(screen, &wait.line)
+                } else if guard.is_some() {
+                    screen::exact_clear(screen)
+                } else {
+                    shown_exactly(tab, &wait.line)
+                };
                 let (clean, hidden) = (clean_prompt(screen), prompt(screen).is_none());
                 let readable = !hidden || screen::shows_some_input(screen);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
@@ -1014,7 +1038,6 @@ impl AppState {
                         CLEAR_INPUT => WITHHELD_INPUT,
                         _ => WITHHELD_NOT_TAKEN,
                     });
-                    chat.job_clear = None;
                 }
                 match result {
                     // A command Chat typed on its own and did not enter: exactly its text comes off
@@ -1154,7 +1177,10 @@ impl AppState {
                 return true;
             }
         }
-        let write_owned = if tab.pane.as_ref().unwrap().chat.staging.owned.as_ref().is_some_and(|owned| owned.rename) {
+        let chat = &tab.pane.as_ref().unwrap().chat;
+        let write_owned = if chat.staging.owned.as_ref().is_some_and(|owned| {
+            owned.rename || chat.job_clear.is_some() && matches!(owned.step, OwnedStep::Withdraw { .. })
+        }) {
             may_rename
         } else {
             may_write
@@ -1349,6 +1375,10 @@ impl AppState {
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
+        if super::in_place::own_first_message(tab) && super::in_place::first_target_changed(tab) {
+            tab.pane.as_mut().unwrap().chat.interrupt_submission();
+            return;
+        }
         let chat = &tab.pane.as_ref().unwrap().chat;
         let Some(retry) = &chat.staging.retry else { return };
         // A handover's /clear goes only while its own job still waits for it.
@@ -1597,7 +1627,9 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let retry_on_clean = owned.goal.as_ref().is_some_and(|paste| paste.retry_on_clean)
         && pane.model.chat.delivery > owned.stamp.delivery;
     let layout = if owned.rename { screen::rename_layout(screen, &owned.line) } else { None };
-    let exactly = if owned.rename {
+    let exactly = if chat.job_clear.is_some() {
+        screen::exact_clear(screen)
+    } else if owned.rename {
         layout.is_some()
     } else {
         shown_exactly(tab, &owned.line)
@@ -2212,6 +2244,12 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
     // The in-place handover's own first message, sent by its step: only this Enter ends its job
     // as handed over, and only it can arm the one-time Read of its saved file.
     let own = matches!(input.completion, Completion::Message(_)) && super::in_place::own_first_message(tab);
+    if command == Some("/clear")
+        && let Some(job) = &mut tab.in_place
+        && tab.pane.as_ref().and_then(|p| p.chat.job_clear.as_ref()).is_some_and(|clear| clear.guard.job == job.token)
+    {
+        job.seen.clear_entered = true;
+    }
     let first_read = if own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
     if own && let Some(job) = &mut tab.in_place {
         job.seen.entered = true;

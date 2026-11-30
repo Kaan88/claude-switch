@@ -37,6 +37,39 @@ reviewed an entry and its findings are fixed, move it to "Done" with the date an
 
 Entries are added here as each branch lands.
 
+- **Handover review (`astra/handover`, Astra).** Read `view/chat/input.rs::chat_input_tick`
+  first: the submission gate advances *before* the in-place job. Then read `exact_clear`,
+  `follow_owned`, `in_place_step`, and `compact_open.rs::finish_launched_handovers`. The
+  focused regression is `a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input`:
+  it checks the bytes for Enter and Ctrl+U and uses the actual Chat layout switch. For a
+  shell that starts but writes no transcript, see `delete/tests.rs` (the original stays
+  pinned). The in-place `Real` fixture uses real tab identity and transcript code with simulated
+  writes. `ready_tests` uses recorded screens and scripted writes, not an end-to-end CLI run.
+  Still to verify: the owner's live 2.1.332 drawer/skill sequence and ConPTY redraw timing.
+  A screen that no longer proves which text Switch typed is intentionally left alone.
+  A launch that produces no transcript can leave a reserved link; no delete is replayed on restart.
+
+  Three short reproductions from the review (test names are Cargo filters):
+
+  | Filter | Before the fix | Required result |
+  |---|---|---|
+  | `a_split_or_padded_clear` | `/cl` followed by `ear` on the next row produced `[13]` (Enter). | No terminal write for any split or padded variant. |
+  | `a_regeneration_that_cannot_be_saved` | Holding `retention.lock` during regeneration left zero unopened copies. | The first copy remains on disk and is still offered. |
+  | `exit_keeps_a_finished_worker` | Exiting after the worker finished but before a tab took the result saved zero files. | One marked file containing the worker's text, no terminal write. |
+
+  `cargo test -p claude-switch -- review_ a_split_or_padded_clear a_regeneration_that_cannot_be_saved exit_keeps_a_finished_worker --test-threads=2`
+  runs those cases and the tab/identity regressions. `cargo test -p claude-switch-core -- review_retention`
+  checks that 20 newer saves cannot evict a file still in delivery.
+
+  For the live check, use a disposable session and a handover with a unique first line. Run the
+  skill from Chat's terminal drawer. Try returning focus to the drawer after `/clear` appears,
+  and, on a fresh run, switching Chat off at that point. Capture the input row, cursor, focus
+  and both transcript IDs. An unentered command must not change sessions; taking it back must
+  leave the drawer focused. After a successful clear, look for exactly one user turn containing
+  that first line in the new transcript and none in the old one. For a file-based handover,
+  look for the single prompt naming the saved file instead. A successful Enter write in a
+  fixture does not establish any of those facts about a live CLI.
+
 - **MCP servers synced across accounts** (`todo/mcp-sync`, bd2ebe8, Sonnet). Read first:
   `settings_sync.rs`, the `PREFS ... chain([MCP])` loop and the `value:` filter above it; DESIGN's
   "user-scope MCP servers". Open points: the list is one value (two changes between syncs: one is

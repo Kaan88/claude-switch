@@ -554,6 +554,7 @@ impl AppState {
             crate::demo::seed_marks(&mut self.marks, &self.sessions);
         }
         self.prune_marks();
+        self.finish_launched_handovers();
         self.rebuild_threads();
         self.scanned = true;
         self.prune_tab_offer();

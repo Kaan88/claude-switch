@@ -104,6 +104,14 @@ impl Tab {
             .as_ref()
             .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
         let pane_changed = pane.update_identity(found, handover);
+        if let Some(job) = self.in_place.as_mut()
+            && job.stage == crate::handover_in_place::Stage::Follow
+            && job.seen.clear_entered
+            && !pane.chat.identity_unverified
+            && let Some(id) = pane.pinned_id().filter(|id| !id.eq_ignore_ascii_case(&job.from_session))
+        {
+            job.seen.destination.get_or_insert_with(|| id.to_owned());
+        }
         if self.auto.managed
             && !pane.chat.identity_unverified
             && let Some(id) = pane.pinned_id()

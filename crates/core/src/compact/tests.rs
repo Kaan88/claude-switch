@@ -378,6 +378,8 @@ fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() 
         "open":"N/A","not_verified":"unknown"}"#;
     let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
     assert_eq!(error, "The final summary contains no usable handover fields.");
+    let long_empty = json!({"goal": "None.\n".repeat(500)});
+    assert!(data.make("", PART_CHARS, |_| Ok(long_empty.to_string())).is_err(), "the [cut] marker is not content");
     // "None" beside a real field stays as the model wrote it, and the summary says it is sparse.
     let one = r#"{"goal":"Ship 0.1.9","in_flight":"None"}"#;
     let text = data.make("", PART_CHARS, |_| Ok(one.into())).unwrap();
@@ -705,18 +707,29 @@ fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
     assert!(outside.is_file());
     // An in-place handover that took a kept one marks it again until it has delivered it; a
     // file outside the handover folder gets no mark.
-    mark_unopened(&roots, &first);
+    mark_unopened(&roots, &first).unwrap();
     assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone())]);
     mark_opened(&roots, &first);
     assert!(unopened(&roots).unwrap().is_empty() && first.is_file());
     fs::remove_file(outside.with_extension("unopened")).unwrap();
-    mark_unopened(&roots, &outside);
+    assert!(mark_unopened(&roots, &outside).is_err());
     assert!(!outside.with_extension("unopened").exists());
     // A mark whose file is gone is dropped.
     let third = save_unopened(&roots, "session-d", "third").unwrap();
     fs::remove_file(&third).unwrap();
     assert!(unopened(&roots).unwrap().is_empty());
     assert!(!third.with_extension("unopened").exists());
+}
+
+#[test]
+fn review_retention_keeps_a_handover_still_being_delivered() {
+    let t = TempDir::new("retention-pending");
+    let roots = t.roots();
+    let pending = save_unopened(&roots, "source", "only copy").unwrap();
+    for _ in 0..21 {
+        save(&roots, "source", "later revision").unwrap();
+    }
+    assert_eq!(unopened(&roots).unwrap(), [("source".into(), pending)]);
 }
 
 #[test]
@@ -727,7 +740,7 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
     // its own for as long as it runs.
     let mine = save_unopened(&roots, "session-a", "mine").unwrap();
     let in_place = save(&roots, "session-b", "in place").unwrap();
-    mark_unopened(&roots, &in_place);
+    mark_unopened(&roots, &in_place).unwrap();
     let dir = mine.parent().unwrap().to_path_buf();
     let lock = fs::read_to_string(mine.with_extension("unopened")).unwrap();
     assert!(storage::owner_name(&lock) && dir.join(&lock).is_file(), "{lock}");
@@ -760,7 +773,7 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
     assert!(!dir.join(&lock).exists());
     assert_eq!(unopened_left(&roots).unwrap().len(), 7);
     // A later mark takes a new lock.
-    mark_unopened(&roots, &mine);
+    mark_unopened(&roots, &mine).unwrap();
     assert!(!ids(unopened_left(&roots).unwrap()).contains(&"session-a".to_owned()));
     release_owner(&roots);
     for file in [mine, in_place, old, ended, gone, other, odd] {

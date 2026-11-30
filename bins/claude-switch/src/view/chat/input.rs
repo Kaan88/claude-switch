@@ -391,6 +391,7 @@ impl AppState {
     pub(super) fn has_chat_work(tab: &Tab) -> bool {
         tab.pane.as_ref().is_some_and(|pane| {
             tab.cli_rename.is_some()
+                || pane.chat.job_clear.is_some()
                 || pane.chat.managed_rename_in_flight()
                 || pane.chat.goal_withdrawing()
                 || pane.chat.handover_read.is_some()

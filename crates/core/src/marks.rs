@@ -16,6 +16,43 @@ pub struct Marks {
     base: Value,
 }
 
+/// Only the fields changed by an early handover link. Undo compares each written value so
+/// a rename or a new link made while the handover waited is kept.
+#[derive(Debug)]
+pub struct LinkUndo(Vec<(String, &'static str, Option<Value>, Value)>);
+
+impl LinkUndo {
+    pub fn between(before: &Marks, after: &Marks, old: &str, new: &str) -> Self {
+        let fields =
+            [(old, "handedOverTo"), (new, "parentSessionId"), (new, "handoverFrom"), (new, "name"), (new, "file")];
+        Self(
+            fields
+                .into_iter()
+                .filter_map(|(id, key)| {
+                    let was = before.data["sessions"][id].get(key);
+                    let set = after.data["sessions"][id].get(key)?;
+                    (was != Some(set)).then(|| (id.to_owned(), key, was.cloned(), set.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn restore(self, marks: &mut Marks) {
+        for (id, key, was, written) in self.0 {
+            if marks.data["sessions"][&id].get(key) == Some(&written) {
+                match was {
+                    Some(value) => {
+                        marks.set("sessions", &id, key, value);
+                    }
+                    None if key == "file"
+                        && marks.data["sessions"][&id].as_object().is_some_and(|entry| entry.len() > 1) => {}
+                    None => marks.clear_session_key(&id, key),
+                }
+            }
+        }
+    }
+}
+
 impl Default for Marks {
     fn default() -> Self {
         Self { data: json!({}), original: None, base: json!({}) }
@@ -115,8 +152,12 @@ impl Marks {
         let path = path(roots);
         let _lock = lock_beside(&path)?;
         self.take_disk(&path)?;
-        let written = json_bytes(&path, &self.data)?;
-        write_atomic(&path, &written)?;
+        self.write_locked(&path)
+    }
+
+    fn write_locked(&mut self, path: &Path) -> Result<(), Refusal> {
+        let written = json_bytes(path, &self.data)?;
+        write_atomic(path, &written)?;
         self.original = Some(written);
         self.base = self.data.clone();
         Ok(())
@@ -369,6 +410,39 @@ impl Marks {
 
     pub fn pin(&mut self, id: &str, file: &Path, pinned: bool) -> bool {
         self.session(id, file, "pinned", json!(pinned))
+    }
+
+    /// A new CLI has an allocated UUID but no transcript yet. Remember where it must appear;
+    /// do not take the pin off a visible session to put it on one that may never exist.
+    pub fn await_handover_pin(&mut self, id: &str, file: &Path) -> bool {
+        self.session(id, file, "pendingPinFile", json!(file))
+    }
+
+    pub fn awaits_handover_pin(&self, id: &str, file: &Path) -> bool {
+        self.data["sessions"][id]["pendingPinFile"].as_str().map(Path::new) == Some(file)
+    }
+
+    /// Re-read, judge the pin, and move it under the same lock. A second window or a restart
+    /// may have completed the move, or the user may have removed the pin in between.
+    pub fn finish_handover_pin(&mut self, roots: &Roots, id: &str, file: &Path) -> Result<(), Refusal> {
+        let path = path(roots);
+        let _lock = lock_beside(&path)?;
+        self.take_disk(&path)?;
+        if !self.awaits_handover_pin(id, file) {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        if let Some(old) = self.parent(id)
+            && self.handed_over_to(old) == Some(id)
+            && self.pinned(old)
+            && (next.pinned(id) || next.pin(id, file, true))
+        {
+            next.pin(old, Path::new(""), false);
+        }
+        next.clear_session_key(id, "pendingPinFile");
+        next.write_locked(&path)?;
+        *self = next;
+        Ok(())
     }
 
     /// Puts session `id`'s own entry back as it is in `before`, gone when it has none there: the

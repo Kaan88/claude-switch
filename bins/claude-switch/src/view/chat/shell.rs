@@ -57,7 +57,7 @@ impl Chat {
     /// The box holds something of the user's: text, attachments, or shell mode turned on (its `!`
     /// is a draft too, even with no command yet). Code that fills the box waits for it to go.
     pub(super) fn has_draft(&self) -> bool {
-        !self.editor.text.trim().is_empty() || !self.chips.is_empty() || self.shell_mode
+        !self.editor.text.is_empty() || !self.chips.is_empty() || self.shell_mode
     }
 
     /// Text that starts with `!` reaches Claude Code as a shell command (an empty input switches

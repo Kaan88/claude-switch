@@ -2,6 +2,27 @@ use super::*;
 use crate::dialogs;
 
 #[test]
+fn a_regeneration_that_cannot_be_saved_keeps_the_previous_paid_copy() {
+    let mut st = app();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    let scratch = crate::testing::Scratch::created("regenerate-save-failure");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    st.source = Source::Real(roots.clone());
+    dialog.apply(&mut st, Ok(Update::Preview("first paid summary".into())));
+    let first = dialog.arrived.clone().unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(first.parent().unwrap().join("retention.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    dialog.apply(&mut st, Ok(Update::Preview("replacement".into())));
+    assert_eq!(compact::unopened(&roots).unwrap(), [(dialog.session.id.clone(), first)]);
+}
+
+#[test]
 fn preview_names_the_continuation_without_editing_markdown_and_refuses_a_blank_name() {
     let mut st = app();
     let now = Instant::now();

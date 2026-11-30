@@ -287,7 +287,7 @@ impl AppState {
             return;
         }
         for id in ids {
-            let text = "A handover is waiting: its conversation was cleared. Show its tab to send it.";
+            let text = "A handover is waiting. Show its tab in Chat to continue.";
             self.notifications.tray.notice("Claude Switch", text, Some(id));
             tray::flash(cx.window());
         }

@@ -219,6 +219,26 @@ pub(in crate::view) fn clean_prompt(screen: &Screen) -> bool {
     prompt(screen).as_deref() == Some("")
 }
 
+/// A guarded /clear is six ASCII cells on one row, with the cursor just past it. The general
+/// paste reader ignores wrapping and surrounding whitespace; neither is safe evidence here.
+pub(super) fn exact_clear(screen: &Screen) -> bool {
+    let cursor = screen.cursor();
+    if prompt(screen).as_deref() != Some("/clear") {
+        return false;
+    }
+    let Some(line) = screen.line(cursor.row) else { return false };
+    let cells = line.cells();
+    let Some(mark) = cells.iter().position(|c| prompt_mark(c.ch)) else { return false };
+    if cursor.col != mark + 2 + "/clear".len() || !cells[mark + 2..cursor.col].iter().map(|c| c.ch).eq("/clear".chars())
+    {
+        return false;
+    }
+    // The user may have moved the cursor up inside a multiline draft.
+    super::super::question::screens::input_box(screen).is_none_or(|(top, bottom)| {
+        cursor.row == top + 1 && (cursor.row + 1..bottom).all(|row| screen.row_text(row).trim().is_empty())
+    })
+}
+
 /// The CLI shows a turn running: its interrupt hint in the rows under the input (Claude Code
 /// 2.1.332 puts it in the hint row there, and drops it while the input holds text), or its
 /// working line (spinner, word, "…", timer) in the rows right above the input box. Above the

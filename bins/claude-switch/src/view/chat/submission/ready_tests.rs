@@ -1855,9 +1855,26 @@ fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written
     assert!(f.chat().clear_withheld.is_none() && f.chat().job_clear.is_none());
 }
 
-/// `/clear` typed by the handover and then held for good by the keyboard being in the terminal
-/// drawer (where the gate writes nothing): within `ENTER_WAIT` the job stops and the line comes
-/// off the input, never entered (2026-11-30: typed and never pressed, twice).
+#[test]
+fn a_split_or_padded_clear_is_not_the_handovers_exact_command() {
+    use crate::handover_in_place::Stage;
+    for input in ["/cl\r\n  ear", "/clear ", " /clear"] {
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(SECOND);
+        let token = handover_job(&mut f, Stage::Follow);
+        f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: None });
+        let now = f.now;
+        AppState::submit_slash(f.tab(), now, "/clear", false);
+        f.chat().clear_guard = None;
+        assert_eq!(f.writes(), [b"/clear".to_vec()]);
+        let writes = settle_with(&mut f, input);
+        assert!(writes.is_empty(), "{input:?}: {writes:?}");
+    }
+}
+
+/// `/clear` held by the drawer: within `ENTER_WAIT` the job stops and its line comes off the
+/// input, never entered (2026-11-30: typed and never pressed, twice).
 #[test]
 fn a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input() {
     use crate::handover_in_place::{ENTER_WAIT, Stage};
@@ -1893,13 +1910,14 @@ fn a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input() {
     let writes = settle_with(&mut f, "/clear");
     assert!(!writes.iter().any(|w| w == b"\r"), "never entered: {writes:?}");
     assert!(writes.iter().any(|w| w == b""), "the line comes off: {writes:?}");
-    assert!(f.chat().job_clear.is_none() && !f.chat().drawer_has_keyboard());
+    assert!(f.chat().job_clear.is_none() && f.chat().drawer_has_keyboard(), "keep the user's keyboard focus");
 
     // Chat switched off after the line was typed does not hold its Enter: the gate finishes the
     // job's own `/clear` (it ran from Chat; the session is cleared only by that Enter).
     let mut f = Live::new();
     typed_clear(&mut f);
-    f.chat().enabled = false;
+    assert!(f.app.set_shown_tab_chat(false));
+    f.app.tabs.active = None;
     input_holds(&mut f, "/clear");
     f.pass(SECOND);
     assert_eq!(f.writes(), [b"\r".to_vec()]);
