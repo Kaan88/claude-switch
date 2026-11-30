@@ -325,6 +325,8 @@ mod tests {
     }
 
     #[test]
+    // The app still routes the palette through the click-only calls the toolkit deprecated.
+    #[allow(deprecated)]
     fn losing_focus_ends_a_drag_in_the_palette_field() {
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.open_palette();
