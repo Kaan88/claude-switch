@@ -347,17 +347,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
-- **In-place handover stops with `/clear` typed and never entered** (owner, 2026-11-30, defect in
-  0.1.9). Twice from the skill `/switch-handover:switch-compact` ("continue in this tab"): Switch
-  wrote the summary (marked `.unopened`, held by the running window), typed `/clear` on the input
-  and never pressed Enter; no `/clear` in the transcript. "Compact and open" in a new tab from the
-  Sessions pane worked. Suspect first: the 0.1.9 hold on a typed `/clear`'s Enter while `covers()`
-  sees a record still being written (b6b05b8), with the skill's own just-ended turn still adding
-  records; also `ClearGuard`/`WITHHELD_CHANGED`, the hold while the tab is not in front, and one
-  handover at a time. Wanted: the skill-started case goes through; if it cannot, it fails within a
-  bounded time, takes `/clear` back off the input and names the saved file. Summaries whose job
-  ended without opening them should be offered, not left marked unopened.
-
 - **Claude keeps writing `GOAL STATUS: WAITING` after the goal is over** (owner, 2026-11-30,
   defect). After a goal is switched off or met, later replies still end with the status line: the
   earlier reminders stay in the conversation and Claude goes on following them. Make the reminder

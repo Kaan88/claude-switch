@@ -1063,7 +1063,21 @@ to take `/clear`, follow Claude Code to the new session and get the text as its 
 kept file therefore stays marked (or is marked, for an automatic handover) until that first message
 is taken, or until the handover stops with its notice, which names the file. A crash in between
 leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
-among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`).
+among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`). A handover that ends
+with its tab (closing the tab while the window goes on) is settled the same way: the file is kept
+and no longer marked.
+
+The handover's own `/clear` is written only while the gate may write: Chat writes nothing while the
+keyboard is in the terminal drawer (`Chat::drawer_focus`). A handover therefore takes the keyboard
+from the drawer when it starts (`show_in_place_tab`; the skill is typed there, in a tab that
+already shows Chat) and does not type `/clear` while the drawer has it again (its deadline names
+that reason). Once `/clear` is typed the session is untouched until its Enter, so that wait is
+bounded: if the gate has not entered it within `ENTER_WAIT` (20 s, held time not counted) the
+handover stops, the keyboard is released so the gate can take the line back off the input
+(Ctrl+U, as for any `/clear` it withdraws), and the notice names the saved file. A job's `/clear`
+in the gate's hands is advanced even when Chat is switched off meanwhile, so it is entered or taken
+back and never left typed. The transcript check of an automatic summary (`covers`) is not involved
+for a handover saved by the skill: it has no basis to compare.
 
 A mark names the window that wrote it: its text is the name of a lock file in the handover folder
 (`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose

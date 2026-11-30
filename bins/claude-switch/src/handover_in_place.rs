@@ -15,6 +15,10 @@ use crate::state::AppState;
 pub const CLEAR_WAIT: Duration = Duration::from_secs(90);
 /// From `/clear` until the tab has followed the CLI to the new session.
 pub const FOLLOW_WAIT: Duration = Duration::from_secs(30);
+/// From the moment Switch has typed `/clear` until Claude Code has taken it. The Enter follows the
+/// echo within a second; a `/clear` still waiting after this is taken back off the input and the
+/// handover stops (the session is untouched then).
+pub const ENTER_WAIT: Duration = Duration::from_secs(20);
 /// From following until the first message is taken.
 pub const PROMPT_WAIT: Duration = Duration::from_secs(60);
 
@@ -74,6 +78,9 @@ pub(crate) struct Seen {
     /// When the gate last refused this job's `/clear` with a notice it does not retry by itself
     /// (the session could not be checked): the step tries again, but not every tick.
     pub refused: Option<Instant>,
+    /// When the gate typed this job's `/clear` (not yet known to be entered): the clock of
+    /// `ENTER_WAIT`, which, like the step's deadline, does not run while the step is held.
+    pub typed: Option<Instant>,
     /// That last refusal was the gate's own check of the session right before writing.
     pub unchecked: bool,
     /// Another handover was in progress in another tab when this one started. Handovers go one
@@ -134,7 +141,9 @@ impl InPlace {
         match (held, self.seen.held) {
             (true, None) => self.seen.held = Some(now),
             (false, Some(since)) => {
-                self.since += now.saturating_duration_since(since);
+                let held = now.saturating_duration_since(since);
+                self.since += held;
+                self.seen.typed = self.seen.typed.map(|at| at + held);
                 self.seen.held = None;
             }
             _ => {}
@@ -323,6 +332,12 @@ impl AppState {
         self.show_tab(tab);
         // Chat for this tab only; the saved default for new tabs stays as it was.
         self.set_shown_tab_chat(true);
+        // The keyboard may still be in the terminal drawer, where the skill that started this
+        // handover was typed (Chat was already showing, so the call above changed nothing): the
+        // gate writes nothing, not even the Enter of `/clear`, while the drawer has it.
+        if let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.pane.as_mut()) {
+            pane.chat.release_drawer_focus();
+        }
     }
 
     /// What closing the window does to handovers continuing in tabs (`tab`: that tab's only).
@@ -333,7 +348,7 @@ impl AppState {
 
     /// The handover's kept file is no longer one to offer at the next start: it was delivered,
     /// or it stopped and the notice names the file.
-    fn in_place_settled(&self, job: &InPlace) {
+    pub(crate) fn in_place_settled(&self, job: &InPlace) {
         if let crate::source::Source::Real(roots) = &self.source {
             claude_switch_core::compact::mark_opened(roots, &job.saved);
         }
@@ -342,6 +357,13 @@ impl AppState {
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
         self.in_place_settled(&job);
+        // Its `/clear` still in the gate's hands is taken back off the input (or entered, if it
+        // already went): the gate does that only while the keyboard is not in the drawer.
+        if let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.pane.as_mut())
+            && pane.chat.job_clear.is_some()
+        {
+            pane.chat.release_drawer_focus();
+        }
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
         // as if never made, and so does the `/rename` waiting for its first turn.
         if let Some((new, earlier)) = &job.linked {
@@ -677,6 +699,17 @@ mod tests {
         assert_eq!(compact::unopened(&roots).unwrap(), [(old.to_owned(), second.clone())]);
         st.in_place_failed(tab, "it did");
         assert!(compact::unopened(&roots).unwrap().is_empty() && second.is_file());
+        // One that ends with its tab being closed (the window goes on) is kept, not left marked
+        // for a start that never comes while this window runs.
+        let third = start(
+            &mut st,
+            "## Goal
+
+Third.",
+        );
+        assert_eq!(compact::unopened(&roots).unwrap(), [(old.to_owned(), third.clone())]);
+        st.close_tab_now(tab);
+        assert!(compact::unopened(&roots).unwrap().is_empty() && third.is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 
