@@ -1,151 +1,137 @@
 # Changelog
 
-## Unreleased
-
-- A stopped in-place handover keeps pins, edits to the continuation's name, and other session marks.
-- Goal reminders now wait for background shells even without an output path, respect an agent's
-  interim waiting report, and withhold Enter if a new shell appears after the paste. A delayed
-  report about an earlier agent run no longer releases a handover waiting for the revived run.
-- A foreground command printing a sample launch notice no longer delays handover when its
-  structured result confirms no background task. Time behind a dialog before sending a
-  message no longer extends the wait for Claude Code to echo it.
-- Alt+Tab ends split-terminal selections, divider and conversation-scrollbar drags, and pending
-  button presses. The command palette supports the full text edit menu and mouse selection;
-  replacing a question card releases its answer field's drag.
-
-- Holding Stop across a turn change no longer stops the next turn. A click or Esc on a
-  permission card cannot answer the request that replaces it. Fast scrolling cannot skip
-  unread rows, and even a short window can scroll to the choices and Open terminal. A long
-  permission choice wraps so you can read the full folder or command it would allow.
-- Chat keeps its toolbar inside narrow columns. Opening a file over the conversation clears
-  its old buttons. Two identical queued messages now stay separate until both appear in the
-  transcript, and drawing a queued message in a sliver of space no longer crashes.
-- Copied code keeps its original text, including indented fences and zero-width characters.
-  Chat reuses measured headings and code-header positions when repainting. An invalid set of
-  patch line numbers falls back to the edit summary.
-- Resuming a session no longer makes an old, unfinished agent call look like work the new
-  process is running. Clicking an agent card still works through an unrelated update and
-  cannot open a card from a different session.
-- Chat keeps the latest reply's buttons available while the next prompt waits. The buttons
-  fit narrow columns, and laying them out no longer rescans earlier turns for every message.
-  Copy shows “Copied” for Markdown too; a Branch press cannot carry into a different transcript.
-- Conversation search finds queued and pasted messages, keeps reading after a record it cannot
-  decode within its limits, and highlights the visible part of long matches.
-- Session search handles punctuation after quoted phrases and either slash at the start of a
-  path. Changing a chip no longer turns a literal `in:…` into an unintended folder filter.
-- A goal waits for background jobs even when the launch is older than the visible chat. A
-  ten-minute timeout pauses the goal; Resume checks again before anything is typed.
-- Goal status must be the plain last line of the reminder's own answer. A handover can wait
-  safely for its first reply. The goal-over notice goes with a message in the same session,
-  including one with files attached, and counts only when Enter succeeds.
-
-- Chat checks where its next key will go, including after a paste. **Send now** needs a
-  readable empty input; a clipped permission prompt, a Rewind choice, an agent's input or
-  a selected queued message no longer takes the keys meant for a message. Multiline drafts
-  can contain terminal marks and borders without losing their Enter.
-- In Recently blocked, Chat waits when the tab header has focus, the marks disagree with
-  the footer, or Ctrl+C temporarily hides what Esc will do. A command with hidden lines
-  cannot be marked from the card.
-- Switch saves changed tabs and draft text before returning from typing or a tab click. Dismissing
-  yesterday's tabs keeps today's. Long pastes are no longer silently cut, and a draft survives
-  an ended session, a busy message box, or another window with the same session open.
-- Closing a second window keeps its unsent work and leaves the owner's tabs and settings alone.
-  Damaged files are left for repair. A crash during cleanup cannot bring back a dismissed offer.
-  Older drafts can be recovered separately; a crash during automatic reopening waits for a click
-  next time instead of repeating the launch.
-- A finished handover is marked for recovery before it is published. An automatic handover
-  about to clear a tab gets the same protection, and saving later revisions leaves it alone.
-- A new Claude tab must appear in Sessions before a handover moves the pin or deletes the
-  original. A terminal that starts but never writes a Claude transcript leaves the original alone.
-- An in-place handover follows only after Switch enters its own `/clear`, and it stops if the
-  tab changes session again. It leaves a draft of spaces alone and waits for the main composer
-  before pasting. A cancelled paste cannot send itself later.
-- Closing a handover tab keeps a current automatic summary and rolls back its unfinished link
-  without removing a pin the user just set. Pending handover files survive revision cleanup.
-  If the folder is busy on tab close, Switch keeps the text and retries the save on window exit.
-- Switching Chat off after `/clear` was typed still lets the gate finish the command. A stopped
-  job takes back only the exact `/clear` line and leaves keyboard focus where you put it.
-- Rewriting a handover keeps the previous copy until the replacement is saved. The `[cut]`
-  note at the end of a long field no longer makes an otherwise empty summary usable.
-- Two sessions waiting on half-written transcript records no longer make each other wait over
-  and over. Time spent verifying the tab no longer uses up the wait for a record to finish.
+## 0.1.10 (2026-11-30)
 
 - **A slash command can take attached files.** In Chat, a skill, plugin or custom command with files
   or pasted pictures attached now runs with their paths after your text (`/cmd args path`); a
-  pasted picture is saved as a temporary PNG first. Claude Code's own commands (`/rename`,
-  `/model`, `/clear` and so on) still refuse attachments, now with the command's name in the
-  message. Shell lines and plain messages are unchanged.
+  pasted picture is saved as a temporary PNG first. Commands of Claude Code's own that take free
+  text (`/btw`, `/goal`, `/plan`, `/compact`, `/init`, `/recap`, `/insights`, `/bug`, `/feedback`,
+  `/ultraplan`) accept them too; the others (`/rename`, `/model`, `/clear` and so on) still refuse
+  attachments, now with the command's name in the message. Shell lines and plain messages are
+  unchanged.
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest
-  environment checks.
-- Dependency: `getrandom` 0.3.4 to 0.4.3.
-- **MCP servers stay the same in every account that shares settings.** A further account used to
-  get the first account's `mcpServers` once and never again, so an entry could lose a setting (an
-  `opencode` entry lost `OPENCODE_TASKS`, and its jobs gave no notices). The user-scope list in
-  `.claude.json` is now shared by server name. Changing one server no longer undoes another
-  account's change to a different server. A new account with sharing off gets no servers.
-  Project-scope servers and sign-in details stay with their account.
-- Switch records what it is about to copy before writing account files. A busy account can miss
-  a sync and catch up later without putting everyone's old settings back. Switch checks Claude
-  Code's lock and rereads its file before changing shared preferences. Losing the sync record
-  stops sharing rather than treating stale files as new. Files with a byte-order mark also work
-  for sign-in detection and Advanced settings. A link to a file named `projects` no longer sets
-  the memory folder.
-- Chat shows a quiet local time below each message that has a recorded time, before its buttons.
-  Messages from today show the hour and minute; older ones show the date too.
-- Scrolling to the end of a long reply in Chat now shows its full Copy and Branch buttons.
-- In conversations, chips show which fields pick sessions. Picking a chip makes a real filter
-  even when the spaced form, such as `name: code-review`, was being searched as text.
-- Empty filters and empty quotes now show the same hint as an empty search box. A folder
-  filter such as `in: cornell` waits for a word before scanning transcripts.
-- Conversation search treats `/` and `\` alike without changing the displayed excerpt.
-- Sessions search no longer reads the `Ses` in `OSes` as a separate word. `HTTPServer` still
-  matches "server".
-- Chat treats Claude Code's dim “Press up to edit queued messages” hint as empty input, not
-  as a draft or a suggestion. Typing those same words still counts as text.
-- The compatibility check accepts a plain `/context` result when the CLI writes no colours.
-  It also prepares the junction for the symlink permission check before starting Claude Code.
-- **Claude stops writing `GOAL STATUS` after the goal is over.** The reminder now asks for the
-  status line in its own reply only. When a goal ends (Claude said MET, or you cleared it), Switch
-  tells Claude once, in front of your next message and never as a message of its own, that the goal
-  is over and the line is no longer wanted. A status line in a later reply starts and shows
-  nothing.
+  environment checks. Alt+Tab ends split-terminal selections, divider and conversation-scrollbar
+  drags, and pending button presses; the command palette supports the full text edit menu and mouse
+  selection; replacing a question card releases its answer field's drag. `getrandom` is 0.4.3, and
+  the repository's guide to the toolkit is in `CLAUDE.md` and `AGENTS.md`.
 - **An in-place handover no longer stops with `/clear` typed and never entered.** Started from the
   skill `/switch-handover:switch-compact` typed in the terminal drawer of a tab that already showed
-  Chat, the keyboard stayed in the drawer, where Chat writes nothing (not even the Enter of
-  `/clear`), so the line sat on Claude Code's input.
+  Chat, the keyboard stayed in the drawer, where Chat writes nothing, so the line sat on Claude
+  Code's input.
   - A handover now takes the keyboard from the drawer when it starts, and waits (naming the reason
     at its deadline) if you put it back before `/clear` is typed.
   - A `/clear` that was typed and is not entered within 20 seconds, for any reason, stops the
-    handover and names the saved file. Switch takes back only its own exact line.
+    handover and names the saved file. Switch takes back only its own exact line, and leaves
+    keyboard focus where you put it. Switching Chat off after `/clear` was typed still lets the
+    gate finish the command.
   - A handover that ends because its tab was closed is kept like a stopped one, no longer marked
     for a next start that does not come while the window runs.
-- **Crash safety**, from the reviews of 0.1.9:
-  - A window that takes a crashed first window's place but cannot read the saved tabs no longer
-    stays a second window while it holds the handover channel. It tries the read three times, and
-    if that fails it behaves like a first window that could not read them at its start: it writes
-    nothing over the file, keeps its tabs in a file of its own, and takes the first window's rows
-    in beside its own once it can read them.
+- **Handovers are bound to the verified session.** A new Claude tab must appear in Sessions before
+  a handover moves the pin or deletes the original; a terminal that starts but never writes a
+  Claude transcript leaves the original alone. An in-place handover follows only after Switch
+  enters its own `/clear`, stops if the tab changes session again, leaves a draft of spaces alone
+  and waits for the main composer before pasting; a cancelled paste cannot send itself later.
+- **A handover keeps its summary.** Closing a handover tab keeps a current automatic summary (and,
+  if the folder is busy, retries the save on window exit), and rolls back its unfinished link
+  without removing a pin or name you just set, or other session marks. Rewriting a handover keeps
+  the previous copy until the replacement is saved, pending handover files survive revision
+  cleanup, and a finished handover (or an automatic one about to clear a tab) is marked for
+  recovery before it is published. The `[cut]` note at the end of a long field no longer makes an
+  otherwise empty summary usable. Two sessions waiting on half-written transcript records no longer
+  make each other wait over and over, and time spent verifying the tab no longer uses up the wait.
+- **Claude stops writing `GOAL STATUS` after the goal is over.** The reminder now asks for the
+  status line in its own reply only. When a goal ends (Claude said MET, or you cleared it), Switch
+  tells Claude once, in front of your next message and never as a message of its own, that the goal
+  is over and the line is no longer wanted. The notice goes with a message in the same session,
+  also one with files attached, and counts only when Enter succeeds. A status line in a later reply
+  starts and shows nothing.
+- **A goal waits for all background work.** Jobs count even when the launch is older than the
+  visible chat, a shell without an output path counts, and an agent's interim waiting report is not
+  its end. After ten minutes the goal pauses (also for a shell that still runs; Resume checks again
+  before anything is typed), and a shell that appears after the reminder was pasted withholds its
+  Enter. A delayed report about an earlier agent run no longer releases a handover waiting for the
+  revived run, and a foreground command printing a sample launch notice no longer delays handover
+  when its structured result confirms no background task. A goal's status must be the plain last
+  line of the reminder's own answer, and a handover can wait safely for its first reply.
+- **Chat checks where its next key will go**, also after a paste. **Send now** needs a readable
+  empty input; a clipped permission prompt, a Rewind choice, an agent's input or a selected queued
+  message no longer takes the keys meant for a message, and multiline drafts can contain terminal
+  marks and borders without losing their Enter. Time behind a dialog before sending a message no
+  longer extends the wait for Claude Code to echo it. In Recently blocked, Chat waits when the tab
+  header has focus, the marks disagree with the footer, or Ctrl+C hides what Esc will do; a command
+  with hidden lines cannot be marked from the card.
+- **Chat cards stay tied to what they show.** Holding Stop across a turn change no longer stops the
+  next turn, and a click or Esc on a permission card cannot answer the request that replaces it.
+  Fast scrolling cannot skip unread rows, a short window can scroll to the choices and Open
+  terminal, and a long permission choice wraps so you can read the full folder or command it would
+  allow. The toolbar stays inside narrow columns, opening a file clears the old buttons, two
+  identical queued messages stay separate until both appear in the transcript, and drawing a
+  queued message in a sliver of space no longer crashes. Copied code keeps its original text,
+  including indented fences and zero-width characters; headings and code headers are measured
+  once; invalid patch line numbers fall back to the edit summary.
+- **Messages and the last reply.** Chat shows a quiet local time below each message that has a
+  recorded time, before its buttons (today: hour and minute; older: the date too). The latest
+  reply's Copy and Branch buttons stay available while the next prompt waits and show in full at
+  the end of a long reply; they fit narrow columns, laying them out no longer rescans earlier turns
+  for every message, Copy shows "Copied" for Markdown too, and a Branch press cannot carry into a
+  different transcript.
+- **Agents.** Chat's Background section shows the same agent cards as the terminal's Agents tab,
+  running agents first and newest start first within each group. An agent whose transcript was
+  written in the past two minutes shows as Running when there is no terminal-list entry or
+  recorded ending; an unfinished tool call keeps its agent Running without that limit while the
+  session's tab process is alive, and after the process exits an unrecorded ending shows as
+  Unknown. Resuming a session no longer makes an old, unfinished call look like work the new
+  process runs, and a click on an agent card works through an unrelated update and cannot open a
+  card from a different session.
+- **Search.** Session search handles punctuation after quoted phrases and either slash at the start
+  of a path, no longer reads the `Ses` in `OSes` as a separate word (`HTTPServer` still matches
+  "server"), and changing a chip no longer turns a literal `in:...` into an unintended folder
+  filter. In conversations, chips show which fields pick sessions, and picking one makes a real
+  filter even when the spaced form such as `name: code-review` was being searched as text. Empty
+  filters and empty quotes show the same hint as an empty search box, and a folder filter such as
+  `in: cornell` waits for a word before scanning transcripts. Conversation search treats `/` and
+  `\` alike without changing the displayed excerpt, finds queued and pasted messages, keeps
+  reading after a record it cannot decode within its limits, and highlights the visible part of
+  long matches.
+- **Crash safety.** Switch saves changed tabs and draft text before returning from typing or a tab
+  click. Dismissing yesterday's tabs keeps today's, long pastes are no longer silently cut, and a
+  draft survives an ended session, a busy message box, or another window with the same session
+  open.
+  - Closing a second window keeps its unsent work and leaves the owner's tabs and settings alone.
+    A window that takes a crashed first window's place but cannot read the saved tabs tries three
+    times, then behaves like a first window that could not read them: it writes nothing over the
+    file, keeps its tabs in a file of its own, and takes the first window's rows in beside its own
+    once it can read them. Damaged files are left for repair.
+  - A crash during cleanup cannot bring back a dismissed offer. Older drafts can be recovered
+    separately, tab files that ended windows left are offered also while the saved tabs cannot be
+    read, and a crash during automatic reopening waits for a click next time instead of repeating
+    the launch.
   - A draft is no longer lost when its row does not reopen (the session is gone, the question was
-    cancelled, it runs elsewhere, a new session could not be started). The row stays saved with its
-    draft until it reopens or you dismiss the offer, and the notice says so.
-  - Closing Switch no longer turns a session tab that was not verified at that moment into a new
-    conversation row. If it holds typed text, it is saved under its session, marked unverified,
-    and reopens that session with the text (or, if the session is gone, as a new conversation).
+    cancelled, it runs elsewhere, a new session could not be started): the row stays saved until
+    it reopens or you dismiss the offer, and the notice says so. Closing Switch no longer turns a
+    session tab that was not verified at that moment into a new conversation row: its text is
+    saved under its session, marked unverified, and reopens that session with the text.
   - An older draft of a session that is already open is added to that tab's box after a blank
-    line, and a tab that opens without a message box keeps the draft as a new conversation.
-  - The first message an in-place handover has staged in the message box is no longer saved as the
-    tab's draft.
-  - A tab whose program ended stays in the saves made while the window runs for a minute only
-    (enough for a Windows shutdown), instead of for the whole run.
-  - Tab files that ended windows left are offered also while the saved tabs cannot be read.
-- Chat's Background section now shows the same agent cards as the terminal's Agents tab. Both
-  lists show running agents first and sort by newest start within each group.
-- An agent whose transcript was written in the past two minutes now shows as Running when there
-  is no terminal-list entry or recorded ending. An unfinished tool call keeps its agent marked
-  Running without that time limit while the session's tab process is alive. After the process
-  exits, an unrecorded ending is shown as Unknown.
+    line, and a tab that opens without a message box keeps the draft as a new conversation. The
+    first message an in-place handover has staged is no longer saved as the tab's draft, and a tab
+    whose program ended stays in the saves made while the window runs for a minute only.
+- **Settings stay the same in every account that shares them.** A further account used to get the
+  first account's `mcpServers` once and never again, so an entry could lose a setting (an
+  `opencode` entry lost `OPENCODE_TASKS`, and its jobs gave no notices). The user-scope list in
+  `.claude.json` is now shared by server name, so changing one server no longer undoes another
+  account's change to a different server; a new account with sharing off gets no servers, and
+  project-scope servers and sign-in details stay with their account. Switch records what it is
+  about to copy before writing account files, so a busy account can miss a sync and catch up later
+  without putting everyone's old settings back; it checks Claude Code's lock and rereads its file
+  before changing shared preferences, and losing the sync record stops sharing rather than treating
+  stale files as new. Files with a byte-order mark also work for sign-in detection and Advanced
+  settings, and a link to a file named `projects` no longer sets the memory folder.
+- Chat treats Claude Code's dim "Press up to edit queued messages" hint as empty input, not as a
+  draft or a suggestion; typing those same words still counts as text. The compatibility check
+  accepts a plain `/context` result when the CLI writes no colours, and prepares the junction for
+  the symlink permission check before starting Claude Code.
 
 ## 0.1.9 (2026-11-29)
 
