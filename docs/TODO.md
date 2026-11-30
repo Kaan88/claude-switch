@@ -395,6 +395,25 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **From the owner's notes (2026-12-01; pictures in the owner's mdedit library,
+  `apps/claude-switch-image-1..4.png`):**
+  - Transparent terminal: text that Claude Code draws with its own background colour (the dim
+    grey lines such as "Shell cwd was reset…" and "Allowed by auto mode", the submitted-prompt
+    band) shows as a boxed, opaque block over the see-through background. Such backgrounds
+    should blend with the transparency (or be drawn as the default background) instead.
+  - The colour dots in the window's top left (beside the session name) sit badly: the green and
+    orange dots overlap the title area and are not aligned with each other or the text.
+  - A message's time in Chat (e.g. "22:34" under a reply) does not fade like the rest of the
+    secondary text; it should take the same dim treatment as the buttons beside it.
+  - The Background panel's agent cards show too much text: the whole last shell command (heredocs,
+    scripts, paths) fills the card. Show one or two lines, cut, with the full text on demand.
+  - Session view: give Chat the same tabs as the terminal side (Conversation, Tasks, Agents,
+    Shells, Files, Outputs) with count badges. Where the two differ, keep the better one: the
+    terminal's Files view is plainer than Chat's (which has diffs), so match both to the better
+    design and implementation.
+  - Workers tab: show MCP-task agents (OpenCode jobs) together with normal agents. OpenCode agents
+    already give message output like normal agents, so they can share one list and one card.
+
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own
   processes not counted: the same CLI on both sides, ~600-950 MB each). CPU was not comparable:
