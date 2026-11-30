@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **MCP servers stay the same in every account that shares settings.** A further account used to
+  get the first account's `mcpServers` once and never again, so an entry could lose a setting (an
+  `opencode` entry lost `OPENCODE_TASKS`, and its jobs gave no notices). The user-scope list in
+  `.claude.json` is now synced with the other shared settings: the master wins at first, a change
+  in one account goes to the others, a missing, empty or unreadable file never spreads, and only
+  that key is written. Project-scope servers are not touched.
+
 ## 0.1.9 (2026-11-29)
 
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session

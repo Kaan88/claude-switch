@@ -321,7 +321,7 @@ fn resuming_as_a_further_account_brings_its_links_and_mcp_up_to_date() {
     let work = &config.accounts[1];
     assert!(work.cli_dir.join("skills").is_dir());
     let v = read_json(&work.cli_dir.join(".claude.json")).unwrap();
-    assert!(v.get("mcpServers").is_none(), "existing Claude-owned settings are not rewritten");
+    assert_eq!(v["mcpServers"], serde_json::json!({"m": {"command": "x"}}), "the settings sync brought the servers in");
     assert!(v.get("oauthAccount").is_some(), "the account's own login stays");
 }
 
