@@ -672,7 +672,7 @@ fn a_shell_first_seen_between_goal_paste_and_echo_prevents_enter() {
 }
 
 #[test]
-fn a_shell_that_the_goal_already_waited_out_allows_the_echo_enter() {
+fn a_shell_that_outlasts_the_goal_wait_pauses_the_goal_and_sends_nothing() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut f = live();
     set(&mut f);
@@ -688,10 +688,9 @@ fn a_shell_that_the_goal_already_waited_out_allows_the_echo_enter() {
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
     tick(&mut f, goal::BACKGROUND_WAIT);
-    assert_eq!(f.writes(), paste());
-    input_holds(&mut f, &goal::nudge(GOAL));
-    tick(&mut f, SECOND);
-    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    // Never a reminder typed over running work: the goal stops and waits for the user.
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
 }
 
 #[test]

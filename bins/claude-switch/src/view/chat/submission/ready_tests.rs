@@ -2066,7 +2066,8 @@ fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written
 #[test]
 fn a_split_or_padded_clear_is_not_the_handovers_exact_command() {
     use crate::handover_in_place::Stage;
-    for input in ["/cl\r\n  ear", "/clear ", " /clear"] {
+    // The screen builder drops an ordinary leading space, so the padding is a no-break one.
+    for input in ["/cl\r\n  ear", "/clear ", "\u{a0}/clear"] {
         let mut f = Live::new();
         f.show(PLAIN_IDLE);
         f.pass(SECOND);
