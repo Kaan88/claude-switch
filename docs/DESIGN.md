@@ -654,11 +654,14 @@ agent list under the input outranks the files (a row whose status starts with it
 running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
 with no list under it clears what the list said; a screen that covers the input keeps it.
-If neither the list nor a recorded end tells, a write to the agent's own transcript in the past
-two minutes shows it as Running. That leaves some time for a quiet model response or tool call,
-but won't keep an abandoned agent marked Running indefinitely. A background launch alone cannot
-tell whether an agent survived a closed session. This fallback is for display; the goal and
-permission checks do not use it.
+If neither the list nor a recorded end tells, an unfinished tool call in the agent's own transcript
+shows it as Running as long as the verified session's tab process is alive. Calls are matched to
+results by tool use id, so one result doesn't close other calls in the same batch. Otherwise a
+write to the agent's transcript in the past two minutes suggests it is still running. A background
+launch alone cannot tell whether an agent survived a closed session. Once the tab's process exits,
+neither a pending call, a recent write, nor a stale Running row can keep the agent marked Running.
+If its ending is missing, the card says Unknown and explains that Claude Code exited. These
+fallbacks are for display; the goal and permission checks do not use them.
 
 Chat and Session view use the same conversation projection, painting and input. Prompts sit in
 right-aligned tinted bubbles; cardless answers use a palette-accent Claude mark and body-size prose

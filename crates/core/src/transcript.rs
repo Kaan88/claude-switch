@@ -172,6 +172,8 @@ pub struct Subagent {
     pub end: Option<(AgentEnd, EndSource)>,
     /// Its transcript was written recently and no loaded record says it ended. Rechecked on polls.
     pub recently_written: bool,
+    /// The latest turn in its own transcript has a tool call without a matching result.
+    pub tool_pending: bool,
     pub spawn_depth: Option<u64>,
     pub tool_use_id: Option<String>,
     pub started_at: Option<String>,
@@ -494,7 +496,8 @@ impl Reader {
             agent.info.spawn_depth = meta["spawnDepth"].as_u64();
             agent.info.tool_use_id = string(&meta["toolUseId"]);
             let (info, end) = (&mut agent.info, &mut agent.transcript_end);
-            agent.tail.append(|_, line| agent_line(info, end, line))?;
+            agent.tail.append(|_, line| agent_line(info, end, &mut agent.calls, line))?;
+            agent.info.tool_pending = agent.calls.pending();
             agent.info.end = agent.end(&self.view);
             agent.info.recently_written = agent.info.end.is_none()
                 && agent
@@ -539,12 +542,13 @@ struct AgentFollow {
     /// What the newest record of the agent's own transcript says: its final answer, an Esc, or
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
+    calls: decode::AgentCalls,
 }
 
 impl AgentFollow {
     fn new(tail: Tail, id: &str) -> Self {
         let info = Subagent { id: id.into(), ..Subagent::default() };
-        Self { tail, info, sidecar_end: None, transcript_end: None }
+        Self { tail, info, sidecar_end: None, transcript_end: None, calls: decode::AgentCalls::default() }
     }
 
     /// The session's notification first (a background agent's own report), then its foreground

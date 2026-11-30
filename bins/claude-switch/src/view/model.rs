@@ -229,6 +229,7 @@ pub struct Model {
     /// The agents the terminal's agent list shows, by id, as Chat last read it (only while the
     /// session runs in this tab).
     pub listed: BTreeMap<String, Listed>,
+    parent: super::agent_status::Parent,
     pub tasks: Vec<Task>,
     pub agent: Option<String>,
     pub has_earlier: bool,
@@ -332,6 +333,7 @@ impl Model {
             groups: vec![],
             agents: vec![],
             listed: BTreeMap::new(),
+            parent: Default::default(),
             tasks: vec![],
             agent: None,
             has_earlier: false,
@@ -476,7 +478,16 @@ impl Model {
     }
     /// What Chat says about an agent: see `agent_status`.
     pub fn agent_status(&self, agent: &Subagent) -> Status {
-        Status::of(agent, self.listed.get(&agent.id).copied())
+        Status::of(agent, self.listed.get(&agent.id).copied(), self.parent)
+    }
+
+    pub(super) fn set_agent_parent(&mut self, parent: super::agent_status::Parent) -> bool {
+        if self.parent == parent {
+            return false;
+        }
+        self.parent = parent;
+        self.revision += 1;
+        true
     }
 
     pub fn recorded_agent_status(&self, agent: &Subagent) -> Status {
