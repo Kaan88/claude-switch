@@ -125,6 +125,65 @@ Entries are added here as each branch lands.
 - **#5 toolkit guide** in `CLAUDE.md`/`AGENTS.md` (docs only).
 - How each was rebased onto main and any conflict resolutions (Sonnet).
 
+## What Astra reviewed and did (2026-11-30)
+
+Compared the merge results with both parents in `64cef24..ecc2454` (0.1.9),
+`5fd743f..b366e7d` (follow-ups), and `6e9c5c2..234e088` (PRs #3–6). In the follow-ups
+the hand resolution in `view/ui/rows.rs` keeps message times alongside the new agent cards;
+the other remerge differences were in the changelog and TODO. In #4, both the preview
+press and the answer-field press survived; the field geometry moved with the painter to
+`view/chat/question/cards.rs`. The older test supplied that geometry itself. The new one
+presses and drags the field from a painted frame, then replaces the card.
+
+- **Handover:** Reproduced losing a user's new pin and name when an early link was rolled
+  back. Rollback now compares just the installed fields. Successful delivery still moves
+  the old pin; linking immediately after `/clear` does not. The two clocks are now tested
+  together: block the window with `/clear` typed, unblock it without an echo, then echo
+  it. Enter must go once; a permanently focused drawer still times out.
+- **Submission:** A dialog that closed before a new paste could lend that paste an hour
+  of extra echo time. The wait now owns its pause. `follow_owned` still distinguishes
+  an exact goal marker from a managed rename's wrapped rows; a goal paste expires
+  behind a dialog but its Ctrl+U waits. The cut-off-call tests check the `Menu` reason on
+  a Recently blocked screen even with answer cards off, as well as which bytes were written.
+- **Background work:** Reproduced a goal pressing Enter when a shell appeared after paste,
+  a goal overlooking a shell without an output path or treating an agent's intermediate
+  report as final, and the streaming handover watcher believing printed foreground output
+  or closing a revived run on an older enveloped notification. The tests use recorded-screen
+  fixtures, transcript records and captured writes. The ten-minute shell exception remains.
+- **Input:** Focus loss now disarms a button, a split terminal selection and divider, and
+  the Sessions details reader. The palette uses the toolkit's full pointer route and its
+  edit menu, timer and cancellation. The app already masks base hover while a menu is up;
+  drawing a popup over a row is not permission to hover or click the row.
+- **Toolkit `48eedb8..7613c96`:** Reviewed the change inventory and the Windows paths used
+  here: DirectWrite and its fallback, press loss and popup routing, ConPTY close, and the
+  boundary between host defaults and opt-ins (background HWND, textarea, native children).
+  Inspected the updater/engine environment gates, fetch restrictions, atomic saves and
+  package/asset changes. The reviewed-git list in `tools/write-third-party-notices.ps1`
+  is a license/asset allowlist, not a runtime safety certificate. The viewer still
+  brings its own older toolkit revision. No toolkit source was changed.
+
+### Left for Fable
+
+- Start with `handover_in_place.rs::in_place_failed` and `marks.rs::undo_continuation`.
+  Try two real windows editing the continuation's marks while `/clear` and the first
+  message are in flight; the regression uses one window.
+- Read `submission.rs::follow_owned`, `stages.rs::hold_echo` and `goal.rs::open_tasks`
+  beside `transcript/background.rs` and `background/watch.rs`. The tail reader and the
+  streaming watcher deliberately have different history. Get a real revival/late report
+  and a legacy shell result without structured metadata; the tests use constructed records.
+- On Windows try native capture loss, a palette edit menu at the edge of a translucent
+  terminal, and the actual terminal drawer during `/clear`. Frame and state tests do not
+  establish what the desktop compositor or a live Claude Code process showed.
+- Toolkit, report only, at `7613c96`: `crates/mdshared-text/src/text/directwrite.rs:228–241`
+  clears the maps but keeps the old loader if creating/registering its replacement fails.
+  Repeated failure could retain font blobs beyond the cache reset; no COM failure was induced.
+  At `:389–392` and `:418`, extreme native bounds can overflow the area check or top
+  negation; no installed font was shown to return such bounds.
+  `crates/mdshared-ui/src/platform/background.rs:119–122` does not check the style write
+  before returning success. Switch does not request this host mode. On pre-24H2 Windows
+  check the documented synchronous fallback in `crates/mdshared-pty/src/windows.rs:110–117`
+  when terminating a still-live process fails.
+
 ## Done
 
 (none yet)

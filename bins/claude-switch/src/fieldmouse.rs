@@ -60,7 +60,7 @@ thread_local! {
     static GFX: RefCell<Option<Gfx>> = const { RefCell::new(None) };
 }
 
-fn with_gfx<R>(f: impl FnOnce(&mut Gfx) -> R) -> R {
+pub(crate) fn with_gfx<R>(f: impl FnOnce(&mut Gfx) -> R) -> R {
     GFX.with(|cell| f(cell.borrow_mut().get_or_insert_with(Gfx::new)))
 }
 
@@ -282,6 +282,9 @@ impl AppState {
         }
         let mut mouse = std::mem::take(&mut self.field_mouse);
         let changed = self.with_field(id, |field, hit| hit.is_some_and(|hit| mouse.tick(field, hit, now)));
+        if changed.is_none() {
+            mouse.cancel(); // Its field was replaced while the pointer stood still past the edge.
+        }
         self.field_mouse = mouse;
         changed.unwrap_or(false)
     }

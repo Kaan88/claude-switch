@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A stopped in-place handover keeps pins, edits to the continuation's name, and other session marks.
+- Goal reminders now wait for background shells even without an output path, respect an agent's
+  interim waiting report, and withhold Enter if a new shell appears after the paste. A delayed
+  report about an earlier agent run no longer releases a handover waiting for the revived run.
+- A foreground command printing a sample launch notice no longer delays handover when its
+  structured result confirms no background task. Time behind a dialog before sending a
+  message no longer extends the wait for Claude Code to echo it.
+- Alt+Tab ends split-terminal selections, divider and conversation-scrollbar drags, and pending
+  button presses. The command palette supports the full text edit menu and mouse selection;
+  replacing a question card releases its answer field's drag.
+
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest

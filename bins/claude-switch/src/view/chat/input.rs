@@ -575,7 +575,7 @@ impl AppState {
     /// The card's answer field and where it was last drawn, while the card is shown.
     pub(crate) fn question_field_parts(&mut self) -> Option<(&mut TextField, Option<FieldHit>)> {
         let chat = &mut self.tabs.shown_mut()?.pane.as_mut()?.chat;
-        (chat.enabled && chat.question.visible()).then(|| chat.question.field_parts())
+        (chat.enabled && chat.question.visible()).then(|| chat.question.field_parts()).filter(|(_, hit)| hit.is_some())
     }
 
     /// Gives the answer field the keyboard, as a click on it does.

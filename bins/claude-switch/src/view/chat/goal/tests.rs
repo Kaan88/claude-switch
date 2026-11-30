@@ -650,6 +650,51 @@ fn a_failed_echo_withdraws_after_the_window_can_write_again() {
 }
 
 #[test]
+fn a_shell_first_seen_between_goal_paste_and_echo_prevents_enter() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    set(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), paste());
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        tool: ItemId { offset: 10, block: 0 },
+        id: "build".into(),
+        command: "build".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    input_holds(&mut f, &goal::nudge(GOAL));
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "a gate that would refuse the paste must also refuse its Enter");
+    assert!(f.chat().goal_withdrawing());
+}
+
+#[test]
+fn a_shell_that_the_goal_already_waited_out_allows_the_echo_enter() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    set(&mut f);
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        tool: ItemId { offset: 10, block: 0 },
+        id: "server".into(),
+        command: "server".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    tick(&mut f, goal::BACKGROUND_WAIT);
+    assert_eq!(f.writes(), paste());
+    input_holds(&mut f, &goal::nudge(GOAL));
+    tick(&mut f, SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
 fn a_prompt_or_an_unsolicited_turn_can_interrupt_the_echo_but_cannot_receive_its_enter() {
     for (unsolicited, transcript_first) in [(false, false), (true, true), (true, false)] {
         let mut f = live();
@@ -2075,6 +2120,17 @@ fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_i
         tick(&mut f, SECOND);
         assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"), "{name}");
         assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "{name}: nothing is typed while it runs");
+        if tool == "Agent" {
+            all.extend([
+                serde_json::json!({"type":"system","subtype":"task_notification","task_id":id,
+                "status":"completed","summary":"Agent \"builder\" is waiting on its own background work"}),
+                rows::text("The builder is still waiting."),
+            ]);
+            transcript(&mut f, name, &all);
+            idle(&mut f);
+            tick(&mut f, SECOND);
+            assert!(f.writes().is_empty(), "the waiting agent still owes its report");
+        }
         // It reports, the notification's turn ends, and the reminder goes.
         all.extend([report(id), rows::text("The report is in.")]);
         transcript(&mut f, name, &all);
@@ -2127,13 +2183,17 @@ fn a_command_claude_code_moved_to_the_background_holds_the_reminder_until_it_rep
     use serde_json::json;
     // A build whose time ran out, as Claude Code 2.1.332 records it: the call asked for nothing,
     // the result says where the command went. In PowerShell and in Bash alike.
-    for (name, tool) in [("goal-moved-bash", "Bash"), ("goal-moved-powershell", "PowerShell")] {
+    for (name, tool) in [("goal-moved-bash", "Bash"), ("goal-moved-powershell", "PowerShell"), ("goal-no-path", "Bash")]
+    {
         let call = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
             {"type":"tool_use","id":"toolu_build","name":tool,"input":{"command":"cargo test --workspace"}}]}});
-        let moved = json!({"type":"user","toolUseResult":{"backgroundTaskId":"bbuild1","timedOutAfterMs":120_000,
+        let mut moved = json!({"type":"user","toolUseResult":{"backgroundTaskId":"bbuild1","timedOutAfterMs":120_000,
                 "stdout":"","stderr":"","interrupted":false},
             "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_build","content":
                 "Compiling fixture v0.1.0\nCommand did not complete within its 120s timeout and was moved to the background (ID: bbuild1). Output is being written to: C:\\tmp\\bbuild1.output. You will be notified when it completes. It is running now: do not start a second copy while it runs."}]}});
+        if name == "goal-no-path" {
+            moved["message"]["content"][0]["content"] = json!("No separate output path");
+        }
         let report = json!({"type":"user","turnOrigin":"task_notification","origin":{"kind":"task-notification"},
             "message":{"content":"<task-notification>\n<task-id>bbuild1</task-id>\n<status>completed</status>\n<summary>Command ended (exit code 0)</summary>\n</task-notification>"}});
         let mut f = live();

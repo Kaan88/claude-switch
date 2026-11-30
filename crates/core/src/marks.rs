@@ -25,6 +25,13 @@ impl Default for Marks {
 /// Sessions and folders, each a map of entries, each a map of fields.
 const DEPTH: usize = 3;
 
+/// Only the continuation fields an early handover link can write. Other marks (including
+/// the transcript path, which unrelated marks use too) belong to the session.
+#[derive(Debug)]
+pub struct ContinuationMarks([Option<Value>; 3]);
+
+const LINK_FIELDS: [&str; 3] = ["name", "parentSessionId", "handoverFrom"];
+
 fn decode(path: &Path, bytes: &[u8]) -> Result<Value, Refusal> {
     let mut data: Value = serde_json::from_slice(bytes).map_err(|e| io_refusal("decode", path, &e))?;
     if !data.is_object() || ["sessions", "folders"].iter().any(|k| data.get(k).is_some_and(|v| !v.is_object())) {
@@ -217,6 +224,22 @@ impl Marks {
 
     pub fn clear_handover_from(&mut self, id: &str) {
         self.clear_session_key(id, "handoverFrom");
+    }
+
+    pub fn continuation_marks(&self, id: &str) -> ContinuationMarks {
+        ContinuationMarks(LINK_FIELDS.map(|key| self.data["sessions"][id].get(key).cloned()))
+    }
+
+    /// Undo the job's changes only while they still have the values it installed.
+    pub fn undo_continuation(&mut self, id: &str, before: &ContinuationMarks, after: &ContinuationMarks) {
+        for (i, key) in LINK_FIELDS.into_iter().enumerate() {
+            if before.0[i] != after.0[i] && self.data["sessions"][id].get(key) == after.0[i].as_ref() {
+                match &before.0[i] {
+                    Some(value) => _ = self.set("sessions", id, key, value.clone()),
+                    None => self.clear_session_key(id, key),
+                }
+            }
+        }
     }
 
     /// The goal Claude Switch keeps for session `id` (`goal`): its text only. Whether it is

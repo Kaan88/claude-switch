@@ -89,6 +89,32 @@ fn text_of(st: &AppState, id: u64, pane: PaneId) -> String {
 }
 
 #[test]
+fn lost_press_in_the_second_terminal_ends_its_selection() {
+    let (mut st, id, window) = app();
+    st.split_pane(Instant::now(), id, Axis::Right);
+    st.layout_terminals(window, window, 1.0);
+    let r = st.term_area;
+    st.term_press(r.x + 10.0, r.y + 10.0, Button::Left, 1, Mods::default());
+    assert!(st.term_move(r.x + 60.0, r.y + 10.0, Mods::default()));
+    let selection = st.tabs.shown().unwrap().focused_term().selection;
+    st.pointer_lost();
+    assert!(!st.term_move(r.right(), r.bottom(), Mods::default()));
+    assert_eq!(selection, st.tabs.shown().unwrap().focused_term().selection);
+}
+
+#[test]
+fn lost_press_on_a_terminal_divider_keeps_its_position() {
+    let (mut st, id, window) = app();
+    st.split_pane(Instant::now(), id, Axis::Right);
+    st.layout_terminals(window, window, 1.0);
+    let x = st.tabs.shown().unwrap().panes.rects[0].1.right() + GAP / 2.0;
+    assert!(st.press_divider(x, window.cy()));
+    assert!(st.drag_divider(x - 40.0, window.cy()));
+    st.pointer_lost();
+    assert!(!st.drag_divider(x - 100.0, window.cy()));
+}
+
+#[test]
 fn a_new_pane_starts_in_the_tabs_folder_takes_the_keys_and_a_press_gives_them_back() {
     let (mut st, id, window) = app();
     st.split_pane(Instant::now(), id, Axis::Right);

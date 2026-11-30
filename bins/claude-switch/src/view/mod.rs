@@ -794,6 +794,9 @@ impl AppState {
     /// selection in hand ends where it got to, and a divider that moved is kept as a release
     /// keeps it.
     pub fn session_pointer_lost(&mut self) {
+        if let Some(reader) = &mut self.details_reader {
+            reader.pointer_lost();
+        }
         if self.session_view.splitter.release() {
             self.save_window();
         }

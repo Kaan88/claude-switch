@@ -150,6 +150,11 @@ impl Reader {
         self.ui.pointer_left();
     }
 
+    pub(super) fn pointer_lost(&mut self) {
+        self.pressed = false;
+        self.ui.pointer_lost();
+    }
+
     pub fn blur(&mut self) {
         self.focused = false;
         self.ui.blur();
@@ -294,6 +299,18 @@ mod tests {
         reader.draw(&mut p, &pal, (area, area), diff, (-1.0, -1.0), now, false);
         assert_eq!(reader.ui.offset(), 0.0);
         assert!(!reader.wheel(100.0, 100.0, 120.0), "at its top the wheel goes to the details");
+        // Take the actual scrollbar thumb, then lose focus over it.
+        let (x, y) = reader.ui.scrollbar_top();
+        assert!(reader.press(x, y, 1, Mods::default()));
+        assert!(reader.ui.scroll_dragging());
+        let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+        app.selected = Some(reader.id.clone());
+        app.details_reader = Some(reader);
+        app.pointer_lost();
+        let mut reader = app.details_reader.take().unwrap();
+        reader.moved(x, area.bottom());
+        assert_eq!(reader.ui.offset(), 0.0, "a move without a new press must not scroll");
+        assert!(!reader.pressed);
         // A record appended later shows on the next poll.
         let before = reader.model.items.len();
         let more = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"One more thing.\"}}\n";

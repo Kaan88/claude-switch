@@ -891,6 +891,12 @@ impl AppState {
                     || tab.in_place.is_some()
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
+                    || pane
+                        .model
+                        .shells
+                        .iter()
+                        .take(pane.model.running_shells())
+                        .any(|s| !paste.shells.contains(&s.tool))
                     || super::goal::agents_running(pane)
                     || super::question::screens::list_has_keys(&tab.term.screen)
                     || super::question::screens::agent_shown(&tab.term.screen)
@@ -1335,6 +1341,7 @@ impl AppState {
         // echo window before the command text has even gone to the PTY.
         let started = if rename { now.max(Instant::now()) } else { now };
         chat.staging.echo = Some(EchoWait {
+            blocked: None,
             stamp,
             due: started + ECHO_TIMEOUT,
             line: line.to_owned(),
@@ -2121,6 +2128,10 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     let echo_first = std::mem::take(&mut tab.pane.as_mut().unwrap().chat.echo_first);
     let goal = tab.goal.as_ref().filter(|_| echo_first).map(|goal| GoalPaste {
         session: goal.session.clone(),
+        shells: {
+            let model = &tab.pane.as_ref().unwrap().model;
+            model.shells.iter().take(model.running_shells()).map(|s| s.tool).collect()
+        },
         marker: None,
         retry_on_clean: false,
     });
@@ -2173,7 +2184,8 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         chat.error = None;
         chat.retry = None;
         let due = now + ECHO_TIMEOUT;
-        chat.staging.lines = Some(LinesWait { stamp, due, expected, text, images, into_turn, shell, goal });
+        chat.staging.lines =
+            Some(LinesWait { stamp, due, blocked: None, expected, text, images, into_turn, shell, goal });
         return;
     }
     submit_enter(tab, EnterOnly { stamp, expected, completion, images, into_turn });

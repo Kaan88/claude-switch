@@ -101,9 +101,11 @@ impl AppState {
 
     fn move_in_layer(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
         match self.pointer_layer() {
-            // The toolkit deprecated the click-only route; moving to `pointer_motion` is a follow-up.
-            #[allow(deprecated)]
-            Layer::Palette => return self.palette.as_mut().unwrap().pointer_move(x, y),
+            Layer::Palette => {
+                return crate::fieldmouse::with_gfx(|gfx| {
+                    self.palette.as_mut().unwrap().pointer_motion((x, y), cx.now(), gfx)
+                });
+            }
             Layer::Accounts => return self.accounts_dd.pointer(x, y),
             Layer::Menu => return self.menu.as_mut().unwrap().1.pointer(x, y),
             Layer::Dialog => {
@@ -197,8 +199,8 @@ impl AppState {
         if !Rect::new(0.0, 0.0, w, h).contains(x, y) {
             return Cursor::Default;
         }
-        if layer == Layer::Palette && self.palette.as_ref().is_some_and(|p| p.field_rect().contains(x, y)) {
-            return Cursor::Text;
+        if layer == Layer::Palette {
+            return self.palette.as_ref().and_then(|p| p.cursor_at((x, y))).unwrap_or(Cursor::Default);
         }
         if self.field_mouse.held().is_some() || self.over_field(x, y) {
             return Cursor::Text;
@@ -325,8 +327,35 @@ mod tests {
     }
 
     #[test]
-    // The app still routes the palette through the click-only calls the toolkit deprecated.
-    #[allow(deprecated)]
+    fn lost_press_disarms_a_button() {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.pressed = Some(Target::NewSession);
+        app.pointer_lost();
+        assert_eq!(app.pressed, None);
+    }
+
+    #[test]
+    fn lost_press_dismisses_the_palette_edit_menu() {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.open_palette();
+        let pal = *app.pal();
+        let (mut gfx, mut bitmap) = (mdshared_ui::gfx::Gfx::new(), mdshared_text::Bitmap::new(900, 600));
+        let palette = app.palette.as_mut().unwrap();
+        palette.draw(
+            &mut mdshared_ui::gfx::Painter::new(&mut bitmap, &mut gfx, 1.0),
+            &pal,
+            Rect::new(0.0, 0.0, 900.0, 600.0),
+            TITLE_H,
+            true,
+        );
+        let field = palette.field_rect();
+        palette.secondary_press((field.cx(), field.cy()), std::time::Instant::now(), &mut gfx);
+        assert!(palette.edit_menu_open());
+        app.pointer_lost();
+        assert!(!app.palette.unwrap().edit_menu_open());
+    }
+
+    #[test]
     fn losing_focus_ends_a_drag_in_the_palette_field() {
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.open_palette();
@@ -338,10 +367,11 @@ mod tests {
         palette.set_query("alpha beta");
         palette.draw(&mut p, &pal, window, TITLE_H, true);
         let field = palette.field_rect();
-        palette.press(field.x + 2.0, field.cy(), Default::default(), 1);
+        let now = std::time::Instant::now();
+        palette.pointer_press((field.x + 2.0, field.cy()), Default::default(), 1, now, &mut gfx);
         app.pointer_lost();
         let palette = app.palette.as_mut().unwrap();
-        assert!(!palette.pointer_move(field.right() - 2.0, field.cy()), "the move selects nothing");
+        assert!(!palette.pointer_motion((field.right() - 2.0, field.cy()), now, &mut gfx), "the move selects nothing");
     }
 
     #[test]

@@ -375,6 +375,9 @@ impl Background {
         let time = value["timestamp"].as_str();
         let attachment = &value["attachment"];
         if let Some(raw) = task_payload {
+            if agent_waiting(field(raw.split_once("<result>").map_or(raw, |(header, _)| header), "summary")) {
+                return true;
+            }
             if let Some((id, status)) = status_xml(raw) {
                 self.status(at, id, status, time);
             }
@@ -393,6 +396,9 @@ impl Background {
             return true;
         }
         if value["type"] == "system" && value["subtype"] == "task_notification" {
+            if agent_waiting(value["summary"].as_str()) {
+                return true;
+            }
             let task = value["task_id"].as_str().or_else(|| value["taskId"].as_str());
             if let Some((id, status)) = task.zip(
                 value["status"]
@@ -514,7 +520,7 @@ fn start(text: &str, structured: &Value) -> Option<Start> {
     let (id, output) = pair.or_else(|| {
         let rest = text.trim_start().strip_prefix("Command running in background with ID: ")?;
         let (id, output) = rest.split_once(". Output is being written to: ")?;
-        Some((id, output))
+        task.is_none_or(|task| task == id).then_some((id, output))
     })?;
     started(id, output, task == Some(id))
 }
@@ -530,11 +536,13 @@ fn start(text: &str, structured: &Value) -> Option<Start> {
 pub(super) fn moved(content: &Value, structured: &Value) -> Option<Start> {
     let id = structured["backgroundTaskId"].as_str().filter(|id| valid_id(id))?;
     let marks = [format!("(ID: {id})"), format!("with ID: {id}. ")];
-    chat::result_text(content).take(32).find_map(|text| {
+    let with_path = chat::result_text(content).take(32).find_map(|text| {
         let at = marks.iter().filter_map(|mark| text.rfind(mark.as_str())).max()?;
         let (_, output) = text[at..].split_once("Output is being written to: ")?;
         started(id, output, true)
-    })
+    });
+    // The structured id proves the shell is running independently of any path in stdout.
+    Some(with_path.unwrap_or_else(|| Start { id: id.into(), output: String::new(), sure: true }))
 }
 
 /// The task and the file its output goes to, from what follows "Output is being written to: ".
@@ -1052,6 +1060,7 @@ mod tests {
                 ("b2", r"C:\tmp\b2.output", ShellStatus::Running),
                 ("b3", r"C:\tmp\b3.output", ShellStatus::Running),
                 ("b4", r"C:\tmp\b4.output", ShellStatus::Running),
+                ("b7", "", ShellStatus::Running), // b9's output is not b7's.
             ]
         );
         // Each ends by its notification like any other.
@@ -1068,7 +1077,7 @@ mod tests {
             .filter(|s| s.status == ShellStatus::Running)
             .map(|s| s.id)
             .collect::<Vec<_>>();
-        assert_eq!(running.len(), 2);
+        assert_eq!(running.len(), 3);
         assert!(running.contains(&"b1".to_owned()) && running.contains(&"b4".to_owned()));
     }
 }
