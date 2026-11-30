@@ -2277,6 +2277,7 @@ const PROMPT_SHARE: f32 = 0.86;
 /// composer's box, and the conversation ends over it. The background agents and the denied
 /// permissions do not stop a message: they sit over the composer.
 pub(super) fn place(chat: &mut Chat, model: &Model) {
+    chat.question.hit = None; // Only a field painted in this frame may take a drag.
     let frame = chat.layout.box_frame;
     let inner_w = (frame.w - 2.0 * cards::INSET).max(1.0);
     if let Some(Kind::Question(Some(questions))) = pending(model).map(|p| p.kind)

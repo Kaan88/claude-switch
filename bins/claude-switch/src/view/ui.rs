@@ -191,6 +191,12 @@ impl Ui {
         if self.chat { chat_pad(self.area.w) } else { PAD }
     }
 
+    #[cfg(test)]
+    pub(super) fn scrollbar_top(&self) -> (f32, f32) {
+        let track = self.scrollbar.unwrap().track;
+        (track.cx(), track.y + 1.0)
+    }
+
     /// Where the conversation's text goes in a Chat conversation area at `x`, `width` wide:
     /// `(left, width)`. The composer and the cards are laid out on it before the frame is drawn.
     pub(super) fn column_for(&self, x: f32, width: f32) -> (f32, f32) {

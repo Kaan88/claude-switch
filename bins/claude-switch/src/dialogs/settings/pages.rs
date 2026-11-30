@@ -499,6 +499,13 @@ impl Settings {
         SettingsEvent::Form(self.form.release(x, y))
     }
 
+    pub(crate) fn cancel(&mut self) -> SettingsEvent {
+        self.pressed = None;
+        self.swatch_pressed = None;
+        self.cancel_peek();
+        SettingsEvent::Form(self.form.cancel())
+    }
+
     pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         if self.peeking() {
             return false;

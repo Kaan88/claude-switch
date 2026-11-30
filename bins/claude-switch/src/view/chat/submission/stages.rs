@@ -36,6 +36,7 @@ pub(super) enum Completion {
 }
 
 pub(super) struct EchoWait {
+    pub blocked: Option<Instant>,
     pub stamp: Stamp,
     pub due: Instant,
     pub line: String,
@@ -96,6 +97,8 @@ pub(super) struct Owned {
 
 pub(super) struct GoalPaste {
     pub session: String,
+    /// Shell launches the goal already waited out before allowing this paste.
+    pub shells: std::collections::BTreeSet<claude_switch_core::transcript::ItemId>,
     /// The first fresh marker seen during echo, never inferred during withdrawal.
     pub marker: Option<String>,
     pub retry_on_clean: bool,
@@ -145,6 +148,7 @@ pub(in crate::view::chat) enum CommandResult {
 
 /// A pasted message waiting to show on the input before Enter.
 pub(super) struct LinesWait {
+    pub blocked: Option<Instant>,
     pub stamp: Stamp,
     pub due: Instant,
     pub expected: String,
@@ -254,9 +258,6 @@ pub(in crate::view::chat) struct Staging {
     pub(super) unseen: Option<String>,
     /// What became of the last such command (for the one who asked for it, a `/rename`).
     pub(in crate::view::chat) result: Option<CommandResult>,
-    /// Since when the window has taken no writes while text typed by Chat waits to show on the
-    /// CLI input (`lines`, `echo`): that time is added to their deadlines.
-    pub(super) blocked: Option<Instant>,
 }
 
 impl Staging {
@@ -266,18 +267,19 @@ impl Staging {
     /// the handover itself, with the session already cleared). A managed `/rename` keeps its
     /// own rule (it is withdrawn and tried again).
     pub(super) fn hold_echo(&mut self, now: Instant, may_write: bool) {
-        if !may_write {
-            self.blocked.get_or_insert(now);
-        } else if let Some(since) = self.blocked.take() {
-            let held = now.saturating_duration_since(since);
-            // A goal's paste keeps its own rule: it fails at its deadline and is withdrawn once
-            // the window can write again.
-            if let Some(wait) = self.lines.as_mut().filter(|wait| wait.goal.is_none()) {
-                wait.due += held;
+        let hold = |due: &mut Instant, blocked: &mut Option<Instant>| {
+            if !may_write {
+                blocked.get_or_insert(now);
+            } else if let Some(since) = blocked.take() {
+                *due += now.saturating_duration_since(since);
             }
-            if let Some(wait) = self.echo.as_mut().filter(|wait| !wait.rename) {
-                wait.due += held;
-            }
+        };
+        // A goal's paste expires even while blocked. Each ordinary wait owns its own clock.
+        if let Some(wait) = self.lines.as_mut().filter(|wait| wait.goal.is_none()) {
+            hold(&mut wait.due, &mut wait.blocked);
+        }
+        if let Some(wait) = self.echo.as_mut().filter(|wait| !wait.rename) {
+            hold(&mut wait.due, &mut wait.blocked);
         }
     }
 }

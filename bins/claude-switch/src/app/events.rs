@@ -64,6 +64,11 @@ impl App for AppState {
             }
             Event::Press { x, y, button: Button::Left, clicks } => self.press(cx, x, y, clicks),
             Event::Release { x, y, button: Button::Left } => self.release(cx, x, y),
+            Event::Press { x, y, button: Button::Right, .. } if self.palette.is_some() => {
+                let p = self.palette.as_mut().unwrap();
+                let o = crate::fieldmouse::with_gfx(|gfx| p.secondary_press((x, y), cx.now(), gfx));
+                self.palette_outcome(cx, o);
+            }
             Event::Press { x, y, button: Button::Right, .. } if self.field_menu(x, y, cx.now()) => {}
             Event::Press { x, y, button, clicks } => {
                 self.field_mouse.cancel();
@@ -108,7 +113,9 @@ impl App for AppState {
             Event::Wheel { dy, .. } => {
                 let (x, y) = self.mouse;
                 if let Some(p) = &mut self.palette {
-                    p.wheel(dy);
+                    if !p.edit_menu_open() {
+                        p.wheel(dy);
+                    }
                 } else if self.accounts_dd.is_open() {
                     self.accounts_dd.wheel(x, y, dy);
                 } else if let Some((_, menu)) = &mut self.menu {
@@ -177,6 +184,9 @@ impl App for AppState {
                 self.retheme();
             }
             Event::Wake(now) => {
+                if self.palette.as_mut().is_some_and(|p| crate::fieldmouse::with_gfx(|gfx| p.tick_text(now, gfx))) {
+                    cx.request_redraw_all();
+                }
                 if self.scroll_wake_due(now) {
                     cx.request_redraw_all();
                 }

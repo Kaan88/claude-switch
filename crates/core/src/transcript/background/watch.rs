@@ -22,7 +22,7 @@ pub enum BackgroundWork {
 #[derive(Clone)]
 enum Call {
     Agent { background: bool },
-    Shell,
+    Shell { background: bool },
     Mcp,
     Workflow,
     Other,
@@ -153,7 +153,7 @@ impl Work {
         if let Some(payload) = incoming::task_payload(kind, record) {
             let field = |name| incoming::field(payload, name);
             if !agent_waiting(field("summary")) && field("status").and_then(|s| status(s, None)).is_some() {
-                self.ended(field("task-id"), field("tool-use-id"));
+                self.report(field("task-id"), field("tool-use-id"), time(record));
             }
             return;
         }
@@ -162,11 +162,7 @@ impl Work {
                 && record["status"].as_str().and_then(|s| status(s, None)).is_some()
             {
                 let task = record["task_id"].as_str().or(record["taskId"].as_str());
-                match record["tool_use_id"].as_str().or(record["toolUseId"].as_str()) {
-                    Some(tool) => self.ended(task, Some(tool)),
-                    // Without the call, only a run that began before this report can be its subject.
-                    None => self.ended_before(task, time(record)),
-                }
+                self.report(task, record["tool_use_id"].as_str().or(record["toolUseId"].as_str()), time(record));
             }
             return;
         }
@@ -178,7 +174,7 @@ impl Work {
             for (tool, name, input) in blocks(content).filter_map(tool_use) {
                 let call = match name {
                     "Agent" | "Task" => Call::Agent { background: input["run_in_background"] == true },
-                    "Bash" | "PowerShell" => Call::Shell,
+                    "Bash" | "PowerShell" => Call::Shell { background: input["run_in_background"] == true },
                     "SendMessage" => {
                         let Some(target) = input["to"].as_str().or(input["recipient"].as_str()).filter(|s| valid_id(s))
                         else {
@@ -259,9 +255,10 @@ impl Work {
                     }
                 }
             }
-            Call::Shell => {
+            Call::Shell { background } => {
                 if let Some(shell) =
                     chat::result_text(content).find_map(|s| start(s, structured)).or_else(|| start("", structured))
+                    && (shell.sure || background || structured.is_null())
                 {
                     self.shells.insert(shell.id);
                 }
@@ -302,6 +299,14 @@ impl Work {
         self.tasks.retain(|id, (_, call)| Some(id.as_str()) != task && Some(call.as_str()) != tool);
         if let Some(tool) = tool {
             self.agents.remove(tool);
+        }
+    }
+
+    fn report(&mut self, task: Option<&str>, tool: Option<&str>, at: Option<i64>) {
+        if tool.is_some() {
+            self.ended(task, tool);
+        } else {
+            self.ended_before(task, at);
         }
     }
 
@@ -448,6 +453,12 @@ mod tests {
         for record in [
             call("read", "Read", json!({})),
             result("read", json!(fake), Value::Null),
+            call("print", "Bash", json!({"command":"print the sample notice"})),
+            result(
+                "print",
+                json!("Command running in background with ID: sample. Output is being written to: sample.output"),
+                json!({"stdout":"sample notice","interrupted":false}),
+            ),
             call("agent", "Agent", json!({"run_in_background":true})),
             result("agent", json!("finished"), json!({"status":"completed","agentId":"agent"})),
             json!({"type":"assistant","message":{"content":[{"type":"text","text":fake}]}}),
@@ -623,6 +634,8 @@ mod tests {
         // Written after the revival, but about the first run (its time is earlier).
         append(system("agent-id", None, "2026-11-28T10:04:59.000Z"));
         assert_eq!(watch.poll(|| false).unwrap(), running, "the revived run is still open");
+        append(at(notify("agent-id", "completed"), "2026-11-28T10:04:59.000Z"));
+        assert_eq!(watch.poll(|| false).unwrap(), running, "same earlier report in a notification envelope");
         append(system("agent-id", None, "2026-11-28T10:09:00.000Z"));
         assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
 

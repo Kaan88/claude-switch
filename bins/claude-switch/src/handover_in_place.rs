@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::Session;
+use claude_switch_core::marks::ContinuationMarks;
 
 use crate::state::AppState;
 
@@ -62,7 +63,15 @@ pub struct InPlace {
     pub(crate) seen: Seen,
     /// The new session was linked when the tab followed it (`in_place_link`): its id, and the
     /// session the old one was marked handed over to before, for taking the link back.
-    pub linked: Option<(String, Option<String>)>,
+    pub linked: Option<EarlyLink>,
+}
+
+#[derive(Debug)]
+pub struct EarlyLink {
+    new: String,
+    earlier: Option<String>,
+    before: ContinuationMarks,
+    after: ContinuationMarks,
 }
 
 /// What a job's steps have seen so far.
@@ -366,11 +375,16 @@ impl AppState {
         }
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
         // as if never made, and so does the `/rename` waiting for its first turn.
-        if let Some((new, earlier)) = &job.linked {
-            self.marks.forget(new);
-            match earlier {
-                Some(to) => _ = self.marks.set_handed_over_to(&job.from_session, to),
-                None => self.marks.clear_handed_over_to(&job.from_session),
+        if let Some(EarlyLink { new, earlier, before, after }) = &job.linked {
+            if let Err(e) = self.refresh_marks() {
+                self.error("Could not read session marks", e);
+            }
+            self.marks.undo_continuation(new, before, after);
+            if self.marks.handed_over_to(&job.from_session).is_some_and(|to| to.eq_ignore_ascii_case(new)) {
+                match earlier {
+                    Some(to) => _ = self.marks.set_handed_over_to(&job.from_session, to),
+                    None => self.marks.clear_handed_over_to(&job.from_session),
+                }
             }
             self.save_marks();
             if let Some(t) = self.tabs.get_mut(tab)
@@ -407,18 +421,28 @@ impl AppState {
         if job.linked.is_some() {
             return;
         }
-        let earlier = self.marks.handed_over_to(&job.from_session).map(str::to_owned);
         let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
-        self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
+        if let Err(e) = self.refresh_marks() {
+            self.error("Could not read session marks", e);
+        }
+        let earlier = self.marks.handed_over_to(&from_session).map(str::to_owned);
+        let before = self.marks.continuation_marks(new);
+        let after = self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
         if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
-            job.linked = Some((new.to_owned(), earlier));
+            job.linked = Some(EarlyLink { new: new.to_owned(), earlier, before, after });
         }
     }
 
     /// Marks `new` as the continuation of `from`, named `name`, saves marks.json, and queues
     /// Claude Code's own `/rename` for the new session's first turn (once). With `move_pin`
     /// (the handover is done) a pin of `from` moves to `new` in the same save.
-    fn link_continuation(&mut self, tab: u64, new: &str, (from, from_name, name): (&str, &str, &str), move_pin: bool) {
+    fn link_continuation(
+        &mut self,
+        tab: u64,
+        new: &str,
+        (from, from_name, name): (&str, &str, &str),
+        move_pin: bool,
+    ) -> ContinuationMarks {
         let account = self.tabs.get(tab).and_then(|t| t.account.clone());
         let cwd = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).map(|j| j.cwd.clone());
         let file = account
@@ -448,6 +472,8 @@ impl AppState {
         // The session is continued: nothing would set these links again, so a failed save keeps
         // them and tries again (and any later save writes them).
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
+        // A save may take a concurrent window's edit. Only the values we wrote are ours to undo.
+        let installed = self.marks.continuation_marks(new);
         self.save_marks();
         // Claude Code's own name follows (item 39): `/rename` at the next idle prompt, through the
         // Chat view's slash gate, once the first message has gone.
@@ -457,6 +483,7 @@ impl AppState {
             t.cli_rename = Some(crate::tabs::CliRename::after_handover(new, name));
             t.cli_rename_status = Some("Waiting for the handover's first turn.");
         }
+        installed
     }
 
     /// The first message was taken: link the new session as the old one's continuation.

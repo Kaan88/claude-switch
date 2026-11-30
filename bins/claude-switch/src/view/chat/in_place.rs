@@ -807,10 +807,14 @@ mod tests {
         assert_eq!(r.stage(), Some(Stage::Prompt));
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
         // The first message is never taken: the deadline stops it, and the links go back.
+        r.st.marks.pin(NEW, &r.root, true);
+        r.st.marks.rename(NEW, &r.root, "My own title");
         assert!(r.st.in_place_tick(now + crate::handover_in_place::PROMPT_WAIT));
         assert!(r.tab().in_place.is_none());
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(earlier), "the earlier handover's mark is back");
         assert_eq!(r.st.marks.parent(NEW), None);
+        assert!(r.st.marks.pinned(NEW), "rolling back a link must not unpin the user's session");
+        assert_eq!(r.st.marks.name(NEW), Some("My own title"));
         assert!(r.tab().cli_rename.is_none(), "no /rename for a session the handover never reached");
     }
 

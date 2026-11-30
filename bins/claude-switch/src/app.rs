@@ -64,6 +64,7 @@ impl AppState {
             self.usage.popup.due,
             self.usage.cache_retry_at().filter(|_| self.config.show_usage),
             self.field_deadline(),
+            self.palette.as_ref().and_then(|p| p.text_deadline()),
             self.handover_held(cx.now()),
         ]
         .into_iter()
@@ -277,6 +278,11 @@ impl AppState {
             return;
         };
         let (mods, text) = (k.mods, k.text.as_deref());
+        if let Some(p) = self.palette.as_mut().filter(|p| p.edit_menu_open()) {
+            let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&name, mods, text, gfx));
+            self.palette_outcome(cx, o);
+            return;
+        }
         if self.source.is_demo() && self.usage.demo_echo && name == KeyName::F(8) && mods.none() {
             self.open_usage(now, false);
             return;
@@ -300,7 +306,7 @@ impl AppState {
             return;
         }
         if let Some(p) = &mut self.palette {
-            let o = p.key(&name, mods, text);
+            let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&name, mods, text, gfx));
             self.palette_outcome(cx, o);
             return;
         }
@@ -462,9 +468,9 @@ impl AppState {
         self.tip.press(hover);
         let bar = Bar::layout(cx.size().0);
         if let Some(p) = &mut self.palette {
-            // The toolkit deprecated the click-only route; moving to `pointer_press` is a follow-up.
-            #[allow(deprecated)]
-            let o = p.press(x, y, cx.mods(), clicks.min(3) as u8);
+            let o = crate::fieldmouse::with_gfx(|gfx| {
+                p.pointer_press((x, y), cx.mods(), clicks.min(3) as u8, cx.now(), gfx)
+            });
             self.palette_outcome(cx, o);
             return;
         }
@@ -564,6 +570,11 @@ impl AppState {
     }
 
     fn release(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
+        if let Some(p) = &mut self.palette {
+            let o = crate::fieldmouse::with_gfx(|gfx| p.pointer_release((x, y), cx.now(), gfx));
+            self.palette_outcome(cx, o);
+            return;
+        }
         if self.field_release(x, y, cx.now()) || self.folder_scroll_release() {
             return;
         }
@@ -603,11 +614,6 @@ impl AppState {
             self.save_window();
             return;
         }
-        if let Some(p) = &mut self.palette {
-            let o = p.release(x, y);
-            self.palette_outcome(cx, o);
-            return;
-        }
         if self.accounts_dd.is_open() || self.accounts_dd.pressed() {
             let bar = Bar::layout(cx.size().0);
             let o = self.accounts_dd.release(bar.account, x, y);
@@ -637,6 +643,7 @@ impl AppState {
     /// release (winit reports none when the capture goes), so every drag and press ends here as
     /// if it were let go off every control: what a drag reached stays, nothing is clicked.
     pub(crate) fn pointer_lost(&mut self) {
+        self.pressed = None;
         self.field_mouse.cancel();
         self.folder_scroll_release();
         self.tabs.drag = None;
@@ -645,16 +652,19 @@ impl AppState {
             self.save_window();
         }
         self.session_pointer_lost();
+        self.release_divider();
         if let Some(tab) = self.tabs.shown_mut() {
             tab.term.stop_pointer();
+            for (_, term) in &mut tab.panes.extra {
+                term.stop_pointer();
+            }
         }
         if let Some(p) = &mut self.palette {
-            // Off every row: always `Outcome::None`, so nothing is chosen.
-            p.release(-1.0, -1.0);
+            p.cancel();
         }
         self.accounts_dd.cancel();
         if let Some(Dialog::Settings(form)) = &mut self.dialog {
-            let o = form.release(-1.0, -1.0);
+            let o = form.cancel();
             dialogs::settings_event(self, o);
         }
     }

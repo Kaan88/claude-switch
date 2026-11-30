@@ -1782,6 +1782,22 @@ fn a_clear_in_flight_when_its_handover_stops_is_taken_back_not_entered() {
 }
 
 #[test]
+fn idle_time_behind_a_dialog_is_not_added_to_a_later_echo() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    f.app.progress_chat_tabs(f.now, false);
+    f.now += SECOND * 3600;
+    // Close the dialog and send before the next periodic gate tick.
+    f.send("first line\nsecond line");
+    assert_eq!(f.writes().len(), 1);
+    input_holds(&mut f, "[Pasted text #1 +1 lines]");
+    f.pass(ECHO_TIMEOUT + SECOND);
+    assert!(f.writes().is_empty(), "never Enter an echo first observed after its own deadline");
+    assert_eq!(f.chat().error, Some(LINES_TIMEOUT));
+}
+
+#[test]
 fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written() {
     use crate::handover_in_place::Stage;
     use std::io::Write as _;
@@ -1805,12 +1821,21 @@ fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written
     // has to show the line do not pass meanwhile, and its Enter goes once the window is back.
     let mut f = typed(&file);
     let now = f.now;
+    f.tab().in_place.as_mut().unwrap().seen.typed = Some(now);
     f.app.progress_chat_tabs(now, false);
+    f.app.in_place_tick_in(now, false);
     f.now += SECOND * 3600;
     let now = f.now;
     f.app.progress_chat_tabs(now, false);
+    f.app.in_place_tick_in(now, false);
     assert!(f.chat().error.is_none() && f.chat().job_clear.is_some(), "not given up");
     assert!(f.writes().is_empty() && f.chat().clear_withheld.is_none());
+    // Unblock before the echo appears: both the gate's five seconds and the handover's
+    // twenty seconds must resume, or the handover drops ownership before Enter.
+    f.pass(SECOND / 10);
+    let back = f.now;
+    f.app.in_place_tick_in(back, true);
+    assert!(f.writes().is_empty() && f.tab().in_place.is_some());
     input_holds(&mut f, "/clear");
     f.pass(SECOND);
     assert_eq!(f.writes(), [b"\r".to_vec()]);

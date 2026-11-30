@@ -497,6 +497,11 @@ strip under the top bar shows the tabs; with no terminal tab it is hidden and th
 shows it as running in this app. Closing a tab whose program runs asks first; closing the window with
 running tabs asks once for all of them. Dropping a tab's pseudo-terminal ends its program.
 
+The command palette's query supports drag selection, edge scrolling, triple-click and its own
+right-click edit menu. Losing focus cancels held controls, including a split terminal's
+selection or divider and the Sessions details reader's scrollbar, without clicking anything.
+An answer field that disappears when its question card changes also gives up the drag.
+
 **OpenCode tabs.** The palette's **New OpenCode tab…** opens the New session picker with the folder
 only (no account or app) and starts the owner's normal OpenCode there: `opencode_cli::find_program`
 (native `opencode.exe`), the plain shell's sanitized environment (Claude Code's config and session
@@ -1207,15 +1212,16 @@ process, so this attachment and every later one in that process count as unverif
 automatic handover pauses after the wait below and offers the manual command. A new process
 carries nothing and starts verified.
 
-A matching terminal notification or task result closes a background job. A system
-`task_notification` record that names no call closes only a run that began before it (by the
+A matching terminal notification or task result closes a background job. A system or enveloped
+task notification that names no call closes only an agent run that began before it (by the
 records' times), so a report about an earlier run leaves a run revived by **SendMessage** open;
 without times it closes the run. An agent launch with no structured result counts when it ran
 in the background or its first text block starts with Claude Code's exact "Async agent launched
 successfully." and names the agent on an `agentId:` line in that same block; a foreground
 answer that only starts like it is not a launch. A successful
 **TaskStop** closes the named task even without a notification. Shell calls moved automatically
-by Claude Code count as background work even without an output path. A "completed" notification
+by Claude Code count as background work even without an output path. An ordinary foreground
+command whose structured result names no task cannot create a task just by printing a launch notice. A "completed" notification
 saying an agent is waiting on its own background work leaves it open; a successful **SendMessage**
 that resumes an agent starts a new run. The tab shows what Switch is waiting for, and
 a new eligible poll resumes automatic handover when the work is closed. It waits up to two minutes
@@ -1399,7 +1405,8 @@ tab queues it again; it is never sent before the gate allows it. A step that doe
 time, a process that ends, a tab that changes session before `/clear`, or a Claude Code that draws
 its full-screen view (where Chat cannot send) stops it with the reason; the early links are then
 taken back (the old session's earlier handed-over mark is restored) and the queued `/rename`
-dropped, so a stopped handover leaves the marks as before; nothing else is sent, and the notice
+dropped. Only the link fields the job installed are rolled back; a new pin, edited name or
+other mark on the continuation is kept. Nothing else is sent, and the notice
 names the saved handover file, which is kept either way (an automatic summary still in memory is saved then, while the session is unchanged; see above).
 
 ## A goal kept by Switch
@@ -1488,7 +1495,9 @@ allows it; a server left running must not hold the goal for good. A background s
 `Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
 while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
 one the user sent there with Ctrl+B (a long build or test run most often gets there the first
-way, and Claude then ends its turn to wait for it). A subagent still listed as
+way, and Claude then ends its turn to wait for it). A structured task ID counts even without
+an output path; a path printed for another ID is never adopted. An agent's interim report that
+it is waiting on its own background work does not release the reminder. A subagent still listed as
 running after the wait pauses the goal instead, since the agent may ask for permission. Switch
 also holds reminders while an MCP background task of the goal's is open. The result of a
 recorded MCP call names the task it moved to the background, and a notification with that task
@@ -1545,7 +1554,8 @@ waiting for it".
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
 line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
-permission prompt nor a new turn gets the Enter. The box is locked only while the send is staged.
+permission prompt nor a new turn gets the Enter. A shell first seen between paste and echo
+also interrupts it; a shell the goal already waited out does not. The box is locked only while the send is staged.
 If nothing was typed, Switch drops the draft and tries again later. The staging records what
 became of the paste (entered, withdrawn after a delivery, or not entered) where it ends, and the
 goal counts a reminder only when Enter went on its echo, never from what the box shows: an echo
@@ -2757,7 +2767,9 @@ Text the user typed in the terminal is never cleared, and no text is cleared wit
 A minimized window, an open dialog or another blocking window overlay pauses automatic writes in
 every tab. The five seconds Claude Code has to show a pasted message or a typed command on its
 input do not pass meanwhile (giving up would leave the text there), nor do an in-place handover's
-step deadlines and its automatic Read (see Continuing in place); the gate's other stage deadlines
+step deadlines and its automatic Read (see Continuing in place). Only a wait already in progress
+can earn this extra time. A goal reminder still expires on time and waits for permission to write
+before withdrawing its own text. The gate's other stage deadlines
 still run, and a managed `/rename` keeps its own rule. **Cancel** unlocks a held draft without sending. No path
 overrides a recognized permission question, a pending tool or a menu. Direct terminal input cancels a queued or staged send, and samples a
 transcript byte watermark before writing so a buffered earlier prompt cannot rearm Chat.

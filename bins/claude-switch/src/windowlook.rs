@@ -129,6 +129,14 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
     }
     if let Some(palette) = &mut st.palette {
         let t = cx.anim().value_from("palette-enter", 0.0_f32, 1.0, document::MENU.enter);
+        if palette.edit_menu_open() {
+            // The field's popup can extend beyond the palette card (even on a translucent terminal).
+            palette.draw_presence(p, &pal, window, TITLE_H, true, t);
+            if t < 1.0 {
+                cx.animating(palette.presence_bounds());
+            }
+            return;
+        }
         let r = palette.layout(window, TITLE_H);
         mdshared_ui::anim::pop(p, r.inset(-18.0), t, (0.0, -mdshared_ui::menu::MENU_DROP), |p| {
             cards.draw(p, r, pal.popup_line, |p| palette.draw(p, &pal, window, TITLE_H, true));

@@ -1276,6 +1276,24 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[test]
+    fn a_drag_on_the_painted_answer_ends_when_a_fieldless_card_replaces_it() {
+        let (_demo, mut st, id, now) = window(("A question", "One choice first.", ""), shots::QUESTION);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        chat(&mut st, id).question.field.set_text("one two three");
+        shots::frame_at(&mut st, &mut anim, now, WINDOW);
+        let field = card_hits(&st).into_iter().find(|(_, h)| *h == Hit::Field).unwrap().0;
+        assert!(st.field_press(field.x + 1.0, field.cy(), Default::default(), now));
+        assert_eq!(st.field_drag(field.right() - 1.0, field.cy(), now), Some(true));
+        assert_eq!(chat(&mut st, id).question.field.selected_text(), "one two three");
+        let next = shots::show(&mut st, id, crate::view::chat::question::screens::recorded::BLOCKED_ONE, now);
+        shots::frame_at(&mut st, &mut anim, next, WINDOW);
+        assert!(chat(&mut st, id).question.visible());
+        assert!(!card_hits(&st).iter().any(|(_, hit)| *hit == Hit::Field));
+        st.field_drag(field.x, field.cy(), next);
+        assert_eq!(st.field_drag(field.right(), field.cy(), next), None, "the vanished field no longer owns the mouse");
+    }
+
     /// The CLI's menu for a question has rows for "Type something." and "Chat about this"; the
     /// card showed them as choices and again as a field and a button. Each is there once.
     #[test]
