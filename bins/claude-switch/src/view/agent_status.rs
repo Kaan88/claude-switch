@@ -3,10 +3,11 @@
 //! view's header, the Agents page).
 //!
 //! The files tell how an agent ended (`transcript::AgentEnd`: a notification, its call's result,
-//! its sidecar, its own transcript's end). None of them says it still runs: Claude Code marks only
-//! an end. While the session runs in a tab, the terminal's agent list under the input does: a row
+//! its sidecar, its own transcript's end). While the session runs in a tab, the terminal's list
+//! under the input can say it is still running: a row
 //! whose status starts with how long it has run is running, "stopped …" stopped. That list shows
-//! background agents only.
+//! background agents only. A pending tool call and a live parent also show an agent is running;
+//! if neither tells, recent transcript writes suggest it. An exited parent rules out running.
 
 use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent};
 use mdshared_ui::gfx::Rgb;
@@ -41,6 +42,15 @@ pub enum Listed {
     Stopped,
 }
 
+/// The process behind a tab attached to this session, not a guess from its transcript.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Parent {
+    #[default]
+    Unverified,
+    Running,
+    Exited,
+}
+
 /// The three plain states, and `Unknown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -61,12 +71,31 @@ pub struct Status {
     pub why: &'static str,
 }
 
-pub const UNKNOWN_WHY: &str = "Nothing tells: the loaded files record no end for it, its transcript stops \
-     mid-step, and the terminal's agent list does not show it. It may still run, or it was cut off \
-     without a record (a closed session).";
+pub const UNKNOWN_WHY: &str = "No end is recorded, the transcript has no recent writes, and the terminal's \
+     agent list does not show it. It may still run or have been cut off.";
 
 impl Status {
-    pub fn of(agent: &Subagent, listed: Option<Listed>) -> Self {
+    pub(super) fn of(agent: &Subagent, listed: Option<Listed>, parent: Parent) -> Self {
+        let recorded =
+            Self::recorded(agent, listed.filter(|&state| parent != Parent::Exited || state != Listed::Running));
+        if recorded.state != State::Unknown {
+            return recorded;
+        }
+        if parent == Parent::Exited {
+            return Self { why: "Claude Code exited without recording how the agent ended.", ..recorded };
+        }
+        let why = if parent == Parent::Running && agent.tool_pending {
+            "Its transcript shows a tool call without a result, and the tab's Claude Code process is still running."
+        } else if agent.recently_written {
+            "Its transcript was written in the past two minutes, and no end is recorded."
+        } else {
+            return recorded;
+        };
+        Self { state: State::Running, word: "Running", why }
+    }
+
+    /// Explicit evidence only, for decisions that should not depend on a file's freshness.
+    pub fn recorded(agent: &Subagent, listed: Option<Listed>) -> Self {
         let status = |state, word, why| Status { state, word, why };
         match (listed, agent.end) {
             (Some(Listed::Running), _) => {
@@ -121,17 +150,59 @@ mod tests {
         Subagent { id: "a".into(), end, ..Subagent::default() }
     }
 
+    fn shown(agent: &Subagent, listed: Option<Listed>) -> Status {
+        Status::of(agent, listed, Parent::Unverified)
+    }
+
     #[test]
     fn the_list_wins_then_the_files_and_unknown_only_without_either() {
         let finished = agent(Some((AgentEnd::Finished, EndSource::Sidecar)));
-        assert_eq!(Status::of(&finished, None).word, "Finished");
-        assert_eq!(Status::of(&finished, Some(Listed::Running)).state, State::Running);
+        assert_eq!(shown(&finished, None).word, "Finished");
+        assert_eq!(shown(&finished, Some(Listed::Running)).state, State::Running);
         let stopped = agent(Some((AgentEnd::Interrupted, EndSource::Transcript)));
-        assert_eq!(Status::of(&stopped, None).state, State::Stopped);
-        assert_eq!(Status::of(&stopped, None).word, "Interrupted");
-        assert_eq!(Status::of(&agent(None), Some(Listed::Stopped)).word, "Stopped");
-        let unknown = Status::of(&agent(None), None);
+        assert_eq!(shown(&stopped, None).state, State::Stopped);
+        assert_eq!(shown(&stopped, None).word, "Interrupted");
+        assert_eq!(shown(&agent(None), Some(Listed::Stopped)).word, "Stopped");
+        let unknown = shown(&agent(None), None);
         assert_eq!((unknown.state, unknown.mark(), unknown.why), (State::Unknown, "?", UNKNOWN_WHY));
         assert!(!unknown.ended() && !unknown.running());
+    }
+
+    #[test]
+    fn recent_writes_fill_an_evidence_gap_without_overriding_a_stop_or_end() {
+        let mut live = agent(None);
+        live.recently_written = true;
+        assert_eq!(Status::recorded(&live, None).state, State::Unknown);
+        assert_eq!(shown(&live, None).state, State::Running);
+        assert_eq!(shown(&live, Some(Listed::Stopped)).state, State::Stopped);
+        live.end = Some((AgentEnd::Finished, EndSource::Notification));
+        assert_eq!(shown(&live, None).state, State::Finished);
+    }
+
+    #[test]
+    fn an_old_pending_call_keeps_its_agent_running_only_with_a_live_parent() {
+        let mut quiet = Subagent { tool_pending: true, ..agent(None) };
+        assert_eq!(shown(&quiet, None).state, State::Unknown);
+        assert_eq!(Status::of(&quiet, None, Parent::Running).state, State::Running);
+        quiet.tool_pending = false;
+        assert_eq!(Status::of(&quiet, None, Parent::Running).state, State::Unknown);
+    }
+
+    #[test]
+    fn a_parent_exit_invalidates_the_display_even_with_a_pending_call_and_a_stale_list() {
+        use crate::view::model::{Model, Source};
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        let mut busy = Subagent { tool_pending: true, recently_written: true, ..agent(None) };
+        model.set_agent_parent(Parent::Running);
+        model.set_listed([(busy.id.clone(), Listed::Running)].into());
+        assert!(model.agent_status(&busy).running());
+        let revision = model.revision;
+        assert!(model.set_agent_parent(Parent::Exited));
+        assert_ne!(model.revision, revision, "both panes must repaint on exit without another transcript write");
+        let status = model.agent_status(&busy);
+        assert_eq!(status.state, State::Unknown);
+        assert!(status.why.contains("exited"));
+        busy.end = Some((AgentEnd::Finished, EndSource::Notification));
+        assert_eq!(model.agent_status(&busy).state, State::Finished);
     }
 }

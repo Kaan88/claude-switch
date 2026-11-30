@@ -501,6 +501,85 @@ fn subagent_without_meta_follows_activity_and_links_when_meta_appears() {
     assert_eq!(reader.subagents().count(), 0);
 }
 
+#[test]
+fn recent_agent_writes_expire_on_poll_and_never_hide_an_end() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let dir = path.with_extension("").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("agent-abc.jsonl");
+    let launch = record(json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":"abc"},
+        "message":{"content":[{"type":"tool_result","tool_use_id":"spawn","content":"Launched"}]}}));
+    fs::write(&path, tool("spawn", "Agent", json!({"run_in_background":true})) + &launch).unwrap();
+    // A partial record still counts as a write. No timestamp or sidecar is required.
+    fs::write(&child, b"{").unwrap();
+    let modified = fs::metadata(&child).unwrap().modified().unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    let recent = |r: &Reader| r.subagents().next().unwrap().recently_written;
+    assert!(recent(&reader));
+    let mut changes = Changes::default();
+    reader.refresh_agents(&mut changes, modified + AGENT_FRESHNESS).unwrap();
+    assert!(changes.subagents_changed);
+    assert!(!recent(&reader), "a launch without an end does not keep an old agent running");
+    assert!(reader.launched().iter().any(|task| task.id == "abc" && task.open));
+
+    append(&child, "}\n");
+    assert!(reader.poll().unwrap().subagents_changed);
+    assert!(recent(&reader));
+    append(
+        &path,
+        record(json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":
+            "<task-notification><task-id>abc</task-id><status>completed</status></task-notification>"}})),
+    );
+    assert!(reader.poll().unwrap().subagents_changed);
+    assert_eq!(reader.subagents().next().unwrap().end, Some((AgentEnd::Finished, EndSource::Notification)));
+    assert!(!recent(&reader));
+}
+
+#[test]
+fn an_agents_unmatched_tool_calls_survive_quiet_and_close_by_id() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let dir = path.with_extension("").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("agent-abc.jsonl");
+    fs::write(&path, "").unwrap();
+    let call = |id| {
+        record(json!({"type":"assistant","message":{"id":"batch","content":
+        [{"type":"tool_use","id":id,"name":"Bash","input":{"command":"cargo test"}}]}}))
+    };
+    let result = |id, meta| {
+        record(json!({"type":"user","isMeta":meta,"message":{"content":
+        [{"type":"tool_result","tool_use_id":id,"content":"done"}]}}))
+    };
+    fs::write(&child, call("build") + &call("tests")).unwrap();
+    let modified = fs::metadata(&child).unwrap().modified().unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    reader.refresh_agents(&mut Changes::default(), modified + Duration::from_secs(600)).unwrap();
+    let pending = |r: &Reader| r.subagents().next().unwrap().tool_pending;
+    assert!(pending(&reader));
+    assert!(!reader.subagents().next().unwrap().recently_written);
+    append(&child, result("unrelated", false) + &result("build", false));
+    reader.poll().unwrap();
+    assert!(pending(&reader), "one of the parallel calls still has no result");
+    append(&child, result("tests", true));
+    assert!(reader.poll().unwrap().subagents_changed);
+    assert!(!pending(&reader), "a matching result closes a call even on a meta record");
+
+    append(&child, call("left-over"));
+    reader.poll().unwrap();
+    append(&child, record(json!({"type":"assistant","message":{"id":"another","content":"The next step"}})));
+    reader.poll().unwrap();
+    assert!(!pending(&reader), "a new assistant message isn't waiting on a previous batch");
+
+    append(&child, call("next"));
+    reader.poll().unwrap();
+    assert!(pending(&reader));
+    append(&child, record(json!({"type":"user","message":{"content":"[Request interrupted by user]"}})));
+    reader.poll().unwrap();
+    assert!(!pending(&reader));
+}
+
 /// Each shape an agent's end comes in (Claude Code 2.1.332): the sidecar's marks (only ever
 /// `true`), a background agent's `<task-notification>` (a user record, or a `queued_command`
 /// attachment while a turn ran), a foreground call's result, and the agent's own transcript.

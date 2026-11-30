@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub(crate) mod handover;
 
 const MAX_PICTURE: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_LINE: usize = 48 * 1024 * 1024;
 const MAX_SIDECAR: u64 = 1024 * 1024;
+/// Allow for quiet stretches during a model response or tool call, but let an unrecorded exit age out.
+const AGENT_FRESHNESS: Duration = Duration::from_secs(120);
 const EARLIER_CHUNK: u64 = 256 * 1024;
 const EARLIER_BYTES: u64 = 8 * 1024 * 1024;
 const EARLIER_ITEMS: usize = 20;
@@ -167,6 +170,10 @@ pub struct Subagent {
     /// How it ended and where that was read; `None` while nothing in the files says it ended
     /// (it may run, or have ended without a record: see [`AgentEnd`]).
     pub end: Option<(AgentEnd, EndSource)>,
+    /// Its transcript was written recently and no loaded record says it ended. Rechecked on polls.
+    pub recently_written: bool,
+    /// The latest turn in its own transcript has a tool call without a matching result.
+    pub tool_pending: bool,
     pub spawn_depth: Option<u64>,
     pub tool_use_id: Option<String>,
     pub started_at: Option<String>,
@@ -177,8 +184,8 @@ pub struct Subagent {
 
 /// How a subagent's work ended. Claude Code 2.1.332 writes `finished: true` into the agent's
 /// sidecar when it ends (also when it was stopped) and never `false`, so a running agent and one
-/// whose end went unrecorded (a closed or crashed session) read the same here: no end. What the
-/// terminal's agent list shows tells them apart while the session runs in a tab.
+/// whose end went unrecorded (a closed or crashed session) both have no end. The terminal's agent
+/// list and recent writes to the agent's transcript can give further evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentEnd {
     Finished,
@@ -234,7 +241,7 @@ impl Reader {
     pub fn open_with_initial(path: impl AsRef<Path>, initial_bytes: usize, chunk_bytes: usize) -> io::Result<Self> {
         let mut reader = Self::open_transcript(path.as_ref(), initial_bytes)?;
         reader.tail.chunk = chunk_bytes;
-        reader.refresh_agents(&mut Changes::default())?;
+        reader.refresh_agents(&mut Changes::default(), SystemTime::now())?;
         Ok(reader)
     }
 
@@ -399,7 +406,7 @@ impl Reader {
             view.finish(&mut changes);
             changes
         };
-        self.refresh_agents(&mut changes)?;
+        self.refresh_agents(&mut changes, SystemTime::now())?;
         Ok(changes)
     }
 
@@ -446,7 +453,7 @@ impl Reader {
         Ok(changes)
     }
 
-    fn refresh_agents(&mut self, changes: &mut Changes) -> io::Result<()> {
+    fn refresh_agents(&mut self, changes: &mut Changes, now: SystemTime) -> io::Result<()> {
         let Some(dir) = &self.subagent_dir else { return Ok(()) };
         let entries = match fs::read_dir(dir) {
             Ok(entries) => Some(entries),
@@ -489,8 +496,15 @@ impl Reader {
             agent.info.spawn_depth = meta["spawnDepth"].as_u64();
             agent.info.tool_use_id = string(&meta["toolUseId"]);
             let (info, end) = (&mut agent.info, &mut agent.transcript_end);
-            agent.tail.append(|_, line| agent_line(info, end, line))?;
+            agent.tail.append(|_, line| agent_line(info, end, &mut agent.calls, line))?;
+            agent.info.tool_pending = agent.calls.pending();
             agent.info.end = agent.end(&self.view);
+            agent.info.recently_written = agent.info.end.is_none()
+                && agent
+                    .tail
+                    .modified()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age < AGENT_FRESHNESS);
             changes.subagents_changed |= before != agent.info;
         }
         let count = self.agents.len();
@@ -514,6 +528,9 @@ impl Reader {
             let end = agent.end(&self.view);
             changes.subagents_changed |= agent.info.end != end;
             agent.info.end = end;
+            if end.is_some() {
+                agent.info.recently_written = false;
+            }
         }
     }
 }
@@ -525,12 +542,13 @@ struct AgentFollow {
     /// What the newest record of the agent's own transcript says: its final answer, an Esc, or
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
+    calls: decode::AgentCalls,
 }
 
 impl AgentFollow {
     fn new(tail: Tail, id: &str) -> Self {
         let info = Subagent { id: id.into(), ..Subagent::default() };
-        Self { tail, info, sidecar_end: None, transcript_end: None }
+        Self { tail, info, sidecar_end: None, transcript_end: None, calls: decode::AgentCalls::default() }
     }
 
     /// The session's notification first (a background agent's own report), then its foreground

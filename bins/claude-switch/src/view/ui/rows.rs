@@ -2,12 +2,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use claude_switch_core::transcript::{
-    Item, ItemId, ItemKind, NoticeKind, Subagent, Task, TaskStatus, ToolCard, ToolState, timestamp_ms,
+    Item, ItemId, ItemKind, NoticeKind, Task, TaskStatus, ToolCard, ToolState, timestamp_ms,
 };
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::theme::Palette;
 
-use super::super::agent_status::{State, Status};
+use super::super::agent_card;
 use super::super::links::{Files, NamedFile};
 use super::super::model::{Group, Model};
 use super::super::outputs::{Destination, Output};
@@ -448,8 +448,7 @@ pub(super) struct Row {
     pub target: String,
     pub duration: String,
     pub open: bool,
-    pub busy: bool,
-    pub started: Option<i64>,
+    pub agent_card: Option<agent_card::Card>,
     pub agent: Option<String>,
     pub tone: Tone,
     /// A folded group that holds the call the CLI offers to run in the background.
@@ -586,19 +585,6 @@ impl Body {
     }
 }
 
-impl Row {
-    pub fn status(&self) -> std::borrow::Cow<'_, str> {
-        if let Some(start) = self.started
-            && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            && let Some(elapsed) = (now.as_secs() as i64).checked_sub(start).filter(|&s| s >= 0)
-        {
-            format!("{} · {}", self.stamp, mdshared_app::fmt::duration(elapsed as u64)).into()
-        } else {
-            self.stamp.as_str().into()
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Tone {
     Normal,
@@ -713,8 +699,7 @@ impl Rows<'_> {
             target: String::new(),
             duration: String::new(),
             open: false,
-            busy: false,
-            started: None,
+            agent_card: None,
             agent: None,
             tone: Tone::Normal,
             offer: false,
@@ -1082,53 +1067,15 @@ impl Rows<'_> {
         row
     }
 
-    pub fn agents(&mut self, agents: &[Subagent], status: impl Fn(&Subagent) -> Status) {
-        for a in agents {
-            let shown = status(a);
-            let tone = match shown.state {
-                State::Running => Tone::Accent,
-                State::Finished | State::Stopped => Tone::Muted,
-                State::Unknown => Tone::Normal,
-            };
-            let label = format!("{}  {}", shown.mark(), shown.word);
-            let state = label.as_str();
-            let start = a.started_at.as_deref().and_then(seconds);
-            let end = if !shown.running() { a.last_activity_at.as_deref().and_then(seconds) } else { None };
-            let mut info: Vec<String> =
-                [a.agent_type.as_deref(), a.model.as_deref()].into_iter().flatten().map(str::to_owned).collect();
-            if let Some(depth) = a.spawn_depth {
-                info.push(format!("depth {depth}"));
-            }
-            info.push(format!("{} tool call{}", a.tool_calls, if a.tool_calls == 1 { "" } else { "s" }));
-            if let (Some(start), Some(end)) = (start, end)
-                && end >= start
-            {
-                info.push(mdshared_app::fmt::duration((end - start) as u64));
-            }
-            let mut detail = info.join(" · ");
-            if let Some(tool) = &a.last_tool_summary {
-                detail.push('\n');
-                detail.push_str(tool);
-            }
-            // Why nothing tells, where the page has no pointer to rest on a mark.
-            if shown.state == State::Unknown {
-                detail.push('\n');
-                detail.push_str(shown.why);
-            }
-            let mut row = self.card(
-                Id::Agent(a.id.clone()),
-                a.description.as_deref().unwrap_or(&a.id),
-                state,
-                &detail,
-                tone,
-                None,
-            );
-            row.agent = Some(a.id.clone());
-            row.busy = shown.running();
-            row.started = if row.busy { start } else { None };
+    pub fn agents(&mut self, model: &Model) {
+        for (_, agent, status) in agent_card::ordered(model) {
+            let card = agent_card::Card::new(agent, status);
+            let mut row = self.row(Id::Agent(agent.id.clone()), Style::Card);
+            row.body = Some(self.shape(&row.id, &card.detail, row.geo.tw, BodyKind::Plain, None));
+            row.agent_card = Some(card);
             self.put(row);
         }
-        if agents.is_empty() {
+        if model.agents.is_empty() {
             self.empty("No agents yet", "Delegated work will appear here.");
         }
     }
@@ -1295,26 +1242,6 @@ impl TurnFiles {
         self.seen.clear();
         Some((self.first.take()?, std::mem::take(&mut self.files)))
     }
-}
-
-fn seconds(s: &str) -> Option<i64> {
-    let n = |a, b| s.get(a..b)?.parse::<i64>().ok();
-    let (mut year, month, day) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    year -= i64::from(month <= 2);
-    let y = year.rem_euclid(400);
-    let m = month + if month > 2 { -3 } else { 9 };
-    let days = year.div_euclid(400) * 146097 + 365 * y + y / 4 - y / 100 + (153 * m + 2) / 5 + day - 1 - 719468;
-    let offset = if let Some(i) = s.get(19..)?.find(['+', '-']) {
-        let i = i + 19;
-        let sign = if s.as_bytes()[i] == b'+' { 1 } else { -1 };
-        sign * (n(i + 1, i + 3)? * 3600 + n(i + 4, i + 6)? * 60)
-    } else {
-        0
-    };
-    Some(86400 * days + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)? - offset)
 }
 
 #[cfg(test)]

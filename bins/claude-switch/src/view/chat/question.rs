@@ -267,7 +267,7 @@ pub(super) fn listed_agents(
 fn subagent_may_prompt(model: &Model) -> bool {
     let finished = |id: &str| model.agents.iter().any(|a| a.id == id && model.agent_status(a).ended());
     let turn = model.chat.prompt.map_or(0, |p| p.saturating_add(1));
-    model.agents.iter().any(|a| model.agent_status(a).running())
+    model.agents.iter().any(|a| model.recorded_agent_status(a).running())
         || model.items.range(ItemId { offset: turn, block: 0 }..).any(|(_, item)| {
             matches!(&item.kind, ItemKind::Tool { name, subagent, .. }
                 if (name == "Agent" || name == "Task") && !subagent.as_deref().is_some_and(finished))

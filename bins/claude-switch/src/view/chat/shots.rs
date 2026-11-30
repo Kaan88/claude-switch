@@ -892,7 +892,8 @@ fn agent_state_shots() {
         assert_eq!(pane(&mut st, id).chat.error, Some(super::question::agent_send::ENDED));
         shots::settled_at(&mut st, later, NARROW).write_png(&dir.join(format!("10-agent-ended-{theme}.png"))).unwrap();
     }
-    // The Session view's Agents page, from the files alone: no list, so the caption's end is unknown.
+    // The Session view's Agents page without a terminal list: a recent transcript marks the
+    // caption running, while the legend still has no evidence either way.
     for (pal, theme) in [(mdshared_ui::theme::DARK, "dark"), (mdshared_ui::theme::LIGHT, "light")] {
         let source = crate::view::model::Source::File(demo.path().into());
         let (wake, events) = std::sync::mpsc::channel();
@@ -902,8 +903,8 @@ fn agent_state_shots() {
         model.poll();
         events.recv_timeout(Duration::from_secs(5)).expect("the transcript was read");
         assert!(model.collect());
-        model.listed.insert("legend".into(), crate::view::agent_status::Listed::Running);
-        model.agents.push(claude_switch_core::transcript::Subagent { id: "legend".into(), ..unknown.clone() });
+        assert!(model.agent_status(model.agents.iter().find(|a| a.id == "caption").unwrap()).running());
+        model.agents.push(unknown.clone());
         let mut ui = crate::view::ui::Ui::default();
         ui.show_agents();
         let (w, h, scale) = (380.0, 640.0, 1.5);

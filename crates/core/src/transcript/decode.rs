@@ -1,29 +1,74 @@
+use std::collections::HashSet;
+
 use super::*;
+
+#[derive(Default)]
+pub(super) struct AgentCalls {
+    /// Claude Code may write the blocks of one assistant message as separate records.
+    message: Option<String>,
+    pending: HashSet<String>,
+}
+
+impl AgentCalls {
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn begin_message(&mut self, id: Option<&str>) {
+        if let Some(id) = id
+            && self.message.as_deref() != Some(id)
+        {
+            self.pending.clear();
+            self.message = Some(id.to_owned());
+        }
+    }
+}
 
 /// One record of an agent's own transcript. `end` follows its newest message: an answer that
 /// ended its turn (`stop_reason` `end_turn` or `stop_sequence`, no tool call) is its final report,
 /// Claude Code's "[Request interrupted by user]" an Esc; anything else means it was mid-step.
-pub(super) fn agent_line(info: &mut Subagent, end: &mut Option<AgentEnd>, bytes: &[u8]) {
-    let Some((kind, line)) = message_line(bytes) else { return };
+pub(super) fn agent_line(info: &mut Subagent, end: &mut Option<AgentEnd>, tools: &mut AgentCalls, bytes: &[u8]) {
+    let Some((kind, line)) = message_line_with_meta(bytes) else { return };
+    let message = &line["message"];
+    let content = &message["content"];
+    let mut has_result = false;
+    if kind == LineKind::User {
+        for block in blocks(content).filter(|block| block["type"] == "tool_result") {
+            if let Some(id) = block["tool_use_id"].as_str() {
+                tools.pending.remove(id);
+                has_result = true;
+            }
+        }
+    }
+    if flag(&line, "isMeta") {
+        return;
+    }
     if let Some(time) = line["timestamp"].as_str() {
         info.started_at.get_or_insert_with(|| time.into());
         info.last_activity_at = Some(time.into());
     }
-    let content = &line["message"]["content"];
     match kind {
         LineKind::Assistant => {
+            tools.begin_message(message["id"].as_str());
             let mut calls = 0;
-            for (_, name, input) in blocks(content).filter_map(tool_use) {
+            for (id, name, input) in blocks(content).filter_map(tool_use) {
+                tools.pending.insert(id.to_owned());
                 info.tool_calls += 1;
                 info.last_tool_summary = Some(tool_summary(name, input));
                 calls += 1;
             }
-            let stop = line["message"]["stop_reason"].as_str();
+            let stop = message["stop_reason"].as_str();
             *end = (calls == 0 && matches!(stop, Some("end_turn" | "stop_sequence"))).then_some(AgentEnd::Finished);
+            if end.is_some() {
+                tools.pending.clear();
+            }
         }
         LineKind::User => {
-            let texts = content.as_str().into_iter().chain(blocks(content).filter_map(|b| b["text"].as_str()));
-            let esc = texts.into_iter().any(interrupted);
+            let texts = || content.as_str().into_iter().chain(blocks(content).filter_map(|b| b["text"].as_str()));
+            let esc = texts().any(interrupted);
+            if esc || (!has_result && texts().any(|text| prompt_text(text).is_some())) {
+                tools.pending.clear();
+            }
             *end = esc.then_some(AgentEnd::Interrupted);
         }
         LineKind::System | LineKind::Attachment => {}

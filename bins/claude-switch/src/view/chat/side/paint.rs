@@ -7,8 +7,10 @@ use mdshared_ui::theme::Palette;
 
 use super::{Details, Hit, Key, Model, Part, Side, plan_update, task_key, task_status};
 use crate::state::Target;
+use crate::view::agent_card::{self, Card};
 use crate::view::chat::Control;
 use crate::view::look;
+use crate::view::text::TextLayout;
 
 pub(super) const ROW: f32 = 26.0;
 const INDENT: f32 = 22.0;
@@ -70,6 +72,7 @@ pub(super) enum Line {
     Tail(claude_switch_core::transcript::ItemId, Vec<String>),
     Actions(usize, Vec<(&'static str, Part)>),
     Output(usize, String, String),
+    Agent(usize),
     /// A section's head: its name, a note at the right (a count), and whether it is folded.
     Section {
         title: &'static str,
@@ -119,7 +122,29 @@ impl Lines {
     }
 }
 
+pub(super) struct AgentCards {
+    key: (u64, f32, f32, Palette),
+    cards: Vec<(usize, Card, TextLayout)>,
+}
+
 impl Details {
+    fn layout_agents(&mut self, model: &Model, pal: &Palette, scale: f32, width: f32) {
+        let key = (model.revision, width, scale, *pal);
+        if self.agent_cards.as_ref().is_some_and(|cards| cards.key == key) {
+            return;
+        }
+        let text_w = Card::detail_rect(Rect::new(0.0, 0.0, width, agent_card::HEAD + agent_card::BOTTOM)).w;
+        let cards = agent_card::ordered(model)
+            .into_iter()
+            .map(|(index, agent, status)| {
+                let card = Card::new(agent, status);
+                let detail = TextLayout::new(&card.detail, pal, scale, text_w, agent_card::DETAIL_SIZE, None, false);
+                (index, card, detail)
+            })
+            .collect();
+        self.agent_cards = Some(AgentCards { key, cards });
+    }
+
     pub(in crate::view) fn draw(&mut self, p: &mut Painter, pal: &Palette, f: Frame<'_>) -> Vec<(Rect, Target)> {
         if f.sections {
             self.refresh_all(f.model, f.cwd);
@@ -127,6 +152,7 @@ impl Details {
             self.refresh(f.model, f.cwd, f.side);
         }
         self.visible_shells.clear();
+        self.visible_agent_timer = false;
         let area = f.area;
         // A page has its heading over the list; Chat's sections name themselves.
         let top = if f.sections { 8.0 } else { 64.0 };
@@ -152,6 +178,10 @@ impl Details {
         }
         if body.w <= INDENT || body.h <= 0.0 {
             return Vec::new();
+        }
+        let show_agents = if f.sections { !self.folded.contains(&Side::Shells) } else { f.side == Side::Agents };
+        if show_agents {
+            self.layout_agents(f.model, pal, p.scale, body.w);
         }
         let width = (body.w - INDENT - 9.0).max(1.0);
         let rows = if f.sections { self.sections(p, &f, width) } else { self.lines(p, &f, width) };
@@ -294,6 +324,16 @@ impl Details {
                     let tx = r.x + if icon.is_some() { 28.0 } else { 7.0 };
                     p.text(Face::Semibold, 11.5, tx, r.y + 10.0, title, pal.text, r.right() - tx - 7.0);
                     p.text(Face::Ui, 10.5, tx, r.y + 25.0, meta, pal.muted, r.right() - tx - 7.0);
+                }
+                Line::Agent(i) => {
+                    let (index, card, detail) = &self.agent_cards.as_ref().expect("agent cards are laid out").cards[*i];
+                    let r = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
+                    let opens = f.model.agent.as_deref() != Some(f.model.agents[*index].id.as_str());
+                    let hot = opens && button(r, *index, Part::Open);
+                    card.paint_heading(p, pal, r, hot, opens);
+                    let text = Card::detail_rect(r);
+                    detail.draw(p, text.x, text.y, None, pal);
+                    self.visible_agent_timer |= card.has_timer() && text.y > body.y;
                 }
                 Line::Section { title, note, folded } => {
                     let row = Rect::new(r.x, r.y + 2.0, r.w, r.h - 4.0);
@@ -493,57 +533,10 @@ impl Details {
                 }
             }
             Side::Agents => {
-                // In Chat's Background section the running agents come first.
-                let mut order: Vec<usize> = (0..f.model.agents.len()).collect();
-                if f.sections {
-                    order.sort_by_key(|&i| !f.model.agent_status(&f.model.agents[i]).running());
-                }
-                for index in order {
-                    let agent = &f.model.agents[index];
-                    let key = Key::Agent(agent.id.clone());
-                    let expanded = self.expanded.contains(&key);
-                    let shown = f.model.agent_status(agent);
-                    let status = shown.word;
-                    let desc = agent.description.as_deref().unwrap_or(&agent.id);
-                    // The state's word with its mark: a mark alone does not say which it is.
-                    let label = format!("{}  {} · {}", shown.mark(), status, first_line(desc));
-                    let opens = f.model.agent.as_deref() != Some(agent.id.as_str());
-                    out.push(
-                        ROW,
-                        Line::Header { label, index, expanded, active: shown.running(), split: opens, opens },
-                    );
-                    if expanded {
-                        let top = out.height;
-                        let kind = [agent.agent_type.as_deref(), agent.model.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let mut text = format!(
-                            "{desc}\n{status} · {} tool {}\n{}",
-                            agent.tool_calls,
-                            if agent.tool_calls == 1 { "call" } else { "calls" },
-                            shown.why
-                        );
-                        if !kind.is_empty() {
-                            text.push_str(&format!("\n{kind}"));
-                        }
-                        if let Some(last) = &agent.last_tool_summary {
-                            text.push_str(&format!("\nLast tool: {last}"));
-                        }
-                        out.detail(p, width, text);
-                        if f.model.agent.as_deref() != Some(agent.id.as_str()) {
-                            out.push(
-                                ROW,
-                                Line::Button {
-                                    label: "Open agent transcript".into(),
-                                    index,
-                                    part: Part::AgentTranscript,
-                                },
-                            );
-                        }
-                        self.reveal(out, &key, top);
-                    }
+                for (i, (_, _, detail)) in
+                    self.agent_cards.as_ref().expect("agent cards are laid out").cards.iter().enumerate()
+                {
+                    out.push(agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP, Line::Agent(i));
                 }
             }
             Side::Files => {

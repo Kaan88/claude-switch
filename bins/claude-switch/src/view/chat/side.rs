@@ -28,7 +28,6 @@ enum Part {
     Expand,
     Open,
     Edit(usize),
-    AgentTranscript,
     Full,
     Follow,
     Stop,
@@ -52,7 +51,6 @@ impl Hit {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Task(usize, String),
-    Agent(String),
     File(FileKey),
     Shell(ItemId),
     Mcp(String),
@@ -112,6 +110,8 @@ pub(in crate::view) struct Details {
     reveal: Option<Key>,
     message: Option<&'static str>,
     frozen: BTreeMap<ItemId, Option<Vec<String>>>,
+    agent_cards: Option<paint::AgentCards>,
+    pub(in crate::view) visible_agent_timer: bool,
     pub(in crate::view) visible_shells: Vec<ItemId>,
 }
 
@@ -120,6 +120,7 @@ impl Details {
         self.offset = 0.0;
         self.reveal = None;
         self.message = None;
+        self.visible_agent_timer = false;
         self.visible_shells.clear();
     }
 
@@ -176,8 +177,7 @@ impl Details {
 
     /// The tooltip of an agent's row: its state and where that was read, or why nothing tells.
     pub(in crate::view) fn tip(model: &Model, hit: Hit) -> Option<String> {
-        if hit.side != Side::Agents || hit.revision != model.revision || !matches!(hit.part, Part::Expand | Part::Open)
-        {
+        if hit.side != Side::Agents || hit.revision != model.revision || hit.part != Part::Open {
             return None;
         }
         let status = model.agent_status(model.agents.get(hit.index)?);
@@ -197,14 +197,9 @@ impl Details {
             (_, Part::Fold) => Some(Action::Fold(side)),
             (Side::Tasks, Part::Expand) => Some(Action::Expand(task_key(i, &model.tasks.get(i)?.content))),
             (Side::Tasks, Part::Open) => model.tasks.get(i).and(plan_update(model)).map(Action::Jump),
-            (Side::Agents, Part::Expand) => Some(Action::Expand(Key::Agent(model.agents.get(i)?.id.clone()))),
             (Side::Agents, Part::Open) => {
                 let agent = model.agents.get(i)?;
                 (model.agent.as_deref() != Some(agent.id.as_str())).then(|| Action::AgentTranscript(agent.id.clone()))
-            }
-            (Side::Agents, Part::AgentTranscript) => {
-                let agent = model.agents.get(i)?;
-                self.expanded.contains(&Key::Agent(agent.id.clone())).then(|| Action::AgentTranscript(agent.id.clone()))
             }
             (Side::Files, part) if self.files_revision == Some(model.revision) => {
                 let file = self.files.get(i)?;

@@ -1,5 +1,6 @@
 //! Session view integration with the window, terminal and splitter.
 
+mod agent_card;
 pub(crate) mod agent_status;
 pub mod attach;
 pub mod chat;
@@ -515,6 +516,11 @@ impl AppState {
         };
         if output || pane.next.is_none_or(|at| at <= now) {
             pane.model.poll();
+            if !pane.ui.overlay_open()
+                && let Some(area) = pane.chat.agent_timer_area()
+            {
+                cx.request_redraw(area);
+            }
             // Chat's panel lists the shells among its sections; the Session view on their page.
             let shells = if pane.chat.enabled {
                 pane.chat.detail_side().is_some()
@@ -555,13 +561,23 @@ impl AppState {
             self.chat_input_tick(cx);
             return;
         };
-        if pane.model.collect() {
+        let collected = pane.model.collect();
+        use agent_status::Parent;
+        let running = tab.term.running();
+        let parent = if tab.term.ended.is_some() || (tab.term.pty.is_some() && !running) {
+            Parent::Exited
+        } else if pane.verified_transcript().is_some() && running {
+            Parent::Running
+        } else {
+            Parent::Unverified
+        };
+        if pane.model.set_agent_parent(parent) || collected {
             if pane.chat.enabled || pane.ui.overlay_open() || area.w <= 0.0 {
                 cx.request_redraw_all();
             } else {
                 cx.request_redraw(area);
             }
-            if tab.follow_continuation() {
+            if collected && tab.follow_continuation() {
                 self.see_shown();
                 self.rebuild_view();
                 cx.request_redraw_all();

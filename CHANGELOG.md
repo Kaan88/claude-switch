@@ -57,6 +57,12 @@
   - A tab whose program ended stays in the saves made while the window runs for a minute only
     (enough for a Windows shutdown), instead of for the whole run.
   - Tab files that ended windows left are offered also while the saved tabs cannot be read.
+- Chat's Background section now shows the same agent cards as the terminal's Agents tab. Both
+  lists show running agents first and sort by newest start within each group.
+- An agent whose transcript was written in the past two minutes now shows as Running when there
+  is no terminal-list entry or recorded ending. An unfinished tool call keeps its agent marked
+  Running without that time limit while the session's tab process is alive. After the process
+  exits, an unrecorded ending is shown as Unknown.
 
 ## 0.1.9 (2026-11-29)
 

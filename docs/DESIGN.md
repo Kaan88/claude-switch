@@ -644,11 +644,16 @@ A cursor checkpoint detects a replacement or truncate-and-regrow near the read p
 Transcript lines over 48 MiB are skipped, picture reads respect the same containing-line limit,
 and sidecar metadata over 1 MiB is ignored.
 
+**Agent cards.** Chat's Details › Background and the terminal's Agents page use the same cards:
+title, type and model when known, depth, tool-call count, elapsed time, last tool and status.
+Click a card to open the agent's transcript. Both lists put running agents first, then sort each
+group by start time, newest first. Agents without a recorded start go last in their group.
+
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
 conversation, the Agents page) says one of running, finished or stopped (the word "Interrupted"
 or "Failed" when that is how it stopped) in a word beside its mark (◉, ✓, ■), and `?` Unknown only
-when nothing tells; the row's tooltip (on the Agents page, its card) says where the state was read
-or why nothing tells. Claude Code 2.1.332 marks only an end: its sidecar (`agent-<id>.meta.json`)
+when nothing tells. Chat's card tooltip says where the state was read, and both panes explain
+Unknown on the card. Claude Code 2.1.332 marks only an end: its sidecar (`agent-<id>.meta.json`)
 gets `finished: true` when the agent ends (also when it is stopped) and `stoppedByUser` or
 `sweptByStop` for a stop, never `finished: false`, and an agent stopped from its list or cut off by
 a closed session may get no mark at all. The reader takes an agent's end from, first to last: a
@@ -658,12 +663,19 @@ when it came while a turn ran), the result of the Agent call that ran it in the 
 background launch, `status: "async_launched"`; an `is_error` result reading "[Request interrupted
 by user for tool use]" is an interruption), the sidecar, and the newest record of the agent's own
 transcript (an answer with `stop_reason` `end_turn` or `stop_sequence` and no tool call, or Claude
-Code's "[Request interrupted by user]"). History paged in later can settle an agent. None of these
-says an agent still runs: while the session runs in a tab, the terminal's agent list under the
-input does, read on every screen Chat reads (a row whose status starts with its running time is
-running, "stopped …" stopped), and it outranks the files. A row counts only when it is the list's
+Code's "[Request interrupted by user]"). History paged in later can settle an agent. The terminal's
+agent list under the input outranks the files (a row whose status starts with its running time is
+running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
 with no list under it clears what the list said; a screen that covers the input keeps it.
+If neither the list nor a recorded end tells, an unfinished tool call in the agent's own transcript
+shows it as Running as long as the verified session's tab process is alive. Calls are matched to
+results by tool use id, so one result doesn't close other calls in the same batch. Otherwise a
+write to the agent's transcript in the past two minutes suggests it is still running. A background
+launch alone cannot tell whether an agent survived a closed session. Once the tab's process exits,
+neither a pending call, a recent write, nor a stale Running row can keep the agent marked Running.
+If its ending is missing, the card says Unknown and explains that Claude Code exited. These
+fallbacks are for display; the goal and permission checks do not use them.
 
 Chat and Session view use the same conversation projection, painting and input. Prompts sit in
 right-aligned tinted bubbles; cardless answers use a palette-accent Claude mark and body-size prose
@@ -3586,9 +3598,9 @@ and restores the original editor on Escape or Down past the newest. Editing or a
 ends recall without restoring the old draft.
 While the slash picker is open, it keeps the arrow keys. Expanded tool rows show bounded previews:
 Edit compares the unmatched middle after common leading and trailing lines, Write shows
-additions, and shell output uses only its first text lines. In Chat's Details panel, Task and Agent
-rows expand to show full task text or reported agent details. The task list comes from TodoWrite
-or the desktop plan tool, or from native TaskCreate/TaskUpdate calls whose results confirmed them
+additions, and shell output uses only its first text lines. In Chat's Details panel, task rows
+expand to show the full task text; agent cards show their details without expanding. The task list
+comes from TodoWrite or the desktop plan tool, or from native TaskCreate/TaskUpdate calls whose results confirmed them
 (the same reducer as the handover's; a failed call changes nothing); whichever changed last is
 shown, and history paged in later is replayed in transcript order. **Changed files** lists successful
 Edit/Write tool paths in the displayed conversation's loaded history, not a filesystem or Git diff.
