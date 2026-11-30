@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File, Refusal> {
+pub fn lock_beside(path: &Path) -> Result<std::fs::File, Refusal> {
     lock_beside_until(path, std::time::Instant::now(), || true).map_err(|error| match error {
         LockError::Refused(error) => error,
         LockError::Busy => io_refusal("lock", path, &"another window is writing"),
@@ -79,7 +79,7 @@ fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<std::fs::Fil
         };
         between();
         match file.try_lock() {
-            Ok(()) if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) => return Some(file),
+            Ok(()) if named_lock(&file, path) => return Some(file),
             // Locked, but the name went meanwhile: again, with a new file.
             Ok(()) => {}
             // Held: by its owner, or for a moment by a window that looks whether it is free.
@@ -90,13 +90,20 @@ fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<std::fs::Fil
     None
 }
 
+fn named_lock(file: &std::fs::File, path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !reparse(&m)) {
+        return false;
+    }
+    let handle = file.try_clone().and_then(same_file::Handle::from_file);
+    matches!((handle, same_file::Handle::from_path(path)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// True when the lock file at `path` exists and its lock is held (by a process that still runs).
 pub fn lock_held(path: &Path) -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file.try_lock().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Removes the lock file at `path` when nobody holds its lock: the lock is taken first and kept
@@ -104,7 +111,7 @@ pub fn lock_held(path: &Path) -> bool {
 /// held, or finds its name gone ([`hold_lock`]). True when it was removed.
 pub fn remove_free_lock(path: &Path) -> bool {
     let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
-    file.try_lock().is_ok() && std::fs::remove_file(path).is_ok()
+    file.try_lock().is_ok() && named_lock(&file, path) && std::fs::remove_file(path).is_ok()
 }
 
 pub fn read_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
@@ -268,6 +275,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     write_through_temp(path, &tmp, bytes)
 }
 
+/// In addition to syncing the staged contents, request a flush after the rename.
+pub fn write_recovery_file(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    write_atomic(path, bytes)?;
+    settle(path);
+    Ok(())
+}
+
 pub fn replace_if_unchanged(path: &Path, baseline: Option<&[u8]>, bytes: &[u8]) -> Result<(), Refusal> {
     let _lock = lock_beside(path)?;
     regular_target(path)?;
@@ -279,9 +293,7 @@ pub fn replace_if_unchanged(path: &Path, baseline: Option<&[u8]>, bytes: &[u8]) 
     if current.as_deref() != baseline {
         return Err(Refusal::Invalid("Saved tabs changed in another window; the newer snapshot was kept.".into()));
     }
-    write_atomic(path, bytes)?;
-    settle(path);
-    Ok(())
+    write_recovery_file(path, bytes)
 }
 
 /// After a rename put a new file in place: flushes that file, which makes the file system write
@@ -386,6 +398,19 @@ pub(crate) fn squeeze(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crash_review_recreated_lock_name_cannot_have_two_owners() {
+        let t = super::testing::TempDir::new("lock-name-reused");
+        let path = t.0.join("window-1-2.lock");
+        let mut replacement = None;
+        let acquired = super::hold_lock_with(&path, || {
+            if replacement.is_none() {
+                assert!(super::remove_free_lock(&path));
+                replacement = Some(super::hold_lock(&path).unwrap());
+            }
+        });
+        assert!(acquired.is_none(), "a lock on the unlinked file does not own this name");
+    }
     #[test]
     fn a_lock_whose_name_was_removed_before_it_was_taken_is_taken_again_under_its_name() {
         let t = super::testing::TempDir::new("lock-race");

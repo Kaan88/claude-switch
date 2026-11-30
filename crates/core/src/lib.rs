@@ -41,7 +41,9 @@ pub mod stats;
 pub mod transcript;
 pub mod usage;
 mod util;
+pub use util::lock_beside as lock_app_file;
 pub use util::write_atomic as write_app_file;
+pub use util::write_recovery_file;
 pub use util::{
     APP_FILE_LIMIT, STALE_TEMP, hold_lock, lock_held, read_bounded, remove_free_lock, replace_if_unchanged,
     sweep_app_temp,

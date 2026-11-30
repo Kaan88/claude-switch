@@ -173,7 +173,7 @@ pub fn load(path: Option<&Path>) -> WindowFile {
 /// file or the new one, never a part.
 pub fn save_text(path: Option<&Path>, text: &str) -> Result<(), claude_switch_core::Refusal> {
     if let Some(p) = path {
-        claude_switch_core::write_app_file(p, text.as_bytes())?;
+        claude_switch_core::write_recovery_file(p, text.as_bytes())?;
     }
     Ok(())
 }

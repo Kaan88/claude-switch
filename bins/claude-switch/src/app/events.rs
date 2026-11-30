@@ -47,6 +47,7 @@ impl App for AppState {
             }
             PeekInput::Pass => {}
         }
+        let checkpoint = matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { .. } | Event::Release { .. });
         match event {
             Event::PointerMove { x, y } => {
                 if self.moved(cx, x, y) {
@@ -266,6 +267,9 @@ impl App for AppState {
             return;
         }
         self.restore_tabs_if_always(cx.now());
+        if checkpoint {
+            self.checkpoint_input(cx.now());
+        }
         // Input can open, close, move or split a tab, or move the window: the saved tabs and
         // window.ini follow shortly after.
         self.autosave_soon(cx.now());
@@ -450,6 +454,9 @@ impl AppState {
     /// first window's place when its channel can be claimed) the saved tabs. Each is tried once
     /// per close: after a failure the next close skips it, as its message says.
     pub(crate) fn exit_saves(&mut self) -> Result<(), ExitStop> {
+        if self.restore.second_window && !self.source.is_demo() {
+            self.claim_first_window();
+        }
         if !self.restore.window_save_failed
             && let Err(error) = self.write_window()
         {
@@ -459,14 +466,21 @@ impl AppState {
         // The first window has gone if its channel can be claimed: this one is then the last to
         // close and its tabs are the ones to restore. Should the exit stop below, it serves the
         // channel like a first window.
-        if self.restore.second_window && !self.source.is_demo() {
-            self.claim_first_window();
-        }
         if !self.restore.save_failed
             && let Err(error) = self.save_tab_restore()
         {
             self.restore.save_failed = true;
             return Err(ExitStop::Tabs(error));
+        }
+        if (self.restore.second_window || self.autosave.unread || self.autosave.blocked || self.restore.save_failed)
+            && self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never
+            && let Err(error) = self.flush_private_tabs()
+        {
+            // Refuse the first failed private write as well, even if the main file was unread.
+            if !self.restore.private_save_failed {
+                self.restore.private_save_failed = true;
+                return Err(ExitStop::Tabs(error));
+            }
         }
         Ok(())
     }

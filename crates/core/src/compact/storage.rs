@@ -198,6 +198,10 @@ pub fn list(roots: &Roots, id: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
+    save_revision(roots, id, text, false)
+}
+
+fn save_revision(roots: &Roots, id: &str, text: &str, unopened: bool) -> io::Result<PathBuf> {
     if !valid_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
     }
@@ -211,8 +215,22 @@ pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        // Publish the mark first. A crash can leave a mark without a file, never a
+        // completed handover invisible to recovery. The orphan sweep shares this lock.
+        if unopened {
+            write_mark(&path)?;
+        }
         export(&path, text)?;
-        for old in list(roots, id)?.into_iter().filter(|p| p != &path).skip(19) {
+        crate::util::settle(&path);
+        #[cfg(test)]
+        if CHECK_PUBLISHED.with(|check| check.get()) {
+            assert!(path.with_extension(UNOPENED).is_file(), "published handover has no recovery mark");
+        }
+        for old in list(roots, id)?
+            .into_iter()
+            .filter(|p| p != &path && matches!(p.with_extension(UNOPENED).try_exists(), Ok(false)))
+            .skip(19)
+        {
             if let Err(e) = fs::remove_file(&old)
                 && e.kind() != io::ErrorKind::NotFound
             {
@@ -228,6 +246,11 @@ pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
 /// The extension of the empty file beside a kept handover that was written and not yet opened
 /// (`<id>-<stamp>.unopened`): such a handover is offered again at the next start.
 const UNOPENED: &str = "unopened";
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CHECK_PUBLISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The session id of a kept handover's file, when `path` is one in this app's handover folder.
 fn kept_id(roots: &Roots, path: &Path) -> Option<String> {
@@ -287,37 +310,62 @@ pub fn release_owner(roots: &Roots) {
 /// Writes the mark beside the kept handover at `path`, naming this window. The mark counts even
 /// when the name could not be written (it then belongs to no window).
 fn write_mark(path: &Path) -> io::Result<()> {
-    use std::io::Write as _;
-    let mut marker =
-        fs::OpenOptions::new().write(true).create(true).truncate(true).open(path.with_extension(UNOPENED))?;
-    if let Some(owner) = path.parent().and_then(owner) {
-        let _ = marker.write_all(owner.as_bytes());
+    let name = path.parent().and_then(owner).ok_or_else(|| io::Error::other("Could not claim the handover lock"))?;
+    crate::util::write_recovery_file(&path.with_extension(UNOPENED), name.as_bytes()).map_err(io::Error::other)
+}
+
+/// None for an absent or legacy mark. A sharing violation is not evidence that
+/// the owner has gone away.
+fn marked_owner(file: &Path) -> io::Result<Option<String>> {
+    match crate::read_bounded(&file.with_extension(UNOPENED), 128) {
+        Ok(bytes) => {
+            let name = String::from_utf8(bytes).map_err(io::Error::other)?;
+            Ok(owner_name(name.trim()).then(|| name.trim().to_owned()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    // Flushing the mark makes the file system write its log: the handover's own file, renamed
-    // into place a moment ago, and the mark are then both on disk (best effort).
-    let _ = marker.sync_all();
+}
+
+fn check_mark_owner(dir: &Path, file: &Path) -> io::Result<()> {
+    if let Some(name) = marked_owner(file)?
+        && crate::util::lock_held(&dir.join(&name))
+        && !OWNERS
+            .lock()
+            .map_err(|_| io::Error::other("Could not check the handover owner"))?
+            .iter()
+            .any(|(held, mine, _)| held == dir && mine == &name)
+    {
+        return Err(io::Error::other("Another window is delivering this handover"));
+    }
     Ok(())
 }
 
 /// Saves a handover the moment it is written, marked as not yet opened, so a crash before it is
 /// opened or kept loses nothing: [`unopened`] finds it again. Returns its file.
 pub fn save_unopened(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
-    let path = save(roots, id, text)?;
-    write_mark(&path)?;
-    Ok(path)
+    save_revision(roots, id, text, true)
 }
 
 /// Marks the kept handover at `path` as not yet opened again: an in-place handover took it and
 /// has not delivered it yet, so a crash before it does offers it at the next start.
-pub fn mark_unopened(roots: &Roots, path: &Path) {
-    if kept_id(roots, path).is_some() {
-        let _ = write_mark(path);
+pub fn mark_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
+    let dir = directory(roots, false)?;
+    let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(io::Error::other)?;
+    if kept_id(roots, path).is_none() || !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("Not a kept handover"));
     }
+    check_mark_owner(&dir, path)?;
+    write_mark(path)
 }
 
 /// The handover at `path` was opened or kept: it is no longer offered at the next start.
 pub fn mark_opened(roots: &Roots, path: &Path) {
-    if kept_id(roots, path).is_some() {
+    if kept_id(roots, path).is_some()
+        && let Some(dir) = path.parent()
+        && let Ok(_lock) = crate::util::lock_beside(&dir.join("retention"))
+        && check_mark_owner(dir, path).is_ok()
+    {
         let _ = fs::remove_file(path.with_extension(UNOPENED));
     }
 }
@@ -326,7 +374,13 @@ pub fn mark_opened(roots: &Roots, path: &Path) {
 /// Only a file of this app's handover folder that is still marked unopened is deleted.
 pub fn discard_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
     let marker = path.with_extension(UNOPENED);
-    if kept_id(roots, path).is_none() || !marker.is_file() {
+    if kept_id(roots, path).is_none() {
+        return Ok(());
+    }
+    let dir = directory(roots, false)?;
+    let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(io::Error::other)?;
+    check_mark_owner(&dir, path)?;
+    if !marker.try_exists()? {
         return Ok(());
     }
     match fs::remove_file(path) {
@@ -358,7 +412,13 @@ pub fn unopened(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
             Some(id) if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && !reparse(&m)) => {
                 found.push((id, file));
             }
-            Some(_) => _ = fs::remove_file(&marker),
+            Some(_) => {
+                if let Ok(_lock) = crate::util::lock_beside(&dir.join("retention"))
+                    && matches!(file.try_exists(), Ok(false))
+                {
+                    let _ = fs::remove_file(&marker);
+                }
+            }
             None => {}
         }
     }
@@ -373,14 +433,9 @@ pub fn unopened(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
 pub fn unopened_left(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
     let mut found = unopened(roots)?;
     let Ok(dir) = directory(roots, false) else { return Ok(found) };
-    let owner_runs = |file: &Path| {
-        crate::util::read_bounded(&file.with_extension(UNOPENED), 128)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|name| name.trim().to_owned())
-            .is_some_and(|name| owner_name(&name) && crate::util::lock_held(&dir.join(name)))
-    };
-    found.retain(|(_, file)| !owner_runs(file));
+    found.retain(|(_, file)| {
+        marked_owner(file).is_ok_and(|name| name.is_none_or(|n| !crate::util::lock_held(&dir.join(n))))
+    });
     for entry in fs::read_dir(&dir)?.flatten() {
         if entry.file_name().to_str().is_some_and(owner_name) {
             crate::util::remove_free_lock(&entry.path());

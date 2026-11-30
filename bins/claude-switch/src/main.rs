@@ -171,12 +171,7 @@ fn main() {
     if demo_terminal_settings {
         demo_terminal::show_settings(&mut state);
     }
-    match claim {
-        handover_pipe::Claim::Mine(listener) => state.compact.listener = Some(listener),
-        handover_pipe::Claim::Taken => state.restore.second_window = true,
-        handover_pipe::Claim::Failed(reason) if !demo => state.compact.listen_failed = Some(reason),
-        handover_pipe::Claim::Failed(_) => {}
-    }
+    startup_claim(&mut state, claim, demo);
     state.compact.startup = startup;
     state.compact.startup_ack = handoff_ack;
     state.compact.demo = demo_compact.filter(|_| demo);
@@ -210,4 +205,22 @@ fn main() {
         eprintln!("claude-switch: {e}");
         std::process::exit(1);
     }
+}
+fn startup_claim(state: &mut AppState, claim: handover_pipe::Claim, demo: bool) {
+    match claim {
+        handover_pipe::Claim::Mine(listener) => state.compact.listener = Some(listener),
+        handover_pipe::Claim::Taken => state.restore.second_window = true,
+        handover_pipe::Claim::Failed(reason) if !demo => {
+            state.restore.second_window = true;
+            state.compact.listen_failed = Some(reason);
+        }
+        handover_pipe::Claim::Failed(_) => {}
+    }
+}
+
+#[test]
+fn crash_review_failed_channel_claim_does_not_grant_write_ownership() {
+    let mut state = AppState::new(Source::Demo, None, Default::default());
+    startup_claim(&mut state, handover_pipe::Claim::Failed("unavailable".into()), false);
+    assert!(state.restore.second_window);
 }

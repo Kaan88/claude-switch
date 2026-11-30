@@ -676,6 +676,63 @@ fn a_session_goal_gets_its_own_section_and_its_reminders_are_not_the_users_promp
 }
 
 #[test]
+fn live_foreign_handover_cannot_be_reassigned_opened_or_discarded() {
+    let t = TempDir::new("compact-foreign-mark");
+    let roots = t.roots();
+    let file = save(&roots, "session", "in delivery").unwrap();
+    let foreign = "window-1-2.lock";
+    let _held = crate::hold_lock(&file.with_file_name(foreign)).unwrap();
+    let marker = file.with_extension("unopened");
+    fs::write(&marker, foreign).unwrap();
+    assert!(mark_unopened(&roots, &file).is_err());
+    mark_opened(&roots, &file);
+    assert!(discard_unopened(&roots, &file).is_err());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), foreign);
+    assert!(file.is_file());
+}
+
+#[test]
+#[cfg(windows)]
+fn unreadable_owner_mark_never_offers_a_running_windows_handover() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = TempDir::new("compact-unread-owner");
+    let roots = t.roots();
+    let file = save_unopened(&roots, "session", "mine").unwrap();
+    let held = fs::File::options().read(true).share_mode(0).open(file.with_extension("unopened")).unwrap();
+    assert!(unopened_left(&roots).unwrap().is_empty());
+    drop(held);
+    release_owner(&roots);
+    assert_eq!(unopened_left(&roots).unwrap(), [("session".into(), file)]);
+}
+
+#[test]
+fn crash_review_published_handover_already_has_its_recovery_mark() {
+    let t = TempDir::new("compact-publish-boundary");
+    let roots = t.roots();
+    storage::CHECK_PUBLISHED.with(|check| check.set(true));
+    save_unopened(&roots, "session", "arrived").unwrap();
+    storage::CHECK_PUBLISHED.with(|check| check.set(false));
+    release_owner(&roots);
+}
+
+#[test]
+fn crash_review_retention_never_prunes_a_handover_waiting_for_delivery() {
+    let t = TempDir::new("compact-retain-job");
+    let roots = t.roots();
+    // Fixed stamps keep the waiting revision oldest regardless of timer resolution.
+    let dir = save(&roots, "other", "").unwrap().parent().unwrap().to_owned();
+    let waiting = dir.join("session-00000000000000000001.md");
+    fs::write(&waiting, "not delivered").unwrap();
+    mark_unopened(&roots, &waiting).unwrap();
+    for i in 2..=20 {
+        fs::write(dir.join(format!("session-{i:020}.md")), "opened").unwrap();
+    }
+    save(&roots, "session", "another revision").unwrap();
+    assert_eq!(unopened(&roots).unwrap(), [("session".into(), waiting)]);
+    release_owner(&roots);
+}
+
+#[test]
 fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
     let t = TempDir::new("compact-unopened");
     let roots: Roots = t.roots();
@@ -705,12 +762,12 @@ fn a_handover_saved_on_arrival_is_found_again_until_opened_or_discarded() {
     assert!(outside.is_file());
     // An in-place handover that took a kept one marks it again until it has delivered it; a
     // file outside the handover folder gets no mark.
-    mark_unopened(&roots, &first);
+    mark_unopened(&roots, &first).unwrap();
     assert_eq!(unopened(&roots).unwrap(), [("session-a".into(), first.clone())]);
     mark_opened(&roots, &first);
     assert!(unopened(&roots).unwrap().is_empty() && first.is_file());
     fs::remove_file(outside.with_extension("unopened")).unwrap();
-    mark_unopened(&roots, &outside);
+    assert!(mark_unopened(&roots, &outside).is_err());
     assert!(!outside.with_extension("unopened").exists());
     // A mark whose file is gone is dropped.
     let third = save_unopened(&roots, "session-d", "third").unwrap();
@@ -727,7 +784,7 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
     // its own for as long as it runs.
     let mine = save_unopened(&roots, "session-a", "mine").unwrap();
     let in_place = save(&roots, "session-b", "in place").unwrap();
-    mark_unopened(&roots, &in_place);
+    mark_unopened(&roots, &in_place).unwrap();
     let dir = mine.parent().unwrap().to_path_buf();
     let lock = fs::read_to_string(mine.with_extension("unopened")).unwrap();
     assert!(storage::owner_name(&lock) && dir.join(&lock).is_file(), "{lock}");
@@ -760,7 +817,7 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
     assert!(!dir.join(&lock).exists());
     assert_eq!(unopened_left(&roots).unwrap().len(), 7);
     // A later mark takes a new lock.
-    mark_unopened(&roots, &mine);
+    mark_unopened(&roots, &mine).unwrap();
     assert!(!ids(unopened_left(&roots).unwrap()).contains(&"session-a".to_owned()));
     release_owner(&roots);
     for file in [mine, in_place, old, ended, gone, other, odd] {

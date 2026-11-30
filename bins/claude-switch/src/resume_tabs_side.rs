@@ -1,8 +1,8 @@
 //! A second window's tabs. Only the window holding the handover channel writes
 //! `terminal-tabs.json`, so a second window keeps its tabs in a file of its own beside it while it
 //! runs (`terminal-tabs-window-<process id>-<time>.json`) and holds a lock on `<that name>.lock`
-//! for as long as it lives. Closing the window removes both: as before, a second window's tabs
-//! are not kept when it is closed. After a crash, a frozen PC or a Windows shutdown the file
+//! for as long as it lives. Closing the window keeps only tabs with drafts, removing both files
+//! if there are none. After a crash, a frozen PC or a Windows shutdown the file
 //! stays and its lock is free (Windows releases it with the process): the next first window takes
 //! its rows into what it offers to reopen, and removes the file once `terminal-tabs.json` holds
 //! them.
@@ -28,7 +28,7 @@ fn lock_path(file: &Path) -> PathBuf {
 }
 
 /// A name [`Side::claim`] makes: `terminal-tabs-window-<digits>-<digits>.json`.
-fn side_name(name: &str) -> bool {
+pub(super) fn side_name(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
     name.strip_prefix(PREFIX)
         .and_then(|rest| rest.strip_suffix(SUFFIX))
@@ -52,10 +52,17 @@ impl Side {
     /// A file name of this window's own beside `tabs_file`, with its lock taken. `None` when the
     /// lock cannot be made or taken (nothing is written then).
     pub fn claim(tabs_file: &Path) -> Option<Self> {
-        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
-        let file = tabs_file.with_file_name(format!("{PREFIX}{}-{time}{SUFFIX}", std::process::id()));
-        let lock = claude_switch_core::hold_lock(&lock_path(&file))?;
-        Some(Self { file, lock, written: None })
+        fs::create_dir_all(tabs_file.parent()?).ok()?;
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        for bump in 0..32 {
+            let file = tabs_file.with_file_name(format!("{PREFIX}{}-{}{SUFFIX}", std::process::id(), time + bump));
+            if let Some(lock) = claude_switch_core::hold_lock(&lock_path(&file))
+                && matches!(file.try_exists(), Ok(false))
+            {
+                return Some(Self { file, lock, written: None });
+            }
+        }
+        None
     }
 
     /// The window closed, or its tabs are in `terminal-tabs.json` now: the file and its lock go.
@@ -77,8 +84,14 @@ pub struct Left {
 }
 
 impl Left {
+    pub(super) fn name(&self) -> &str {
+        self.file.file_name().and_then(|s| s.to_str()).unwrap_or_default()
+    }
     pub fn remove(self) {
         let _ = fs::remove_file(&self.file);
+        if matches!(self.file.try_exists(), Ok(false)) {
+            super::disk::remove_parts(&self.file);
+        }
         // The lock's name goes while the lock is still held.
         let _ = fs::remove_file(lock_path(&self.file));
         drop(self.lock);
@@ -119,9 +132,7 @@ pub fn orphans(tabs_file: &Path) -> Vec<(String, Left)> {
         }
         // Made when it is missing, so that two windows starting together cannot both take the file.
         let Some(lock) = claude_switch_core::hold_lock(&lock_path(&file)) else { continue };
-        let text = claude_switch_core::read_bounded(&file, claude_switch_core::APP_FILE_LIMIT)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let text = super::disk::read(&file).ok();
         match text {
             Some(text) => found.push((text, Left { file, lock: Some(lock) })),
             // Another window took it in the meantime: the lock just made goes again.
@@ -159,7 +170,6 @@ mod tests {
         fs::write(&lonely, "").unwrap();
         // A window that has just taken its lock and not yet written its file (its name has the
         // time in it: a moment later than the first one's).
-        std::thread::sleep(std::time::Duration::from_millis(3));
         let starting = Side::claim(&tabs).unwrap();
         assert!(lock_path(&starting.file).is_file() && !starting.file.exists());
         let others = [scratch.join("terminal-tabs-window-notes.json"), scratch.join("terminal-tabs.json")];
