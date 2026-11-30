@@ -824,6 +824,36 @@ fn probe_recordings() {
 }
 
 #[test]
+fn the_queue_hint_needs_its_dim_attribute_to_read_as_empty() {
+    use crate::view::chat::submission::screen;
+    // The 2026-11-29 compat run did not capture styles in these six snapshots. Replay both
+    // the originals and the same rows with the dim run from the older QUEUED_TWO recording.
+    for raw in [
+        include_str!("../fixtures/queued_sent_no_style.ansi"),
+        include_str!("../fixtures/queued_esc_waiting_no_style.ansi"),
+        include_str!("../fixtures/queued_now_waiting_no_style.ansi"),
+        include_str!("../fixtures/queued_text_one_sent_no_style.ansi"),
+        include_str!("../fixtures/queued_text_two_sent_no_style.ansi"),
+        include_str!("../fixtures/queued_text_long_sent_no_style.ansi"),
+    ] {
+        let hint = screen::QUEUED_HINT;
+        let unstyled = recorded(raw);
+        assert_eq!(screen::prompt(&unstyled).as_deref(), Some(hint));
+        assert!(screen::shows_lines(&unstyled, hint));
+        let styled = recorded(&raw.replace(hint, &format!("\x1b[2m{hint}\x1b[0m")));
+        assert_eq!(screen::prompt(&styled).as_deref(), Some(""));
+        assert!(!screen::shows_lines(&styled, hint), "neither input reader can confirm it as a draft");
+        assert!(screen::shows_some_input(&styled) && input_box(&styled).is_some());
+        assert!(screen::working(&styled) && screen::send_now_offered(&styled));
+        assert!(!screen::at_input(&styled) && !screen::idle_slash_prompt(&styled, true));
+        assert!(crate::view::chat::popups::next_prompt(&styled).is_none(), "not a prompt suggestion");
+    }
+    // A plain tail after a partly dim prefix must not be swallowed by the multi-row reader.
+    let mixed = QUEUED_TWO.replace("edit queued messages", "\x1b[22medit queued messages");
+    assert!(screen::shows_lines(&recorded(&mixed), screen::QUEUED_HINT));
+}
+
+#[test]
 fn a_typed_answer_reads_exactly_on_its_row_with_or_without_unicode() {
     let shows = crate::view::chat::question::entry_shows;
     for (fixture, text) in [

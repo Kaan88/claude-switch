@@ -88,6 +88,8 @@ pub struct Script {
     /// `#: memory-root`: `claude` is told where its memory is, as Claude Switch tells a further
     /// account whose `projects` folder is a link (see `memory_root`).
     pub memory_root: bool,
+    /// `#: write-junction`: make `work/linked` point to a sibling of the scratch work folder.
+    pub write_junction: bool,
     pub cols: u16,
     pub rows: u16,
     /// About how long it takes, for the time left.
@@ -111,6 +113,7 @@ fn scripts(dir: &Path) -> Result<Vec<Script>, String> {
             args: Vec::new(),
             env: Vec::new(),
             memory_root: false,
+            write_junction: false,
             cols: 100,
             rows: 40,
             seconds: 45,
@@ -123,6 +126,7 @@ fn scripts(dir: &Path) -> Result<Vec<Script>, String> {
                 "args" => script.args = value.split_whitespace().map(|a| a.replace("{scripts}", &folder)).collect(),
                 "seconds" => script.seconds = number("#: seconds N")?,
                 "memory-root" if value.trim().is_empty() => script.memory_root = true,
+                "write-junction" if value.trim().is_empty() => script.write_junction = true,
                 "env" => script.env.push(script_variable(value.trim()).ok_or(format!(
                     "{}: `#: env NAME=value`, NAME in capitals and not CLAUDE_CONFIG_DIR or ANTHROPIC_*",
                     file.display()
@@ -293,6 +297,34 @@ fn project_name(work: &Path) -> String {
 /// memory in `<its value>/projects/<project>/memory`. It is internal to Claude Code, so the script
 /// `memory-write` checks that it still works.
 const MEMORY_VAR: &str = "CLAUDE_CODE_REMOTE_MEMORY_DIR";
+
+/// Prepare the symlink permission check without sending keys to Claude Code or passing `mklink`
+/// through Git Bash (which can rewrite `/J` as a path). Both paths stay in the recorder's scratch
+/// folder. Check the resolved destination before spending a model request.
+fn write_junction(work: &Path) -> Result<(), String> {
+    let target = work.with_file_name("linked-target");
+    // A failed or stopped attempt may have written note.md. The prompt must be for a new file.
+    match std::fs::remove_dir_all(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    let output = Command::new("cmd.exe")
+        .current_dir(work)
+        .args(["/D", "/C", "mklink", "/J", "linked", r"..\linked-target"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("mklink {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let linked = work.join("linked").canonicalize().map_err(|e| e.to_string())?;
+    let target = target.canonicalize().map_err(|e| e.to_string())?;
+    if linked != target {
+        return Err("linked does not resolve to the scratch target".to_owned());
+    }
+    Ok(())
+}
 
 /// For `#: memory-root`: the folder `claude` is told its memory is under, and in a few words
 /// which one. With an account whose `projects` is a link to the first account's, it is the folder
@@ -651,6 +683,13 @@ fn run_script(setup: &Setup, run: &Run, i: usize) {
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&setup.work).and_then(|()| std::fs::create_dir_all(&dir)) {
         return finish(Status::Error(format!("scratch folders: {e}")), Vec::new(), String::new());
+    }
+    if script.write_junction
+        && let Err(why) = write_junction(&setup.work)
+    {
+        let why = format!("could not make the scratch junction: {why}");
+        say(run, format!("[{n}/{total}] {name}: skipped: {why}"));
+        return finish(Status::Skipped(why), Vec::new(), String::new());
     }
     let mut args = vec!["--model".to_owned(), setup.options.model.clone()];
     args.extend(script.args.iter().cloned());
@@ -1170,6 +1209,10 @@ mod tests {
         let deny = all.iter().find(|s| s.name == "deny").expect("deny");
         let settings = deny.args.last().expect("its settings file");
         assert!(Path::new(settings).is_file(), "{settings}");
+        let junctions: Vec<_> = all.iter().filter(|s| s.write_junction).collect();
+        assert_eq!(junctions.len(), 1);
+        assert_eq!(junctions[0].name, "symlink-write");
+        assert_eq!(junctions[0].args, ["--permission-mode", "default"]);
         // Only the script about memory is told where memory is, and it looks at what was written.
         let told: Vec<&str> = all.iter().filter(|s| s.memory_root).map(|s| s.name.as_str()).collect();
         assert_eq!(told, ["memory-write"]);
@@ -1177,6 +1220,25 @@ mod tests {
             let looks = script.body.lines().any(|l| l.starts_with("memfiles "));
             assert_eq!(looks, script.memory_root, "{}: memfiles needs `#: memory-root`", script.name);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_write_junction_resolves_outside_the_work_folder() {
+        let scratch = std::env::temp_dir().join(format!("cs-recorder-junction-{}", std::process::id()));
+        let work = scratch.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let result = write_junction(&work).and_then(|()| {
+            std::fs::write(work.join("linked/note.md"), "left from an attempt").unwrap();
+            assert!(scratch.join("linked-target/note.md").is_file());
+            std::fs::remove_dir_all(&work).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+            write_junction(&work)?;
+            assert!(!work.join("linked/note.md").exists());
+            Ok(())
+        });
+        std::fs::remove_dir_all(&scratch).unwrap();
+        result.unwrap();
     }
 
     #[test]
@@ -1293,6 +1355,7 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
             memory_root: false,
+            write_junction: false,
             cols: 100,
             rows: 40,
             seconds: 1,

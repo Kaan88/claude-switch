@@ -1,0 +1,31 @@
+cursor 23 2
+@size 100 40
+@wrapped 13
+@modes paste cursor
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Haiku 5.5 · Claude Plan
+ ▝▝   ▝▝   C:\work
+
+
+❯ Run exactly this with the Bash tool and nothing else: ping -n 30 127.0.0.1
+
+  Bash(ping -n 30 127.0.0.1)
+  ⎿  Reply from 127.0.0.1: bytes=32 time<1ms TTL=128
+     Reply from 127.0.0.1: bytes=32 time<1ms TTL=128
+     Reply from 127.0.0.1: bytes=32 time<1ms TTL=128
+     Reply from 127.0.0.1: bytes=32 time<1ms TTL=128
+     … +7 lines (9s)
+     (ctrl+b to run in background)
+
+❯ Also reply with the word echo.
+
+❯ Then reply with the word foxtrot.
+  ⎿  Queued · ctrl+x ctrl+s to send now
+
+✻ Kneading… (10s · ↓ 90 tokens)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Press up to edit queued messages
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · esc to interrupt
+  You've used 90% of your 5-hour limit · resets 11pm (local time) · /usage-credits to keep u…

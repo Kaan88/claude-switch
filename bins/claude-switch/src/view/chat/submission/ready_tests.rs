@@ -417,6 +417,37 @@ fn a_send_while_a_turn_runs_goes_into_the_empty_input_and_enter_waits_for_its_ec
 }
 
 #[test]
+fn the_queue_hint_is_not_an_echo_even_for_a_draft_with_the_same_words() {
+    use crate::view::chat::question::screens::recorded::QUEUED_TWO;
+    let mut f = Live::new();
+    f.turn();
+    f.show(QUEUED_TWO);
+    assert_eq!(f.pass(SECOND), (Gate::Running, None));
+    f.send(screen::QUEUED_HINT);
+    assert_eq!(f.writes(), paste(screen::QUEUED_HINT));
+    f.show(QUEUED_TWO);
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty(), "no Enter into the placeholder");
+    f.show(&QUEUED_TWO.replace("\x1b[0;2mPress", "\x1b[0mPress"));
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "Enter only on the non-dim echo");
+}
+
+#[test]
+fn the_queue_hint_leaves_stop_available_but_not_commands() {
+    use crate::view::chat::question::screens::recorded::QUEUED_TWO;
+    let mut f = Live::new();
+    f.turn();
+    f.show(QUEUED_TWO);
+    assert_eq!(f.pass(SECOND), (Gate::Running, None));
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/context", false);
+    assert!(f.writes().is_empty(), "an empty but busy input does not take a command");
+    AppState::chat_stop(f.tab(), now);
+    assert_eq!(f.writes(), [b"\x1b".to_vec()], "Stop interrupts without typing or clearing the hint");
+}
+
+#[test]
 fn enter_never_goes_into_a_permission_prompt_drawn_after_the_paste() {
     let mut f = Live::new();
     f.turn();

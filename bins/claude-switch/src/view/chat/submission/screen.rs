@@ -10,6 +10,18 @@ fn faint(cell: &Cell) -> bool {
     !cell.attrs.contains(Attrs::INVERSE) && cell.attrs.contains(Attrs::DIM)
 }
 
+pub(in crate::view::chat) const QUEUED_HINT: &str = "Press up to edit queued messages";
+
+/// The whole input after its mark is Claude Code's dim queue hint, not an echo. Neither the
+/// wording alone (it can be typed) nor the queue above the input proves that this is a placeholder.
+fn queued_hint(cells: &[Cell]) -> bool {
+    let space = |c: &Cell| matches!(c.ch, ' ' | '\u{a0}');
+    let Some(start) = cells.iter().position(|c| !space(c)) else { return false };
+    let end = start + QUEUED_HINT.len(); // ASCII, one cell per character.
+    cells.get(start..end).is_some_and(|hint| hint.iter().zip(QUEUED_HINT.chars()).all(|(c, ch)| c.ch == ch && faint(c)))
+        && cells[end..].iter().all(space)
+}
+
 fn blank(cell: &Cell) -> bool {
     // Claude Code 2.1.332 draws an empty input as the mark and a no-break space.
     cell.is_spacer() || cell.ch == ' ' || cell.ch == '\u{a0}' || faint(cell)
@@ -196,6 +208,7 @@ pub(in crate::view::chat) fn prompt(screen: &Screen) -> Option<String> {
     if content.first().is_some_and(|c| !blank(c)) {
         return None;
     }
+    // Faint placeholders, including the queue hint, are not part of a single-row echo.
     // A no-break space counts as blank above (the empty input is drawn with one) but is kept in the
     // text, so a draft containing one still reads back exactly; `trim` drops it at the ends.
     let text: String = content.iter().filter(|c| !c.is_spacer()).map(|c| if faint(c) { ' ' } else { c.ch }).collect();
@@ -327,6 +340,18 @@ fn input_rows(screen: &Screen) -> Option<Vec<String>> {
     }
     let mut rows = rows[start..].to_vec();
     rows[0] = rows[0].trim_start().strip_prefix(prompt_mark).unwrap_or(&rows[0]).to_owned();
+    if rows[0].trim() == QUEUED_HINT {
+        let cells = screen.line(first + start)?.cells();
+        let mark = cells.iter().position(|c| c.ch != ' ')?;
+        if queued_hint(&cells[mark + 1..]) {
+            // The placeholder does not have continuation rows. Do not confirm a wrapped echo
+            // if the cursor moved below it while the screen was being redrawn.
+            if rows.len() > 1 {
+                return None;
+            }
+            rows[0].clear();
+        }
+    }
     Some(rows)
 }
 

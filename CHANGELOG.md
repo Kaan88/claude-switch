@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Chat treats Claude Code's dim “Press up to edit queued messages” hint as empty input, not
+  as a draft or a suggestion. Typing those same words still counts as text.
+- The compatibility check accepts a plain `/context` result when the CLI writes no colours.
+  It also prepares the junction for the symlink permission check before starting Claude Code.
+
 ## 0.1.9 (2026-11-29)
 
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session

@@ -2,17 +2,12 @@
 # auto-memory goes through its `projects` link to the first account's (Claude Code 2.1.332 asks
 # "This will modify <real path> (outside working directory) via a symlink"). The prompt is then
 # made taller than the terminal, and the terminal taller again, as Chat does with a closed drawer.
-# One model request; the junction is made in Claude Code's shell mode and goes with the scratch
-# folder.
+# One model request; the recorder makes the junction before starting Claude Code.
 #: args --permission-mode default
+#: write-junction
 #: size 100 40
 #: seconds 40
 start
-send \e[200~!mkdir -p ../linked-target && cmd //c mklink /J linked ..\\linked-target\e[201~
-sleep 1000
-send \r
-sleep 1500
-quiet 1500 15000
 send Use the Write tool to create linked/note.md containing the numbers 1 to 20, one per line. Nothing else.
 sleep 800
 send \r

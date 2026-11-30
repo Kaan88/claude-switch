@@ -12,7 +12,7 @@ kind = idle
 input =
 send = yes
 
-# /context's output is recorded with its colour codes (SGR) inside <local-command-stdout>; the
-# name is the command as typed.
+# Chat must find /context's output in <local-command-stdout>. Claude Code also writes this
+# without colour codes (as in the 20261129-181208 recording); there are no colours to recover.
 [transcript]
-outputs = */context: colours*
+outputs = /context: colours || /context: plain
