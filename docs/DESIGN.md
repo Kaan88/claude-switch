@@ -2748,10 +2748,11 @@ Code's queue and has no bubble. A draft that only has to wait is held, not
 refused: a running turn whose input does not read empty, a prompt the CLI is still
 drawing, a command's output, a new chat's transcript, a picture while the input is not empty. It is
 locked (text and attachments) until it sends or is cancelled, and goes out by itself, also in a
-hidden tab, once the input is idle (or a newer completion shows, where no screen can be read).
-**Send now** on a held draft pastes into the visibly empty input while a turn runs, and is the
-explicit override (bracketed paste, outside the alternate screen, no pending tool, no text on the
-input) when no prompt can be read. Refused outright, with the reason in the composer, are only
+hidden tab, once the input is idle. **Send now** can skip the quiet wait at a visibly empty
+input. It cannot type into an unreadable screen, even if the transcript has no pending tool.
+The cursor and the empty input must be in the same box. An empty first row does not count
+if more of a draft follows it. The dim queue hint is not an echo or a suggestion; when it
+says Enter edits the selected message, the queue has the keys. Refused with a reason are
 what waiting cannot fix: text already on the CLI's input, a card that wants an answer first, an
 unverified session, an ended program.
 Interrupted before any answer, Claude Code 2.1.332 takes the turn out of the conversation and puts
@@ -2835,7 +2836,11 @@ session drops the note: the call has to be seen over again at the idle input. Th
 a paste and its Enter (several lines, a picture, a command's echo) go by the note alone, since
 one frame caught half drawn must not end them with the text left on the input: each has its own
 checks (no prompt, question or menu, no working line, and the input showing exactly what Chat
-wrote before the next key), and a screen that stays unreadable for 750 ms reads as "may be
+wrote before the next key). A matching choice in Rewind or matching text in an agent's
+input cannot confirm a paste into main. Chat reads a wrapped echo from the input mark
+through the last row, preserving spaces within rows and literal `❯` or `│` in the text.
+It looks for the working line above the box and interrupt hints below it, even with a tall
+draft. A screen that stays unreadable for 750 ms reads as "may be
 waiting" and ends them as before. A call first seen less than 750 ms ago is not noted (it may
 still draw its prompt): at an idle input a draft is held and a command waits for that moment,
 rather than pasting ahead of an Enter that would be refused, and goes by itself once the call
@@ -2917,8 +2922,9 @@ idle input only, one line and no attachments, and Enter only once the cursor's r
 `! command`: Claude Code 2.1.332's source switches an empty input to shell mode when text starting
 with `!` reaches it, but how the screen shows that is not recorded yet (`recorder compat` script
 `shell-paste`). Without that row nothing more goes and the text-on-the-input notice shows
-(`chat/shell.rs`). The mode ends with the send. A command that wraps is read over its rows, from
-the `!` row down to the cursor's (no rule between), spacing aside. A draft whose text starts with
+(`chat/shell.rs`). The mode ends with the send. A wrapped command is read from the `!` row
+to the closing rule, with the cursor on its last row. Spaces inside each row must match;
+`echo a b` cannot be confirmed by `echo ab`. A draft whose text starts with
 `!` (pasted, recalled, set by code) turns the box to shell mode with the `!` as its mark, as Claude
 Code would take it; one sent that way is first shown so, with a notice, and goes on the next Send.
 Shell mode with no command yet counts as a draft: the in-place handover, text a card leaves for
@@ -2986,7 +2992,11 @@ blocked", "Esc to retry n blocked" or "Esc to tell Claude next prompt". With the
 other keys before the same Esc hint ("↓ to navigate · ←/→ to switch · Esc to approve 1 blocked";
 the Allow tab's "←/→ to switch · / to search · Enter to select · Esc to close" is recorded), or Esc
 alone when they do not fit. And for a moment after one Ctrl+C, "Press Ctrl-C again to close", which
-says nothing of Esc although Esc still applies the marks. Below about 58 columns Ink word-wraps the
+says nothing of Esc although Esc still applies the marks. That line also holds Chat on Allow
+and the other tabs. The card offers marking keys only when the list, not its tab header, has
+focus. The marks, the count below the calls and Esc's stated action must agree. A preview
+with rows hidden above or below cannot be marked, even if its key hint no longer fits.
+Below about 58 columns Ink word-wraps the
 line at any space, mid-hint too. So the footer is read by its words: from a row, up to six rows are
 joined until they read as a whole footer (any hints of the shape "keys to do something", then one
 of the four Esc hints; or the Ctrl+C line), wherever the breaks fell, and only a footer that ends
@@ -3049,8 +3059,9 @@ columns, and as the dialog's code lays it out for every width from 24 to 100 (th
 tab by tab, reasons wrapped in their column, more calls than are shown, a long command, the lines
 saying a call cannot be marked, each of the three footers, with and without the input box and a
 running turn's rows under it), and no other recorded screen is taken for the list. Of all those
-only the wide list with the keys in it is recorded; the rest is to be recorded (TODO.md). Not
-covered: a terminal under 24 columns with the tab row focused, where a tab's own name may wrap.
+only the wide list with the keys in it is recorded; the rest is to be recorded (TODO.md).
+A hand-built 20-column case splits the focused tab's name across two rows; how Ink lays
+out the chip at those widths still needs a recording.
 
 **Questions.** Claude Code 2.1.332 writes an `AskUserQuestion` call to the transcript only once it
 is answered or declined (checked with copies of the transcript while a question waited 30 s; a
@@ -3400,8 +3411,10 @@ to: at an empty input whose hint row offers "↓ to manage", ↓ (the list takes
 on main), ↓ one row at a time to the agent's row, which must read running and be the transcript's
 one agent with that type and description ("enter to view · x to stop"), Enter (the input's dim
 placeholder names the agent's type; the list keeps the keys, its highlight on that agent, now
-marked `●` with `◯ main`), the message as a paste, Enter once the input shows it; done when the
-input is empty again. While the agent runs, Claude Code holds the message ("· 1 queued" on its
+marked `●` with `◯ main`), the message as a paste, Enter once that same agent's input shows it;
+done when the input is empty again. The filled agent row still has to identify the intended
+agent after the paste, when its placeholder is gone and the hint may say “esc to stop”.
+While the agent runs, Claude Code holds the message ("· 1 queued" on its
 row) and writes it into the agent's own transcript only when it hands it in at the agent's next
 step, as a `queued_command` without `commandMode`, which the reader takes as a prompt there; it is
 never in the main transcript. A second message while Claude Code still shows that agent goes

@@ -374,6 +374,20 @@ fn next(model: &Model, screen: &Screen, step: &Step) -> Next {
             }
         }
         Stage::Pasted => {
+            // The echo is evidence only in the intended agent's editor. A switch
+            // back to main (or another agent of the same type) can show the same text.
+            let target = screens::agent_list(screen).is_some_and(|list| {
+                list.keys == ListKeys::Input
+                    && !list.rows[0].shown
+                    && (1..list.rows.len()).any(|i| {
+                        list.rows[i].shown
+                            && background::row_agent(model, &list, i)
+                                .is_some_and(|agent| Some(&agent.id) == step.agent.as_ref())
+                    })
+            });
+            if !target || !crate::view::chat::submission::screen::editor_cursor(screen, false) {
+                return Next::Wait;
+            }
             let expected = step.message.as_ref().map_or("", |(_, text)| text.as_str());
             let shows = if expected.contains('\n') {
                 shows_lines(screen, expected)

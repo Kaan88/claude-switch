@@ -53,7 +53,7 @@ fn input_holds(f: &mut Live, text: &str) {
     let now = f.now;
     let tab = f.tab();
     tab.term = crate::term::Term::empty((100, 40));
-    tab.term.feed(format!("\x1b[?2004h\u{276f} {text}").as_bytes());
+    tab.term.feed(&crate::view::chat::submission::screen::claude_wrapped_input(100, text));
     f.chat().output(now, true, false);
 }
 

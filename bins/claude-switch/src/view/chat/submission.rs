@@ -539,7 +539,7 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
         Intent::Now if pending && !chat.call_running(&tab.term, now) => Some(Reason::Tool.label()),
         Intent::Override if pending && !call_running => Some(Reason::Tool.label()),
         Intent::Override if gate == Gate::Running => Some("A turn is running. Use Queue to send after it ends."),
-        Intent::Now if !chat.demo && !clean_prompt(&tab.term.screen) => Some(NOT_EMPTY),
+        Intent::Override | Intent::Now if !chat.demo && !clean_prompt(&tab.term.screen) => Some(NOT_EMPTY),
         Intent::Slash if pending => Some(Reason::Tool.label()),
         // The transcript's running turn counts only while the screen shows one: a command's own
         // record stays the newest and Active when the turn before it had no `end_turn` (Claude
@@ -562,6 +562,7 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
         {
             Some(NO_QUIET_PROMPT)
         }
+        _ if !chat.demo && !screen::editor_cursor(&tab.term.screen, false) => Some(CHECK),
         _ => None,
     }
 }
@@ -625,7 +626,7 @@ impl AppState {
             // Into the visibly empty input, also while a turn runs.
             Intent::Now
         } else {
-            // No readable prompt and no turn: the explicit override.
+            // Explicitly skip the quiet wait, never the empty-editor check.
             Intent::Override
         };
         Self::send_with_intent(tab, now, intent, false, None);
@@ -716,7 +717,7 @@ impl AppState {
         // A picture needs the visibly empty input for its marker, whoever asked for the send.
         let has_pictures = chat.chips.iter().any(|chip| chip.picture_bytes().is_some());
         let picture_waits = has_pictures
-            && error.is_none()
+            && (error.is_none() || intent == Intent::Override && error == Some(NOT_EMPTY))
             && (chat.pictures_loading() || !chat.demo && !clean_prompt(&tab.term.screen));
         if draft_waits(intent, error) || picture_waits {
             queue_send(tab, now, intent, released.and_then(|queue| queue.prepared));
@@ -822,12 +823,13 @@ impl AppState {
             was_interrupted: screen::interrupted(&tab.term.screen),
         };
         super::question::disarm_handover_read(chat, "the user stopped the turn");
-        chat.stopped = pane.model.chat.prompt.map(|p| (pane.model.chat.generation, p));
+        let stopped = pane.model.chat.prompt.map(|p| (pane.model.chat.generation, p));
         match write(tab, b"\x1b", "Stopped") {
             Ok(()) => {
                 // Stopping a turn is the user taking over: a goal waits for Resume.
                 Self::goal_user_took_over(tab);
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
+                chat.stopped = stopped;
                 chat.staging.stopped = true;
                 if let Some(queue) = &mut chat.queue {
                     queue.stop = Some(stop);
@@ -2013,8 +2015,9 @@ fn advance_image(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         Advance::Ready(Ok(picture), Some(initial)) => {
             let (intent, _) = initial;
             let error = blocked(tab, now, intent);
-            let picture_waits =
-                error.is_none() && !tab.pane.as_ref().unwrap().chat.demo && !clean_prompt(&tab.term.screen);
+            let picture_waits = (error.is_none() || intent == Intent::Override && error == Some(NOT_EMPTY))
+                && !tab.pane.as_ref().unwrap().chat.demo
+                && !clean_prompt(&tab.term.screen);
             if draft_waits(intent, error) || picture_waits || intent == Intent::Now && error == Some(NOT_EMPTY) {
                 // Nothing was written. Release the clipboard permit and keep the first prepared
                 // picture if there is room. Like any queued send, it needs fresh clipboard consent.
@@ -2299,6 +2302,20 @@ pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), 
     }
     if bytes == b"\x1b" && super::question::screens::esc_may_apply_marks(&tab.term.screen) {
         return Err(STOP_MARKS);
+    }
+    let screen = &tab.term.screen;
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    if !chat.demo {
+        let editor = screen::editor_cursor(screen, false) || chat.shell_mode && screen::editor_cursor(screen, true);
+        if !editor
+            || screen.modes().alt_screen
+            || screen::menu(screen)
+            || super::question::screens::list_has_keys(screen)
+            || super::question::screens::agent_shown(screen)
+            || chat.question.cli_agent.is_some()
+        {
+            return Err(CHECK);
+        }
     }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     #[cfg(test)]

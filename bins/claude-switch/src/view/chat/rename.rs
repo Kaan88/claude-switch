@@ -393,7 +393,7 @@ mod tests {
         let now = f.now;
         let tab = f.tab();
         tab.term = Term::empty((100, 40));
-        tab.term.feed(format!("\x1b[?2004h\u{276f} {text}").as_bytes());
+        tab.term.feed(&super::super::submission::screen::claude_wrapped_input(100, text));
         f.chat().output(now, true, false);
     }
 

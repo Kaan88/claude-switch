@@ -247,7 +247,7 @@ pub(super) fn next_prompt(screen: &Screen) -> Option<String> {
         return None;
     }
     let text = text.trim();
-    let placeholder = text == super::submission::screen::QUEUED_HINT
+    let placeholder = super::submission::screen::queue_placeholder(text)
         || text.starts_with("Try \"")
         || text.contains('<')
         || text.ends_with('…')

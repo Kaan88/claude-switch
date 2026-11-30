@@ -1133,6 +1133,9 @@ fn write_for(tab: &mut Tab, subject: &Subject, bytes: &[u8]) -> Result<(), &'sta
 }
 
 fn write_key(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
+    if tab.term.screen.modes().alt_screen {
+        return Err(CHANGED);
+    }
     let chat = &mut tab.pane.as_mut().expect("Chat pane").chat;
     #[cfg(test)]
     chat.writes.push(bytes.to_vec());

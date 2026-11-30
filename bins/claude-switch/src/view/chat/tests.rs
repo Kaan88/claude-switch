@@ -420,6 +420,7 @@ fn two_pictures_wait_for_fresh_ordered_markers_then_the_caption_before_enter() {
     let tab = app.tabs.shown_mut().unwrap();
     let now = Instant::now();
     image_draft(tab, "caption");
+    tab.term.feed(&submission::screen::claude_wrapped_input(80, ""));
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     chat.demo = false;
     chat.scripted = true;

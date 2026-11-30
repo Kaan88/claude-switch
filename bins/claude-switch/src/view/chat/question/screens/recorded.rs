@@ -13,7 +13,7 @@ pub(in crate::view::chat) fn recorded(fixture: &str) -> Screen {
     let cursor = lines.next().and_then(|l| l.strip_prefix("cursor ")).expect("cursor line");
     let (row, col) = cursor.split_once(' ').expect("row and column");
     let (row, col): (usize, usize) = (row.parse().unwrap(), col.parse().unwrap());
-    let (mut cols, mut rows, mut wrapped, mut modes) = (100, 40, Vec::new(), "paste");
+    let (mut cols, mut rows, mut wrapped, mut modes) = (100, 40, Vec::new(), "paste cursor");
     while let Some(head) = lines.peek().and_then(|l| l.strip_prefix('@')) {
         let numbers = |s: &str| s.split(' ').map(|n| n.parse::<usize>().unwrap()).collect::<Vec<_>>();
         if let Some(size) = head.strip_prefix("size ") {
@@ -28,6 +28,9 @@ pub(in crate::view::chat) fn recorded(fixture: &str) -> Screen {
         lines.next();
     }
     let mut screen = Screen::new(cols, rows, 0);
+    if modes.contains("alt") {
+        screen.feed(b"\x1b[?1049h");
+    }
     for (i, line) in lines.enumerate() {
         if wrapped.contains(&i) {
             // Two characters from the last column: the second wraps and marks the row. The
@@ -39,14 +42,23 @@ pub(in crate::view::chat) fn recorded(fixture: &str) -> Screen {
     if modes.contains("paste") {
         screen.feed(b"\x1b[?2004h");
     }
-    if modes.contains("alt") {
-        screen.feed(b"\x1b[?1049h");
+    if !modes.contains("cursor") {
+        screen.feed(b"\x1b[?25l");
     }
     screen.feed(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
     screen
 }
 
 pub(in crate::view::chat) const ASK_SINGLE: &str = include_str!("../fixtures/ask_single.txt");
+
+#[test]
+fn fixture_modes_restore_the_recorded_buffer_and_cursor_visibility() {
+    let screen = recorded("cursor 1 3\n@size 20 5\n@modes paste alt\nAlternate buffer");
+    assert_eq!(screen.row_text(0).trim(), "Alternate buffer");
+    assert!(screen.modes().alt_screen && screen.modes().bracketed_paste);
+    assert!(!screen.cursor().visible);
+    assert!(recorded("cursor 0 0\n@modes cursor\nmain").cursor().visible);
+}
 pub(in crate::view::chat) const ASK_SINGLE_OTHER: &str = include_str!("../fixtures/ask_single_other.txt");
 pub(in crate::view::chat) const ASK_MULTI: &str = include_str!("../fixtures/ask_multi.txt");
 pub(in crate::view::chat) const ASK_TWO: &str = include_str!("../fixtures/ask_two.txt");

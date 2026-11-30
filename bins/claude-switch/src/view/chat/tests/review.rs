@@ -297,6 +297,7 @@ fn send_waits_for_placeholders_and_does_not_send_past_a_failed_picture() {
         let tab = app.tabs.shown_mut().unwrap();
         let now = Instant::now();
         image_draft(tab, "caption");
+        tab.term.feed(&submission::screen::claude_wrapped_input(80, ""));
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.demo = false;
         chat.scripted = true;
@@ -360,6 +361,7 @@ fn prefetch_and_marker_must_both_be_ready_and_a_changed_cli_line_vetoes_the_next
         let tab = app.tabs.shown_mut().unwrap();
         let now = Instant::now();
         image_draft(tab, "caption");
+        tab.term.feed(&submission::screen::claude_wrapped_input(80, ""));
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.demo = false;
         chat.scripted = true;

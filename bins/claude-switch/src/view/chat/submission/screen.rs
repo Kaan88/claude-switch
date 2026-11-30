@@ -1,4 +1,5 @@
 //! Conservative recognition of the live CLI prompt, never of scrollback or an echoed command.
+use crate::view::chat::question::screens::input_box;
 use mdshared_term::{Attrs, Cell, Screen};
 
 fn border(c: char) -> bool {
@@ -11,15 +12,35 @@ fn faint(cell: &Cell) -> bool {
 }
 
 pub(in crate::view::chat) const QUEUED_HINT: &str = "Press up to edit queued messages";
+/// While selecting or taking a message back, the queue still owns the input.
+const QUEUE_EDITING: [&str; 3] = [
+    "Press Enter to edit the selected message, or up again for history",
+    "Press Enter to edit the selected message, or up again for an older one",
+    "Taking your message back…",
+];
 
-/// The whole input after its mark is Claude Code's dim queue hint, not an echo. Neither the
-/// wording alone (it can be typed) nor the queue above the input proves that this is a placeholder.
-fn queued_hint(cells: &[Cell]) -> bool {
-    let space = |c: &Cell| matches!(c.ch, ' ' | '\u{a0}');
-    let Some(start) = cells.iter().position(|c| !space(c)) else { return false };
-    let end = start + QUEUED_HINT.len(); // ASCII, one cell per character.
-    cells.get(start..end).is_some_and(|hint| hint.iter().zip(QUEUED_HINT.chars()).all(|(c, ch)| c.ch == ch && faint(c)))
-        && cells[end..].iter().all(space)
+pub(in crate::view::chat) fn queue_placeholder(text: &str) -> bool {
+    matches!(
+        text,
+        QUEUED_HINT
+            | "Press up to edit queued messages, Enter to send them now"
+            | "Press up to select a queued message, then Enter to edit it"
+            | "Press up to select a queued message to edit, or Enter to send them now"
+    ) || QUEUE_EDITING.contains(&text)
+}
+
+/// The whole input after its mark is dim: a placeholder, not an echo. The same
+/// words without that styling can be a perfectly ordinary draft.
+fn dim_input(screen: &Screen, row: usize) -> Option<String> {
+    let cells = screen.line(row)?.cells();
+    let (mark, cells) = cells.split_first()?;
+    if !prompt_mark(mark.ch) {
+        return None;
+    }
+    let start = cells.iter().position(|c| !matches!(c.ch, ' ' | '\u{a0}'))?;
+    let end = cells.iter().rposition(|c| !matches!(c.ch, ' ' | '\u{a0}'))?;
+    let content = &cells[start..=end];
+    content.iter().all(faint).then(|| content.iter().map(|c| c.ch).collect())
 }
 
 fn blank(cell: &Cell) -> bool {
@@ -64,14 +85,7 @@ pub(in crate::view) fn activity_digest(screen: &Screen) -> u64 {
     use std::hash::{Hash, Hasher};
     // The lowest input mark, right under the box's top rule: an earlier prompt in the history
     // has no rule over it, and a menu (which has no input box) must count whole.
-    let input = (0..screen.rows())
-        .rev()
-        .find(|&row| marks_input(screen, row))
-        .filter(|&row| row.checked_sub(1).and_then(|above| screen.line(above)).is_some_and(|line| rule(line.cells())));
-    let bottom = input.and_then(|row| {
-        (row + 1..screen.rows()).find(|&below| screen.line(below).is_some_and(|line| rule(line.cells())))
-    });
-    let end = bottom.map_or(screen.rows(), |row| row + 1);
+    let end = input_box(screen).map_or(screen.rows(), |(_, bottom)| bottom + 1);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for row in 0..end {
         screen.row_text(row).hash(&mut hasher);
@@ -88,6 +102,14 @@ pub(in crate::view) fn menu(screen: &Screen) -> bool {
         return true;
     }
     let cursor = screen.cursor().row;
+    if input_box(screen).and_then(|(top, _)| dim_input(screen, top + 1)).is_some_and(|hint| {
+        let prefix = hint.trim_end_matches('…');
+        let clipped = prefix != hint || hint.chars().count() + 2 >= screen.cols();
+        QUEUE_EDITING.contains(&hint.as_str())
+            || clipped && !prefix.is_empty() && QUEUE_EDITING.iter().any(|s| s.starts_with(prefix))
+    }) {
+        return true;
+    }
     // Local menu footers are below or adjacent to the input; don't classify old transcript output.
     // With a menu open the CLI may park the cursor below it or in its corner, so a footer as the
     // last row with anything on it counts too.
@@ -146,6 +168,11 @@ pub(in crate::view::chat) fn prompt(screen: &Screen) -> Option<String> {
         return None;
     }
     let cursor = screen.cursor();
+    // Only a whole one-row input. The cursor may be parked on its empty first row with
+    // someone else's text below, or on a highlighted choice outside a leftover box.
+    if input_box(screen).is_some_and(|(top, bottom)| cursor.row != top + 1 || bottom != cursor.row + 1) {
+        return None;
+    }
     let line = screen.line(cursor.row)?;
     // A row wrapping onto the prompt row is earlier text, except the input box's top rule: mid-turn
     // the CLI sometimes redraws that full-width rule so that it is marked as wrapping.
@@ -226,12 +253,13 @@ pub(in crate::view) fn clean_prompt(screen: &Screen) -> bool {
 /// not a running turn.
 pub(in crate::view::chat) fn working(screen: &Screen) -> bool {
     let row = screen.cursor().row;
+    let (above, below) = input_box(screen).unwrap_or((row, row));
     let hint = |i: usize| {
         let row = screen.row_text(i).to_ascii_lowercase();
         row.contains("esc to interrupt") || row.contains("ctrl+c to interrupt")
     };
-    (row + 1..(row + 6).min(screen.rows())).any(hint)
-        || (row.saturating_sub(5)..row).any(|i| crate::view::working::working_row(&screen.row_text(i)))
+    (below + 1..(below + 6).min(screen.rows())).any(hint)
+        || (above.saturating_sub(5)..above).any(|i| crate::view::working::working_row(&screen.row_text(i)))
 }
 
 /// Claude Code shows messages waiting in its queue and names Ctrl+X Ctrl+S as the key that sends
@@ -253,8 +281,18 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
 /// input, as above a permission prompt too tall for the terminal to show its footer.
 pub(in crate::view::chat) fn at_input(screen: &Screen) -> bool {
     !working(screen)
-        && crate::view::chat::question::screens::input_box(screen).is_some()
+        && input_box(screen).is_some_and(|(top, bottom)| top < screen.cursor().row && screen.cursor().row < bottom)
         && (prompt(screen).is_some() || shows_some_input(screen))
+}
+
+/// A composer's key must land in the editor, including on a freshly drawn echo.
+/// A legacy framed input has no horizontal rules alone; `prompt` verifies its four edges.
+pub(in crate::view::chat) fn editor_cursor(screen: &Screen, shell: bool) -> bool {
+    let row = screen.cursor().row;
+    let bounds =
+        if shell { crate::view::chat::question::screens::marked_box(screen, |c| c == '!') } else { input_box(screen) };
+    bounds.is_some_and(|(top, bottom)| top < row && row < bottom)
+        || !shell && screen.row_text(row).trim_start().starts_with(border) && prompt(screen).is_some()
 }
 
 /// The row Claude Code draws under a call that was cut off, a few rows above the input:
@@ -326,31 +364,43 @@ fn input_rows(screen: &Screen) -> Option<Vec<String>> {
         return None;
     }
     let cursor = screen.cursor().row;
+    let bounds = input_box(screen);
     let rows: Vec<String> = (cursor.saturating_sub(INPUT_ROWS)..=cursor)
         .map(|row| {
             let text = screen.row_text(row);
-            text.trim().trim_start_matches(border).trim_end_matches(border).trim_end().to_owned()
+            if bounds.is_some() {
+                text.trim().to_owned()
+            } else {
+                text.trim().trim_start_matches(border).trim_end_matches(border).trim_end().to_owned()
+            }
         })
         .collect();
     let first = cursor.saturating_sub(INPUT_ROWS);
-    let start = (0..rows.len()).rposition(|i| marks_input(screen, first + i))?;
+    let start = if let Some((top, bottom)) = bounds {
+        // All the rows up to the bottom belong to this input, even a continuation
+        // that begins with another ❯. Never confirm a prefix above the cursor alone.
+        if cursor + 1 != bottom {
+            return None;
+        }
+        (top + 1).checked_sub(first)?
+    } else {
+        (0..rows.len()).rposition(|i| marks_input(screen, first + i))?
+    };
     // A rule between the `❯` row and the cursor is the input box's edge: the cursor is elsewhere.
-    if rows[start..].iter().any(|row| !row.is_empty() && row.chars().all(|c| matches!(c, '─' | '━' | '═'))) {
+    if bounds.is_none()
+        && rows[start..].iter().any(|row| !row.is_empty() && row.chars().all(|c| matches!(c, '─' | '━' | '═')))
+    {
         return None;
     }
     let mut rows = rows[start..].to_vec();
     rows[0] = rows[0].trim_start().strip_prefix(prompt_mark).unwrap_or(&rows[0]).to_owned();
-    if rows[0].trim() == QUEUED_HINT {
-        let cells = screen.line(first + start)?.cells();
-        let mark = cells.iter().position(|c| c.ch != ' ')?;
-        if queued_hint(&cells[mark + 1..]) {
-            // The placeholder does not have continuation rows. Do not confirm a wrapped echo
-            // if the cursor moved below it while the screen was being redrawn.
-            if rows.len() > 1 {
-                return None;
-            }
-            rows[0].clear();
+    if dim_input(screen, first + start).is_some() {
+        // The placeholder does not have continuation rows. Do not confirm a wrapped echo
+        // if the cursor moved below it while the screen was being redrawn.
+        if rows.len() > 1 {
+            return None;
         }
+        rows[0].clear();
     }
     Some(rows)
 }
@@ -359,8 +409,7 @@ fn input_rows(screen: &Screen) -> Option<Vec<String>> {
 /// cursor read it, wrapping aside.
 pub(in crate::view::chat) fn shows_wrapped(screen: &Screen, expected: &str) -> bool {
     let Some(rows) = input_rows(screen) else { return false };
-    let squash = |s: &str| s.split_whitespace().collect::<String>();
-    rows.len() > 1 && !squash(expected).is_empty() && squash(&rows.join(" ")) == squash(expected)
+    rows.len() > 1 && !expected.trim().is_empty() && rows_match(&rows.join("\n"), expected)
 }
 
 /// The input read as Claude Code lays out a single line of text: one row as `prompt` reads it,
@@ -522,8 +571,18 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 }
 
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
-    let squash = |s: &str| s.split_whitespace().collect::<String>();
-    allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || squash(shown) == squash(expected)
+    allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || rows_match(shown, expected)
+}
+
+/// The CLI may drop a space when it wraps and adds an indent to the next row. Neither
+/// changes the characters *within* a visible row (including spaces between words).
+fn rows_match(shown: &str, expected: &str) -> bool {
+    let mut rest = expected.trim();
+    for row in shown.lines() {
+        let Some(tail) = rest.strip_prefix(row.trim()) else { return false };
+        rest = tail.trim_start();
+    }
+    rest.is_empty()
 }
 
 /// Claude Code's input box holding `text` as it draws a line too long for one row (2.1.332,

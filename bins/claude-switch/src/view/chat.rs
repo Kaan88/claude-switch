@@ -613,6 +613,7 @@ impl Chat {
         !self.demo
             && self.settled(now)
             && !term.screen.modes().alt_screen
+            && submission::screen::editor_cursor(&term.screen, false)
             && submission::screen::idle_slash_prompt(&term.screen, self.quiet(now))
     }
 
@@ -623,6 +624,7 @@ impl Chat {
             && self.settled(now)
             && self.quiet(now)
             && !term.screen.modes().alt_screen
+            && submission::screen::editor_cursor(&term.screen, false)
             && !submission::screen::working(&term.screen)
             && (submission::screen::prompt(&term.screen).is_some()
                 || submission::screen::shows_some_input(&term.screen))

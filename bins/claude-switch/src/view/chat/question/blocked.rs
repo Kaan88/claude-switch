@@ -41,7 +41,8 @@ impl Shown {
 
     fn clipped(&self) -> bool {
         self.detail.len() > DETAIL_ROWS
-            || self.detail.iter().any(|row| row.starts_with("… +") && row.ends_with("(ctrl+o to see more)"))
+            // The pager can be on its last page, omit the key name, or truncate it.
+            || self.detail.last().is_some_and(|row| row.starts_with("… +") || row.starts_with('↑'))
     }
 
     /// The label of the button that writes Esc: the footer's own words.

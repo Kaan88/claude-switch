@@ -39,6 +39,13 @@
   safely for its first reply. The goal-over notice goes with a message in the same session,
   including one with files attached, and counts only when Enter succeeds.
 
+- Chat checks where its next key will go, including after a paste. **Send now** needs a
+  readable empty input; a clipped permission prompt, a Rewind choice, an agent's input or
+  a selected queued message no longer takes the keys meant for a message. Multiline drafts
+  can contain terminal marks and borders without losing their Enter.
+- In Recently blocked, Chat waits when the tab header has focus, the marks disagree with
+  the footer, or Ctrl+C temporarily hides what Esc will do. A command with hidden lines
+  cannot be marked from the card.
 - **Text is drawn with DirectWrite on Windows**, from the shared toolkit's new pin (7613c96). To go
   back to the old drawing, start Switch with `MDSHARED_DIRECTWRITE=0`. The pin also brings a
   multi-line text area, popup pointer routing and fixes to the toolkit's engine and manifest

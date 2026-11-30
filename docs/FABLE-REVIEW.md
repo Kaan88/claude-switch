@@ -15,12 +15,20 @@ reviewed an entry and its findings are fixed, move it to "Done" with the date an
   `async_launched` agents), self-started turns as deliveries, `rest_end`. Fable wrote it; no second
   review.
 - **Blocked list, last round** (14dcaa5): footer reader, tab row, other tabs, Ctrl+C footer,
-  unknown-footer hold, generator of 7,392 layouts. Fable wrote it; no second review. The layouts
-  are derived from the binary, not recorded.
+  unknown-footer hold, generator of 7,392 layouts. Astra reviewed it on `astra/screens`. Read
+  `blocked/tests.rs` first: the generator checks readers on all layouts and keys at nine sampled
+  widths. The Ctrl+C case on Allow and the last page of a command preview are edits of recordings,
+  not new captures. Record those, a focused tab below 24 columns, and the mixed approve/retry
+  footer. Check what remains visible when the tab row scrolls off.
 - **Handover pin** (0cb74b9 by Sonnet, b6f0588 by Fable): no second review of b6f0588; "ghost pin"
   left open.
-- **Chat after a cut-off call, last round** (88def94): fixed by the Fable reviewer itself; not
-  re-reviewed; its new tests were not checked to fail without the fixes.
+- **Chat after a cut-off call, last round** (88def94): Astra removed the box, note reset,
+  half-drawn-frame, young-call and shell/rename protections together in a disposable copy
+  of 234e088. Five `interrupted_call_tests` failed at the corresponding checks; the other
+  eight remained green. Read that module first, then the write assertions in `ready_tests.rs`.
+  Restoring just the draft and shell-manager guards let the compound tests reach, and fail
+  at, their separate command and rename assertions.
+  Record a complete interrupt/resume with the transcript and the frames between paste and Enter.
 - **Account folders, last round** (caa0198): `behind` carried forward, three-way merge of a behind
   account, BOM `.claude.json`. Fable wrote it; no second review.
 - **Handover, last round** (b6b05b8): "Handover waiting" bar, one handover at a time, stricter
@@ -96,7 +104,10 @@ Entries are added here as each branch lands.
   the reader; `symlink-write` failed at `mklink`, so the recorder now makes and checks the junction
   first. Read first: `submission/screen.rs` and the fixture tests in `screens/recorded.rs`. Open
   points: the recorded queue screens had no dim at all (probably an inherited `NO_COLOR`), so the
-  dim case rests on an older fixture; six scripts need a fresh recording (TODO.md).
+  dim case rests on an older fixture; six scripts need a fresh recording (TODO.md). Astra
+  checked the additional queue hints against the bundled 2.1.332 source and replayed them
+  with the older fixture's styling. Disabling the old dim-hint check also failed the existing
+  echo assertion. Record a selected queue entry at narrow and normal widths.
 - **Chat's agent cards, running agents, sort** (`todo/agents-pane`, 1e5bd5d and a follow-up,
   GPT-6.2 Sol): shared cards (`view/agent_card.rs`), running first then newest start, a recent
   transcript write (2 min) or a tool call in flight while the parent runs reads as Running. Read

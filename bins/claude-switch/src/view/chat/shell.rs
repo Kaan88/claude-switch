@@ -23,34 +23,21 @@ pub(super) const HINT: &str = "Shell command, run by Claude Code's shell mode…
 /// The text on Claude Code's input in shell mode, as the row under the cursor shows it: `!`
 /// where the prompt's `❯` stands, then the command. `None` when that row is no such input.
 pub(in crate::view::chat) fn shell_input(screen: &Screen) -> Option<String> {
-    // A long command wraps: its `!` row is above the cursor's, with no rule between them.
-    let cursor = screen.cursor().row;
-    let mut parts = Vec::new();
-    for i in (cursor.saturating_sub(WRAPPED_ROWS)..=cursor).rev() {
-        let text = screen.row_text(i);
-        let row = text.trim_start_matches([' ', '│']).trim_end_matches([' ', '│']);
-        if row.starts_with('─') || row.starts_with('╭') || row.starts_with('╰') {
-            return None;
-        }
-        if let Some(rest) = row.strip_prefix('!') {
-            parts.push(rest.strip_prefix(' ').unwrap_or(rest).trim().to_owned());
-            parts.reverse();
-            return Some(parts.join(" ").trim().to_owned());
-        }
-        parts.push(row.trim().to_owned());
+    let (top, bottom) = super::question::screens::marked_box(screen, |c| c == '!')?;
+    (screen.cursor().row + 1 == bottom).then_some(())?;
+    let first = screen.row_text(top + 1);
+    let mut command = first.strip_prefix('!')?.trim().to_owned();
+    for row in top + 2..bottom {
+        command.push(' ');
+        command.push_str(screen.row_text(row).strip_prefix("  ")?.trim_end());
     }
-    None
+    Some(command)
 }
 
-/// The most rows a wrapped shell command is read over.
-const WRAPPED_ROWS: usize = 12;
-
-/// The input shows the shell command `expected` (`!command`) Chat pasted, before its Enter. Rows
-/// a long command wraps onto are compared without the spaces the wrapping may take or add.
+/// The input shows the shell command `expected` (`!command`) Chat pasted, before its Enter.
 pub(super) fn shows(screen: &Screen, expected: &str) -> bool {
-    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let command = expected.strip_prefix('!').unwrap_or(expected).trim();
-    !command.is_empty() && shell_input(screen).is_some_and(|shown| squash(&shown) == squash(command))
+    !command.is_empty() && shell_input(screen).as_deref() == Some(command)
 }
 
 impl Chat {
