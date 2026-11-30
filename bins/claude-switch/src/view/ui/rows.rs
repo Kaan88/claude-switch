@@ -530,12 +530,21 @@ impl Body {
         }
     }
 
-    /// An answer's code blocks, relative to the text's top.
-    pub fn code_blocks(&self) -> Vec<crate::view::preview::CodeBlock<'_>> {
+    /// The bytes selected from this row, excluding synthetic header space.
+    pub fn copy_range(&self, range: std::ops::Range<usize>) -> String {
         match &self.layout {
-            Layout::Plain(_) | Layout::Grid(_) => Vec::new(),
-            Layout::Markdown(t) => t.code_blocks(),
+            Layout::Markdown(t) => t.copy_range(range),
+            _ => self.text()[range].to_owned(),
         }
+    }
+
+    /// An answer's code blocks, relative to the text's top.
+    pub fn code_blocks(&self) -> impl Iterator<Item = crate::view::preview::CodeBlock<'_>> {
+        let preview = match &self.layout {
+            Layout::Markdown(t) => Some(t.as_ref()),
+            _ => None,
+        };
+        preview.into_iter().flat_map(Preview::code_blocks)
     }
 
     pub fn height(&self) -> f32 {

@@ -513,14 +513,14 @@ impl Ui {
         let visible = content.w > GUTTER;
         self.scrollbar = None;
         self.body = Rect::default();
+        self.offer_rect = None;
+        self.progress_rect = None;
+        self.queued_rect = None;
         if visible {
             let body = Rect::new(content.x, top, (content.w - GUTTER).max(0.0), content.h);
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
             self.layout(m, pal, p.scale);
             self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
-            self.offer_rect = None;
-            self.progress_rect = None;
-            self.queued_rect = None;
             if self.chat
                 && self.rows.is_empty()
                 && let Some(line) = self.empty_line
@@ -719,7 +719,7 @@ impl Ui {
                 (true, false) => format!("[Picture] {line}"),
                 _ => line,
             };
-            let w = (p.measure(Face::Ui, 13.5, &line) + 32.0).clamp(80.0, max_w);
+            let w = (p.measure(Face::Ui, 13.5, &line) + 32.0).max(80.0).min(max_w);
             let r = Rect::new(body.right() - w, y, w, QUEUED_BUBBLE);
             p.frame(r, (QUEUED_BUBBLE / 2.0).min(16.0), pal.page, edge);
             p.text(Face::Ui, 13.5, r.x + 16.0, r.cy(), &line, pal.muted, (r.w - 32.0).max(0.0));

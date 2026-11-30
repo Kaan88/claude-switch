@@ -17,31 +17,6 @@ use super::links;
 /// A paragraph that holds only this is the room kept above a code block for its header.
 pub const SPACER: &str = "\u{200b}";
 
-/// `text` as it is copied: without the spacers kept for code headers, nor the blank line each
-/// left between the paragraphs around it.
-pub fn copyable(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains(SPACER) {
-        return text.into();
-    }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].trim_end_matches('\r');
-        if line.contains(SPACER) && line.trim_matches('\u{200b}').is_empty() {
-            let blank = |l: &&str| l.trim().is_empty();
-            if out.last().is_some_and(blank) && lines.get(i + 1).is_some_and(blank) {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        out.push(lines[i]);
-        i += 1;
-    }
-    out.join("\n").into()
-}
-
 /// A top-level code block of a rendered answer, in logical px from the text's top.
 pub struct CodeBlock<'a> {
     pub top: f32,
@@ -57,30 +32,31 @@ pub struct CodeBlock<'a> {
 /// `raw` with room for a header before every fenced code block that starts a line: a paragraph
 /// of its own that holds a zero-width space (a no-break space would take no line). The renderer draws a code block as one box with no
 /// header and has no setting for one, so the header is drawn in this room, joined to the box.
-fn with_header_room(raw: &str) -> String {
+fn with_header_room(raw: &str) -> (String, Vec<u32>) {
     let mut out = String::with_capacity(raw.len() + 16);
-    // The fence that is open: its character and length.
-    let mut open: Option<(char, usize)> = None;
-    for line in raw.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\n', '\r']);
-        let fence = text.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let run = fence.map_or(0, |c| text.chars().take_while(|x| *x == c).count());
-        match (open, fence) {
-            (None, Some(c)) if run >= 3 && !(c == '`' && text[run..].contains('`')) => {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push('\n');
-                out.push_str(SPACER);
-                out.push_str("\n\n");
-                open = Some((c, run));
-            }
-            (Some((c, len)), Some(d)) if c == d && run >= len && text[run..].trim().is_empty() => open = None,
-            _ => {}
+    let doc = mdview_core::parse(raw);
+    let mut blocks = doc
+        .blocks
+        .iter()
+        .filter(|b| b.parent == mdview_core::model::NONE && matches!(b.kind, BlockKind::CodeBlock { .. }))
+        .map(|b| b.line)
+        .peekable();
+    let mut inserted = Vec::new();
+    for (i, line) in raw.split_inclusive('\n').enumerate() {
+        let number = i as u32 + 1;
+        let start = line.trim_start_matches(' ');
+        if blocks.next_if_eq(&number).is_some()
+            && line.len() - start.len() <= 3
+            && (start.starts_with("```") || start.starts_with("~~~"))
+        {
+            inserted.push(number + 1 + 3 * inserted.len() as u32);
+            out.push('\n');
+            out.push_str(SPACER);
+            out.push_str("\n\n");
         }
         out.push_str(line);
     }
-    out
+    (out, inserted)
 }
 
 pub struct Preview {
@@ -91,6 +67,15 @@ pub struct Preview {
     end: f32,
     local: Vec<(Range<usize>, String)>,
     underlines: Vec<Range<usize>>,
+    spacers: Vec<Range<usize>>,
+    code: Vec<CodePosition>,
+}
+
+struct CodePosition {
+    block: u32,
+    top: f32,
+    height: f32,
+    room: f32,
 }
 
 struct Active {
@@ -221,7 +206,7 @@ impl Preview {
     /// `files` is present for transcript prose, absent for file previews (which cannot open
     /// additional destinations). The renderer still supplies layout, selection, syntax and pixels.
     pub fn new(raw: &str, pal: &Palette, scale: f32, width: f32, size: f32, files: Option<&links::Files>) -> Self {
-        Self::build(raw, pal, scale, width, size, files)
+        Self::build(raw, pal, scale, width, size, files, &[])
     }
 
     /// As [`Preview::new`], for an answer in the conversation: with room above each fenced code
@@ -234,12 +219,34 @@ impl Preview {
         size: f32,
         files: Option<&links::Files>,
     ) -> Self {
-        Self::build(&with_header_room(raw), pal, scale, width, size, files)
+        if !raw.contains("```") && !raw.contains("~~~") {
+            return Self::new(raw, pal, scale, width, size, files);
+        }
+        let (spaced, inserted) = with_header_room(raw);
+        Self::build(&spaced, pal, scale, width, size, files, &inserted)
     }
 
-    fn build(raw: &str, pal: &Palette, scale: f32, width: f32, size: f32, files: Option<&links::Files>) -> Self {
+    fn build(
+        raw: &str,
+        pal: &Palette,
+        scale: f32,
+        width: f32,
+        size: f32,
+        files: Option<&links::Files>,
+        inserted: &[u32],
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut doc = safe_document(raw);
+        let spacers = doc
+            .blocks
+            .windows(2)
+            .filter(|pair| {
+                inserted.binary_search(&pair[0].line).is_ok()
+                    && matches!(pair[0].kind, BlockKind::Paragraph { .. })
+                    && matches!(pair[1].kind, BlockKind::CodeBlock { .. })
+            })
+            .map(|pair| pair[0].text.usize().start..pair[1].text.usize().start)
+            .collect();
         let mut local = Vec::new();
         if let Some(files) = files {
             local = markdown_paths(&doc);
@@ -275,14 +282,30 @@ impl Preview {
         }
         local.sort_unstable_by_key(|(range, _)| range.start);
         let options = Options { width, scale, theme: theme(pal, size), max_height: None, base_dir: None };
-        let (top, end) = MEASURE.with_borrow_mut(|r| {
+        let (top, end, code) = MEASURE.with_borrow_mut(|r| {
             let page = r.layout_exact(&doc, &options);
             // Crop the standalone viewer's outer page padding; this surface supplies its own.
             let top = page.blocks().first().map_or(0.0, |s| s.y);
             let end = (page.total_height() - (24.0 * scale).round()).ceil().max(top);
-            (top, end)
+            let blocks = page.blocks();
+            let code = blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let block = doc.blocks.get(b.block as usize)?;
+                    if !matches!(block.kind, BlockKind::CodeBlock { .. }) {
+                        return None;
+                    }
+                    let before = i.checked_sub(1).and_then(|i| blocks.get(i));
+                    let room = before
+                        .filter(|b| inserted.binary_search(&doc.blocks[b.block as usize].line).is_ok())
+                        .map_or(0.0, |before| (b.y - before.y) / scale);
+                    Some(CodePosition { block: b.block, top: (b.y - top) / scale, height: b.height / scale, room })
+                })
+                .collect();
+            (top, end, code)
         });
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), doc, options, top, end, local, underlines }
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), doc, options, top, end, local, underlines, spacers, code }
     }
 
     fn active<R>(&self, f: impl FnOnce(&mut Active) -> R) -> R {
@@ -308,6 +331,18 @@ impl Preview {
         &self.doc.text
     }
 
+    /// Copy the selected bytes except the renderer paragraphs we inserted ourselves.
+    pub fn copy_range(&self, range: Range<usize>) -> String {
+        let mut at = range.start;
+        let mut out = String::new();
+        for r in self.spacers.iter().filter(|r| r.start < range.end && r.end > range.start) {
+            out.push_str(&self.text()[at..at.max(r.start)]);
+            at = r.end.min(range.end);
+        }
+        out.push_str(&self.text()[at..range.end]);
+        out
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let scale = self.options.scale;
         self.active(|a| a.renderer.hit_test(&self.doc, &self.options, x * scale, self.top + y * scale))
@@ -330,41 +365,13 @@ impl Preview {
     }
 
     /// The top-level code blocks, for the header or the Copy button the conversation draws.
-    pub fn code_blocks(&self) -> Vec<CodeBlock<'_>> {
-        let blocks: Vec<_> = self.active(|a| {
-            a.renderer
-                .page_layout()
-                .map_or_else(Vec::new, |page| page.blocks().iter().map(|b| (b.block, b.y, b.height)).collect())
-        });
-        let scale = self.options.scale;
-        let spacer = |index: u32| {
-            self.doc.blocks.get(index as usize).is_some_and(|b| {
-                matches!(b.kind, BlockKind::Paragraph { .. })
-                    && self.doc.text.get(b.text.usize()).map(|text| text.trim_end_matches(['\r', '\n'])) == Some(SPACER)
-            })
-        };
-        blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(at, &(index, y, h))| {
-                let block = self.doc.blocks.get(index as usize)?;
-                let BlockKind::CodeBlock { lang } = block.kind else { return None };
-                let code = self.doc.text.get(block.text.usize())?;
-                // The spacer before it, when this answer was laid out with one.
-                let room = at
-                    .checked_sub(1)
-                    .and_then(|before| blocks.get(before))
-                    .filter(|(before, ..)| spacer(*before))
-                    .map_or(0.0, |(_, before_y, _)| (y - before_y) / scale);
-                Some(CodeBlock {
-                    top: (y - self.top) / scale,
-                    height: h / scale,
-                    code,
-                    lang: self.doc.str(lang).trim(),
-                    room,
-                })
-            })
-            .collect()
+    pub fn code_blocks(&self) -> impl Iterator<Item = CodeBlock<'_>> {
+        self.code.iter().filter_map(|pos| {
+            let block = self.doc.blocks.get(pos.block as usize)?;
+            let BlockKind::CodeBlock { lang } = block.kind else { return None };
+            let code = self.doc.text.get(block.text.usize())?;
+            Some(CodeBlock { top: pos.top, height: pos.height, code, lang: self.doc.str(lang).trim(), room: pos.room })
+        })
     }
 
     pub fn point(&self, x: f32, y: f32) -> (usize, Option<&str>) {
@@ -499,24 +506,54 @@ mod tests {
 
     #[test]
     fn the_room_kept_for_code_headers_is_never_copied() {
-        let shown = format!("Run this:\n\n{SPACER}\n\ncargo test\n\nThen this:\n{SPACER}\ncargo fmt");
-        assert_eq!(copyable(&shown), "Run this:\n\ncargo test\n\nThen this:\ncargo fmt");
-        assert!(!copyable(&format!("{SPACER}\n\nx")).contains(SPACER));
-        assert_eq!(copyable("no spacer\n\nhere"), "no spacer\n\nhere");
+        let raw = "Run this:\n\n```\ncargo test\n```\n\nThen this:\n```\ncargo fmt\n```";
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let plain = Preview::new(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        assert_eq!(p.copy_range(0..p.text().len()), plain.text());
+    }
+
+    #[test]
+    fn redesign_review_selection_keeps_a_literal_zero_width_line_in_code() {
+        let raw = format!("```text\nfirst\n{SPACER}\nlast\n```");
+        let header = Preview::with_code_headers(&raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let copied = header.copy_range(0..header.text().len());
+        assert!(copied.contains(&format!("first\n{SPACER}\nlast")), "{copied:?}");
+        assert_eq!(copied.matches(SPACER).count(), 1);
+    }
+
+    #[test]
+    fn redesign_review_indented_fences_keep_literal_code_and_the_following_header() {
+        let raw = "  ```text\n~~~\nexample\n~~~\n```\n\n```sh\necho hi\n```\n";
+        let plain = Preview::new(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let header = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let blocks: Vec<_> = header.code_blocks().collect();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].code, plain.code_blocks().next().unwrap().code);
+        assert!(blocks.iter().all(|block| block.room >= 28.0));
+    }
+
+    #[test]
+    fn reading_code_header_positions_reuses_the_rows_measured_layout() {
+        let p = Preview::with_code_headers("```sh\necho hi\n```", &LIGHT, 1.0, 400.0, 16.0, None);
+        assert_eq!(p.code_blocks().next().unwrap().lang, "sh");
+        assert!(
+            !VISIBLE.with_borrow(|cache| cache.iter().any(|active| active.id == p.id)),
+            "getting the header geometry should not load and lay out a second renderer"
+        );
     }
 
     #[test]
     fn an_answers_fenced_blocks_get_room_for_a_header_and_say_their_language() {
         let raw =
             "Before:\n```rust\nfn a() {}\n```\nand\n\n~~~\nplain ``` inside\n~~~\n\n- item\n\n      indented code\n";
-        let spaced = with_header_room(raw);
+        let (spaced, _) = with_header_room(raw);
         assert_eq!(spaced.matches(SPACER).count(), 2, "one spacer per fenced block, none for a fence inside one");
         assert!(spaced.contains(&format!("Before:\n\n{SPACER}\n\n```rust\n")), "{spaced:?}");
-        assert_eq!(with_header_room("no code here"), "no code here");
+        assert_eq!(with_header_room("no code here").0, "no code here");
         // An inline run of backticks does not open a fence.
-        assert_eq!(with_header_room("```not a fence``` text"), "```not a fence``` text");
+        assert_eq!(with_header_room("```not a fence``` text").0, "```not a fence``` text");
         let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
-        let blocks = p.code_blocks();
+        let blocks: Vec<_> = p.code_blocks().collect();
         let fenced: Vec<_> = blocks.iter().filter(|b| b.room > 0.0).collect();
         assert_eq!(fenced.iter().map(|b| b.lang).collect::<Vec<_>>(), ["rust", ""]);
         assert!(fenced.iter().all(|b| b.room >= 28.0), "{:?}", fenced.iter().map(|b| b.room).collect::<Vec<_>>());
@@ -524,7 +561,7 @@ mod tests {
         assert_eq!(fenced[1].code.trim_end(), "plain ``` inside");
         // A file's preview has no header room: its blocks are as the renderer draws them.
         let plain = Preview::new(raw, &LIGHT, 1.0, 400.0, 16.0, None);
-        assert!(plain.code_blocks().iter().all(|b| b.room == 0.0));
+        assert!(plain.code_blocks().all(|b| b.room == 0.0));
         assert!(plain.height() < p.height());
     }
 

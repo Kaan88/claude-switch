@@ -49,7 +49,13 @@ built by one agent (merge `d2deea0`) and released at the owner's word before a r
 (cards that fit or scroll, a card on a new session, the task progress below 900 px, Stop's own
 slot and turn check, "Run in background" without its line, the question's measure and mark, the
 code header's patch, Esc under a card, the older cards' layout, per-frame work, copied spacers),
-with queued messages and Send now (Claude Code's Ctrl+X Ctrl+S). Still to do:
+with queued messages and Send now (Claude Code's Ctrl+X Ctrl+S).
+
+A second review (2026-11-30) exercised the painted cards at 500 px and wide, in light and
+dark. It found clicks surviving a change of turn or card, permission rows counted without
+being shown, and long grant labels hiding their scope. The regression tests and picture
+fixtures now cover these. Start a live pass with the subagent permission card in a short
+window, two identical queued drafts, and Stop held while a turn ends. Still to do:
 
 - Never tried in the running app or in a real session: the banner read on the empty state, the
   patch on real edits (diff line numbers), "Run in background" on the working line, queued

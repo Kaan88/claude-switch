@@ -105,20 +105,19 @@ impl Chat {
         }
         let generation = model.chat.generation;
         self.queued.retain(|q| q.generation == generation);
-        let mut claimed: Vec<ItemId> = Vec::new();
+        let mut next_floor = 0;
         let mut kept = Vec::with_capacity(self.queued.len());
-        for queued in std::mem::take(&mut self.queued) {
+        for mut queued in std::mem::take(&mut self.queued) {
+            queued.floor = queued.floor.max(next_floor);
             let from = ItemId { offset: queued.floor, block: 0 };
             let found = model.items.range(from..).find_map(|(id, item)| match &item.kind {
-                ItemKind::Prompt { text, pictures, synthetic: false, .. }
-                    if !claimed.contains(id) && same(text, pictures.len(), &queued) =>
-                {
+                ItemKind::Prompt { text, pictures, synthetic: false, .. } if same(text, pictures.len(), &queued) => {
                     Some(*id)
                 }
                 _ => None,
             });
             match found {
-                Some(id) => claimed.push(id),
+                Some(id) => next_floor = id.offset.saturating_add(1),
                 None => kept.push(queued),
             }
         }

@@ -595,6 +595,46 @@ mod tests {
     }
 
     #[test]
+    fn redesign_review_the_viewer_cannot_inherit_send_now_from_the_conversation() {
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let mut m = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.queued.messages.push(("one".into(), false));
+        let (mut gfx, mut bitmap) = (Gfx::new(), Bitmap::new(500, 420));
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 500.0, 420.0);
+        let mut draw =
+            |ui: &mut Ui| ui.draw(&mut p, &mdshared_ui::theme::DARK, area, &mut m, (-1.0, -1.0), Instant::now(), false);
+        draw(&mut ui);
+        assert!(ui.queued_rect().is_some());
+        ui.open_text("Log".into(), "Output".into(), "Hello".into());
+        draw(&mut ui);
+        assert!(ui.body.w == 0.0 && ui.queued_rect().is_none());
+    }
+
+    #[test]
+    fn redesign_review_a_queued_bubble_fits_a_sliver_of_conversation() {
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let mut m = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.queued.messages.push(("one".into(), false));
+        let (mut gfx, mut bitmap) = (Gfx::new(), Bitmap::new(110, 420));
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        ui.draw(
+            &mut p,
+            &mdshared_ui::theme::DARK,
+            Rect::new(0.0, 0.0, 110.0, 420.0),
+            &mut m,
+            (-1.0, -1.0),
+            Instant::now(),
+            false,
+        );
+        assert!(ui.queued_rect().is_some());
+    }
+
+    #[test]
     fn chat_reading_widths_render_centered_at_narrow_and_wide_sizes() {
         let demo = crate::demo::Transcript::new().unwrap();
         let source = crate::view::model::Source::File(demo.path().into());

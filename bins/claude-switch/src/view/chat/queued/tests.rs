@@ -121,6 +121,8 @@ fn several_queued_messages_keep_their_order_and_each_goes_when_the_transcript_ha
     handed_in(&mut f, 900, TYPED_WHILE_BUSY);
     f.pass(SECOND / 10);
     assert_eq!(shown(&mut f), [second]);
+    f.pass(SECOND / 10);
+    assert_eq!(shown(&mut f), [second], "the same transcript record cannot clear two bubbles");
     handed_in(&mut f, 950, second);
     f.pass(SECOND / 10);
     assert!(shown(&mut f).is_empty());

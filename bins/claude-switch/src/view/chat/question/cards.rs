@@ -82,11 +82,13 @@ pub(super) struct Tab {
 }
 
 /// A choice of a card's list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Choice {
     /// Its number in the CLI's menu, when the CLI numbers it.
     pub number: Option<usize>,
     pub label: String,
+    /// Permission scopes use all their lines; the layout and painter share this height.
+    pub wrapped: Option<f32>,
     /// The description under it.
     pub note: String,
     pub hit: Hit,
@@ -200,11 +202,26 @@ impl Part {
     }
 }
 
-fn choice_height(choice: &Choice, density: Density) -> f32 {
-    match density {
+pub(super) fn choice_height(choice: &Choice, density: Density) -> f32 {
+    let row = match density {
         Density::Roomy if !choice.note.is_empty() => NOTED_ROW,
         Density::Roomy | Density::Plain => CHOICE_ROW,
         Density::Tight => TIGHT_ROW,
+    };
+    row.max(choice.wrapped.map_or(0.0, |h| h + 8.0))
+}
+
+impl Choice {
+    pub(super) fn permission(i: usize, label: &str, width: f32, scale: f32) -> Self {
+        let h = ask_layout(label, &mdshared_ui::theme::DARK, scale, width - 58.0, 13.5).height();
+        Self {
+            number: Some(i + 1),
+            label: label.into(),
+            wrapped: Some(h),
+            note: String::new(),
+            hit: Hit::Option(i),
+            on: false,
+        }
     }
 }
 
@@ -214,32 +231,34 @@ pub(super) fn height(parts: &[Part], density: Density) -> f32 {
 }
 
 /// The question's text, set as the card sets it: semibold, wrapped at `width`.
-fn ask_layout(text: &str, pal: &Palette, scale: f32, width: f32, size: f32) -> TextLayout {
-    TextLayout::heading(text, pal, scale, width.max(40.0), size)
+fn ask_layout(text: &str, pal: &Palette, scale: f32, width: f32, size: f32) -> std::rc::Rc<TextLayout> {
+    type Key = (String, [u32; 3], mdshared_ui::gfx::Rgb);
+    type Entry = (Key, std::rc::Rc<TextLayout>);
+    thread_local! { static HEADINGS: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let dims = [scale.to_bits(), width.to_bits(), size.to_bits()];
+    HEADINGS.with_borrow_mut(|cache| {
+        if let Some((_, layout)) = cache.iter().find(|((t, d, ink), _)| t == text && *d == dims && *ink == pal.text) {
+            return layout.clone();
+        }
+        #[cfg(test)]
+        SHAPES.with(|n| n.set(n.get() + 1));
+        let layout = std::rc::Rc::new(TextLayout::heading(text, pal, scale, width.max(40.0), size));
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push(((text.into(), dims, pal.text), layout.clone()));
+        layout
+    })
 }
+
+#[cfg(test)]
+thread_local! { static SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// The question's height and one line's height, measured as it is drawn at `scale`. The last
 /// few are kept: laying out text is the costly part of a card, which is laid out every frame.
 fn measure(text: &str, width: f32, size: f32, scale: f32) -> (f32, f32) {
-    type Key = (String, u32, u32, u32);
-    thread_local! {
-        static MEASURED: std::cell::RefCell<Vec<(Key, (f32, f32))>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let key = (text.to_owned(), width.to_bits(), size.to_bits(), scale.to_bits());
-    MEASURED.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((_, found)) = cache.iter().find(|(k, _)| *k == key) {
-            return *found;
-        }
-        let pal = &mdshared_ui::theme::DARK;
-        let height = ask_layout(text, pal, scale, width, size).height();
-        let line = ask_layout("Ag", pal, scale, width, size).height().max(1.0);
-        if cache.len() >= 8 {
-            cache.remove(0);
-        }
-        cache.push((key, (height, line)));
-        (height, line)
-    })
+    let pal = &mdshared_ui::theme::DARK;
+    (ask_layout(text, pal, scale, width, size).height(), ask_layout("Ag", pal, scale, width, size).height().max(1.0))
 }
 
 fn ask(text: &str, width: f32, size: f32, scale: f32) -> Part {
@@ -423,6 +442,7 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
         .map(|(i, option)| Choice {
             number: Some(i + 1),
             label: option.label.clone(),
+            wrapped: None,
             note: collapse(&option.description),
             hit: Hit::Option(i),
             on: chosen.get(i).copied().unwrap_or(false),
@@ -571,18 +591,8 @@ fn permission(chat: &Chat, kind: &ItemKind, width: f32, scale: f32) -> Vec<Part>
         parts.push(Part::Well { lines: detail, more });
     }
     parts.push(ask(&shown.question, width, 14.0, scale));
-    let rows = shown
-        .choices
-        .iter()
-        .enumerate()
-        .map(|(i, choice)| Choice {
-            number: Some(i + 1),
-            label: choice.clone(),
-            note: String::new(),
-            hit: Hit::Option(i),
-            on: false,
-        })
-        .collect();
+    let rows =
+        shown.choices.iter().enumerate().map(|(i, choice)| Choice::permission(i, choice, width, scale)).collect();
     parts.push(Part::Choices { rows, enabled: can_answer, side: None });
     if can_answer && shown.deny.is_some() {
         parts
@@ -686,6 +696,7 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
                 number: (!menu.question || other.or(about).is_some_and(|at| i < at)).then_some(i + 1),
                 note: if note.trim() == label { String::new() } else { note },
                 label: label.to_owned(),
+                wrapped: None,
                 hit: Hit::Option(i),
                 // A box the terminal shows ticked, drawn as the card's own tick.
                 on: ticked,
@@ -837,7 +848,20 @@ impl Draw<'_> {
             }
             let mark = if choice.on { 30.0 } else { 14.0 };
             let ink = if enabled { pal.text } else { pal.muted };
-            p.text(Face::Semibold, 13.5, tx, cy, &choice.label, ink, (row.right() - tx - mark).max(0.0));
+            let label_w = (row.right() - tx - mark).max(0.0);
+            if let Some(height) = choice.wrapped {
+                let mut colours = *pal;
+                colours.text = ink;
+                ask_layout(&choice.label, &colours, p.scale, label_w, 13.5).draw(
+                    p,
+                    tx,
+                    cy - height / 2.0,
+                    None,
+                    &colours,
+                );
+            } else {
+                p.text(Face::Semibold, 13.5, tx, cy, &choice.label, ink, label_w);
+            }
             if noted {
                 p.text(Face::Ui, 12.5, tx, top + 38.0, &choice.note, pal.muted, (row.right() - tx - mark).max(0.0));
             }
@@ -1394,12 +1418,50 @@ mod tests {
         assert_eq!(chat(&mut st, id).editor.text, "a draft to keep");
     }
 
+    #[test]
+    fn permission_rows_give_the_full_scope_of_a_grant_room_to_wrap() {
+        for screen in [shots::PERMISSION, super::super::screens::recorded::PERM_AGENT_BASH] {
+            let (_demo, mut st, id, later) = window(BENCH, screen);
+            let size = Size { w: 500.0, h: 990.0, scale: 1.0 };
+            let mut anim = mdshared_ui::anim::Animator::new();
+            shots::frame_at(&mut st, &mut anim, later, size);
+            shots::frame_at(&mut st, &mut anim, later + Duration::from_secs(1), size);
+            let row = |i| st.hits.iter().find(|(_, t)| *t == Draw::target(Hit::Option(i))).unwrap().0;
+            let (once, grant) = (row(0), row(1));
+            let labels = labels_or_prompt(chat(&mut st, id));
+            let full = ask_layout(&labels[1], &mdshared_ui::theme::DARK, 1.0, grant.w - 58.0, 13.5).height();
+            assert!(
+                full > ask_layout("Yes", &mdshared_ui::theme::DARK, 1.0, grant.w - 58.0, 13.5).height() * 1.5,
+                "fixture should need a second line"
+            );
+            assert!(grant.h > once.h && grant.h >= full + 8.0, "{}: {} px of text in {:?}", labels[1], full, grant);
+        }
+        fn labels_or_prompt(chat: &Chat) -> Vec<String> {
+            chat.question
+                .prompt
+                .as_ref()
+                .map(|p| p.choices.clone())
+                .unwrap_or_else(|| chat.question.shown.as_ref().unwrap().choices.clone())
+        }
+    }
+
+    #[test]
+    fn an_unchanged_question_is_not_shaped_again_on_repaint() {
+        let (_demo, mut st, _, later) = window(BENCH, shots::PERMISSION);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        let before = SHAPES.with(|n| n.get());
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert_eq!(SHAPES.with(|n| n.get()), before);
+    }
+
     /// A short window drops the descriptions, then lowers the choices, before the card is cut.
     #[test]
     fn a_short_window_makes_a_card_denser_before_it_cuts_it() {
         let choice = |n: usize| Choice {
             number: Some(n),
             label: format!("Choice {n}"),
+            wrapped: None,
             note: "What it means.".into(),
             hit: Hit::Option(n - 1),
             on: false,
@@ -1558,6 +1620,7 @@ mod tests {
                 rows: vec![Choice {
                     number: Some(1),
                     label: "One".into(),
+                    wrapped: None,
                     note: String::new(),
                     hit: Hit::Option(0),
                     on: false,

@@ -483,6 +483,8 @@ pub(super) struct Shown {
 
 #[derive(Default)]
 pub(super) struct Card {
+    revision: u64,
+    pub(super) painted_revision: Option<(u64, usize)>,
     pub(super) field: TextField,
     /// The field's text rectangle as last drawn, for the pointer.
     hit: Option<FieldHit>,
@@ -647,7 +649,7 @@ impl Card {
 
     /// The wheel over a card taller than its room: true when the card took it.
     pub(in crate::view::chat) fn wheel_card(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if !self.rect.contains(x, y) || self.prompt.is_some() || self.natural <= self.rect.h {
+        if !self.rect.contains(x, y) || self.natural <= self.rect.h {
             return false;
         }
         let over = (self.natural - self.rect.h).max(0.0).floor();
@@ -1320,6 +1322,8 @@ impl Chat {
             let painted_form = self.question.painted_form.take();
             let error = self.question.error.filter(|_| agent_step.is_some() || step.is_some());
             self.question = Card {
+                revision: self.question.revision,
+                painted_revision: self.question.painted_revision,
                 item,
                 field,
                 held,
@@ -1435,6 +1439,9 @@ impl Chat {
         self.question.shown = shown;
         changed |= self.question.sync_denials(denials::current(model));
         changed |= std::mem::replace(&mut self.question.answerable, answerable) != answerable;
+        if changed {
+            self.question.revision = self.question.revision.wrapping_add(1);
+        }
         changed | self.clear_busy() | self.land_held()
     }
 
@@ -1554,6 +1561,19 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
+    if !matches!(hit, Hit::Open | Hit::Denials(_))
+        && chat
+            .question
+            .painted_revision
+            .is_some_and(|stamp| stamp != (chat.question.revision, chat.question.form.page))
+    {
+        if chat.question.blocked.is_some() {
+            chat.question.error = Some(blocked::LIST_CHANGED);
+        } else if chat.question.prompt.is_some() {
+            chat.question.error = Some(prompt::READ_ALL);
+        }
+        return true;
+    }
     if !matches!(hit, Hit::Open | Hit::Denials(_))
         && chat
             .question
@@ -2380,6 +2400,7 @@ impl Draw<'_> {
     /// Called by the Chat painter.
     pub(super) fn card(&self, p: &mut Painter, chat: &mut Chat, model: &Model, hits: &mut Vec<(Rect, Target)>) {
         chat.question.painted_form = None;
+        chat.question.painted_revision = Some((chat.question.revision, chat.question.form.page));
         let r = chat.question.rect;
         if r.h <= 0.0 {
             return;
@@ -2423,7 +2444,10 @@ impl Draw<'_> {
         if rewind_shown(&chat.question, model) {
             self.rewind(p, chat, inner, hits);
         } else if chat.question.prompt.is_some() {
+            let clip = p.clip(r);
             self.prompt(p, chat, r, hits);
+            p.restore(clip);
+            cards::clip_hits(hits, first, r);
         } else if chat.question.blocked.is_some() {
             self.blocked(p, chat, inner, hits);
         } else if let Some(parts) = chat.question.laid.take() {

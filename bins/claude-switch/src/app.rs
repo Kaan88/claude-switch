@@ -583,7 +583,7 @@ impl AppState {
         }
         if let Some(t @ Target::Chat(_)) = self.pressed {
             self.pressed = None;
-            if self.nothing_over() && self.hit(x, y) == Some(t) {
+            if self.nothing_over() && self.hit(x, y) == Some(t) && self.same_chat_press(t) {
                 self.activate(cx, t, x);
             }
             return;
