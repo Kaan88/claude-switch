@@ -1,4 +1,4 @@
-use super::super::{Entry, decode, saved_id};
+use super::super::{Entry, READ_FAILS, decode, saved_id};
 use super::*;
 use crate::source::Source;
 use crate::tabs::NewTab;
@@ -58,6 +58,7 @@ fn row(id: &str) -> Entry {
         draft: None,
         rename: None,
         offered: 0,
+        unverified: false,
     }
 }
 
@@ -757,15 +758,26 @@ fn a_claim_whose_read_fails_makes_a_first_window_that_writes_nothing_until_it_ca
     let Fixture { _scratch: _keep2, mut app, file } = fixture("cs-autosave-claim-retry");
     std::fs::create_dir_all(&file).unwrap();
     app.restore.second_window = true;
-    let (path, text) = (file.clone(), first.clone());
-    let helper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(5));
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, text).unwrap();
-    });
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, &first).unwrap();
+    // The first read fails by a fault hook (no timing), the second works.
+    READ_FAILS.with(|n| n.set(1));
     app.inherit_tab_restore();
-    helper.join().unwrap();
     assert!(!app.restore.second_window && !app.autosave.unread && !app.autosave.carry_when_read);
+    assert_eq!(app.autosave.carried().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+    assert_eq!(READ_FAILS.with(|n| n.get()), 0);
+
+    // Three reads that fail are all that is tried: a readable file is still left unread for now.
+    let Fixture { _scratch: _keep3, mut app, file } = fixture("cs-autosave-claim-three");
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    READ_FAILS.with(|n| n.set(3));
+    app.inherit_tab_restore();
+    assert!(!app.restore.second_window && app.autosave.unread && app.autosave.carry_when_read);
+    assert_eq!(READ_FAILS.with(|n| n.get()), 0);
+    let now = Instant::now();
+    app.autosave_reread(now, false);
+    assert!(!app.autosave.unread);
     assert_eq!(app.autosave.carried().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
 }
 
@@ -859,6 +871,45 @@ fn a_failed_reopen_never_drops_a_draft_silently() {
     assert!(app.keep_draft(&open, super::super::ALREADY_OPEN));
     assert_eq!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.draft(), Some(draft("older text")));
     assert!(app.restore.kept.is_empty());
+
+    // The box is not empty: the older draft goes after what is there, a blank line between.
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let tab = new_conversation(&mut app);
+    app.tabs.get_mut(tab).unwrap().session = Some(A.into());
+    box_of(&mut app, tab).restore_draft(draft("newer text"));
+    let open = Entry { draft: Some(draft("older text")), ..row(A) };
+    assert!(app.keep_draft(&open, super::super::ALREADY_OPEN));
+    assert_eq!(box_of(&mut app, tab).draft(), Some(draft("newer text\n\nolder text")));
+    assert!(app.restore.kept.is_empty());
+    // A box that cannot take it (a shell command in it) keeps the row as a new conversation.
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let tab = new_conversation(&mut app);
+    app.tabs.get_mut(tab).unwrap().session = Some(A.into());
+    let shell = crate::view::chat::Draft { text: "ls".into(), files: vec![], shell: true };
+    app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(shell.clone());
+    assert!(app.keep_draft(&open, super::super::ALREADY_OPEN));
+    assert_eq!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.draft(), Some(shell));
+    assert_eq!(app.restore.kept.len(), 1);
+    assert!(app.restore.kept[0].fresh() && app.restore.kept[0].draft == open.draft);
+}
+
+#[test]
+fn a_tab_that_opens_without_a_message_box_keeps_the_draft() {
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let new = NewTab { label: "t".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) };
+    let tab = app.tabs.open(new, Term::empty((8, 4)));
+    assert!(app.tabs.get(tab).unwrap().pane.is_none());
+    let draft = crate::view::chat::Draft { text: "typed".into(), files: vec![], shell: false };
+    let item = Entry { draft: Some(draft.clone()), ..row(A) };
+    app.restore_tab_extras(tab, &item);
+    assert_eq!(app.restore.kept.len(), 1);
+    let kept = &app.restore.kept[0];
+    assert!(kept.fresh() && kept.draft == Some(draft), "a new conversation row: no open tab can shadow it");
+    assert!(app.restore.failures.iter().any(|f| f.contains("draft is kept")));
+    // Without a draft nothing is kept.
+    app.restore.kept.clear();
+    app.restore_tab_extras(tab, &row(A));
+    assert!(app.restore.kept.is_empty());
 }
 
 #[test]
@@ -880,12 +931,19 @@ fn a_session_tab_is_never_saved_as_a_new_conversation_row() {
     app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(draft);
     // A session it was opened with, not verified (the exit's scan did not confirm it).
     app.tabs.get_mut(tab).unwrap().session = Some(A.into());
-    assert!(rows(&app.tabs, false).is_empty(), "no row without its id");
-    assert_eq!(rows(&app.tabs, true).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+    // Saved under that id, marked unverified, with its draft: the text is never lost.
+    let exit = rows(&app.tabs, false);
+    assert_eq!((exit.len(), exit[0].id.as_str(), exit[0].unverified), (1, A, true));
+    assert_eq!(exit[0].draft.as_ref().unwrap().text, "typed");
+    assert!(!exit[0].fresh());
+    let text = super::super::encode(exit.clone());
+    assert!(text.contains(r#""unverified":true"#) && !text.contains("\"kind\":\"new\""), "{text}");
+    assert_eq!(Vec::from(decode(&text)), exit, "through the file and back");
+    assert!(!super::super::encode(rows(&app.tabs, true)).contains("unverified"), "the running save has none");
     // The same for one that was moved on by `/clear` and has no transcript yet.
     let t = app.tabs.get_mut(tab).unwrap();
     (t.session, t.last_verified) = (None, Some(A.into()));
-    assert!(rows(&app.tabs, false).is_empty());
+    assert_eq!(rows(&app.tabs, false).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
     // A tab that never had one is a new conversation, as before.
     app.tabs.get_mut(tab).unwrap().last_verified = None;
     assert!(rows(&app.tabs, false)[0].fresh());
@@ -982,4 +1040,29 @@ fn files_left_aside_are_offered_while_the_saved_tabs_cannot_be_read_and_once_eac
     app.autosave_tick(now);
     assert!(!left.exists());
     assert_eq!(saved(&file).len(), 3);
+}
+
+#[test]
+fn an_unverified_row_resumes_its_session_with_the_draft_or_keeps_the_draft_as_a_new_conversation() {
+    let draft = crate::view::chat::Draft { text: "typed before the exit".into(), files: vec![], shell: false };
+    let unverified = |id: &str| Entry { draft: Some(draft.clone()), unverified: true, ..row(id) };
+    // The session exists: the tab that reopens gets the draft in its box.
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let tab = new_conversation(&mut app);
+    app.restore_tab_extras(tab, &unverified(A));
+    assert_eq!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.draft(), Some(draft.clone()));
+    assert!(app.restore.kept.is_empty());
+    // The session is gone: kept as a new conversation in its folder, not marked.
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.apply_scan(crate::demo::scan(&app.config));
+    app.restore.pending = [unverified(A)].into();
+    app.begin_tab_restore(Instant::now());
+    let kept = &app.restore.kept;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].fresh() && !kept[0].unverified && kept[0].draft == Some(draft));
+    assert!(app.rows_to_save(Vec::new())[0].fresh());
+}
+
+fn box_of(app: &mut AppState, tab: u64) -> &mut crate::view::chat::Chat {
+    &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat
 }

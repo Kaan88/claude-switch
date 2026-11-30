@@ -12,7 +12,10 @@
     cancelled, it runs elsewhere, a new session could not be started). The row stays saved with its
     draft until it reopens or you dismiss the offer, and the notice says so.
   - Closing Switch no longer turns a session tab that was not verified at that moment into a new
-    conversation row.
+    conversation row. If it holds typed text, it is saved under its session, marked unverified,
+    and reopens that session with the text (or, if the session is gone, as a new conversation).
+  - An older draft of a session that is already open is added to that tab's box after a blank
+    line, and a tab that opens without a message box keeps the draft as a new conversation.
   - The first message an in-place handover has staged in the message box is no longer saved as the
     tab's draft.
   - A tab whose program ended stays in the saves made while the window runs for a minute only

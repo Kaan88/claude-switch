@@ -2215,9 +2215,13 @@ saved, while the window runs and at the exit, when Chat's message box holds a dr
 Reopening it starts a new session in that folder as that account, as **New session** does, and
 puts the draft back in the box. Nothing is sent. Without a draft there is nothing to keep. A new
 conversation whose first message was just sent is saved once the running poll has verified its
-session (up to a few seconds later). Only a tab that never had a session is such a row: a tab that
-has one (opened with it, or last verified as it) but is not verified in the exit's save is left out
-of that save, never turned into a new conversation that would reopen as another one. The text an
+session (up to a few seconds later). Only a tab that never had a session is such a row. A tab that
+has one (opened with it, or last verified as it) but is not verified in the exit's save is saved
+only when its box holds typed text: as a session row under that id with `"unverified": true` (rows
+without the mark are verified, so "the exit keeps only verified sessions" holds for them).
+Reopening resumes that session with the draft in its box; if the session is gone, the draft is
+kept as a new conversation in its folder (below). It is never turned into a new-conversation row
+at the exit itself, which would reopen as another conversation. The text an
 in-place handover has staged in the box to send as the new session's first message is Switch's
 own, not a draft (it is kept as a handover marked unopened) and is left out of the saved draft.
 
@@ -2226,8 +2230,11 @@ be reopened (the session is gone, the user cancelled the question, it runs elsew
 session could not be started) is kept with its draft: saved beside the open tabs, so the next
 start offers it again, until it is reopened or the offer is dismissed, and the notice "Tabs not
 reopened" says that its draft is kept. A session that is gone is kept as a new conversation in its
-folder with the draft. A session that is already open in a tab gives its draft to that tab's box
-when the box is empty (otherwise the tab holds newer text and the older draft is not kept).
+folder with the draft. A session that is already open in a tab gives its draft to that tab's box,
+after what the box holds with a blank line between (files beside the attached ones); a box that
+cannot take it (a send under way, shell mode) leaves the draft kept as a new conversation instead.
+A tab that opens with no message box (no Chat pane) cannot take its draft either: it is kept as a
+new conversation in the folder, and the notice says so.
 
 The writes themselves (temporary file, flush to disk, rename) run on a thread of their own, one
 write at a time, so a busy disk never holds up a frame; the UI thread only builds and compares

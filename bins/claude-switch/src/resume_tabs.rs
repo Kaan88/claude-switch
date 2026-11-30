@@ -20,6 +20,13 @@ const TOAST_PREFIX: &str = "Tabs not reopened: ";
 /// Why a row could not be reopened, when `keep_draft` has to tell these two apart.
 const GONE: &str = "session is gone";
 const ALREADY_OPEN: &str = "already open in a tab";
+const NO_PANE: &str = "the tab has no message box";
+
+#[cfg(test)]
+thread_local! {
+    /// How many of the next reads of the saved tabs fail on purpose (tests).
+    pub(crate) static READ_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 const UNREAD_TITLE: &str = "Could not read saved terminal tabs";
 
 #[path = "resume_tabs_autosave.rs"]
@@ -58,6 +65,10 @@ struct Entry {
     /// In how many runs the row was offered and left unanswered while other tabs were opened
     /// (`offer`). A tab that is open is saved with none.
     offered: u8,
+    /// Saved at the exit for a tab whose session was not verified in that save, only for the
+    /// draft it held: the id is the one the tab was opened with or last verified as. Rows without
+    /// the mark are verified (or, for a new conversation, have no session).
+    unverified: bool,
 }
 
 /// How long an ended tab stays in the saves made while the window runs: long enough for the
@@ -157,6 +168,7 @@ impl Entry {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         }
     }
 }
@@ -217,6 +229,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     draft: draft_of(&row),
                     rename: rename_from(&row),
                     offered: offered_of(&row),
+                    unverified: row["unverified"].as_bool() == Some(true),
                 },
             )
         })
@@ -259,6 +272,9 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 }
                 if row.offered > 0 {
                     v["offered"] = json!(row.offered);
+                }
+                if row.unverified && !row.opencode && !row.id.is_empty() {
+                    v["unverified"] = json!(true);
                 }
                 Some(v)
             })
@@ -306,6 +322,29 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             draft: draft_of_tab(t),
             rename,
             offered: 0,
+            unverified: false,
+        })
+    };
+    // The exit's save keeps only verified sessions, with one exception: a tab whose session is
+    // not verified in it but that holds typed text is saved under the id it was opened with or
+    // last verified as, marked `unverified`, so that the text is never lost. Reopening resumes
+    // that session with the draft, or, if the session is gone, keeps the draft as a new
+    // conversation (`keep_draft`).
+    let unverified = |t: &crate::tabs::Tab| {
+        if launched || t.opencode.is_some() {
+            return None;
+        }
+        let id = t.session.as_ref().or(t.last_verified.as_ref()).filter(|id| valid_id(id))?.clone();
+        let draft = draft_of_tab(t).filter(|d| !d.text.trim().is_empty() || !d.files.is_empty())?;
+        Some(Entry {
+            id,
+            account: t.account.clone()?,
+            chat: t.pane.as_ref().map(|p| p.chat.enabled),
+            panes: crate::panes::saved::save(&t.panes),
+            draft: Some(draft),
+            opencode: false,
+            unverified: true,
+            ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
     // A new conversation not yet started has no session to resume. It is saved when its message
@@ -338,7 +377,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                 ..Entry::opencode(folder.clone(), tabs.active == Some(t.id))
             }),
             Some(_) => None,
-            None => entry(t).or_else(|| fresh(t)),
+            None => entry(t).or_else(|| unverified(t)).or_else(|| fresh(t)),
         })
         .filter(|t| {
             let key = t.id.to_ascii_lowercase();
@@ -517,6 +556,7 @@ impl AppState {
                     draft: None,
                     rename: None,
                     offered: 0,
+                    unverified: false,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -788,9 +828,14 @@ impl AppState {
             tab.cli_rename = Some(rename);
             tab.cli_rename_status = Some("Waiting for an idle Claude Code prompt.");
         }
-        if let (Some(draft), Some(pane)) = (&item.draft, tab.pane.as_mut()) {
+        let Some(draft) = &item.draft else { return };
+        if let Some(pane) = tab.pane.as_mut() {
             let files = draft.files.iter().filter(|f| f.is_file()).cloned().collect();
             pane.chat.restore_draft(Draft { files, ..draft.clone() });
+        } else if self.keep_draft(item, NO_PANE) {
+            // A tab with no message box (Chat is not there) cannot take the text: it is kept.
+            let folder = claude_switch_core::sessions::folder_name(&item.cwd);
+            self.restore.failures.push(format!("{folder} (no message box to put its draft in; the draft is kept)"));
         }
     }
 
@@ -894,16 +939,20 @@ impl AppState {
             return false;
         }
         if reason == ALREADY_OPEN {
-            let Some(pane) = self.tab_of_session(&item.id).and_then(|id| self.tabs.get_mut(id)?.pane.as_mut()) else {
-                return false;
-            };
-            pane.chat.restore_draft(draft);
-            return true;
+            // Into that tab's box, after what is there (a blank line between), when it can take it.
+            let tab = self.tab_of_session(&item.id);
+            if tab.and_then(|id| self.tabs.get_mut(id)?.pane.as_mut()).is_some_and(|pane| pane.chat.append_draft(draft))
+            {
+                return true;
+            }
         }
         let mut row = item.clone();
-        if reason == GONE {
+        // No session to resume, or none that this row may take: a new conversation in its folder
+        // with the draft, which no open tab can shadow.
+        if [GONE, ALREADY_OPEN, NO_PANE].contains(&reason) {
             row.id.clear();
             row.rename = None;
+            row.unverified = false;
         }
         self.restore.kept.push(row);
         true
@@ -949,6 +998,10 @@ impl Restore {
     }
 
     fn load_snapshot(&mut self, file: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if READ_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
+            return Err(io::Error::other("held by another program"));
+        }
         self.baseline = match claude_switch_core::read_bounded(file, claude_switch_core::APP_FILE_LIMIT) {
             Ok(bytes) => Some(String::from_utf8(bytes).map_err(io::Error::other)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -1014,6 +1067,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -1082,6 +1136,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -1114,6 +1169,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -1144,6 +1200,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -1277,6 +1334,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -1327,6 +1385,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -1441,6 +1500,7 @@ mod tests {
             draft: None,
             rename: None,
             offered: 0,
+            unverified: false,
         }
     }
 
