@@ -358,11 +358,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   bounded time, takes `/clear` back off the input and names the saved file. Summaries whose job
   ended without opening them should be offered, not left marked unopened.
 
-- **Claude keeps writing `GOAL STATUS: WAITING` after the goal is over** (owner, 2026-11-30,
-  defect). After a goal is switched off or met, later replies still end with the status line: the
-  earlier reminders stay in the conversation and Claude goes on following them. Make the reminder
-  ask for the line only in its own reply, and when a goal ends, tell Claude once (with the next
-  message, not as a turn of its own) that the goal is over and the line is no longer wanted.
 - **Chat's details pane is plainer than the terminal's** (owner, 2026-11-30, screenshots
   `Screenshot 2026-11-30 044332.png` and `044338.png` in the owner's Pictures\Screenshots). The
   terminal view's Agents tab has a card per agent (type, model, depth, tool calls, time, last step);

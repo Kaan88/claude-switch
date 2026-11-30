@@ -2158,3 +2158,116 @@ fn a_command_claude_code_moved_to_the_background_holds_the_reminder_until_it_rep
         assert_eq!(goal(&mut f).nudges, 2, "{name}");
     }
 }
+
+/// A message of the user's goes: pasted (with its notice, when one is due) and entered once the
+/// input shows it. Returns the pasted text.
+fn user_sends(f: &mut Live, text: &str) -> String {
+    use crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER;
+    f.send(text);
+    let writes = f.writes();
+    let pasted = String::from_utf8(writes[0].clone()).unwrap();
+    if writes.len() == 2 {
+        // One line: pasted and entered at once.
+        assert_eq!(writes[1], b"\r");
+    } else {
+        // Several lines: no Enter before the input shows them.
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        f.show(PLAIN_PASTED_MARKER);
+        f.pass(SECOND / 10);
+        assert_eq!(f.writes(), [b"\r".to_vec()], "entered once");
+    }
+    pasted.strip_prefix("\x1b[200~").and_then(|s| s.strip_suffix("\x1b[201~")).unwrap().replace('\r', "\n")
+}
+
+/// Claude answered the user's message and the turn ended.
+fn user_turn(f: &mut Live, offset: u64, text: &str, reply: &str) {
+    prompt(f, offset, text);
+    answer(f, offset + 50, reply);
+    idle(f);
+    f.pass(SECOND * 3);
+}
+
+#[test]
+fn a_met_goal_is_told_to_claude_once_with_the_users_next_message_and_never_alone() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "All 41 tests pass.\n\nGOAL STATUS: MET");
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(goal(&mut f).status, Status::Met);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    // Nothing goes by itself, however long it rests.
+    assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "never a turn of its own");
+    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    // The user's next message carries it.
+    let sent = user_sends(&mut f, "Thanks, what changed?");
+    assert_eq!(sent, goal::with_over_notice("Thanks, what changed?"));
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+    // And the one after does not.
+    user_turn(&mut f, 300, &sent, "The cache keys.");
+    assert_eq!(user_sends(&mut f, "And the tests?"), "And the tests?");
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+}
+
+#[test]
+fn a_cleared_goal_is_told_once_but_one_never_reminded_is_not() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let id = f.tab().id;
+    f.app.clear_goal(id);
+    assert!(f.tab().goal.is_none());
+    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+    assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty(), "never a turn of its own");
+    assert_eq!(user_sends(&mut f, "never mind"), goal::with_over_notice("never mind"));
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+    // A goal that was set and cleared before Claude saw a reminder has nothing to take back.
+    let mut f = live();
+    set(&mut f);
+    let id = f.tab().id;
+    f.app.clear_goal(id);
+    assert_eq!(f.tab().goal_over, goal::Over::None);
+    assert_eq!(user_sends(&mut f, "hello"), "hello");
+}
+
+#[test]
+fn a_new_goal_cancels_the_notice_and_a_status_line_after_the_end_changes_nothing() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "Done.\n\nGOAL STATUS: MET");
+    assert!(tick(&mut f, SECOND));
+    // A later reply that still ends with a status line: nothing restarts, nothing shows.
+    let before = (goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5).label);
+    for (offset, text) in
+        [(400, "GOAL STATUS: WAITING - for the build"), (600, "GOAL STATUS: BLOCKED - why"), (800, "GOAL STATUS: MET")]
+    {
+        user_turn(&mut f, offset, "and now?", text);
+        tick(&mut f, SECOND * 5);
+        assert!(f.writes().is_empty());
+        assert_eq!((goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5).label), before);
+    }
+    // The same after the goal is cleared: no goal at all, and no tab state from the line.
+    let id = f.tab().id;
+    f.app.clear_goal(id);
+    user_turn(&mut f, 1000, "again", "GOAL STATUS: WAITING");
+    tick(&mut f, SECOND * 5);
+    assert!(f.tab().goal.is_none() && f.writes().is_empty());
+    // A goal set again makes the pending notice moot: the reminder asks for the line afresh.
+    set(&mut f);
+    assert_eq!(f.tab().goal_over, goal::Over::None);
+    assert_eq!(user_sends(&mut f, "plain"), "plain");
+}
+
+#[test]
+fn a_slash_command_or_a_shell_line_does_not_use_up_the_notice() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let id = f.tab().id;
+    f.app.clear_goal(id);
+    let (now, tab) = (f.now, f.tab());
+    tab.pane.as_mut().unwrap().chat.editor.set("/status".into());
+    AppState::chat_send(tab, now, false);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending);
+}

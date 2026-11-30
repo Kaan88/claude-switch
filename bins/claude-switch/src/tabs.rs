@@ -49,6 +49,8 @@ pub struct Tab {
     /// A reminder for the goal is on the CLI's input, waiting to be seen there before Enter:
     /// where the transcript ended when it was typed, and the transcript's generation.
     pub(crate) goal_sending: Option<(u64, u64)>,
+    /// Whether Claude was told that the goal ended (`goal::OVER_NOTICE`).
+    pub(crate) goal_over: claude_switch_core::goal::Over,
     pub color: [u8; 3],
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
@@ -259,6 +261,7 @@ impl Tabs {
             in_place: None,
             goal: None,
             goal_sending: None,
+            goal_over: Default::default(),
             color,
             resume_id: session.clone(),
             last_verified: None,

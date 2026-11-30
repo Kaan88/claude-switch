@@ -29,9 +29,26 @@ const NUDGE_HEAD: &str = "Continue toward the goal: ";
 /// The status protocol, as the reminder and the handover's goal section state it. One line: the
 /// reminder is typed on the CLI's input.
 const STATUS_TAIL: &str = "When the goal is met, you are blocked or need me, or you are only waiting for background \
+     work or someone else, end this reply, and only this reply, with exactly one status line, alone and as the \
+     very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING - <what for>. \
+     Without that line, or with anything after it, Claude Switch reminds you again. Do not write the line in any \
+     other reply.";
+/// The tail of 0.1.9 to 0.3.1, which did not say "only this reply": still Switch's own reminder,
+/// never the user's.
+const EARLIER_TAIL: &str = "When the goal is met, you are blocked or need me, or you are only waiting for background \
      work or someone else, end your reply with exactly one status line, alone and as the very last line: GOAL \
      STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING - <what for>. Without that line, or with \
      anything after it, Claude Switch reminds you again.";
+/// What goes in front of the user's next message once the goal is over (met, or cleared): the
+/// reminders before it stay in the conversation and Claude goes on following them. One line, and
+/// never a message of its own.
+pub const OVER_NOTICE: &str =
+    "[Claude Switch: the goal is over. Do not end your replies with a GOAL STATUS line any more.]";
+
+/// `text` with the notice that the goal is over in front of it.
+pub fn with_over_notice(text: &str) -> String {
+    format!("{OVER_NOTICE}\n\n{text}")
+}
 /// Earlier reminders' tails (before 0.1.9's status line): still Switch's own reminders, never
 /// the user's messages.
 const LEGACY_TAIL: &str = "When it is met, start a line with GOAL MET. If you are blocked or need me, start a line \
@@ -71,7 +88,7 @@ pub fn is_nudge(prompt: &str) -> bool {
         return false;
     }
     let legacy = text.strip_suffix(LEGACY_WAITING).unwrap_or(&text).trim_end();
-    text.ends_with(STATUS_TAIL) || legacy.ends_with(LEGACY_TAIL)
+    text.ends_with(STATUS_TAIL) || text.ends_with(EARLIER_TAIL) || legacy.ends_with(LEGACY_TAIL)
 }
 
 /// Whether `prompt` is the reminder for exactly `goal`, spacing aside.
@@ -263,6 +280,19 @@ pub enum Status {
     Paused(Paused),
     /// Claude said GOAL MET.
     Met,
+}
+
+/// Whether Claude has been told that the goal is over (the notice goes with the user's next
+/// message, once).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Over {
+    /// No goal has ended since the last one was set or taken up, or none was ever reminded.
+    #[default]
+    None,
+    /// A reminded goal ended; the next message of the user's carries the notice.
+    Pending,
+    /// The notice went with a message.
+    Told,
 }
 
 /// A goal kept for one session in one tab.
@@ -927,9 +957,10 @@ mod tests {
         assert_eq!(
             text,
             "Continue toward the goal: Ship the fix. When the goal is met, you are blocked or need me, or you are \
-             only waiting for background work or someone else, end your reply with exactly one status line, alone \
-             and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING \
-             - <what for>. Without that line, or with anything after it, Claude Switch reminds you again."
+             only waiting for background work or someone else, end this reply, and only this reply, with exactly \
+             one status line, alone and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, \
+             or GOAL STATUS: WAITING - <what for>. Without that line, or with anything after it, Claude Switch \
+             reminds you again. Do not write the line in any other reply."
         );
         assert!(!text.contains('\n') && text.is_ascii());
         assert!(nudge("Is it done?").starts_with("Continue toward the goal: Is it done? When"));
@@ -937,6 +968,11 @@ mod tests {
         assert!(is_nudge_for(&text.replace(" When", "\n  When"), " Ship the fix "), "spacing aside");
         assert!(!is_nudge("Continue toward the goal: mine, typed by hand"));
         assert!(!is_nudge("Please continue."));
+        // The wording of 0.1.9 to 0.3.1 and the notice that the goal is over.
+        assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {EARLIER_TAIL}")));
+        assert!(text.contains("only this reply"));
+        assert!(!is_nudge(&with_over_notice("hello")) && signal(OVER_NOTICE).is_none());
+        assert!(!OVER_NOTICE.contains('\n'));
         // Reminders in the wordings before the status line are still Switch's own.
         assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {LEGACY_TAIL}")));
         assert!(is_nudge(&format!("{NUDGE_HEAD}Old goal. {LEGACY_TAIL} {LEGACY_WAITING}")));

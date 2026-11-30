@@ -6,6 +6,7 @@ mod stages;
 
 use std::time::{Duration, Instant};
 
+use claude_switch_core::goal;
 use claude_switch_core::transcript::ChatInfo;
 
 use super::{Chat, ChatPhase, Chip, Drawer, Gate, Reason, clipboard};
@@ -664,6 +665,8 @@ impl AppState {
             let pane = tab.pane.as_ref().unwrap();
             pane.chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running
         };
+        // The goal ended and Claude is not told yet: the notice goes in front of this message.
+        let goal_over = tab.goal_over == goal::Over::Pending;
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
         if chat.waiting().is_some() || chat.enter_only() || chat.queue.is_some() && intent == Intent::Draft {
@@ -685,6 +688,7 @@ impl AppState {
             return;
         }
         let shell_text;
+        let noticed;
         let text = if chat.shell_mode {
             if chat.editor.text.trim().contains('\n') {
                 chat.refused(super::shell::ONE_LINE, None);
@@ -696,6 +700,13 @@ impl AppState {
             }
             shell_text = format!("!{}", chat.editor.text.trim());
             shell_text.as_str()
+        } else if goal_over
+            && !chat.echo_first
+            && !chat.editor.text.trim().is_empty()
+            && !chat.editor.text.trim_start().starts_with('/')
+        {
+            noticed = goal::with_over_notice(&chat.editor.text);
+            noticed.as_str()
         } else {
             chat.editor.text.as_str()
         };
@@ -2144,6 +2155,10 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         chat.staging.recovery = Some(Recovery::Manual(stamp, picture));
         chat.refused(error, None);
         return;
+    }
+    // The notice that the goal is over went in with this message: never sent again.
+    if tab.goal_over == goal::Over::Pending && expected.starts_with(goal::OVER_NOTICE) {
+        tab.goal_over = goal::Over::Told;
     }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     // Into a running turn, a permission prompt or a menu may be drawn between the paste and Enter

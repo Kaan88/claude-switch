@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Claude stops writing `GOAL STATUS` after the goal is over.** The reminder now asks for the
+  status line in its own reply only. When a goal ends (Claude said MET, or you cleared it), Switch
+  tells Claude once, in front of your next message and never as a message of its own, that the goal
+  is over and the line is no longer wanted. A status line in a later reply starts and shows
+  nothing.
+
 ## 0.1.9 (2026-11-29)
 
 - **A goal kept by Switch**, a softer stand-in for Claude Code's `/goal`: set one line per session
