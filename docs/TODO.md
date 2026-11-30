@@ -207,6 +207,17 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Defects noticed
 
+- **Auto Handover (switch compact) in daily use (owner, 2026-12-01), three faults:**
+  - It starts well before the 40% threshold and breaks ongoing work. Find what it measures
+    against (the window size it assumes, the `[1m]` and configured-window cases below, the
+    threshold reading) and why it does not wait for the turn and its background work to finish.
+  - It often fails to hand over and leaves an empty new window. The old session is not
+    deleted, which is right; find where the new session stops (never created, prompt never
+    sent, transcript never appeared) and make a failure say so and return to the old tab.
+  - After a handover the new session often stays locked, asking to read the handover `.md`
+    (a permission prompt for the file). The handover must not need a prompt the user has to
+    answer: put the summary where Claude Code reads it without asking, or allow that one file.
+
 - Try the goal kept by Switch in the running app (2026-11-29, DESIGN.md "A goal kept by Switch":
   built and tested over the recorded screens and model items, the chip's pictures looked at, never
   run against Claude Code). In order: set a goal at an idle prompt (tab menu and the message box's
