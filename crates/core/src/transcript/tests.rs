@@ -1303,3 +1303,15 @@ fn an_enlarged_initial_read_returns_to_the_normal_tail_after_replacement() {
     assert!(reader.poll().unwrap().reset);
     assert!(reader.chat().prompt.is_none() && reader.has_earlier());
 }
+
+#[test]
+fn the_notice_switch_put_before_a_message_is_not_part_of_the_prompt() {
+    let sent = crate::goal::with_over_notice("Thanks, what changed?");
+    assert_eq!(prompt_value(&sent).as_deref(), Some("Thanks, what changed?"));
+    assert_eq!(prompt_value("plain").as_deref(), Some("plain"));
+    // Only at the start and only with the blank line: the user's own mention stays.
+    let quoted = format!("see {}\n\nthis", crate::goal::OVER_NOTICE);
+    assert_eq!(prompt_value(&quoted).as_deref(), Some(quoted.as_str()));
+    // The history list, search and handovers read the same text.
+    assert_eq!(crate::prompt_clean::prompt_blocks([sent.as_str()]).collect::<Vec<_>>(), ["Thanks, what changed?"]);
+}

@@ -6,7 +6,7 @@
 //! asks whether a reminder may go, the send, the goal's controls, and what Chat and the tab show.
 use std::time::{Duration, Instant};
 
-use claude_switch_core::goal::{self, Facts, Goal, Paused, Signal, Status, Step};
+use claude_switch_core::goal::{self, Facts, Goal, Over, Paused, Signal, Status, Step};
 use claude_switch_core::transcript::{
     ChatPhase, ItemId, ItemKind, LaunchKind, Launched, McpStatus, NoticeKind, PriorTurn,
 };
@@ -711,6 +711,12 @@ impl AppState {
         let Some(goal) = self.tabs.get(id).and_then(|t| t.goal.as_ref()) else { return };
         if goal.status == Status::Met {
             let session = goal.session.clone();
+            // Claude is told with the user's next message, once (until a goal is set or taken up again).
+            if let Some(tab) = self.tabs.get_mut(id)
+                && tab.goal_over == Over::None
+            {
+                tab.goal_over = Over::Pending;
+            }
             self.goal_persist(&session, None);
         }
     }
@@ -810,6 +816,7 @@ impl AppState {
         tab.pane.as_mut().unwrap().chat.cancel_goal_echo(now);
         let text = goal.text.clone();
         tab.goal = Some(goal);
+        tab.goal_over = Over::None;
         // A reminder of the goal before, still on its way, is not this goal's.
         tab.goal_sending = None;
         self.goal_persist(&session, Some(&text));
@@ -819,6 +826,10 @@ impl AppState {
     pub(crate) fn clear_goal(&mut self, id: u64) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let Some(goal) = tab.goal.take() else { return };
+        // A goal that was never reminded left nothing to take back; a met one is told already or pending.
+        if goal.total > 0 && tab.goal_over == Over::None {
+            tab.goal_over = Over::Pending;
+        }
         if let Some(pane) = &mut tab.pane {
             pane.chat.cancel_goal_echo(Instant::now());
         }
@@ -839,6 +850,7 @@ impl AppState {
         let met = goal.status == Status::Met;
         let Some(end) = main_end(pane) else { return self.toast(NOT_READ.into(), Instant::now()) };
         goal.resume(end, pane.attached_at());
+        tab.goal_over = Over::None;
         if pane.model.agent.is_none() {
             goal.measured_in(pane.model.chat.generation);
         }

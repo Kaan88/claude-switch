@@ -1397,14 +1397,31 @@ composer's own send, so the gate's every check applies and Switch never writes t
 itself:
 
     Continue toward the goal: <goal>. When the goal is met, you are blocked or need me, or you
-    are only waiting for background work or someone else, end your reply with exactly one status
-    line, alone and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or
+    are only waiting for background work or someone else, end this reply, and only this
+    reply, with exactly one status line, alone and as the very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or
     GOAL STATUS: WAITING - <what for>. Without that line, or with anything after it, Claude
-    Switch reminds you again.
+    Switch reminds you again. Do not write the line in any other reply.
 
 It is ASCII on purpose (a plain `-` before the reason), since the gate waits for its echo on the
 CLI's input. Reminders in the wordings Switch used before (which asked for a line starting with
 GOAL MET, GOAL BLOCKED or GOAL WAITING) are still recognized as Switch's own, never the user's.
+
+**When the goal is over.** The reminders stay in the conversation, so Claude would go on ending
+its replies with the status line. When a goal that was reminded at least once ends (Claude said
+MET, or the user chose Clear goal), Switch tells Claude once, with the user's next message and
+never as a turn of its own: that message is sent with `[Claude Switch: the goal is over. Do not end
+your replies with a GOAL STATUS line any more.]` and a blank line in front of it (`goal::OVER_NOTICE`;
+`Tab::goal_over` is Pending, then Told). Nothing is sent while no message goes. A message that
+starts with `/`, a shell line, a message with attachments only and the goal's own reminders do
+not carry it and leave it pending; it counts as told once the paste has gone into the CLI's
+input, so a message given back to the box afterwards loses it rather than sending it twice. A
+goal set or taken up again forgets a notice not yet sent. Pause, the limit, BLOCKED and a
+WAITING sleep are not the end: the goal may go on, and no notice goes. A goal cleared before any
+reminder went has nothing to take back. A status line in a reply after the end changes nothing:
+only an active goal reads one. Not kept across a restart of Switch. The
+notice is not the user's text: the transcript reader, the history list, search and handovers
+take it off the front of a prompt (`goal::without_over_notice`), so the bubble, copies, recall
+and the queued-message match show and use only what was written.
 
 "Ended" is read from the transcript (the newest record is an `end_turn` with no call pending)
 and "may send" from the gate ("What counts as ready": the screen's idle, quiet input, no card,
