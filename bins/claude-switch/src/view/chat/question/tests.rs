@@ -2590,6 +2590,11 @@ fn a_message_to_the_shown_agent_goes_through_the_agent_list() {
     advance(f.tab(), now, true);
     assert_eq!(f.writes(), [format!("\x1b[200~{KILO}\x1b[201~").into_bytes()]);
     assert_eq!(f.chat().question.cli_agent.as_deref(), Some("a-Count slowly"));
+    // Same echo, but Claude now shows main. Only the agent we picked may take Enter.
+    let main = AGENT_MESSAGE_TYPED.replace("◯", "●").replace("● general-purpose", "◯ general-purpose");
+    f.show(&main, now);
+    advance(f.tab(), now, true);
+    assert!(f.writes().is_empty(), "the matching text is in main");
     f.show(AGENT_MESSAGE_TYPED, now);
     advance(f.tab(), now, true);
     assert_eq!(f.writes(), [b"\r".to_vec()]);

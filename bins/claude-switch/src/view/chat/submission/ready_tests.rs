@@ -132,6 +132,189 @@ fn a_named_sessions_idle_input_is_ready_and_a_message_goes_at_once() {
 }
 
 #[test]
+fn a_rewind_choice_matching_a_staged_echo_does_not_get_enter() {
+    use crate::view::chat::question::screens::recorded::REWIND_ACTIONS_CODE_DOWN;
+    let mut f = Live::new();
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(QUIET);
+    let text = "2. Restore conversation";
+    f.send(text);
+    assert_eq!(f.writes(), paste(text));
+    f.show(REWIND_ACTIONS_CODE_DOWN);
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty(), "no Enter on the highlighted restore action");
+}
+
+#[test]
+fn a_clipped_permission_needs_no_pending_record_to_refuse_send_now() {
+    use crate::view::chat::question::screens::recorded::PERM_FETCH_CLIPPED;
+    let mut f = Live::new();
+    f.show(PERM_FETCH_CLIPPED);
+    f.pass(QUIET);
+    f.chat().editor.set("y".into());
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.writes().is_empty(), "the terminal, not a late transcript record, owns the keys");
+}
+
+#[test]
+fn a_cursor_on_the_empty_first_row_cannot_send_over_a_multiline_draft() {
+    let mut f = Live::new();
+    f.show(&format!("cursor 1 2\n{RULE}\n❯ \n  keep this\n{RULE}"));
+    f.pass(QUIET);
+    f.send("new draft");
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn an_indented_rule_in_a_draft_is_text_not_the_bottom_of_the_box() {
+    let screen = recorded(&format!("cursor 1 2\n{RULE}\n❯ \n  {RULE}\n  keep this\n{RULE}"));
+    assert!(!clean_prompt(&screen));
+}
+
+#[test]
+fn a_cut_off_call_needs_the_cursor_in_the_same_input_box() {
+    let screen = recorded(&format!("cursor 5 8\n{RULE}\n❯ \n{RULE}\n\n Select a destination\n  ❯ project A"));
+    assert!(!screen::at_input(&screen));
+}
+
+#[test]
+fn a_paste_echo_can_contain_an_indented_prompt_mark() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    let text = "terminal example:\n❯ echo hi";
+    f.send(text);
+    assert_eq!(f.writes(), paste(&text.replace('\n', "\r")));
+    f.show(&format!("cursor 2 11\n{RULE}\n❯ terminal example:\n  ❯ echo hi\n{RULE}"));
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn the_working_line_is_above_the_box_even_with_a_tall_paste() {
+    let paste = "  line\n".repeat(8);
+    let screen = recorded(&format!("cursor 10 6\n✻ Working… (3s)\n{RULE}\n❯ first\n{paste}{RULE}"));
+    assert!(screen::working(&screen));
+    let text = recorded(&format!("cursor 1 7\n{RULE}\n❯ first\n  esc to interrupt\n{RULE}"));
+    assert!(!screen::working(&text), "words inside a draft are not a status hint");
+}
+
+#[test]
+fn a_literal_prompt_mark_in_a_draft_does_not_count_agent_timers_as_activity() {
+    let digest = |seconds| {
+        screen::activity_digest(&recorded(&format!(
+            "cursor 2 11\n{RULE}\n❯ example:\n  ❯ echo hi\n{RULE}\n  ● main\n  ◯ agent  {seconds}s"
+        )))
+    };
+    assert_eq!(digest(5), digest(6));
+}
+
+#[test]
+fn a_pasted_terminal_border_is_part_of_the_echo() {
+    let text = "output:\n│ first │";
+    let screen = recorded(&format!("cursor 2 11\n{RULE}\n❯ output:\n  │ first │\n{RULE}"));
+    assert!(screen::shows_lines(&screen, text));
+    assert!(!screen::shows_lines(&screen, "output:\nfirst"));
+}
+
+#[test]
+fn a_changed_space_inside_a_paste_does_not_confirm_it() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    f.send("file name\nsecond");
+    assert_eq!(f.writes(), paste("file name\rsecond"));
+    f.show(&format!("cursor 2 8\n{RULE}\n❯ filename\n  second\n{RULE}"));
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty(), "the first row lost a space inside a word pair");
+}
+
+#[test]
+fn shell_enter_requires_the_whole_command_with_its_spaces() {
+    let screen = |body: &str| recorded(&format!("cursor 1 8\n{RULE}\n! {body}\n{RULE}"));
+    assert!(!crate::view::chat::shell::shows(&screen("echo ab"), "!echo a b"));
+    let extra = recorded(&format!("cursor 1 8\n{RULE}\n! echo a\n  && echo b\n{RULE}"));
+    assert!(!crate::view::chat::shell::shows(&extra, "!echo a"));
+    assert!(crate::view::chat::shell::shows(&screen("echo a b"), "!echo a b"));
+}
+
+#[test]
+fn a_dim_queue_hint_with_its_optional_enter_hint_is_not_an_echo() {
+    use crate::view::chat::question::screens::recorded::QUEUED_TWO;
+    let hint = "Press up to edit queued messages, Enter to send them now";
+    let fixture = QUEUED_TWO.replace(screen::QUEUED_HINT, hint);
+    let mut f = Live::new();
+    f.turn();
+    f.show(&fixture);
+    f.pass(QUIET);
+    f.send(hint);
+    assert_eq!(f.writes(), paste(hint));
+    f.show(&fixture);
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty());
+    assert!(crate::view::chat::popups::next_prompt(&f.tab().term.screen).is_none());
+}
+
+#[test]
+fn the_selected_queued_message_owns_enter() {
+    use crate::view::chat::question::screens::recorded::QUEUED_TWO;
+    let mut f = Live::new();
+    f.turn();
+    f.show(
+        &QUEUED_TWO.replace(screen::QUEUED_HINT, "Press Enter to edit the selected message, or up again for history"),
+    );
+    f.pass(QUIET);
+    f.send("next message");
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_clipped_queue_selection_or_a_takeback_does_not_offer_an_empty_input() {
+    let rule = "─".repeat(32);
+    for hint in ["Press Enter to edit the selec…", "Taking your message back…"] {
+        let fixture = format!("cursor 1 2\n@size 32 6\n{rule}\n❯ \x1b[2m{hint}\x1b[0m\n{rule}");
+        let mut f = Live::new();
+        f.show(&fixture);
+        f.pass(QUIET);
+        f.send("next message");
+        assert!(f.writes().is_empty(), "{hint}");
+        assert_eq!(f.chat().editor.text, "next message");
+        let typed = recorded(&fixture.replace("\x1b[2m", ""));
+        assert!(!screen::menu(&typed));
+        assert_eq!(screen::prompt(&typed).as_deref(), Some(hint));
+    }
+}
+
+#[test]
+fn a_paste_into_main_gets_no_enter_on_an_agents_matching_echo() {
+    use crate::view::chat::question::screens::recorded::AGENT_MESSAGE_TYPED;
+    let mut f = Live::new();
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(QUIET);
+    let text = "Reply with the word kilo when you are done.";
+    f.send(text);
+    assert_eq!(f.writes(), paste(text));
+    f.show(AGENT_MESSAGE_TYPED);
+    f.pass(SECOND / 10);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_card_does_not_answer_a_question_painted_in_the_alternate_buffer() {
+    use crate::view::chat::question::screens::recorded::PREVIEW_ASKED;
+    let mut f = Live::new();
+    f.show(&PREVIEW_ASKED.replace("@modes paste", "@modes alt paste"));
+    assert!(f.tab().term.screen.modes().alt_screen);
+    f.pass(QUIET);
+    let now = f.now;
+    question::press(f.tab(), now, Hit::Option(0));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
 fn a_new_folders_trust_dialog_is_answered_from_its_card() {
     let mut f = Live::new();
     {
@@ -373,7 +556,7 @@ fn a_requeued_picture_override_uses_the_override_gate_not_the_draft_gate() {
 
     f.tab().term = Term::empty((100, 40));
     f.tab().term.feed(b"\x1b[?2004h");
-    assert_eq!(blocked(f.tab(), now, Intent::Override), None);
+    assert_eq!(blocked(f.tab(), now, Intent::Override), Some(NOT_EMPTY));
     assert!(!clean_prompt(&f.tab().term.screen));
     assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
     assert!(AppState::advance_submission(f.tab(), now, true));
@@ -1104,7 +1287,7 @@ fn input_holds(f: &mut Live, text: &str) {
     let now = f.now;
     let tab = f.tab();
     tab.term = Term::empty((100, 40));
-    tab.term.feed(format!("\x1b[?2004h\u{276f} {text}").as_bytes());
+    tab.term.feed(&screen::claude_wrapped_input(100, text));
     f.chat().output(now, true, false);
 }
 

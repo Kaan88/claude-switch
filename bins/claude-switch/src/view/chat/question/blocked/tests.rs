@@ -334,6 +334,84 @@ fn esc_that_only_closes_the_list_needs_no_wait_and_other_tabs_are_plain_panels()
     assert!(f.writes().is_empty());
 }
 
+#[test]
+fn ctrl_c_on_allow_hides_whether_escape_applies_marks() {
+    let closing = swap(
+        PERM_TAB_ALLOW,
+        "←/→ to switch · / to search · Enter to select · Esc to close",
+        "Press Ctrl-C again to close",
+    );
+    held("Allow, with the usual footer temporarily hidden", &closing, false);
+}
+
+#[test]
+fn the_last_page_of_a_command_preview_cannot_be_marked() {
+    // 2.1.332's Ubt, after Ctrl+O: now the last few lines fit, but the start is hidden.
+    let last = swap(
+        BLOCKED_ONE,
+        "   mkdir probe_blocked_two",
+        "   │ echo last\n   … +8 lines above (ctrl+o to see the first lines)",
+    );
+    let mut f = Live::new();
+    f.show(&last);
+    f.pass(QUIET);
+    let hits = f.paint(1000.0, 900.0);
+    f.pass(prompt::SEEN);
+    f.click(Hit::Approve);
+    assert!(f.writes().is_empty() && !hits.contains(&Hit::Approve));
+}
+
+#[test]
+fn a_half_redrawn_mark_count_has_no_apply_button() {
+    let changed = swap(BLOCKED_ONE_APPROVED, "Esc to approve 1 blocked", "Esc to approve 2 blocked");
+    let screen = recorded(&changed);
+    assert!(screens::blocked_dialog(&screen));
+    assert!(shown(&screen).is_none(), "the footer and the visible marks must agree");
+}
+
+#[test]
+fn a_focused_tab_with_the_previous_lists_footer_has_no_actionable_card() {
+    let focused = swap(BLOCKED_ONE, TAB_LIT, TAB_FOCUSED);
+    let screen = recorded(&focused);
+    assert!(screens::blocked_dialog(&screen));
+    assert!(shown(&screen).is_none(), "the header already owns the keys");
+}
+
+#[test]
+fn a_twenty_column_focused_tab_whose_name_wraps_keeps_every_key() {
+    // Constructed: the focused chip wraps inside its own name. The footer must
+    // still protect the input, independent of identifying that chip.
+    let rows = [
+        "────────────────────",
+        "  Permissions",
+        "  \x1b[48;5;7m Recently \x1b[0m",
+        "  \x1b[48;5;7m blocked \x1b[0m",
+        "   Allow   Ask",
+        "   Deny",
+        "",
+        "  ❯ 1. ✔ Read",
+        "  Esc will approve…",
+        "  ╌╌╌╌╌╌╌╌",
+        "   echo hello",
+        "  ╌╌╌╌╌╌╌╌",
+        "",
+        "  ↓ to navigate ·",
+        "  ←/→ to switch ·",
+        "  Esc to approve 1",
+        "  blocked",
+        "────────────────────",
+        "❯ ",
+        "────────────────────",
+    ];
+    let fixture = format!("cursor 18 2\n@size 20 20\n{}", rows.join("\n"));
+    held("wrapped focused chip", &fixture, true);
+    let clear = fixture
+        .replace("✔", "✘")
+        .replace("  Esc will approve…", "")
+        .replace("  Esc to approve 1\n  blocked", "  Esc to close\n");
+    held("wrapped focused chip, no marks", &clear, false);
+}
+
 /// The reported screen with its dialog gone and `text` on the rows right above the input box (the
 /// footer's row and the one over it), under the user's own earlier prompt, the cursor in the input.
 fn quoted_above_input(text: [&str; 2]) -> mdshared_term::Screen {
@@ -892,6 +970,19 @@ fn the_list_is_held_with_a_spinner_todos_and_a_queued_message_under_it() {
     f.send("later");
     assert!(write(f.tab(), ENTER).is_err());
     assert!(f.writes().is_empty());
+}
+
+#[test]
+fn expanded_todos_do_not_push_the_blocked_list_out_of_reach() {
+    let base = narrow_list(60, false, false, true, true);
+    let mut rows: Vec<_> = base.lines().map(str::to_owned).collect();
+    let input = rows.iter().position(|s| s == "❯ ").unwrap();
+    rows.splice(input - 1..input - 1, (0..12).map(|n| format!("     ☐ Check {n}")));
+    let row = rows[0].split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() + 12;
+    let height = rows[1].split_whitespace().last().unwrap().parse::<usize>().unwrap() + 12;
+    rows[0] = format!("cursor {row} 2");
+    rows[1] = format!("@size 60 {height}");
+    held("twelve visible todos, tab row in scrollback", &rows.join("\n"), false);
 }
 
 #[test]

@@ -207,17 +207,29 @@ const INPUT_BOX_ROWS: usize = 40;
 /// inner rule has the footer under it, whatever rule the CLI left below that; a `>` quoted in
 /// the conversation is indented, and has the conversation under it.
 pub(in crate::view::chat) fn input_box(screen: &Screen) -> Option<(usize, usize)> {
+    marked_box(screen, prompt_mark)
+}
+
+pub(in crate::view::chat) fn marked_box(screen: &Screen, glyph: fn(char) -> bool) -> Option<(usize, usize)> {
     let text = |r: usize| screen.row_text(r).trim().to_owned();
-    let top_rule = |r: usize| solid_rule(&text(r)) || crate::view::chat::submission::screen::named_rule(&text(r));
-    let mark = |r: usize| screen.row_text(r).starts_with(prompt_mark);
+    let solid = |s: &str| {
+        solid_rule(s)
+            || screen.cols() < 20
+                && s.chars().count() == screen.cols()
+                && s.chars().all(|c| matches!(c, '─' | '━' | '═'))
+    };
+    let top_rule = |r: usize| solid(&text(r)) || crate::view::chat::submission::screen::named_rule(&text(r));
+    let mark = |r: usize| screen.row_text(r).starts_with(glyph);
     let input_row = |r: usize| {
         let raw = screen.row_text(r);
         raw.trim().is_empty() || raw.starts_with("  ") && !menu_footer(&raw)
     };
     (1..screen.rows()).rev().filter(|&r| mark(r) && top_rule(r - 1)).find_map(|r| {
         let end = (r + 1 + INPUT_BOX_ROWS).min(screen.rows());
-        let bottom = (r + 1..end).find(|&b| rule(&text(b)))?;
-        (solid_rule(&text(bottom)) && (r + 1..bottom).all(input_row)).then_some((r - 1, bottom))
+        // The closing edge starts at the left margin. A pasted diagram may have an
+        // indented horizontal rule of its own among the continuation rows.
+        let bottom = (r + 1..end).find(|&b| !screen.row_text(b).starts_with(' ') && rule(&text(b)))?;
+        (solid(&text(bottom)) && (r + 1..bottom).all(input_row)).then_some((r - 1, bottom))
     })
 }
 
@@ -895,9 +907,13 @@ fn settings_tabs(text: &str) -> bool {
 /// first row of the tab), on a background of the dialog's colour (2.1.332's `Tabs`: an inverse
 /// `Text`, or a filled one once the header is focused).
 fn selected(screen: &Screen, row: usize) -> String {
+    selected_tab(screen, row, true)
+}
+
+fn selected_tab(screen: &Screen, row: usize, include_focused: bool) -> String {
     let Some(line) = screen.line(row) else { return String::new() };
     let lit = |c: &&mdshared_term::Cell| {
-        c.attrs.contains(mdshared_term::Attrs::INVERSE) || c.bg != mdshared_term::Color::Default
+        c.attrs.contains(mdshared_term::Attrs::INVERSE) || include_focused && c.bg != mdshared_term::Color::Default
     };
     let text: String = line.cells().iter().filter(lit).map(|c| c.ch).collect();
     collapse(&text)
@@ -941,7 +957,7 @@ struct Footer {
     rows: usize,
     /// It offers `r` and Enter, so a key there marks a call.
     keys: bool,
-    /// What it says Esc does, as drawn: "close", "approve 1 blocked", "tell Claude next prompt".
+    /// What it says Esc does, as drawn. Empty when Ctrl+C has replaced the Esc hint.
     esc: String,
 }
 
@@ -977,7 +993,8 @@ fn footer_closing(lower: &str) -> bool {
 fn footer_words(text: &str) -> Option<(bool, String)> {
     let lower = text.to_ascii_lowercase();
     if footer_closing(&lower) {
-        return Some((false, "close".to_owned()));
+        // This says what a second Ctrl+C does, nothing about Esc.
+        return Some((false, String::new()));
     }
     let mut hints: Vec<&str> = lower.split(" · ").collect();
     let esc = hints.pop()?.strip_prefix("esc to ")?;
@@ -1027,7 +1044,10 @@ fn footer_ending(screen: &Screen, lines: &[String], end: usize) -> Option<usize>
     let known = (from..=end).find(|&row| {
         footer_at(lines, row).is_some_and(|footer| {
             row + footer.rows - 1 == end
-                && (footer.keys || footer.esc != "close" || list_above(screen, lines, row, false))
+                && (footer.keys
+                    || !footer.esc.is_empty() && footer.esc != "close"
+                    || list_above(screen, lines, row, false)
+                    || footer.esc.is_empty() && live_permission_tabs(screen, lines, row).is_some())
         })
     });
     known.or_else(|| {
@@ -1214,6 +1234,14 @@ fn list_row(screen: &Screen, line: &str, row: usize) -> bool {
         || blocked_notice(line)
 }
 
+fn live_permission_tabs(screen: &Screen, lines: &[String], footer: usize) -> Option<usize> {
+    (0..footer).rev().take_while(|&row| !full_rule(screen, lines, row)).find(|&row| permission_tabs(screen, lines, row))
+}
+
+fn full_rule(screen: &Screen, lines: &[String], row: usize) -> bool {
+    solid_rule(&lines[row]) && screen.row_text(row).trim_end().chars().count() + 1 >= screen.cols()
+}
+
 /// What the footer-like row at `footer` is, or `None` for conversation text. Conversation only on
 /// positive evidence: a row only the conversation draws (an input mark, `●`, `⎿`), or a solid
 /// rule, between the footer and the list's tab row, outside the call's preview (the rows between
@@ -1227,22 +1255,20 @@ fn list_row(screen: &Screen, line: &str, row: usize) -> bool {
 /// dialog: its tab row, or one of its own rows nearest the footer. Else it cannot be told, and
 /// fails closed.
 fn footer_seen(screen: &Screen, lines: &[String], footer: usize) -> Option<BlockedSeen> {
-    let full =
-        |row: usize| solid_rule(&lines[row]) && screen.row_text(row).trim_end().chars().count() + 1 >= screen.cols();
     // A tab row with a full-width rule under it, before the footer, is no tab row of this list:
     // quoted higher up, over the live list whose own tab row is cut past knowing.
-    let tabs = (0..footer)
-        .rev()
-        .find(|&row| permission_tabs(screen, lines, row))
-        .filter(|&tabs| !(tabs + 1..footer).any(full));
+    let tabs = live_permission_tabs(screen, lines, footer);
     if let Some(selected) = tabs.map(|row| tab_selected(screen, lines, row)).filter(|tab| tab != BLOCKED_TAB) {
         // Another tab of the live dialog has a highlighted tab too, and Esc there still applies
-        // the marks made on this one: its footer says so. Any other footer under another tab, or
-        // under a tab row with nothing highlighted (quoted), is conversation.
-        let applies = footer_at(lines, footer).is_some_and(|footer| footer.esc != "close");
-        return (applies && !selected.is_empty()).then_some(BlockedSeen::Dialog);
+        // the marks made on this one. Hold it if the footer says that, or if Ctrl+C
+        // hid the answer. A tab row with no highlight can just be a quotation.
+        let may_apply = footer_at(lines, footer).is_some_and(|footer| footer.esc != "close");
+        return (may_apply && !selected.is_empty()).then_some(BlockedSeen::Dialog);
     }
-    let start = tabs.map_or_else(|| (0..footer).rev().find(|&row| full(row)).map_or(0, |row| row + 1), |row| row + 1);
+    let start = tabs.map_or_else(
+        || (0..footer).rev().find(|&row| full_rule(screen, lines, row)).map_or(0, |row| row + 1),
+        |row| row + 1,
+    );
     let preview = preview_rows(screen, footer);
     let outside = |row: &usize| !preview.contains(row) && !screen.row_text(*row).trim_start().starts_with('│');
     if (start..footer).filter(outside).any(|row| solid_rule(&lines[row]) || conversation_row(screen, row)) {
@@ -1405,7 +1431,7 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     })?;
     let mut at = (top + 1..footer).filter(|&row| !lines[row].is_empty());
     let tabs = at.next()?;
-    (lines[tabs].starts_with("Permissions") && selected(screen, tabs) == BLOCKED_TAB).then_some(())?;
+    (lines[tabs].starts_with("Permissions") && selected_tab(screen, tabs, false) == BLOCKED_TAB).then_some(())?;
     let note = lines[at.next()?].clone();
     (note == BLOCKED_NOTE).then_some(())?;
     let (mut entries, mut marks) = (Vec::new(), Vec::new());
@@ -1451,9 +1477,20 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
         .collect();
     let menu = Menu { entries, lines, footer };
     menu.highlight()?;
-    // A mark and what Esc will do go together.
-    let marked = marks.iter().any(|mark| *mark != Mark::None);
-    (marked == pending.is_some() && marked != (esc == "close")).then_some(())?;
+    // The footer and the status below the calls redraw separately. Only act on their
+    // agreement with the visible marks. When retries exist the CLI reports their count.
+    let retries = marks.iter().filter(|&&m| m == Mark::Retry).count();
+    let approvals = marks.iter().filter(|&&m| m == Mark::Approve).count();
+    let (n, action) = if retries > 0 { (retries, "retry") } else { (approvals, "approve") };
+    let calls = if n == 1 { "call" } else { "calls" };
+    let consistent = if n == 0 {
+        esc == "close" && pending.is_none()
+    } else if retries > 0 && esc.eq_ignore_ascii_case(BLOCKED_TELL) {
+        pending == Some(format!("Esc will tell Claude about {n} blocked {calls} at your next prompt"))
+    } else {
+        esc == format!("{action} {n} blocked") && pending == Some(format!("Esc will {action} {n} blocked {calls}"))
+    };
+    consistent.then_some(())?;
     Some(Blocked { note, menu, marks, pending, detail, esc })
 }
 
@@ -1577,10 +1614,10 @@ fn agent_row(row: &str) -> Option<(bool, AgentRow)> {
 
 /// The agent list under the input box, and where its keys are; `None` for anything else.
 pub(super) fn agent_list(screen: &Screen) -> Option<AgentList> {
-    let input = input_row(screen)?;
+    let (_, bottom) = input_box(screen)?;
     // The hint row ends with the effort ("◐ medium · /effort") after a gap, also while the list
     // has the keys (2.1.332, `agent-message`): only what comes before the gap is the hint.
-    let row = screen.row_text(input + 2);
+    let row = screen.row_text(bottom + 1);
     let hint = row.trim().split("   ").next().unwrap_or_default().trim().to_owned();
     let parts: Vec<String> = hint.split(" · ").map(collapse).collect();
     let has = |part: &str| parts.iter().any(|p| p == part);
@@ -1593,10 +1630,12 @@ pub(super) fn agent_list(screen: &Screen) -> Option<AgentList> {
         _ if parts.first().is_some_and(|p| p == LIST_VIEW) && has(LIST_CLEAR) => ListKeys::Clear,
         // The input's hint row ends with the effort, after a gap.
         _ if parts.iter().any(|p| p == LIST_MANAGE || p.starts_with(&format!("{LIST_MANAGE} "))) => ListKeys::Input,
+        // Manual mode replaces the manage hint while editing an agent message.
+        _ if has("esc to stop") && hint.contains("manual mode on") => ListKeys::Input,
         _ => return None,
     };
     // A notice (usage, a tip) may sit between the hint row and the list.
-    let first = (input + 3..(input + 6).min(screen.rows()))
+    let first = (bottom + 2..(bottom + 5).min(screen.rows()))
         .find(|&r| agent_row(&screen.row_text(r)).is_some_and(|(_, row)| row.name == "main"))?;
     let mut rows = Vec::new();
     let mut highlight = None;
@@ -2015,8 +2054,8 @@ mod tests {
             ("←/→ to switch · / to search · Enter to select · Esc to close", footer(false, "close")),
             ("Enter to approve · Esc to close", footer(false, "close")),
             // A moment after one Ctrl+C.
-            ("Press Ctrl-C again to close", footer(false, "close")),
-            ("Press ctrl+x ctrl+c again to close", footer(false, "close")),
+            ("Press Ctrl-C again to close", footer(false, "")),
+            ("Press ctrl+x ctrl+c again to close", footer(false, "")),
             // Not a footer of this dialog.
             ("Press Ctrl-C again to exit", None),
             ("Press again to close", None),

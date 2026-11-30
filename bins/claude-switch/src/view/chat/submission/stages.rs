@@ -409,6 +409,9 @@ fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool)
         // read (caught half drawn): every key that follows waits for the input to show what
         // Chat wrote, and a prompt, question or menu drops that note (`Chat::settle`).
         && (into_turn || pane.model.chat.pending.is_none() || pane.chat.noted_over(&pane.model.chat))
+        && !screens::list_has_keys(&tab.term.screen)
+        && !screens::agent_shown(&tab.term.screen)
+        && pane.chat.question.cli_agent.is_none()
         && !screen::menu(&tab.term.screen)
         && (into_turn || !(busy_title(&tab.program_title) || screen::working(&tab.term.screen)))
 }
@@ -416,6 +419,9 @@ fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool)
 /// Before Enter, the input must show both the confirmed pictures and the text. Claude Code may
 /// collapse the text to a paste marker, including a long single line going into a running turn.
 pub(super) fn shows_sent(tab: &Tab, expected: &str, images: &[u32], allow_single_line_marker: bool) -> bool {
+    if !tab.pane.as_ref().is_some_and(|p| p.chat.demo) && !screen::editor_cursor(&tab.term.screen, false) {
+        return false;
+    }
     if images.is_empty() {
         shown_exactly(tab, expected) || allow_single_line_marker && screen::shows_lines(&tab.term.screen, expected)
     } else {
