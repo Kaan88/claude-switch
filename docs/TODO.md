@@ -450,6 +450,16 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Agent effort levels: a test and a look** (owner, 2026-12-01: later). Shipped in 0.1.11 without
+  either: a test that the card takes `effort` from an agent's assistant records (`decode.rs`
+  `agent_line`) and that a workflow row reads it from the head of each agent file once
+  (`workflow.rs` `first_effort`); and a look in the running app at a card and an expanded row.
+- **A workflow run with no end counts as running for ever** (Opus review of the rows, left for the
+  owner). A run whose session crashed before the end notice keeps `workflow_running` true, so goal
+  reminders and handovers wait on it, as the MCP rule in DESIGN.md does today. Possible fix: a run
+  whose journal has not changed for about two minutes counts as over.
+- **Waiting state and workflow rows, unseen live** (0.1.11): checked by tests and screenshots only.
+
 - **Settings as in-window pages, then the toolkit's theme cards** (owner, 2026-12-01: later). The
   palette picker in Settings › Appearance (`dialogs/settings/tiles.rs`) stays hand-drawn: the toolkit
   (f70174e) draws theme cards only on an inline form, and a dialog form shows that row as segments.
