@@ -527,14 +527,21 @@ as the second account, Windows Terminal, the desktop hand-over.
   agent").** Session `0967bd6a` (wiztree64-2, the "sprawl" tab, started by a handover at 23:08).
   Background agent `ae99c9e29c1b3e4f1` ("Fix review bugs and UI proposals", general-purpose, opus,
   medium, in its own worktree) was launched at 23:14 local, 1.23 MB before the end of the 1.97 MB
-  transcript, and still runs: no end notice, its own transcript is 30 MB and was written at 02:09.
-  The other agent (`ab400895…`, launched 00:55, completed at 01:06) is done. Unlike workflow rows,
-  `Reader::subagents` lists agents from the `subagents/` folder scan with no launch filter, so the
-  missing launch alone should not hide it. Not yet explained; leads to check in the running window:
-  each agent is followed from offset 0 (`Tail::open(&path, 0)` in the folder scan), so a 30 MB
-  transcript is read whole on the first poll (slow, and an error there returns early from the
-  whole agent scan with `?`); and with the launch out of the loaded tail, its name link and the
-  Waiting and end rules have less to go on. Also seen: Claude Code 2.1.333 now writes `effort`
+  transcript; its own transcript is 30 MB.
+  **Explained (2026-12-02, replayed):** not the launch falling out of the tail and not the 30 MB
+  read. The agent finished and was revived by SendMessage again and again (rounds of fixes):
+  "finished" notices at 00:55, 01:39, 01:59 local, SendMessage at 02:05:44, the next notice at
+  02:12:28 ("waiting on its own background work"), then "finished" at 02:14, and so on. The
+  transcript and both agent files, cut at 02:11 local (the owner's report) and read by
+  `Reader::open` + `subagents()` (a throwaway example, removed), give
+  `ae99… end=Finished (Notification), tool_pending=true`: the 01:59 notice still counts as its
+  end although a SendMessage to it came after, and with or without `finished` in the sidecar.
+  The rule: `Background::agent_end` (`transcript/background.rs:380`) drops a notice only for a
+  newer *waiting* notice, and `agent_sends` / `resumed_between` are consulted only to undo a
+  TaskStop. Fix direction: a SendMessage to the agent (by id or launch name) newer than its last
+  end notice reopens it as running, just as it does after a stop; a test over a finished notice,
+  a SendMessage, and the agent's transcript growing after it. The reader opened the full session
+  in 100 ms, so the 30 MB file is not the cause. Also seen: Claude Code 2.1.333 now writes `effort`
   into the agent's sidecar (`"effort":"medium"`), a second source for the effort shown on cards.
 
 - **Chat's Ultracode switch should drive Claude Code's own Ultracode, not add a keyword**
