@@ -552,7 +552,7 @@ impl Draw<'_> {
             }
             let chip = Rect::new(x, top, w, 24.0);
             if control == Control::Effort {
-                self.effort_pill(p, chip, &effort, level);
+                self.effort_pill(p, chip, &effort, level, chat.ultracode);
             } else {
                 self.toolbar_pill(p, chip, label, control, control == Control::Commands && chat.commands.open, true);
             }
@@ -647,7 +647,8 @@ impl Draw<'_> {
         }
     }
 
-    fn effort_pill(&mut self, p: &mut Painter, r: Rect, label: &str, level: &str) {
+    /// The effort level, and Ultracode by the label's accent colour when it is on.
+    fn effort_pill(&mut self, p: &mut Painter, r: Rect, label: &str, level: &str, ultracode: bool) {
         let target = Target::Chat(Control::Effort);
         p.rbox(r, 5.0, if self.hover == Some(target) { self.pal.hover } else { self.pal.field });
         let active = commands::EFFORT.iter().position(|&name| name == level).map(|n| n + 1).unwrap_or(0);
@@ -656,7 +657,8 @@ impl Draw<'_> {
             p.rbox(dot, 2.0, if n < active { self.pal.accent } else { self.pal.line });
         }
         debug_assert!(p.measure(Face::Semibold, PILL_FONT, label) <= r.w - 33.0);
-        p.text_center(Face::Semibold, PILL_FONT, Rect::new(r.x + 29.0, r.y, r.w - 31.0, r.h), label, self.pal.text);
+        let ink = if ultracode { self.pal.accent } else { self.pal.text };
+        p.text_center(Face::Semibold, PILL_FONT, Rect::new(r.x + 29.0, r.y, r.w - 31.0, r.h), label, ink);
         self.hits.push((r, target));
     }
 

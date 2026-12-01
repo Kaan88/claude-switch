@@ -14,6 +14,13 @@
 - **A handover no longer leaves an empty session after `/clear`.** If the handover cannot be sent in
   time, Switch tries once more; if that fails too, the handover waits in the message box for one
   Send instead of leaving the cleared session empty. The notice says so.
+- **A cleared goal no longer leaves Claude writing GOAL STATUS lines.** The notice that the goal is
+  over waited for your next Chat message, so turns Claude started by itself (a background task's
+  report) kept ending with WAITING, BLOCKED or MET. Now it goes alone as soon as the session rests,
+  once. A met goal still tells Claude with your next message.
+- **Ultracode in the effort menu.** Switched on, each message you send from Chat ends with the
+  keyword "ultracode", so Claude Code runs it as a workflow; the effort label turns the accent colour
+  while it is on. Per tab, not saved; commands, shell lines and Switch's own messages never get it.
 - Windows notices name the session in their title; the app's name is only the notice's label.
 - A message's time in Chat is drawn in the same muted colour as its buttons, so it no longer
   stands out.
@@ -21,9 +28,11 @@
   shell script no longer fills the card. The agent's transcript has the call in full.
 - A tab's "waiting for you" and "in progress" marks are one badge on its colour dot instead of two
   loose dots above it.
-- Each automatic handover is noted in `handover-auto.log` beside `config.json` (time, session,
-  context and threshold, nothing of the conversation), so a handover that started too early can be
-  told apart from one made by hand.
+- Every handover start is noted in `handover-starts.log` beside `config.json`: how it started
+  (automatic, the dialog, the command line, or the plugin's skill and Chat's Handover chip from
+  Claude Code), the session, the context against its window and threshold, and whether the turn
+  had ended; nothing of the conversation. A handover that started too early can now be traced to
+  what started it.
 
 ## 0.1.10 (2026-11-30)
 

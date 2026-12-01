@@ -359,6 +359,10 @@ pub struct Chat {
     /// The next message sent is one Chat sends by itself (a goal's reminder): Enter goes only
     /// once the CLI's input line shows it. Taken by the send.
     echo_first: bool,
+    /// Ultracode, switched on in the effort menu: each message the user sends from Chat ends with
+    /// the keyword, so Claude Code runs it as a workflow (owner, 2026-12-01). This tab only, until
+    /// switched off; nothing Switch sends by itself carries it.
+    pub(super) ultracode: bool,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,

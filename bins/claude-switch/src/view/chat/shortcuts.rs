@@ -75,6 +75,11 @@ impl AppState {
         let mut items: Vec<_> = choices.iter().enumerate().map(|(i, label)| Item::new(i as u32, *label)).collect();
         if mode == MenuMode::Model {
             items.push(Item::new(choices.len() as u32, "Open the CLI’s own /model menu…").sep());
+        } else {
+            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode);
+            items.push(
+                Item::new(choices.len() as u32, "Ultracode").hint("each message runs as a workflow").checked(on).sep(),
+            );
         }
         let Some(anchor) = self.hits.iter().find_map(|(r, t)| (*t == Target::Chat(control)).then_some(*r)) else {
             return;
@@ -124,6 +129,7 @@ impl AppState {
             MenuMode::Model if index as usize == commands::MODELS.len() => {
                 self.chat_run_slash(cx, "/model".into(), false);
             }
+            MenuMode::Effort if index as usize == commands::EFFORT.len() => chat.ultracode = !chat.ultracode,
             MenuMode::Model | MenuMode::Effort => {
                 let name = if mode == MenuMode::Model { "model" } else { "effort" };
                 if let Some(value) = commands::choices(name).get(index as usize) {

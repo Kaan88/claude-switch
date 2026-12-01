@@ -132,6 +132,22 @@ fn a_named_sessions_idle_input_is_ready_and_a_message_goes_at_once() {
 }
 
 #[test]
+fn ultracode_ends_each_message_of_the_users_with_the_keyword_and_nothing_else() {
+    let mut f = Live::new();
+    f.show(PLAIN_NAMED);
+    assert_eq!(f.pass(SECOND), (Gate::Ready, None));
+    f.chat().ultracode = true;
+    f.send("fix the tests");
+    let writes = f.writes();
+    let pasted = String::from_utf8_lossy(&writes[0]).replace('\r', "\n");
+    assert_eq!(pasted, format!("\x1b[200~fix the tests\n\n{ULTRACODE}\x1b[201~"));
+    // Not twice when the user wrote it.
+    for text in ["ultracode go", "do it ULTRACODE"] {
+        assert_eq!(message_bytes(&[], text, false, true), message_bytes(&[], text, false, false));
+    }
+}
+
+#[test]
 fn a_rewind_choice_matching_a_staged_echo_does_not_get_enter() {
     use crate::view::chat::question::screens::recorded::REWIND_ACTIONS_CODE_DOWN;
     let mut f = Live::new();
