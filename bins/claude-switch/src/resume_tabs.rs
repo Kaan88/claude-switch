@@ -40,7 +40,7 @@ mod offer;
 #[path = "resume_tabs_ownership.rs"]
 mod ownership;
 #[path = "resume_tabs_process.rs"]
-mod process;
+pub(crate) mod process;
 #[path = "resume_tabs_side.rs"]
 mod side;
 pub use autosave::{Autosave, REREAD, TAKE_OVER};

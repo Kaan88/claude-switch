@@ -25,6 +25,8 @@ pub const WORKERS: u64 = u64::MAX;
 const LEFT: f32 = 12.0;
 const ENDED_SUFFIX: &str = " (ended)";
 const HANDED_OVER: &str = " · handed over";
+/// A tab whose Claude Code sleeps until the tab is shown (`tab_memory`).
+const ASLEEP: &str = " · asleep";
 
 /// One terminal tab.
 pub struct Tab {
@@ -54,6 +56,8 @@ pub struct Tab {
     /// The last time the notice that the goal is over was sent alone, and how many times
     /// (`view::chat::goal`, `goal_over_send`).
     pub(crate) goal_over_tried: Option<(std::time::Instant, u8)>,
+    /// How long the tab has sat idle, and what Switch did with its memory (`tab_memory`).
+    pub memory: crate::tab_memory::Rest,
     pub color: [u8; 3],
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
@@ -273,6 +277,7 @@ impl Tabs {
             goal_sending: None,
             goal_over: Default::default(),
             goal_over_tried: None,
+            memory: Default::default(),
             color,
             resume_id: session.clone(),
             last_verified: None,
@@ -446,6 +451,7 @@ pub fn draw(
         };
         let handed = t.session.as_deref().is_some_and(|id| marks.handed_over_to(id).is_some());
         let title = if handed { format!("{title}{HANDED_OVER}").into() } else { title };
+        let title = if t.memory.asleep().is_some() { format!("{title}{ASLEEP}").into() } else { title };
         (t.id, title, Some(t.color), ended)
     }));
     let natural: Vec<f32> = labels.iter().map(|(_, l, _, _)| chrome::tab_natural_width(p, l)).collect();

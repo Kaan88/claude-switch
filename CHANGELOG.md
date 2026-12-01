@@ -19,6 +19,10 @@
   rows under its text, keeping the green or red background and without a line number; a long word
   or address breaks anywhere. Selecting and Copy still give the original lines.
 
+- **Idle Claude tabs give their memory back.** A tab hidden and idle for 5 minutes, with nothing
+  running, has its Claude Code paged out (it keeps running; Settings › Sessions to turn off). A new
+  setting there, off by default, can also make tabs idle for a while sleep: Claude Code ends and
+  resumes the session when the tab is shown, with the message box as it was. Never with work running.
 - **Chat's panel has the Session view's tabs.** Tasks, Agents, Shells, Files and Outputs, each with
   its count, replace the stacked sections; the Session view's Files page shows the lines added and
   removed as Chat did, and its Files and Outputs tabs have counts too.

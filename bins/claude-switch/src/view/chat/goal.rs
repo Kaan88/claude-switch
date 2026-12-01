@@ -589,6 +589,80 @@ pub(super) fn work_hold(tab: &Tab) -> Option<&'static str> {
     tab.auto.goal_background(pane.verified_transcript(), pane.chat.awaiting_transcript)
 }
 
+/// Why the tab's Claude Code is not at rest, for Switch to free its memory (`tab_memory`); `None`
+/// when nothing runs, waits or is on its way. The same facts a goal's reminder waits for: no turn
+/// on the screen and nothing asking for an answer, no send or rename on its way, no subagent,
+/// background shell, MCP task, workflow or background agent still to report, and the transcript
+/// read to its end. `strict` (sleeping, which ends the process) also wants a visibly empty input
+/// line: text typed there lives only in that process.
+pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option<&'static str> {
+    let Some(pane) = tab.pane.as_ref() else { return Some("not a Claude tab") };
+    let chat = &pane.chat;
+    if chat.demo || tab.memory.asleep().is_some() || !tab.term.running() && !chat.scripted() {
+        return Some("Claude Code does not run");
+    }
+    if tab.in_place.is_some() {
+        return Some("a handover continues in this tab");
+    }
+    if tab.cli_rename.is_some() || chat.managed_rename_in_flight() {
+        return Some("a rename is on its way");
+    }
+    if tab.goal_sending.is_some() || chat.locked() || chat.command_in_flight() || !chat.queued.is_empty() {
+        return Some("a send is on its way");
+    }
+    if chat.question.docked() || chat.question_notice().is_some() {
+        return Some("Claude Code waits for an answer");
+    }
+    if pane.model.agent.is_some() {
+        return Some("a subagent's conversation is open");
+    }
+    if pane.model.error.is_some() || !pane.model.loaded {
+        return Some("the transcript is not read");
+    }
+    if pane.model.chat.pending.is_some() || !rests(tab, now) {
+        return Some("a turn runs");
+    }
+    if strict && !chat.screen_idle(&tab.term, now) {
+        return Some("the Claude Code input is not empty");
+    }
+    if agents_running(pane) {
+        return Some("a subagent runs");
+    }
+    if pane.model.running_shells() > 0 {
+        return Some("a background shell runs");
+    }
+    if open_tasks(pane).next().is_some() {
+        return Some("a background task has not reported");
+    }
+    if strict && wakes_itself(pane) {
+        return Some("a loop, timer or monitor may still wake it");
+    }
+    work_hold(tab)
+}
+
+/// Tools that leave something in Claude Code's memory that starts a turn later by itself: a
+/// `/loop`'s wakeup, a session's cron job, a background monitor. The transcript does not say when
+/// they end, so a process that called one is never ended to save memory.
+const SELF_WAKING: [&str; 4] = ["ScheduleWakeup", "CronCreate", "Monitor", "RemoteTrigger"];
+
+/// The process the tab runs called one of [`SELF_WAKING`] (as far as the loaded records go: those
+/// since it attached to the session; an earlier process's ended with it).
+fn wakes_itself(pane: &crate::view::Pane) -> bool {
+    let from = ItemId { offset: pane.attached_at().unwrap_or(0), block: 0 };
+    pane.model
+        .items
+        .range(from..)
+        .any(|(_, item)| matches!(&item.kind, ItemKind::Tool { name, .. } if SELF_WAKING.contains(&name.as_str())))
+}
+
+/// What says a Claude tab was used, for `tab_memory`'s idle time: where its transcript ends (any
+/// new record moves it) and the last key that went to Claude Code from Chat or the terminal.
+pub(crate) fn activity(tab: &Tab) -> Option<((u64, u64), Option<Instant>)> {
+    let pane = tab.pane.as_ref()?;
+    let input = pane.chat.last_input.max(pane.chat.last_terminal_input);
+    Some((transcript_mark(pane), input))
+}
+
 impl Tab {
     /// A goal that may still send: the tab is then looked at while it is hidden too.
     pub(super) fn goal_watches(&self) -> bool {

@@ -2750,3 +2750,239 @@ fn the_goals_are_looked_at_once_a_second_unless_one_has_something_on_its_way() {
     f.tab().goal_over = Over::Pending(OLD.into());
     assert!(f.app.goal_due(now), "and so is its notice while it waits");
 }
+
+/// Why the tab is not at rest for `tab_memory` now: `strict` as for sleeping.
+fn unrest(f: &mut Live, strict: bool) -> Option<&'static str> {
+    let now = f.now;
+    unrest_for_memory(f.tab(), now, strict)
+}
+
+#[test]
+fn an_idle_hidden_tab_gives_its_memory_back_once_and_the_shown_one_never() {
+    use crate::tab_memory::TRIM_AFTER;
+    let mut f = live();
+    let id = f.tab().id;
+    assert_eq!(unrest(&mut f, true), None, "an idle prompt, the turn ended, nothing running");
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).trim.is_empty(), "the tab shown");
+    f.pass(TRIM_AFTER);
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).trim.is_empty(), "the tab shown, however long");
+    assert!(f.app.memory_due(now, true).trim.is_empty(), "hidden behind a minimized window: the time starts now");
+    f.pass(TRIM_AFTER);
+    let now = f.now;
+    assert_eq!(f.app.memory_due(now, true).trim, [id]);
+    f.app.tabs.active = None;
+    f.pass(TRIM_AFTER);
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).trim.is_empty(), "once per idle time");
+    // A new record in its transcript: used, so idle again from here.
+    record(&mut f, 900, ItemKind::Assistant { thought: false, markdown: "done".into() });
+    f.tab().pane.as_mut().unwrap().model.chat.latest = Some((900, ChatPhase::EndTurn));
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).trim.is_empty());
+    f.pass(TRIM_AFTER);
+    let now = f.now;
+    assert_eq!(f.app.memory_due(now, false).trim, [id]);
+    // Off in Settings: nothing.
+    f.app.config.idle_tabs.trim = false;
+    f.tab().memory = Default::default();
+    let now = f.now;
+    f.app.memory_due(now, false);
+    f.pass(TRIM_AFTER);
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).trim.is_empty());
+}
+
+#[test]
+fn a_turn_a_question_or_work_left_running_keeps_a_tab_from_resting_and_a_typed_line_from_sleeping() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    input_holds(&mut f, "half a thought");
+    f.pass(SECOND * 2);
+    assert_eq!(unrest(&mut f, false), None, "text on the input rests: the memory may go");
+    assert_eq!(unrest(&mut f, true), Some("the Claude Code input is not empty"), "but it would be lost by ending");
+
+    let mut f = live();
+    prompt(&mut f, 300, "go on");
+    f.show(WORKING_TOOL);
+    f.pass(SECOND);
+    assert_eq!(unrest(&mut f, false), Some("a turn runs"));
+
+    let mut f = live();
+    f.show(PERM_READ_OUTSIDE);
+    f.pass(SECOND);
+    assert!(unrest(&mut f, false).is_some(), "a permission prompt waits for the user");
+
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        tool: ItemId { offset: 10, block: 0 },
+        id: "server".into(),
+        command: "server".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    assert_eq!(unrest(&mut f, false), Some("a background shell runs"));
+
+    let mut f = live();
+    {
+        use crate::view::agent_status::Listed;
+        use claude_switch_core::transcript::Subagent;
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        model.agents = vec![Subagent { id: "agent-1".into(), ..Subagent::default() }];
+        model.listed.insert("agent-1".into(), Listed::Running);
+    }
+    assert_eq!(unrest(&mut f, false), Some("a subagent runs"));
+
+    let mut f = live();
+    f.chat().editor.set("queued".into());
+    f.tab().cli_rename = Some(crate::tabs::CliRename::new(OLD, "name"));
+    assert_eq!(unrest(&mut f, false), Some("a rename is on its way"));
+}
+
+/// A live tab that may sleep: its session verified, its account and folder known.
+fn sleepy() -> Live {
+    let mut f = live();
+    f.tab().account = Some("main".into());
+    f.tab().cwd = Some(std::env::temp_dir());
+    f.app.config.idle_tabs.sleep_minutes = 30;
+    f
+}
+
+#[test]
+fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let mut f = sleepy();
+    let id = f.tab().id;
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), None);
+    assert!(f.app.memory_due(now, false).sleep.is_empty(), "shown: never");
+    f.app.tabs.active = None;
+    f.pass(29 * MINUTE);
+    let now = f.now;
+    let due = f.app.memory_due(now, false);
+    assert!(due.sleep.is_empty(), "the time starts with this look");
+    f.pass(29 * MINUTE);
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).sleep.is_empty());
+    f.pass(MINUTE);
+    let now = f.now;
+    assert_eq!(f.app.memory_due(now, false).sleep, [id], "thirty minutes idle");
+
+    // What would be lost or broken keeps it awake, however long it is idle.
+    input_holds(&mut f, "half a thought");
+    f.pass(SECOND * 2);
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("the Claude Code input is not empty"));
+    let mut f = sleepy();
+    set(&mut f);
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("a goal may still send"));
+    let mut f = sleepy();
+    f.tab().resume_id = None;
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("its session is not verified"));
+    let mut f = sleepy();
+    f.tab().account = None;
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("not a session tab"));
+    let mut f = sleepy();
+    f.chat().editor.set("a draft in Chat stays with the tab".into());
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), None, "Chat's draft is carried over, not lost");
+    // A /loop's wakeup lives only in the process: one that set it is never ended.
+    let tool = |name: &str| ItemKind::Tool {
+        id: "t1".into(),
+        name: name.into(),
+        summary: String::new(),
+        file_path: None,
+        state: claude_switch_core::transcript::ToolState::Ok,
+        duration_ms: None,
+        pictures: Vec::new(),
+        subagent: None,
+        card: None,
+        denial: None,
+    };
+    record(&mut f, 950, tool("ScheduleWakeup"));
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("a loop, timer or monitor may still wake it"));
+    assert_eq!(unrest_for_memory(f.tab(), now, false), None, "its memory may still be given back");
+    // Behind a minimized window the tab shown is trimmed, never ended: it would wake at once.
+    let mut f = sleepy();
+    f.pass(29 * MINUTE);
+    let now = f.now;
+    f.app.memory_due(now, true);
+    f.pass(29 * MINUTE);
+    let now = f.now;
+    let due = f.app.memory_due(now, true);
+    assert_eq!((due.sleep.len(), due.trim), (0, vec![id]));
+
+    // Off: never.
+    let mut f = sleepy();
+    f.app.config.idle_tabs.sleep_minutes = 0;
+    f.app.tabs.active = None;
+    let now = f.now;
+    f.app.memory_due(now, false);
+    f.pass(24 * 60 * MINUTE);
+    let now = f.now;
+    assert!(f.app.memory_due(now, false).sleep.is_empty());
+}
+
+#[test]
+fn a_sleeping_tab_holds_its_session_sends_nothing_and_shows_that_it_sleeps() {
+    let mut f = sleepy();
+    let id = f.tab().id;
+    f.chat().editor.set("keep me".into());
+    f.app.tabs.active = None;
+    f.app.sleep_tab(id);
+    let asleep = f.tab().memory.asleep().cloned().expect("asleep");
+    assert_eq!((asleep.session.as_str(), asleep.account.as_str()), (OLD, "main"));
+    assert_eq!(f.app.tab_of_session(OLD), Some(id), "the session stays this tab's: never opened twice");
+    let now = f.now;
+    assert_eq!(unrest_for_memory(f.tab(), now, false), Some("Claude Code does not run"));
+    assert_eq!(f.app.sleep_hold(id, now), Some("it sleeps"));
+    // Hidden and nothing wants it: it stays asleep.
+    assert!(!f.app.wake_wanted(now));
+    assert!(f.tab().memory.asleep().is_some());
+    assert_eq!(f.chat().draft().map(|d| d.text), Some("keep me".into()), "the draft stays in its box");
+}
+
+/// Waking runs the reopening's launch in the same tab: a new Claude Code (here a stand-in
+/// process) and a new pane, with the message box's draft carried over.
+#[cfg(windows)]
+#[test]
+fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
+    let mut f = sleepy();
+    let id = f.tab().id;
+    let config = f.app.config.clone();
+    f.app.apply_scan(crate::demo::scan(&config));
+    let running = crate::demo::running();
+    let session = f
+        .app
+        .sessions
+        .iter()
+        .find(|s| !running.iter().any(|r| r.session_id == s.id))
+        .cloned()
+        .expect("a demo session that does not run");
+    f.tab().session = Some(session.id.clone());
+    f.tab().resume_id = Some(session.id.clone());
+    f.chat().editor.set("keep me".into());
+    f.app.tabs.active = None;
+    f.app.sleep_tab(id);
+    assert!(f.tab().term.pty.is_none());
+    // Shown: it wakes.
+    f.app.tabs.active = Some(id);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    let now = f.now;
+    let woke = f.app.wake_wanted(now);
+    assert!(woke, "{:?}", f.app.info.as_ref().map(|i| format!("{i:?}")));
+    assert!(!crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.get()), "a process was started");
+    let tab = f.tab();
+    assert!(tab.term.pty.is_some() && tab.memory.asleep().is_none());
+    assert_eq!(tab.resume_id.as_deref(), Some(session.id.as_str()));
+    let pane = tab.pane.as_ref().unwrap();
+    assert!(!pane.chat.scripted, "a new pane, as for a reopened tab");
+    assert_eq!(pane.chat.draft().map(|d| d.text), Some("keep me".into()));
+}

@@ -52,6 +52,7 @@ mod session_panel;
 mod session_size;
 mod source;
 mod state;
+mod tab_memory;
 mod tabcontrols;
 mod tabs;
 mod term;

@@ -1249,4 +1249,41 @@ mod tests {
             }
         }
     }
+
+    /// The Sessions page, with the idle tab rows, at the narrowest and a wide window: every label
+    /// and help line fits beside its control. With `CS_SETTINGS_SHOTS` set, its top is saved there.
+    #[test]
+    fn the_sessions_page_fits_at_every_width() {
+        let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
+        let mut gfx = Gfx::new();
+        let index = PAGES.iter().position(|(n, _)| *n == super::super::SESSIONS).unwrap();
+        for dark in [true, false] {
+            let st = AppState::new(Source::Demo, Some(dark), Default::default());
+            for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
+                let win = Rect::new(0.0, 0.0, w, h);
+                let mut bmp = Bitmap::new(w as u32, h as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let mut page = Settings::new(&st, index);
+                let mut anim = Animator::new();
+                anim.begin_frame(Instant::now());
+                page.draw(&mut p, &st, win, 1.0, &mut anim);
+                for (row, item) in page.form.rows().iter().enumerate() {
+                    let (label, help) = match item {
+                        Row::Toggle { label, help, .. } | Row::Choice { label, help, .. } => {
+                            (label.as_str(), help.as_str())
+                        }
+                        _ => continue,
+                    };
+                    let control = page.form.control_rect(row);
+                    let room = (control.x - page.form.rect_of_row(row).x - 28.0).max(40.0);
+                    assert!(p.measure(Face::Ui, 13.5, label) <= room, "{w}: {label}");
+                    assert!(p.measure(Face::Ui, 11.5, help) <= room, "{w}: {label}: {help} (room {room})");
+                }
+                if let Some(dir) = &shots {
+                    let theme = if dark { "dark" } else { "light" };
+                    p.bmp.write_png(&dir.join(format!("sessions-{theme}-{w}.png"))).unwrap();
+                }
+            }
+        }
+    }
 }

@@ -99,6 +99,29 @@ fn focus_kind_of(id: u32) -> Option<(FocusKind, bool)> {
 }
 const SET_CLASSIC_VIEW: u32 = 99;
 const SET_CHAT_READING: u32 = 130;
+const SET_TRIM_IDLE: u32 = 131;
+const SET_SLEEP_IDLE: u32 = 132;
+
+/// The choice row's labels for [`SLEEP_CHOICES`](claude_switch_core::config::SLEEP_CHOICES), and
+/// the saved time's place in it (a time saved by hand that the list lacks is added to it).
+fn sleep_choices(st: &AppState) -> (Vec<u16>, usize) {
+    let saved = st.config.idle_tabs.sleep_minutes;
+    let mut minutes = claude_switch_core::config::SLEEP_CHOICES.to_vec();
+    if !minutes.contains(&saved) {
+        minutes.push(saved);
+        minutes.sort_unstable();
+    }
+    let at = minutes.iter().position(|m| *m == saved).unwrap_or(0);
+    (minutes, at)
+}
+
+fn sleep_label(minutes: u16) -> String {
+    match minutes {
+        0 => "Never".into(),
+        m if m % 60 == 0 => format!("After {} h idle", m / 60),
+        m => format!("After {m} min idle"),
+    }
+}
 const AUTO_STEPS: [u8; 6] = [40, 50, 60, 70, 80, 90];
 
 /// The threshold choice: Claude Code's own point first, then percentages (a saved one included).
@@ -253,11 +276,18 @@ fn terminal(st: &AppState) -> Vec<Row> {
 }
 
 fn sessions(st: &AppState) -> Vec<Row> {
+    let (sleep_minutes, sleep_at) = sleep_choices(st);
+    let sleep_labels: Vec<String> = sleep_minutes.iter().map(|m| sleep_label(*m)).collect();
+    let sleep_refs: Vec<&str> = sleep_labels.iter().map(String::as_str).collect();
     let mut rows = vec![
         Row::toggle(SET_EMBEDDED, "Open CLI sessions in a tab of this window", st.config.embedded_terminal)
             .help("Off: they open in a separate console window."),
         Row::toggle(SET_CLASSIC_VIEW, "Classic terminal view for Claude tabs", st.config.classic_terminal_view)
             .help("Chat cannot send while the CLI draws its full-screen view. Applies to new tabs."),
+        Row::toggle(SET_TRIM_IDLE, "Free the memory of idle Claude tabs", st.config.idle_tabs.trim)
+            .help("After 5 minutes with nothing running. Claude Code keeps running."),
+        Row::choice(SET_SLEEP_IDLE, "Sleep idle Claude tabs", &sleep_refs, sleep_at)
+            .help("Ends Claude Code until the tab is shown again. Not with work running."),
         Row::choice(
             SET_CHAT_READING,
             "Chat reading width",
@@ -550,6 +580,12 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 }
                 (SET_EMBEDDED, Value::Bool(b)) => st.config.embedded_terminal = b,
                 (SET_CLASSIC_VIEW, Value::Bool(b)) => st.config.classic_terminal_view = b,
+                (SET_TRIM_IDLE, Value::Bool(b)) => st.config.idle_tabs.trim = b,
+                (SET_SLEEP_IDLE, Value::Choice(i)) => {
+                    if let Some(&minutes) = sleep_choices(st).0.get(i) {
+                        st.config.idle_tabs.sleep_minutes = minutes;
+                    }
+                }
                 (SET_SUGGEST_TOPICS, Value::Bool(b)) => st.config.suggest_topics = b,
                 (SET_USAGE, Value::Bool(b)) => {
                     if let crate::source::Source::Real(roots) = &st.source
@@ -645,6 +681,22 @@ mod tests {
         settings_outcome(&mut st, Outcome::Changed { id: SET_AUTO_PERCENT, value: Value::Choice(1) });
         assert_eq!(st.config.compact.auto_percent, Some(40));
         assert_eq!(auto_percents(&st), options, "40% is not duplicated when selected");
+    }
+
+    #[test]
+    fn idle_tab_rows_change_their_settings_and_keep_a_time_set_by_hand() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        assert_eq!(st.config.idle_tabs, Default::default());
+        settings_outcome(&mut st, Outcome::Changed { id: SET_TRIM_IDLE, value: Value::Bool(false) });
+        settings_outcome(&mut st, Outcome::Changed { id: SET_SLEEP_IDLE, value: Value::Choice(2) });
+        assert_eq!((st.config.idle_tabs.trim, st.config.idle_tabs.sleep_minutes), (false, 30));
+        st.config.idle_tabs.sleep_minutes = 45;
+        let (minutes, at) = sleep_choices(&st);
+        assert_eq!(
+            (minutes[at], sleep_label(45), sleep_label(120)),
+            (45, "After 45 min idle".into(), "After 2 h idle".into())
+        );
+        assert_eq!(sleep_label(0), "Never");
     }
     fn current(st: &AppState) -> &Settings {
         let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("Settings must be open") };
@@ -795,6 +847,8 @@ mod tests {
             &[
                 SET_EMBEDDED,
                 SET_CLASSIC_VIEW,
+                SET_TRIM_IDLE,
+                SET_SLEEP_IDLE,
                 SET_CHAT_READING,
                 SET_ARCHIVED,
                 SET_WORKERS_SHOWN,
@@ -1049,15 +1103,19 @@ mod tests {
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).form.focus_id(), Some(SET_CLASSIC_VIEW));
         navigate(&mut st, KeyName::Down);
+        assert_eq!(current(&st).form.focus_id(), Some(SET_TRIM_IDLE));
+        navigate(&mut st, KeyName::Down);
+        assert_eq!(current(&st).form.focus_id(), Some(SET_SLEEP_IDLE));
+        navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).form.focus_id(), Some(SET_CHAT_READING));
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).form.focus_id(), Some(SET_ARCHIVED));
         let archived = st.config.show_archived;
         navigate(&mut st, KeyName::Space);
         assert_ne!(st.config.show_archived, archived);
-        navigate(&mut st, KeyName::Up);
-        navigate(&mut st, KeyName::Up);
-        navigate(&mut st, KeyName::Up);
+        for _ in 0..5 {
+            navigate(&mut st, KeyName::Up);
+        }
         assert_eq!(current(&st).category(), "Sessions");
         assert_eq!(current(&st).form.focus_id(), Some(SET_EMBEDDED));
         super::super::key(&mut st, Instant::now(), &KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);

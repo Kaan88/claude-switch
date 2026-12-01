@@ -200,6 +200,7 @@ impl App for AppState {
                 self.attention_tick(cx);
                 self.auto_handover_tick(cx);
                 self.usage_warning_tick(now);
+                self.memory_tick(now, cx.window().is_minimized() == Some(true));
                 if self.start_conversation_search(now) {
                     cx.request_redraw_all();
                 }
@@ -281,6 +282,8 @@ impl App for AppState {
             return;
         }
         self.restore_tabs_if_always(cx.now());
+        // A sleeping tab this event showed wakes before the frame (`tab_memory`).
+        self.wake_wanted(cx.now());
         if checkpoint {
             self.checkpoint_input(cx.now());
         }
@@ -343,7 +346,7 @@ impl App for AppState {
                     | crate::dialogs::take_claude_code_jobs(self);
                 let changed = changed | self.open_finished_handover(cx.now());
                 self.handover_attention(cx);
-                let changed = changed | self.restore_tabs_if_always(cx.now());
+                let changed = changed | self.restore_tabs_if_always(cx.now()) | self.wake_wanted(cx.now());
                 let changed = changed | self.offer_unopened_handovers(cx.now());
                 self.attention_tick(cx);
                 self.auto_handover_tick(cx);

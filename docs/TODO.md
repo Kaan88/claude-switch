@@ -534,6 +534,13 @@ as the second account, Windows Terminal, the desktop hand-over.
      process has grown past a limit comes back smaller.
   4. **Share MCP servers between tabs.** Each tab starts its own; run a server once and connect the
      tabs over HTTP where the server supports it (~65 MB a tab here).
+  - Ideas 2 and 1 built 2026-12-01 on `feature/tab-memory-1201`, be8cb30 (DESIGN.md, "Idle tabs and
+    memory"; owner, 2026-12-01: "memory usage is too high with 4-5 tabs open"). Trimming is on by
+    default after 5 minutes idle; sleeping is a setting, off by default. Checked by tests against the
+    gate with recorded screens, a stand-in process for the wake, a real process tree for the trim, and
+    a measurement (a Node process holding 600 MB: 650 MB working set before, under 1 MB after). Not
+    seen in the running app: to try with real tabs (Task Manager before and after, a sleeping tab shown
+    again with a draft in its box). Ideas 3 and 4 are left.
 - **Done (this branch, wrap; the sideways-scroll toggle was left out as the owner said): Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
   at the right edge). The patch view of an edit (line numbers, +/- and the changed text) cuts lines
   that are wider than the column. Wrap them instead: continuation rows keep the +/- background, are

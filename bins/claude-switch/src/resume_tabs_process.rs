@@ -19,6 +19,29 @@ impl Processes {
             })
     }
 
+    /// `root` and every process started under it, parents before children (`tab_memory`). A
+    /// parent id Windows has given to a newer process can make an older, unrelated process look
+    /// like a child: `started` (a process's creation time, when it can be read) leaves out a
+    /// child that is older than its parent.
+    pub fn tree(&self, root: u32, started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
+        if root == 0 || !self.0.iter().any(|p| p.pid == root) {
+            return Vec::new();
+        }
+        let mut tree = vec![root];
+        let mut next = 0;
+        while let Some(&parent) = tree.get(next) {
+            next += 1;
+            let born = started(parent);
+            for p in &self.0 {
+                let older = born.is_some_and(|born| started(p.pid).is_some_and(|child| child < born));
+                if p.parent == parent && !older && !tree.contains(&p.pid) {
+                    tree.push(p.pid);
+                }
+            }
+        }
+        tree
+    }
+
     #[cfg(not(windows))]
     pub fn current() -> Self {
         Self::default()
@@ -69,5 +92,26 @@ mod tests {
         assert!(!all.wraps(10, 12));
         assert!(!all.wraps(10, 13));
         assert!(!all.wraps(11, 12));
+    }
+
+    #[test]
+    fn a_tree_holds_every_descendant_and_nothing_older_than_its_parent() {
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let all = Processes(vec![
+            p(1, 0, "explorer.exe"),
+            p(10, 1, "cmd.exe"),
+            p(11, 10, "node.exe"),
+            p(12, 11, "node.exe"),
+            p(13, 11, "bash.exe"),
+            p(14, 13, "sleep.exe"),
+            p(20, 1, "other.exe"),
+            // Its parent was an earlier process 11 that ended; the id went to the node above.
+            p(30, 11, "stale.exe"),
+        ]);
+        let born = |pid: u32| Some(if pid == 30 { 5 } else { u64::from(pid) * 10 });
+        assert_eq!(all.tree(10, born), [10, 11, 12, 13, 14]);
+        assert_eq!(all.tree(10, |_| None), [10, 11, 12, 13, 30, 14], "unknown times are not held against it");
+        assert!(all.tree(99, born).is_empty(), "a process that is gone has no tree");
+        assert!(all.tree(0, born).is_empty());
     }
 }
