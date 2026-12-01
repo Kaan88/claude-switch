@@ -1829,7 +1829,7 @@ and anything else that keeps the input from reading idle.
 tab's own process launched (from where it first attached to the session on: its launch, a first
 verified read, or a `/clear` or `/resume` that found it; a `/resume` away and back keeps the first). A shell a process that is
 gone started never gets an end record and holds nothing, nor keeps the tab awake (review F17). After
-ten minutes Switch pauses instead of typing; Resume checks for open work again. A background shell is a
+ten minutes Switch pauses (the clock does not run while the window's own first reading of a long transcript is all that holds, review F34) instead of typing; Resume checks for open work again. A background shell is a
 `Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
 while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
 one the user sent there with Ctrl+B (a long build or test run most often gets there the first

@@ -35,7 +35,7 @@
   attachments whose line is too long, or whose attached path cannot be passed, says so; a handover
   left in the message box after a stopped `/clear` and sent later keeps an original that was worked
   on meanwhile instead of deleting it; a sleeping tab on a 200K model no longer repeats the
-  rollover's small-window notice at every wake.
+  rollover's small-window notice at every wake; a goal set late in a long session is no longer paused while Switch is still reading the transcript.
 
 - **Paste into Chat's message box keeps ordinary text.** Rich-text paste no longer doubles backslashes
   or escapes `_`, `$` and `&`, no longer makes Google Docs text bold or a single spreadsheet cell a
