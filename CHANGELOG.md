@@ -8,6 +8,10 @@
 - **A goal no longer spends a reminder** when a slash command (`/model`, `/effort`) was typed
   while the reminder's turn ran, or when two deliveries came before Switch read its status.
 
+- **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
+  terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
+  A shell keeps its own size (Shift+wheel scrolls it sideways), and anything Claude Code asks, Stop
+  and Press Enter bring Claude's terminal back, without passing it the keys meant for the shell.
 - **A see-through terminal no longer shows boxes.** Dim grey text that Claude Code draws on its own background ("Shell cwd was reset...", the submitted prompt) kept its background nearly opaque and showed as a block; the toolkit now keeps one even backdrop and lifts the text's lightness instead (toolkit pin 4969c96). Not seen on a real screen yet.
 - **Less CPU while idle and while Claude works.** Chat's checks run when something happens (input,
   output, a timer) instead of on every frame, and a frame no longer asks for the next one; settings

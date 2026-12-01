@@ -94,7 +94,12 @@ impl AppState {
         };
         let split = tab.shows_panes();
         let focused = tab.focused_pane();
-        let rects = if split { tab.panes.rects.clone() } else { vec![(crate::panes::MAIN, area)] };
+        // Chat's drawer shows one pane: a shell there sits at its own size behind the drawer's
+        // window (`term_area` is its whole grid), clipped to what the drawer shows.
+        let drawer_shell = tab.drawer_shell();
+        let window = drawer_shell.map(|_| super::inner(area));
+        let rects =
+            if split { tab.panes.rects.clone() } else { vec![(drawer_shell.unwrap_or(crate::panes::MAIN), area)] };
         let prefs = &self.config.appearance;
         let mut cursor = Some(cursor);
         for (id, r) in rects {
@@ -110,7 +115,7 @@ impl AppState {
                 None => true,
             };
             let view = view.cursor_shown(show_cursor);
-            let surface = Surface { area: r, inner, metrics, scheme, pal };
+            let surface = Surface { area: r, inner, metrics, scheme, pal, window };
             surface.draw(p, &mut self.cell_font, t, view, prefs.terminal_opacity);
         }
         self.hits.push((area, Target::Terminal));
@@ -135,15 +140,23 @@ impl AppState {
 
 struct Surface {
     area: Rect,
+    /// Where the grid is drawn: the area inside the padding, or a shell's whole grid in Chat's
+    /// drawer, which may reach past `area`.
     inner: Rect,
     metrics: Metrics,
     scheme: Scheme,
     pal: Palette,
+    /// The part of a larger grid that shows (Chat's drawer on a shell): drawing is clipped to it
+    /// and the padding at its right and bottom, and a bar under it says where it is when the
+    /// grid is wider.
+    window: Option<Rect>,
 }
 
 impl Surface {
     fn draw(&self, p: &mut Painter, font: &mut CellFont, t: &Term, view: View, percent: u8) {
-        let Self { area, inner, metrics, scheme, pal } = *self;
+        let Self { area, inner: at, metrics, scheme, pal, window } = *self;
+        // What shows; where the grid is drawn (`at`) differs only in the drawer's window.
+        let inner = window.unwrap_or(at);
         let sel = t.selection.as_ref().filter(|s| !s.is_empty());
         let translucent = percent < 100 && p.frost_key().is_some();
         // termview can raise individual cells to opaque. Its premultiplied blitter
@@ -155,10 +168,12 @@ impl Surface {
             *OPAQUE_AA.get_or_init(mdshared_ui::platform::subpixel_order)
         });
         let opacity = BackgroundOpacity::new(f32::from(percent) / 100.0).with_padding(true);
-        let mut grid = inner;
+        let mut grid = at;
+        if translucent || window.is_some() {
+            grid.w = (area.right() - at.x).max(0.0);
+            grid.h = (area.bottom() - at.y).max(0.0);
+        }
         if translucent {
-            grid.w = (area.right() - inner.x).max(0.0);
-            grid.h = (area.bottom() - inner.y).max(0.0);
             // Right/bottom slack belongs to the real grid; draw the fixed top/left
             // margins as blank terminal background, using the same contrast floor.
             let blank = Screen::new(1, 1, 0);
@@ -181,9 +196,10 @@ impl Surface {
         } else {
             p.fill(area, scheme.background);
         }
+        let clip = window.map(|w| p.clip(Rect::new(w.x, w.y, area.right() - w.x, area.bottom() - w.y)));
         termview::draw_screen_with_background(p, font, &scheme, &metrics, grid, &t.screen, sel, view, opacity);
         if let Some(find) = &t.find {
-            crate::termfind::draw_marks(p, &pal, find, &t.screen, view, &metrics, inner);
+            crate::termfind::draw_marks(p, &pal, find, &t.screen, view, &metrics, at);
         }
         // Selection, explicit backgrounds and cursor ink are already backed by termview.
         // The ended message is ordinary grid text, so repaint its bands as opaque.
@@ -194,13 +210,28 @@ impl Surface {
                 font,
                 &scheme,
                 &metrics,
-                inner,
+                at,
                 &t.screen,
                 sel,
                 view,
                 &[notice],
                 BackgroundOpacity::new(1.0),
             );
+        }
+        if let Some(clip) = clip {
+            p.restore(clip);
+        }
+        // A shell wider than the drawer: where the drawer's window is along its lines.
+        let wide = t.screen.cols() as f32 * metrics.cell_w();
+        if window.is_some() && wide > inner.w + 0.5 && inner.w > 0.0 {
+            let track = Rect::new(inner.x, area.bottom() - 7.0, inner.w, 5.0);
+            let w = (inner.w * inner.w / wide).clamp(16.0_f32.min(inner.w), inner.w);
+            let left = ((inner.x - at.x) / wide * inner.w).clamp(0.0, inner.w - w);
+            if translucent {
+                p.fill(track, scheme.background);
+            }
+            // As the toolkit's resting scrollbar, lying down (it draws only upright ones).
+            p.rbox_a(Rect::new(inner.x + left, track.bottom() - 4.0, w, 3.0), 1.5, pal.thumb, 0.55);
         }
         let back = view.scroll_in(&t.screen);
         if back > 0 && inner.h > 0.0 {
@@ -231,6 +262,7 @@ mod tests {
             metrics: Metrics::fixed(13.0, 1.0, 8.0, 16.0),
             scheme: Scheme::from_palette(&DARK),
             pal: DARK,
+            window: None,
         }
     }
 

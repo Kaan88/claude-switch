@@ -601,21 +601,16 @@ as the second account, Windows Terminal, the desktop hand-over.
   to close the tab (2026-11-28). No keys to split or move between panes: the owner wants no new
   shortcuts (2026-11-28); the tab's menu and the palette (Split right/down, Close pane, Next pane)
   stay the way.
-- **Split panes in Chat's layout** (designed 2026-11-28, not built). Today Chat's drawer shows only
-  the Claude pane and the shells wait, unchanged, for the terminal layout. Design: a small switcher in
-  the drawer's header, "Claude · Shell 1 · Shell 2" (shell labels from their folder), shown only
-  when the tab is split; the drawer shows one pane at a time, `Chat::drawer_pane` (default pane 0).
-  Keys in the drawer, paste, the mouse and find go to the pane it shows (`Tab::focused_pane` returns
-  it in Chat instead of always 0); only pane 0's input counts for Chat (already so). Any reason
-  that opens the drawer for Claude (a question, a permission, the shell manager, Press Enter, Stop)
-  switches it back to pane 0 first, and Chat's screen readers keep reading `Tab::term` whatever the
-  drawer shows. The shown shell takes the drawer's size only while shown. Not built because
-  (1) `Screen::resize` cuts lines and never brings them back ("For the toolkit", item 23), so
-  moving a shell between its pane size and the drawer's would lose its output each switch; it
-  needs reflow, or a drawer-sized view that scrolls sideways instead of resizing the shell;
-  (2) the drawer's focus (`drawer_focus`) and auto-open reasons assume the drawer is Claude's, and
-  changing that touches the send gate's safety logic, which wants tests against recorded screens
-  first.
+- **Split panes in Chat's layout** (designed 2026-11-28; built 2026-12-01 on `feature/chat-panes`,
+  DESIGN.md "Panes in Chat"). The drawer of a split tab has a switcher, "Claude · tiles · server",
+  and shows one pane at a time; keys, paste, the mouse and find go to it; Claude Code's questions,
+  permissions, menus, Stop and Press Enter bring Claude's terminal back and let go of the keyboard.
+  The two blockers: (1) no reflow at pin 4969c96, so a shell is never resized to the drawer, which
+  is a window on it that follows the cursor and scrolls sideways (Shift+wheel); (2) tests against
+  the recorded screens (`drawer_panes/tests.rs`) came first, and the send gate's own tests are
+  unchanged. Not checked: a real shell and Claude Code on a screen (only tests and the screenshot
+  states `panes`, `panes-shell`, `panes-asking`); a sideways drag-select past the drawer's edge does
+  not scroll the view.
 - Verify actual Claude Code image attachment via Alt+V and pasted paths in a real CLI session.
 
 ## For the toolkit (what the app's authors had to work around)
@@ -657,8 +652,8 @@ as the second account, Windows Terminal, the desktop hand-over.
     own rows, as the Sessions list does.
 23. `mdshared_term::Screen::resize` does not reflow: a line longer than the new width is cut, and
     the cells stay gone when the screen widens again. A new split pane therefore starts near the
-    size it will get, and showing split shells in Chat's drawer waits for reflow (Next, "Split
-    panes in Chat's layout").
+    size it will get, and Chat's drawer shows a split shell at its own size, as a window that
+    scrolls sideways, rather than resizing it ("Panes in Chat" in DESIGN.md).
 
 ### Done in the toolkit
 

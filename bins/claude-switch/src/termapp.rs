@@ -373,7 +373,7 @@ impl AppState {
                 }
                 panes_output |= r.output;
             }
-            if shown == Some(tab.id) && panes_output && tab.shows_panes() {
+            if shown == Some(tab.id) && panes_output && (tab.shows_panes() || tab.drawer_shell().is_some()) {
                 w.output = true;
                 w.all = true;
             }
@@ -388,7 +388,7 @@ impl AppState {
             tab.term.refresh_find();
             w.output = true;
             w.cursor |= r.cursor_moved;
-            if tab.term.scroll > 0 || tab.term.find.is_some() || tab.shows_panes() {
+            if tab.term.scroll > 0 || tab.term.find.is_some() || tab.shows_panes() || tab.drawer_shell().is_some() {
                 // Find marks move with the text, wherever it changed.
                 // Scrollback growth can move the overlaid thumb outside the dirty grid rows.
                 w.all = true;
@@ -753,6 +753,14 @@ impl AppState {
             } else {
                 let (cols, rows) = grid(area);
                 tab.term.resize(cols, rows);
+                // A shell in Chat's drawer keeps its own size: the drawer is a window on it.
+                if active
+                    && let Some(id) = tab.drawer_shell()
+                    && let Some(t) = tab.panes.get(id)
+                {
+                    let scroll_x = tab.pane.as_ref().and_then(|p| p.chat.drawer_scroll_x());
+                    focused_area = Some(crate::view::chat::shell_grid(&metrics, inner(area), &t.screen, scroll_x));
+                }
             }
         }
         self.grid = (full_grid.0 as u16, full_grid.1 as u16);

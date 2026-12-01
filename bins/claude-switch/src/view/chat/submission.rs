@@ -822,6 +822,8 @@ impl AppState {
     }
 
     pub(super) fn chat_stop(tab: &mut Tab, now: Instant) {
+        // Stop is about Claude Code: a drawer showing a shell shows Claude's terminal again.
+        tab.pane.as_mut().unwrap().chat.drawer_back_to_claude();
         let stamp = Stamp::at(tab);
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
@@ -1425,6 +1427,8 @@ impl AppState {
     }
 
     pub(super) fn retry_enter(tab: &mut Tab, now: Instant) {
+        // As Stop: the drawer shows Claude's terminal, where the Enter goes.
+        tab.pane.as_mut().unwrap().chat.drawer_back_to_claude();
         if super::in_place::own_first_message(tab) && super::in_place::first_target_changed(tab) {
             tab.pane.as_mut().unwrap().chat.interrupt_submission();
             return;

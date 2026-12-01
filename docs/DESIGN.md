@@ -596,15 +596,15 @@ is dragged with a resize cursor and keeps 60 px for either side. An ended pane s
 and closes on Enter; Enter on the ended tab's own pane is "Close" of the tab, which asks while
 another pane's program runs. Only keys for pane 0 count as input to Claude's terminal for Chat (its
 send gate and card keys); a shell pane's do not. Switching to Chat's layout while a shell pane has
-the keyboard moves it to pane 0, and back again, telling the programs that asked. "Close pane" asks first while the pane's program runs. The tab's own pane
+the keyboard moves it to pane 0 (the drawer opens on Claude's terminal), and back again, telling
+the programs that asked. "Close pane" asks first while the pane's program runs. The tab's own pane
 never closes alone, since Chat would be left without its terminal: with other panes open, "Close
 pane" on it always asks "Close the whole tab?" (naming how many other panes go with it, running
 or not), and OK closes the tab as Close does; with no other pane it is "Close" of the tab, asking
 as before. Promoting a shell to be the tab's pane was not done: the tab's label, session, account,
 Chat and the safeguard all describe the program it was opened for. Closing the tab or the window counts the
-panes' programs as running. In Chat's layout only pane 0 is shown (in the drawer) and has the
-keyboard; the other panes keep running, their size unchanged, and splitting waits for the
-terminal layout. A split tab's row in `terminal-tabs.json` (Claude and OpenCode tabs; plain shell
+panes' programs as running. Splitting waits for the terminal layout; Chat's layout shows the
+panes one at a time in its drawer (below). A split tab's row in `terminal-tabs.json` (Claude and OpenCode tabs; plain shell
 tabs are not saved) carries `panes` (`panes/saved.rs`): the tree with its ratios, numbered leaves
 (0 the tab's own pane, `k` the shell started in `folders[k - 1]`) and the focused leaf; no commands,
 names or screen contents. Reopening the tab puts the layout back and starts each shell again in its
@@ -616,6 +616,34 @@ that one. Either case is said in one notice per tab, naming the pane's folder an
 is where the shell was started; a later `cd` inside it is not known to the app. A row it cannot read
 as a layout (shape, leaf numbers, ratios outside 0.02–0.98, relative folders) reopens the tab
 unsplit; older builds ignore the field.
+
+**Panes in Chat** (`view/chat/drawer_panes.rs`, designed 2026-11-28). The drawer of a split tab
+has a switcher at the right of its header, "Claude · tiles · server": the tab's own pane first,
+then the shells in reading order, each named after the folder it was started in, or "Shell n" where
+two share a name (cut at 18 characters; numbered only, "1", "2", in a window too narrow for the
+names; left out where even that does not fit). The shown one is in a filled pill. The drawer shows
+one pane at a time (`Chat::drawer_pick`, read through `Chat::drawer_pane`), and keys, paste,
+the mouse, the wheel and find in the drawer go to the pane it shows (`Tab::focused_pane` returns
+it in Chat; a dropped file still goes to the message box). Only pane 0's input counts for Chat; its send gate, cards,
+working line and screen readers read `Tab::term` whatever the drawer shows, and every write of
+Chat's goes there. A shell is shown only while the drawer is open by the user's hand
+(`Drawer::Manual`) and Claude Code asks for nothing (any reason but an ended program): whatever is
+about Claude Code shows Claude's terminal first, a question, a permission, a menu, a failed card,
+the shell manager, "Open terminal" or "Focus terminal", Press Enter and Stop, and the switcher's
+shells are greyed and take no click while it asks. The drawer always opens on Claude's terminal,
+and Chat's layout starts on it each time; a closed shell takes the drawer back to it. Going back
+from a shell lets go of the keyboard (it goes to the message box): the next key was meant for the
+shell, and on Claude Code's prompt a digit or Enter answers. A key to a shell in the drawer also
+counts as typing for a second (`keeps_keyboard`), so a drawer that opens for a permission does not
+take the keyboard then. While the drawer has the keyboard the gate writes nothing, whichever pane
+it shows, as before. A shell is never resized to the drawer: `Screen::resize` cuts lines and never
+brings them back (toolkit item 23; no reflow at pin 4969c96), so the shell keeps its pane's size and
+the drawer is a window on its grid (`shell_grid`; `term_area` is the whole grid behind it, so the
+mouse and selection map as usual), clipped to the drawer. The window follows the cursor down and
+across; Shift+wheel (or a sideways wheel) over it moves it sideways, up to the last column, and a key
+to the shell follows the cursor again. A thin bar under it says where it is when the shell is wider.
+Picking a pane tells the programs that asked of the focus change; going back for Claude Code does
+not.
 
 ### Idle tabs and memory
 

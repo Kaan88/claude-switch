@@ -371,6 +371,7 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     if (rewind.failed() || rewind.stage == Stage::Leaving) && chat.drawer == Drawer::Closed {
         chat.drawer = Drawer::Manual;
+        chat.drawer_back_to_claude();
     }
     chat.question.rewind = Some(rewind);
     true
@@ -452,6 +453,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     if (rewind.failed() || rewind.stage == Stage::Leaving) && chat.drawer == Drawer::Closed {
         chat.drawer = Drawer::Manual;
+        chat.drawer_back_to_claude();
     }
     chat.question.rewind = Some(rewind);
     true
