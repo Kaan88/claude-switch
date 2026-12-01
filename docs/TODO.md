@@ -481,6 +481,24 @@ as the second account, Windows Terminal, the desktop hand-over.
   The summary is cheap either way (a few cents on DeepSeek; the current summarizer is
   `openai/gpt-5.6-luna`, DeepSeek also has consent), so the cost to avoid is lost detail and the
   interruption, not money. Keep the rule that it never asks over a conversation being typed in.
+  **Agreed direction (owner, 2026-12-01: "make it simple").** The percentage means a percentage of
+  the model's real context window (1M for Opus 5.5, 200K for older models), not of Claude Code's
+  `autoCompactWindow`. Today Switch multiplies the owner's 40 % by the account's
+  `settings.json` `modelSettings."claude-opus-5-5".autoCompactWindow` (400000), which is where the
+  160K came from, and nothing on screen says so. Instead:
+  - Settings › Handovers: "Roll over at [N] % of the model's context", with the resulting tokens
+    shown for the models in use (for example "Opus 5.5 (1M): at 400K, Sonnet 4.x (200K): at
+    80K"). The soft and hard points and the quiet spell use the same scale.
+  - The handover log and notices name it the same way ("40 % of Opus 5.5's 1M = 400K").
+  - **Expose Claude Code's own compaction point** on the same page, read from each account's
+    `settings.json` (`autoCompactWindow`, per model and top level, and the env overrides
+    `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`), so the owner sees
+    where Claude Code would compact.
+  - **If it would interfere** (Claude Code would compact before Switch's roll-over point, in a
+    tab where its compaction is on), set that account's `autoCompactWindow` for the model to 1M
+    so it cannot fire first. Through the settings-sync lock with a backup, only the keys it owns,
+    and say so on the page.
+  - Switch no longer derives its own point from `autoCompactWindow`.
 
 - **A new session's tab lost its terminal and never recovered; Chat shows it empty.** Session
   "Turkish subtitle translation Nine to Six Episode 10", started fresh in `Documents\Sfera` as
