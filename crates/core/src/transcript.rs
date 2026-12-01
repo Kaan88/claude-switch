@@ -490,14 +490,21 @@ impl Reader {
             if agent.tail.replaced()? {
                 *agent = AgentFollow::new(Tail::open(&path, 0)?, id);
             }
-            let meta = read_sidecar(&path.with_extension("meta.json"))?;
-            agent.info.agent_type = string(&meta["agentType"]);
-            agent.info.description = string(&meta["description"]);
-            agent.info.model = string(&meta["model"]);
-            agent.info.color = string(&meta["color"]);
-            agent.sidecar_end = sidecar_end(&meta);
-            agent.info.spawn_depth = meta["spawnDepth"].as_u64();
-            agent.info.tool_use_id = string(&meta["toolUseId"]);
+            // The sidecar is read again only when it changed (this runs on every poll of the shown
+            // tab, for every agent the session ever had).
+            let sidecar = path.with_extension("meta.json");
+            let stamp = sidecar_stamp(&sidecar, now);
+            if stamp.is_none() || stamp != agent.sidecar_stamp {
+                let meta = read_sidecar(&sidecar)?;
+                agent.info.agent_type = string(&meta["agentType"]);
+                agent.info.description = string(&meta["description"]);
+                agent.info.model = string(&meta["model"]);
+                agent.info.color = string(&meta["color"]);
+                agent.sidecar_end = sidecar_end(&meta);
+                agent.info.spawn_depth = meta["spawnDepth"].as_u64();
+                agent.info.tool_use_id = string(&meta["toolUseId"]);
+                agent.sidecar_stamp = stamp;
+            }
             let (info, end) = (&mut agent.info, &mut agent.transcript_end);
             let floor_ms = agent.read_floor_ms;
             let mut appended = false;
@@ -559,6 +566,8 @@ struct AgentFollow {
     tail: Tail,
     info: Subagent,
     sidecar_end: Option<AgentEnd>,
+    /// The sidecar's length and write time when it was last read.
+    sidecar_stamp: Option<(u64, SystemTime)>,
     /// What the newest record of the agent's own transcript says: its final answer, an Esc, or
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
@@ -580,6 +589,7 @@ impl AgentFollow {
             info,
             read_floor_ms,
             sidecar_end: None,
+            sidecar_stamp: None,
             transcript_end: None,
             calls: decode::AgentCalls::default(),
         }
@@ -606,6 +616,18 @@ fn sidecar_end(meta: &Value) -> Option<AgentEnd> {
         (meta["finished"] == true).then_some(AgentEnd::Finished)
     }
 }
+
+/// A sidecar's length and write time, or `None` (read it again) when it has none or was written
+/// so recently that a second write of the same length could still share its time.
+fn sidecar_stamp(path: &Path, now: SystemTime) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let settled = now.duration_since(modified).is_ok_and(|age| age >= SIDECAR_SETTLED);
+    settled.then_some((meta.len(), modified))
+}
+
+/// How old a sidecar's write time must be before an unchanged stamp means an unchanged file.
+const SIDECAR_SETTLED: Duration = Duration::from_secs(2);
 
 fn read_sidecar(path: &Path) -> io::Result<Value> {
     let file = match File::open(path) {

@@ -1423,3 +1423,39 @@ fn the_notice_switch_put_before_a_message_is_not_part_of_the_prompt() {
     // The history list, search and handovers read the same text.
     assert_eq!(crate::prompt_clean::prompt_blocks([sent.as_str()]).collect::<Vec<_>>(), ["Thanks, what changed?"]);
 }
+
+#[test]
+fn a_subagents_sidecar_is_read_again_only_when_its_stamp_changed() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let dir = path.with_extension("").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&path, "").unwrap();
+    fs::write(dir.join("agent-abc.jsonl"), "").unwrap();
+    let meta = dir.join("agent-abc.meta.json");
+    let written = SystemTime::now() - Duration::from_secs(60);
+    let put = |description: &str, at: SystemTime| {
+        fs::write(&meta, json!({"description": description}).to_string()).unwrap();
+        fs::File::options().write(true).open(&meta).unwrap().set_modified(at).unwrap();
+    };
+    put("first", written);
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    let description = |r: &Reader| r.subagents().next().unwrap().description.clone();
+    let now = SystemTime::now();
+    reader.refresh_agents(&mut Changes::default(), now).unwrap();
+    assert_eq!(description(&reader).as_deref(), Some("first"));
+    // The same length and write time: taken as unchanged, not read.
+    put("other", written);
+    reader.refresh_agents(&mut Changes::default(), now).unwrap();
+    assert_eq!(description(&reader).as_deref(), Some("first"));
+    // A new write time (or length) is read.
+    put("other", written + Duration::from_secs(1));
+    reader.refresh_agents(&mut Changes::default(), now).unwrap();
+    assert_eq!(description(&reader).as_deref(), Some("other"));
+    // One written in the last two seconds is read every time.
+    put("fresh", now);
+    reader.refresh_agents(&mut Changes::default(), now).unwrap();
+    put("fres2", now);
+    reader.refresh_agents(&mut Changes::default(), now).unwrap();
+    assert_eq!(description(&reader).as_deref(), Some("fres2"));
+}
