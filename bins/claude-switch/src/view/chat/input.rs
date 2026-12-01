@@ -122,6 +122,8 @@ impl AppState {
         }
         if pane.chat.enabled {
             pane.chat.side = Side::Shells;
+            pane.chat.side_picked = true;
+            pane.chat.side_reveal = true;
             pane.chat.side_choice = Some(true);
             pane.chat.side_hidden = false;
         } else {
@@ -153,7 +155,7 @@ impl AppState {
             super::side::Activated::Focus => self.session_view.text_focus = true,
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
             super::side::Activated::Workers(job) => {
-                self.workers.select(&job);
+                self.workers.select_asked(&job);
                 if !self.tabs.activate(crate::tabs::WORKERS) {
                     let off = "The Workers tab is off: turn it on in Settings to see the job's output.";
                     self.toast(off.into(), std::time::Instant::now());
@@ -786,6 +788,7 @@ impl AppState {
             Control::SideTab(side) => {
                 if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
                     pane.chat.side = side;
+                    pane.chat.side_picked = true;
                     pane.chat.details.reset_scroll();
                 }
                 return;
@@ -913,6 +916,9 @@ impl AppState {
                 // The user's own choice: it holds whatever the panel has to show.
                 chat.side_choice = Some(chat.side_hidden);
                 chat.side_hidden = !chat.side_hidden;
+                if chat.side_hidden {
+                    chat.side_reveal = false;
+                }
             }
             Control::Remove(i) if i < chat.chips.len() && !chat.locked() => {
                 chat.remove_chip(i);
@@ -1103,10 +1109,30 @@ impl Chat {
     }
 
     pub(super) fn paste_clipboard(&mut self, picture_only: bool) {
+        let plain = self.takes_plain_paste();
+        self.paste_clipboard_as(picture_only, plain);
+    }
+
+    /// The context menu's "Paste as plain text": the clipboard's text as copied, whatever its HTML
+    /// holds (review of 2026-12-01, F12).
+    pub(super) fn paste_plain(&mut self) {
+        self.paste_clipboard_as(false, true);
+    }
+
+    fn paste_clipboard_as(&mut self, picture_only: bool, plain: bool) {
         let wake = self.clipboard_wake.clone();
-        self.paste_from(picture_only, pasted_text, |room| {
-            clipboard::picture(room, wake).map(|picture| picture.map(Chip::Loading))
-        });
+        self.paste_from(
+            picture_only,
+            move || pasted_text(plain),
+            |room| clipboard::picture(room, wake).map(|picture| picture.map(Chip::Loading)),
+        );
+    }
+
+    /// A shell line or a command (`/model`, `!`) is pasted as copied: Markdown around it would
+    /// run as command substitution or hide the slash (review of 2026-12-01, F13).
+    pub(super) fn takes_plain_paste(&self) -> bool {
+        let draft = self.editor.text.trim_start();
+        self.shell_mode || draft.starts_with('/') || draft.starts_with('!')
     }
 
     pub(super) fn paste_from(
@@ -1214,7 +1240,10 @@ impl Chat {
 /// The clipboard's text for the message box: Markdown made from its HTML when it has structure
 /// (a heading, list, link, code, table, bold), else the plain text. The HTML is read only when
 /// there is text too, so a copied picture still pastes as a picture.
-fn pasted_text() -> Option<String> {
+fn pasted_text(plain: bool) -> Option<String> {
     let text = platform::clipboard_text().filter(|s| !s.is_empty())?;
+    if plain {
+        return Some(text);
+    }
     Some(platform::clipboard_html().and_then(|html| super::rich_paste::markdown_of(&html)).unwrap_or(text))
 }

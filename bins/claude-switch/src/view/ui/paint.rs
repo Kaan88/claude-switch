@@ -169,21 +169,15 @@ impl Ui {
                     continue;
                 }
                 Style::Card => {
-                    if let (Id::Agent(id), Some(card)) = (&row.id, &row.agent_card) {
-                        let hot = frame_hit(frame, Action::Agent(id.clone()));
-                        card.paint_heading(p, pal, frame, hot, true);
-                        self.busy_visible |= card.has_timer() && y + HEAD > body.y;
+                    p.rbox(frame, 7.0, pal.pane);
+                    let status = &row.stamp;
+                    let sw = if status.is_empty() {
+                        0.0
                     } else {
-                        p.rbox(frame, 7.0, pal.pane);
-                        let status = &row.stamp;
-                        let sw = if status.is_empty() {
-                            0.0
-                        } else {
-                            (p.measure(Face::Ui, 11.5, status) + 10.0).min(geo.tw * 0.44)
-                        };
-                        p.text(Face::Semibold, 13.0, tx, y + HEAD / 2.0, &row.title, tone, geo.tw - sw);
-                        p.text(Face::Ui, 11.5, tx + geo.tw - sw, y + HEAD / 2.0, status, pal.muted, sw);
-                    }
+                        (p.measure(Face::Ui, 11.5, status) + 10.0).min(geo.tw * 0.44)
+                    };
+                    p.text(Face::Semibold, 13.0, tx, y + HEAD / 2.0, &row.title, tone, geo.tw - sw);
+                    p.text(Face::Ui, 11.5, tx + geo.tw - sw, y + HEAD / 2.0, status, pal.muted, sw);
                 }
             }
             if let Some(text) = &row.body {

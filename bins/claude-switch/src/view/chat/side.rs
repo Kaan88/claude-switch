@@ -42,7 +42,10 @@ enum Part {
 
 impl Hit {
     fn new(model: &Model, tab: u64, side: Side, index: usize, part: Part) -> Self {
-        let revision = if side == Side::Agents && part == Part::Open { model.agent_roster } else { model.revision };
+        // An agent's row is stable while the roster is; an MCP task's (past the agents) moves with
+        // every new order of the tasks, which `revision` follows (review of 2026-12-01, F51).
+        let agent_row = side == Side::Agents && part == Part::Open && index < model.agents.len();
+        let revision = if agent_row { model.agent_roster } else { model.revision };
         Self { tab, generation: model.generation, revision, side, index, part }
     }
 
@@ -181,6 +184,19 @@ impl Details {
         }
         self.refresh_all(model, cwd);
         !self.files.is_empty()
+    }
+
+    /// The first tab that has something to list, for a panel the user has not chosen a tab in.
+    pub(in crate::view) fn first_side(&self, model: &Model) -> Option<Side> {
+        [
+            (Side::Tasks, model.tasks.len()),
+            (Side::Agents, model.agents.len() + model.mcp_tasks.len()),
+            (Side::Shells, model.shells.len()),
+            (Side::Files, self.files.len()),
+            (Side::Outputs, model.output_list.len()),
+        ]
+        .into_iter()
+        .find_map(|(side, count)| (count > 0).then_some(side))
     }
 
     /// Chat's panel has a section to show: tasks, something in the background, a changed file

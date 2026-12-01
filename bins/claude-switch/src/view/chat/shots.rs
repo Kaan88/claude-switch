@@ -976,6 +976,17 @@ fn agent_state_shots() {
         let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
         ui.draw(&mut p, &pal, Rect::new(0.0, 0.0, w, h), &mut model, (-1.0, -1.0), Instant::now(), false);
+        // The page itself is Details' (as in Chat's panel): the cards, then the MCP tasks.
+        let mut details = super::side::Details::default();
+        let frame = super::side::Frame::page(
+            0,
+            Rect::new(0.0, 31.0, w, h - 31.0),
+            super::Side::Agents,
+            &model,
+            demo.cwd(),
+            None,
+        );
+        details.draw(&mut p, &pal, frame);
         bmp.write_png(&dir.join(format!("10-agents-page-{theme}.png"))).unwrap();
     }
 }

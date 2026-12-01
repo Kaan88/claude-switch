@@ -184,3 +184,22 @@ fn workers_tab_shots() {
         assert!(st.hits.iter().any(|(_, t)| matches!(t, Target::Worker(_))));
     }
 }
+
+#[test]
+fn an_output_asked_for_that_the_scan_does_not_list_is_not_replaced_by_another_job() {
+    // Review of 2026-12-01, F49: the panel's Output button named a job from last week; the tab
+    // fell back to the newest job, whose Cancel then acted on the wrong one.
+    let scratch = crate::testing::Scratch::created("cs-workers-asked");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.select_asked("job_gone_0-old");
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.selected_job().is_none() && w.asked_is_gone() && w.output.is_none());
+    // A job that is listed is selected as asked; picking another by hand clears the ask.
+    w.select_asked("job_k3x_2-search-fuzz");
+    assert_eq!(w.selected_job().map(|j| j.id.as_str()), Some("job_k3x_2-search-fuzz"));
+    w.select("job_k3x_1-crlf");
+    assert!(!w.asked_is_gone() && w.asked.is_none());
+}

@@ -295,3 +295,17 @@ fn a_message_that_could_answer_a_prompt_waits_while_a_call_is_pending() {
     f.send("yes, and also the docs");
     assert_eq!(f.writes().len(), 1);
 }
+
+#[test]
+fn a_message_sent_with_ultracode_matches_its_prompt_with_the_keyword() {
+    // Review of 2026-12-01, F15: the prompt is the text plus a line "ultracode"; the bubble has
+    // the text alone and must go when the transcript has the prompt.
+    let queued = Queued::new("also fix the tests".into(), false, 0, 0);
+    assert!(same("also fix the tests\n\nultracode", 0, &queued));
+    assert!(same("also fix the tests\n\nUltraCode", 0, &queued));
+    assert!(same("D:/a.txt also fix the tests\n\nultracode", 0, &queued));
+    assert!(!same("fix the tests\n\nultracode", 0, &queued));
+    // A message that itself ends with the keyword still matches as it is.
+    let own = Queued::new("run it ultracode".into(), false, 0, 0);
+    assert!(same("run it ultracode", 0, &own));
+}

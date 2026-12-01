@@ -163,7 +163,7 @@ impl AppState {
                 },
             );
             let text = format!("{}: {threshold}% of {window} used, {reset}", self.account_name(&slug));
-            let native = self.notifications.tray.notice("Claude Switch usage", &text, None);
+            let native = self.notifications.tray.notice("Usage", &text, None);
             if self.window_focused || self.notifications.demo {
                 self.toast(text, now);
             } else if !native {

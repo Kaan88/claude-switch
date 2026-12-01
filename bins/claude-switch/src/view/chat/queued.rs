@@ -70,6 +70,20 @@ fn same(prompt: &str, pictures: usize, queued: &Queued) -> bool {
     if text.is_empty() {
         return queued.picture && pictures > 0;
     }
+    // With Ultracode on the message went with its keyword on a line after the text (submission's
+    // `message_bytes`), which the bubble's text does not have (review of 2026-12-01, F15).
+    let keyword = format!(" {}", super::submission::ULTRACODE);
+    let lower = prompt.to_ascii_lowercase();
+    if lower.ends_with(&keyword) && !text.to_ascii_lowercase().ends_with(&keyword) {
+        let cut = prompt[..prompt.len() - keyword.len()].to_owned();
+        if same_text(&cut, &text) {
+            return true;
+        }
+    }
+    same_text(&prompt, &text)
+}
+
+fn same_text(prompt: &str, text: &str) -> bool {
     if prompt == text {
         return true;
     }

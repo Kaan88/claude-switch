@@ -30,7 +30,6 @@ use viewer::Overlay;
 enum Page {
     #[default]
     Conversation,
-    Agents,
     Tasks,
     Details(super::chat::Side),
 }
@@ -438,7 +437,7 @@ impl Ui {
             let tabs = [
                 (Page::Conversation, "Conversation", None),
                 (Page::Tasks, "Tasks", (width >= 365.0).then_some(m.tasks.len())),
-                (Page::Agents, "Agents", (width >= 365.0).then_some(m.agents.len() + m.mcp_tasks.len())),
+                (Page::Details(Side::Agents), "Agents", (width >= 365.0).then_some(m.agents.len() + m.mcp_tasks.len())),
                 (Page::Details(Side::Shells), "Shells", Some(m.shells.len())),
                 (Page::Details(Side::Files), "Files", self.file_count.filter(|_| width >= 365.0)),
                 (Page::Details(Side::Outputs), "Outputs", (width >= 365.0).then_some(m.output_list.len())),
@@ -595,13 +594,17 @@ impl Ui {
                 );
             }
         } else {
-            let count = if self.page == Page::Agents { m.agents.len() } else { m.tasks.len() };
+            let count =
+                if self.page == Page::Details(super::chat::Side::Agents) { m.agents.len() } else { m.tasks.len() };
             p.text(
                 Face::Ui,
                 12.0,
                 x,
                 footer + 20.0,
-                &format!("{count} {}", if self.page == Page::Agents { "agents" } else { "tasks" }),
+                &format!(
+                    "{count} {}",
+                    if self.page == Page::Details(super::chat::Side::Agents) { "agents" } else { "tasks" }
+                ),
                 pal.muted,
                 width,
             );
@@ -647,7 +650,6 @@ impl Ui {
                         );
                     }
                 }
-                Page::Agents => r.agents(m),
                 Page::Tasks => r.tasks(&m.tasks),
                 Page::Details(_) => unreachable!("shared Details draws outside transcript rows"),
             }

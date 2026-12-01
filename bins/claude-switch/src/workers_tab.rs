@@ -58,6 +58,10 @@ pub struct WorkersTab {
     cancel: Option<(String, Job<Result<Ended, Refused>>)>,
     /// What the last cancel did, for the job it was for.
     notice: Option<(String, Severity, &'static str, String)>,
+    /// A job the panel's "Output" asked for by id: when the scan does not list it (old, removed or
+    /// from another bridge folder) the tab says so instead of showing the newest job (review of
+    /// 2026-12-01, F49).
+    asked: Option<String>,
 }
 
 /// The selected job's output: its event log's tail, read off the window's thread.
@@ -217,7 +221,8 @@ impl WorkersTab {
                 None => {}
             }
             self.scanned = true;
-            if self.selected_job().is_none() {
+            let asked_and_gone = self.asked.is_some() && self.asked == self.selected;
+            if self.selected_job().is_none() && !asked_and_gone {
                 self.selected = self.jobs.first().map(|j| j.id.clone());
             }
             self.follow_selection();
@@ -250,7 +255,21 @@ impl WorkersTab {
         }
     }
 
+    /// Selects the job a panel's "Output" button names; if it is not listed the tab says so.
+    pub fn select_asked(&mut self, id: &str) {
+        self.select(id);
+        self.asked = Some(id.to_owned());
+    }
+
+    /// Whether the job asked for is not among the jobs read (only once they were read).
+    fn asked_is_gone(&self) -> bool {
+        self.scanned && self.asked.is_some() && self.asked == self.selected && self.selected_job().is_none()
+    }
+
     pub fn select(&mut self, id: &str) {
+        if self.asked.as_deref() != Some(id) {
+            self.asked = None;
+        }
         if self.selected.as_deref() != Some(id) {
             self.selected = Some(id.to_owned());
             self.details_scroll = 0.0;
@@ -626,7 +645,13 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     p.fill(area, pal.page);
     st.workers.details_area = area;
     let Some(job) = st.workers.selected_job().cloned() else {
-        let text = if st.workers.scanned { "Select a job on the left." } else { "" };
+        let text = if st.workers.asked_is_gone() {
+            "This job’s output is no longer kept."
+        } else if st.workers.scanned {
+            "Select a job on the left."
+        } else {
+            ""
+        };
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
         if let Some(o) = &mut st.workers.output {
             o.area = Rect::default();

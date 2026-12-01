@@ -144,7 +144,7 @@ impl Tray {
     }
 
     pub fn discard_usage_notices(&mut self) {
-        self.queue.retain(|balloon| balloon.title != "Claude Switch usage");
+        self.queue.retain(|balloon| balloon.title != "Usage");
     }
 
     fn next_balloon(&mut self) {
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn dropping_queued_usage_preserves_waiting_tab_balloons() {
         let mut tray = Tray::default();
-        tray.queue.push_back(Balloon { title: "Claude Switch usage".into(), text: "usage".into(), tab: None });
+        tray.queue.push_back(Balloon { title: "Usage".into(), text: "usage".into(), tab: None });
         tray.queue.push_back(Balloon { title: "Session waiting".into(), text: "waiting".into(), tab: Some(9) });
         tray.discard_usage_notices();
         assert_eq!(tray.queue.iter().map(|balloon| balloon.tab).collect::<Vec<_>>(), [Some(9)]);

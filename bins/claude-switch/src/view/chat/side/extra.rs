@@ -124,12 +124,13 @@ impl Details {
             let index = f.model.agents.len() + i;
             let key = Key::Mcp(task.id.clone());
             let expanded = self.expanded.contains(&key);
-            let running = task.status == McpStatus::Running;
+            let running = f.model.mcp_running(task);
             out.push(
                 ROW,
                 Line::Header { label: task.name.clone(), index, expanded, active: running, split: true, opens: true },
             );
-            out.push(17.0, Line::ShellMeta(format!("{} · {}", task.id, mcp_status(task, now))));
+            let gone = task.status == McpStatus::Running && !running;
+            out.push(17.0, Line::ShellMeta(format!("{} · {}", task.id, mcp_status(task, now, gone))));
             if !expanded {
                 continue;
             }
@@ -187,7 +188,12 @@ pub(super) fn open_result(pane: &mut Pane, id: &str) -> bool {
     true
 }
 
-pub(super) fn mcp_status(task: &McpTask, now: Option<i64>) -> String {
+/// `gone`: no end was recorded and the Claude Code that started it is gone, so it reads "Not
+/// reported", without a growing time.
+pub(super) fn mcp_status(task: &McpTask, now: Option<i64>, gone: bool) -> String {
+    if gone {
+        return "Not reported".into();
+    }
     let status = match task.status {
         McpStatus::Running => "Running",
         McpStatus::Completed => "Completed",

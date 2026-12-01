@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Paste into Chat's message box keeps ordinary text.** Rich-text paste no longer doubles backslashes
+  or escapes `_`, `$` and `&`, no longer makes Google Docs text bold or a single spreadsheet cell a
+  table, and leaves shell lines, slash commands and a lone code span as copied. The right-click menu
+  has **Paste as plain text**.
+- **Session view lists MCP tasks again** (on its Agents page), the Ultracode "Queued" bubble goes when
+  its message is handed to the turn, Chat's panel opens on the first tab that has something, and a
+  tab click no longer closes the panel in a narrow window. Handover and usage notices name the
+  session (and open its tab) instead of repeating the app's name.
+
 - **Rollover: the agent can choose the moment.** Settings › Handovers › Rollover moment: with "Chosen by
   the agent", an agent that ends a turn with `ROLLOVER: READY` from 90% of the threshold rolls over
   then, with its own note on top of the handover; at the threshold Switch first asks it once for that

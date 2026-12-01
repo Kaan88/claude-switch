@@ -4,6 +4,7 @@
 //! pasted as before: the HTML is used only when the clipboard also holds text (a copied picture
 //! carries an `<img>` and no text), and only when it has structure worth keeping.
 
+use super::rich_clean as clean;
 use htmd::HtmlToMarkdown;
 use htmd::options::{BulletListMarker, Options};
 #[cfg(test)]
@@ -45,6 +46,11 @@ pub fn markdown_of_cf_html(cf: &[u8]) -> Option<String> {
 
 /// The Markdown for an HTML fragment, `None` as above.
 pub fn markdown_of(html: &str) -> Option<String> {
+    if html.len() > clean::MAX_HTML || clean::too_deep(html) {
+        return None;
+    }
+    let html = clean::unwrap_one_cell_table(&clean::unwrap_docs_bold(html));
+    let html = html.as_str();
     if !has_structure(html) {
         return None;
     }
@@ -62,8 +68,11 @@ pub fn markdown_of(html: &str) -> Option<String> {
         .skip_tags(vec!["script", "style", "img", "svg", "head", "title", "meta", "link", "o:p"])
         .build();
     let text = converter.convert(html).ok()?;
-    let text = tidy(&without_empty_links(&text));
-    (!text.is_empty()).then_some(text)
+    let text = tidy(&clean::unescape(&without_empty_links(&text)));
+    // A paste that is only one code span or one fenced line is a command or a name, not prose:
+    // the wrapper would turn `git status` into command substitution in a shell and hide a leading
+    // `/` from a slash command, so the plain text goes in as copied.
+    (!text.is_empty() && !clean::only_code(&text)).then_some(text)
 }
 
 /// A link with no text (what is left of a link around a picture) is dropped with its address.
@@ -201,6 +210,39 @@ mod tests {
         // A browser's plain selection, and VS Code's copy: spans and divs only.
         assert_eq!(from_browser("<span style=\"color:red\">snake_case * stars</span>"), None);
         assert_eq!(from_browser("<div><span>let a_b = 1;</span></div><div><span>a * b</span></div>"), None);
+    }
+
+    #[test]
+    fn a_link_beside_paths_and_underscores_does_not_double_the_backslashes() {
+        let md = from_browser(
+            "<p>See <a href=\"https://example.test\">the docs</a>. The file is C:\\Users\\me\\my_notes.txt, \
+             costs $5, R&amp;D</p>",
+        )
+        .unwrap();
+        assert!(md.contains(r"C:\Users\me\my_notes.txt, costs $5, R&D"), "{md}");
+        assert!(md.contains("[the docs](https://example.test)"), "{md}");
+    }
+
+    #[test]
+    fn google_docs_plain_text_is_not_made_bold_and_one_cell_is_its_value() {
+        let docs = "<b style=\"font-weight:normal;\" id=\"docs-internal-guid-1\"><span>just words</span></b>";
+        assert_eq!(from_browser(docs), None);
+        assert_eq!(from_browser("<table><tbody><tr><td>42</td></tr></tbody></table>"), None);
+    }
+
+    #[test]
+    fn a_command_in_one_code_span_or_fence_is_left_as_copied() {
+        assert_eq!(from_browser("<code>git status</code>"), None);
+        assert_eq!(from_browser("<pre>/model opus</pre>"), None);
+        assert!(from_browser("<p>Run <code>git status</code> now</p>").is_some());
+    }
+
+    #[test]
+    fn a_huge_or_deeply_nested_fragment_is_not_converted() {
+        let deep = format!("{}<b>x</b>{}", "<div>".repeat(500), "</div>".repeat(500));
+        assert_eq!(from_browser(&deep), None);
+        let big = format!("<b>x</b>{}", "y".repeat(2 << 20));
+        assert_eq!(markdown_of(&big), None);
     }
 
     #[test]
