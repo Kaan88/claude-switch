@@ -450,6 +450,27 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
+- **Update Claude Code only to versions the compatibility check passed, at Switch's start**
+  (owner, 2026-12-02). Claude Code's own updater is off (`DISABLE_AUTOUPDATER` in every account,
+  see the next item). Wanted: when `.github/workflows/cli-compat.yml` passes a version, Switch
+  installs it at its next start, before it reopens the saved tabs, so every tab starts on it; when
+  the check fails, the workflow's issue for that version stays the only signal (already built:
+  "Open or update the issue for this version") and Switch keeps the installed version. To build:
+  - The pass must be readable from outside Actions: today it is only an Actions cache key
+    (`cli-compat-<version>`). On a pass the workflow also publishes it, for example a lightweight
+    tag `cli-ok/<version>` or a small `cli-ok.json` asset on a fixed release, listing the passed
+    versions; a failed or skipped run publishes nothing.
+  - At start, before `load_tab_restore`: read that list (a short timeout, GitHub only, no
+    credentials, nothing about the user), compare with `claude --version`; if a newer passed
+    version exists, install exactly it with the native installer (`claude install <version>`),
+    check `claude --version` again, and only then reopen the tabs. With no network, a timeout or
+    any failure: open the tabs on the installed version and say why once.
+  - Never while Claude Code runs anywhere (the exe is in use; tabs of other windows, the desktop
+    app's own copy is separate); never downgrade; a Settings switch (on by default, per the owner)
+    and a line in the notices naming the version taken.
+  - The workflow fix this depends on: `${version}:` in the "Installed version" step (fixed
+    2026-12-02, the first run with the API key failed on it).
+
 - **Claude Code updated itself although the owner had switched updates off.** 2026-12-02 01:24:
   the native install replaced `~/.local/bin/claude.exe` with 2.1.334 and tabs showed "Update
   installed · Restart to update". All four config folders had only `"autoUpdates": false` in
