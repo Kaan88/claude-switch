@@ -2867,8 +2867,15 @@ fn a_waiting_agent_gives_the_launch_gate_what_it_read_before_waiting_existed() {
     use claude_switch_core::transcript::{AgentEnd, EndSource, LaunchKind, Launched, Subagent};
     let mut f = live();
     let model = &mut f.tab().pane.as_mut().unwrap().model;
-    let task =
-        Launched { at: ItemId { offset: 0, block: 0 }, id: "agent-1".into(), kind: LaunchKind::Agent, open: true };
+    let task = Launched {
+        at: ItemId { offset: 0, block: 0 },
+        id: "agent-1".into(),
+        kind: LaunchKind::Agent,
+        open: true,
+        end: None,
+        start_ms: None,
+        workflow: None,
+    };
     model.agents = vec![Subagent { id: "agent-1".into(), waiting: true, ..Subagent::default() }];
     assert_eq!(launched_open(model, &task), Some(true), "no end was held: Unknown before");
     model.agents[0].held_end = Some((AgentEnd::Finished, EndSource::Sidecar));

@@ -25,6 +25,12 @@
   note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
   asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
   its current tool. The default, "At the threshold", works as before, with no hooks.
+- **Ultracode workflows are listed like in the desktop app.** The Agents page and Chat's Details show
+  one row per workflow run: its name, description, state (Running, Completed, Failed, Stopped,
+  or Unknown once the Claude Code that ran it is gone), time
+  and "3 running · 7 of 12 done · 1 failed". Expanded, it lists the phases and each agent under its
+  phase with its model, state and, while it runs, its last tool; a click opens that agent's
+  transcript. A resumed run is one row.
 - **A subagent waiting on its own background work says "Waiting", not "Finished".** When Claude Code
   notes that an agent stopped while its shells, monitors or agents still run, its card shows Waiting
   (a half-filled mark) with the running ones and it can still be messaged. If Claude Code exits

@@ -1033,3 +1033,95 @@ fn sessions_details_shots() {
         assert!(st.details_reader.as_ref().is_some_and(|r| r.loaded()));
     }
 }
+
+/// Workflow runs in Chat's Background section (wide and narrow, collapsed and with the running run
+/// open) and on the Session view's Agents page, dark and light: into `CS_CHAT_SHOTS`.
+#[test]
+#[ignore = "writes pictures of the workflow rows; run by hand"]
+fn workflow_shots() {
+    use super::side::workflow_tests::{IME, RUNNING, write_demo_runs};
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::var_os("CS_CHAT_SHOTS").map(|d| workspace.join(PathBuf::from(d)));
+    let scratch = crate::testing::Scratch::created("cs-workflow-shots");
+    let dir = dir.as_deref().unwrap_or(&scratch);
+    std::fs::create_dir_all(dir).unwrap();
+    let settle = |model: &mut crate::view::model::Model, done: &dyn Fn(&crate::view::model::Model) -> bool| {
+        for _ in 0..100 {
+            if done(model) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            model.poll();
+            model.collect();
+        }
+        panic!("the worker did not deliver");
+    };
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let now = Instant::now() + Duration::from_secs(1);
+        let demo = Transcript::new_showcase(None).unwrap();
+        write_demo_runs(&demo);
+        let (mut st, id) = shots::chat_window(dark, &demo);
+        settle(&mut pane(&mut st, id).model, &|m| m.workflows.len() == 3);
+        pane(&mut st, id).chat.side = super::Side::Agents;
+        pane(&mut st, id).chat.side_picked = true;
+        let later = shots::show(&mut st, id, shots::IDLE, now);
+        for (size, label) in [(WIDE, "wide"), (NARROW, "narrow")] {
+            shots::settled_at(&mut st, later, size)
+                .write_png(&dir.join(format!("12-workflows-collapsed-{label}-{theme}.png")))
+                .unwrap();
+        }
+        // The running run open: its phases, agents, models and the calls of those at work.
+        let open = pane(&mut st, id);
+        open.chat.details.expand_workflow(&open.model, RUNNING);
+        open.model.watch_workflows([RUNNING.to_owned()].into());
+        settle(&mut open.model, &|m| {
+            m.workflows.iter().flat_map(|r| r.agents()).any(|a| a.id == IME && a.last_tool.is_some())
+        });
+        let later = shots::show(&mut st, id, shots::IDLE, later);
+        for (size, label) in [(WIDE, "wide"), (NARROW, "narrow")] {
+            shots::settled_at(&mut st, later, size)
+                .write_png(&dir.join(format!("12-workflows-open-{label}-{theme}.png")))
+                .unwrap();
+        }
+    }
+    // The Session view's Agents page: the same rows, one run open, and one of the finished runs.
+    for (pal, theme) in [(mdshared_ui::theme::DARK, "dark"), (mdshared_ui::theme::LIGHT, "light")] {
+        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+        let demo = Transcript::new_showcase(None).unwrap();
+        write_demo_runs(&demo);
+        let (wake, events) = std::sync::mpsc::channel();
+        let mut model = crate::view::model::Model::new(
+            crate::view::model::Source::File(demo.path().into()),
+            demo.cwd().into(),
+            move || {
+                let _ = wake.send(());
+            },
+        );
+        model.poll();
+        events.recv_timeout(Duration::from_secs(5)).expect("the transcript was read");
+        model.collect();
+        settle(&mut model, &|m| m.workflows.len() == 3);
+        model.watch_workflows([RUNNING.to_owned()].into());
+        settle(&mut model, &|m| {
+            m.workflows.iter().flat_map(|r| r.agents()).any(|a| a.id == IME && a.last_tool.is_some())
+        });
+        let (w, h, scale) = (380.0, 760.0, 1.5);
+        let (mut gfx, mut bmp) = (Gfx::new(), mdshared_text::Bitmap::new((w * scale) as u32, (h * scale) as u32));
+        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+        let mut ui = crate::view::ui::Ui::default();
+        ui.show_agents();
+        ui.draw(&mut p, &pal, Rect::new(0.0, 0.0, w, h), &mut model, (-1.0, -1.0), Instant::now(), false);
+        let mut details = super::side::Details::default();
+        details.expand_workflow(&model, RUNNING);
+        let frame = super::side::Frame::page(
+            0,
+            Rect::new(0.0, 31.0, w, h - 31.0),
+            super::Side::Agents,
+            &model,
+            demo.cwd(),
+            None,
+        );
+        details.draw(&mut p, &pal, frame);
+        bmp.write_png(&dir.join(format!("12-workflows-page-{theme}.png"))).unwrap();
+    }
+}

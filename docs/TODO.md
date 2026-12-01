@@ -729,6 +729,18 @@ as the second account, Windows Terminal, the desktop hand-over.
   agent lies between the stop and the notice. Claude Code 2.1.332 also writes the sidecar's
   `finished: true` when an agent starts waiting, so the own-file fallback only helps agents with no
   sidecar end.
+- **Ultracode workflow rows** (owner, 2026-12-01; built on `feat/workflow-rows`, on top of the Waiting
+  branch; DESIGN.md "Workflow runs"). One expandable row per run in the Agents page and Chat's panel:
+  name, description, state, time, phase counts; expanded, the phases with each agent's label, model,
+  state (from the journal) and last tool (running ones, expanded rows only); a click opens the agent's
+  transcript (`Reader::open` now takes `subagents/workflows/wf_*/` for an agent's). Resumed runs
+  (`resumeFromRunId`) keep their run id and folder on all 51 recorded calls, so they are one row. Tested
+  over fixtures shaped from recorded runs and, by hand (`CS_WORKFLOW_SCRIPTS=<projects folder>`,
+  `--ignored every_recorded`), over all 169 scripts and the 212 run folders in this account's projects folder; pictures
+  `workflow_shots`. Not seen in the running app against a live run. Left: no separate workflow page, no
+  result head per agent, and the log lines and phases without agents are not on disk. Touches the Waiting
+  branch only where it must: the Reader's `is_agent` check and `open_subagent`, which now also know a
+  workflow's agents; its Waiting rule is reused, not changed.
 - Verify actual Claude Code image attachment via Alt+V and pasted paths in a real CLI session.
 
 ## For the toolkit (what the app's authors had to work around)

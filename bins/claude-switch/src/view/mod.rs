@@ -616,6 +616,8 @@ impl AppState {
             return;
         };
         if output || pane.next.is_none_or(|at| at <= now) {
+            // The workflow runs shown open have their agents read, and only those.
+            pane.model.watch_workflows(pane.chat.details.visible_workflows.iter().cloned().collect());
             pane.model.poll();
             if !pane.ui.overlay_open()
                 && let Some(area) = pane.chat.agent_timer_area()
@@ -728,6 +730,7 @@ impl AppState {
                 );
             } else {
                 pane.chat.details.visible_shells.clear();
+                pane.chat.details.visible_workflows.clear();
             }
             if pane.ui.animating() && motion {
                 cx.animating(rects.2);
@@ -857,6 +860,7 @@ impl AppState {
         if previous != pane.ui.detail_side() {
             pane.chat.details.reset_scroll();
             pane.chat.details.visible_shells.clear();
+            pane.chat.details.visible_workflows.clear();
         }
         if let Some(panel) = pane.ui.take_panel_change() {
             self.share_markdown_panel(panel);

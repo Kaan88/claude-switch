@@ -35,10 +35,17 @@ mod native_tasks;
 mod notices;
 pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, ToolCard};
 mod tail;
+mod workflow;
+mod workflow_reader;
 use decode::*;
 pub(crate) use decode::{LineKind, line_kind};
 use tail::Tail;
 use tail::bounded_line;
+use workflow::is_agent_path;
+pub use workflow::{
+    AgentRun, PhaseMeta, WorkflowAgent, WorkflowEnd, WorkflowLaunch, WorkflowMeta, WorkflowPhase, WorkflowRun,
+    parse_meta,
+};
 
 /// Stable across appends and history loads, but not across a reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -254,6 +261,9 @@ pub struct Reader {
     view: View,
     agents: BTreeMap<String, AgentFollow>,
     subagent_dir: Option<PathBuf>,
+    /// The workflow runs' folders, followed. Their agents are not in `agents`: a workflow's agents
+    /// appear only in its run's row.
+    workflows: workflow::Runs,
 }
 
 impl Reader {
@@ -268,6 +278,7 @@ impl Reader {
         let mut reader = Self::open_transcript(path.as_ref(), initial_bytes)?;
         reader.tail.chunk = chunk_bytes;
         reader.refresh_agents(&mut Changes::default(), SystemTime::now())?;
+        reader.refresh_workflows(&mut Changes::default())?;
         Ok(reader)
     }
 
@@ -319,13 +330,14 @@ impl Reader {
     }
 
     fn open_transcript(path: &Path, chunk_bytes: usize) -> io::Result<Self> {
-        let is_agent = path.parent().and_then(Path::file_name).is_some_and(|name| name == "subagents");
+        let is_agent = is_agent_path(path);
         let subagent_dir = (!is_agent).then(|| path.with_extension("").join("subagents"));
         let mut reader = Self {
             tail: Tail::open(path, chunk_bytes)?,
             view: View { is_agent, ..View::default() },
             agents: BTreeMap::new(),
             subagent_dir,
+            workflows: workflow::Runs::default(),
         };
         reader.initial(&mut Changes::default())?;
         Ok(reader)
@@ -428,8 +440,18 @@ impl Reader {
     }
 
     pub fn open_subagent(&self, id: &str, chunk_bytes: usize) -> io::Result<Self> {
-        let agent = self.agents.get(id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        Self::open(&agent.tail.path, chunk_bytes)
+        if let Some(agent) = self.agents.get(id) {
+            return Self::open(&agent.tail.path, chunk_bytes);
+        }
+        // An agent of a workflow run: its file is in the run's folder, and it is a subagent there
+        // too (`is_agent_path`).
+        let path = self.workflows.follows.values().find_map(|run| run.agent_path(id));
+        Self::open(path.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?, chunk_bytes)
+    }
+
+    /// Whether `id` is a subagent of the session or an agent of one of its workflow runs.
+    pub fn knows_agent(&self, id: &str) -> bool {
+        self.agents.contains_key(id) || self.workflows.follows.values().any(|run| run.knows(id))
     }
 
     pub fn has_earlier(&self) -> bool {
@@ -476,6 +498,7 @@ impl Reader {
             changes
         };
         self.refresh_agents(&mut changes, SystemTime::now())?;
+        self.refresh_workflows(&mut changes)?;
         Ok(changes)
     }
 
@@ -517,6 +540,7 @@ impl Reader {
         self.tail = Tail::open(&self.tail.path, self.tail.chunk)?;
         self.view = View { is_agent: self.view.is_agent, generation: self.view.generation + 1, ..View::default() };
         self.agents.clear();
+        self.workflows.follows.clear();
         let mut changes = Changes { reset: true, ..Changes::default() };
         self.initial(&mut changes)?;
         Ok(changes)
@@ -1525,3 +1549,5 @@ mod active_tests;
 mod tests;
 #[cfg(test)]
 mod waiting_tests;
+#[cfg(test)]
+mod workflow_tests;

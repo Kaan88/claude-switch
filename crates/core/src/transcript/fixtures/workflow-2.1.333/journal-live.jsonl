@@ -1,0 +1,9 @@
+{"type":"launched"}
+{"type":"started","key":"v2:538d74138524f8191b0969df47ceda36c13db90ce1417b3a6b9f5434b3b1395c","agentId":"a8b757d399eee7be8","label":"triage:engine","phase":"Triage"}
+{"type":"started","key":"v2:ac20a8badba73fb2fc3450644b95b5a6f24d2054b6ab0d3ff92350f9643662c6","agentId":"a5d8b93e90cb50592","label":"triage:runtime","phase":"Triage"}
+{"type":"started","key":"v2:e2d03aacd14d2ac4761929990e580ba9b4e6b1c78715b8aced77075bf895c212","agentId":"af7b06e1528cc19b7","label":"triage:host","phase":"Triage"}
+{"type":"started","key":"v2:67392a412c7808c4e50172e81b9896cd18b84e785ed1dab623041f078eb50c74","agentId":"a11dcbf6971d88c25","label":"triage:views","phase":"Triage"}
+{"type":"result","key":"v2:e2d03aacd14d2ac4761929990e580ba9b4e6b1c78715b8aced77075bf895c212","agentId":"af7b06e1528cc19b7","result":"ok","toolsUsed":["Read","Grep"]}
+{"type":"failed","key":"v2:ac20a8badba73fb2fc3450644b95b5a6f24d2054b6ab0d3ff92350f9643662c6","agentId":"a5d8b93e90cb50592"}
+{"type":"started","key":"v2:9455d0ddd57afe6526c05e4a790c9d27bafc6a9bb70645b3ee199750b53eb10c","agentId":"a4b085e60c74d205c","label":"fix:engine","phase":"Fix"}
+{"type":"failed","key":"v2:bc346de8e90469a6bec8ff9f90c38c095186d64959ae93e192604e7d9adf0a9d","agentId":""}

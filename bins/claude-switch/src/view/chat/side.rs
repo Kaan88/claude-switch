@@ -1,6 +1,7 @@
 //! Details rows are a read-only projection of the current pane's transcript.
 mod extra;
 mod paint;
+mod workflows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use super::super::model::Model;
 use super::Side;
 
 pub(in crate::view) use paint::Frame;
+pub(in crate::view) use workflows::agent_header;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -22,6 +24,8 @@ pub struct Hit {
     side: Side,
     index: usize,
     part: Part,
+    /// A workflow run's row (its launching result): the target names the run, not an index.
+    flow: Option<ItemId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +42,8 @@ enum Part {
     Fold,
     /// An OpenCode job's row: its output in the Workers tab.
     Workers,
+    /// An agent of a workflow run, by a hash of its id: its transcript.
+    WfAgent(u64),
 }
 
 impl Hit {
@@ -46,11 +52,23 @@ impl Hit {
         // every new order of the tasks, which `revision` follows (review of 2026-12-01, F51).
         let agent_row = side == Side::Agents && part == Part::Open && index < model.agents.len();
         let revision = if agent_row { model.agent_roster } else { model.revision };
-        Self { tab, generation: model.generation, revision, side, index, part }
+        Self { tab, generation: model.generation, revision, side, index, part, flow: None }
+    }
+
+    /// A workflow run's target: the run and what part of it. Nothing about the list's order is in
+    /// it, so it survives runs starting and ending (F51).
+    fn flow(model: &Model, tab: u64, side: Side, at: ItemId, part: Part) -> Self {
+        Self { tab, generation: model.generation, revision: 0, side, index: 0, part, flow: Some(at) }
     }
 
     fn current(self, model: &Model) -> bool {
-        self == Self::new(model, self.tab, self.side, self.index, self.part)
+        match self.flow {
+            Some(at) => {
+                self == Self::flow(model, self.tab, self.side, at, self.part)
+                    && model.workflows.iter().any(|run| run.at == at)
+            }
+            None => self == Self::new(model, self.tab, self.side, self.index, self.part),
+        }
     }
 
     /// The page the target belongs to: in Chat's panel every section has its own.
@@ -69,6 +87,8 @@ enum Key {
     File(FileKey),
     Shell(ItemId),
     Mcp(String),
+    /// A workflow run, by its run id.
+    Workflow(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,15 +150,25 @@ pub(in crate::view) struct Details {
     agent_cards: Option<paint::AgentCards>,
     pub(in crate::view) visible_agent_timer: bool,
     pub(in crate::view) visible_shells: Vec<ItemId>,
+    /// The workflow runs shown expanded: the worker reads their agents.
+    pub(in crate::view) visible_workflows: Vec<String>,
 }
 
 impl Details {
+    /// A run's row open, as a press on its arrow does (for the pictures).
+    #[cfg(test)]
+    pub(in crate::view) fn expand_workflow(&mut self, model: &Model, run_id: &str) {
+        self.generation = Some(model.generation);
+        self.expanded.insert(Key::Workflow(run_id.into()));
+    }
+
     pub fn reset_scroll(&mut self) {
         self.offset = 0.0;
         self.reveal = None;
         self.message = None;
         self.visible_agent_timer = false;
         self.visible_shells.clear();
+        self.visible_workflows.clear();
     }
 
     pub fn wheel(&mut self, dy: f32) {
@@ -178,6 +208,7 @@ impl Details {
             || !model.agents.is_empty()
             || !model.shells.is_empty()
             || !model.mcp_tasks.is_empty()
+            || !model.workflows.is_empty()
             || !model.output_list.is_empty();
         if listed || !self.files.is_empty() {
             return true;
@@ -190,7 +221,7 @@ impl Details {
     pub(in crate::view) fn first_side(&self, model: &Model) -> Option<Side> {
         [
             (Side::Tasks, model.tasks.len()),
-            (Side::Agents, model.agents.len() + model.mcp_tasks.len()),
+            (Side::Agents, model.agents.len() + model.mcp_tasks.len() + model.workflows.len()),
             (Side::Shells, model.shells.len()),
             (Side::Files, self.files.len()),
             (Side::Outputs, model.output_list.len()),
@@ -207,13 +238,20 @@ impl Details {
             || !model.agents.is_empty()
             || !model.shells.is_empty()
             || !model.mcp_tasks.is_empty()
+            || !model.workflows.is_empty()
             || !self.files.is_empty()
             || !model.output_list.is_empty()
     }
 
     /// The tooltip of an agent's row: its state and where that was read, or why nothing tells.
     pub(in crate::view) fn tip(model: &Model, hit: Hit) -> Option<String> {
-        if hit.side != Side::Agents || hit.part != Part::Open || !hit.current(model) {
+        if let (Some(at), Part::WfAgent(hash)) = (hit.flow, hit.part)
+            && hit.side == Side::Agents
+            && hit.current(model)
+        {
+            return Self::workflow_tip(model, at, hash);
+        }
+        if hit.side != Side::Agents || hit.part != Part::Open || hit.flow.is_some() || !hit.current(model) {
             return None;
         }
         let status = model.agent_status(model.agents.get(hit.index)?);
@@ -225,6 +263,9 @@ impl Details {
             return None;
         }
         let i = hit.index;
+        if let Some(at) = hit.flow {
+            return self.workflow_action(model, at, hit.part);
+        }
         match (side, hit.part) {
             (_, Part::Fold) => Some(Action::Fold(side)),
             (Side::Tasks, Part::Expand) => Some(Action::Expand(task_key(i, &model.tasks.get(i)?.content))),
@@ -417,3 +458,5 @@ const REWOUND: &str = "from a rewound turn";
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::view) mod workflow_tests;

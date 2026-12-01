@@ -22,7 +22,7 @@ use super::{
     documents::{self, Document},
     outputs::{self, Output},
 };
-use claude_switch_core::transcript::{BackgroundShell, Launched, McpTask, ShellStatus};
+use claude_switch_core::transcript::{BackgroundShell, Launched, McpTask, ShellStatus, WorkflowRun};
 
 const CHUNK: usize = 256 * 1024;
 /// Large API request records can otherwise push an in-place handover's first prompt out of
@@ -191,6 +191,8 @@ enum Command {
     Open(u64, Picture),
     Markdown(u64, u64, NamedFile),
     ShellTail(u64, ItemId),
+    /// The workflow runs whose agents are read (the ones expanded in the panel).
+    Watch(BTreeSet<String>),
 }
 
 #[derive(Default)]
@@ -210,6 +212,7 @@ struct Update {
     shells: Option<Vec<BackgroundShell>>,
     mcp_tasks: Option<Vec<McpTask>>,
     launched: Option<Vec<Launched>>,
+    workflows: Option<Vec<WorkflowRun>>,
     /// The writes of turns a rewind replaced, with their files, whenever the items are shown afresh.
     replaced: Option<Vec<(ItemId, Item, Files)>>,
 }
@@ -253,6 +256,10 @@ pub struct Model {
     pub(super) mcp_tasks: Vec<McpTask>,
     /// The agents and workflows moved to the background, as the transcript records them.
     pub(super) launched: Vec<Launched>,
+    /// The workflow runs, one row each: their agents are listed in the row and nowhere else.
+    pub(super) workflows: Vec<WorkflowRun>,
+    /// The runs asked of the worker to read the agents of.
+    watched: BTreeSet<String>,
     shell_logs: ShellLogs,
     pub(super) shell_tails: BTreeMap<ItemId, Option<Vec<String>>>,
     tail_requested: BTreeSet<ItemId>,
@@ -303,6 +310,8 @@ impl Model {
                 shells: Default::default(),
                 mcp_tasks: Default::default(),
                 launched: Default::default(),
+                workflows: Default::default(),
+                watched: Default::default(),
                 shell_logs: worker_logs,
             };
             let mut error = None;
@@ -354,6 +363,8 @@ impl Model {
             shells: Vec::new(),
             mcp_tasks: Vec::new(),
             launched: Vec::new(),
+            workflows: Vec::new(),
+            watched: BTreeSet::new(),
             shell_logs,
             shell_tails: Default::default(),
             tail_requested: Default::default(),
@@ -405,6 +416,9 @@ impl Model {
                     }
                     if let Some(launched) = u.launched {
                         self.launched = launched;
+                    }
+                    if let Some(workflows) = u.workflows {
+                        self.workflows = workflows;
                     }
                     if let Some(replaced) = u.replaced {
                         self.replaced = replaced;
@@ -505,6 +519,20 @@ impl Model {
         match self.parent {
             Parent::Exited => false,
             Parent::Running(start) => task.start_ms.is_none_or(|at| at >= start),
+            Parent::Unverified => true,
+        }
+    }
+
+    /// Whether a workflow run still runs: no end is recorded, and the Claude Code that started it
+    /// is not known to be gone (as for an MCP task).
+    pub fn workflow_running(&self, run: &WorkflowRun) -> bool {
+        use super::agent_status::Parent;
+        if run.end.is_some() {
+            return false;
+        }
+        match self.parent {
+            Parent::Exited => false,
+            Parent::Running(start) => run.start_ms.is_none_or(|at| at >= start),
             Parent::Unverified => true,
         }
     }
@@ -612,6 +640,15 @@ impl Model {
         self.shell_logs.named(&shell.id, &shell.output, self.session_id())
     }
 
+    /// Ask for the agents of these runs to be read: the runs the panel shows expanded. Sent only
+    /// when the set changed.
+    pub(super) fn watch_workflows(&mut self, runs: BTreeSet<String>) {
+        if self.watched != runs {
+            self.watched.clone_from(&runs);
+            let _ = self.tx.send(Command::Watch(runs));
+        }
+    }
+
     pub(super) fn request_shell_tail(&mut self, id: ItemId) {
         if self.tail_requested.insert(id) && self.tx.send(Command::ShellTail(self.generation, id)).is_err() {
             self.tail_requested.remove(&id);
@@ -637,6 +674,9 @@ struct Worker {
     shells: Vec<BackgroundShell>,
     mcp_tasks: Vec<McpTask>,
     launched: Vec<Launched>,
+    workflows: Vec<WorkflowRun>,
+    /// The runs the panel has expanded, as last asked.
+    watched: BTreeSet<String>,
     shell_logs: ShellLogs,
 }
 
@@ -665,6 +705,10 @@ impl Worker {
         let mut visible = Changes::default();
         let mut earlier_request = false;
         if self.root.is_none() {
+            // Kept for the reader that opens later.
+            if let Command::Watch(runs) = &command {
+                self.watched.clone_from(runs);
+            }
             if !matches!(command, Command::Poll) {
                 return Ok(None);
             }
@@ -678,7 +722,9 @@ impl Worker {
                     path
                 }
             };
-            self.root = Some(Reader::open_with_initial(&path, self.initial_bytes, CHUNK)?);
+            let mut root = Reader::open_with_initial(&path, self.initial_bytes, CHUNK)?;
+            root.watch_workflows(self.watched.clone())?;
+            self.root = Some(root);
             self.initial_bytes = CHUNK;
             self.session = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
             reset = true;
@@ -689,10 +735,7 @@ impl Worker {
             Command::Poll if !reset => {
                 lists = root.poll()?;
                 if lists.reset
-                    || self
-                        .child
-                        .as_ref()
-                        .is_some_and(|(id, _)| lists.subagents_changed && !root.subagents().any(|a| &a.id == id))
+                    || self.child.as_ref().is_some_and(|(id, _)| lists.subagents_changed && !root.knows_agent(id))
                 {
                     self.child = None;
                     reset = true;
@@ -702,6 +745,15 @@ impl Worker {
                 }
             }
             Command::Poll => {}
+            Command::Watch(runs) => {
+                if runs == self.watched {
+                    return Ok(None);
+                }
+                root.watch_workflows(runs.clone())?;
+                self.watched = runs;
+                // The rows change without a transcript write: send them now.
+                lists = Changes::default();
+            }
             Command::Select(id) => {
                 if id.as_deref() == self.child.as_ref().map(|(id, _)| id.as_str()) {
                     return Ok(None);
@@ -822,6 +874,12 @@ impl Worker {
                 u.launched = Some(launched);
             }
         }
+        // The runs' folders are read on every poll, so their rows are compared on every poll.
+        let workflows = root.workflows();
+        if rebuild || self.workflows != workflows {
+            self.workflows.clone_from(&workflows);
+            u.workflows = Some(workflows);
+        }
         Ok((rebuild
             || earlier_request
             || metadata_changed
@@ -830,6 +888,7 @@ impl Worker {
             || u.shells.is_some()
             || u.mcp_tasks.is_some()
             || u.launched.is_some()
+            || u.workflows.is_some()
             || u.tasks.is_some()
             || u.agents.is_some())
         .then(|| Event::Update(Box::new(u))))
