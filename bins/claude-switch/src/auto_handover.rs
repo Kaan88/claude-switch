@@ -62,6 +62,13 @@ pub struct TabAuto {
     pub(crate) chain: rollover::Chain,
     /// Where the agent's rollover note stands ([`rollover::Mode::Agent`]).
     pub(crate) note: Option<Note>,
+    /// Started with the rollover hooks and rule (`rollover_hook`): the watcher leaves them hints.
+    pub hooks: bool,
+    /// The hints left for a session: the line's stage (1 at the window, 2 at the threshold), the
+    /// Stop hook's ask, the force.
+    told: Option<(String, u8)>,
+    hook_ask: Option<String>,
+    forced: Option<String>,
 }
 
 /// The agent's rollover note for one session ([`rollover::Mode::Agent`], owner 2026-12-01): at
@@ -929,17 +936,72 @@ fn decision(
     chain: &rollover::Chain,
     now: Instant,
 ) -> rollover::Decision {
-    let window = window(sample.model.as_deref(), sample.context, limits);
-    let at = threshold(window, prefs.auto_percent, limits.percent);
     let facts = rollover::Facts {
         mode: prefs.trigger,
         session: &sample.session,
         context: sample.context,
-        band: rollover::band(window, at),
+        band: sample_band(sample, prefs, limits),
         ended: sample.ended,
         text: sample.answer.as_deref(),
     };
     rollover::decide(&facts, chain, now)
+}
+
+fn sample_band(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> rollover::Band {
+    let window = window(sample.model.as_deref(), sample.context, limits);
+    rollover::band(window, threshold(window, prefs.auto_percent, limits.percent))
+}
+
+/// The hints a tab started with the rollover hooks gets from this sample: the line at the window
+/// and again at the threshold, the Stop hook's ask for the note while a turn runs past the
+/// threshold, and the force at the hard limit; each once per session. A toast when it forces.
+fn leave_hints(
+    tab: &mut crate::tabs::Tab,
+    sample: &Sample,
+    band: &rollover::Band,
+    decided: &rollover::Decision,
+    dir: &std::path::Path,
+) -> Option<String> {
+    use crate::rollover_hook::{leave, withdraw};
+    use rollover::Hint;
+    let session = sample.session.as_str();
+    let auto = &mut tab.auto;
+    let stage = if sample.context >= band.at {
+        2
+    } else if sample.context >= band.open {
+        1
+    } else {
+        0
+    };
+    let told = auto.told.as_ref().filter(|(s, _)| s == session).map_or(0, |(_, n)| *n);
+    if stage > told && leave(dir, session, Hint::Line, &rollover::hook_line(sample.context, band)).is_ok() {
+        auto.told = Some((session.to_owned(), stage));
+    }
+    let percent = (sample.context * 100 / band.window.max(1)).min(100);
+    if stage == 2
+        && !sample.ended
+        && auto.hook_ask.as_deref() != Some(session)
+        && auto.forced.as_deref() != Some(session)
+        && auto.note.is_none()
+        && leave(dir, session, Hint::Ask, &percent.to_string()).is_ok()
+    {
+        auto.hook_ask = Some(session.to_owned());
+    }
+    if let rollover::Decision::Force { percent } = decided
+        && auto.forced.as_deref() != Some(session)
+        && leave(dir, session, Hint::Force, "").is_ok()
+    {
+        auto.forced = Some(session.to_owned());
+        // The note is asked for the usual way once the turn has stopped (the Stop hook does not
+        // run after a hook's stop).
+        withdraw(dir, session, Hint::Ask);
+        auto.hook_ask = None;
+        return Some(format!(
+            "Rollover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, \
+             then asks for the agent's note."
+        ));
+    }
+    None
 }
 
 /// Whether this sample calls for a handover now, as a percentage of the window.
@@ -964,7 +1026,8 @@ type Answered = (u64, Option<String>, bool, Option<String>, Option<u64>);
 
 fn read_answer(file: &std::path::Path, floor: u64) -> Option<Answered> {
     let (chat, answer) = Reader::chat_tail_answer(file, TAIL).ok()?;
-    let ended = chat.pending.is_none() && chat.latest.is_some_and(|(_, phase)| phase == Phase::EndTurn);
+    // A turn the force stopped (`continue: false`) ends with Claude Code's notice, not `end_turn`.
+    let ended = chat.pending.is_none() && chat.turn_closed();
     let answer = answer.filter(|(at, _)| *at >= floor).map(|(_, text)| text);
     let turn = chat.prompt.max(chat.delivery);
     Some((chat.context?, chat.model, ended, answer, turn))
@@ -979,7 +1042,7 @@ fn rollover_due(
     tab: &mut crate::tabs::Tab,
     sample: &Sample,
     decided: rollover::Decision,
-    automatic: bool,
+    (automatic, hook_asked): (bool, bool),
     now: Instant,
 ) -> (Option<u8>, bool) {
     use rollover::Decision;
@@ -1000,6 +1063,15 @@ fn rollover_due(
         Decision::AskNote { percent } if !automatic => (Some(percent), false),
         Decision::AskNote { percent } => match tab.auto.note.clone() {
             Some(Note::Ready { .. }) => (Some(percent), false),
+            // The Stop hook asked within the turn that ended: its answer is the note.
+            None if hook_asked && sample.ended => {
+                let note = sample
+                    .answer
+                    .as_deref()
+                    .and_then(|text| rollover::marker(text).map_or_else(|| rollover::note(text), |m| m.note));
+                tab.auto.note = Some(Note::Ready { session, note });
+                (Some(percent), true)
+            }
             Some(Note::Asked { from, at, .. }) => {
                 let answered = sample.ended && sample.turn.is_some_and(|turn| turn >= from);
                 if answered || now >= at + NOTE_WAIT {
@@ -1049,6 +1121,19 @@ impl AppState {
             launch.env.insert(ENV.0.into(), ENV.1.into());
         }
         on
+    }
+
+    /// The rollover hooks and rule for a Claude tab started with compaction off in the agent
+    /// mode (`rollover_hook`). True when they were added.
+    pub fn rollover_hooks_env(&self, launch: &mut claude_switch_core::Launch) -> bool {
+        let Source::Real(roots) = &self.source else { return false };
+        if self.config.compact.trigger != rollover::Mode::Agent {
+            return false;
+        }
+        let (Some(dir), Ok(exe)) = (crate::rollover_hook::state_dir(roots), std::env::current_exe()) else {
+            return false;
+        };
+        crate::rollover_hook::add_to_launch(launch, &dir, &exe)
     }
 
     /// Every automatic summary that can still be checked against its transcript: the one being
@@ -1235,6 +1320,11 @@ impl AppState {
         if !self.compact.auto.job.as_ref().is_some_and(|job| !job.running()) {
             return false;
         }
+        let hint_dir = match &self.source {
+            Source::Real(roots) => crate::rollover_hook::state_dir(roots),
+            Source::Demo => None,
+        };
+        let mut toasts = Vec::new();
         let mut changed = false;
         let samples = self.compact.auto.job.take().and_then(|job| job.take()).unwrap_or_default();
         for (file, sample, limits) in samples {
@@ -1258,7 +1348,23 @@ impl AppState {
                 tab.auto.note = None;
             }
             let decided = decision(&sample, &self.config.compact, &limits, &tab.auto.chain, now);
-            let (due, asked) = rollover_due(tab, &sample, decided, automatic, now);
+            let hints = hint_dir.as_deref().filter(|_| agent && tab.auto.hooks);
+            if let Some(dir) = hints {
+                let band = sample_band(&sample, &self.config.compact, &limits);
+                toasts.extend(leave_hints(tab, &sample, &band, &decided, dir));
+            }
+            // The Stop hook took its ask: the turn that ended answered it.
+            let hook_asked = hints.is_some_and(|dir| {
+                tab.auto.hook_ask.as_deref() == Some(sample.session.as_str())
+                    && !crate::rollover_hook::waiting(dir, &sample.session, rollover::Hint::Ask)
+            });
+            let (due, asked) = rollover_due(tab, &sample, decided, (automatic, hook_asked), now);
+            if let Some(dir) = hints
+                && matches!(tab.auto.note, Some(Note::Ask { .. }))
+            {
+                // Asked through the send: the Stop hook must not ask again.
+                crate::rollover_hook::withdraw(dir, &sample.session, rollover::Hint::Ask);
+            }
             changed |= asked;
             if let Some(percent) = due {
                 let decide = if automatic {
@@ -1282,6 +1388,9 @@ impl AppState {
             } else {
                 changed |= tab.auto.background.take().is_some();
             }
+        }
+        for toast in toasts {
+            self.toast(toast, now);
         }
         changed
     }
@@ -1318,6 +1427,11 @@ impl AppState {
         };
         t.auto.done = Some(session.to_owned());
         t.auto.background = None;
+        if let Source::Real(roots) = &self.source
+            && let Some(dir) = crate::rollover_hook::state_dir(roots)
+        {
+            crate::rollover_hook::forget(&dir, session);
+        }
         if automatic {
             t.auto.chain.rolled(session, Instant::now());
             let Some(sampled) = t.auto.stamp else { return self.auto_retry(tab, session) };
@@ -1695,6 +1809,40 @@ mod tests {
     }
 
     #[test]
+    fn hooked_tabs_get_the_line_at_the_window_and_threshold_the_ask_and_the_force_once_each() {
+        use crate::rollover_hook::waiting;
+        use crate::{tabs::NewTab, term::Term};
+        use rollover::{Decision, Hint};
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+        let dir = std::env::temp_dir().join(format!("cs-rollover-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        let band = rollover::band(1_000_000, 400_000);
+        let at = |context, ended| Sample { session: S.into(), ..sample(context, ended) };
+        let hint = |tab: &mut crate::tabs::Tab, s: &Sample, d: Decision| leave_hints(tab, s, &band, &d, &dir);
+        assert_eq!(hint(tab, &at(350_000, false), Decision::Wait), None);
+        assert!(!waiting(&dir, S, Hint::Line), "below the window");
+        hint(tab, &at(370_000, false), Decision::Wait);
+        assert!(waiting(&dir, S, Hint::Line));
+        crate::rollover_hook::withdraw(&dir, S, Hint::Line);
+        hint(tab, &at(380_000, false), Decision::Wait);
+        assert!(!waiting(&dir, S, Hint::Line), "once in the window");
+        hint(tab, &at(400_000, false), Decision::Wait);
+        assert!(waiting(&dir, S, Hint::Line), "again at the threshold");
+        assert!(waiting(&dir, S, Hint::Ask), "the Stop hook asks while the turn runs");
+        let toast = hint(tab, &at(440_000, false), Decision::Force { percent: 44 });
+        assert!(toast.is_some_and(|t| t.starts_with("Rollover:")));
+        assert!(waiting(&dir, S, Hint::Force));
+        assert!(!waiting(&dir, S, Hint::Ask), "after a force the note is asked the usual way");
+        assert_eq!(hint(tab, &at(450_000, false), Decision::Force { percent: 45 }), None, "forced once");
+        assert!(!waiting(&dir, S, Hint::Ask) && tab.auto.hook_ask.is_none(), "and not asked by the hook after it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn agent_mode_asks_once_for_the_note_waits_for_that_turn_and_keeps_it() {
         use crate::{tabs::NewTab, term::Term};
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
@@ -1711,7 +1859,7 @@ mod tests {
         let tab = st.tabs.get_mut(id).unwrap();
         let step = |tab: &mut crate::tabs::Tab, s: &Sample, automatic: bool, now: Instant| {
             let decided = decision(s, &prefs, &Limits::default(), &tab.auto.chain, now);
-            rollover_due(tab, s, decided, automatic, now)
+            rollover_due(tab, s, decided, (automatic, false), now)
         };
         // Asking first: the dialog at once, no note asked for.
         assert_eq!(step(tab, &at("Done.", 10), false, now), (Some(95), false));

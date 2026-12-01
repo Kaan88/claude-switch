@@ -453,8 +453,8 @@ as the second account, Windows Terminal, the desktop hand-over.
     tables) as Markdown instead of flattening it to plain text. Read the clipboard's HTML format
     (`CF_HTML`) when present, convert it to Markdown, and fall back to plain text.
 
-- **Rollover: the agent chooses the moment** (owner, 2026-12-01; designed and reviewed by Fable,
-  not built). Replaces the fixed Auto Handover trigger: the agent ends its turn with a marker at a
+- **Rollover: the agent chooses the moment** (owner, 2026-12-01; designed and reviewed by Fable;
+  steps 2 to 4 built on `feature/rollover`, see "Built" below). Replaces the fixed Auto Handover trigger: the agent ends its turn with a marker at a
   natural break and Switch rolls over then, with the agent's own note on top. The aim is that no
   work is lost in the first place.
   - **Name: Rollover** (owner): "handover" suggests passing the work to someone else, but the same
@@ -518,6 +518,24 @@ as the second account, Windows Terminal, the desktop hand-over.
     `due()`'s fixed rule goes.
   - **Not checked:** any of Claude Code's hook behaviour (whether `--settings` takes hooks, whether
     hooks fire in subagents, `continue:false` on PostToolUse); record it first.
+    Recorded 2026-12-01 with 2.1.333 in `claude -p` (DESIGN.md, "Rollover"): `--settings` hooks run in
+    shell and exec form, `additionalContext` reaches the model, the Stop hook's block made the agent
+    write its note and the marker, and `continue: false` stops the turn after the tool's result
+    (an `attachment` `hook_stopped_continuation`, no Stop hook after it). Subagents and `agent_id`:
+    from the docs only.
+  - **Built** (`feature/rollover`, 2026-12-01): step 2 (`rollover::decide` in the core, `due()` on it
+    in the fixed mode), step 3 (setting `compact.auto.trigger` `fixed | agent`, Settings › Handovers ›
+    Rollover moment, default fixed; the ask through the goal's send, the capped note on top, the
+    closing line, the goal held, the loop guard) and step 4 (hooks file and rule at the launch seam,
+    the window/threshold line, the Stop-hook ask, the force; the reader takes a hook's stop as the
+    turn's end). Left, and why: not tried in the running app or in an interactive Claude tab (whether
+    an interactive session asks to trust `--settings` hooks, how Chat shows the hook line and the
+    stop, a real rollover end to end; to be recorded); hooks inside a subagent not recorded; a goal
+    whose turn the force stopped may pause on "no turn end on record" (the goal reads only
+    `end_turn`); the per-part summary cache (Optimizations), the headroom order of several tabs'
+    rollovers were not built; the user-facing rename of the other
+    "handover" texts is left for later, as decided; the setting is to be removed after a week of
+    clean logs.
 
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own

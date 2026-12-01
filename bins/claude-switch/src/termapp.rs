@@ -122,15 +122,15 @@ impl AppState {
         }
     }
 
-    /// What a Claude tab's launch `l` runs as, its pane, and whether automatic handover watches
-    /// it: the launch as [`open_tab`](Self::open_tab) and [`relaunch_tab`](Self::relaunch_tab)
-    /// start it.
+    /// What a Claude tab's launch `l` runs as, its pane, whether automatic handover watches it and
+    /// whether it has the rollover hooks (`rollover_hook`): the launch as [`open_tab`](Self::open_tab)
+    /// and [`relaunch_tab`](Self::relaunch_tab) start it.
     fn tab_launch(
         &self,
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
-    ) -> io::Result<(Launch, Option<crate::view::Pane>, bool)> {
+    ) -> io::Result<(Launch, Option<crate::view::Pane>, bool, bool)> {
         let mut pane = self.pane_for_launch(l, session, account);
         let signing_in = claude_switch_core::launch::is_login(l);
         let mut l = l.clone();
@@ -151,7 +151,8 @@ impl AppState {
         }
         l.program = crate::run::native_program(&l.program)?;
         let managed = pane.is_some() && !signing_in && self.auto_handover_env(&mut l);
-        Ok((l, pane, managed))
+        let hooks = managed && self.rollover_hooks_env(&mut l);
+        Ok((l, pane, managed, hooks))
     }
 
     /// Starts a sleeping tab's session again in that tab (`tab_memory`): a new Claude Code for
@@ -163,7 +164,7 @@ impl AppState {
             // The demo's launches name no folder; the session ran in the tab's.
             l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
         }
-        let (l, pane, managed) = self.tab_launch(&l, Some(session), Some(account))?;
+        let (l, pane, managed, hooks) = self.tab_launch(&l, Some(session), Some(account))?;
         let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
         let offset = pane.launch_transcript_offset();
         let term = Term::spawn(&term::command(&l), self.grid, self.term_wake())?;
@@ -178,6 +179,7 @@ impl AppState {
         tab.program_title.clear();
         tab.auto = Default::default();
         tab.auto.managed = managed;
+        tab.auto.hooks = hooks;
         tab.auto.attach(session, || offset, None, false);
         tab.session = Some(session.to_owned());
         tab.resume_id = Some(session.to_owned());
@@ -189,11 +191,12 @@ impl AppState {
     /// Opens a tab that runs `l` and shows it.
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
-        let (l, pane, managed) = self.tab_launch(l, session, account)?;
+        let (l, pane, managed, hooks) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;
+            tab.auto.hooks = hooks;
             if pane.is_some()
                 && let Some(session) = session
             {

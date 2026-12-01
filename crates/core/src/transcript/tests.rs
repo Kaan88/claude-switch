@@ -1486,3 +1486,30 @@ fn the_final_answer_is_the_ended_turns_last_text_and_nothing_else() {
     append(&path, prompt("next"));
     assert_eq!(answer(), None, "a new turn runs");
 }
+
+#[test]
+fn a_post_tool_use_hook_that_stops_the_turn_closes_it() {
+    // As Claude Code 2.1.333 recorded a PostToolUse hook's `continue: false` (2026-12-01): the
+    // tool's result, then this attachment, and nothing more.
+    let folder = Folder::new();
+    let path = folder.session();
+    fs::write(&path, prompt("go")).unwrap();
+    append(&path, tool("t1", "Read", json!({"file_path": "a"})));
+    append(
+        &path,
+        record(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}})),
+    );
+    let mut reader = Reader::open(&path, 1 << 16).unwrap();
+    assert!(!reader.chat().turn_closed());
+    append(
+        &path,
+        record(json!({"type":"attachment","attachment":{"type":"hook_stopped_continuation",
+        "message":"Rollover: stopped","hookName":"PostToolUse:Read","toolUseID":"t1","hookEvent":"PostToolUse"}})),
+    );
+    reader.poll().unwrap();
+    let chat = reader.chat();
+    assert!(chat.turn_closed());
+    assert!(chat.pending.is_none());
+    assert!(reader.items().any(|(_, item)| matches!(&item.kind,
+        ItemKind::Notice { kind: NoticeKind::HookStopped, text } if text == "Rollover: stopped")));
+}

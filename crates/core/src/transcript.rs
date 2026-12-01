@@ -1049,6 +1049,11 @@ impl View {
                         self.add(id(0), timestamp, item, changes);
                     }
                 } else if let Some((kind, text)) = notices::attachment(attachment) {
+                    if attachment["type"] == "hook_stopped_continuation" {
+                        // The turn is over: Claude Code waits at its input (as after an API error).
+                        self.chat.observe(offset, ChatPhase::Unknown);
+                        self.chat.close(offset);
+                    }
                     self.add(id(0), timestamp, ItemKind::Notice { kind, text }, changes);
                 }
             }

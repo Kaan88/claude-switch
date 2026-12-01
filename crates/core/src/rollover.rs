@@ -268,6 +268,104 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
     }
 }
 
+/// The standing rule a tab gets with `--append-system-prompt` in the agent mode (static, so the
+/// cached prefix stays: the numbers come only in the hook's line). Claude Code cannot tell a model
+/// its token count.
+pub const RULE: &str = "Claude Switch rolls this session over to a fresh one before its context fills up; the same \
+     work then continues there from a handover with your own note on top. A short line from Claude Switch after a \
+     tool call tells you when the rollover window opens. From then on, at the next natural break (a step finished \
+     and committed, say), end your turn with your rollover note: what is done, what is in progress, what remains, \
+     and the next step; then a last line that says only ROLLOVER: READY. Never write that line before the window \
+     opens, in a subagent, in an answer that asks the user something, while background work you started is still \
+     running, or together with a goal status line.";
+
+/// A message for the agent from the PostToolUse hook, as a share of the window.
+pub fn hook_line(context: u64, band: &Band) -> String {
+    let share = |tokens: u64| tokens * 100 / band.window.max(1);
+    let (now, limit) = (share(context), share(band.force));
+    if context >= band.at {
+        format!(
+            "Claude Switch: context at {now}%, past the rollover threshold; hard limit {limit}%. Finish the current \
+             step, then end your turn with your rollover note and the line {MARKER}."
+        )
+    } else {
+        format!(
+            "Claude Switch: context at {now}%, rollover window open, hard limit {limit}%. At the next natural \
+             break, end your turn with your rollover note and the line {MARKER}."
+        )
+    }
+}
+
+/// What the watcher leaves for a session's hooks: one small file each, consumed by the hook that
+/// acts on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Hint {
+    /// A line for the agent after its next tool call (PostToolUse).
+    Line,
+    /// Stop the turn after its next tool call (PostToolUse, `continue: false`): the forced point.
+    Force,
+    /// Ask once for the note when the turn would stop (Stop hook, `decision: block`).
+    Ask,
+}
+
+impl Hint {
+    pub const ALL: [Self; 3] = [Self::Line, Self::Force, Self::Ask];
+
+    /// The state file's extension.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Hint::Line => "line",
+            Hint::Force => "force",
+            Hint::Ask => "ask",
+        }
+    }
+}
+
+/// The hook events Switch registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookEvent {
+    PostToolUse,
+    Stop,
+}
+
+/// What a hook prints for Claude Code's `input` (its JSON on stdin), taking what the watcher left
+/// with `take` (which reads and removes that signal's file, for the session named). `None`: print
+/// nothing. Silent inside a subagent (`agent_id`), for an input that names no valid session, and
+/// in a Stop hook that already sent Claude back (`stop_hook_active`).
+pub fn hook_reply(
+    event: HookEvent,
+    input: &serde_json::Value,
+    mut take: impl FnMut(&str, Hint) -> Option<String>,
+) -> Option<String> {
+    use serde_json::json;
+    if !input["agent_id"].is_null() {
+        return None;
+    }
+    let session = input["session_id"].as_str().filter(|id| crate::launch::validate_session_id(id).is_ok())?;
+    match event {
+        HookEvent::PostToolUse => {
+            if take(session, Hint::Force).is_some() {
+                return Some(
+                    json!({"continue": false, "stopReason": "Rollover: Claude Switch stopped the turn at the hard limit."})
+                        .to_string(),
+                );
+            }
+            let line = take(session, Hint::Line)?;
+            let line: String = line.trim().chars().take(400).collect();
+            (!line.is_empty()).then(|| {
+                json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}).to_string()
+            })
+        }
+        HookEvent::Stop => {
+            if input["stop_hook_active"] == true {
+                return None;
+            }
+            let percent = take(session, Hint::Ask)?.trim().parse::<u8>().ok()?;
+            Some(json!({"decision": "block", "reason": ask(percent)}).to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +505,54 @@ mod tests {
             decide(&plain, &chain, now + CHAIN_SPAN + Duration::from_secs(1)),
             Decision::AskNote { percent: 40 }
         );
+    }
+
+    #[test]
+    fn the_hook_line_gives_the_numbers_as_shares_of_the_window() {
+        let b = band(1_000_000, 400_000);
+        assert!(
+            hook_line(370_000, &b).starts_with("Claude Switch: context at 37%, rollover window open, hard limit 44%.")
+        );
+        assert!(hook_line(400_000, &b).starts_with("Claude Switch: context at 40%, past the rollover threshold"));
+        assert!(RULE.contains(MARKER) && !RULE.contains('%'), "static: no numbers in the system prompt");
+    }
+
+    #[test]
+    fn hooks_print_what_was_left_once_and_stay_silent_in_subagents() {
+        use serde_json::json;
+        let mut left: std::collections::HashMap<Hint, String> = [
+            (Hint::Line, "Claude Switch: window open".to_owned()),
+            (Hint::Force, String::new()),
+            (Hint::Ask, "97".into()),
+        ]
+        .into();
+        let input = json!({"session_id": S, "hook_event_name": "PostToolUse"});
+        let mut take = |session: &str, hint: Hint| {
+            assert_eq!(session, S);
+            left.remove(&hint)
+        };
+        // A subagent's call takes nothing.
+        let sub = json!({"session_id": S, "agent_id": "a1", "agent_type": "Explore"});
+        assert_eq!(hook_reply(HookEvent::PostToolUse, &sub, &mut take), None);
+        assert_eq!(hook_reply(HookEvent::Stop, &sub, &mut take), None);
+        // The force goes first, then the line, each once.
+        let force = hook_reply(HookEvent::PostToolUse, &input, &mut take).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&force).unwrap()["continue"], false);
+        let line = hook_reply(HookEvent::PostToolUse, &input, &mut take).unwrap();
+        let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["hookSpecificOutput"]["additionalContext"], "Claude Switch: window open");
+        assert_eq!(hook_reply(HookEvent::PostToolUse, &input, &mut take), None);
+        // A Stop hook already continuing asks nothing; otherwise it asks once.
+        let active = json!({"session_id": S, "stop_hook_active": true});
+        assert_eq!(hook_reply(HookEvent::Stop, &active, &mut take), None);
+        let stop = hook_reply(HookEvent::Stop, &input, &mut take).unwrap();
+        let stop: serde_json::Value = serde_json::from_str(&stop).unwrap();
+        assert_eq!(stop["decision"], "block");
+        assert!(is_ask(stop["reason"].as_str().unwrap()));
+        assert_eq!(hook_reply(HookEvent::Stop, &input, &mut take), None);
+        // A session ID that is no UUID names no file.
+        let bad = json!({"session_id": "../x"});
+        assert_eq!(hook_reply(HookEvent::PostToolUse, &bad, |_, _| Some("x".into())), None);
     }
 
     #[test]
