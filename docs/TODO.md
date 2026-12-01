@@ -395,6 +395,17 @@ as the second account, Windows Terminal, the desktop hand-over.
   a turn was working). Check a hidden tab, recent typing in both terminal layouts,
   bounded take-back, composer notices, and the warning dot clearing after the next turn even
   after the 30-second dedicated watch has stopped.
+- Record /permissions › Recently blocked on a very short terminal (review F19, 2026-12-01): about
+  40 columns and 5 rows, the input box under the list, so that only the footer's last row or two
+  are above it ("approve · Esc to close", and marked "blocked" or "1 blocked"). Until then such a
+  screen holds every key and Stop (`BlockedSeen::Cut`, branch `fix/review-drawer`); check that
+  Claude Code keeps the input box under the list at that size, and what a bracketed paste does in
+  the dialog.
+- Owner's choice (review F42, 2026-12-01): while the keyboard is in a shell shown in Chat's drawer,
+  Chat's own writes to Claude's terminal (a held draft, a goal's reminder, a rename, an in-place
+  handover's `/clear`) wait until the user clicks outside the drawer, though they cannot collide
+  with keys going to the shell. Letting them go (`!drawer_focus || tab.drawer_shell().is_some()`
+  at `input.rs` and the three sites in `goal.rs`) would make Chat write more; left as it is.
 - Record the narrow layouts of /permissions › Recently blocked in the next compatibility run
   (below about 60 columns, unrecorded so far), at least at about 40 and 26 columns, marked and
   not: the tab row cut or wrapped, the note wrapped, and the footer word-wrapped by Ink (mid-hint,

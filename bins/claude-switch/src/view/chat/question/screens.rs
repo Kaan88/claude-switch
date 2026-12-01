@@ -1172,6 +1172,9 @@ pub(in crate::view::chat) enum BlockedSeen {
     /// Nothing tells: the list's rows may be in scrollback, or the line is quoted in a reply.
     /// Every key is held all the same, with a word of its own.
     Undecided,
+    /// The terminal is too short to tell ([`cut_above_input`]): every row above the input box
+    /// may be the end of the list's footer, its first words scrolled off. Held as well.
+    Cut,
 }
 
 /// Unlike other menus, Recently blocked can leave the input box and agent list visible below
@@ -1323,7 +1326,44 @@ pub(in crate::view::chat) fn blocked_seen(screen: &Screen) -> Option<BlockedSeen
             && tab_selected(screen, &lines, row) == BLOCKED_TAB
             && blocked_note_under(&lines, row)
     });
-    tabs.then_some(BlockedSeen::Dialog)
+    if tabs {
+        return Some(BlockedSeen::Dialog);
+    }
+    cut_above_input(screen, &lines).then_some(BlockedSeen::Cut)
+}
+
+/// A terminal so short that what is above the input box cannot be read (review F19, 2026-12-01).
+/// A narrow terminal wraps the list's footer onto several rows; when only its last ones fit
+/// above the input box ("approve · Esc to close" on a 42-column terminal five rows high, as a
+/// closed drawer dragged small keeps it), its words are no footer and the list's own rows are in
+/// scrollback, so the screen would read as an empty prompt and a message's Enter would mark a
+/// blocked call. Taken as the list's (held, never as an empty prompt) when every row from the
+/// top of the screen down to the input box has text, within the reach of a footer and the rows
+/// Claude Code draws under it, and none is a row only the conversation draws or a solid rule.
+/// The top row must be in the footers' words only (any piece of them, wrapped anywhere); rows
+/// under it may be what Claude Code draws between the footer and the box. A screen this short
+/// that is the conversation and happens to read so is held too, which costs a send, never a key
+/// in the wrong place. Not recorded at this size: laid out from the generator's rows.
+fn cut_above_input(screen: &Screen, lines: &[String]) -> bool {
+    let Some((top, _)) = input_box(screen) else { return false };
+    (1..=FOOTER_ROWS + BLOCKED_GAP).contains(&top)
+        && footer_piece(&lines[0])
+        && (0..top).all(|row| !lines[row].is_empty() && !solid_rule(&lines[row]) && !conversation_row(screen, row))
+}
+
+/// Words the list's footers are made of (`footer_words`), lower case: its keys, its actions,
+/// what Esc does, and the moment after one Ctrl+C.
+const FOOTER_VOCABULARY: [&str; 26] = [
+    "↑/↓", "↑", "↓", "←/→", "/", "·", "to", "navigate", "r", "retry", "enter", "approve", "esc", "close", "switch",
+    "search", "select", "tell", "claude", "next", "prompt", "blocked", "press", "ctrl-c", "again", "ctrl-d",
+];
+
+/// A row that can be a piece of the list's footer: nothing but its words and counts.
+fn footer_piece(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let mut words = lower.split_whitespace().peekable();
+    words.peek().is_some()
+        && words.all(|w| FOOTER_VOCABULARY.contains(&w) || w.len() <= 4 && w.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A safety interlock independent of parsing the choices, drawing the card or enabling menus.

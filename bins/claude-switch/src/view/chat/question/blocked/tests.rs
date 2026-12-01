@@ -900,6 +900,118 @@ fn the_list_holds_every_key_at_every_width_wherever_its_footer_wraps_with_or_wit
     }
 }
 
+/// [`narrow_list`] over its input box on a terminal so short that only the footer's last `kept`
+/// rows are above the box, the rest of the list in scrollback (review F19: a closed drawer dragged
+/// small keeps its terminal that size). Laid out by hand; not recorded at this size.
+fn footer_cut(cols: usize, marked: bool, hints: bool, kept: usize) -> Option<String> {
+    let fixture = narrow_list(cols, marked, true, true, hints);
+    let body: Vec<&str> =
+        fixture.lines().filter(|line| !line.starts_with("cursor ") && !line.starts_with('@')).collect();
+    // The input box's four rows end the screen; the footer's rows are right above them.
+    let above = body.len() - 4;
+    let footer = body[..above].iter().rev().take_while(|line| !line.is_empty()).count();
+    (kept <= footer).then(|| scrolled(&fixture, above - kept))
+}
+
+#[test]
+fn a_footer_cut_by_a_short_terminal_holds_every_key_and_stop() {
+    // The finding's own screen: "approve · Esc to close", the input box under it.
+    let fixture = footer_cut(42, false, true, 1).unwrap();
+    let screen = recorded(&fixture);
+    assert_eq!(screen.row_text(0).trim(), "approve · Esc to close", "{fixture}");
+    let mut count = 0;
+    for cols in 20..=60 {
+        for (marked, hints) in [(false, false), (false, true), (true, false), (true, true)] {
+            for kept in 1.. {
+                let Some(fixture) = footer_cut(cols, marked, hints, kept) else { break };
+                let name = format!("{cols} columns, marked {marked}, r and Enter {hints}, {kept} footer rows");
+                let screen = recorded(&fixture);
+                assert!(
+                    screens::blocked_seen(&screen).is_some(),
+                    "{name}
+{fixture}"
+                );
+                assert!(crate::view::chat::submission::screen::menu(&screen), "{name}");
+                assert!(!crate::view::chat::submission::screen::clean_prompt(&screen), "{name}");
+                let mut f = Live::new();
+                f.turn();
+                f.draw(&fixture);
+                let now = f.now;
+                AppState::chat_stop(f.tab(), now);
+                assert!(f.writes().is_empty(), "{name}: Stop before any tick");
+                let (gate, reason) = f.pass(QUIET);
+                assert_eq!(gate, Gate::Check, "{name}");
+                assert!(reason.is_some(), "{name}");
+                for key in [ENTER, b"r".as_slice(), ESC] {
+                    assert!(crate::view::chat::submission::write(f.tab(), key, "").is_err(), "{name}: no key");
+                }
+                f.send("later");
+                let now = f.now;
+                AppState::chat_send(f.tab(), now, true);
+                AppState::chat_stop(f.tab(), now);
+                assert!(f.writes().is_empty(), "{name}: no send, no Stop");
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 200, "{count} screens");
+}
+
+#[test]
+fn a_short_terminal_showing_the_end_of_a_reply_still_sends() {
+    use crate::view::chat::submission::screen::{clean_prompt, menu};
+    // A blank row over the input box: nothing there can be a cut footer.
+    let rule = "─".repeat(40);
+    let fixture = format!(
+        "cursor 3 2
+@size 40 6
+@modes paste
+by the test and the build.
+
+{rule}
+❯ 
+{rule}
+  ⏵⏵ auto mode on
+"
+    );
+    let screen = recorded(&fixture);
+    assert_eq!(screens::blocked_seen(&screen), None);
+    assert!(!menu(&screen) && clean_prompt(&screen));
+    // Nor without it, in words no footer uses.
+    let fixture = format!(
+        "cursor 2 2
+@size 40 5
+@modes paste
+by the test and the build.
+{rule}
+❯
+{rule}
+  ⏵⏵ auto mode on
+"
+    );
+    assert_eq!(screens::blocked_seen(&recorded(&fixture)), None);
+    // A piece of a footer there is held, with a word of its own, whoever wrote it.
+    let fixture = format!(
+        "cursor 2 2
+@size 40 5
+@modes paste
+  to close
+{rule}
+❯ 
+{rule}
+  ⏵⏵ auto mode on
+"
+    );
+    let screen = recorded(&fixture);
+    assert_eq!(screens::blocked_seen(&screen), Some(screens::BlockedSeen::Cut));
+    let mut f = Live::new();
+    f.draw(&fixture);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::ShortTerminal)));
+    f.send("later");
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().error, Some(Reason::ShortTerminal.label()));
+}
+
 #[test]
 fn a_footer_quoted_high_in_the_conversation_holds_no_card_key() {
     // Claude showing a recorded screen: the footer is far above the input box, where the live
@@ -1008,6 +1120,7 @@ fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen) 
     let reason = match seen {
         screens::BlockedSeen::Dialog => Reason::Menu,
         screens::BlockedSeen::Undecided => Reason::BlockedFooter,
+        screens::BlockedSeen::Cut => Reason::ShortTerminal,
     };
     let screen = recorded(fixture);
     assert_eq!(screens::blocked_seen(&screen), Some(seen), "{name}\n{fixture}");

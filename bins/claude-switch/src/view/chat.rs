@@ -77,6 +77,10 @@ pub enum Reason {
     /// A line like the blocked-calls list's footer is just above the input, and nothing tells
     /// whether it is the list's or quoted (`question::screens::BlockedSeen::Undecided`).
     BlockedFooter,
+    /// Claude Code's terminal is so short that every row above its input box has text and could
+    /// be the end of the blocked-calls list's footer, its start scrolled off
+    /// (`question::screens::BlockedSeen::Cut`).
+    ShortTerminal,
 }
 
 impl Reason {
@@ -97,6 +101,9 @@ impl Reason {
                  quoted in a reply, and Chat cannot tell which. If no list is open, send this message from \
                  the terminal; Chat sends again once Claude's answer has pushed that line up."
             }
+            Self::ShortTerminal => {
+                "Claude Code's terminal is too short for Chat to read what is above its input. Make                  the terminal taller, or send this message from the terminal."
+            }
         }
     }
 
@@ -105,6 +112,7 @@ impl Reason {
         match seen {
             question::screens::BlockedSeen::Dialog => Self::Menu,
             question::screens::BlockedSeen::Undecided => Self::BlockedFooter,
+            question::screens::BlockedSeen::Cut => Self::ShortTerminal,
         }
     }
 }
@@ -330,6 +338,10 @@ pub struct Chat {
     /// When a key last went to a shell shown in the drawer: the keyboard then does not go to
     /// Claude's terminal by itself, where the next key meant for the shell would land.
     shell_typed_at: Option<Instant>,
+    /// Claude Code took the drawer back from a shell that had the keyboard: what the user types
+    /// next was meant for the shell, so no part of Chat takes a key, a text or a paste until they
+    /// click (review F6, 2026-12-01). True once a key was swallowed: the composer says why.
+    shell_keys_held: Option<bool>,
     /// When a key last went to the message box: the terminal does not take the keyboard from
     /// someone typing there.
     typed_at: Option<Instant>,
@@ -933,6 +945,7 @@ impl Chat {
     pub(super) fn keeps_keyboard(&self, now: Instant) -> bool {
         self.typed_at.is_some_and(|at| now.saturating_duration_since(at) < TYPING)
             || self.shell_typed_at.is_some_and(|at| now.saturating_duration_since(at) < TYPING)
+            || self.shell_keys_held.is_some()
             || !self.editor.text.trim().is_empty()
             || !self.chips.is_empty()
             || !self.question.field.text().is_empty()

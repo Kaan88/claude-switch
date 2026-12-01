@@ -167,6 +167,9 @@ impl AppState {
             return false;
         }
         let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
+        if chat.hold_shell_key() {
+            return true;
+        }
         // A card stands where the composer is: its hidden draft takes no paste.
         if !chat.locked() && !chat.question.docked() {
             chat.paste_clipboard(false);
@@ -223,6 +226,7 @@ impl AppState {
         }
         if let Some(pane) = &mut tab.pane {
             pane.chat.drawer_focus = false;
+            pane.chat.release_shell_keys();
             pane.chat.resizing = None;
             pane.chat.commands.open = false;
             pane.chat.recall.cancel_load();
@@ -402,6 +406,7 @@ impl AppState {
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);
             let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes);
+            tab.stop_hidden_shell_pointers();
             if tool {
                 // Chat says Claude Code may be waiting and cannot show why: keep what it read.
                 super::screen_report::save(tab, now, super::Reason::Tool.label());
@@ -491,6 +496,10 @@ impl AppState {
         if !self.chat_takes_input() {
             return false;
         }
+        // Keys typed for a shell Claude Code took the drawer from go nowhere, Enter above all.
+        if self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).is_some_and(|pane| pane.chat.hold_shell_key()) {
+            return true;
+        }
         self.clear_session_text_focus();
         if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) {
             pane.chat.typed_at = Some(cx.now());
@@ -570,6 +579,9 @@ impl AppState {
             return false;
         }
         let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
+        if chat.hold_shell_key() {
+            return true;
+        }
         chat.typed_at = Some(cx.now());
         if super::question::text(chat, text) {
             return true;
@@ -648,6 +660,8 @@ impl AppState {
         let Some(tab) = self.tabs.shown_mut() else { return false };
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.recall.cancel_load();
+        // A click says where the keyboard goes: keys held for a shell are let go.
+        chat.release_shell_keys();
         use super::question::Hit as Q;
         if !matches!(target, Some(Target::Chat(Control::Question(Q::Preview | Q::CopyPreview)))) {
             chat.question.previews.unselect();

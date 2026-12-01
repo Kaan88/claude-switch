@@ -272,6 +272,21 @@ impl Tab {
         Some(p.chat.drawer_pane()).filter(|id| *id != MAIN && self.panes.get(*id).is_some())
     }
 
+    /// A drag or a press reported to a program in a shell Chat's drawer no longer shows ends
+    /// there: its release goes to the pane shown now. The drawer goes back to Claude's terminal by
+    /// itself whenever Claude Code asks for something (review F43, 2026-12-01).
+    pub fn stop_hidden_shell_pointers(&mut self) {
+        if self.pane.as_ref().is_none_or(|p| !p.chat.enabled) {
+            return;
+        }
+        let shown = self.focused_pane();
+        for (id, t) in &mut self.panes.extra {
+            if *id != shown && (t.selecting || t.reported.is_some()) {
+                t.stop_pointer();
+            }
+        }
+    }
+
     pub fn focused_term(&self) -> &Term {
         let id = self.focused_pane();
         self.panes.get(id).unwrap_or(&self.term)
