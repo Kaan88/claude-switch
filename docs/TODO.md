@@ -448,6 +448,60 @@ as the second account, Windows Terminal, the desktop hand-over.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short
   session but still waits for 475K if the session has already passed 200K.
 
+## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
+
+- **A new session's tab lost its terminal and never recovered; Chat shows it empty.** Session
+  "Turkish subtitle translation Nine to Six Episode 10", started fresh in `Documents\Sfera` as
+  kweb. Evidence collected at 23:35: transcript
+  `~/.claude/projects/C--Users-kaank-Documents-Sfera/af386738-c2e4-4ba6-be0e-01f5c4f60c34.jsonl` is
+  not empty (414 lines, 87 replies, 23:25 to 23:35 local, still growing while read); Claude Code
+  2.1.333 pid 31908 is alive, a child of Switch (pid 19064), started 23:24 with no arguments (a new
+  session, so Switch had no id at launch); its `kweb/cli/sessions/31908.json` is in order (`sessionId`
+  af386738, cwd Sfera, `status` busy), shaped exactly like the seven other tabs' records. Yet
+  `terminal-tabs.json` holds those seven and not this one, so the tab never got its id
+  (`saved_id` in `resume_tabs.rs` needs `resume_id`, `session` or `last_verified`). The likely
+  cause: `identify_tabs` skips a tab whose `term.running()` is false, so if Switch took the pty
+  as ended ("lost connection") the live process was never matched (`live_id`) and Chat had no
+  transcript. To find: why the pty read stopped while the process lives (no Switch log exists for
+  this; there is no "lost connection" text in Switch, so it was the owner's words for a dead or
+  blank tab), and make a tab whose process still runs recover (re-attach or say so), and save
+  such a tab once its id is known. Also: Switch had restarted at 22:56 (all other tabs resumed
+  then).
+- **Workflow rows sit below the agents; running ones belong at the top with the running agents.**
+  The Agents page and Chat's Background draw an "Agents" heading, then a separate "Workflows"
+  heading after it (`side/workflows.rs:216`, called from `side/paint.rs:595`; screenshots
+  `12-workflows-*` show the empty "Agents" heading above). Wanted: running and waiting workflows
+  sorted in with the running agents, finished ones with the finished.
+- **"Clock still shows."** Not yet clear which clock: no earlier request about a clock was found in
+  the TODO, CHANGELOG, DESIGN or recent sessions. Candidates: the elapsed time on an agent card that
+  keeps counting (a Waiting agent keeps its timer: `agent_card.rs`, test "a waiting agent still
+  counts its time"), the workflow row's elapsed time, or a time in the tab or title bar. Ask the
+  owner which, with a screenshot.
+- **Session list: the account dot shows only while a session runs (or is unseen).** `list.rs:359`
+  draws the dot only `if flags.running || flags.unseen`, coloured by the tab's or running record's
+  account. Wanted: the account dot always (for a stopped session, the account it last ran as:
+  the verified owner record or marks), and a running session marked by something else (a row
+  highlight or a separate running mark).
+- **Typing is very slow, and worse under system load; other toolkit apps are fine.** Not measured
+  yet. Lead: since 0.1.11's "Less CPU" change Chat's checks run on events, input included
+  (CHANGELOG), so each key may run the gate's screen reads or other per-key work on the UI thread;
+  slowness that grows with system load points at work or waits per key rather than drawing. To
+  find: time one key in the composer (and in the terminal view, to see which one) with a trace of
+  what runs per key, compare with mdedit's field, and compare with 0.1.10.
+- **Starting a new session leaves the agent selection chip empty until one is picked.** Not yet
+  pinned to a place: Chat's model chip falls back to "Model ▾" (`composer.rs:572`), and the
+  handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),
+  so neither should be blank. Ask the owner for a screenshot of the empty chip and the way the
+  session was started (New session, the account menu, a handover).
+- **The toolkit session was compacted by Claude Code, not handed over by Switch.** Owner's
+  question, 2026-12-01. Session `eb8eeca8` (mds-wt/anim, kweb): `compact_boundary` at 23:34 local,
+  `trigger: auto`, `precomputed: true`, 367,490 tokens before and 44,735 after, out of a 400,000
+  window, so Claude Code's own automatic compaction at about 92%. `handover-starts.log` has no line
+  for this session at all, while three other tabs had automatic starts at 40% (160,000) that
+  evening. So Switch's automatic handover never tried this tab. To find: whether the tab
+  (restored at 22:56 with `--resume`) counts as one with Claude Code's compaction on, which DESIGN
+  says is not watched, or whether the watcher skipped it for another reason.
+
 ## Later (the owner's list)
 
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
