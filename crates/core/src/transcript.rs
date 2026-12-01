@@ -673,11 +673,14 @@ impl AgentFollow {
     /// the agent's own files give (its result, sidecar, final answer), never of a later
     /// notification or stop.
     fn settle(&mut self, view: &View) {
-        let end = self.end(view);
+        let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
+        // Claude Code marks the sidecar finished when the agent starts to wait, so once the notice
+        // is known and the agent's file shows it working again, that mark is no end.
+        let resumed = view.background.agent_waiting(&self.info.id) && !stopped;
+        let end = self.end(view, resumed);
         // The notice says it may resume on its own: it counts only while the agent's own newest
         // record is still its final answer. Once its file shows it working again it falls through
         // to the running evidence, and `end` ignores an end the notice overtook.
-        let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
         // A sidecar stop mark can only have been written after the agent stopped (a finish mark
         // is also written when it waits), so it ends a wait the notice alone still claims.
         let session =
@@ -702,12 +705,15 @@ impl AgentFollow {
 
     /// The session's notification first (a background agent's own report), then its foreground
     /// call's result, then the sidecar, then the end of its own transcript.
-    fn end(&self, view: &View) -> Option<(AgentEnd, EndSource)> {
+    fn end(&self, view: &View, resumed: bool) -> Option<(AgentEnd, EndSource)> {
         let result = || view.agent_results.get(self.info.tool_use_id.as_deref()?).map(|(_, end)| *end);
         view.background
             .agent_end(&self.info.id)
             .or_else(|| result().map(|end| (end, EndSource::Result)))
-            .or(self.sidecar_end.map(|end| (end, EndSource::Sidecar)))
+            .or(self
+                .sidecar_end
+                .filter(|end| !(resumed && *end == AgentEnd::Finished))
+                .map(|end| (end, EndSource::Sidecar)))
             .or(self.transcript_end.map(|end| (end, EndSource::Transcript)))
     }
 }

@@ -266,6 +266,27 @@ fn an_agent_that_works_again_after_the_notice_is_not_waiting_until_it_answers_ag
 }
 
 #[test]
+fn an_agent_that_works_again_is_not_finished_by_the_sidecar_mark_written_when_it_waited() {
+    let folder = Folder::new("resume-sidecar");
+    fs::write(folder.agent_file().with_extension("meta.json"), r#"{"finished":true}"#).unwrap();
+    let session = format!("{}{}{}", lines(0..2), lines(4..5), lines(2..3));
+    let mut reader = open(&folder, &session, &without_monitor());
+    assert!(agent(&reader).waiting);
+    let working = json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}});
+    append(
+        &folder.agent_file(),
+        &format!(
+            "{working}
+"
+        ),
+    );
+    reader.poll().unwrap();
+    let resumed = agent(&reader);
+    assert!(!resumed.waiting);
+    assert_eq!(resumed.end, None, "the finished mark is no end while the agent works again");
+}
+
+#[test]
 fn an_agent_that_stopped_on_a_handback_that_ends_the_turn_waits_on_the_notice() {
     let folder = Folder::new("handback");
     // Recorded shape: the last record is a SubagentHandback result with `toolEndsTurn`, no text.

@@ -158,6 +158,8 @@ pub(super) struct Background {
     /// background) by the agent id: SendMessage may address an agent by either.
     agent_call_names: BTreeMap<String, String>,
     agent_names: BTreeMap<String, String>,
+    /// The agent a launch result named, by the Agent call's id, so a name read after it still links.
+    agent_launch_ids: BTreeMap<String, String>,
 }
 
 struct McpStart {
@@ -240,6 +242,9 @@ impl Background {
             self.agent_calls.insert(tool.into(), input["run_in_background"] == true);
             if let Some(name) = input["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 128) {
                 self.agent_call_names.insert(tool.into(), name.into());
+                if let Some(id) = self.agent_launch_ids.get(tool) {
+                    self.agent_names.insert(id.clone(), name.into());
+                }
             }
         }
         if matches!(name, "Bash" | "PowerShell")
@@ -285,6 +290,9 @@ impl Background {
                 && self.launched.get(id).is_none_or(|(old, _)| *old < at)
             {
                 self.launched.insert(id.into(), (at, kind));
+                if kind == LaunchKind::Agent {
+                    self.agent_launch_ids.insert(tool.into(), id.into());
+                }
                 if let Some(name) = self.agent_call_names.get(tool).cloned() {
                     self.agent_names.insert(id.into(), name);
                 }

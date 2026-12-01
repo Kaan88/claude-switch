@@ -59,7 +59,9 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("cs-transcript-{}-{nonce}", std::process::id()));
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("cs-transcript-{}-{nonce}-{n}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }

@@ -792,14 +792,14 @@ and sidecar metadata over 1 MiB is ignored.
 
 **Agent cards.** Chat's Details › Background and the terminal's Agents page use the same cards:
 title, type and model when known, depth, tool-call count, elapsed time, last tool and status.
-Click a card to open the agent's transcript. Both lists put running agents first, then sort each
+Click a card to open the agent's transcript. Both lists put running and waiting agents first, then sort each
 group by start time, newest first. Agents without a recorded start go last in their group.
 An update elsewhere in the conversation does not cancel a press on an agent card. Releasing
 over a different agent after the cards move, or after following a different session, opens nothing.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
-conversation, the Agents page) says one of running, finished or stopped (the word "Interrupted"
-or "Failed" when that is how it stopped) in a word beside its mark (◉, ✓, ■), and `?` Unknown only
+conversation, the Agents page) says one of running, waiting, finished or stopped (the word "Interrupted"
+or "Failed" when that is how it stopped) in a word beside its mark (◉, ◐, ✓, ■), and `?` Unknown only
 when nothing tells. Chat's card tooltip says where the state was read, and both panes explain
 Unknown on the card. Claude Code 2.1.332 marks only an end: its sidecar (`agent-<id>.meta.json`)
 gets `finished: true` when the agent ends (also when it is stopped, and also when it starts

@@ -30,7 +30,8 @@ impl AgentCalls {
 /// ended its turn (`stop_reason` `end_turn` or `stop_sequence`, no tool call) is its final report,
 /// Claude Code's "[Request interrupted by user]" an Esc; anything else means it was mid-step.
 /// `turn_ended` is set by a tool result flagged `toolEndsTurn` (a hand-back call that ends the
-/// agent's turn with no text after it) and cleared by any later record of the agent.
+/// agent's turn with no text after it) and cleared by the agent's next assistant or user record (attachments and
+/// system records leave it set).
 pub(super) fn agent_line(
     info: &mut Subagent,
     end: &mut Option<AgentEnd>,

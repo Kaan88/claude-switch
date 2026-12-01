@@ -77,7 +77,7 @@ pub struct Status {
 
 pub const WAITING_WHY: &str = "Its notification says it is waiting on its own background work.";
 const WAITING_OWN_WHY: &str =
-    "Its own transcript started background work that has not reported, after its final      answer.";
+    "Its own transcript started background work that has not reported, after its final answer.";
 const WAITING_EXITED_WHY: &str = "Claude Code exited while it waited on its own background work.";
 const WAITING_STALE_WHY: &str = "It was waiting on its own background work when last recorded; no running Claude Code is \
      known for this session.";
