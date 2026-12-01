@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Chat's panel has the Session view's tabs.** Tasks, Agents, Shells, Files and Outputs, each with
+  its count, replace the stacked sections; the Session view's Files page shows the lines added and
+  removed as Chat did, and its Files and Outputs tabs have counts too.
 - **MCP tasks are listed with the agents.** Server-side tasks such as OpenCode jobs moved from
   Shells to Agents (and Chat's Background section lists them after the agents). An OpenCode job's
   row has **Output**, which opens the job in the Workers tab, where its output streams.

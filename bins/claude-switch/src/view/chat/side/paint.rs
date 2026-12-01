@@ -544,24 +544,19 @@ impl Details {
                         first_line(name).to_owned()
                     };
                     let opens = file.file.as_ref().is_some_and(|f| f.supports_default_app());
-                    if f.sections {
-                        out.push(
-                            ITEM,
-                            Line::File {
-                                name: name.clone(),
-                                added: file.added,
-                                removed: file.removed,
-                                index,
-                                expanded,
-                                opens,
-                            },
-                        );
-                    } else {
-                        out.push(
-                            ROW,
-                            Line::Header { label: name.clone(), index, expanded, active: false, split: true, opens },
-                        );
-                    }
+                    // Chat's row, with the lines added and removed, on the Session view's page
+                    // too: the page's plain name row was the poorer of the two (owner, 2026-12-01).
+                    out.push(
+                        ITEM,
+                        Line::File {
+                            name: name.clone(),
+                            added: file.added,
+                            removed: file.removed,
+                            index,
+                            expanded,
+                            opens,
+                        },
+                    );
                     if expanded {
                         let top = out.height;
                         let suffix = if file.file.is_none() {

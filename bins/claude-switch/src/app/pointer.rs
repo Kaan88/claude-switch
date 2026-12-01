@@ -219,9 +219,11 @@ impl AppState {
             },
             Some(Target::Chat(crate::view::chat::Control::Editor)) => Cursor::Text,
             Some(Target::Chat(crate::view::chat::Control::Grip)) => Cursor::ResizeNs,
-            Some(Target::Chat(crate::view::chat::Control::Detail(_) | crate::view::chat::Control::Shells)) => {
-                Cursor::Hand
-            }
+            Some(Target::Chat(
+                crate::view::chat::Control::Detail(_)
+                | crate::view::chat::Control::SideTab(_)
+                | crate::view::chat::Control::Shells,
+            )) => Cursor::Hand,
             Some(Target::Dialog(crate::compact_dialog::EDITOR)) if matches!(self.dialog, Some(Dialog::Compact(_))) => {
                 Cursor::Text
             }

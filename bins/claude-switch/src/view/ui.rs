@@ -69,6 +69,8 @@ enum Action {
 
 #[derive(Default)]
 pub struct Ui {
+    /// The changed files the Details pages last listed, for the Files tab's count.
+    file_count: Option<usize>,
     page: Page,
     area: Rect,
     body: Rect,
@@ -272,6 +274,10 @@ impl Ui {
     }
 
     /// The colours of added and removed lines, from the window's terminal theme.
+    pub fn set_file_count(&mut self, count: Option<usize>) {
+        self.file_count = count;
+    }
+
     pub fn set_diff_colours(&mut self, diff: super::look::Diff) {
         self.diff = Some(diff);
     }
@@ -434,8 +440,8 @@ impl Ui {
                 (Page::Tasks, "Tasks", (width >= 365.0).then_some(m.tasks.len())),
                 (Page::Agents, "Agents", (width >= 365.0).then_some(m.agents.len() + m.mcp_tasks.len())),
                 (Page::Details(Side::Shells), "Shells", Some(m.shells.len())),
-                (Page::Details(Side::Files), "Files", None),
-                (Page::Details(Side::Outputs), "Outputs", None),
+                (Page::Details(Side::Files), "Files", self.file_count.filter(|_| width >= 365.0)),
+                (Page::Details(Side::Outputs), "Outputs", (width >= 365.0).then_some(m.output_list.len())),
             ];
             let needs = tabs.map(|(_, label, count)| {
                 p.measure(Face::Semibold, 12.0, label) + if count.is_some() { 29.0 } else { 4.0 }

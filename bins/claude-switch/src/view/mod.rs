@@ -601,6 +601,8 @@ impl AppState {
         if let Some(pane) = self.shown_pane(area.w) {
             pane.ui.set_diff_colours(diff);
             pane.ui.set_terminal_colours(scheme);
+            let files = pane.chat.details.file_count(&pane.model);
+            pane.ui.set_file_count(files);
             pane.ui.draw(p, pal, rects.2, &mut pane.model, mouse, cx.now(), motion);
             if let Some(deadline) = pane.ui.scroll_deadline() {
                 cx.wake_at(deadline);

@@ -153,6 +153,12 @@ impl Details {
     }
 
     /// Everything Chat's panel lists, whichever section is asked for.
+    /// How many changed files the Files list holds, when it was read for this transcript.
+    pub(in crate::view) fn file_count(&self, model: &Model) -> Option<usize> {
+        (self.generation == Some(model.generation) && self.files_revision == Some(model.revision))
+            .then_some(self.files.len())
+    }
+
     pub(in crate::view) fn refresh_all(&mut self, model: &Model, cwd: &Path) {
         self.refresh(model, cwd, Side::Files);
     }

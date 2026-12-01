@@ -25,6 +25,8 @@ pub enum Control {
     Grip,
     Panel,
     Detail(super::side::Hit),
+    /// A tab of Chat's panel: Tasks, Agents, Shells, Files or Outputs.
+    SideTab(super::Side),
     Shells,
     Editor,
     Attach,
@@ -756,6 +758,13 @@ impl AppState {
                 return;
             }
             Control::Detail(hit) => return self.detail_control(hit),
+            Control::SideTab(side) => {
+                if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+                    pane.chat.side = side;
+                    pane.chat.details.reset_scroll();
+                }
+                return;
+            }
             Control::Shells => {
                 self.select_shell(None);
                 return;

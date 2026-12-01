@@ -219,6 +219,40 @@ impl AppState {
             let clip = p.clip(l.side);
             p.fill(l.side, pal.pane);
             p.fill(Rect::new(l.side.x, l.side.y, p.px(), l.side.h), pal.line);
+            // The Session view's tabs, with their counts, over the page they choose (owner,
+            // 2026-12-01: one design for both, instead of Chat's stacked sections).
+            let m = &pane.model;
+            // Read the changed files for the Files tab's count, as the sections did on every draw
+            // (cheap when the transcript has not changed).
+            chat.details.refresh_all(m, &pane.cwd);
+            let files = chat.details.file_count(m);
+            let tabs = [
+                (Side::Tasks, "Tasks", Some(m.tasks.len())),
+                (Side::Agents, "Agents", Some(m.agents.len() + m.mcp_tasks.len())),
+                (Side::Shells, "Shells", Some(m.shells.len())),
+                (Side::Files, "Files", files),
+                (Side::Outputs, "Outputs", Some(m.output_list.len())),
+            ];
+            let row = Rect::new(l.side.x + 8.0, l.side.y + 8.0, (l.side.w - 16.0).max(0.0), 29.0);
+            let label = |(_, name, count): &(Side, &str, Option<usize>), with: bool| match count {
+                Some(n) if with && *n > 0 => format!("{name} {n}"),
+                _ => (*name).to_owned(),
+            };
+            let mut widths: Vec<f32> =
+                tabs.iter().map(|t| p.measure(Face::Semibold, 11.5, &label(t, true)) + 14.0).collect();
+            // Too narrow for the counts: the names alone.
+            let with = widths.iter().sum::<f32>() <= row.w;
+            if !with {
+                widths = tabs.iter().map(|t| p.measure(Face::Semibold, 11.5, &label(t, false)) + 14.0).collect();
+            }
+            let total = widths.iter().sum::<f32>().max(1.0);
+            let mut x = row.x;
+            for (t, w) in tabs.iter().zip(widths) {
+                let w = row.w * w / total;
+                let r = Rect::new(x, row.y, (w - 2.0).max(1.0), row.h);
+                hit(p, r, &label(t, with), Control::SideTab(t.0), chat.side == t.0);
+                x += w;
+            }
             detail_hits = chat.details.draw(
                 p,
                 pal,
@@ -226,7 +260,7 @@ impl AppState {
                     tab: tab_id,
                     area: l.side,
                     side: chat.side,
-                    sections: true,
+                    sections: false,
                     diff,
                     model: &pane.model,
                     cwd: &pane.cwd,

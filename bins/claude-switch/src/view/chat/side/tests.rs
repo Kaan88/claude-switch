@@ -209,7 +209,8 @@ fn painted_file_name_and_arrow_are_disjoint_and_removed_markdown_is_not_opened()
     assert_eq!(hits[1].1, Target::Chat(Control::Detail(open)));
     assert!(!hits[0].0.contains(hits[1].0.cx(), hits[1].0.cy()));
     let r = hits[1].0;
-    let pixel = (r.cy() as usize * bmp.width as usize + (r.right() - 10.0) as usize) * 4;
+    // Left of the icon: the right end holds the lines added and removed.
+    let pixel = (r.cy() as usize * bmp.width as usize + (r.x + 4.0) as usize) * 4;
     let [red, green, blue] = DARK.hover;
     assert_eq!(bmp.pixels[pixel..pixel + 4], [blue, green, red, 255], "the name independently paints the hover fill");
     assert!(matches!(activate(&mut pane, TAB, Side::Files, expand), Activated::None));
