@@ -201,28 +201,28 @@ markup5ever 0.40.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/cr
 mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472)
   Repository LICENSE -> text 17
 
 mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472)
   Repository LICENSE -> text 17
 
-mdshared-pty 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+mdshared-pty 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472)
   Repository LICENSE -> text 17
 
-mdshared-term 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+mdshared-term 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472)
   Repository LICENSE -> text 17
 
 mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472)
   Repository LICENSE -> text 17
 
-mdshared-ui 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+mdshared-ui 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472)
   Repository LICENSE -> text 17
 
 mdview-core 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99)
