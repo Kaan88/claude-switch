@@ -258,6 +258,7 @@ impl App for AppState {
                         self.next_poll = None;
                     } else {
                         self.poll_running();
+                        self.recount_if_due(now);
                         if self.check_workers_folder() {
                             cx.request_redraw_all();
                         }
