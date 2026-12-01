@@ -438,7 +438,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
             &claude_switch_core::rollover::Mode::OPTIONS.map(|(_, _, label)| label),
             st.config.compact.trigger.index(),
         )
-        .help("Agent: at a break from 90%, with its own note."),
+        .help("Agent: from 90%; needs a 1M-context model."),
         Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
     ]);
     rows

@@ -7,7 +7,8 @@
   then, with its own note on top of the handover; at the threshold Switch first asks it once for that
   note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
   asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
-  its current tool. The default, "At the threshold", works as before, with no hooks.
+  its current tool. The default, "At the threshold", works as before, with no hooks. The agent mode
+  needs a 1M-context model: a tab on a 200K window rolls over at the fixed point, and says so once.
 - **Handover pin fixes.** A new tab that closes before Claude Code writes its session no longer
   leaves the original marked "Handed over" to a session that never existed; and when the moved
   pin could not be saved yet, the kept original's notice says so instead of "Unpin it first".
