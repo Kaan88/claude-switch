@@ -466,6 +466,14 @@ as the second account, Windows Terminal, the desktop hand-over.
   1,200 lines over 20 files, took about one hour with five review rounds), about 4 to 6 hours
   of wall clock with 3 to 4 workers in parallel, plus live checks on Linux that need the owner
   or a Linux machine; the CI error list can move this either way.
+  With it: **carry a session between Windows and Linux** (owner, 2026-12-01: moves sessions
+  between the two by hand today). Like the carry to another account: copy the transcript with its
+  `subagents/` (agents and workflow runs), rename the project folder for the other side's cwd, and
+  rewrite `cwd` and paths by a mapping set once (for example `C:\Users\kaank\Desktop` =
+  `/home/kaan/Desktop`); then resume it there. One owner at a time: a live shared session folder
+  between the two is not an option (project slugs differ, pid files mean nothing across machines,
+  shared folders miss change events and locks, and the sign-in would be shared; `share.rs`
+  already refuses a network share).
 
 - **Maybe: Chat over Claude Code's JSON mode** (owner, 2026-12-01: a maybe, not planned). The
   desktop app does not drive a terminal: it runs Claude Code with `-p --input-format stream-json
