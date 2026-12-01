@@ -719,8 +719,10 @@ impl AppState {
     pub fn term_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let w = self.pump_terms();
         self.attention_tick(cx);
-        if w.output {
-            self.session_tick(cx, true);
+        // Output of the tab shown, or a title or end that redraws the strip: the tick a frame used
+        // to run. A hidden tab's output alone ticks at the wakes, as it did.
+        if w.output || w.strip || w.all {
+            self.session_tick(cx, w.output);
         }
         // Only a cursor that changed starts its blink again. A program that repaints around a
         // parked cursor (Claude Code's counter while it works) would otherwise cut every off

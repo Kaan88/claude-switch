@@ -42,6 +42,7 @@ impl App for AppState {
             PeekInput::Swallow => return,
             PeekInput::Redraw => {
                 self.refresh_pointer(cx);
+                self.session_tick(cx, false);
                 cx.request_redraw_all();
                 return;
             }
@@ -51,6 +52,8 @@ impl App for AppState {
         match event {
             Event::PointerMove { x, y } => {
                 if self.moved(cx, x, y) {
+                    // A drag can start or grow a selection, which the gate reads.
+                    self.session_tick(cx, false);
                     cx.request_redraw_all();
                 }
                 self.timers(cx);
@@ -289,6 +292,9 @@ impl App for AppState {
         self.attention_tick(cx);
         self.usage_warning_tick(cx.now());
         windowlook::apply(self, cx);
+        // What the frame used to run first: Chat's gate and the Session view see the input
+        // before it is drawn (a send from Enter goes now, not at the next wake).
+        self.session_tick(cx, false);
         cx.request_redraw_all();
         self.timers(cx);
     }
@@ -302,6 +308,7 @@ impl App for AppState {
             && self.space_released()
         {
             self.refresh_pointer(cx);
+            self.session_tick(cx, false);
             cx.request_redraw_all();
         }
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
@@ -319,6 +326,10 @@ impl App for AppState {
         if !matches!(m, Msg::Term | Msg::ChatClipboard) {
             self.autosave_soon(cx.now());
         }
+        // These tick themselves (the terminal's, the Session view's and the clipboard's wakes) or,
+        // for a worker's wake, when it changed something; every other message is followed by a
+        // frame, and the tick that a frame used to run comes here instead.
+        let tick = !matches!(m, Msg::Term | Msg::SessionView | Msg::ChatClipboard | Msg::Woke);
         match m {
             Msg::Woke => {
                 let changed = self.take_jobs()
@@ -341,6 +352,7 @@ impl App for AppState {
                     return;
                 }
                 if changed {
+                    self.session_tick(cx, false);
                     cx.request_redraw_all();
                 }
                 self.timers(cx);
@@ -407,6 +419,9 @@ impl App for AppState {
                     cx.request_redraw_all();
                 }
             }
+        }
+        if tick && !self.quit {
+            self.session_tick(cx, false);
         }
     }
 
