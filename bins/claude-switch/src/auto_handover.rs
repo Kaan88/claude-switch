@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{self, AutoHandover};
+use claude_switch_core::rollover;
 use claude_switch_core::transcript::{
     BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader,
 };
@@ -887,13 +888,22 @@ fn handover_line(
 /// Whether this sample calls for a handover now.
 /// Only tabs started with compaction off are sampled, so this holds whatever the setting is now:
 /// such a tab has nothing else to keep its context in bounds (Off then asks, as Ask first).
+/// The rule is `rollover::decide`'s fixed one (the threshold alone).
 fn due(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> Option<u8> {
-    if !sample.ended {
-        return None;
-    }
     let window = window(sample.model.as_deref(), sample.context, limits);
     let at = threshold(window, prefs.auto_percent, limits.percent);
-    (sample.context >= at).then(|| (sample.context * 100 / window.max(1)).min(100) as u8)
+    let facts = rollover::Facts {
+        mode: rollover::Mode::Fixed,
+        session: &sample.session,
+        context: sample.context,
+        band: rollover::band(window, at),
+        ended: sample.ended,
+        text: None,
+    };
+    match rollover::decide(&facts, &rollover::Chain::default(), Instant::now()) {
+        rollover::Decision::Roll { percent, .. } => Some(percent),
+        _ => None,
+    }
 }
 
 fn read(file: &std::path::Path) -> Option<(u64, Option<String>, bool)> {

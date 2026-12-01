@@ -1,0 +1,423 @@
+//! Rollover: when a tab whose Claude Code compaction is off moves on to a fresh session with a
+//! handover (owner, 2026-12-01: "Rollover", since the same agent carries on; internal names stay
+//! "handover").
+//!
+//! Two ways to choose the moment (Settings › Handovers, `compact.auto.trigger`):
+//! - [`Mode::Fixed`], the default and the behaviour before the redesign: an ended turn at or past
+//!   the threshold rolls over.
+//! - [`Mode::Agent`]: the agent ends a turn with [`MARKER`] at a natural break inside the window
+//!   (90 to 100% of the threshold) and its own note goes on top of the generated handover; at or
+//!   past the threshold an ended turn rolls over without a marker as before, after the agent was
+//!   asked once for its note; a turn that does not end is stopped at the forced point.
+//!
+//! Nothing here reads a file or writes to a terminal: the window gathers the [`Facts`], [`decide`]
+//! says what is due, and the window acts (as `goal::Goal::step`).
+use std::time::{Duration, Instant};
+
+/// The line an agent ends its turn with to say "roll over now". Plain ASCII: models may rewrite
+/// fancy brackets. Read like the goal's status line (`goal::signal`): the last line, literal, in a
+/// top-level paragraph.
+pub const MARKER: &str = "ROLLOVER: READY";
+/// The window opens at this share of the threshold; a marker before it is ignored.
+pub const OPEN_PERCENT: u64 = 90;
+/// A turn that does not end is stopped at this share of the threshold...
+pub const FORCE_PERCENT: u64 = 110;
+/// ...or this far below the context window, whichever comes first (the default threshold is 95%
+/// of the window, so 110% of it would be past the window).
+pub const FORCE_ROOM: u64 = 40_000;
+/// The agent's note is cut to this many characters, so the whole rollover stays one inline paste.
+pub const NOTE_CHARS: usize = 8_000;
+/// Loop guard: after a rollover a marker counts only once the new session has grown by this many
+/// tokens since it was first seen.
+pub const REGROW: u64 = 20_000;
+/// Loop guard: this many rollovers in one tab within [`CHAIN_SPAN`] and the next one asks first.
+pub const CHAIN_MAX: usize = 2;
+pub const CHAIN_SPAN: Duration = Duration::from_secs(30 * 60);
+
+/// Who chooses the moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The threshold alone, as before the redesign (the default until the owner switches).
+    #[default]
+    Fixed,
+    /// The agent, inside the window around the threshold.
+    Agent,
+}
+
+impl Mode {
+    pub const OPTIONS: [(Self, &'static str, &'static str); 2] =
+        [(Self::Fixed, "fixed", "At the threshold"), (Self::Agent, "agent", "Agent chooses the moment")];
+
+    pub fn index(self) -> usize {
+        Self::OPTIONS.iter().position(|(mode, _, _)| *mode == self).unwrap_or(0)
+    }
+
+    pub fn key(self) -> &'static str {
+        Self::OPTIONS[self.index()].1
+    }
+
+    pub fn parse(key: &str) -> Self {
+        Self::OPTIONS.iter().find(|(_, k, _)| *k == key).map_or(Self::Fixed, |(mode, _, _)| *mode)
+    }
+}
+
+/// The points that matter for one context window and threshold, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Band {
+    pub window: u64,
+    /// The window opens: a marker from here on brings the rollover forward.
+    pub open: u64,
+    /// The threshold: an ended turn rolls over here, marker or not.
+    pub at: u64,
+    /// A turn that does not end is stopped here. Never below the threshold: where the window
+    /// leaves no room past it, the band collapses onto the threshold.
+    pub force: u64,
+}
+
+pub fn band(window: u64, threshold: u64) -> Band {
+    let at = threshold;
+    let force = (at * FORCE_PERCENT / 100).min(window.saturating_sub(FORCE_ROOM)).max(at);
+    Band { window, open: at * OPEN_PERCENT / 100, at, force }
+}
+
+/// A marker found at the end of an answer, with the agent's note above it (cut to
+/// [`NOTE_CHARS`]); `None` when nothing but the marker was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marked {
+    pub note: Option<String>,
+}
+
+/// The marker an answer (the turn's last text) ends with, if any. Only its last non-empty line is
+/// read, and only as literal text of a top-level paragraph (not code, a quote or a list), as for
+/// the goal's status. A marker under a goal status that ends the work (met or blocked) is not
+/// one: the owner's rule is never both.
+pub fn marker(markdown: &str) -> Option<Marked> {
+    let text = markdown.trim_end();
+    let line = text.rsplit('\n').next()?;
+    if line.trim_end() != MARKER {
+        return None;
+    }
+    let at = text.len() - line.len();
+    if !crate::goal::top_level_text(text, at) {
+        return None;
+    }
+    let above = text[..at].trim_end();
+    if matches!(crate::goal::signal(above), Some(crate::goal::Signal::Met | crate::goal::Signal::Blocked(_))) {
+        return None;
+    }
+    Some(Marked { note: note(above) })
+}
+
+/// `text` as a note: trimmed, `None` when empty, cut to [`NOTE_CHARS`] at a line break where one
+/// is near.
+pub fn note(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= NOTE_CHARS {
+        return Some(text.to_owned());
+    }
+    let end = text.char_indices().nth(NOTE_CHARS).map_or(text.len(), |(i, _)| i);
+    let head = &text[..end];
+    // Prefer a whole line when one ends in the last fifth.
+    let head = head.rfind('\n').filter(|&i| i >= end * 4 / 5).map_or(head, |i| &head[..i]);
+    Some(format!("{}\n\n[The note was cut at {NOTE_CHARS} characters.]", head.trim_end()))
+}
+
+/// The rollover's first message: the agent's own note (labelled as such and unverified) above the
+/// generated handover, and one closing line to check the state and go on. Without a note the
+/// handover goes as it is: no automatic continue (owner, 2026-12-01).
+pub fn compose(note: Option<&str>, handover: &str) -> String {
+    let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) else { return handover.to_owned() };
+    format!("{NOTE_HEADING}\n\n{note}\n\n---\n\n{}\n\n---\n\n{CLOSING}\n", handover.trim_end())
+}
+
+pub const NOTE_HEADING: &str = "## The previous session's own rollover note (unverified)";
+pub const CLOSING: &str = "This is a rollover: the same work goes on in a fresh session. Check the state first \
+     (git status, re-read the files the note names), then continue with the note's next step.";
+
+/// What the watcher asks the agent in [`Mode::Agent`] when the threshold is reached without a
+/// marker: one turn to write its note.
+pub fn ask(percent: u8) -> String {
+    format!(
+        "Claude Switch: the context is at {percent}% of its window and this session will now roll over to a fresh \
+         one that continues the same work. Do not start anything new. Write your rollover note for the next \
+         session: what is done, what is in progress, what remains, and the next step. End your answer with a \
+         line that says only {MARKER}"
+    )
+}
+
+/// Whether `prompt` is the ask of [`ask`], whatever percentage it named.
+pub fn is_ask(prompt: &str) -> bool {
+    prompt.trim_start().starts_with("Claude Switch: the context is at ") && prompt.trim_end().ends_with(MARKER)
+}
+
+/// The rollovers of one tab, for the loop guard.
+#[derive(Clone, Debug, Default)]
+pub struct Chain {
+    times: Vec<Instant>,
+    /// The session rolled over from: its samples do not set the base.
+    from: Option<String>,
+    /// The session that followed and its context when first seen.
+    base: Option<(String, u64)>,
+}
+
+impl Chain {
+    /// A rollover of `from` was started now.
+    pub fn rolled(&mut self, from: &str, now: Instant) {
+        self.times.retain(|t| now.saturating_duration_since(*t) < CHAIN_SPAN);
+        self.times.push(now);
+        self.from = Some(from.to_owned());
+        self.base = None;
+    }
+
+    /// A sample of `session` at `context`: the first one after a rollover sets the base.
+    pub fn observe(&mut self, session: &str, context: u64) {
+        if self.from.as_deref().is_some_and(|from| !from.eq_ignore_ascii_case(session))
+            && self.base.as_ref().is_none_or(|(s, _)| !s.eq_ignore_ascii_case(session))
+        {
+            self.base = Some((session.to_owned(), context));
+        }
+    }
+
+    fn recent(&self, now: Instant) -> usize {
+        self.times.iter().filter(|t| now.saturating_duration_since(**t) < CHAIN_SPAN).count()
+    }
+
+    /// Whether a marker of `session` at `context` may count: the session grew enough since it
+    /// followed a rollover (always, for a session no rollover started).
+    fn grown(&self, session: &str, context: u64) -> bool {
+        match &self.base {
+            Some((s, base)) if s.eq_ignore_ascii_case(session) => context >= base.saturating_add(REGROW),
+            _ => true,
+        }
+    }
+}
+
+/// What the watcher knows of one sample of a tab's session.
+#[derive(Clone, Copy, Debug)]
+pub struct Facts<'a> {
+    pub mode: Mode,
+    pub session: &'a str,
+    pub context: u64,
+    pub band: Band,
+    /// The turn has ended, with no tool pending.
+    pub ended: bool,
+    /// The final text of the latest ended turn of the main transcript, past the point this
+    /// process attached; `None` otherwise.
+    pub text: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Wait,
+    /// Roll over now; `note` is the agent's own, from its marker.
+    Roll {
+        percent: u8,
+        note: Option<String>,
+    },
+    /// At or past the threshold without a marker ([`Mode::Agent`]): ask the agent once for its
+    /// note, then roll over.
+    AskNote {
+        percent: u8,
+    },
+    /// A turn that does not end reached the forced point ([`Mode::Agent`]).
+    Force {
+        percent: u8,
+    },
+    /// The loop guard: too many rollovers in a row, ask the user first.
+    AskUser {
+        percent: u8,
+    },
+}
+
+/// What is due for a sample. In [`Mode::Fixed`] exactly the rule before the redesign: an ended
+/// turn at or past the threshold rolls over, with no note, and nothing else.
+pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
+    let percent = (f.context * 100 / f.band.window.max(1)).min(100) as u8;
+    match f.mode {
+        Mode::Fixed => {
+            if f.ended && f.context >= f.band.at {
+                Decision::Roll { percent, note: None }
+            } else {
+                Decision::Wait
+            }
+        }
+        Mode::Agent if !f.ended => {
+            if f.context >= f.band.force {
+                Decision::Force { percent }
+            } else {
+                Decision::Wait
+            }
+        }
+        Mode::Agent => {
+            let marked =
+                f.text.filter(|_| f.context >= f.band.open && chain.grown(f.session, f.context)).and_then(marker);
+            if f.context < f.band.at && marked.is_none() {
+                return Decision::Wait;
+            }
+            if chain.recent(now) >= CHAIN_MAX {
+                return Decision::AskUser { percent };
+            }
+            match marked {
+                Some(Marked { note }) => Decision::Roll { percent, note },
+                None => Decision::AskNote { percent },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const T: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
+    fn facts(mode: Mode, context: u64, ended: bool, text: Option<&str>) -> Facts<'_> {
+        Facts { mode, session: S, context, band: band(1_000_000, 400_000), ended, text }
+    }
+
+    #[test]
+    fn the_band_opens_at_90_forces_at_110_and_collapses_at_the_200k_default() {
+        // The owner's example: a 400k threshold in a 1M window.
+        assert_eq!(band(1_000_000, 400_000), Band { window: 1_000_000, open: 360_000, at: 400_000, force: 440_000 });
+        // 110% would be past the window minus its room: the room wins.
+        assert_eq!(band(1_000_000, 950_000).force, 960_000);
+        // The 200k default (95% of the window): no room past the threshold, so the band collapses
+        // onto it; the window still opens at 90% of it.
+        assert_eq!(band(200_000, 190_000), Band { window: 200_000, open: 171_000, at: 190_000, force: 190_000 });
+        // A low threshold in a 200k window keeps its 110%.
+        assert_eq!(band(200_000, 100_000).force, 110_000);
+        // Clamped by the room, not by 110%.
+        assert_eq!(band(200_000, 150_000).force, 160_000);
+    }
+
+    #[test]
+    fn the_marker_is_the_literal_last_line_in_plain_prose() {
+        assert_eq!(
+            marker("Done with the parser.\n\nROLLOVER: READY"),
+            Some(Marked { note: Some("Done with the parser.".into()) })
+        );
+        assert_eq!(marker("ROLLOVER: READY  \n\n"), Some(Marked { note: None }));
+        for text in [
+            "rollover: ready",
+            "ROLLOVER: READY now",
+            "ROLLOVER: READY\nThen more.",
+            "```\nROLLOVER: READY\n```",
+            "    ROLLOVER: READY",
+            "> ROLLOVER: READY",
+            "- ROLLOVER: READY",
+            "- step\n  ROLLOVER: READY",
+            "<!-- example\nROLLOVER: READY",
+            "`ROLLOVER: READY`",
+            "⟦ROLLOVER: READY⟧",
+        ] {
+            assert_eq!(marker(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_marker_under_a_goal_status_that_ends_the_work_is_not_one() {
+        assert_eq!(marker("All done.\nGOAL STATUS: MET\nROLLOVER: READY"), None);
+        assert_eq!(marker("Stuck.\nGOAL STATUS: BLOCKED - no key\nROLLOVER: READY"), None);
+        // Waiting is no end of the work.
+        assert!(marker("Tests run.\nGOAL STATUS: WAITING - CI\nROLLOVER: READY").is_some());
+    }
+
+    #[test]
+    fn a_long_note_is_cut_at_a_line_near_the_cap() {
+        let long = format!("{}\n{}", "a".repeat(NOTE_CHARS - 100), "b".repeat(500));
+        let cut = note(&long).unwrap();
+        assert!(cut.starts_with(&"a".repeat(NOTE_CHARS - 100)));
+        assert!(!cut.contains('b'));
+        assert!(cut.ends_with("characters.]"));
+        let one_line = "é".repeat(NOTE_CHARS + 10);
+        assert_eq!(note(&one_line).unwrap().chars().filter(|c| *c == 'é').count(), NOTE_CHARS);
+        assert_eq!(note("  \n "), None);
+    }
+
+    #[test]
+    fn fixed_mode_is_the_old_rule() {
+        let now = Instant::now();
+        let chain = Chain::default();
+        for (context, ended, due) in
+            [(399_999, true, false), (400_000, false, false), (400_000, true, true), (900_000, false, false)]
+        {
+            let got = decide(&facts(Mode::Fixed, context, ended, Some("x\n\nROLLOVER: READY")), &chain, now);
+            let want = if due { Decision::Roll { percent: 40, note: None } } else { Decision::Wait };
+            assert_eq!(got, want, "{context} {ended}");
+        }
+        // A marker inside the window says nothing in fixed mode.
+        assert_eq!(decide(&facts(Mode::Fixed, 380_000, true, Some("ROLLOVER: READY")), &chain, now), Decision::Wait);
+    }
+
+    #[test]
+    fn an_ended_turn_at_the_threshold_without_a_marker_asks_for_the_note() {
+        let now = Instant::now();
+        let f = facts(Mode::Agent, 400_000, true, Some("Done."));
+        assert_eq!(decide(&f, &Chain::default(), now), Decision::AskNote { percent: 40 });
+        let f = facts(Mode::Agent, 400_000, true, Some("Done.\nROLLOVER: READY"));
+        assert_eq!(decide(&f, &Chain::default(), now), Decision::Roll { percent: 40, note: Some("Done.".into()) });
+    }
+
+    #[test]
+    fn a_marker_counts_only_inside_the_window_and_on_an_ended_turn() {
+        let now = Instant::now();
+        let chain = Chain::default();
+        let text = Some("Parser done; next the writer.\n\nROLLOVER: READY");
+        assert_eq!(decide(&facts(Mode::Agent, 359_999, true, text), &chain, now), Decision::Wait);
+        assert_eq!(
+            decide(&facts(Mode::Agent, 360_000, true, text), &chain, now),
+            Decision::Roll { percent: 36, note: Some("Parser done; next the writer.".into()) }
+        );
+        assert_eq!(decide(&facts(Mode::Agent, 380_000, false, text), &chain, now), Decision::Wait);
+        assert_eq!(decide(&facts(Mode::Agent, 380_000, true, Some("Parser done.")), &chain, now), Decision::Wait);
+    }
+
+    #[test]
+    fn a_turn_that_does_not_end_is_forced_at_the_forced_point() {
+        let now = Instant::now();
+        let chain = Chain::default();
+        assert_eq!(decide(&facts(Mode::Agent, 439_999, false, None), &chain, now), Decision::Wait);
+        assert_eq!(decide(&facts(Mode::Agent, 440_000, false, None), &chain, now), Decision::Force { percent: 44 });
+    }
+
+    #[test]
+    fn the_loop_guard_waits_for_growth_and_asks_after_two_rollovers_in_half_an_hour() {
+        let now = Instant::now();
+        let mut chain = Chain::default();
+        chain.rolled(S, now);
+        // The old session's samples set no base.
+        chain.observe(S, 370_000);
+        chain.observe(T, 365_000);
+        let marked = |context| Facts { session: T, ..facts(Mode::Agent, context, true, Some("n\n\nROLLOVER: READY")) };
+        // A new session that starts inside the window (a big handover) cannot roll over at once.
+        assert_eq!(decide(&marked(370_000), &chain, now), Decision::Wait);
+        assert_eq!(decide(&marked(385_000), &chain, now), Decision::Roll { percent: 38, note: Some("n".into()) });
+        // Past the threshold it rolls over anyway (the goal would stall otherwise)...
+        let plain = Facts { session: T, ..facts(Mode::Agent, 400_000, true, Some("n")) };
+        assert_eq!(decide(&plain, &chain, now), Decision::AskNote { percent: 40 });
+        // ...until two rollovers came within half an hour: then the user is asked.
+        chain.rolled(T, now + Duration::from_secs(600));
+        let later = now + Duration::from_secs(900);
+        assert_eq!(decide(&plain, &chain, later), Decision::AskUser { percent: 40 });
+        assert_eq!(
+            decide(&plain, &chain, now + CHAIN_SPAN + Duration::from_secs(1)),
+            Decision::AskNote { percent: 40 }
+        );
+    }
+
+    #[test]
+    fn the_note_goes_on_top_and_the_closing_line_last_only_with_a_note() {
+        assert_eq!(compose(None, "# Handover\n"), "# Handover\n");
+        assert_eq!(compose(Some("  "), "# Handover\n"), "# Handover\n");
+        let text = compose(Some("Next: the writer."), "# Handover\n");
+        assert!(text.starts_with(NOTE_HEADING));
+        assert!(text.find("Next: the writer.").unwrap() < text.find("# Handover").unwrap());
+        assert!(text.trim_end().ends_with(CLOSING));
+        assert!(is_ask(&ask(97)));
+        assert!(!is_ask("Continue toward the goal: x"));
+    }
+}
