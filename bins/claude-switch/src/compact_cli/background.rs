@@ -23,6 +23,7 @@ const MAX_NOTICE: usize = 1500;
 /// one line for the caller.
 pub(super) fn start(options: Options) -> Result<String, String> {
     let ready = super::ready(&options)?;
+    super::log_start(&ready.roots, &ready.config, &ready.session, &ready.account, "background command");
     // Read now: the plugin removes its focus file as soon as this returns.
     let focus = options.focus_file.as_deref().map(Path::new).map(super::focus_from_file).transpose()?;
     let label = super::name_of(&ready.roots, &ready.session);
@@ -169,6 +170,7 @@ fn parse_job(bytes: &[u8]) -> Result<(Options, String), String> {
     if !options.open || options.background || options.focus_file.is_some() || options.cwd.is_some() {
         return Err(invalid.into());
     }
+    options.job = true;
     options.focus = match &job["focus"] {
         serde_json::Value::Null => None,
         serde_json::Value::String(text) if text.len() <= 64_000 => Some(text.clone()),

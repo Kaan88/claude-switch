@@ -232,7 +232,9 @@ as the second account, Windows Terminal, the desktop hand-over.
       sources went on writing after the file (8142fc20, f7c49508, 38c0b871, ae870ddb twice;
       ae870ddb's second file was written during a tool call). `due()` takes an `EndTurn` as idle
       with background shells or agents live, and `BACKGROUND_WAIT` (:33, `wait_for_background`
-      :631) gives up after 120 s; it should not start while background work runs.
+      :631) does not give up: after 120 s it pauses with a toast and keeps waiting (corrected
+      2026-12-01). A file written during a tool call cannot come from `due()`, which needs an
+      ended turn with no tool pending: another path made it.
     - Empty window: 4 confirmed sessions with only a `/clear` and no first message (a9ad9065,
       372aa96a, 88f17392, 44927957), matching the handovers of 452d4f85, 83b8289c, 3595ff5e and
       ae870ddb; two were delivered by a retry minutes later. About 16 more files have no receiver
@@ -425,6 +427,72 @@ as the second account, Windows Terminal, the desktop hand-over.
     another app with formatting should keep its structure (headings, lists, bold, links, code,
     tables) as Markdown instead of flattening it to plain text. Read the clipboard's HTML format
     (`CF_HTML`) when present, convert it to Markdown, and fall back to plain text.
+
+- **Rollover: the agent chooses the moment** (owner, 2026-12-01; designed and reviewed by Fable,
+  not built). Replaces the fixed Auto Handover trigger: the agent ends its turn with a marker at a
+  natural break and Switch rolls over then, with the agent's own note on top. The aim is that no
+  work is lost in the first place.
+  - **Name: Rollover** (owner): "handover" suggests passing the work to someone else, but the same
+    agent carries on in a fresh session. User-facing texts become "Rollover", "Auto rollover",
+    "rollover note"; internal names (`handover_in_place.rs` etc.) are renamed later, apart from the
+    redesign. Not "Checkpoint" (Claude Code uses it for rewind), not "Compact" (`/compact`).
+  - **What the code does today** (Fable's review, checked): `due()` fires only on an ended turn with
+    no tool pending (`auto_handover.rs` `due`, `read`), and background work never ages out
+    (`wait_for_background`: after 120 s it pauses with a toast and keeps waiting). The real
+    unprotected case is a turn that never ends: nothing rolls over during it. The
+    `switch-compact` skill has `disable-model-invocation: true`, so the model cannot start it, but
+    Chat's Compact chip sends it by default; only the automatic path is logged. Switch has no hooks
+    and no `--append-system-prompt` today (DESIGN.md promises "no plugin hook"; `goal.rs` "never a
+    hook"); the only launch seam is `termapp.rs` (`auto_handover_env`).
+  - **Window, around the user's threshold** (owner): opens at 90% of it (360k for 400k); a marker
+    before that is ignored. At or above 100% an ended turn rolls over without a marker, as today
+    (otherwise a goal run stalls: the goal stops nudging at the threshold). The marker only brings
+    the rollover forward inside 90 to 100%. Forced point for a turn that does not end: the lower of
+    110% of the threshold and the window minus about 40k (the 200k default threshold is 95% of the
+    window, so 110% would be past it); the band collapses when it has no room. The force stops the
+    turn through the hook (not Esc, which kills a tool in flight) and never answers a permission
+    prompt.
+  - **Signal from Switch:** a model cannot see its token count. A static rule in the system prompt
+    (keeps the cached prefix), numbers only in the hook's line: "context at 37%, rollover window
+    open, hard limit 44%", once at 90% and once at 100%. The hook stays silent inside subagents.
+    The 5 s watcher writes a small per-session state file and the hook prints and consumes it
+    (`claude-switch.exe` is windowed and awkward to pipe). Tabs started before this keep the old
+    rule, so both paths live side by side.
+  - **Marker:** a plain ASCII line (models may rewrite `⟦ ⟧`), parsed by the goal's status-line
+    parser (`goal::signal`: literal line, top-level paragraph, not code or quote). It goes last, so
+    the goal reads no status and the carried goal continues; never together with MET or BLOCKED.
+    Accepted only from the latest ended turn of the main transcript, past the attach floor, inside
+    the window, once per session; stripped from the note. "Marker seen" holds the goal at once (the
+    goal polls at 1 s, the watcher at 5 s; otherwise the goal's nudge goes first). No marker in a
+    message that asks the user something.
+  - **The agent's note, on top of the generated part** (owner): the agent's last message above the
+    marker (not a file: a write outside the project brings back the permission lock), labelled
+    "the previous session's own note, unverified", capped at about 8k characters so the whole
+    rollover stays an inline paste (`IN_PLACE_INLINE`). At or above 100% without a marker, a Stop
+    hook asks once for the note. Without a note, no automatic continue.
+  - **Resume** (owner: yes, and the agent says what remains): the rollover text is already the new
+    session's first message; one closing line tells it to check the state (git status, re-read)
+    and then continue with the note's next step.
+  - **Guards:** never roll over with background agents, shells or MCP jobs running; at the force,
+    stop the turn, pause and tell the user, as today (reuse `goal_background`,
+    `wait_for_background`). Loop guard: ignore the marker until the new session has grown by a set
+    amount; after two rollovers in a chain within about 30 minutes, fall back to Ask first. Several
+    tabs: the in-place queue is ordered by headroom. Typing and open prompts are covered by the
+    existing checks (basis, `BOX_BUSY`, `held()`, `auto_blocked`).
+  - **Optimizations:** cache the per-part summaries from the moment the window opens, so only the
+    tail is summarized at the marker. Later, the summarizer may skip what the note covers.
+  - **Order:** (1) log every path (automatic, chip/skill, dialog, CLI) with context, window and
+    threshold; that may explain the early starts by itself. (2) The decision as one pure function in
+    `crates/core` (like `goal::decide`), `due()` calling it with no change in behaviour; tests first
+    (band table with the 200k clamp, parser cases, ended turn at 100% without marker, marker below
+    90% ignored, loop guard). (3) Without hooks: at the trigger, ask the agent once for its note
+    through the goal's send path, wait for that turn, then roll over with the capped note. (4) Hook
+    and system prompt at the launch seam: window, nudge, Stop-hook ask, forced stop; update
+    DESIGN.md. Behind a setting `fixed | agent` under `compact.auto`, removed after a week of clean
+    logs. All of `handover_in_place`, the background gate, Ask first and the skill stay; only
+    `due()`'s fixed rule goes.
+  - **Not checked:** any of Claude Code's hook behaviour (whether `--settings` takes hooks, whether
+    hooks fire in subagents, `continue:false` on PostToolUse); record it first.
 
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own

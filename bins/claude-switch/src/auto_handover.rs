@@ -821,22 +821,53 @@ pub fn account_limits(cli_dir: &std::path::Path, model: Option<&str>) -> Limits 
     }
 }
 
-/// One line per automatic handover started, in `handover-auto.log` beside config.json: when,
-/// which session, the context it read and the percentage set. Handover files do not say what
-/// made them, and early handovers were reported that this path should not make (owner,
-/// 2026-12-01): a file with no line here was made by hand (dialog, skill or command line). The
-/// log is started again once it passes 256 KiB. Nothing of the conversation is written.
-fn log_start(roots: &Roots, session: &str, percent: u8, set: Option<u8>) {
+/// One line per handover started, whatever started it, in `handover-starts.log` beside
+/// config.json: when, how (`automatic`, `automatic, asks first`, `dialog`, `command`, `background
+/// command`, with "from Claude Code" when the command ran in a Claude Code shell, as the plugin's
+/// skill and Chat's Handover chip do), which session, the context the transcript holds now
+/// against its window and threshold, and whether its turn had ended. Handover files do not say
+/// what made them, and early handovers were reported that the automatic path cannot make (owner,
+/// 2026-12-01). The log is started again once it passes 256 KiB. Nothing of the conversation is
+/// written.
+pub(crate) fn log_handover(
+    roots: &Roots,
+    how: &str,
+    session: &Session,
+    cli_dir: Option<&std::path::Path>,
+    set: Option<u8>,
+) {
     use std::io::Write;
     let Some(dir) = roots.config_file().parent().map(std::path::Path::to_owned) else { return };
-    let path = dir.join("handover-auto.log");
+    let line = handover_line(how, &session.id, read(&session.file), cli_dir, set);
+    let path = dir.join("handover-starts.log");
     let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
     let file = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path);
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let set = set.map_or("default".to_owned(), |p| format!("{p}%"));
     if let Ok(mut file) = file {
-        let _ = writeln!(file, "{secs} automatic session={session} context={percent}% threshold={set}");
+        let _ = writeln!(file, "{secs} {line}");
     }
+}
+
+fn handover_line(
+    how: &str,
+    session: &str,
+    sample: Option<(u64, Option<String>, bool)>,
+    cli_dir: Option<&std::path::Path>,
+    set: Option<u8>,
+) -> String {
+    let label = set.map_or("default".to_owned(), |p| format!("{p}%"));
+    let Some((context, model, ended)) = sample else {
+        return format!("{how} session={session} context=unread threshold={label}");
+    };
+    let limits = cli_dir.map(|dir| account_limits(dir, model.as_deref())).unwrap_or_default();
+    let window = window(model.as_deref(), context, &limits);
+    let at = threshold(window, set, limits.percent);
+    let percent = context * 100 / window.max(1);
+    let turn = if ended { "ended" } else { "running" };
+    format!(
+        "{how} session={session} context={context} ({percent}% of {window}) threshold={at} ({label}) turn={turn} model={}",
+        model.as_deref().unwrap_or("unknown")
+    )
 }
 
 /// Whether this sample calls for a handover now.
@@ -1094,6 +1125,11 @@ impl AppState {
             let Some(sampled) = t.auto.stamp else { return self.auto_retry(tab, session) };
             self.start_auto_handover(tab, source, account, percent, sampled);
         } else {
+            if let Source::Real(roots) = &self.source {
+                let cli_dir = claude_switch_core::account(&self.config, &account).ok().map(|a| a.cli_dir.clone());
+                let set = self.config.compact.auto_percent;
+                log_handover(roots, "automatic, asks first", &source, cli_dir.as_deref(), set);
+            }
             self.ask_tab_compact(tab, Some(&account));
             let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
             self.compact_notice(format!(
@@ -1105,7 +1141,8 @@ impl AppState {
     fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8, sampled: Stamp) {
         let Source::Real(roots) = &self.source else { return };
         let roots: Roots = roots.clone();
-        log_start(&roots, &session.id, percent, self.config.compact.auto_percent);
+        let cli_dir = claude_switch_core::account(&self.config, &account).ok().map(|a| a.cli_dir.clone());
+        log_handover(&roots, "automatic", &session, cli_dir.as_deref(), self.config.compact.auto_percent);
         let program = match crate::compact_runner::opencode() {
             Ok(program) => program,
             Err(e) => return self.auto_failed(tab, &session.id, &e),
@@ -1444,6 +1481,22 @@ mod tests {
             background: Background::Unchecked,
             attachment_epoch: 0,
         }
+    }
+
+    #[test]
+    fn the_start_log_says_how_with_the_context_against_window_and_threshold() {
+        let line = handover_line("command from Claude Code", "s1", Some((150_000, None, false)), None, Some(80));
+        assert_eq!(
+            line,
+            "command from Claude Code session=s1 context=150000 (75% of 200000) threshold=160000 (80%) turn=running model=unknown"
+        );
+        let line = handover_line("automatic", "s2", Some((420_000, Some("claude-opus-5-5".into()), true)), None, None);
+        assert!(line.starts_with("automatic session=s2 context=420000 ("), "{line}");
+        assert!(line.contains("turn=ended model=claude-opus-5-5"), "{line}");
+        assert_eq!(
+            handover_line("dialog", "s3", None, None, None),
+            "dialog session=s3 context=unread threshold=default"
+        );
     }
 
     #[test]

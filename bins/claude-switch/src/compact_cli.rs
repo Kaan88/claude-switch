@@ -31,6 +31,8 @@ struct Options {
     save: bool,
     /// Make and open the handover in a detached process and return at once.
     background: bool,
+    /// Read from a background job: its start was logged by the command that wrote it.
+    job: bool,
 }
 
 /// Why a run failed, and whether the running window has shown it already.
@@ -184,6 +186,9 @@ fn ready(options: &Options) -> Result<Ready, String> {
 /// background process to show; the foreground has printed it.
 fn run(options: Options) -> Result<Option<String>, Failed> {
     let Ready { roots, config, model, program, session, account } = ready(&options)?;
+    if !options.job {
+        log_start(&roots, &config, &session, &account, "command");
+    }
     let account = account.as_str();
     // The goal Switch keeps for the session, as the window last saved it, goes into the handover.
     let goal = Marks::load(&roots).ok().and_then(|marks| marks.goal(&session.id).map(str::to_owned));
@@ -240,6 +245,14 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         }
     }
     Ok(dropped)
+}
+
+/// The command's line in `handover-starts.log`; "from Claude Code" when it runs in a Claude
+/// Code shell (Claude Code sets `CLAUDECODE` there), as the plugin's skill and Chat's Handover chip do.
+fn log_start(roots: &Roots, config: &claude_switch_core::Config, session: &Session, account: &str, how: &str) {
+    let how = if std::env::var_os("CLAUDECODE").is_some() { format!("{how} from Claude Code") } else { how.to_owned() };
+    let cli_dir = claude_switch_core::account(config, account).ok().map(|a| a.cli_dir.clone());
+    crate::auto_handover::log_handover(roots, &how, session, cli_dir.as_deref(), config.compact.auto_percent);
 }
 
 fn note(dropped: Option<&str>) -> String {

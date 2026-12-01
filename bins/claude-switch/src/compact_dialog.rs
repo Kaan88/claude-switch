@@ -307,6 +307,12 @@ impl AppState {
             dialog.models = vec!["demo/summary-fast".into(), "demo/summary-thorough".into()];
             self.compact.models = Some(dialog.models.clone());
         } else {
+            if let Source::Real(roots) = &self.source {
+                let cli_dir =
+                    account.and_then(|a| claude_switch_core::account(&self.config, a).ok()).map(|a| a.cli_dir.clone());
+                let set = self.config.compact.auto_percent;
+                crate::auto_handover::log_handover(roots, "dialog", &dialog.session, cli_dir.as_deref(), set);
+            }
             dialog.load(self, false);
         }
         self.dialog = Some(Dialog::Compact(Box::new(dialog)));
