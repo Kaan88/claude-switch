@@ -64,9 +64,15 @@ pub(super) fn meta(value: &Value) -> Option<(NoticeKind, String)> {
 
 /// The attachment kinds that are shown, found without parsing the (often large) record.
 pub(super) fn shown_attachment(line: &[u8]) -> bool {
-    [&b"\"hook_non_blocking_error\""[..], b"\"hook_system_message\"", b"\"nested_memory\"", b"\"queued_command\""]
-        .iter()
-        .any(|kind| line.windows(kind.len()).any(|w| w == *kind))
+    [
+        &b"\"hook_non_blocking_error\""[..],
+        b"\"hook_system_message\"",
+        b"\"hook_stopped_continuation\"",
+        b"\"nested_memory\"",
+        b"\"queued_command\"",
+    ]
+    .iter()
+    .any(|kind| line.windows(kind.len()).any(|w| w == *kind))
 }
 
 /// A notice for an `attachment` record's `attachment`, if it is one Switch shows.
@@ -77,6 +83,12 @@ pub(super) fn attachment(attachment: &Value) -> Option<(NoticeKind, String)> {
         "hook_non_blocking_error" if !matches!(attachment["hookEvent"].as_str(), Some("Stop" | "SubagentStop")) => {
             let detail = text(&attachment["stderr"]).or_else(|| text(&attachment["stdout"])).unwrap_or_default();
             Some((NoticeKind::HookError, bounded(format!("{} hook error\n{detail}", hook()).trim_end())))
+        }
+        // A PostToolUse hook's `continue: false` (2.1.333, recorded 2026-12-01): the turn stops
+        // after the tool's result, with no answer and no Stop hook summary.
+        "hook_stopped_continuation" => {
+            let reason = text(&attachment["message"]).unwrap_or_else(|| format!("{} stopped the turn", hook()));
+            Some((NoticeKind::HookStopped, bounded(&reason)))
         }
         "hook_system_message" => {
             Some((NoticeKind::HookMessage, bounded(&format!("{}: {}", hook(), text(&attachment["content"])?))))

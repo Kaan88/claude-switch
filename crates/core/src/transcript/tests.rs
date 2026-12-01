@@ -1459,3 +1459,57 @@ fn a_subagents_sidecar_is_read_again_only_when_its_stamp_changed() {
     reader.refresh_agents(&mut Changes::default(), now).unwrap();
     assert_eq!(description(&reader).as_deref(), Some("fres2"));
 }
+
+#[test]
+fn the_final_answer_is_the_ended_turns_last_text_and_nothing_else() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let say = |text: &str, stop: &str| {
+        record(json!({"type":"assistant","message":{"role":"assistant","stop_reason":stop,
+            "content":[{"type":"text","text":text}]}}))
+    };
+    let tool = record(json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use",
+        "content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}));
+    fs::write(&path, prompt("go")).unwrap();
+    let answer = || Reader::chat_tail_answer(&path, 1 << 16).unwrap().1.map(|(_, text)| text);
+    assert_eq!(answer(), None, "the turn runs");
+    append(&path, say("Parser done.\n\nROLLOVER: READY", "tool_use"));
+    append(&path, &tool);
+    assert_eq!(answer(), None, "a text before a tool call is not the turn's end");
+    append(
+        &path,
+        record(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}})),
+    );
+    assert_eq!(answer(), None, "the turn goes on after the result");
+    append(&path, say("Writer done.\n\nROLLOVER: READY", "end_turn"));
+    assert_eq!(answer().as_deref(), Some("Writer done.\n\nROLLOVER: READY"));
+    append(&path, prompt("next"));
+    assert_eq!(answer(), None, "a new turn runs");
+}
+
+#[test]
+fn a_post_tool_use_hook_that_stops_the_turn_closes_it() {
+    // As Claude Code 2.1.333 recorded a PostToolUse hook's `continue: false` (2026-12-01): the
+    // tool's result, then this attachment, and nothing more.
+    let folder = Folder::new();
+    let path = folder.session();
+    fs::write(&path, prompt("go")).unwrap();
+    append(&path, tool("t1", "Read", json!({"file_path": "a"})));
+    append(
+        &path,
+        record(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}})),
+    );
+    let mut reader = Reader::open(&path, 1 << 16).unwrap();
+    assert!(!reader.chat().turn_closed());
+    append(
+        &path,
+        record(json!({"type":"attachment","attachment":{"type":"hook_stopped_continuation",
+        "message":"Rollover: stopped","hookName":"PostToolUse:Read","toolUseID":"t1","hookEvent":"PostToolUse"}})),
+    );
+    reader.poll().unwrap();
+    let chat = reader.chat();
+    assert!(chat.turn_closed());
+    assert!(chat.pending.is_none());
+    assert!(reader.items().any(|(_, item)| matches!(&item.kind,
+        ItemKind::Notice { kind: NoticeKind::HookStopped, text } if text == "Rollover: stopped")));
+}

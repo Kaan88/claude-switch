@@ -11,6 +11,12 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
     assert_eq!(read(serde_json::json!({"mode": "always"})).auto, AutoHandover::Off);
     assert_eq!(Preferences::read(&serde_json::json!({})).auto, AutoHandover::Off, "off unless chosen");
     assert!(!Preferences::read(&serde_json::json!({})).new_tab, "in place unless chosen");
+    use crate::rollover::Mode;
+    assert_eq!(Preferences::read(&serde_json::json!({})).trigger, Mode::Fixed, "the threshold unless chosen");
+    assert_eq!(read(serde_json::json!({"mode": "automatic", "trigger": "agent"})).trigger, Mode::Agent);
+    assert_eq!(read(serde_json::json!({"trigger": "whenever"})).trigger, Mode::Fixed);
+    let agent = Preferences { trigger: Mode::Agent, ..Default::default() };
+    assert_eq!(Preferences::read(&agent.json()), agent);
     let new_tab = Preferences { new_tab: true, ..Default::default() };
     assert_eq!(Preferences::read(&new_tab.json()), new_tab);
     let mut prefs = Preferences::default();

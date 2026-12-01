@@ -1262,7 +1262,8 @@ the folder's files only.
 
 **Settings → Handovers → Hand over automatically** is Off (the default), Ask first or Automatic.
 It applies only to the CLI tabs Claude Switch starts from then on; nothing outside the app
-changes (no plugin hook, no global or account setting). While it is on, those tabs start Claude
+changes (no plugin hook, no global or account setting; only the agent-chosen rollover gives its own
+tabs two hooks through `--settings`, below). While it is on, those tabs start Claude
 Code with `DISABLE_AUTO_COMPACT=1` in that process's environment only, which per Claude Code's
 docs turns off automatic (and idle) compaction and keeps manual `/compact`. Tabs started while it
 was off keep Claude Code's compaction and are not watched. A tab started with compaction off
@@ -1440,6 +1441,93 @@ these links (another window's lock or a damaged file) keeps them in memory: the 
 again up to three times, 5 seconds apart, and the next save carries them after that. A new tab
 that fails to start removes only its own links; an earlier handover's mark on the old session
 stays.
+
+### Rollover: the agent chooses the moment
+
+User-facing texts call a handover that continues the same work in a fresh session a
+**Rollover** (owner, 2026-12-01: "handover" suggests passing the work to someone else); the code
+keeps its handover names. **Settings → Handovers → Rollover moment** is **At the threshold**
+(`compact.auto.trigger: "fixed"`, the default) or **Chosen by the agent** (`"agent"`). The fixed
+mode is the rule above, unchanged. The decision for each sample is one pure function,
+`rollover::decide` in the core; the fixed mode is its threshold rule and nothing else.
+
+The agent mode works around the same threshold, as a band (`rollover::band`): the window opens
+at 90 % of the threshold (360K for 400K); the threshold itself (100 %) is where an ended turn
+rolls over with or without a marker, as before (otherwise a goal run would stall: the goal stops
+nudging there); and the forced point for a turn that never ends is the lower of 110 % of the
+threshold and the context window minus 40K, never below the threshold (with the 200K default,
+95 % of the window, the band has no room and collapses onto the threshold).
+
+The agent marks the moment by ending a turn with a line that says only `ROLLOVER: READY`. It is
+read as the goal's status line is (`goal::signal`): only the last non-empty line of the turn's
+final text, literal ASCII, in a top-level paragraph (not code, a quote, a list or a comment). A
+marker under a goal status line that ends the work (met, blocked) is no marker. It counts only
+from the latest ended turn of the main transcript, written past the point this process attached,
+inside the window, once per session. The text above it is the agent's **rollover note**, cut to
+8,000 characters (at a line break where one is near) so the whole rollover stays one inline
+paste. A marker inside the window brings the rollover forward; below the window it says nothing.
+
+At the threshold without a marker, and only where the handover runs by itself (Automatic, with
+the summary model's consent; Ask first opens the dialog at once as before), Switch asks the
+agent once for its note: one message, sent like a goal's reminder (the composer's own send,
+`echo_first`, with every check a reminder meets) once the session rests, and never while a
+subagent, a background shell or an MCP or background task is open. The message asks it not to
+start anything new, to write what is done, in progress and left with the next step, and to end
+with the marker. The handover waits for the turn that message starts (or 10 minutes); that
+turn's final text is the note, with the marker or without. With nothing to read in time it goes
+on without a note. The watcher's background gate applies as before: no rollover while
+background work runs.
+
+The note goes on top of the generated handover, under "The previous session's own rollover note
+(unverified)", and one closing line asks the new session to check the state first (git status,
+re-reading the files the note names) and then continue with the note's next step. Without a note
+the handover goes as it is, with no automatic continue. The start log says "automatic, with the
+agent's rollover note" for such a rollover.
+
+A goal holds as soon as the turn's final text carries a marker inside the window, and while the
+note is asked for or waited for ("waiting for the rollover"): the goal looks every second and the
+watcher every five, so otherwise the goal's reminder would go first.
+
+Loop guard: after a rollover the new session's marker counts only once its context has grown by
+20K since it was first seen (a large handover may start inside the window); after two rollovers
+in a tab within 30 minutes, that tab asks first (the dialog) from then on.
+
+**Hooks and the rule (agent mode only).** A model cannot see its token count, so Switch tells it.
+A Claude tab started with compaction off while the agent mode is chosen gets, for its own process
+only, `--settings` with Switch's hooks file (`rollover/hooks.json` beside config.json) and
+`--append-system-prompt` with a static rule (`rollover::RULE`: what the window is, when to end a
+turn with the note and the marker, and never before the window opens, in a subagent, in an answer
+that asks the user something, with background work running, or with a goal status). The rule has
+no numbers, so the cached prompt prefix stays; tabs started earlier keep what they had, so both
+ways live side by side. The options go before a `--` that ends Switch's own (a handover's first
+prompt). This is the only place where Switch gives Claude Code a hook: the fixed mode, the goal
+and every other launch stay without one. The hooks file names two hooks in exec form (no shell),
+both running `claude-switch.exe rollover-hook <post|stop> <state folder>`, which reads Claude
+Code's JSON on stdin and prints one line or nothing, never an error. The watcher leaves hints as
+one small file per session and kind in that folder, and the hook that acts on one takes it, so
+each is said once:
+
+- a line after the next tool call (PostToolUse `additionalContext`), once when the window opens
+  and once at the threshold: "Claude Switch: context at 37%, rollover window open, hard limit
+  44%." with the next step (numbers as shares of the context window);
+- the ask for the note while a turn runs past the threshold (Stop hook, `decision: block` with
+  the same request as the message above, never when `stop_hook_active`): the turn then goes on
+  to write the note and the marker, and its final text is the note even without the marker; the
+  watcher takes the hint back when it asks through the send instead;
+- the force at the hard limit (PostToolUse `continue: false`): the turn stops after the tool
+  that is running, never at a permission prompt, and a toast says so; the note is then asked
+  for through the send as above (Claude Code runs no Stop hook after a hook's stop).
+
+The hooks stay silent inside subagents (`agent_id` in the input) and for an input that names no
+session ID. All hints of a session are removed once it rolls over or is asked about with the
+dialog. Recorded with Claude Code 2.1.333 (2026-12-01, `claude -p` with Switch's own built
+program): hooks from `--settings` run, in shell and exec form; `additionalContext` reaches the
+model; the Stop hook's ask made the agent write its note and `ROLLOVER: READY`; PostToolUse's
+`continue: false` stops the turn after the tool's result, recorded as an `attachment` of type
+`hook_stopped_continuation` and nothing more. The transcript reader now takes that record as the
+turn's end (as an API error's notice) and shows it as a hook stop; the agent mode counts such a
+turn as ended. That hooks run inside subagents and carry `agent_id` is from Claude Code's hooks
+documentation, not recorded.
 
 ### Continuing in place
 

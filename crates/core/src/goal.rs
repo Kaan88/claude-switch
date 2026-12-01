@@ -149,9 +149,14 @@ pub fn signal(markdown: &str) -> Option<Signal> {
             }
         }
     };
-    // Ask Markdown only for a candidate. Require a top-level paragraph at the status:
-    // a lazy list/quote continuation, code example or HTML comment is not Claude speaking.
-    let at = text.len() - line.len();
+    // Ask Markdown only for a candidate.
+    top_level_text(text, text.len() - line.len()).then_some(signal)
+}
+
+/// Whether the byte `at` of `text` lies in literal text of a top-level paragraph: a lazy
+/// list/quote continuation, code example or HTML comment is not Claude speaking. Shared with the
+/// rollover marker (`rollover::marker`).
+pub(crate) fn top_level_text(text: &str, at: usize) -> bool {
     let mut depth = 0usize;
     let mut paragraph = false;
     for (event, span) in pulldown_cmark::Parser::new(text).into_offset_iter() {
@@ -165,11 +170,11 @@ pub fn signal(markdown: &str) -> Option<Signal> {
             }
             Event::Start(_) => depth += 1,
             Event::End(_) => depth = depth.saturating_sub(1),
-            Event::Text(_) if paragraph && depth == 1 && span.contains(&at) => return Some(signal),
+            Event::Text(_) if paragraph && depth == 1 && span.contains(&at) => return true,
             _ => {}
         }
     }
-    None
+    false
 }
 
 /// The section a handover gets for a session with a goal: the new chat learns the goal and the

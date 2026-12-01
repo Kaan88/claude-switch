@@ -46,6 +46,7 @@ mod opencode_workers;
 mod panes;
 mod recent_folders;
 mod resume_tabs;
+mod rollover_hook;
 mod run;
 mod session_marks;
 mod session_panel;
@@ -84,6 +85,9 @@ fn main() {
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|a| a == "compact").is_some() {
         std::process::exit(compact_cli::entry(args));
+    }
+    if args.next_if(|a| a == rollover_hook::COMMAND).is_some() {
+        std::process::exit(rollover_hook::entry(args));
     }
     let options = match cli_args::parse(args, cfg!(debug_assertions)) {
         Ok(options) => options,

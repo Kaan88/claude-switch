@@ -33,6 +33,7 @@ pub mod meaning;
 mod merge;
 pub mod naming;
 mod prompt_clean;
+pub mod rollover;
 pub mod running;
 pub mod sessions;
 pub mod settings_sync;

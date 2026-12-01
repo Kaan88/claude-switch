@@ -16,6 +16,9 @@ pub struct Preferences {
     pub auto: AutoHandover,
     /// The context percentage that triggers it; `None` is where Claude Code would compact.
     pub auto_percent: Option<u8>,
+    /// Who chooses the moment of an automatic rollover (`auto.trigger`): the threshold alone
+    /// (the default) or the agent, inside the window around it (`rollover`).
+    pub trigger: crate::rollover::Mode,
     /// Where a handover continues: false (the default) is in place, in the tab that runs the
     /// session (`/clear`, then the handover as the first message); true opens a new tab.
     pub new_tab: bool,
@@ -73,6 +76,7 @@ impl Preferences {
                 .as_u64()
                 .and_then(|n| u8::try_from(n).ok())
                 .filter(|n| AUTO_PERCENT.contains(n)),
+            trigger: value["auto"]["trigger"].as_str().map_or_else(Default::default, crate::rollover::Mode::parse),
             new_tab: value["continueIn"].as_str() == Some("newTab"),
             focus: FocusKind::ALL.map(|kind| {
                 value["focus"][kind.key()].as_str().and_then(super::clean_focus).filter(|t| t != kind.built_in())
@@ -85,7 +89,7 @@ impl Preferences {
             "model": self.model,
             "consents": self.consents,
             "defaultAgent": self.default_agent,
-            "auto": {"mode": self.auto.key(), "percent": self.auto_percent},
+            "auto": {"mode": self.auto.key(), "percent": self.auto_percent, "trigger": self.trigger.key()},
             "continueIn": if self.new_tab { "newTab" } else { "thisTab" },
             "focus": FocusKind::ALL
                 .iter()
