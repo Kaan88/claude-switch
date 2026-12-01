@@ -2700,7 +2700,7 @@ fn a_message_with_a_picture_carries_the_notice_once_or_leaves_it_pending() {
     use crate::view::chat::clipboard;
     let mut f = cleared_after_a_reminder();
     f.chat().editor.set("caption".into());
-    f.chat().chips.push(crate::view::chat::Chip::Clipboard(clipboard::Picture::sample(42)));
+    f.chat().chips.push(crate::view::chat::Chip::Clipboard(crate::view::chat::clipboard::Picture::sample(42)));
     let (ready, task) = clipboard::worker::Task::controlled();
     f.chat().handoff_tasks.push_back(task);
     let now = f.now;
@@ -2850,6 +2850,8 @@ fn sleepy() -> Live {
     f.tab().account = Some("main".into());
     f.tab().cwd = Some(std::env::temp_dir());
     f.app.config.idle_tabs.sleep_minutes = 30;
+    // The recorded screen shows the mode its session started in.
+    f.chat().launch_mode = Some("Auto");
     f
 }
 
@@ -2911,6 +2913,23 @@ fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
     let now = f.now;
     assert_eq!(f.app.sleep_hold(id, now), Some("a loop, timer or monitor may still wake it"));
     assert_eq!(unrest_for_memory(f.tab(), now, false), None, "its memory may still be given back");
+    // A pasted picture is not part of the draft that wake carries over (review F11).
+    let mut f = sleepy();
+    f.chat().chips.push(crate::view::chat::Chip::Clipboard(crate::view::chat::clipboard::Picture::sample(42)));
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("a picture waits in the message box"));
+    // A permission mode chosen with Shift+Tab lives only in the process (review F23).
+    let mut f = sleepy();
+    let rule = "─".repeat(20);
+    let screen =
+        format!("\x1b[2J\x1b[H\x1b[?2004h{rule}\r\n❯ \r\n{rule}\r\n  ⏸ plan mode on (shift+tab to cycle)\x1b[2;3H");
+    let now = f.now;
+    f.tab().term = crate::term::Term::empty((100, 40));
+    f.tab().term.feed(screen.as_bytes());
+    f.chat().output(now, true, false);
+    f.pass(SECOND * 2);
+    let now = f.now;
+    assert_eq!(f.app.sleep_hold(id, now), Some("a permission mode is set"));
     // Behind a minimized window the tab shown is trimmed, never ended: it would wake at once.
     let mut f = sleepy();
     f.pass(29 * MINUTE);
@@ -2930,6 +2949,60 @@ fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
     f.pass(24 * 60 * MINUTE);
     let now = f.now;
     assert!(f.app.memory_due(now, false).sleep.is_empty());
+}
+
+/// A tab left while its turn ran is read again by the memory look, so it becomes idle when the
+/// turn ends in the file (review F16: nothing else read a hidden tab).
+#[test]
+fn a_hidden_tab_left_in_a_turn_is_read_again_and_becomes_idle() {
+    use std::io::Write;
+    let dir = crate::testing::unique("cs-memory-hidden");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.jsonl");
+    let line = |v: serde_json::Value| format!("{v}\n");
+    std::fs::write(&path, line(rows::user("go")) + &line(rows::tool_use())).unwrap();
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().verified_path = Some(path.clone());
+    f.tab().pane.as_mut().unwrap().model =
+        crate::view::model::Model::new(crate::view::model::Source::File(path.clone()), dir.clone(), || {});
+    f.app.tabs.active = None;
+    let wait = |f: &mut Live, until: &dyn Fn(&mut Live) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !until(f) {
+            let pane = f.tab().pane.as_ref().unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never read: loaded {} err {:?} sample {:?} latest {:?} pending {:?} sess {:?}",
+                pane.model.loaded,
+                pane.model.error,
+                pane.model.chat.sample,
+                pane.model.chat.latest,
+                pane.model.chat.pending,
+                pane.model.session_id()
+            );
+            let now = f.now;
+            refresh_for_memory(f.tab(), now);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&mut f, &|f| f.tab().pane.as_ref().unwrap().model.loaded);
+    assert_eq!(unrest(&mut f, false), Some("a turn runs"), "left in a turn");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let result = serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}});
+    let end = line(result) + &line(rows::text("done"));
+    file.write_all(end.as_bytes()).unwrap();
+    wait(&mut f, &|f| unrest(f, false).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wake_that_keeps_failing_is_tried_less_and_less_often() {
+    let t = Instant::now();
+    let a = crate::tab_memory::Asleep::for_test(t);
+    let wait = |now| a.retry_after(now);
+    assert_eq!(wait(t), Duration::from_secs(2));
+    assert_eq!(wait(t + Duration::from_secs(30)), Duration::from_secs(10));
+    assert_eq!(wait(t + Duration::from_secs(120)), Duration::from_secs(30));
 }
 
 #[test]
@@ -2971,6 +3044,7 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
     f.tab().session = Some(session.id.clone());
     f.tab().resume_id = Some(session.id.clone());
     f.chat().editor.set("keep me".into());
+    f.chat().ultracode = true;
     f.app.tabs.active = None;
     f.app.sleep_tab(id);
     assert!(f.tab().term.pty.is_none());
@@ -2987,6 +3061,7 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
     let pane = tab.pane.as_ref().unwrap();
     assert!(!pane.chat.scripted, "a new pane, as for a reopened tab");
     assert_eq!(pane.chat.draft().map(|d| d.text), Some("keep me".into()));
+    assert!(pane.chat.ultracode, "the Ultracode switch is kept (review F23)");
 }
 
 #[test]

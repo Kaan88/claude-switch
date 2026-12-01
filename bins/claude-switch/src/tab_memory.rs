@@ -48,6 +48,47 @@ pub struct Asleep {
     /// Since when the wakes have failed, and whether the user was told.
     failing_since: Option<Instant>,
     reported: bool,
+    /// Its Claude Code was asked to leave and its program is not yet dropped (review F46).
+    leaving: Option<Leaving>,
+}
+
+/// A gentle end: `/exit` typed at the idle prompt, Enter a moment later (as one write it would be
+/// taken for a paste), the program dropped once it has gone or after [`LEAVE_GRACE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Leaving {
+    since: Instant,
+    entered: bool,
+}
+
+/// How long Claude Code has to leave on its own before the program is ended as closing the tab
+/// ends it (it saves its state, runs its SessionEnd hook and lets its lock go).
+const LEAVE_GRACE: Duration = Duration::from_secs(8);
+/// The pause between the typed `/exit` and its Enter, and how often a leaving tab is looked at.
+const LEAVE_STEP: Duration = Duration::from_secs(1);
+
+impl Asleep {
+    #[cfg(test)]
+    pub(crate) fn for_test(failing_since: Instant) -> Self {
+        Self {
+            session: String::new(),
+            account: String::new(),
+            failed: None,
+            failing_since: Some(failing_since),
+            reported: false,
+            leaving: None,
+        }
+    }
+
+    /// How long a failed wake waits before the next try: soon while the ended process may still be
+    /// on its way out, then slower for a session that is open somewhere else (review F45: each try
+    /// scans the running sessions on the window's thread).
+    pub(crate) fn retry_after(&self, now: Instant) -> Duration {
+        match now.saturating_duration_since(self.failing_since.unwrap_or(now)) {
+            d if d < STILL_RUNNING => WAKE_RETRY,
+            d if d < 6 * STILL_RUNNING => 5 * WAKE_RETRY,
+            _ => 15 * WAKE_RETRY,
+        }
+    }
 }
 
 /// How soon a wake that failed is tried again while the tab is wanted (the process that was ended
@@ -98,17 +139,26 @@ impl AppState {
     /// every call. `minimized`: the window is, and its shown tab counts as hidden.
     pub(crate) fn memory_tick(&mut self, now: Instant, minimized: bool) {
         let woken = self.wake_wanted(now);
-        if self.memory_look.is_some_and(|at| at > now) && !woken {
+        let leaving = self.finish_leaving(now);
+        if self.memory_look.is_some_and(|at| at > now) && !woken && !leaving {
             return;
         }
         let asleep = self.tabs.list.iter().any(|t| t.memory.asleep.is_some());
         let watched = !self.source.is_demo() && self.tabs.list.iter().any(|t| t.pane.is_some() && t.term.running());
         // A wake that failed is tried again soon; otherwise the next look.
-        let retry = self.tabs.list.iter().any(|t| t.memory.asleep.is_some() && self.tab_wanted(t));
+        let retry = self
+            .tabs
+            .list
+            .iter()
+            .filter_map(|t| t.memory.asleep.as_ref().filter(|_| self.tab_wanted(t)))
+            .map(|a| a.retry_after(now))
+            .min();
+        let leaving = self.tabs.list.iter().any(|t| t.memory.asleep.as_ref().is_some_and(|a| a.leaving.is_some()));
         self.memory_look = match (watched || asleep, retry) {
-            (_, true) => Some(now + WAKE_RETRY),
-            (true, false) => Some(now + LOOK),
-            (false, false) => None,
+            _ if leaving => Some(now + LEAVE_STEP),
+            (_, Some(after)) => Some(now + after),
+            (true, None) => Some(now + LOOK),
+            (false, None) => None,
         };
         if !watched {
             return;
@@ -131,7 +181,8 @@ impl AppState {
 
     /// One look at every tab's idle time: what is to be done now.
     pub(crate) fn memory_due(&mut self, now: Instant, minimized: bool) -> Due {
-        let shown = if minimized { None } else { self.tabs.active };
+        let active = self.tabs.active;
+        let shown = if minimized { None } else { active };
         let prefs = self.config.idle_tabs;
         let sleep_after = Duration::from_secs(u64::from(prefs.sleep_minutes) * 60);
         let mut due = Due::default();
@@ -141,6 +192,10 @@ impl AppState {
             let may_sleep =
                 prefs.sleep_minutes > 0 && Some(id) != self.tabs.active && self.sleep_hold(id, now).is_none();
             let Some(tab) = self.tabs.get_mut(id) else { continue };
+            if Some(id) != active {
+                // Nothing else reads a hidden tab's transcript (review F16).
+                crate::view::chat::goal::refresh_for_memory(tab, now);
+            }
             let idle = (Some(tab.id) != shown && crate::view::chat::goal::unrest_for_memory(tab, now, false).is_none())
                 .then(|| crate::view::chat::goal::activity(tab))
                 .flatten();
@@ -165,6 +220,12 @@ impl AppState {
         }
         if let Some(why) = crate::view::chat::goal::unrest_for_memory(tab, now, true) {
             return Some(why);
+        }
+        if tab.pane.as_ref().is_some_and(|pane| pane.chat.holds_pictures()) {
+            return Some("a picture waits in the message box");
+        }
+        if tab.pane.as_ref().is_some_and(|pane| pane.chat.mode_changed_on(&tab.term.screen)) {
+            return Some("a permission mode is set");
         }
         let session = tab.resume_id.as_deref().filter(|id| tab.session.as_deref() == Some(*id));
         let Some(session) = session else { return Some("its session is not verified") };
@@ -194,9 +255,39 @@ impl AppState {
     pub(crate) fn sleep_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return };
-        tab.memory.asleep = Some(Asleep { session, account, failed: None, failing_since: None, reported: false });
-        // Dropping the terminal's program ends it and what shares its console (MCP servers, shells).
-        drop(tab.term.pty.take());
+        let mut asleep = Asleep { session, account, failed: None, failing_since: None, reported: false, leaving: None };
+        if tab.term.running() {
+            // Asked to leave first (review F46); the program is dropped when it has, or in time.
+            tab.term.write(b"/exit");
+            asleep.leaving = Some(Leaving { since: Instant::now(), entered: false });
+        } else {
+            drop(tab.term.pty.take());
+        }
+        tab.memory.asleep = Some(asleep);
+    }
+
+    /// Follows the sleeping tabs that were asked to leave: Enter after the typed `/exit`, and the
+    /// program dropped (ending what shares its console: MCP servers, shells) once it has gone, or
+    /// after [`LEAVE_GRACE`] as closing the tab ends it. True while some are still leaving.
+    pub(crate) fn finish_leaving(&mut self, now: Instant) -> bool {
+        let mut any = false;
+        for tab in &mut self.tabs.list {
+            let Some(asleep) = tab.memory.asleep.as_mut() else { continue };
+            let Some(mut leaving) = asleep.leaving else { continue };
+            let waited = now.saturating_duration_since(leaving.since);
+            if !tab.term.running() || waited >= LEAVE_GRACE {
+                asleep.leaving = None;
+                drop(tab.term.pty.take());
+                continue;
+            }
+            if !leaving.entered && waited >= LEAVE_STEP {
+                tab.term.write(b"\r");
+                leaving.entered = true;
+                asleep.leaving = Some(leaving);
+            }
+            any = true;
+        }
+        any
     }
 
     /// The tab is wanted: shown, or something of Switch's is to go to it (a goal resumed while it
@@ -217,7 +308,7 @@ impl AppState {
             .list
             .iter()
             .filter(|t| {
-                t.memory.asleep.as_ref().is_some_and(|a| a.failed.is_none_or(|at| now >= at + WAKE_RETRY))
+                t.memory.asleep.as_ref().is_some_and(|a| a.failed.is_none_or(|at| now >= at + a.retry_after(now)))
                     && self.tab_wanted(t)
             })
             .map(|t| t.id)

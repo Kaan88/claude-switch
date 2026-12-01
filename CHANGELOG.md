@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Idle tabs: trimming and sleeping now work for tabs left while they worked.** A tab hidden in the
+  middle of a turn was never seen idle again; it is now read at each look. A tab with a pasted picture
+  in its box or a permission mode set in Claude Code no longer sleeps, Ultracode stays on after a
+  wake, and sleeping asks Claude Code to leave with `/exit` before ending it.
+
 - **Rollover: the agent can choose the moment.** Settings › Handovers › Rollover moment: with "Chosen by
   the agent", an agent that ends a turn with `ROLLOVER: READY` from 90% of the threshold rolls over
   then, with its own note on top of the handover; at the threshold Switch first asks it once for that
