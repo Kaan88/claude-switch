@@ -91,7 +91,7 @@ pub fn effective(mode: Mode, band: &Band) -> Mode {
 }
 
 /// The notice a tab gets once when the agent mode is chosen but its window is too small.
-pub const SMALL_WINDOW: &str = "Rollover: this model's context is too small for the agent to choose the moment; this tab rolls over at the      fixed point.";
+pub const SMALL_WINDOW: &str = "Rollover: this model's context is too small for the agent to choose the moment; this tab rolls over at the fixed point.";
 
 pub fn band(window: u64, threshold: u64) -> Band {
     let at = threshold;
@@ -398,6 +398,12 @@ mod tests {
 
     fn facts(mode: Mode, context: u64, ended: bool, text: Option<&str>) -> Facts<'_> {
         Facts { mode, session: S, context, band: band(1_000_000, 400_000), ended, text }
+    }
+
+    /// Verification V1-N1 (2026-12-01): a lost line continuation left a run of spaces mid-sentence.
+    #[test]
+    fn the_small_window_notice_has_one_space_between_words() {
+        assert!(!SMALL_WINDOW.contains("  "), "{SMALL_WINDOW}");
     }
 
     #[test]

@@ -278,6 +278,10 @@ as the second account, Windows Terminal, the desktop hand-over.
       2.1.332, to set `IN_PLACE_INLINE` and the echo wait from what is seen (the recorder's README
       still says 15,000); and whether a message ending in `\` is submitted or turned into a new
       line, before Chat adds a space or refuses it.
+      Fable's verification of these fixes (2026-12-01, `fix/verify-flow`, V2 N1 and N3): an offered
+      handover's Send, however late, deletes the original only if it is unchanged since the offer
+      (the immediate delete now has the same stamp check as the delayed one); finishing an offer no
+      longer overwrites another handover job of the tab.
     - Read prompt: 6 receivers waited 15 s to 101 min for the Read result, all continued in place.
       Only a new process gets `--allowedTools=Read(//c/…)` (`first_args`, compact_open.rs:87-95);
       the in-place path sends just `first_prompt` (handover_in_place.rs:188, 288) and the running
@@ -573,12 +577,21 @@ as the second account, Windows Terminal, the desktop hand-over.
     F3's open point, decided (owner, 2026-12-01; `fix/rollover-small-window`): where the band has
     no room (200K windows) the tab runs the fixed rule with no hooks' hints or force, told once per
     tab, and the setting says the agent mode needs a 1M-context model.
+  - **Fable's verification of these fixes, fixed** (`fix/verify-flow`, V1 N1-N5): no runs of spaces
+    in the force and small-window notices; a Stop hook's feedback as the transcript's last word
+    holds the rollover for 10 minutes at most; a force taken back, and the hook's ask once its note
+    was taken, are free again for a session that goes on; a dropped note takes back an ask still
+    waiting for its echo; the small-window notice stays told across a sleeping tab's wake. Left: the
+    residual double ask when the hook's answer is not recognised belongs with the F64/F66 recording.
   - **Fable review of 2026-12-01, goal fixes** (`fix/review-goal`): a cleared goal's notice sent
     alone is staged as Switch's own paste, like the rollover's ask (a failed echo is taken back, a
     new goal cancels it; F10), re-checked after the pump and never left as a held queue (F30), held
     by a handover being written or due (F32), and watched only while it may still go alone (F31);
     shells an earlier process launched no longer hold reminders or the tab's memory (F17); records
     written during a reminder's echo are read before its Enter instead of pausing the goal (F33).
+    Verification V2-N2 (`fix/verify-flow`): a process keeps the first point it attached to a session
+    at (its launch, or before a `/resume` away and back), so a shell it still runs is not read as a
+    gone process's. Unproven still: that Claude Code keeps a background shell across `/resume`.
     No test for F30 (no seam to inject output between the checks and the pump). **Open:** F20 (a
     message taken back while its Enter is still on its way) needs a recording of what the
     transcript holds after an interrupt before any answer, to know which record proves the message

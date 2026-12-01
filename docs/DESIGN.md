@@ -1488,8 +1488,8 @@ threshold and the context window minus 40K, never below the threshold (with the 
 Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.x, Haiku before
 5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
 does not run (owner, 2026-12-01): that tab uses the fixed rule, with no ask, note, hints or forced
-stop, and says so once ("Rollover: this model's context is too small for the agent to choose the
-moment; this tab rolls over at the fixed point"). It is decided per sample from the same window
+stop, and says so once per tab, also across a sleeping tab's wake ("Rollover: this model's context
+is too small for the agent to choose the moment; this tab rolls over at the fixed point"). It is decided per sample from the same window
 computation the trigger uses, so a model change counts at the next sample; a tab launched with the
 hooks that is now on a small window keeps them, silent (its hints are taken back). The setting's
 line says the agent mode needs a 1M-context model.
@@ -1520,7 +1520,8 @@ turn's final text is the note, with the marker or without. With nothing to read 
 on without a note. The watcher's background gate applies as before: no rollover while
 background work runs. A note asked for or waited for is dropped when the context falls below the
 window again (`/compact`, a larger window, a higher threshold) or the handover no longer runs by
-itself (Ask first, the dialog), so the goal does not hold on it.
+itself (Ask first, the dialog), so the goal does not hold on it; an ask still waiting on Claude
+Code's input for its echo is then taken back.
 
 The note goes on top of the generated handover, under "The previous session's own rollover note
 (unverified)", and one closing line asks the new session to check the state first (git status,
@@ -1563,12 +1564,15 @@ each is said once:
   to write the note and the marker, and its final text is the note even without the marker; the
   watcher takes the hint back when it asks through the send instead. The note is the answer
   recorded after Claude Code's "Stop hook feedback" in that turn; feedback after the turn's last
-  record means the turn runs on, although the answer it blocked still reads as its end;
+  record means the turn runs on, although the answer it blocked still reads as its end, until
+  nothing more is written for 10 minutes (a turn that died there); once its note is taken the
+  ask is free again, should the session go on;
 - the force at the hard limit (PostToolUse `continue: false`): the turn stops after the tool
   that is running, never at a permission prompt, and a toast says so; the note is then asked
   for through the send as above (Claude Code runs no Stop hook after a hook's stop). Never while
   the note is asked for or written (that turn is the note), and a force no tool call took is
-  taken back once the turn ended, so it does not stop the next turn.
+  taken back once the turn ended, so it does not stop the next turn (and is free again for a
+  later turn past the limit, should the rollover fail and the session go on).
 
 The ask and the force are left only where the rollover runs by itself (Automatic): with Ask first
 the dialog opens, and an agent told to stop would have stopped for nothing; the line stays.
@@ -1698,7 +1702,10 @@ started: put there at once when the tab shows that session and the box is free o
 exactly it (the gate keeps the draft of a send it could not finish), otherwise once the tab
 shows it, for up to five minutes; the notice says which. It is never sent by itself. Sent by the
 user as it is, entered by the gate in that session, it finishes as the handover: linked and
-named, the pin moved, the goal carried, the original deleted if that was asked for. The user's
+named, the pin moved, the goal carried, the original deleted if that was asked for and it is
+still as it was when the handover stopped (the offer has no time limit while its text stays in
+the box, so the original may have been resumed and worked on elsewhere meanwhile; it is then kept,
+with the reason). The user's
 own edit of it, or another session, makes it an ordinary draft. The early links were taken back
 when the job stopped and are made again only then.
 
@@ -1801,7 +1808,8 @@ then sends to that agent and the model holds its records: nothing is read or sen
 and anything else that keeps the input from reading idle.
 
 **Background work.** After a turn ends, a running background shell holds the reminder: one the
-tab's own process launched (from where it attached to the session on). A shell a process that is
+tab's own process launched (from where it first attached to the session on: its launch, a first
+verified read, or a `/clear` or `/resume` that found it; a `/resume` away and back keeps the first). A shell a process that is
 gone started never gets an end record and holds nothing, nor keeps the tab awake (review F17). After
 ten minutes Switch pauses instead of typing; Resume checks for open work again. A background shell is a
 `Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there

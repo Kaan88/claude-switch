@@ -98,8 +98,15 @@ pub struct Pane {
     /// Where the session's transcript ended when this tab's Claude Code process attached to it:
     /// its length when first verified, where a `/clear` or `/resume` in the same process found it,
     /// 0 for a new chat. What a process that is gone started before this point it will never
-    /// report on (a goal waits only for MCP tasks from here on).
+    /// report on (a goal waits only for MCP tasks from here on). A session this process had
+    /// attached to before (`/resume` away and back) keeps its first point: see `attached`.
     attached_at: Option<u64>,
+    /// Per session (lowercase id), the lowest point this tab's process attached to it at: its
+    /// launch offset, or where it first verified or followed it. A `/resume` away and back in the
+    /// same process would otherwise move the point past a background shell it still runs, read
+    /// then as a gone process's (verification V2-N2, 2026-12-01). One pane per process: a
+    /// relaunch makes a new pane, and this starts empty again.
+    attached: std::collections::HashMap<String, u64>,
     ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
@@ -219,7 +226,7 @@ impl Pane {
             model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, handover, move || wake());
         self.transcript_source = source;
         self.verified_path = None;
-        self.attached_at = attached;
+        self.attached_at = self.attach_point(id, attached);
         self.chat.followed(&self.model.chat, end);
         true
     }
@@ -272,9 +279,13 @@ impl Pane {
         let unverified = path.is_none() && !awaiting;
         if self.attached_at.is_none() {
             // The first sight of this session in this process (a `follow` sets it itself).
-            self.attached_at = match &path {
+            let at = match &path {
                 Some(path) => file_len(path),
                 None => awaiting.then_some(0),
+            };
+            self.attached_at = match self.pinned_id().map(str::to_owned) {
+                Some(id) => self.attach_point(&id, at),
+                None => at,
             };
         }
         let changed = followed
@@ -298,6 +309,20 @@ impl Pane {
     /// See [`Pane::attached_at`]: `None` until the session is verified.
     pub(crate) fn attached_at(&self) -> Option<u64> {
         self.attached_at
+    }
+
+    /// The process was started on `session`'s transcript when it was `offset` long: what is past
+    /// that is this process's, also what it writes before the first verified read (V2-N2).
+    pub(crate) fn launched_at(&mut self, session: &str, offset: u64) {
+        self.attach_point(session, Some(offset));
+    }
+
+    /// `at`, or the lower point this process attached to `id` at before (`attached`).
+    fn attach_point(&mut self, id: &str, at: Option<u64>) -> Option<u64> {
+        let at = at?;
+        let point = self.attached.entry(id.to_ascii_lowercase()).or_insert(at);
+        *point = (*point).min(at);
+        Some(*point)
     }
 
     pub(crate) fn verified_transcript(&self) -> Option<&Path> {
@@ -473,6 +498,7 @@ impl AppState {
             transcript_source: source,
             verified_path: None,
             attached_at: None,
+            attached: Default::default(),
             ui,
             working: Default::default(),
             cwd,

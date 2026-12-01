@@ -3334,6 +3334,33 @@ fn an_ask_that_cannot_be_sent_gives_way_to_the_rollover_without_a_note() {
     assert!(f.writes().is_empty());
 }
 
+/// Verification V1-N4: a note dropped while its ask waits on Claude Code's input for its echo (here
+/// the threshold mode was chosen meanwhile) takes the ask back: it gets no Enter.
+#[test]
+fn a_note_dropped_while_its_ask_waits_for_the_echo_takes_the_ask_back() {
+    use crate::auto_handover::Note;
+    let mut f = live();
+    ask_note(&mut f);
+    assert!(rollover_tick(&mut f, SECOND));
+    assert_eq!(f.writes(), ask_paste());
+    assert!(matches!(f.tab().auto.note, Some(Note::Sending { .. })));
+    f.app.config.compact.trigger = claude_switch_core::rollover::Mode::Fixed;
+    rollover_tick(&mut f, SECOND / 10);
+    assert_eq!(f.tab().auto.note, None);
+    assert!(!f.chat().goal_echo_pending(), "no longer waiting to be entered");
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95));
+    f.pass(SECOND / 10);
+    let all = f.writes();
+    assert!(
+        !all.contains(
+            &b"
+"
+            .to_vec()
+        ),
+        "{all:?}"
+    );
+}
+
 /// A cleared goal's notice is pasted alone once the session rests (see
 /// `a_cleared_goal_tells_claude_alone_once_the_session_rests`).
 fn notice_pasted(f: &mut Live) {

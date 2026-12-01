@@ -614,6 +614,13 @@ enum BackgroundGate {
 }
 
 impl TabAuto {
+    /// The state for a new Claude Code process in the same tab (a sleeping tab woken): all of
+    /// it fresh, except what is told once per tab, which stays told (verification V1-N5,
+    /// 2026-12-01: the small-window notice came again at every wake).
+    pub(crate) fn relaunched(&self, managed: bool, hooks: bool) -> TabAuto {
+        TabAuto { managed, hooks, small_told: self.small_told, ..Default::default() }
+    }
+
     /// The same incremental journal as automatic handover. On the UI thread a busy
     /// worker or an unfinished scan means wait, never assume the process is clear.
     pub(crate) fn goal_background(&self, file: Option<&std::path::Path>, awaiting: bool) -> Option<&'static str> {
@@ -743,6 +750,9 @@ struct Sample {
     /// Agent mode only: that final text came after a Stop hook's feedback in the same turn (the
     /// answer to a blocking Stop hook, such as the rollover's ask).
     hook_answered: bool,
+    /// Agent mode only: read as running only because a Stop hook's feedback is the latest record
+    /// (looked at again at each poll, as it may never be followed: see [`SENT_BACK_WAIT`]).
+    sent_back: bool,
 }
 
 /// Whether the model runs with a 1M window without a `[1m]` suffix (Claude Code's model docs:
@@ -1049,6 +1059,11 @@ fn leave_hints(
     let noted = auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(session));
     if sample.ended || !automatic {
         withdraw(dir, session, Hint::Force);
+        // Taken back, the force is free again: a later turn past the hard limit (the rollover
+        // failed and the session went on) is stopped too (verification V1-N3, 2026-12-01).
+        if auto.forced.as_deref() == Some(session) {
+            auto.forced = None;
+        }
     }
     if !automatic {
         withdraw(dir, session, Hint::Ask);
@@ -1079,7 +1094,7 @@ fn leave_hints(
         withdraw(dir, session, Hint::Ask);
         auto.hook_ask = None;
         return Some(format!(
-            "Rollover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call,              then asks for the agent's note."
+            "Rollover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then asks for the agent's note."
         ));
     }
     None
@@ -1093,10 +1108,10 @@ fn drop_stale_note(
     sample: &Sample,
     decided: &rollover::Decision,
     band: &rollover::Band,
-    automatic: bool,
+    (automatic, now): (bool, Instant),
 ) -> bool {
     let stale = !automatic || !band.has_room() || *decided == rollover::Decision::Wait && sample.context < band.open;
-    stale && tab.auto.note.take().is_some()
+    stale && tab.drop_rollover_note(now)
 }
 
 /// The notice, once per tab, that the agent mode is chosen but this tab's window is too small for
@@ -1131,11 +1146,21 @@ struct Answered {
     answer: Option<String>,
     turn: Option<u64>,
     hook_answered: bool,
+    sent_back: bool,
 }
+
+/// How long a Stop hook's feedback that is the transcript's last word keeps the turn running: a
+/// turn that died right there (Esc after the hook blocked, an API error) writes nothing more, and
+/// would otherwise hold the rollover until the next turn (verification V1-N2, 2026-12-01). The
+/// same wait as an asked note's.
+const SENT_BACK_WAIT: Duration = NOTE_WAIT;
 
 fn read_answer(file: &std::path::Path, floor: u64) -> Option<Answered> {
     let (chat, answer, fed_back) = Reader::chat_tail_turn(file, TAIL).ok()?;
-    answered(chat, answer, fed_back, floor)
+    let quiet = std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SENT_BACK_WAIT));
+    answered(chat, answer, fed_back, floor, quiet)
 }
 
 fn answered(
@@ -1143,18 +1168,20 @@ fn answered(
     answer: Option<(u64, String)>,
     fed_back: Option<u64>,
     floor: u64,
+    quiet: bool,
 ) -> Option<Answered> {
     // A turn the force stopped (`continue: false`) ends with Claude Code's notice, not `end_turn`.
     // A Stop hook's feedback after the turn's last record sent Claude back to work: the turn
     // runs on although no record of it is written yet (review F18: the rollover's ask in the
-    // Stop hook, read as answered by the answer it blocked).
-    let sent_back = fed_back.is_some_and(|fed| chat.latest.is_some_and(|(at, _)| fed > at));
+    // Stop hook, read as answered by the answer it blocked). Unless nothing was written for
+    // `SENT_BACK_WAIT`: then the turn died there, and it ended as its last answer did (V1-N2).
+    let sent_back = !quiet && fed_back.is_some_and(|fed| chat.latest.is_some_and(|(at, _)| fed > at));
     let ended = chat.pending.is_none() && chat.turn_closed() && !sent_back;
     let answer = answer.filter(|_| !sent_back);
     let hook_answered = answer.as_ref().zip(fed_back).is_some_and(|((at, _), fed)| *at > fed);
     let answer = answer.filter(|(at, _)| *at >= floor).map(|(_, text)| text);
     let turn = chat.prompt.max(chat.delivery);
-    Some(Answered { context: chat.context?, model: chat.model, ended, answer, turn, hook_answered })
+    Some(Answered { context: chat.context?, model: chat.model, ended, answer, turn, hook_answered, sent_back })
 }
 
 /// What a decision means for the tab now: the percentage when the handover is due (as the fixed
@@ -1189,6 +1216,9 @@ fn rollover_due(
             Some(Note::Ready { .. }) => (Some(percent), false),
             // The Stop hook asked within the turn that ended: its answer is the note.
             None if hook_asked && sample.ended => {
+                // Its note is taken: should the session go on (a failed rollover), a later
+                // threshold may ask again and force again (verification V1-N3).
+                tab.auto.hook_ask = None;
                 let note = sample
                     .answer
                     .as_deref()
@@ -1347,12 +1377,20 @@ impl AppState {
                         if Some(sampled) == old {
                             return None;
                         }
-                        let Answered { context, model, ended, answer, turn, hook_answered } =
+                        let Answered { context, model, ended, answer, turn, hook_answered, sent_back } =
                             if prefs.trigger == rollover::Mode::Agent {
                                 read_answer(&file, floor)?
                             } else {
                                 let (context, model, ended) = read(&file)?;
-                                Answered { context, model, ended, answer: None, turn: None, hook_answered: false }
+                                Answered {
+                                    context,
+                                    model,
+                                    ended,
+                                    answer: None,
+                                    turn: None,
+                                    hook_answered: false,
+                                    sent_back: false,
+                                }
                             };
                         let mut sample = Sample {
                             tab,
@@ -1366,6 +1404,7 @@ impl AppState {
                             answer,
                             turn,
                             hook_answered,
+                            sent_back,
                         };
                         let limits = cli_dir
                             .as_deref()
@@ -1492,10 +1531,10 @@ impl AppState {
                 tab.auto.chain.observe(&sample.session, sample.context);
             }
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
-                tab.auto.note = None;
+                tab.drop_rollover_note(now);
             }
             let decided = decision(&sample, &self.config.compact, &limits, &tab.auto.chain, now);
-            changed |= drop_stale_note(tab, &sample, &decided, &band, automatic);
+            changed |= drop_stale_note(tab, &sample, &decided, &band, (automatic, now));
             if let Some(dir) = hint_dir.as_deref().filter(|_| !agent && tab.auto.hooks) {
                 // Launched with the hooks, now on a window too small: they stay silent.
                 crate::rollover_hook::forget(dir, &sample.session);
@@ -1548,6 +1587,11 @@ impl AppState {
                 }
             } else {
                 changed |= tab.auto.background.take().is_some();
+                if sample.sent_back {
+                    // Read again at the next poll even if nothing is written: a turn that died
+                    // after the hook's feedback ends the wait only by the clock (V1-N2).
+                    tab.auto.stamp = None;
+                }
             }
         }
         for toast in toasts {
@@ -1986,6 +2030,7 @@ mod tests {
             answer: None,
             turn: None,
             hook_answered: false,
+            sent_back: false,
         }
     }
 
@@ -2015,7 +2060,7 @@ mod tests {
         assert!(waiting(&dir, S, Hint::Line), "again at the threshold");
         assert!(waiting(&dir, S, Hint::Ask), "the Stop hook asks while the turn runs");
         let toast = hint(tab, &at(440_000, false), Decision::Force { percent: 44 });
-        assert!(toast.is_some_and(|t| t.starts_with("Rollover:")));
+        assert!(toast.is_some_and(|t| t.starts_with("Rollover:") && !t.contains("  ")), "one space between words");
         assert!(waiting(&dir, S, Hint::Force));
         assert!(!waiting(&dir, S, Hint::Ask), "after a force the note is asked the usual way");
         assert_eq!(hint(tab, &at(450_000, false), Decision::Force { percent: 45 }), None, "forced once");
@@ -2056,6 +2101,10 @@ mod tests {
         assert!(waiting(&dir, S, Hint::Force));
         hint(tab, &at(S, 446_000, true), Decision::AskNote { percent: 44 }, true);
         assert!(!waiting(&dir, S, Hint::Force));
+        // Taken back, it is free again: a later turn past the limit is stopped too (V1-N3).
+        assert!(hint(tab, &at(S, 447_000, false), Decision::Force { percent: 44 }, true).is_some());
+        assert!(waiting(&dir, S, Hint::Force));
+        hint(tab, &at(S, 448_000, true), Decision::AskNote { percent: 44 }, true);
         // Asking first: the window line, but neither the Stop hook's ask nor the force (F65).
         let mut chain = rollover::Chain::default();
         chain.rolled(S, Instant::now());
@@ -2086,8 +2135,12 @@ mod tests {
             (chat.prompt, chat.latest, chat.context) = (Some(10), Some((latest, Phase::EndTurn)), Some(410_000));
             chat
         };
-        let blocked = answered(chat(100), Some((100, "Done.".into())), Some(120), 0).unwrap();
+        let blocked = answered(chat(100), Some((100, "Done.".into())), Some(120), 0, false).unwrap();
         assert!(!blocked.ended && blocked.answer.is_none() && !blocked.hook_answered, "sent back");
+        assert!(blocked.sent_back, "looked at again at each poll");
+        // Nothing written since the feedback for `SENT_BACK_WAIT`: the turn died there (V1-N2).
+        let died = answered(chat(100), Some((100, "Done.".into())), Some(120), 0, true).unwrap();
+        assert!(died.ended && !died.sent_back && !died.hook_answered, "the blocked answer is no note");
         let note = answered(
             chat(200),
             Some((
@@ -2099,10 +2152,11 @@ ROLLOVER: READY"
             )),
             Some(120),
             0,
+            false,
         )
         .unwrap();
         assert!(note.ended && note.hook_answered && note.answer.is_some());
-        let plain = answered(chat(100), Some((100, "Done.".into())), None, 0).unwrap();
+        let plain = answered(chat(100), Some((100, "Done.".into())), None, 0, false).unwrap();
         assert!(plain.ended && !plain.hook_answered);
     }
 
@@ -2135,7 +2189,7 @@ ROLLOVER: READY"
         assert_eq!(small_window_notice(tab, prefs.trigger, &band), None, "once per tab");
         // A note left from a larger window is dropped.
         tab.auto.note = Some(Note::Asked { session: "s".into(), from: 0, at: now });
-        assert!(drop_stale_note(tab, &small, &rollover::Decision::Wait, &band, true));
+        assert!(drop_stale_note(tab, &small, &rollover::Decision::Wait, &band, (true, Instant::now())));
         // The same tab on a 1M model: the agent mode runs.
         let large = Sample { model: Some("claude-opus-4-6[1m]".into()), context: 950_000, ..small };
         assert_eq!(
@@ -2145,6 +2199,17 @@ ROLLOVER: READY"
         // The fixed mode never gets the notice.
         tab.auto.small_told = false;
         assert_eq!(small_window_notice(tab, rollover::Mode::Fixed, &band), None);
+    }
+
+    /// Verification V1-N5: a woken tab (a new process, the watcher's state fresh) is not told
+    /// again that its window is too small for the agent mode.
+    #[test]
+    fn the_small_window_notice_stays_told_when_the_tab_wakes() {
+        let mut tab = TabAuto { done: Some("s".into()), ..Default::default() };
+        tab.small_told = true;
+        let woken = tab.relaunched(true, false);
+        assert!(woken.small_told && woken.managed && !woken.hooks && woken.done.is_none());
+        assert!(!TabAuto::default().relaunched(false, false).small_told);
     }
 
     /// Review F62: a note no longer due is dropped, so the goal does not hold on it.
@@ -2159,12 +2224,12 @@ ROLLOVER: READY"
         let asked = || Some(Note::Asked { session: "s".into(), from: 0, at: Instant::now() });
         let wait = rollover::Decision::Wait;
         tab.auto.note = asked();
-        assert!(!drop_stale_note(tab, &sample(380_000, false), &wait, &band, true), "a running turn");
-        assert!(drop_stale_note(tab, &sample(200_000, true), &wait, &band, true), "after a /compact");
+        assert!(!drop_stale_note(tab, &sample(380_000, false), &wait, &band, (true, Instant::now())), "a running turn");
+        assert!(drop_stale_note(tab, &sample(200_000, true), &wait, &band, (true, Instant::now())), "after a /compact");
         tab.auto.note = asked();
         let due = rollover::Decision::AskNote { percent: 41 };
-        assert!(!drop_stale_note(tab, &sample(410_000, true), &due, &band, true));
-        assert!(drop_stale_note(tab, &sample(410_000, true), &due, &band, false), "asks first now");
+        assert!(!drop_stale_note(tab, &sample(410_000, true), &due, &band, (true, Instant::now())));
+        assert!(drop_stale_note(tab, &sample(410_000, true), &due, &band, (false, Instant::now())), "asks first now");
         assert_eq!(tab.auto.note, None);
     }
 
@@ -2245,6 +2310,28 @@ ROLLOVER: READY",
         // Below the window it says nothing.
         tab.auto.note = None;
         assert_eq!(step(tab, &Sample { context: 80_000, ..early }, true, now), (None, false));
+    }
+
+    /// Verification V1-N3: the Stop hook's ask, once its note was taken, no longer reads as being
+    /// written, so a session that goes on (a failed rollover) can be asked and forced again.
+    #[test]
+    fn the_hooks_ask_is_let_go_once_its_note_was_taken() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.auto.hook_ask = Some("s".into());
+        let answered = Sample {
+            answer: Some("Writer next.".into()),
+            turn: Some(10),
+            hook_answered: true,
+            ..sample(410_000, true)
+        };
+        let due = rollover::Decision::AskNote { percent: 41 };
+        assert_eq!(rollover_due(tab, &answered, due, (true, true), Instant::now()), (Some(41), true));
+        assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: Some("Writer next.".into()) }));
+        assert_eq!(tab.auto.hook_ask, None);
     }
 
     #[test]

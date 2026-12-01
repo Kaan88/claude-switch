@@ -375,6 +375,7 @@ impl AppState {
     ) -> crate::handover_in_place::Offered {
         use crate::handover_in_place::{Offer, Offered};
         let demo = self.source.is_demo();
+        let original = self.original_stamp(&job.from_session);
         let Some(tab) = self.tabs.get_mut(id) else { return Offered::No };
         let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
         if !tab.term.running() && !simulated {
@@ -384,6 +385,8 @@ impl AppState {
         let expected = job.linked.as_ref().map(|link| link.new.clone()).or_else(|| job.seen.destination.clone());
         let mut job = job;
         (job.linked, job.seen.entered) = (None, false);
+        // What the Send may delete, when that was asked for: the original as it is now (V2-N1).
+        job.seen.original = job.seen.original.or(original);
         let mut offer = Offer { job, since: Instant::now(), expected, put: None, entered: false };
         let put = tab.pane.as_mut().and_then(|pane| {
             let pin = pane.pinned_id().filter(|pin| !pin.eq_ignore_ascii_case(&offer.job.from_session))?.to_owned();
@@ -421,8 +424,13 @@ impl AppState {
                 let new = offer.put.clone().unwrap_or_default();
                 let mut job = tab.handover_offer.take().unwrap().job;
                 (job.stage, job.seen.entered) = (Stage::Sending, true);
-                tab.in_place = Some(job);
+                // Finished through the tab's job slot, which another handover started meanwhile
+                // may hold: that one is put back as it was (verification V2-N3, 2026-12-01).
+                let other = tab.in_place.replace(job);
                 self.in_place_done(id, &new);
+                if let Some(t) = self.tabs.get_mut(id) {
+                    t.in_place = other;
+                }
                 changed = true;
                 continue;
             }
@@ -1221,6 +1229,89 @@ mod tests {
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
         assert_eq!(r.st.marks.parent(NEW), Some(OLD));
         assert!(r.tab().cli_rename.as_ref().is_some_and(|c| c.session == NEW), "named as the handover");
+    }
+
+    /// Lists OLD, on its transcript, as the window's scan would.
+    fn list_old(r: &mut Real) -> PathBuf {
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let mut session = crate::demo::scan(&r.st.config).sessions[0].clone();
+        (session.id, session.file) = (OLD.into(), file.clone());
+        r.st.sessions.push(session);
+        r.st.by_id.insert(OLD.into(), r.st.sessions.len() - 1);
+        file
+    }
+
+    /// A handover stopped after `/clear`, with "Delete the original afterwards", offered in the new
+    /// session's box.
+    fn offered_with_delete(r: &mut Real, now: Instant) {
+        cleared(r, Stage::Follow, now);
+        r.tab().in_place.as_mut().unwrap().delete_original = true;
+        r.st.in_place_tick(now + FOLLOW_WAIT);
+        assert!(r.st.in_place_tick(now + FOLLOW_WAIT * 2));
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        assert_eq!(r.chat().editor.text, "## Goal\n\nContinue.");
+    }
+
+    /// Claude Code wrote the new session's transcript with its first message: the tab shows it,
+    /// and a waiting "Delete the original afterwards" is decided.
+    fn shows_new(r: &mut Real, now: Instant) {
+        Real::transcript_at(&r.root, NEW);
+        r.tab().apply_live_identity(Some(NEW));
+        assert_eq!(r.tab().resume_id.as_deref(), Some(NEW));
+        r.st.in_place_tick(now);
+        assert!(r.tab().delete_after.is_none());
+    }
+
+    /// Verification V2-N1: the offer waits in the box with no time limit. The original went on
+    /// elsewhere meanwhile: the late Send still finishes the handover, but keeps the original
+    /// rather than deleting work the handover does not cover.
+    #[test]
+    fn an_offered_handover_sent_late_keeps_an_original_that_went_on() {
+        let mut r = Real::new("offer-original-went-on");
+        let file = list_old(&mut r);
+        let now = Instant::now();
+        offered_with_delete(&mut r, now);
+        let mut log = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut log, b"{\"type\":\"user\"}\n").unwrap();
+        user_sends(&mut r, now);
+        r.st.in_place_tick(now);
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW), "finished as the handover");
+        shows_new(&mut r, now);
+        let notice = r.notice();
+        assert!(notice.contains("was not deleted") && notice.contains("changed after the handover"), "{notice}");
+
+        // Unchanged, it goes (here, the demo's stand-in for the Recycle Bin).
+        let mut r = Real::new("offer-original-unchanged");
+        list_old(&mut r);
+        offered_with_delete(&mut r, now);
+        user_sends(&mut r, now);
+        r.st.in_place_tick(now);
+        shows_new(&mut r, now);
+        assert!(!r.notice().contains("was not deleted"), "{}", r.notice());
+        assert!(r.st.toasts.find(|t| t.contains("not deleted") && t.starts_with("Demo")).is_some());
+    }
+
+    /// Verification V2-N3: another handover started in the tab while the offer waited is not lost
+    /// when the offer's Send finishes it.
+    #[test]
+    fn finishing_an_offer_keeps_another_handover_of_the_tab() {
+        let mut r = Real::new("offer-and-another");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        r.st.in_place_tick(now + FOLLOW_WAIT);
+        assert!(r.st.in_place_tick(now + FOLLOW_WAIT * 2));
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        let mut other = job(Stage::Clear, now);
+        other.from_session = NEW.into();
+        other.prompt = "## Goal\n\nAnother.".into();
+        r.tab().handover_offer.as_mut().unwrap().entered = true;
+        r.tab().in_place = Some(other);
+        r.st.handover_offers_tick(now);
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW), "the offer finished");
+        let kept = r.tab().in_place.as_ref().map(|j| j.prompt.clone());
+        assert_eq!(kept.as_deref(), Some("## Goal\n\nAnother."));
     }
 
     /// The offered text, changed by the user, is theirs: it is no handover.

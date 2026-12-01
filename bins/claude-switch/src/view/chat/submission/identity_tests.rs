@@ -528,3 +528,34 @@ fn after_a_recorded_fork_the_tab_keeps_its_session_and_reads_the_next_turn() {
     assert!(!pane.chat.identity_unverified && pane.model.error.is_none());
     assert_eq!(f.tab().resume_id.as_deref(), Some(TAB_ID));
 }
+
+/// Verification V2-N2 (2026-12-01): `/resume` away and back in one process keeps the point where
+/// the process first attached to the session, so a background shell it launched there still
+/// counts as its own (and holds a reminder and the idle sleep) instead of a gone process's.
+#[test]
+fn a_resume_away_and_back_keeps_where_the_process_first_attached() {
+    let mut f = Fixture::new("resume-back", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    let a = f.transcript(A, &root);
+    let grow = |file: &std::path::Path| {
+        let mut log = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        std::io::Write::write_all(&mut log, b"{\"type\":\"user\"}\n").unwrap();
+    };
+    let first = std::fs::metadata(&a).unwrap().len();
+    f.tab().pane.as_mut().unwrap().launched_at(A, first);
+    grow(&a);
+    assert!(f.tab().apply_live_identity(Some(A)));
+    assert_eq!(f.tab().pane.as_ref().unwrap().attached_at(), Some(first), "from the launch, not the first read");
+    // A shell launched now, then `/resume` to B and back to A after more of A was written.
+    grow(&a);
+    f.transcript(B, &root);
+    f.tab().apply_live_identity(Some(B));
+    assert_eq!(f.tab().pane.as_ref().unwrap().pinned_id(), Some(B));
+    let at_b = f.tab().pane.as_ref().unwrap().attached_at();
+    assert!(at_b.is_some_and(|at| at > 0), "B from where this process found it");
+    grow(&a);
+    f.tab().apply_live_identity(Some(A));
+    let pane = f.tab().pane.as_ref().unwrap();
+    assert_eq!(pane.pinned_id(), Some(A));
+    assert_eq!(pane.attached_at(), Some(first), "A from where this process first attached");
+}

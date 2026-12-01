@@ -115,6 +115,11 @@ pub(crate) struct Seen {
     /// The same for following the new session once `/clear` was entered: a slow live record
     /// does not end the handover at once, with the session already cleared.
     pub follow_retried: bool,
+    /// The original's transcript when the handover stopped and was kept for the message box
+    /// (`Offer`): its later Send deletes the original only if it is still that, since the offer
+    /// waits with no time limit while its text stays in the box and the original may have gone
+    /// on elsewhere meanwhile (verification V2-N1, 2026-12-01).
+    pub original: Option<crate::auto_handover::Stamp>,
 }
 
 /// A handover that stopped after its `/clear` ran, or may have (`in_place_failed`): an empty
@@ -595,7 +600,7 @@ impl AppState {
         self.rebuild_view();
         self.toast("Handed over: this tab continues from the summary.".into(), Instant::now());
         if job.delete_original {
-            self.delete_after_in_place(tab, &job.from_session, &job.from_name, new);
+            self.delete_after_in_place(tab, (&job.from_session, job.seen.original), &job.from_name, new);
         }
     }
 
@@ -603,25 +608,38 @@ impl AppState {
     /// deleted, unless it is not the one the tab left (or still runs, is open, is pinned).
     /// Claude Code may write the new transcript only after the first message, later than the
     /// Enter that finished the handover: until the tab shows it, the request waits on the tab
-    /// (`DeleteAfter`, `delete_after_tick`).
-    pub(crate) fn delete_after_in_place(&mut self, tab: u64, old: &str, title: &str, new: &str) {
+    /// (`DeleteAfter`, `delete_after_tick`). `original`: the old transcript as the handover last
+    /// covered it, when that was taken earlier (an `Offer`'s); one that changed since is kept.
+    pub(crate) fn delete_after_in_place(
+        &mut self,
+        tab: u64,
+        (old, original): (&str, Option<crate::auto_handover::Stamp>),
+        title: &str,
+        new: &str,
+    ) {
         if old.eq_ignore_ascii_case(new) {
             let why = "the tab does not show that it follows the new session.".into();
             self.report_delete(Instant::now(), title, crate::delete::Deleted::Kept(why), Some(AFTER));
             return;
         }
+        let current = self.original_stamp(old);
+        let stamp = original.or(current);
         if self.tabs.get(tab).is_some_and(|t| follows(t, new)) {
-            let result = self.delete_session(old);
-            self.report_delete(Instant::now(), title, result, Some(AFTER));
-            return;
+            let (old, title, new) = (old.to_owned(), title.to_owned(), new.to_owned());
+            // The same check as a waiting request's, at once (V2-N1).
+            return self.finish_delete_after(DeleteAfter { old, title, new, stamp, since: Instant::now() }, Ok(()));
         }
-        let stamp = self.by_id.get(old).and_then(|&i| crate::auto_handover::stamp(&self.sessions[i].file));
         let (old, title, new) = (old.to_owned(), title.to_owned(), new.to_owned());
         let request = DeleteAfter { old, title, new, stamp, since: Instant::now() };
         match self.tabs.get_mut(tab) {
             Some(t) => t.delete_after = Some(request),
             None => self.finish_delete_after(request, Err("its tab was closed.".into())),
         }
+    }
+
+    /// The transcript of the listed session `id`, as it is now.
+    pub(crate) fn original_stamp(&self, id: &str) -> Option<crate::auto_handover::Stamp> {
+        self.by_id.get(id).and_then(|&i| crate::auto_handover::stamp(&self.sessions[i].file))
     }
 
     /// A waiting "Delete the original afterwards" (`DeleteAfter`): done once the tab shows that it
@@ -663,7 +681,7 @@ impl AppState {
 
     fn finish_delete_after(&mut self, request: DeleteAfter, outcome: Result<(), String>) {
         let DeleteAfter { old, title, stamp, .. } = request;
-        let current = self.by_id.get(&old).and_then(|&i| crate::auto_handover::stamp(&self.sessions[i].file));
+        let current = self.original_stamp(&old);
         let result = match outcome {
             Ok(()) if stamp.is_some() && current != stamp => {
                 crate::delete::Deleted::Kept("the original changed after the handover.".into())
