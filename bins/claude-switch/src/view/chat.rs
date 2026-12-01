@@ -528,20 +528,30 @@ impl Chat {
 
     /// Output from the terminal, as it changed `screen`: every output is newer output (the epoch),
     /// but only a change of what is drawn down to the input box is activity (`last_output`, which
-    /// `quiet` waits on). The rows under it redraw by themselves while the CLI is at rest.
-    pub fn output_on(&mut self, now: Instant, output: bool, bell: bool, screen: &mdshared_term::Screen) {
+    /// `quiet` waits on). The rows under it redraw by themselves while the CLI is at rest. `rows`
+    /// says whether any row of the screen changed: output that changed none (Claude Code's spinner
+    /// in the title, a query) cannot change the digest, and the screen is not read for it.
+    pub fn output_rows(&mut self, now: Instant, output: bool, rows: bool, bell: bool, screen: &mdshared_term::Screen) {
         if output {
             self.output_epoch = self.output_epoch.wrapping_add(1);
-            let digest = submission::screen::activity_digest(screen);
-            if self.drawn != Some(digest) {
-                self.drawn = Some(digest);
-                self.last_output = Some(now);
+            if rows {
+                let digest = submission::screen::activity_digest(screen);
+                if self.drawn != Some(digest) {
+                    self.drawn = Some(digest);
+                    self.last_output = Some(now);
+                }
             }
         }
         if bell {
             self.bell = true;
             self.suppressed = None;
         }
+    }
+
+    /// [`Chat::output_rows`] for output that may have changed any row.
+    #[cfg(test)]
+    pub fn output_on(&mut self, now: Instant, output: bool, bell: bool, screen: &mdshared_term::Screen) {
+        self.output_rows(now, output, true, bell, screen);
     }
 
     pub(super) fn invalidate(&mut self, info: &ChatInfo) {

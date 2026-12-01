@@ -1270,3 +1270,19 @@ fn a_built_in_that_takes_free_text_takes_attached_files_too() {
     let chat = &tab.pane.as_ref().unwrap().chat;
     assert_eq!(chat.writes, [br"/btw what is this C:\a.txt".to_vec()]);
 }
+
+#[test]
+fn output_that_changed_no_row_is_newer_output_but_not_activity() {
+    let mut chat = Chat::default();
+    let mut screen = Screen::new(20, 4, 0);
+    let start = Instant::now();
+    chat.output_rows(start, true, true, false, &screen);
+    let (epoch, at) = (chat.output_epoch, chat.last_output);
+    assert_eq!(at, Some(start));
+    // A title, say: the epoch moves, the quiet time does not start again.
+    chat.output_rows(start + QUIET, true, false, false, &screen);
+    assert_eq!((chat.output_epoch, chat.last_output), (epoch + 1, at));
+    screen.feed(b"new text");
+    chat.output_rows(start + QUIET, true, true, true, &screen);
+    assert_eq!((chat.output_epoch, chat.last_output, chat.bell), (epoch + 2, Some(start + QUIET), true));
+}
