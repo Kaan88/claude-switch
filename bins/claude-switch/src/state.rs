@@ -535,6 +535,7 @@ impl AppState {
     }
 
     pub fn apply_scan(&mut self, scan: Scan) {
+        let partial = scan.partial;
         let search_changed = self.conversation_search.on
             && (scan.sessions.len() != self.sessions.len()
                 || scan.sessions.iter().any(|s| {
@@ -566,7 +567,10 @@ impl AppState {
         self.finish_launched_handovers();
         self.rebuild_threads();
         self.scanned = true;
-        self.prune_tab_offer();
+        // A scan that could not read a folder proves no session gone: the offer keeps its rows.
+        if !partial {
+            self.prune_tab_offer();
+        }
         self.rebuild_accounts();
         if search_changed {
             self.restart_conversation_search(Instant::now());

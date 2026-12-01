@@ -70,9 +70,13 @@ fn str_at(v: &Value, path: &[&str]) -> Option<String> {
     node.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// Claude Code's own `.claude.json` carries its history and grows past the app's 8 MiB.
+const CLAUDE_FILE_LIMIT: usize = 4 * APP_FILE_LIMIT;
+
+/// Read past a byte-order mark, as every other reader of these files does.
 fn json(path: &Path) -> Option<Result<Value, ()>> {
-    match read_bounded(path, APP_FILE_LIMIT) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| ())),
+    match read_bounded(path, CLAUDE_FILE_LIMIT) {
+        Ok(bytes) => Some(crate::settings_sync::parse_object(&bytes).ok_or(())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => Some(Err(())),
     }
@@ -254,6 +258,23 @@ mod tests {
         assert_eq!(s.user_settings, Some(Ok(2)));
         assert_eq!(s.mcp, [("files".to_owned(), "stdio".to_owned()), ("web".to_owned(), "http".to_owned())]);
         assert_eq!(s.memory, Some(2));
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_a_big_claude_json_do_not_make_the_account_unreadable() {
+        let t = TempDir::new("cc-status-bom");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let work = &config.accounts[1];
+        put(&work.cli_dir.join(".credentials.json"), "x");
+        let mut body =
+            json!({"oauthAccount": {"emailAddress": "w@example.invalid"}, "history": "x".repeat(9 << 20)}).to_string();
+        body.insert(0, '\u{feff}');
+        put(&crate::accounts::claude_json(&roots, work), &body);
+        put(&work.cli_dir.join("settings.json"), "\u{feff}{\"model\":\"opus\"}");
+        let s = status(&roots, work);
+        assert_eq!(s.sign_in, SignIn::ClaudeAccount);
+        assert_eq!(s.user_settings, Some(Ok(1)));
     }
 
     #[test]

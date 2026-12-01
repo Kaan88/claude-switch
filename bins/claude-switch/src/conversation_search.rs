@@ -116,8 +116,8 @@ impl AppState {
         }
         self.conversation_search.due = None;
         // `in:cornell caustica`: the filters pick the sessions, the other words are looked for.
-        let (filters, words) = crate::list::search::conversation_split(self.search.text());
-        let Some(query) = Query::new(&words) else { return false };
+        let (filters, words) = crate::list::search::conversation_parts(self.search.text());
+        let Some(query) = Query::from_terms(&words) else { return false };
         let demo = self.source.is_demo();
         let mut files: Vec<_> = self
             .sessions

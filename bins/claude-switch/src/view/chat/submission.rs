@@ -140,8 +140,12 @@ pub(super) const REMOVE_ATTACHMENTS: &str = "Remove attachments before running a
 
 /// A refusal that goes away when the last attachment is removed.
 pub(super) fn attachment_error(error: &str) -> bool {
-    error == REMOVE_ATTACHMENTS || error.starts_with("This command takes no attachments")
+    error == REMOVE_ATTACHMENTS || error == LINE_TOO_LONG || error.starts_with("This command takes no attachments")
 }
+
+/// The command and the paths of its attachments together pass what one line may hold.
+pub(super) const LINE_TOO_LONG: &str =
+    "The command and its attachments' paths make a line that is too long. Remove some attachments.";
 
 pub(super) const BAD_COMMAND: &str = "Choose a command or enter a single slash command without control characters.";
 
@@ -1366,7 +1370,10 @@ impl AppState {
         // saved only now, once the command is really going out.
         let full;
         let (line, bytes) = if from_editor && !chat.chips.is_empty() {
-            match attached_line(&chat.chips, line).and_then(|l| slash_bytes(&l).map(|b| (l, b)).ok_or(BAD_COMMAND)) {
+            match attached_line(&chat.chips, line).and_then(|l| {
+                let too_long = l.len() > 4096;
+                slash_bytes(&l).map(|b| (l, b)).ok_or(if too_long { LINE_TOO_LONG } else { BAD_COMMAND })
+            }) {
                 Ok((l, b)) => {
                     full = l;
                     (full.as_str(), b)
@@ -2034,6 +2041,11 @@ fn attached_line(chips: &[Chip], line: &str) -> Result<String, &'static str> {
             }
             Chip::Loading(_) | Chip::PictureFailed => return Err(PICTURE_LOADING),
         }
+    }
+    // A path that cannot be passed (a quote, a control character, not UTF-8) must not be dropped
+    // without a word while the others go (2026-12-01 review).
+    if paths.iter().any(|p| super::super::attach::paths(std::slice::from_ref(p)).is_empty()) {
+        return Err(NO_ATTACH_PATH);
     }
     let paths = super::super::attach::paths(&paths);
     if paths.is_empty() {

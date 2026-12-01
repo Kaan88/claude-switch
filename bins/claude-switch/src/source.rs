@@ -33,6 +33,8 @@ pub struct Scan {
     pub projects: HashMap<String, Project>,
     pub transcript_stamps: HashMap<String, Stamp>,
     pub related: Arc<RelatedIndex>,
+    /// The scan could not read some folder it found: a session missing from it may still exist.
+    pub partial: bool,
 }
 
 impl Scan {
@@ -84,6 +86,7 @@ impl Source {
                 let transcript_stamps =
                     sessions.iter().filter_map(|s| Some((s.id.clone(), cache.transcript_stamp(&s.file)?))).collect();
                 Scan {
+                    partial: cache.partial(),
                     sessions,
                     projects,
                     transcript_stamps,

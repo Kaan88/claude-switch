@@ -872,7 +872,10 @@ pub(super) fn toolbar_one_line(wide: bool, left: f32) -> f32 {
 /// Whether a click on Send now queues the message: a turn runs and the text is no command (a
 /// command is refused during a turn, see `submission`). The action is Send's either way.
 fn queues(chat: &Chat) -> bool {
-    chat.last_gate == Some(Gate::Running) && !chat.locked() && !chat.editor.text.trim_start().starts_with('/')
+    chat.last_gate == Some(Gate::Running)
+        && !chat.locked()
+        && !chat.shell_mode
+        && !chat.editor.text.trim_start().starts_with('/')
 }
 
 fn model_label(p: &mut Painter, model: &str) -> String {

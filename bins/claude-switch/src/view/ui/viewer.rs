@@ -177,13 +177,24 @@ mod tests {
         /// Draws the view and the viewer until the worker has nothing more to say.
         fn settle(&mut self, ui: &mut Ui, p: &mut Painter, pal: &Palette, mouse: (f32, f32)) {
             let view = Rect::new(0.0, 0.0, 900.0, 640.0);
-            for _ in 0..12 {
+            // Quiet for 300 ms is "nothing more to say" only once the picture on show has an
+            // answer (loaded or failed): on a loaded machine the worker can be slower than that,
+            // and this test helper must not decide by a clock how long a decode takes.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
                 ui.draw(p, pal, view, &mut self.model, mouse, Instant::now(), false);
                 ui.draw_overlay(p, pal, view, &self.model, mouse, 10.0);
-                if self.events.recv_timeout(Duration::from_millis(300)).is_err() {
-                    break;
+                let answered = ui
+                    .overlay
+                    .as_ref()
+                    .is_none_or(|o| o.image.is_some() || self.model.picture_failed(o.id, o.index, true).is_some());
+                match self.events.recv_timeout(Duration::from_millis(300)) {
+                    Ok(()) => {
+                        self.model.collect();
+                    }
+                    Err(_) if answered || Instant::now() >= deadline => break,
+                    Err(_) => {}
                 }
-                self.model.collect();
             }
             ui.draw(p, pal, view, &mut self.model, mouse, Instant::now(), false);
             ui.draw_overlay(p, pal, view, &self.model, mouse, 10.0);

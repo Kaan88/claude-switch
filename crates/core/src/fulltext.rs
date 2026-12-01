@@ -166,6 +166,15 @@ impl Query {
         (!words.is_empty()).then_some(Self(words))
     }
 
+    /// Terms that are kept whole: a quoted phrase is one term, matched with its inner spaces as
+    /// they are (a line is compared with its own spacing).
+    pub fn from_terms(terms: &[String]) -> Option<Self> {
+        let mut words: Vec<_> = terms.iter().map(|t| fold(t.trim())).filter(|t| !t.is_empty()).collect();
+        words.sort_unstable();
+        words.dedup();
+        (!words.is_empty()).then_some(Self(words))
+    }
+
     /// Publish each newly visible hit immediately, and publish the final overflow count once.
     pub fn scan(
         &self,

@@ -278,7 +278,25 @@ pub(super) fn run(
     }
     // A new master wins ties, then the newest changed file (config order on the first sync).
     eligible.reverse();
-    let winner = eligible.into_iter().max_by_key(|(a, _, time)| (a.slug == master, last.map(|_| *time)));
+    // Two accounts that both changed since the last sync: the winner's file is the base, and what
+    // the other changed (a different setting) is joined in, oldest first, so one change is not
+    // dropped silently (2026-12-01 review). Where both changed the same setting the winner stays.
+    let mut winner = None;
+    if let Some(top) = (0..eligible.len()).max_by_key(|&i| (eligible[i].0.slug == master, last.map(|_| eligible[i].2)))
+    {
+        let mut winning = eligible.swap_remove(top);
+        if let Some(base) = last {
+            eligible.sort_by_key(|(_, _, time)| *time);
+            for (_, value, _) in eligible {
+                let (joined, kept) = join_behind(base, &winning.1, &value);
+                if !kept.is_empty() {
+                    conflicts.entry(winning.0.slug.as_str()).or_default().extend(kept);
+                }
+                winning.1 = joined;
+            }
+        }
+        winner = Some(winning);
+    }
     let source = winner.as_ref().map_or(master, |(a, ..)| &a.slug);
     if let Some(kept) = conflicts.get(source).filter(|k| !k.is_empty()) {
         report.kept = Some((source.to_owned(), kept.clone()));

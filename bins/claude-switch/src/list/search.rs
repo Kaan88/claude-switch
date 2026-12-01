@@ -290,6 +290,14 @@ pub fn open_quote(text: &str) -> bool {
 /// which are what to look for inside them (a `prompt:` word among them). A spaced non-folder
 /// filter (`name: code-review`) supplies a search word when there is no ordinary search word.
 pub fn conversation_split(text: &str) -> (Query, String) {
+    let (filters, words) = conversation_parts(text);
+    (filters, words.join(" "))
+}
+
+/// The same, with the words to look for as a list: a quoted phrase stays one entry (inner
+/// whitespace as one space), so the conversation search can match it as written (2026-12-01
+/// review: it was split into separate words there).
+pub fn conversation_parts(text: &str) -> (Query, Vec<String>) {
     let toks = tokens(text);
     let fallback = conversation_fallback(&toks);
     let mut filters = Vec::new();
@@ -302,10 +310,10 @@ pub fn conversation_split(text: &str) -> (Query, String) {
         if let Some(field) = t.conversation_field(fallback) {
             filters.push(Term { field: Some(field), text: value, phrase: t.phrase });
         } else {
-            words.push(value);
+            words.push(value.split_whitespace().collect::<Vec<_>>().join(" "));
         }
     }
-    (Query { raw: String::new(), terms: filters }, words.join(" "))
+    (Query { raw: String::new(), terms: filters }, words)
 }
 
 /// One word or phrase of a search, case-folded.
@@ -662,6 +670,12 @@ mod tests {
         assert_eq!(words, "caustica lens two words");
         let q = Query::parse_in("turkish branch:main", Some(Title));
         assert_eq!(q.terms, [term(Some(Title), "turkish", false), term(Some(Branch), "main", false)]);
+    }
+
+    #[test]
+    fn a_quoted_phrase_stays_one_conversation_term() {
+        let (_, words) = conversation_parts("exit \"exit  code\" caustica");
+        assert_eq!(words, ["exit", "exit code", "caustica"]);
     }
 
     #[test]

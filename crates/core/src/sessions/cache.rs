@@ -108,6 +108,10 @@ type Entries<T> = HashMap<PathBuf, (Stamp, Option<T>)>;
 pub struct ScanCache {
     transcripts: Entries<(Session, TitleFrom)>,
     desktop: Entries<Value>,
+    /// The last scan could not read a folder it found (a link that does not resolve for a moment,
+    /// a permission error): sessions may be missing from it that exist. Not set for a folder
+    /// that is simply not there.
+    partial: bool,
     #[cfg(test)]
     body_reads: usize,
 }
@@ -119,6 +123,15 @@ impl ScanCache {
         let sessions = scan_cached(roots, config, self, &mut next);
         *self = next;
         sessions
+    }
+
+    /// True when the last [`scan`](Self::scan) left something unread (see the field).
+    pub fn partial(&self) -> bool {
+        self.partial
+    }
+
+    pub(super) fn mark_partial(&mut self) {
+        self.partial = true;
     }
 
     pub fn transcript_stamp(&self, path: &Path) -> Option<Stamp> {

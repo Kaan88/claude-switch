@@ -410,6 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn two_accounts_that_changed_different_settings_between_syncs_both_keep_their_change() {
+        let t = TempDir::new("sync-both");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
+        let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
+        let share = Share::default();
+        write(main, json!({"model": "opus"}));
+        sync(&roots, &config, &share).unwrap();
+        // `/model` in Work and `/effort` in Home, then one sync.
+        write(work, json!({"model": "sonnet"}));
+        write(home, json!({"model": "opus", "effortLevel": "high"}));
+        let report = sync(&roots, &config, &share).unwrap();
+        for account in [main, work, home] {
+            assert_eq!(settings(account), json!({"model": "sonnet", "effortLevel": "high"}), "{}", account.slug);
+        }
+        assert!(report.kept.is_none(), "different settings: nothing was in conflict");
+    }
+
+    #[test]
     fn an_account_switched_off_keeps_its_own_and_a_broken_file_is_neither_copied_nor_replaced() {
         let t = TempDir::new("sync-off");
         let roots = t.roots();

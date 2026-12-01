@@ -45,7 +45,23 @@ foreach ($text in $section) {
 if (-not $first) { throw "CHANGELOG.md has no notes bullet for $Version." }
 $summary = ($first -replace '\*\*|__|`', '' -replace '\[([^\]]*)\]\([^)]*\)', '$1' -replace '\s+', ' ').Trim()
 
+# The changelog is wrapped at about 100 columns; GitHub shows a single newline in a release body
+# as a line break, which would break every bullet mid-sentence. Join a bullet's wrapped lines
+# (not nested bullets, not code fences).
+$joined = New-Object System.Collections.Generic.List[string]
+$fenced = $false
+foreach ($text in $section) {
+    if ($text -match '^\s*(```|~~~)') { $fenced = -not $fenced; $joined.Add($text); continue }
+    $continues = (-not $fenced) -and $joined.Count -gt 0 -and $text -match '^\s+\S' `
+        -and $text -notmatch '^\s+(?:[-*+]|\d+[.)])\s' -and $joined[$joined.Count - 1] -match '^\s*(?:[-*+]|\d+[.)])\s|^\s+\S' `
+        -and $joined[$joined.Count - 1] -notmatch '^\s*(```|~~~)'
+    if ($continues) { $joined[$joined.Count - 1] += ' ' + $text.Trim() } else { $joined.Add($text) }
+}
+
+# PowerShell's own location, not the process's: [IO.File] resolves against the latter, which
+# Set-Location does not change.
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $dir = Split-Path -Parent $Out
 if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-[IO.File]::WriteAllText($Out, (($section -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+[IO.File]::WriteAllText($Out, (($joined -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
 $summary

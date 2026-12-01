@@ -168,6 +168,11 @@ and the known setting (`kept`), without quoting user-defined keys. The joined se
 account itself included. A `/config` choice in `.claude.json` is one value, so there the
 account's new value simply wins.
 
+Two or more accounts that each changed their file since the last sync are joined the same way
+(2026-12-01 review): the winner (the master's, else the newest) is the base, and what each other
+changed is folded in, oldest first, with the record as the common ancestor. A setting both changed
+differently keeps the winner's value and is named in `kept` as above.
+
 A `.claude.json` write waits for a later sync if the account has a known live session or its
 session scan is incomplete. Switch takes Claude Code's `.claude.json.lock`, reads the file
 again, and checks that the keys it plans to change still match the first read. It carries
@@ -1737,7 +1742,11 @@ GOAL MET, GOAL BLOCKED or GOAL WAITING) are still recognized as Switch's own, ne
 its replies with the status line. When a goal that was reminded at least once ends (Claude said
 MET, or the user chose Clear goal), Switch tells Claude once, with the user's next message: that message is sent with `[Claude Switch: the goal is over. Do not end
 your replies with a GOAL STATUS line any more.]` and a blank line in front of it (`goal::OVER_NOTICE`;
-`Tab::goal_over` remembers the session). Nothing is sent while no message goes. A message that
+`Tab::goal_over` remembers the session). A goal the user cleared is also told at once: the notice
+goes alone, as a message of its own with `OVER_BODY`, once the session rests and the same checks as
+a reminder hold, at most three times, 30 s apart (owner, 2026-12-01: Claude kept replying WAITING,
+BLOCKED and MET after Clear goal). A met goal is not: it waits for the user's next message, as
+Claude ended it itself. While no message goes and none is sent alone, nothing is sent. A message that
 starts with `/`, a shell line, a message with attachments only and the goal's own reminders do
 not carry it and leave it pending. The notice comes before any attached file paths. It counts
 as told when Enter succeeds; a paste interrupted before Enter does not use it up. A
@@ -1847,7 +1856,8 @@ completion, even if the envelope says `completed`.
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
 line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
 permission prompt nor a new turn gets the Enter. A shell first seen between paste and echo
-also interrupts it; a shell the goal already waited out does not. Records not read yet are no
+also interrupts it; so does any running shell (it refuses the send and, once waited out, pauses the goal;
+there is no exemption for one the goal already waited for). Records not read yet are no
 interruption: the Enter waits (within the five seconds) until they are read, and what they say
 decides (a bookkeeping record written meanwhile no longer pauses the goal; review F33). The box is locked only while the send is staged.
 If nothing was typed, Switch drops the draft and tries again later. The staging records what
@@ -2342,7 +2352,10 @@ page shows the current value. Otherwise only the key changes (and, for Dynamic w
 Artifacts, the old `disable…` key `/config` removes too); every other key, known or not, is kept
 in its place (serde_json's `preserve_order`; a removed key is taken out with `shift_remove`).
 The file as read is kept in the backups folder (`settings-backups`, the newest 30 of each name,
-`…-settings.json` and `…-claude.json`). The new file is written beside it, then the file is read
+`…-settings.json` and `…-claude.json`). The `.claude.json` backup leaves out what is secret in it,
+so no second long-lived copy of a credential sits in Switch's folder: `primaryApiKey`,
+`oauthAccount`, `customApiKeyResponses` and the `env` and `headers` of every MCP server, the file's
+own and each project's (2026-12-01 review). The new file is written beside it, then the file is read
 again and compared byte for byte with what was read, and only when equal renamed over it: the
 compare is the last step before the rename. A file that is not a JSON object is never replaced.
 

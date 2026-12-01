@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
@@ -32,7 +33,15 @@ struct Balloon {
     title: String,
     text: String,
     tab: Option<u64>,
+    /// A usage warning, which the app may take back; named by this, not by its title, because a
+    /// title can be a session's name (2026-12-01 review).
+    usage: bool,
 }
+
+/// How long a balloon may stay "shown" with no word from Windows. A balloon Windows drops (quiet
+/// time, Do not disturb) may send none of the three messages that end one; without this the first
+/// such balloon would hold every later notice back for the rest of the run.
+const BALLOON_STUCK: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Tray {
@@ -42,6 +51,7 @@ pub struct Tray {
     requested_tip: Option<String>,
     queue: VecDeque<Balloon>,
     active: Option<Balloon>,
+    shown_at: Option<Instant>,
 }
 
 impl Tray {
@@ -114,6 +124,7 @@ impl Tray {
         self.requested_tip = None;
         self.queue.clear();
         self.active = None;
+        self.shown_at = None;
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -135,16 +146,35 @@ impl Tray {
 
     /// Keep the click destination paired with the one balloon handed to the shell.
     pub fn notice(&mut self, title: &str, text: &str, tab: Option<u64>) -> bool {
+        self.enqueue(Balloon { title: title.into(), text: text.into(), tab, usage: false })
+    }
+
+    /// A usage warning: the same, but `discard_usage_notices` can take it back.
+    pub fn usage_notice(&mut self, title: &str, text: &str) -> bool {
+        self.enqueue(Balloon { title: title.into(), text: text.into(), tab: None, usage: true })
+    }
+
+    /// True when the balloon is shown or waits its turn, false when it was refused or lost.
+    fn enqueue(&mut self, balloon: Balloon) -> bool {
         if !self.added || self.queue.len() >= 16 {
             return false;
         }
-        self.queue.push_back(Balloon { title: title.into(), text: text.into(), tab });
+        self.expire_stuck(Instant::now());
+        self.queue.push_back(balloon);
         self.next_balloon();
-        self.active.is_some()
+        self.active.is_some() || !self.queue.is_empty()
+    }
+
+    /// Lets go of a balloon Windows never ended.
+    fn expire_stuck(&mut self, now: Instant) {
+        if self.active.is_some() && self.shown_at.is_some_and(|at| now.duration_since(at) >= BALLOON_STUCK) {
+            self.active = None;
+            self.shown_at = None;
+        }
     }
 
     pub fn discard_usage_notices(&mut self) {
-        self.queue.retain(|balloon| balloon.title != "Usage");
+        self.queue.retain(|balloon| !balloon.usage);
     }
 
     fn next_balloon(&mut self) {
@@ -160,6 +190,7 @@ impl Tray {
             // SAFETY: data is initialized, identifies our icon, and its string buffers remain live for the call.
             if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
                 self.active = Some(balloon);
+                self.shown_at = Some(Instant::now());
                 break;
             }
         }
@@ -167,6 +198,7 @@ impl Tray {
 
     pub fn balloon_done(&mut self) -> Option<Option<u64>> {
         let target = self.active.take().map(|balloon| balloon.tab);
+        self.shown_at = None;
         self.next_balloon();
         target
     }
@@ -338,10 +370,29 @@ mod tests {
     #[test]
     fn dropping_queued_usage_preserves_waiting_tab_balloons() {
         let mut tray = Tray::default();
-        tray.queue.push_back(Balloon { title: "Usage".into(), text: "usage".into(), tab: None });
-        tray.queue.push_back(Balloon { title: "Session waiting".into(), text: "waiting".into(), tab: Some(9) });
+        tray.queue.push_back(Balloon { title: "Usage".into(), text: "usage".into(), tab: None, usage: true });
+        // A session named "Usage" is still a session's balloon.
+        tray.queue.push_back(Balloon { title: "Usage".into(), text: "waiting".into(), tab: Some(8), usage: false });
+        tray.queue.push_back(Balloon {
+            title: "Session waiting".into(),
+            text: "waiting".into(),
+            tab: Some(9),
+            usage: false,
+        });
         tray.discard_usage_notices();
-        assert_eq!(tray.queue.iter().map(|balloon| balloon.tab).collect::<Vec<_>>(), [Some(9)]);
+        assert_eq!(tray.queue.iter().map(|balloon| balloon.tab).collect::<Vec<_>>(), [Some(8), Some(9)]);
+    }
+
+    #[test]
+    fn a_balloon_windows_never_ended_is_let_go_after_a_while() {
+        let mut tray = Tray::default();
+        let start = Instant::now();
+        tray.active = Some(Balloon { title: "t".into(), text: "x".into(), tab: Some(1), usage: false });
+        tray.shown_at = Some(start);
+        tray.expire_stuck(start + Duration::from_secs(5));
+        assert!(tray.active.is_some(), "a balloon on screen is kept");
+        tray.expire_stuck(start + BALLOON_STUCK);
+        assert!(tray.active.is_none(), "one Windows dropped must not hold every later notice");
     }
 
     #[test]

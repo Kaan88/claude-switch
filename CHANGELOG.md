@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Smaller fixes from the review.** Settings > Claude Code > Status reads a `.claude.json` or
+  `settings.json` that starts with a byte-order mark or is over 8 MiB; backups of `.claude.json`
+  no longer keep an API key, the sign-in or MCP servers' secrets; two accounts that changed
+  different settings between syncs both keep their change; a quoted phrase in conversation search is
+  matched as a phrase; a Windows balloon that was never ended no longer holds back later notices
+  (and a session named "Usage" keeps its notice); a scan that could not read a folder no longer
+  drops tabs from the reopen offer; an agent message that may have gone says so; a command with
+  attachments whose line is too long, or whose attached path cannot be passed, says so.
+
 - **Paste into Chat's message box keeps ordinary text.** Rich-text paste no longer doubles backslashes
   or escapes `_`, `$` and `&`, no longer makes Google Docs text bold or a single spreadsheet cell a
   table, and leaves shell lines, slash commands and a lone code span as copied. The right-click menu
