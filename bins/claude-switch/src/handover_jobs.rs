@@ -120,8 +120,16 @@ impl AppState {
         self.compact.unopened_offered = true;
         let crate::source::Source::Real(roots) = &self.source else { return false };
         let Ok(found) = claude_switch_core::compact::unopened_left(roots) else { return false };
+        // One per session, and of a session's several (oldest first) the newest: the strip holds
+        // one handover per session, and the newest summary is the one that covers the most.
+        let newest: Vec<_> = found
+            .iter()
+            .enumerate()
+            .filter(|(i, (id, _))| !found[i + 1..].iter().any(|(later, _)| later == id))
+            .map(|(_, entry)| entry.clone())
+            .collect();
         let mut offered = 0;
-        for (session_id, file) in found {
+        for (session_id, file) in newest {
             if self.compact.jobs.of(&session_id).is_some() {
                 continue;
             }

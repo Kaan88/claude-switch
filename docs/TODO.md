@@ -268,6 +268,16 @@ as the second account, Windows Terminal, the desktop hand-over.
       and `auto_in_place_or_keep` (auto_handover.rs:1269-1284) keeps the old session but leaves
       the cleared tab empty. Fix: on any failure after `/clear`, resume the source in that tab or
       send the prompt again.
+      Fable review fixes (2026-12-01, `fix/review-handover`, F7, F8, F9, F24, F28, F29): the follow
+      step gets one more try too; a live record missed for a moment after `/clear` holds the job
+      instead of stopping it; a job that stops after `/clear` ran or may have keeps its first message
+      for the new session's message box (at once or once the tab shows it), and the user's Send of
+      it finishes it as the handover (links, pin, goal, delete); "Delete the original afterwards"
+      waits for the tab to show the new session. Still to record (F21, F22, not fixable without
+      Claude Code): a paste of 50,000 and 100,000 units with `recorder compat long-paste` on
+      2.1.332, to set `IN_PLACE_INLINE` and the echo wait from what is seen (the recorder's README
+      still says 15,000); and whether a message ending in `\` is submitted or turned into a new
+      line, before Chat adds a space or refuses it.
     - Read prompt: 6 receivers waited 15 s to 101 min for the Read result, all continued in place.
       Only a new process gets `--allowedTools=Read(//c/…)` (`first_args`, compact_open.rs:87-95);
       the in-place path sends just `first_prompt` (handover_in_place.rs:188, 288) and the running

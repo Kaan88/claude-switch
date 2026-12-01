@@ -300,10 +300,12 @@ impl AppState {
     pub fn close_tab_now(&mut self, id: u64) {
         // A handover that ends with its tab was not opened, and the window goes on: its file is no
         // longer one for the next start to offer (the closing question named it).
-        self.in_place_failed(id, "the tab was closed");
+        self.in_place_failed(id, crate::handover_in_place::TAB_CLOSED);
         if let Some(session) = self.tabs.get(id).filter(|t| t.auto.hooks).and_then(|t| t.resume_id.clone()) {
             self.forget_rollover_hints(&session);
         }
+        // Nor can a handover's "Delete the original afterwards" still wait for it to follow.
+        self.delete_after_dropped(id);
         let before = self.tabs.active;
         if before == Some(id) {
             self.tabs.close(id);

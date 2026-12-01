@@ -310,20 +310,55 @@ fn a_handover_continued_in_place_deletes_the_session_the_tab_left_not_the_one_it
     let mut r = real("in-place");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
-    // The tab has not followed yet: kept.
-    r.st.tabs.get_mut(tab).unwrap().resume_id = Some(ID.into());
-    r.st.delete_after_in_place(tab, ID, "Old", NEW);
-    r.kept();
-    assert_eq!(r.info().0, "The original session was kept");
     // Asked to delete the one it follows: kept.
     r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
     r.st.delete_after_in_place(tab, NEW, "New", NEW);
     r.kept();
+    assert_eq!(r.info().0, "The original session was kept");
     // Followed: the old one goes.
     r.st.info = None;
     r.st.delete_after_in_place(tab, ID, "Old", NEW);
     r.deleted();
     assert!(r.st.info.is_none(), "{:?}", r.info());
+}
+
+/// Review F28: the tab does not show the new session yet when the handover's Enter goes (Claude
+/// Code writes the new transcript later): the deletion waits for it rather than keeping the
+/// original for good.
+#[test]
+fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new_session() {
+    let mut r = real("in-place-later");
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    r.st.tabs.get_mut(tab).unwrap().resume_id = None;
+    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    r.kept();
+    assert!(r.st.info.is_none(), "nothing said yet: {:?}", r.info());
+    assert!(r.st.tabs.get(tab).unwrap().delete_after.is_some(), "it waits on the tab");
+    r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
+    assert!(r.st.delete_after_tick(Instant::now()));
+    r.deleted();
+    assert!(r.st.tabs.get(tab).unwrap().delete_after.is_none());
+
+    // A tab that ends (here: never ran) before it shows the new session keeps the original, and says so.
+    let mut r = real("in-place-ended");
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    assert!(r.st.delete_after_tick(Instant::now()));
+    r.kept();
+    let (title, text) = r.info();
+    assert!(title == "The original session was kept" && text.contains("ended before"), "{title}: {text}");
+    // And so does closing it.
+    r.st.info = None;
+    let tab = r.st.tabs.open(
+        crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None },
+        crate::term::Term::empty((8, 4)),
+    );
+    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    r.st.close_tab_now(tab);
+    r.kept();
+    assert!(r.info().1.contains("closed"), "{:?}", r.info());
 }
 
 #[test]
@@ -670,14 +705,38 @@ fn a_new_tab_that_ends_after_writing_its_session_still_moves_the_pin_on_the_scan
     );
     drop(r.st.tabs.close(tab));
     r.st.finish_launched_handovers();
-    assert!(r.st.compact.launched.is_empty());
+    assert!(r.st.compact.launched.contains_key(NEW), "kept for the scan that lists it");
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW), "the link stays for the scan");
     let mut scan = crate::demo::scan(&r.st.config);
     scan.sessions = r.st.sessions.clone();
     scan.sessions.push(session(&r.st, NEW, &file));
     r.st.apply_scan(scan);
+    assert!(r.st.compact.launched.is_empty());
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.parent(NEW) == Some(ID));
     r.kept();
+}
+
+/// Review F26: a new tab that wrote its transcript and ended before the next scan still deletes
+/// the original it was asked to, once the scan lists the new session.
+#[test]
+fn a_new_tab_that_ends_after_writing_its_session_still_deletes_the_original_on_the_scan() {
+    let mut r = pinned_old("delete-ended-written", true);
+    let request = new_tab_request(&r, true);
+    let file = request.pin_file.clone();
+    r.st.open_handover_tab(request).unwrap();
+    let tab = r.st.compact.launched[NEW].tab;
+    r.st.compact.launched.get_mut(NEW).unwrap().delete =
+        Some(("original".into(), crate::auto_handover::stamp(&r.transcript).unwrap()));
+    put(&file, "{\"type\":\"user\"}\n");
+    drop(r.st.tabs.close(tab));
+    r.st.finish_launched_handovers();
+    r.kept();
+    let mut scan = crate::demo::scan(&r.st.config);
+    scan.sessions = r.st.sessions.clone();
+    scan.sessions.push(session(&r.st, NEW, &file));
+    r.st.apply_scan(scan);
+    r.deleted();
+    assert!(r.st.compact.launched.is_empty());
 }
