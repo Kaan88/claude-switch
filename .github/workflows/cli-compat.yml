@@ -108,7 +108,7 @@ jobs:
           $version = ($line -split '\s+')[0]
           if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$') { throw "claude --version printed `"$line`"." }
           if ($version -ne $env:NEWEST) {
-            "::warning::The newest Claude Code is $env:NEWEST, but the installer installed $version: this run checks $version, and the issue and the marker name it."
+            "::warning::The newest Claude Code is $env:NEWEST, but the installer installed ${version}: this run checks $version, and the issue and the marker name it."
           }
           "Installed Claude Code $version"
           "version=$version" >> $env:GITHUB_OUTPUT
