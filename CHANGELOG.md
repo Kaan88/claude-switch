@@ -2,7 +2,6 @@
 
 ## Unreleased
 
-- Toolkit pieces replace hand-drawn ones: the delete rows of the session menu are in the error colour, "Open as…" has a heading per account, and the archive check boxes look like the toolkit's.
 - **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
   terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
   A shell keeps its own size (Shift+wheel scrolls it sideways), and anything Claude Code asks, Stop
@@ -26,6 +25,9 @@
   note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
   asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
   its current tool. The default, "At the threshold", works as before, with no hooks.
+- Toolkit pieces replace hand-drawn ones: the delete rows of the session menu are in the error colour, "Open as…" has a heading per account, and the archive check boxes look like the toolkit's.
+- **Small fixes.** A notice queued behind a balloon Windows dropped now shows by itself, two Chat messages
+  lost their stray spaces, and of two accounts that changed the same setting the newer edit is kept.
 - **Smaller fixes from the review.** Settings > Claude Code > Status reads a `.claude.json` or
   `settings.json` that starts with a byte-order mark or is over 8 MiB; backups of `.claude.json`
   no longer keep an API key, the sign-in or MCP servers' secrets; two accounts that changed

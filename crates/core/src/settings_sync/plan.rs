@@ -279,14 +279,15 @@ pub(super) fn run(
     // A new master wins ties, then the newest changed file (config order on the first sync).
     eligible.reverse();
     // Two accounts that both changed since the last sync: the winner's file is the base, and what
-    // the other changed (a different setting) is joined in, oldest first, so one change is not
-    // dropped silently (2026-12-01 review). Where both changed the same setting the winner stays.
+    // the other changed (a different setting) is joined in, newest first, so one change is not
+    // dropped silently (2026-12-01 review). Where both changed the same setting the winner stays,
+    // and among the others the newer edit stands. A reset from the settings page takes in nothing.
     let mut winner = None;
     if let Some(top) = (0..eligible.len()).max_by_key(|&i| (eligible[i].0.slug == master, last.map(|_| eligible[i].2)))
     {
         let mut winning = eligible.swap_remove(top);
-        if let Some(base) = last {
-            eligible.sort_by_key(|(_, _, time)| *time);
+        if let Some(base) = last.filter(|_| intent != Intent::ResetSettings) {
+            eligible.sort_by_key(|(_, _, time)| std::cmp::Reverse(*time));
             for (_, value, _) in eligible {
                 let (joined, kept) = join_behind(base, &winning.1, &value);
                 if !kept.is_empty() {

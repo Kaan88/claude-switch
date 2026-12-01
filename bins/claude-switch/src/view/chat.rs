@@ -104,7 +104,7 @@ impl Reason {
                  the terminal; Chat sends again once Claude's answer has pushed that line up."
             }
             Self::ShortTerminal => {
-                "Claude Code's terminal is too short for Chat to read what is above its input. Make                  the terminal taller, or send this message from the terminal."
+                "Claude Code's terminal is too short for Chat to read what is above its input. Make the terminal taller, or send this message from the terminal."
             }
         }
     }
