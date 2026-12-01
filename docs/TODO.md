@@ -658,6 +658,14 @@ as the second account, Windows Terminal, the desktop hand-over.
   evening. So Switch's automatic handover never tried this tab. To find: whether the tab
   (restored at 22:56 with `--resume`) counts as one with Claude Code's compaction on, which DESIGN
   says is not watched, or whether the watcher skipped it for another reason.
+- **A handover steals focus, even from other apps** (owner, 2026-12-02). Evidence: both
+  `Msg::Handover` (on a successful request) and `Msg::HandoverNotice` (on every Failed or Note)
+  call `crate::tray::show` (`app/events.rs:389`, `:400`), which unminimizes and calls
+  `window.focus_window()` (`tray.rs:378`), whatever `compact --open --background` asked for. That
+  path is what `/switch-compact` and the automatic handover's agent take. Wanted, to decide when
+  built: a background handover does not raise the window; it uses the existing waiting notice and
+  `tray::flash` (as `attention.rs` already does for a waiting handover), and only a handover the
+  user started from Switch's own window may bring it forward. Not reproduced here; no fix made.
 
 ## Later (the owner's list)
 
