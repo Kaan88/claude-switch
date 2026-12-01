@@ -1,5 +1,5 @@
-//! What Chat says about a subagent: running, finished, or stopped (interrupted, failed), and `?`
-//! only when nothing tells. The same everywhere agents show (Details › Background, the subagent
+//! What Chat says about a subagent: running, waiting on its own background work, finished, or
+//! stopped (interrupted, failed), and `?` only when nothing tells. The same everywhere agents show (Details › Background, the subagent
 //! view's header, the Agents page).
 //!
 //! The files tell how an agent ended (`transcript::AgentEnd`: a notification, its call's result,
@@ -51,10 +51,14 @@ pub(super) enum Parent {
     Exited,
 }
 
-/// The three plain states, and `Unknown`.
+/// The plain states, and `Unknown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Running,
+    /// It stopped with background work of its own still running and may resume (Claude Code's
+    /// "is waiting on its own background work"). Sorted and grouped with the running agents, and
+    /// it can be messaged like one (owner, 2026-12-01).
+    Waiting,
     Finished,
     /// Stopped, interrupted or failed: it ended without its report.
     Stopped,
@@ -65,11 +69,14 @@ pub enum State {
 pub struct Status {
     pub state: State,
     /// The word shown with the mark: "Running", "Finished", "Stopped", "Interrupted", "Failed",
-    /// "Unknown".
+    /// "Waiting", "Unknown".
     pub word: &'static str,
     /// Where the state was read, or for `Unknown` why nothing tells; for a tooltip.
     pub why: &'static str,
 }
+
+pub const WAITING_WHY: &str = "Its notification says it is waiting on its own background work.";
+const WAITING_EXITED_WHY: &str = "Claude Code exited while it waited on its own background work.";
 
 pub const UNKNOWN_WHY: &str = "No end is recorded, the transcript has no recent writes, and the terminal's \
      agent list does not show it. It may still run or have been cut off.";
@@ -78,6 +85,10 @@ impl Status {
     pub(super) fn of(agent: &Subagent, listed: Option<Listed>, parent: Parent) -> Self {
         let recorded =
             Self::recorded(agent, listed.filter(|&state| parent != Parent::Exited || state != Listed::Running));
+        if recorded.state == State::Waiting && parent == Parent::Exited {
+            // Nothing will report any more: the process that held the work is gone.
+            return Self { state: State::Unknown, word: "Unknown", why: WAITING_EXITED_WHY };
+        }
         if recorded.state != State::Unknown {
             return recorded;
         }
@@ -105,6 +116,7 @@ impl Status {
             (Some(Listed::Stopped), _) => {
                 status(State::Stopped, "Stopped", "The terminal's agent list shows it stopped.")
             }
+            (None, _) if agent.waiting => status(State::Waiting, "Waiting", WAITING_WHY),
             (None, Some((end, source))) => {
                 let (state, word) = match end {
                     AgentEnd::Finished => (State::Finished, "Finished"),
@@ -127,14 +139,16 @@ impl Status {
     pub fn mark(self) -> &'static str {
         match self.state {
             State::Running => "◉",
+            State::Waiting => "◐",
             State::Finished => "✓",
             State::Stopped => "■",
             State::Unknown => "?",
         }
     }
 
+    /// Running, or waiting on its own work: the cards sorted first, the ones a goal holds for.
     pub fn running(self) -> bool {
-        self.state == State::Running
+        matches!(self.state, State::Running | State::Waiting)
     }
 
     /// Ended one way or another: no message can reach it.
@@ -195,6 +209,28 @@ mod tests {
         let unknown = shown(&agent(None), None);
         assert_eq!((unknown.state, unknown.mark(), unknown.why), (State::Unknown, "?", UNKNOWN_WHY));
         assert!(!unknown.ended() && !unknown.running());
+    }
+
+    #[test]
+    fn waiting_is_its_own_word_counted_with_the_running_and_open_to_messages() {
+        let waiting = Subagent { waiting: true, ..agent(None) };
+        let status = shown(&waiting, None);
+        assert_eq!((status.state, status.word, status.mark()), (State::Waiting, "Waiting", "\u{25d0}"));
+        assert_eq!(status.why, WAITING_WHY);
+        assert!(status.running() && !status.ended(), "sorted with the running, and a message can reach it");
+        // Only the terminal's own word beats it.
+        assert_eq!(shown(&waiting, Some(Listed::Running)).state, State::Running);
+        assert_eq!(shown(&waiting, Some(Listed::Stopped)).state, State::Stopped);
+    }
+
+    #[test]
+    fn a_waiting_agent_whose_claude_code_exited_is_unknown_with_the_reason() {
+        let waiting = Subagent { waiting: true, recently_written: true, ..agent(None) };
+        let status = Status::of(&waiting, None, Parent::Exited);
+        assert_eq!((status.state, status.word), (State::Unknown, "Unknown"));
+        assert_eq!(status.why, "Claude Code exited while it waited on its own background work.");
+        assert_eq!(Status::of(&waiting, None, Parent::Running(1)).state, State::Waiting);
+        assert_eq!(Status::of(&waiting, None, Parent::Unverified).state, State::Waiting);
     }
 
     #[test]

@@ -13,7 +13,9 @@ use serde_json::Value;
 use super::incoming::{field, result};
 use super::{AgentEnd, ItemId, ToolState, chat};
 
+mod sidechain;
 mod watch;
+pub(super) use sidechain::Sidechain;
 pub use watch::{BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +140,12 @@ pub(super) struct Background {
     /// The newest `<task-notification>` status by task id. A background agent's task id is its
     /// agent id (the `agent-<id>.jsonl` file's).
     agent_ends: BTreeMap<String, (ItemId, AgentEnd)>,
+    /// The newest "is waiting on its own background work" notice by task id: where it stands in
+    /// the transcript. Claude Code writes it each time an agent stops while its own shells,
+    /// monitors or agents still run, and the same task id notifies again when it really ends.
+    /// Ordered by position, never by time: one notice comes as a user record and again as a queued
+    /// attachment, a moment apart (owner, 2026-12-01).
+    agent_waits: BTreeMap<String, ItemId>,
 }
 
 struct McpStart {
@@ -265,6 +273,10 @@ impl Background {
             && stopped_id(&details.text, structured, id)
         {
             let id = id.clone();
+            // A stop of an agent that waited ends it: nothing else would say so.
+            if self.agent_waits.get(&id).is_some_and(|wait| *wait < at) {
+                self.note_agent(at, &id, "stopped");
+            }
             self.note_notification(at, &id, Some("stopped"), details.timestamp.as_deref());
             self.status(at, &id, ShellStatus::Killed, details.timestamp.as_deref());
         }
@@ -305,6 +317,20 @@ impl Background {
     /// The newest notification's end for this task id.
     pub(super) fn agent_end(&self, id: &str) -> Option<AgentEnd> {
         self.agent_ends.get(id).map(|(_, end)| *end)
+    }
+
+    /// The agent's newest notice says it waits on its own background work, and no later
+    /// notification or stop ended it.
+    pub(super) fn agent_waiting(&self, id: &str) -> bool {
+        self.agent_waits.get(id).is_some_and(|wait| self.agent_ends.get(id).is_none_or(|(end, _)| end < wait))
+    }
+
+    fn note_wait(&mut self, at: ItemId, id: Option<&str>) {
+        if let Some(id) = id.filter(|id| valid_id(id))
+            && self.agent_waits.get(id).is_none_or(|old| *old < at)
+        {
+            self.agent_waits.insert(id.into(), at);
+        }
     }
 
     fn note_agent(&mut self, at: ItemId, id: &str, status: &str) {
@@ -361,7 +387,11 @@ impl Background {
         let attachment = &value["attachment"];
         if let Some(raw) = task_payload {
             let head = header(raw);
-            if agent_waiting(field(head, "summary")) || field(head, "status").and_then(|s| status(s, None)).is_none() {
+            if waiting_notice(field(head, "summary"), field(head, "note")) {
+                self.note_wait(at, field(head, "task-id"));
+                return true;
+            }
+            if field(head, "status").and_then(|s| status(s, None)).is_none() {
                 return true;
             }
             if let Some((id, status)) = status_xml(head) {
@@ -379,12 +409,14 @@ impl Background {
             return true;
         }
         if value["type"] == "system" && value["subtype"] == "task_notification" {
-            if agent_waiting(value["summary"].as_str())
-                || value["status"].as_str().and_then(|s| status(s, None)).is_none()
-            {
+            let task = value["task_id"].as_str().or_else(|| value["taskId"].as_str());
+            if waiting_notice(value["summary"].as_str(), value["note"].as_str()) {
+                self.note_wait(at, task);
                 return true;
             }
-            let task = value["task_id"].as_str().or_else(|| value["taskId"].as_str());
+            if value["status"].as_str().and_then(|s| status(s, None)).is_none() {
+                return true;
+            }
             if let Some((id, status)) = task.zip(
                 value["status"]
                     .as_str()
@@ -556,6 +588,13 @@ fn agent_waiting(summary: Option<&str>) -> bool {
         let line = line.trim().trim_end_matches('.');
         line.starts_with("Agent \"") && line.ends_with("\" is waiting on its own background work")
     })
+}
+
+/// A notice that an agent stopped with background work of its own still running: by its summary
+/// or, should a later Claude Code reword that, by its note (2.1.332 writes both).
+pub(super) fn waiting_notice(summary: Option<&str>, note: Option<&str>) -> bool {
+    agent_waiting(summary)
+        || note.is_some_and(|note| note.trim().starts_with("This agent stopped with background work of its own"))
 }
 
 /// `MCP tool "server/tool" started server-side task JOB. It was moved to the background as task

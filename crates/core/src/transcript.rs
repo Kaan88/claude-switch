@@ -182,6 +182,10 @@ pub struct Subagent {
     pub pending_call_ms: Option<i64>,
     pub spawn_depth: Option<u64>,
     pub tool_use_id: Option<String>,
+    /// It stopped with background work of its own still running (its shells, monitors or agents)
+    /// and may resume when that reports: the session's notice says so, or its own transcript
+    /// ends with open launches. Then `end` is `None` (owner, 2026-12-01).
+    pub waiting: bool,
     pub started_at: Option<String>,
     pub last_activity_at: Option<String>,
     pub tool_calls: usize,
@@ -559,6 +563,7 @@ impl Reader {
                 |_, line| {
                     if let Some(line) = line {
                         agent_line(info, end, &mut agent.calls, floor_ms, line);
+                        agent.sidechain.line(line);
                         appended = true;
                     }
                 },
@@ -571,8 +576,9 @@ impl Reader {
                 agent.info.tool_pending = agent.calls.pending();
                 agent.info.pending_call_ms = agent.calls.newest_pending_ms();
             }
-            agent.info.end = agent.end(&self.view);
+            agent.settle(&self.view);
             agent.info.recently_written = agent.info.end.is_none()
+                && !agent.info.waiting
                 && agent
                     .tail
                     .modified()
@@ -598,10 +604,10 @@ impl Reader {
     /// The agents' ends again, after the session's own records changed (a notification, a result).
     fn settle_agents(&mut self, changes: &mut Changes) {
         for agent in self.agents.values_mut() {
-            let end = agent.end(&self.view);
-            changes.subagents_changed |= agent.info.end != end;
-            agent.info.end = end;
-            if end.is_some() {
+            let before = (agent.info.end, agent.info.waiting);
+            agent.settle(&self.view);
+            changes.subagents_changed |= before != (agent.info.end, agent.info.waiting);
+            if agent.info.end.is_some() || agent.info.waiting {
                 agent.info.recently_written = false;
             }
         }
@@ -618,6 +624,8 @@ struct AgentFollow {
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
     calls: decode::AgentCalls,
+    /// Background work its own transcript started and nothing in it has closed.
+    sidechain: background::Sidechain,
     /// Undated records existed no earlier than file creation, or the poll before their append.
     read_floor_ms: Option<i64>,
 }
@@ -638,7 +646,23 @@ impl AgentFollow {
             sidecar_stamp: None,
             transcript_end: None,
             calls: decode::AgentCalls::default(),
+            sidechain: background::Sidechain::default(),
         }
+    }
+
+    /// Its end and whether it waits, from the files read so far. A wait takes the place of an end
+    /// the agent's own files give (its result, sidecar, final answer), never of a later
+    /// notification or stop.
+    fn settle(&mut self, view: &View) {
+        let end = self.end(view);
+        let session = view.background.agent_waiting(&self.info.id);
+        // Without the session's notice, open launches in its own file count after its final
+        // answer, unless something firmer (a notification, a result, its sidecar) ended it.
+        let own = self.sidechain.open()
+            && matches!(end, None | Some((AgentEnd::Finished, EndSource::Transcript)))
+            && self.transcript_end == Some(AgentEnd::Finished);
+        self.info.waiting = session || own;
+        self.info.end = if self.info.waiting { None } else { end };
     }
 
     /// The session's notification first (a background agent's own report), then its foreground
@@ -1459,3 +1483,5 @@ mod active_pages_tests;
 mod active_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod waiting_tests;

@@ -828,6 +828,27 @@ neither a pending call, a recent write, nor a stale Running row can keep the age
 If its ending is missing, the card says Unknown and explains that Claude Code exited. These
 fallbacks are for display; the goal and permission checks do not use them.
 
+**Waiting** (owner, 2026-12-01). An agent that stops while its own shells, monitors or agents still
+run leaves its own transcript ending in `end_turn` with no call, which alone reads Finished. Claude
+Code says so in a `<task-notification>` for the agent's task id with the summary `Agent "X" is
+waiting on its own background work` and a note beginning "This agent stopped with background work of
+its own still running" (the same task id notifies again when it really ends). The reader keeps the
+position of the newest such notice by task id (either text counts, in all three record shapes: a user
+record, a `task_notification` system record, a `queued_command` attachment; a notice comes as a user
+record and again as an attachment, so order is the position in the file, never the timestamp). The
+agent is waiting while that notice is newer than any later notification (`completed` is Finished,
+`failed` Failed, `killed` or `stopped` Stopped) or successful TaskStop of the id. A wait takes the
+place of the result, sidecar and own-transcript ends and shows no end (`Subagent::waiting`). Without
+a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch rules (a shell's
+`backgroundTaskId`, "Monitor started (task X, ...)", `async_launched` agents and workflows; a
+`<task-notification>` or TaskStop in that file closes one): launches still open after its final
+answer also mean Waiting, unless a notification, result or sidecar ended it. The card says Waiting
+with a half-filled mark, is sorted, counted and timed with the running, is not "ended" so a message
+can be sent to it as to a running one (the terminal's list must still show it), and the terminal's
+own Running or Stopped word still wins. When the tab's Claude Code process has exited it is Unknown,
+"Claude Code exited while it waited on its own background work", for nothing will report. The goal
+holds for a waiting agent as for a running one.
+
 Chat and Session view use the same conversation projection, painting and input. Prompts sit in
 right-aligned tinted bubbles; cardless answers use a palette-accent Claude mark and body-size prose
 (16 logical px in Chat, 14 in Session view). Tool rows recede behind the answers: indented, low

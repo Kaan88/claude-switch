@@ -597,8 +597,7 @@ fn rollover_answer(pane: &crate::view::Pane) -> Option<(u64, &str)> {
 }
 
 pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
-    use crate::view::agent_status::State;
-    pane.model.agents.iter().any(|agent| pane.model.recorded_agent_status(agent).state == State::Running)
+    pane.model.agents.iter().any(|agent| pane.model.recorded_agent_status(agent).running())
 }
 
 /// Whether a launched agent or workflow still awaits its report: `Some(true)` while nothing
@@ -612,7 +611,7 @@ fn launched_open(model: &crate::view::model::Model, task: &Launched) -> Option<b
     }
     let agent = (task.kind == LaunchKind::Agent).then(|| model.agents.iter().find(|a| a.id == task.id)).flatten();
     match agent.map(|agent| model.recorded_agent_status(agent).state) {
-        Some(State::Running) => None,
+        Some(State::Running | State::Waiting) => None,
         Some(State::Finished | State::Stopped) => Some(false),
         Some(State::Unknown) | None => Some(true),
     }

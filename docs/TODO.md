@@ -713,6 +713,18 @@ as the second account, Windows Terminal, the desktop hand-over.
   unchanged. Not checked: a real shell and Claude Code on a screen (only tests and the screenshot
   states `panes`, `panes-shell`, `panes-asking`); a sideways drag-select past the drawer's edge does
   not scroll the view.
+- **"Waiting" agent state** (owner, 2026-12-01; built on `feat/agent-waiting`; DESIGN.md "Subagent
+  states"). An agent that stopped with background work of its own still running was shown Finished
+  (its own transcript ends with `end_turn`). Now its "is waiting on its own background work" notice
+  (matched by summary or by note, all three record shapes) is kept by task id and ordered by position
+  in the file, never by time; the card says **Waiting** with a half-filled mark, sorts and counts with
+  the running, can be messaged like one, and turns Unknown ("Claude Code exited while it waited on
+  its own background work") once the tab's process is gone. Without a notice, open launches in the
+  agent's own `agent-<id>.jsonl` after its final answer mean the same. Tested from fixtures cut out
+  of recorded 2.1.332 transcripts (`transcript/fixtures/waiting-2.1.332`). Not seen in the running
+  app. Left: a goal now holds for a waiting agent as for a running one (the goal's own checks were
+  not otherwise changed); a duplicate notice written after the real end reopens the agent by the
+  position rule (the owner's decision; not seen in the recordings).
 - Verify actual Claude Code image attachment via Alt+V and pasted paths in a real CLI session.
 
 ## For the toolkit (what the app's authors had to work around)
