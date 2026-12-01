@@ -481,11 +481,14 @@ as the second account, Windows Terminal, the desktop hand-over.
     remembered for a few hours, so most starts do not wait at all.
   - **One call, one configurable address** (Settings): by default GitHub; the owner points it at
     his own Forgejo, where it answers at once. That one manifest answers both questions: the
-    newest Switch and the Claude Code versions the check passed. `hub.txt` is the shared manifest
-    of the owner's Hub launcher with a grammar fixed in Hub's parser (`tools/write-hub-txt.ps1`,
-    copied from Kaan88/mdhub), so Claude Code's list goes there only if that parser ignores unknown
-    lines; otherwise a small manifest of Switch's own at the same base address. The check
-    workflow writes the passed versions to it; the Forgejo copy is a mirror of it.
+    newest Switch and the Claude Code versions the check passed. Checked 2026-12-02: Hub's parser
+    (`hub/crates/hub-core/src/manifest.rs`, the family's grammar `mdshared_app::update`) refuses
+    unknown keys ("no unknown keys": the whole `hub.txt` fails), and `hub.txt` is fixed per
+    release while the passed versions change on their own schedule. So Claude Code's list is a
+    small file of its own (for example `claude-code-ok.txt`) at the same configured base address
+    as `hub.txt`, rewritten by the check workflow on each pass and mirrored to the owner's
+    Forgejo; one setting, two tiny reads. (`#` comment lines in `hub.txt` would pass Hub's
+    parser but hide data in comments and need old releases edited: rejected.)
   - Order when both have an update: Switch first, then Claude Code, then the tabs.
 
 - **Claude Code updated itself although the owner had switched updates off.** 2026-12-02 01:24:
