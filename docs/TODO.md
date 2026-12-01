@@ -468,6 +468,19 @@ as the second account, Windows Terminal, the desktop hand-over.
   "including launches that have fallen out of the context tail"): reuse that. The same holds for
   ordinary background agents launched long ago. A test over a transcript whose launch lies before
   the first 256 KB read.
+  **Second case, an ordinary agent (owner, 2026-12-02: "sprawl session is not showing its
+  agent").** Session `0967bd6a` (wiztree64-2, the "sprawl" tab, started by a handover at 23:08).
+  Background agent `ae99c9e29c1b3e4f1` ("Fix review bugs and UI proposals", general-purpose, opus,
+  medium, in its own worktree) was launched at 23:14 local, 1.23 MB before the end of the 1.97 MB
+  transcript, and still runs: no end notice, its own transcript is 30 MB and was written at 02:09.
+  The other agent (`ab400895…`, launched 00:55, completed at 01:06) is done. Unlike workflow rows,
+  `Reader::subagents` lists agents from the `subagents/` folder scan with no launch filter, so the
+  missing launch alone should not hide it. Not yet explained; leads to check in the running window:
+  each agent is followed from offset 0 (`Tail::open(&path, 0)` in the folder scan), so a 30 MB
+  transcript is read whole on the first poll (slow, and an error there returns early from the
+  whole agent scan with `?`); and with the launch out of the loaded tail, its name link and the
+  Waiting and end rules have less to go on. Also seen: Claude Code 2.1.333 now writes `effort`
+  into the agent's sidecar (`"effort":"medium"`), a second source for the effort shown on cards.
 
 - **Chat's Ultracode switch should drive Claude Code's own Ultracode, not add a keyword**
   (owner, 2026-12-02: "it makes no sense to use the built-in switch"). Today the effort menu's
