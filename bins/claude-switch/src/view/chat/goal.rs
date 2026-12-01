@@ -720,6 +720,9 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     if strict && wakes_itself(pane) {
         return Some("a loop, timer or monitor may still wake it");
     }
+    if strict && set_in_process(pane) {
+        return Some("a model, effort or folder was set in this session");
+    }
     work_hold(tab)
 }
 
@@ -728,19 +731,123 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
 /// turn it was left in still ran and its transcript sample stayed old: it was never idle, never
 /// trimmed, never slept. Each look takes what the last one asked for and asks again; the answer
 /// comes with the next look, 30 seconds on, early enough for minutes of idle time.
-pub(crate) fn refresh_for_memory(tab: &mut Tab, now: Instant) {
-    let Some(pane) = tab.pane.as_mut() else { return };
+///
+/// What it collects the shown tab's own read no longer sees as new, so a `continued-in` record
+/// (`/fork`) is followed here, as that read follows it (review V3-N4). True when one was.
+pub(crate) fn refresh_for_memory(tab: &mut Tab, now: Instant) -> bool {
+    let Some(pane) = tab.pane.as_mut() else { return false };
     if pane.verified_transcript().is_none() && !pane.chat.awaiting_transcript {
         // Nothing of a session to read (a demo tab, or one not started).
-        return;
+        return false;
     }
-    pane.model.collect();
+    let collected = pane.model.collect();
     if pane.model.error.is_some() {
         pane.chat.invalidate(&pane.model.chat);
     } else if pane.model.session_id().is_some() {
         pane.chat.observe(&pane.model.chat, now);
     }
     pane.model.poll();
+    collected && tab.follow_continuation()
+}
+
+/// What sleeping types to end Claude Code gently (review F46).
+const EXIT: &str = "/exit";
+/// Claude Code's key that empties its input line.
+const CLEAR_LINE: &[u8] = b"\x15";
+
+/// What came of sleeping's `/exit` (`tab_memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// Typed on the empty input; the epoch of the screen it was typed on.
+    Typed(u64),
+    /// Not typed: the input is not Claude Code's idle, empty one now. The tab stays awake.
+    Held,
+    /// The tab has no program to ask.
+    NotRunning,
+}
+
+/// The tab runs a program sleeping can ask to leave (a test's scripted screen counts).
+pub(crate) fn exit_runs(tab: &Tab) -> bool {
+    tab.term.running() || tab.pane.as_ref().is_some_and(|pane| pane.chat.scripted())
+}
+
+/// Nothing but Claude Code's own input at rest is on the screen, for one of sleeping's keys
+/// (review V3-N1: they went straight to the terminal, unread). The same checks as the gate's
+/// keys: no turn on the screen or in the records, nothing asking (Chat's question, a dialog, a
+/// menu, a list or panel with keys, the approval dialog), nothing of Switch's on its way to the
+/// input, the keyboard not in the drawer, and the screen quiet since the last output and key.
+fn exit_keys_may_go(tab: &Tab, now: Instant) -> bool {
+    use super::question::screens;
+    use super::submission::screen;
+    let Some(pane) = tab.pane.as_ref() else { return false };
+    let (chat, term) = (&pane.chat, &tab.term);
+    let s = &term.screen;
+    !chat.demo
+        && exit_runs(tab)
+        && tab.in_place.is_none()
+        && tab.cli_rename.is_none()
+        && tab.goal_sending.is_none()
+        && !chat.locked()
+        && !chat.command_in_flight()
+        && !chat.managed_rename_in_flight()
+        && chat.queued.is_empty()
+        && !chat.question.docked()
+        && chat.question_notice().is_none()
+        && chat.question.cli_agent.is_none()
+        && !chat.drawer_has_keyboard()
+        && pane.model.chat.pending.is_none()
+        && !submission::busy_title(&tab.program_title)
+        && chat.screen_resting(term, now)
+        && !screen::menu(s)
+        && !screens::list_has_keys(s)
+        && !screens::agent_shown(s)
+        && !screens::permission_like(s)
+        && screens::blocked_seen(s).is_none()
+}
+
+/// Types `/exit` for sleeping, only on Claude Code's idle, empty input as read now and through
+/// the gate's own write (which reads the screen again); no Enter yet ([`exit_enter`]).
+pub(crate) fn exit_type(tab: &mut Tab, now: Instant) -> Exit {
+    if !exit_runs(tab) {
+        return Exit::NotRunning;
+    }
+    let idle = tab.pane.as_ref().is_some_and(|pane| pane.chat.screen_idle(&tab.term, now));
+    if !idle || !exit_keys_may_go(tab, now) || unrest_for_memory(tab, now, true).is_some() {
+        return Exit::Held;
+    }
+    let epoch = tab.pane.as_ref().map_or(0, |pane| pane.chat.output_epoch);
+    match submission::write(tab, EXIT.as_bytes(), EXIT) {
+        Ok(()) => Exit::Typed(epoch),
+        Err(_) => Exit::Held,
+    }
+}
+
+/// The Enter for sleeping's `/exit`, typed at `since` on the screen of `epoch`: written only when
+/// the screen has been drawn since and its input reads exactly `/exit` with the cursor after it,
+/// nothing was typed since, and the keys may go ([`exit_keys_may_go`]). True when it went.
+pub(crate) fn exit_enter(tab: &mut Tab, now: Instant, epoch: u64, since: Instant) -> bool {
+    let Some(pane) = tab.pane.as_ref() else { return false };
+    let ready = pane.chat.output_epoch != epoch
+        && !pane.chat.input_since(since)
+        && super::submission::screen::exact_command(&tab.term.screen, EXIT)
+        && exit_keys_may_go(tab, now);
+    ready && submission::write(tab, b"\r", "").is_ok()
+}
+
+/// A key went to Claude Code from the terminal or Chat after sleeping typed its `/exit` at `since`.
+pub(crate) fn exit_keys_since(tab: &Tab, since: Instant) -> bool {
+    tab.pane.as_ref().is_some_and(|pane| pane.chat.input_since(since))
+}
+
+/// Sleeping gives up its `/exit` before the Enter: the line is emptied only while it still reads
+/// exactly `/exit`, nothing was typed since and a key may go; anything else on it is left as it
+/// is (it is someone's). True when the line was emptied.
+pub(crate) fn exit_take_back(tab: &mut Tab, now: Instant, since: Instant) -> bool {
+    let Some(pane) = tab.pane.as_ref() else { return false };
+    let ours = !pane.chat.input_since(since)
+        && super::submission::screen::exact_command(&tab.term.screen, EXIT)
+        && exit_keys_may_go(tab, now);
+    ours && submission::write(tab, CLEAR_LINE, "").is_ok()
 }
 
 /// Tools that leave something in Claude Code's memory that starts a turn later by itself: a
@@ -756,6 +863,23 @@ fn wakes_itself(pane: &crate::view::Pane) -> bool {
         .items
         .range(from..)
         .any(|(_, item)| matches!(&item.kind, ItemKind::Tool { name, .. } if SELF_WAKING.contains(&name.as_str())))
+}
+
+/// Commands whose choice may live only in the process: a wake would resume with the default model
+/// or effort (a silent change, not just more prompts) or without the added folder (verification
+/// of review F23, "partly").
+const SET_IN_PROCESS: [&str; 3] = ["/model", "/effort", "/add-dir"];
+
+/// The process the tab runs was given one of [`SET_IN_PROCESS`] (as far as the loaded records go:
+/// those since it attached to the session): it is never ended to save memory.
+fn set_in_process(pane: &crate::view::Pane) -> bool {
+    let from = ItemId { offset: pane.attached_at().unwrap_or(0), block: 0 };
+    pane.model.items.range(from..).any(|(_, item)| match &item.kind {
+        ItemKind::Prompt { text, synthetic: false, .. } => {
+            text.split_whitespace().next().is_some_and(|word| SET_IN_PROCESS.contains(&word))
+        }
+        _ => false,
+    })
 }
 
 /// What says a Claude tab was used, for `tab_memory`'s idle time: where its transcript ends (any

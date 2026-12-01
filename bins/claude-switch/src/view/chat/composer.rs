@@ -487,10 +487,6 @@ impl Draw<'_> {
         if let Some(note) = chat.wake_note {
             match note {
                 super::WakeNote::Stuck => {
-                    add("Start fresh", 86.0, Control::WakeFresh);
-                    add("Try again", 76.0, Control::WakeAgain);
-                }
-                super::WakeNote::Cannot => {
                     add("Try again", 76.0, Control::WakeAgain);
                     add("Close tab", 74.0, Control::CloseAsleep);
                 }

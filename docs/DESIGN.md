@@ -716,14 +716,32 @@ transcript itself (`refresh_for_memory`: collect what the last look asked for, a
 the progress loop leaves a hidden tab without work alone and its stale model kept it "in a turn"
 for good; a box holding a pasted or loading picture holds sleep (a draft carries only text and
 files); a permission mode other than the one the process started in (`Chat::launch_mode`, the first
-mode seen) holds sleep, and the Ultracode switch is carried over on a wake. Not kept over a sleep:
-"allow for this session" answers, `/add-dir` folders and a session-only `/model` or `/effort`
-(more prompts, never fewer), the undo history, the caret, the panel choice and the scroll position.
+mode seen) holds sleep, and the Ultracode switch is carried over on a wake. A `/model`, `/effort`
+or `/add-dir` given to the process (its records since it attached) holds sleep too (verification of
+F23: a wake would silently go back to the default model or effort). Not kept over a sleep:
+"allow for this session" answers (more prompts, never fewer), the undo history, the caret, the
+panel choice and the scroll position.
 Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
-later, and the program is dropped when it has gone or after 8 seconds (closing the tab's own
-TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. A wake
-that keeps failing is tried every 2 s for 10 s, then every 10 s, then every 30 s (each try scans the
-running sessions). Once it has reached the 30 s step and failed again, the tab's notice says so with "Try again" (backoff starts over) and "Start fresh" (the reopening's launch for the same session; if that fails too the notice says the session cannot be resumed and offers "Close tab"); the message box is never touched.
+later, and the program is dropped when it has gone or 8 seconds after the Enter (closing the tab's
+own TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. Both
+keys go through the gate's write and checks, read just before each (verification V3-N1): `/exit`
+only on Claude Code's idle, empty input of a hidden tab with nothing that holds sleep, and Enter
+only once a later frame shows the input holding exactly `/exit` with the cursor after it, nothing
+typed since, no turn, dialog, menu or list with keys. Anything else (the tab shown, a key typed, a
+dialog, no exact echo within 3 seconds) and sleeping gives up: no Enter, the line emptied with
+Ctrl+U only while it still reads exactly `/exit`, otherwise left as it is, and the tab stays awake
+with its idle time starting again. A tab still leaving is not woken until its program is dropped.
+Each sleep leaves an `/exit` record in the transcript, which moves the session's modified time.
+A wake that keeps failing is tried every 2 s for 10 s, then every 10 s, then every 30 s (each try
+scans the running sessions). Once it has reached the 30 s step and failed again, the tab's notice
+says so with "Try again" (backoff starts over) and "Close tab" (the normal close, which asks when a
+split shell still runs); the message box is never touched. There is no "Start fresh" (V3-N2): it
+only repeated "Try again" (the owner's meaning, resuming the same session as a normal reopen, is
+what a wake is), and a new conversation in the tab would change its identity (session, goal,
+handover and crash-safety record); a new conversation is a new tab.
+
+A fork (`continued-in`) recorded while a tab is hidden is followed by the memory look that read it
+(V3-N4), as the shown tab's own read follows it.
 
 Not done: restarting a tab whose process grew past a size (TODO's idea 3), sharing MCP servers
 between tabs (idea 4). Not seen in the running app (2026-12-01): both were built and tested

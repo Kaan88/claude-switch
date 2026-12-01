@@ -614,6 +614,11 @@ as the second account, Windows Terminal, the desktop hand-over.
     a measurement (a Node process holding 600 MB: 650 MB working set before, under 1 MB after). Not
     seen in the running app: to try with real tabs (Task Manager before and after, a sleeping tab shown
     again with a draft in its box). Ideas 3 and 4 are left.
+  - Verification of 2026-12-01, group V3, fixed on `fix/verify-tabs`: sleeping's `/exit` and Enter go
+    through the gate's write, read just before each, and give up (awake) otherwise (N1); no "Start
+    fresh", which only repeated "Try again" (N2); "Close tab" asks as any close (N3); a fork recorded
+    while the tab was hidden is followed (N4); `/model`, `/effort`, `/add-dir` hold sleep (F23).
+    Not tried on a live Claude Code: that its slash menu leaves `/exit` readable as exactly that.
 - **Done (this branch, wrap; the sideways-scroll toggle was left out as the owner said): Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
   at the right edge). The patch view of an edit (line numbers, +/- and the changed text) cuts lines
   that are wider than the column. Wrap them instead: continuation rows keep the +/- background, are

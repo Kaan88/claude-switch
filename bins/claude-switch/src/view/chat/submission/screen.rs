@@ -249,15 +249,20 @@ pub(in crate::view) fn clean_prompt(screen: &Screen) -> bool {
 /// A guarded /clear is six ASCII cells on one row, with the cursor just past it. The general
 /// paste reader ignores wrapping and surrounding whitespace; neither is safe evidence here.
 pub(super) fn exact_clear(screen: &Screen) -> bool {
+    exact_command(screen, "/clear")
+}
+
+/// The input holds exactly `command` (short, ASCII) on one row with the cursor just past it, as
+/// for [`exact_clear`]; sleeping's `/exit` is read so before its Enter (review V3-N1).
+pub(in crate::view::chat) fn exact_command(screen: &Screen, command: &str) -> bool {
     let cursor = screen.cursor();
-    if prompt(screen).as_deref() != Some("/clear") {
+    if prompt(screen).as_deref() != Some(command) {
         return false;
     }
     let Some(line) = screen.line(cursor.row) else { return false };
     let cells = line.cells();
     let Some(mark) = cells.iter().position(|c| prompt_mark(c.ch)) else { return false };
-    if cursor.col != mark + 2 + "/clear".len() || !cells[mark + 2..cursor.col].iter().map(|c| c.ch).eq("/clear".chars())
-    {
+    if cursor.col != mark + 2 + command.len() || !cells[mark + 2..cursor.col].iter().map(|c| c.ch).eq(command.chars()) {
         return false;
     }
     // The user may have moved the cursor up inside a multiline draft.

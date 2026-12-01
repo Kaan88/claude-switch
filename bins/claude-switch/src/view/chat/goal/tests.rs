@@ -2913,6 +2913,16 @@ fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
     let now = f.now;
     assert_eq!(f.app.sleep_hold(id, now), Some("a loop, timer or monitor may still wake it"));
     assert_eq!(unrest_for_memory(f.tab(), now, false), None, "its memory may still be given back");
+    // A model, effort or folder chosen in this process would be lost or silently changed by a
+    // wake (verification of F23): never ended.
+    for command in ["/model", "/effort", "/add-dir"] {
+        let mut f = sleepy();
+        let text = command.to_owned();
+        record(&mut f, 950, ItemKind::Prompt { text, pictures: Vec::new(), synthetic: false, queued: false });
+        let now = f.now;
+        assert_eq!(f.app.sleep_hold(id, now), Some("a model, effort or folder was set in this session"), "{command}");
+        assert_eq!(unrest_for_memory(f.tab(), now, false), None, "its memory may still be given back");
+    }
     // A pasted picture is not part of the draft that wake carries over (review F11).
     let mut f = sleepy();
     f.chat().chips.push(crate::view::chat::Chip::Clipboard(crate::view::chat::clipboard::Picture::sample(42)));
@@ -2995,16 +3005,127 @@ fn a_hidden_tab_left_in_a_turn_is_read_again_and_becomes_idle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Sleeps the hidden tab `id` and lets its Claude Code go: `/exit` typed on the idle input, read
+/// back exactly, entered, and the program dropped after the grace.
+fn put_to_sleep(f: &mut Live, id: u64) {
+    let now = f.now;
+    f.app.sleep_tab(id, now);
+    assert!(f.tab().memory.asleep().is_some(), "asleep");
+    assert_eq!(f.writes(), [b"/exit".to_vec()]);
+    input_holds(f, "/exit");
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(f.app.finish_leaving(now), "still leaving");
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    f.pass(SECOND * 9);
+    let now = f.now;
+    assert!(!f.app.finish_leaving(now), "dropped after the grace");
+    assert!(f.tab().term.pty.is_none() && f.tab().memory.asleep().is_some());
+}
+
+/// Sleeping's `/exit` and its Enter go only to Claude Code's idle input, through the gate's write,
+/// read just before each (review V3-N1): typed on the empty input of a hidden tab, entered only
+/// once the input reads exactly `/exit`; a key typed, a dialog, the tab shown or no echo in time
+/// and nothing more is written but the line taken back while it is exactly `/exit`, the tab
+/// staying awake.
+#[test]
+fn sleeping_types_exit_only_on_the_idle_input_and_enters_it_only_when_it_reads_exactly() {
+    // The whole way: `/exit`, its echo, Enter, the program dropped.
+    let mut f = sleepy();
+    let id = f.tab().id;
+    f.app.tabs.active = None;
+    put_to_sleep(&mut f, id);
+
+    // Not idle or shown: nothing typed, awake.
+    let mut f = sleepy();
+    let now = f.now;
+    f.app.sleep_tab(id, now);
+    assert!(f.writes().is_empty() && f.tab().memory.asleep().is_none(), "the tab shown");
+    f.app.tabs.active = None;
+    input_holds(&mut f, "half a thought");
+    f.pass(SECOND * 2);
+    let now = f.now;
+    f.app.sleep_tab(id, now);
+    assert!(f.writes().is_empty() && f.tab().memory.asleep().is_none(), "text on the input");
+    let mut f = sleepy();
+    f.app.tabs.active = None;
+    f.show(PERM_READ_OUTSIDE);
+    f.pass(SECOND * 2);
+    let now = f.now;
+    f.app.sleep_tab(id, now);
+    assert!(f.writes().is_empty() && f.tab().memory.asleep().is_none(), "a dialog");
+
+    let typed = |f: &mut Live| {
+        f.app.tabs.active = None;
+        let now = f.now;
+        f.app.sleep_tab(id, now);
+        assert_eq!(f.writes(), [b"/exit".to_vec()]);
+    };
+    // The echo not yet drawn: no Enter, still waiting.
+    let mut f = sleepy();
+    typed(&mut f);
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(f.app.finish_leaving(now));
+    assert!(f.writes().is_empty(), "no frame since the /exit");
+
+    // Keys joined the line: no Enter, nothing cleared, awake.
+    let mut f = sleepy();
+    typed(&mut f);
+    input_holds(&mut f, "/exitls");
+    for _ in 0..4 {
+        f.pass(SECOND);
+        let now = f.now;
+        f.app.finish_leaving(now);
+    }
+    assert!(f.writes().is_empty(), "the line is not sleeping's: left as it is");
+    assert!(f.tab().memory.asleep().is_none(), "awake");
+
+    // A dialog drawn over it: no Enter, awake.
+    let mut f = sleepy();
+    typed(&mut f);
+    f.show(PERM_READ_OUTSIDE);
+    for _ in 0..4 {
+        f.pass(SECOND);
+        let now = f.now;
+        f.app.finish_leaving(now);
+    }
+    assert!(f.writes().is_empty(), "a dialog gets no key");
+    assert!(f.tab().memory.asleep().is_none());
+
+    // The tab shown before the Enter: the `/exit` is taken back, awake.
+    let mut f = sleepy();
+    typed(&mut f);
+    input_holds(&mut f, "/exit");
+    f.app.tabs.active = Some(id);
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(!f.app.finish_leaving(now));
+    assert_eq!(f.writes(), [b"\x15".to_vec()], "Ctrl+U, no Enter");
+    assert!(f.tab().memory.asleep().is_none(), "awake");
+
+    // A key typed after the `/exit` (the line still reads it): no Enter, nothing cleared.
+    let mut f = sleepy();
+    typed(&mut f);
+    input_holds(&mut f, "/exit");
+    f.chat().last_terminal_input = Some(f.now + SECOND / 2);
+    f.pass(SECOND);
+    let now = f.now;
+    f.app.finish_leaving(now);
+    assert!(f.writes().is_empty());
+    assert!(f.tab().memory.asleep().is_none());
+}
+
 /// A wake that keeps failing says so in the tab, once the backoff is at its slowest, and offers a
 /// way out; the message box stays whatever the user chooses.
 #[test]
-fn a_wake_that_keeps_failing_shows_a_notice_with_try_again_and_start_fresh() {
+fn a_wake_that_keeps_failing_shows_a_notice_with_try_again_and_close_tab() {
     use crate::view::chat::WakeNote;
     let mut f = sleepy();
     let id = f.tab().id;
     f.chat().editor.set("keep me".into());
     f.app.tabs.active = None;
-    f.app.sleep_tab(id);
+    put_to_sleep(&mut f, id);
     f.app.tabs.active = Some(id);
     // The session is not listed: every try fails.
     let t = f.now;
@@ -3019,16 +3140,41 @@ fn a_wake_that_keeps_failing_shows_a_notice_with_try_again_and_start_fresh() {
 
     // Try again: the note goes, the backoff starts over, nothing of the box is lost.
     let now = t + Duration::from_secs(71);
-    f.app.retry_wake(id, false, now);
+    f.app.retry_wake(id, now);
     assert_eq!(f.chat().wake_note, None);
-    assert!(f.tab().memory.asleep().is_some());
-    assert_eq!(f.chat().draft().map(|d| d.text), Some("keep me".into()));
-
-    // Start fresh that fails too: the session cannot be resumed.
-    f.app.retry_wake(id, true, now + Duration::from_secs(1));
-    assert_eq!(f.chat().wake_note, Some(WakeNote::Cannot));
     assert!(f.tab().memory.asleep().is_some(), "still asleep, with its pane");
     assert_eq!(f.chat().draft().map(|d| d.text), Some("keep me".into()));
+}
+
+/// "Close tab" on a sleeping tab is the normal close: a shell still running in a split pane is
+/// asked about first (review V3-N3).
+#[test]
+fn close_tab_on_a_sleeping_tab_asks_as_any_close() {
+    use crate::view::chat::Control;
+    let mut f = sleepy();
+    let id = f.tab().id;
+    f.app.tabs.active = None;
+    put_to_sleep(&mut f, id);
+    f.app.tabs.active = Some(id);
+    // A shell still running in a split pane of the sleeping tab.
+    let shell = claude_switch_core::launch::shell(&std::env::temp_dir());
+    let term = crate::term::Term::spawn(&crate::term::command(&shell), (80, 24), || {}).unwrap();
+    assert!(f.tab().panes.split(crate::panes::Axis::Down, term).is_some());
+    let now = f.now;
+    f.app.asleep_control(Control::CloseAsleep, now);
+    let Some(crate::dialogs::Dialog::Confirm { title, then, .. }) = f.app.dialog.take() else { panic!("no question") };
+    assert_eq!(title, "Close this tab?");
+    assert!(matches!(then, crate::dialogs::Pending::CloseTab(t) if t == id));
+    assert!(f.app.tabs.get(id).is_some(), "nothing closed before the answer");
+    // With nothing running it closes at once.
+    let mut f = sleepy();
+    let id = f.tab().id;
+    f.app.tabs.active = None;
+    put_to_sleep(&mut f, id);
+    f.app.tabs.active = Some(id);
+    let now = f.now;
+    f.app.asleep_control(Control::CloseAsleep, now);
+    assert!(f.app.dialog.is_none() && f.app.tabs.get(id).is_none());
 }
 
 #[test]
@@ -3047,7 +3193,7 @@ fn a_sleeping_tab_holds_its_session_sends_nothing_and_shows_that_it_sleeps() {
     let id = f.tab().id;
     f.chat().editor.set("keep me".into());
     f.app.tabs.active = None;
-    f.app.sleep_tab(id);
+    put_to_sleep(&mut f, id);
     let asleep = f.tab().memory.asleep().cloned().expect("asleep");
     assert_eq!((asleep.session.as_str(), asleep.account.as_str()), (OLD, "main"));
     assert_eq!(f.app.tab_of_session(OLD), Some(id), "the session stays this tab's: never opened twice");
@@ -3082,7 +3228,7 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
     f.chat().editor.set("keep me".into());
     f.chat().ultracode = true;
     f.app.tabs.active = None;
-    f.app.sleep_tab(id);
+    put_to_sleep(&mut f, id);
     assert!(f.tab().term.pty.is_none());
     // Shown: it wakes.
     f.app.tabs.active = Some(id);
