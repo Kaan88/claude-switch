@@ -450,6 +450,14 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Settings as in-window pages, then the toolkit's theme cards** (owner, 2026-12-01: later). The
+  palette picker in Settings › Appearance (`dialogs/settings/tiles.rs`) stays hand-drawn: the toolkit
+  (f70174e) draws theme cards only on an inline form, and a dialog form shows that row as segments.
+  Swapping one page would lose the Close button (the rail's Tab ring), the card Peek and the cross-fade
+  use, the 34 px rows the terminal cards' spacers rely on, and five cards per line. The way is to make
+  every Settings page inline (new rail, Tab and Escape, sizes, fit tests), then use
+  `settings::Form::inline` with `show_as_theme_cards`; the terminal cards stay custom.
+
 - **From the owner's notes (2026-12-01; pictures in the owner's mdedit library,
   `apps/claude-switch-image-1..4.png`):**
   - Done (toolkit fix 829d66b, pin 4969c96; not seen on a real screen): Transparent terminal: text that Claude Code draws with its own background colour (the dim
