@@ -408,20 +408,20 @@ as the second account, Windows Terminal, the desktop hand-over.
     requested opacity, so its cells go nearly opaque, one box per run of grey text. A toolkit
     change (then a new pin and its audit): raise the opacity of the whole screen evenly, or keep
     the requested opacity and lift the ink's lightness instead, so no single run stands out.
-  - The colour dots in the window's top left (beside the session name) sit badly: the green and
+  - Done (5ae4e1f, one badge on the tab's colour dot; not seen on a real screen): The colour dots in the window's top left (beside the session name) sit badly: the green and
     orange dots overlap the title area and are not aligned with each other or the text.
-  - A message's time in Chat (e.g. "22:34" under a reply) does not fade like the rest of the
+  - Done (5ae4e1f): A message's time in Chat (e.g. "22:34" under a reply) does not fade like the rest of the
     secondary text; it should take the same dim treatment as the buttons beside it.
-  - The Background panel's agent cards show too much text: the whole last shell command (heredocs,
+  - Done (5ae4e1f, first line, at most 140 characters): The Background panel's agent cards show too much text: the whole last shell command (heredocs,
     scripts, paths) fills the card. Show one or two lines, cut, with the full text on demand.
-  - Session view: give Chat the same tabs as the terminal side (Conversation, Tasks, Agents,
+  - Done (149cbb2): Session view: give Chat the same tabs as the terminal side (Conversation, Tasks, Agents,
     Shells, Files, Outputs) with count badges. Where the two differ, keep the better one: the
     terminal's Files view is plainer than Chat's (which has diffs), so match both to the better
     design and implementation.
-  - Windows notifications: the app label and the title both say "Claude Switch", and only the
+  - Done (5ae4e1f): Windows notifications: the app label and the title both say "Claude Switch", and only the
     third line names the session. Put the session's name in the title and what happened in the
     body; the app label alone says Claude Switch.
-  - Workers tab: show MCP-task agents (OpenCode jobs) together with normal agents. OpenCode agents
+  - Done (31d2ff0, MCP tasks under Agents with an Output button that opens the Workers tab): Workers tab: show MCP-task agents (OpenCode jobs) together with normal agents. OpenCode agents
     already give message output like normal agents, so they can share one list and one card.
   - Rich text paste in Chat's message box (owner, 2026-12-01): pasting from a browser, Word or
     another app with formatting should keep its structure (headings, lists, bold, links, code,
