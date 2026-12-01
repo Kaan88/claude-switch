@@ -33,8 +33,12 @@ impl Processes {
             next += 1;
             let born = started(parent);
             for p in &self.0 {
+                // The cheap tests first: `started` opens the process (review F44).
+                if p.parent != parent || tree.contains(&p.pid) {
+                    continue;
+                }
                 let older = born.is_some_and(|born| started(p.pid).is_some_and(|child| child < born));
-                if p.parent == parent && !older && !tree.contains(&p.pid) {
+                if !older {
                     tree.push(p.pid);
                 }
             }
@@ -113,5 +117,13 @@ mod tests {
         assert_eq!(all.tree(10, |_| None), [10, 11, 12, 13, 30, 14], "unknown times are not held against it");
         assert!(all.tree(99, born).is_empty(), "a process that is gone has no tree");
         assert!(all.tree(0, born).is_empty());
+        // Only a parent's children are opened, not every process once per tree member (F44).
+        let opened = std::cell::Cell::new(0);
+        let counted = |pid| {
+            opened.set(opened.get() + 1);
+            born(pid)
+        };
+        all.tree(10, counted);
+        assert!(opened.get() <= 10, "{} opens for a tree of five", opened.get());
     }
 }

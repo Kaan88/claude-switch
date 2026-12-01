@@ -10,6 +10,10 @@
   its message is handed to the turn, Chat's panel opens on the first tab that has something, and a
   tab click no longer closes the panel in a narrow window. Handover and usage notices name the
   session (and open its tab) instead of repeating the app's name.
+- **Idle tabs: trimming and sleeping now work for tabs left while they worked.** A tab hidden in the
+  middle of a turn was never seen idle again; it is now read at each look. A tab with a pasted picture
+  in its box or a permission mode set in Claude Code no longer sleeps, Ultracode stays on after a
+  wake, and sleeping asks Claude Code to leave with `/exit` before ending it.
 
 - **Rollover: the agent can choose the moment.** Settings › Handovers › Rollover moment: with "Chosen by
   the agent", an agent that ends a turn with `ROLLOVER: READY` from 90% of the threshold rolls over

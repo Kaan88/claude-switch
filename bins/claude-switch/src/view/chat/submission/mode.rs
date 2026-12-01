@@ -35,6 +35,9 @@ impl Chat {
     /// Follows the screen's indicator; true when the chip changed.
     pub(super) fn observe_mode(&mut self, screen: &Screen) -> bool {
         let mode = read(screen);
+        if self.launch_mode.is_none() {
+            self.launch_mode = mode;
+        }
         std::mem::replace(&mut self.mode_shown, mode) != mode
     }
 

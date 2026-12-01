@@ -723,6 +723,26 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     work_hold(tab)
 }
 
+/// Reads a hidden tab's transcript for `tab_memory` (review F16): the progress loop leaves a tab
+/// alone once it is hidden and has no work, goal or notice, so its model kept saying that the
+/// turn it was left in still ran and its transcript sample stayed old: it was never idle, never
+/// trimmed, never slept. Each look takes what the last one asked for and asks again; the answer
+/// comes with the next look, 30 seconds on, early enough for minutes of idle time.
+pub(crate) fn refresh_for_memory(tab: &mut Tab, now: Instant) {
+    let Some(pane) = tab.pane.as_mut() else { return };
+    if pane.verified_transcript().is_none() && !pane.chat.awaiting_transcript {
+        // Nothing of a session to read (a demo tab, or one not started).
+        return;
+    }
+    pane.model.collect();
+    if pane.model.error.is_some() {
+        pane.chat.invalidate(&pane.model.chat);
+    } else if pane.model.session_id().is_some() {
+        pane.chat.observe(&pane.model.chat, now);
+    }
+    pane.model.poll();
+}
+
 /// Tools that leave something in Claude Code's memory that starts a turn later by itself: a
 /// `/loop`'s wakeup, a session's cron job, a background monitor. The transcript does not say when
 /// they end, so a process that called one is never ended to save memory.

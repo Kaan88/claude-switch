@@ -324,6 +324,10 @@ pub struct Chat {
     mode_step: Option<submission::mode::ModeStep>,
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
+    /// The first mode the screen showed for this process: what a resumed one starts in too.
+    launch_mode: Option<&'static str>,
+    /// A sleeping tab whose wake keeps failing (`tab_memory`): the notice says so and offers a way out.
+    pub(crate) wake_note: Option<WakeNote>,
     drawer: Drawer,
     /// The closed drawer's terminal got more rows for the permission prompt on the screen
     /// (`question::prompt`): the size it got, and when.
@@ -496,6 +500,23 @@ impl Chat {
             files,
             shell: self.shell_mode,
         })
+    }
+
+    /// The box holds a picture that only lives in memory (pasted, or still loading): a [`Draft`]
+    /// does not carry it, so ending the pane would lose it (review F11).
+    pub fn holds_pictures(&self) -> bool {
+        self.chips.iter().any(|chip| matches!(chip, Chip::Clipboard(_) | Chip::Loading(_)))
+    }
+
+    /// The CLI's screen shows a permission mode other than the one it started in (plan, accept edits ...):
+    /// it lives only in the process, and a resumed one starts in the launch's mode (review F23).
+    pub fn mode_changed_on(&self, screen: &mdshared_term::Screen) -> bool {
+        question::screens::mode(screen).is_some_and(|mode| self.launch_mode != Some(mode))
+    }
+
+    /// What a woken tab's new pane takes over from the one it replaces besides the draft.
+    pub fn keep_from(&mut self, old: &Chat) {
+        self.ultracode = old.ultracode;
     }
 
     /// Puts a saved draft back into an empty box. It is only shown there: nothing is queued or
@@ -1101,3 +1122,21 @@ impl Chat {
 
 #[cfg(test)]
 mod tests;
+
+/// What a sleeping tab's notice says about its wake that keeps failing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeNote {
+    /// Tried again and again for a minute and more: "Try again" and "Start fresh".
+    Stuck,
+    /// "Start fresh" failed too: the session cannot be resumed; "Close tab".
+    Cannot,
+}
+
+impl WakeNote {
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Self::Stuck => "Claude Code could not be started again in this tab (the session may be open elsewhere).",
+            Self::Cannot => "The session cannot be resumed. Your message box is kept until the tab is closed.",
+        }
+    }
+}
