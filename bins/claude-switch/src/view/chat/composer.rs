@@ -1177,7 +1177,7 @@ mod tests {
         chat.editor.set("next".into());
         chat.last_gate = Some(Gate::Ready);
         assert!(!queues(&chat));
-        assert!(QUEUE_W > SEND);
+        const { assert!(QUEUE_W > SEND) };
     }
 
     #[test]
