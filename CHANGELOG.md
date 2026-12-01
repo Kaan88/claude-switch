@@ -35,6 +35,8 @@
   notes that an agent stopped while its shells, monitors or agents still run, its card shows Waiting
   (a half-filled mark) with the running ones and it can still be messaged. If Claude Code exits
   meanwhile the card says Unknown and why.
+- **Agents show their effort level.** An agent's card, and each agent of a workflow row, shows the
+  effort it runs at (low to max) after its model, read from its own transcript.
 - The session details use the toolkit's label and value grid (a long About text wraps), and the message box's notice is the toolkit's InfoBar: its text wraps and its buttons keep their actions.
 - Toolkit pieces replace hand-drawn ones: the delete rows of the session menu are in the error colour, "Open as…" has a heading per account, and the archive check boxes look like the toolkit's.
 - **Small fixes.** A notice queued behind a balloon Windows dropped now shows by itself, also in an idle window, two Chat messages

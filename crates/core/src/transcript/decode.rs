@@ -62,6 +62,9 @@ pub(super) fn agent_line(
     match kind {
         LineKind::Assistant => {
             *turn_ended = false;
+            if let Some(effort) = line["effort"].as_str().filter(|e| !e.is_empty()) {
+                info.effort = Some(effort.chars().take(20).collect());
+            }
             tools.begin_message(message["id"].as_str());
             let mut calls = 0;
             for (id, name, input) in blocks(content).filter_map(tool_use) {

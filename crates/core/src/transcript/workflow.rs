@@ -353,6 +353,8 @@ pub struct WorkflowAgent {
     pub label: String,
     /// The agent's model: its sidecar's (read while the run is expanded), else its phase's.
     pub model: Option<String>,
+    /// The effort it ran at, from its own transcript (read while the run is expanded).
+    pub effort: Option<String>,
     pub state: AgentRun,
     /// The newest tool call in its own transcript, for a running one in an expanded run.
     pub last_tool: Option<String>,
@@ -431,6 +433,7 @@ struct Rec {
     outcome: Outcome,
     /// The sidecar's model, once read (an expanded run only).
     model: Option<String>,
+    effort: Option<String>,
     sidecar_read: bool,
     follow: Option<AgentFollow>,
     last_tool: Option<String>,
@@ -540,6 +543,9 @@ impl Follow {
                     .map(|m| m.strip_prefix("claude-").map_or(m.clone(), str::to_owned));
                 changed |= model != rec.model;
                 rec.model = model;
+                let effort = first_effort(&self.dir.join(format!("agent-{}.jsonl", rec.id)));
+                changed |= effort.is_some() && effort != rec.effort;
+                rec.effort = effort.or(rec.effort.take());
             }
             let live = watched && !over && rec.outcome == Outcome::Open && valid_agent(&rec.id);
             if !live {
@@ -573,6 +579,10 @@ impl Follow {
             let last = follow.info.last_tool_summary.clone().filter(|_| !stopped);
             changed |= (last != rec.last_tool) || (waiting != rec.waiting);
             rec.last_tool = last;
+            if follow.info.effort.is_some() && follow.info.effort != rec.effort {
+                rec.effort = follow.info.effort.clone();
+                changed = true;
+            }
             rec.waiting = waiting;
         }
         Ok(changed)
@@ -610,6 +620,7 @@ impl Follow {
                 id: rec.id.clone(),
                 label: rec.label.clone(),
                 model: rec.model.clone().or_else(|| model.clone()),
+                effort: rec.effort.clone(),
                 state,
                 last_tool: rec.last_tool.clone(),
                 has_transcript: self.agent_path(&rec.id).is_some_and(|path| path.is_file()),
@@ -633,6 +644,7 @@ fn apply(recs: &mut Vec<Rec>, by_key: &mut BTreeMap<String, usize>, bytes: &[u8]
                 phase: line.phase.filter(|p| !p.is_empty()),
                 outcome: Outcome::Open,
                 model: None,
+                effort: None,
                 sidecar_read: false,
                 follow: None,
                 last_tool: None,
@@ -661,6 +673,7 @@ fn apply(recs: &mut Vec<Rec>, by_key: &mut BTreeMap<String, usize>, bytes: &[u8]
                         phase: None,
                         outcome,
                         model: None,
+                        effort: None,
                         sidecar_read: false,
                         follow: None,
                         last_tool: None,
@@ -729,4 +742,18 @@ pub(super) fn is_agent_path(path: &Path) -> bool {
         || (name(parent).is_some_and(valid_run)
             && name(up(parent)) == Some("workflows")
             && name(up(up(parent))) == Some("subagents"))
+}
+
+/// The effort of an agent's first reply: only the head of its transcript is read (once per agent,
+/// for an expanded run), never the whole file.
+fn first_effort(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    fs::File::open(path).ok()?.take(256 * 1024).read_to_end(&mut head).ok()?;
+    head.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok()).find_map(|line| {
+        if line["type"] != "assistant" {
+            return None;
+        }
+        line["effort"].as_str().filter(|e| !e.is_empty()).map(|e| e.chars().take(20).collect())
+    })
 }

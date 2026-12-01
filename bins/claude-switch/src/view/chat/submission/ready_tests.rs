@@ -2143,9 +2143,18 @@ fn a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input() {
     typed_clear(&mut f);
     assert!(f.app.set_shown_tab_chat(false));
     f.app.tabs.active = None;
-    input_holds(&mut f, "/clear");
-    f.pass(SECOND);
-    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    // Up to a few seconds, as `settle_with`: on a slow runner (the 0.1.11 release build) the Enter
+    // came a poll later than one second; it must still come exactly once.
+    let mut writes = Vec::new();
+    for _ in 0..4 {
+        input_holds(&mut f, "/clear");
+        f.pass(SECOND);
+        writes.extend(f.writes());
+        if !writes.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(writes, [b"\r".to_vec()]);
 }
 
 #[test]

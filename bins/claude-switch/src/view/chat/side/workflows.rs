@@ -256,6 +256,7 @@ impl Details {
                     // The model, and a word for the states the mark alone does not say.
                     let mut note = Vec::new();
                     note.extend(agent.model.clone());
+                    note.extend(agent.effort.clone());
                     if !matches!(agent.state, AgentRun::Running | AgentRun::Done) {
                         note.push(word.to_owned());
                     }

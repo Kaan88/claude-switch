@@ -55,8 +55,11 @@ pub(super) struct Card {
 impl Card {
     pub fn new(agent: &Subagent, status: Status) -> Self {
         let start = timestamp(agent.started_at.as_deref());
-        let mut info: Vec<String> =
-            [agent.agent_type.as_deref(), agent.model.as_deref()].into_iter().flatten().map(str::to_owned).collect();
+        let mut info: Vec<String> = [agent.agent_type.as_deref(), agent.model.as_deref(), agent.effort.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
         if let Some(depth) = agent.spawn_depth {
             info.push(format!("depth {depth}"));
         }

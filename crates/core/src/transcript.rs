@@ -175,6 +175,8 @@ pub struct Subagent {
     pub agent_type: Option<String>,
     pub description: Option<String>,
     pub model: Option<String>,
+    /// The effort its newest reply was made at (`low` to `max`), from its own transcript.
+    pub effort: Option<String>,
     /// Claude Code's colour for it (`red`, `blue`, `green`, `yellow`, `purple`, `orange`, `pink`,
     /// `cyan`), when its sidecar names one.
     pub color: Option<String>,
