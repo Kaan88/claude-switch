@@ -448,6 +448,23 @@ as the second account, Windows Terminal, the desktop hand-over.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short
   session but still waits for 475K if the session has already passed 200K.
 
+## Next release (after 0.1.11)
+
+- **Chat over Claude Code's JSON mode** (owner, 2026-12-02: for the next release, "it sounds promising";
+  was a maybe on 2026-12-01). The desktop app does not drive a terminal: it runs Claude Code with `-p --input-format stream-json
+  --output-format stream-json`, the Agent SDK's mode. Chat could do the same: a message is sent as
+  JSON, not typed, so the send gate, echo waits, `/clear` take-backs and screen reading of
+  questions and permissions would not be needed. Still one process per session; same transcripts,
+  accounts and `--resume`. Costs: no live terminal on that session (Terminal view would end the
+  process and `--resume` it in a terminal, a restart of a second or two, never both at once);
+  interactive commands and screens (`/login`, `/config`, pickers) do not exist there; permission
+  prompts come as the SDK's control messages, which are thinly documented: check them against the
+  current CLI first.
+  First step: record the stream-json exchange of the current CLI (a message, a tool call, a
+  permission prompt and its answer, a question, an interrupt, `--resume`) and decide from it how
+  much of the send gate and screen reading it replaces; the terminal-driven Chat stays as the
+  fallback until the JSON path has passed the same compatibility recordings.
+
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
 - **Update Claude Code only to versions the compatibility check passed, at Switch's start**
@@ -706,17 +723,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   between the two is not an option (project slugs differ, pid files mean nothing across machines,
   shared folders miss change events and locks, and the sign-in would be shared; `share.rs`
   already refuses a network share).
-
-- **Maybe: Chat over Claude Code's JSON mode** (owner, 2026-12-01: a maybe, not planned). The
-  desktop app does not drive a terminal: it runs Claude Code with `-p --input-format stream-json
-  --output-format stream-json`, the Agent SDK's mode. Chat could do the same: a message is sent as
-  JSON, not typed, so the send gate, echo waits, `/clear` take-backs and screen reading of
-  questions and permissions would not be needed. Still one process per session; same transcripts,
-  accounts and `--resume`. Costs: no live terminal on that session (Terminal view would end the
-  process and `--resume` it in a terminal, a restart of a second or two, never both at once);
-  interactive commands and screens (`/login`, `/config`, pickers) do not exist there; permission
-  prompts come as the SDK's control messages, which are thinly documented: check them against the
-  current CLI first.
 
 - **Agent effort levels: a test and a look** (owner, 2026-12-01: later). Shipped in 0.1.11 without
   either: a test that the card takes `effort` from an agent's assistant records (`decode.rs`
