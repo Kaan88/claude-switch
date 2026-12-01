@@ -99,6 +99,24 @@ pub(super) enum Line {
     },
     /// A hairline between sections.
     Rule,
+    /// A line whose targets name a workflow run (its launching result) instead of an index.
+    Flow(claude_switch_core::transcript::ItemId, Box<Line>),
+    /// A phase of a run: its title, its counts, and whether agents in it are at work.
+    Phase {
+        title: String,
+        note: String,
+        current: bool,
+    },
+    /// An agent of a run: its mark, label, and a note at the right (model, state).
+    FlowAgent {
+        hash: u64,
+        mark: &'static str,
+        label: String,
+        note: String,
+        busy: bool,
+    },
+    /// The last tool call of a running agent of a run, under its row.
+    AgentTool(String),
 }
 
 pub(super) struct Lines {
@@ -182,6 +200,8 @@ impl Details {
         if show_agents {
             self.layout_agents(f.model, pal, p.scale, body.w);
         }
+        // Only the runs shown open have their agents read.
+        self.visible_workflows = if show_agents { self.expanded_runs(f.model) } else { Vec::new() };
         let width = (body.w - INDENT - 9.0).max(1.0);
         let rows = if f.sections { self.sections(p, &f, width) } else { self.lines(p, &f, width) };
         self.max = (rows.height - body.h).max(0.0);
@@ -202,8 +222,16 @@ impl Details {
             if r.y >= body.bottom() {
                 break;
             }
+            let (flow, line) = match line {
+                Line::Flow(at, inner) => (Some(*at), &**inner),
+                other => (None, other),
+            };
             let mut button = |r: Rect, index, part| {
-                let t = Target::Chat(Control::Detail(Hit::new(f.model, f.tab, *side, index, part)));
+                let hit = match flow {
+                    Some(at) => Hit::flow(f.model, f.tab, *side, at, part),
+                    None => Hit::new(f.model, f.tab, *side, index, part),
+                };
+                let t = Target::Chat(Control::Detail(hit));
                 let y = r.y.max(body.y);
                 let h = r.bottom().min(body.bottom()) - y;
                 if h > 0.0 {
@@ -213,6 +241,8 @@ impl Details {
             };
             match line {
                 Line::Header { label, index, expanded, active, split, opens } => {
+                    // A run's elapsed time ticks while it runs.
+                    self.visible_agent_timer |= flow.is_some() && *active;
                     let arrow = Rect::new(r.x, r.y + 1.0, INDENT, r.h - 2.0);
                     let main = Rect::new(arrow.right(), arrow.y, r.w - INDENT, arrow.h);
                     let toggle = if *split { arrow } else { Rect::new(r.x, arrow.y, r.w, arrow.h) };
@@ -417,6 +447,36 @@ impl Details {
                 Line::Rule => {
                     p.fill(Rect::new(r.x + 8.0, r.cy(), (r.w - 16.0).max(0.0), p.px()), pal.line);
                 }
+                Line::Flow(..) => {}
+                Line::Phase { title, note, current } => {
+                    let x = r.x + INDENT + 4.0;
+                    let right = r.right() - 6.0;
+                    let note_w = p.text_right(Face::Ui, 10.5, right, r.cy() + 1.0, note, pal.muted);
+                    let ink = if *current { pal.accent } else { pal.muted };
+                    p.text(Face::Semibold, 11.5, x, r.cy() + 1.0, title, ink, (right - note_w - x - 8.0).max(0.0));
+                }
+                Line::FlowAgent { hash, mark, label, note, busy } => {
+                    let row = Rect::new(r.x + INDENT, r.y + 1.0, (r.w - INDENT).max(0.0), r.h - 2.0);
+                    let hot = button(row, 0, Part::WfAgent(*hash));
+                    if hot {
+                        p.rbox(row, 5.0, pal.hover);
+                    }
+                    let ink = if *busy { pal.accent } else { pal.muted };
+                    p.text_center(Face::Ui, 11.5, Rect::new(row.x + 2.0, row.y, 18.0, row.h), mark, ink);
+                    let right = row.right() - 6.0;
+                    let note_w = if note.is_empty() {
+                        0.0
+                    } else {
+                        p.text_right(Face::Ui, 10.5, right, row.cy(), note, pal.muted) + 8.0
+                    };
+                    let x = row.x + 24.0;
+                    let text = if *busy || hot { pal.text } else { pal.muted };
+                    p.text(Face::Ui, 11.5, x, row.cy(), label, text, (right - note_w - x).max(0.0));
+                }
+                Line::AgentTool(call) => {
+                    let x = r.x + INDENT + 24.0;
+                    p.text(Face::Mono, 10.0, x, r.cy(), call, pal.faint, (r.right() - x - 6.0).max(0.0));
+                }
             }
         }
         p.restore(c);
@@ -452,8 +512,9 @@ impl Details {
         }
         let running = m.agents.iter().filter(|a| m.agent_status(a).active()).count()
             + m.running_shells()
-            + m.mcp_tasks.iter().filter(|t| m.mcp_running(t)).count();
-        let background = m.agents.len() + m.shells.len() + m.mcp_tasks.len();
+            + m.mcp_tasks.iter().filter(|t| m.mcp_running(t)).count()
+            + m.workflows.iter().filter(|w| m.workflow_running(w)).count();
+        let background = m.agents.len() + m.shells.len() + m.mcp_tasks.len() + m.workflows.len();
         if background > 0 {
             let note = if running > 0 { format!("{running} running") } else { background.to_string() };
             // The section folds under the shells' page; its agents keep their own targets.
@@ -531,6 +592,7 @@ impl Details {
                 {
                     out.push(agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP, Line::Agent(i));
                 }
+                self.workflow_lines(out, p, f, width);
                 self.mcp_lines(out, p, f, width);
             }
             Side::Files => {

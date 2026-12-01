@@ -437,7 +437,11 @@ impl Ui {
             let tabs = [
                 (Page::Conversation, "Conversation", None),
                 (Page::Tasks, "Tasks", (width >= 365.0).then_some(m.tasks.len())),
-                (Page::Details(Side::Agents), "Agents", (width >= 365.0).then_some(m.agents.len() + m.mcp_tasks.len())),
+                (
+                    Page::Details(Side::Agents),
+                    "Agents",
+                    (width >= 365.0).then_some(m.agents.len() + m.mcp_tasks.len() + m.workflows.len()),
+                ),
                 (Page::Details(Side::Shells), "Shells", Some(m.shells.len())),
                 (Page::Details(Side::Files), "Files", self.file_count.filter(|_| width >= 365.0)),
                 (Page::Details(Side::Outputs), "Outputs", (width >= 365.0).then_some(m.output_list.len())),
@@ -474,16 +478,23 @@ impl Ui {
         {
             self.button(p, pal, Rect::new(x, top, 64.0, 26.0), "‹  Back", Action::Back, false);
             let shown = m.agents.iter().find(|a| a.id == *agent);
-            let title = shown.and_then(|a| a.description.as_deref()).unwrap_or(agent);
+            // An agent of a workflow run is named by its label there, and its state is the run's.
+            let flow = shown.is_none().then(|| super::chat::side::agent_header(m, agent)).flatten();
+            let title = shown
+                .and_then(|a| a.description.as_deref())
+                .or(flow.as_ref().map(|(label, ..)| label.as_str()))
+                .unwrap_or(agent);
             // The agent's state after its task, in the same words as Details and the Agents page.
-            let state = shown.map(|a| m.agent_status(a));
+            let state = shown
+                .map(|a| m.agent_status(a))
+                .map(|s| (format!("{}  {}", s.mark(), s.word), s.active()))
+                .or(flow.as_ref().map(|(_, mark, word, active)| (format!("{mark}  {word}"), *active)));
             let room = (width - 72.0).max(1.0);
-            let word = state.map_or(0.0, |s| p.measure(Face::Ui, 12.0, &format!("{}  {}", s.mark(), s.word)) + 14.0);
+            let word = state.as_ref().map_or(0.0, |(label, _)| p.measure(Face::Ui, 12.0, label) + 14.0);
             let used = p.measure(Face::Semibold, 13.0, title).min((room - word).max(room * 0.5));
             p.text(Face::Semibold, 13.0, x + 72.0, top + 13.0, title, pal.text, used);
-            if let Some(s) = state.filter(|_| word < room) {
-                let ink = if s.active() { pal.accent } else { pal.muted };
-                let label = format!("{}  {}", s.mark(), s.word);
+            if let Some((label, active)) = state.filter(|_| word < room) {
+                let ink = if active { pal.accent } else { pal.muted };
                 p.text(Face::Ui, 12.0, x + 72.0 + used + 14.0, top + 13.0, &label, ink, room - used - 14.0);
             }
             top += 34.0;

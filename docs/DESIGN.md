@@ -4130,6 +4130,53 @@ output file for these tasks. A task's name opens its result (at most 64 KiB, as 
 held it) in the viewer, or jumps to its call while it runs; Switch does not stop MCP tasks (the
 CLI's `/tasks` does). Nothing is fetched or asked of a tool.
 
+**Workflow runs** (Ultracode; owner, 2026-12-01) are one expandable row each, under the agent cards and
+above the MCP tasks, in the Session view's Agents page and Chat's Details; the Agents count includes
+them, and a workflow's agents are in its row and nowhere else (never among the ordinary agents).
+Everything comes from files Claude Code already writes
+(`crates/core/src/transcript/workflow.rs`, checked against the 208 run folders on this machine):
+
+- The `Workflow` call's inline script begins with `export const meta = { name, description, phases:
+  [{ title, detail, model }] }`, a JavaScript literal. A strict small parser reads strings (single,
+  double, plain template), numbers, true/false/null, arrays and objects with trailing commas and
+  comments, and nothing else: an identifier, a call, a concatenation, a spread or `${}` gives no
+  meta (all 169 recorded script heads read). Without an inline script the result's `scriptPath` file is
+  read once; without meta the phases are the journal's own, in the order they first appear. The
+  launch result gives `taskId`, `runId`, `workflowName`, `summary` (the description) and
+  `transcriptDir`; the run folder is looked for next to the session first
+  (`<session>/subagents/workflows/<runId>/`), the recorded path only if that is not there.
+- `journal.jsonl` has four kinds of line: `launched`, `started` (key, agentId, label, phase), `result`
+  and `failed` (key, agentId, which can be empty). It is followed from where it was last read, on every
+  poll, and nothing else is read for a collapsed row. An agent is Running after `started`, Done after its
+  `result`, Failed after `failed` (also one that failed before it started: it has no label and shows as
+  "Agent that did not start"), and Stopped when the run has ended and it never reported. The sidecar
+  never carries `finished`, so the end is only ever the journal's.
+- The run's state is its notification or TaskStop (Completed, Failed, Stopped), Running while no end is
+  recorded and the Claude Code that launched it is not known to be gone (the MCP task rule), and
+  Unknown otherwise (also for a notification without an outcome): its running agents then show `?`.
+  The row says the state, the time (from the launch, to the end or now), "3 running · 7 of 12 done ·
+  1 failed", and the description in one line.
+- **Resumed runs** keep their run id and their folder (51 of 51 on this machine): the journal goes on
+  without a new `launched` line, and a key whose agent did not finish is `started` again with a new
+  agent id (52 keys). The new Workflow call is a new task of the same run id, so the run is one row,
+  owned by its newest launch (its time and end); the older launches are folded into it, and of a
+  restarted key only the agent that started last is listed, in the place the key first had.
+- Expanded, the row lists the phases (the meta's in order, then the journal's own; a phase with no
+  agent yet says "waiting") with their counts, and each agent under its phase with its mark, label,
+  model and, for a running one, its last tool call. Only for an expanded row (and only for agents without a
+  result) the agent's own `agent-<id>.jsonl` is read, from its last 256 KiB, for the last call and
+  to tell **Waiting** (its answer is in while its own background work is open: the same rule as an
+  ordinary agent's own file, `sidechain`); its `.meta.json` gives the model (`model`, else
+  `pickedEffortModel`), else the phase's. A click on an agent opens its transcript in the
+  subagent view (`Reader::open_subagent` finds it in the run folder; a transcript under
+  `subagents/workflows/wf_*/` is an agent's, not a session's), with its label and state in the header.
+  "Show call" jumps to the `Workflow` call.
+- Targets name the run (`Hit::flow`, its launching result) and the agent (`Part::WfAgent`, a hash of
+  its id), never a place in a list, so they survive runs starting and ending (F51); a press goes
+  stale only with its run. MCP rows keep their indices.
+- Not on disk, so not shown: `log()` lines, `phase()` calls of a phase that starts no agent, and how many
+  agents are still to come; the row is sparser than the desktop app's, which reads the live run.
+
 Every Details row opens its work from its name, the arrow still expanding it: a task jumps to the
 newest plan update, an agent opens its sidechain transcript (not the one being shown), a shell
 with a log opens its full output, a file opens as above and an output opens as below.

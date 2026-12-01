@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::incoming::{field, result};
+use super::workflow::{WorkflowLaunch, WorkflowMeta};
 use super::{AgentEnd, EndSource, ItemId, ToolState, chat};
 
 mod sidechain;
@@ -88,6 +89,12 @@ pub struct Launched {
     pub kind: LaunchKind,
     /// Nothing has named it since: it may still run.
     pub open: bool,
+    /// What a workflow's result says of its run (id, name, folder, script).
+    pub workflow: Option<WorkflowLaunch>,
+    /// The result's time.
+    pub start_ms: Option<i64>,
+    /// How a notification or a TaskStop ended it, and when.
+    pub end: Option<(McpStatus, Option<i64>)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -135,6 +142,10 @@ pub(super) struct Background {
     /// Agents and workflows a call's result moved to the background, by task id: the result's
     /// row and what it is.
     launched: BTreeMap<String, (ItemId, LaunchKind)>,
+    /// What a workflow's launch result says, and when, by task id.
+    workflow_launches: BTreeMap<String, (WorkflowLaunch, Option<i64>)>,
+    /// `Workflow` calls by tool use id: the meta of the inline script, when it had one.
+    workflow_calls: BTreeMap<String, (ItemId, Option<WorkflowMeta>)>,
     /// Agent (or Task) calls by tool use id: whether they asked to run in the background.
     agent_calls: BTreeMap<String, bool>,
     /// The newest `<task-notification>` status by task id. A background agent's task id is its
@@ -222,6 +233,10 @@ impl Background {
         if name.starts_with("mcp__") {
             self.mcp_calls.insert(tool.into(), (item, timestamp.and_then(chat::clock_ms)));
         }
+        if name == "Workflow" {
+            let meta = input["script"].as_str().and_then(super::workflow::parse_meta);
+            self.workflow_calls.insert(tool.into(), (item, meta));
+        }
         if matches!(name, "Agent" | "Task") {
             self.agent_calls.insert(tool.into(), input["run_in_background"] == true);
         }
@@ -268,6 +283,18 @@ impl Background {
                 && self.launched.get(id).is_none_or(|(old, _)| *old < at)
             {
                 self.launched.insert(id.into(), (at, kind));
+                if kind == LaunchKind::Workflow {
+                    let call = self.workflow_calls.get(tool).cloned();
+                    match WorkflowLaunch::from_result(structured, call) {
+                        Some(launch) => {
+                            let time = details.timestamp.as_deref().and_then(chat::clock_ms);
+                            self.workflow_launches.insert(id.into(), (launch, time));
+                        }
+                        None => {
+                            self.workflow_launches.remove(id);
+                        }
+                    }
+                }
             }
         }
         // A stop of any background task names it (`task_id`, `task_type`): it is over, as after
@@ -505,8 +532,20 @@ impl Background {
             .launched
             .iter()
             .map(|(id, &(at, kind))| {
-                let open = self.notifications.get(id).is_none_or(|end| end.at <= at);
-                Launched { at, id: id.clone(), kind, open }
+                let ended = self.notifications.get(id).filter(|end| end.at > at);
+                let (workflow, start_ms) = match self.workflow_launches.get(id) {
+                    Some((launch, time)) => (Some(launch.clone()), *time),
+                    None => (None, None),
+                };
+                Launched {
+                    at,
+                    id: id.clone(),
+                    kind,
+                    open: ended.is_none(),
+                    workflow,
+                    start_ms,
+                    end: ended.map(|end| (end.status, end.time)),
+                }
             })
             .collect();
         launched.sort_unstable_by_key(|task| task.at);

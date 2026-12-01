@@ -254,7 +254,7 @@ impl AppState {
             let files = chat.details.file_count(m);
             let tabs = [
                 (Side::Tasks, "Tasks", Some(m.tasks.len())),
-                (Side::Agents, "Agents", Some(m.agents.len() + m.mcp_tasks.len())),
+                (Side::Agents, "Agents", Some(m.agents.len() + m.mcp_tasks.len() + m.workflows.len())),
                 (Side::Shells, "Shells", Some(m.shells.len())),
                 (Side::Files, "Files", files),
                 (Side::Outputs, "Outputs", Some(m.output_list.len())),
@@ -296,6 +296,7 @@ impl AppState {
             p.restore(clip);
         } else {
             chat.details.visible_shells.clear();
+            chat.details.visible_workflows.clear();
         }
         if l.grip.h > 0.0 {
             // Opaque backing for the drawer label, resize handle and Focus terminal button.

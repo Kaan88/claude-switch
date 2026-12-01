@@ -34,7 +34,7 @@ const LAST_CALL: usize = 140;
 
 /// An agent's last call as its card shows it: the first line, cut at `LAST_CALL` characters, with
 /// an ellipsis when anything was left out.
-fn last_call(tool: &str) -> String {
+pub(super) fn last_call(tool: &str) -> String {
     let tool = tool.trim();
     let first = tool.lines().next().unwrap_or_default().trim_end();
     let mut shown: String = first.chars().take(LAST_CALL).collect();
