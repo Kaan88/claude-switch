@@ -3629,6 +3629,17 @@ Code's settings. The alternate-screen veto stays for every tab; in a tab started
 variable it names the setting and `/tui default`. Recognizing the fullscreen renderer's own input box
 needs a capture from a real session and is not attempted.
 
+**Rich text paste** (owner, 2026-12-01). A paste into the message box (Ctrl+V, the context menu,
+Attach… → Paste) takes the clipboard's HTML (Windows "HTML Format", read from its fragment markers
+or offsets) and pastes it as Markdown (`view/chat/rich_paste.rs`, the `htmd` crate): headings, lists
+(`-` and `1.`), bold, italic, links, inline and block code (fenced, with the language when the
+page names it), tables, quotes. It is used only when the clipboard also holds text (a copied picture
+carries an `<img>` and no text, and still pastes as a picture) and the HTML has one of those tags:
+a plain selection or an editor's copy (only `span` and `div`) pastes as the plain text, unescaped.
+Pictures, scripts, styles and Word's conditional comments and `o:p` are left out, non-breaking
+spaces become spaces, runs of blank lines collapse. A conversion that fails or leaves nothing pastes
+the plain text. Shift+Ctrl+V (picture only) and files are unchanged.
+
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text. Use
 Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps
 its own picture data and thumbnail in memory, in paste order. Each attachment has its own remove

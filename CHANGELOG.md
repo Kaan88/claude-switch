@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Pasting formatted text keeps its structure.** Text copied from a web page, Word or another app
+  with headings, lists, bold, links, code or tables is pasted into Chat's message box as Markdown.
+  Plain text, pictures and files paste as before.
+
 - **Send reads "Queue" while a turn runs.** The button is a small labelled pill then (a message sent
   during a turn waits in Claude Code's queue); it does the same as before.
 
