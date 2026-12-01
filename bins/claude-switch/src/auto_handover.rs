@@ -371,6 +371,9 @@ fn appended_bookkeeping(file: &std::path::Path, from: u64, to: u64) -> Option<bo
     }))
 }
 
+/// The hold while the first reading of a transcript is not finished (review F34).
+pub(crate) const SCANNING: &str = "Switch is still checking the transcript for background work";
+
 #[derive(Clone, Copy, Debug)]
 enum Background {
     Unchecked,
@@ -383,7 +386,7 @@ enum Background {
 impl Background {
     fn why(self) -> Option<&'static str> {
         match self {
-            Self::Scanning => Some("Switch is still checking the transcript for background work"),
+            Self::Scanning => Some(SCANNING),
             Self::Open(BackgroundWork::Agent) => Some("a background subagent is still running"),
             Self::Open(BackgroundWork::Shell) => Some("a background shell is still running"),
             Self::Open(BackgroundWork::Mcp) => Some("an MCP background task is still running"),

@@ -916,6 +916,7 @@ impl AppState {
                 facts.agents = agents_running(pane);
                 facts.background = live_shells(pane).next().is_some();
                 facts.work_hold = work_hold(tab);
+                facts.scanning = facts.work_hold == Some(crate::auto_handover::SCANNING);
                 let handover = tab.in_place.is_some()
                     || self.auto_handover_making(id)
                     || self

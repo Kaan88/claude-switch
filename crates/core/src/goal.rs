@@ -341,6 +341,9 @@ pub struct Facts<'a> {
     pub unread: bool,
     /// Independent process-wide check (including work outside the visible transcript).
     pub work_hold: Option<&'static str>,
+    /// `work_hold` is only the window's own first reading of the transcript, not work that runs
+    /// (review F34): a long transcript is read in small slices, and that must not use up the wait.
+    pub scanning: bool,
     pub generation: u64,
     /// Where the main session's transcript ends now (offsets of `generation`).
     pub transcript_end: u64,
@@ -829,6 +832,10 @@ impl Goal {
             } else {
                 self.hold = Some(WAIT_MCP);
             }
+            return Step::Wait;
+        }
+        if f.scanning && !f.background && !f.agents && f.work_hold.is_some() {
+            self.hold = f.work_hold;
             return Step::Wait;
         }
         if f.background || f.agents || f.work_hold.is_some() {
@@ -1329,6 +1336,21 @@ mod tests {
         f.background = false;
         assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
         assert_eq!(g.nudges, 0, "only `sent` counts");
+    }
+
+    #[test]
+    fn a_first_scan_that_is_still_reading_does_not_use_up_the_background_wait() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.work_hold = Some("checking");
+        f.scanning = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT * 3), Step::Wait);
+        assert_eq!(g.status, Status::Active, "never paused for a scan");
+        f.scanning = false;
+        f.work_hold = None;
+        assert_eq!(g.step(&f, now + BACKGROUND_WAIT * 3), Step::Send);
     }
 
     #[test]
