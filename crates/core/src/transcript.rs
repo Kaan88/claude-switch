@@ -36,6 +36,7 @@ mod notices;
 pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, ToolCard};
 mod tail;
 mod workflow;
+mod workflow_reader;
 use decode::*;
 pub(crate) use decode::{LineKind, line_kind};
 use tail::Tail;
@@ -1520,6 +1521,5 @@ mod active_tests;
 mod tests;
 #[cfg(test)]
 mod waiting_tests;
-mod workflow_reader;
 #[cfg(test)]
 mod workflow_tests;

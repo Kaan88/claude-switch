@@ -2715,6 +2715,24 @@ fn a_message_to_an_agent_that_cannot_take_it_stays_in_the_box() {
     assert!(f.writes().is_empty());
 }
 
+/// A workflow run's agent is shown from its own file but is in no list: Send over it must not
+/// type into the main session.
+#[test]
+fn send_over_a_workflow_agents_conversation_writes_nothing_to_the_terminal() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.tab().pane.as_mut().unwrap().model.agent = Some("wf-agent".into());
+    f.show(PROMPT_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP, true);
+    f.writes();
+    f.chat().editor.set("Reply with kilo".into());
+    AppState::chat_send(f.tab(), now, false);
+    assert!(f.writes().is_empty());
+    assert!(f.chat().error.is_some_and(|e| e.contains("workflow")));
+    assert_eq!(f.chat().editor.text, "Reply with kilo");
+}
+
 #[test]
 fn the_placeholder_names_the_agent_claude_code_shows() {
     use screens::recorded::*;

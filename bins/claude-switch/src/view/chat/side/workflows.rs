@@ -86,7 +86,9 @@ fn elapsed(run: &WorkflowRun, state: RunState, now: Option<i64>) -> Option<Strin
 }
 
 /// "3 running · 7 of 12 done · 1 failed": the counts, with the zeros left out.
-pub(super) fn counts_text(run: &WorkflowRun) -> String {
+///
+/// Agents with no end in a run nobody is running any more are counted as "unknown", as their mark says.
+pub(super) fn counts_text(run: &WorkflowRun, state: RunState) -> String {
     let all = run.agents().count();
     if all == 0 {
         return "no agents yet".into();
@@ -94,7 +96,7 @@ pub(super) fn counts_text(run: &WorkflowRun) -> String {
     let mut parts = Vec::new();
     let active = run.active();
     if active > 0 {
-        parts.push(format!("{active} running"));
+        parts.push(format!("{active} {}", open_word(state)));
     }
     let done = run.count(AgentRun::Done);
     if done > 0 {
@@ -109,14 +111,19 @@ pub(super) fn counts_text(run: &WorkflowRun) -> String {
     parts.join(" · ")
 }
 
+/// What agents with no end are called: running, unless the run has no Claude Code behind it.
+fn open_word(state: RunState) -> &'static str {
+    if state == RunState::Unknown { "unknown" } else { "running" }
+}
+
 /// One phase's counts, under its heading.
-fn phase_note(phase: &claude_switch_core::transcript::WorkflowPhase) -> String {
+pub(super) fn phase_note(phase: &claude_switch_core::transcript::WorkflowPhase, state: RunState) -> String {
     if phase.agents.is_empty() {
         return "waiting".into();
     }
     let mut parts = Vec::new();
     for (n, word) in [
-        (phase.active(), "running"),
+        (phase.active(), open_word(state)),
         (phase.count(AgentRun::Done), "done"),
         (phase.count(AgentRun::Failed), "failed"),
         (phase.count(AgentRun::Stopped), "stopped"),
@@ -143,7 +150,9 @@ pub(in crate::view) fn agent_header(model: &Model, id: &str) -> Option<(String, 
     model.workflows.iter().find_map(|run| {
         let agent = run.agents().find(|a| a.id == id)?;
         let (mark, word) = agent_mark(agent.state, run_state(model, run));
-        Some((agent.label.clone(), mark, word, matches!(agent.state, AgentRun::Running | AgentRun::Waiting)))
+        let at_work =
+            matches!(agent.state, AgentRun::Running | AgentRun::Waiting) && run_state(model, run) == RunState::Running;
+        Some((agent.label.clone(), mark, word, at_work))
     })
 }
 
@@ -216,7 +225,7 @@ impl Details {
             }
             let mut meta = vec![state.word().to_owned()];
             meta.extend(elapsed(run, state, now));
-            meta.push(counts_text(run));
+            meta.push(counts_text(run, state));
             if run.resumed {
                 meta.push("resumed".into());
             }
@@ -232,9 +241,9 @@ impl Details {
                 if phase.title.is_empty() && phase.agents.is_empty() {
                     continue;
                 }
-                let current = phase.active() > 0;
+                let current = phase.active() > 0 && state == RunState::Running;
                 let title = if phase.title.is_empty() { "Other".to_owned() } else { phase.title.clone() };
-                out.push(22.0, Line::Phase { title, note: phase_note(phase), current });
+                out.push(22.0, Line::Phase { title, note: phase_note(phase, state), current });
                 for agent in &phase.agents {
                     let (mark, word) = agent_mark(agent.state, state);
                     let busy =

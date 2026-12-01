@@ -391,3 +391,21 @@ fn every_recorded_run_is_found_and_read() {
     }
     eprintln!("{runs} runs, {found} with a folder, {resumed} resumed, {agents} agents, ends {by_end:?}");
 }
+
+#[test]
+fn a_run_that_ended_and_was_read_to_its_end_is_not_polled_until_it_is_resumed() {
+    let folder = Folder::new("settled");
+    let at = LIVE.find("triage:host").unwrap();
+    let (head, tail) = LIVE.split_at(at);
+    let mut reader = open(&folder, launch("t1", "w1", RUN, Some(SCRIPT), "2026-12-01T10:00:00Z"), head);
+    append(&folder.session(), &rows(vec![notice("w1", "completed", "2026-12-01T10:05:00Z")]));
+    reader.poll().unwrap();
+    reader.poll().unwrap();
+    append(&folder.run(RUN).join("journal.jsonl"), tail);
+    reader.poll().unwrap();
+    assert_eq!(reader.workflows()[0].agents().count(), 2, "an ended run's journal is not read again");
+    // A resume is a new launch without an end: the journal is followed again.
+    append(&folder.session(), &rows(launch("t2", "w2", RUN, Some(SCRIPT), "2026-12-01T11:00:00Z")));
+    reader.poll().unwrap();
+    assert_eq!(reader.workflows()[0].agents().count(), 6);
+}

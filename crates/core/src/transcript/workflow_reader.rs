@@ -61,11 +61,17 @@ impl Reader {
             }
             let watched = self.workflows.watched.contains(run);
             let follow = self.workflows.follows.get_mut(run).expect("follow was inserted");
+            let over = task.end.is_some();
+            if over && follow.settled && !watched {
+                continue;
+            }
             let found = follow.found();
             changed |= follow.poll()?;
             changed |= found != follow.found();
             follow.resolve_meta();
-            changed |= follow.follow_agents(watched, task.end.is_some())?;
+            changed |= follow.follow_agents(watched, over)?;
+            // A missing folder is not settled: it may still appear.
+            follow.settled = over && !watched && follow.found();
         }
         changes.background_changed |= changed;
         Ok(())

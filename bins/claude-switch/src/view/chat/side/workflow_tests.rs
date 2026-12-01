@@ -267,12 +267,12 @@ fn runs_are_one_row_each_with_their_state_time_and_counts_and_no_agent_of_theirs
         (3, 2, 1),
         "3 running, 2 of 6 done, 1 failed"
     );
-    assert_eq!(super::workflows::counts_text(running), "3 running · 2 of 6 done · 1 failed");
-    assert_eq!(super::workflows::counts_text(run(&model, AUDIT)), "4 of 4 done");
+    assert_eq!(super::workflows::counts_text(running, RunState::Running), "3 running · 2 of 6 done · 1 failed");
+    assert_eq!(super::workflows::counts_text(run(&model, AUDIT), RunState::Completed), "4 of 4 done");
     // The run that failed has an agent that never reported: stopped, and the run's end is the notice's.
     let flakes = run(&model, FLAKES);
     assert_eq!(flakes.end, Some(WorkflowEnd::Failed));
-    assert_eq!(super::workflows::counts_text(flakes), "2 of 4 done · 1 failed · 1 stopped");
+    assert_eq!(super::workflows::counts_text(flakes, RunState::Failed), "2 of 4 done · 1 failed · 1 stopped");
     let mut details = Details::default();
     let hits = draw(&mut details, &model, Side::Agents, false, 520);
     for id in [RUNNING, AUDIT, FLAKES] {
@@ -365,6 +365,16 @@ fn when_nobody_is_running_it_any_more_a_run_without_an_end_reads_unknown_and_its
     assert!(!model.workflow_running(&running));
     assert_eq!(run_state(&model, &running), RunState::Unknown);
     assert_eq!(agent_mark(AgentRun::Running, RunState::Unknown), ("?", "Unknown"));
+    // The words say the same as the marks: nobody is running them.
+    let words = super::workflows::counts_text(&running, RunState::Unknown);
+    assert!(words.starts_with("3 unknown") && !words.contains("running"), "{words}");
+    let phase = running.phases.iter().find(|p| p.active() > 0).unwrap();
+    assert!(!super::workflows::phase_note(phase, RunState::Unknown).contains("running"));
+    model.select_agent(Some(IME));
+    settle(&mut model, |m| m.agent.as_deref() == Some(IME));
+    let (_, mark, word, active) = agent_header(&model, IME).unwrap();
+    assert_eq!((mark, word, active), ("?", "Unknown", false), "no accent for a run nobody runs");
+    model.select_agent(None);
     assert_eq!(agent_mark(AgentRun::Done, RunState::Unknown), ("✓", "Done"), "a result is a result");
     // A launch from before this process started is no longer running either.
     let start = running.start_ms.unwrap();
@@ -416,6 +426,9 @@ fn an_agent_of_a_run_opens_in_the_subagent_view_with_its_label_and_state_in_the_
     model.select_agent(Some(IME));
     settle(&mut model, |m| m.agent.as_deref() == Some(IME));
     assert!(!model.items.is_empty(), "its own transcript is the conversation shown");
+    // The child reader has no runs of its own: the rows and the header stay.
+    assert_eq!(model.workflows.len(), 3, "the runs stay while an agent is viewed");
+    assert_eq!(agent_header(&model, IME).map(|h| h.0), Some("build:ime".to_owned()));
     // Going back leaves the runs where they were.
     model.select_agent(None);
     settle(&mut model, |m| m.agent.is_none() && m.workflows.len() == 3);

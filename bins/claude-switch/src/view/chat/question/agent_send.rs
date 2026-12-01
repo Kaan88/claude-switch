@@ -145,6 +145,12 @@ fn idle_list(screen: &Screen) -> Option<AgentList> {
 pub(in crate::view::chat) fn send(tab: &mut Tab, now: Instant) -> bool {
     let pane = tab.pane.as_ref().expect("Chat pane");
     if target(&pane.model).is_none() {
+        // A workflow's agent is shown but takes no messages: nothing may fall through to the main session.
+        if pane.model.agent.is_some() {
+            tab.pane.as_mut().unwrap().chat.error =
+                Some("A workflow's agent takes no messages; go back to write to Claude Code");
+            return true;
+        }
         return false;
     }
     if pane.chat.editor.text.trim().is_empty() || pane.chat.question.agent_send.is_some() {

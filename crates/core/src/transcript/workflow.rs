@@ -458,6 +458,9 @@ pub(super) struct Follow {
     meta: Option<WorkflowMeta>,
     script: Option<PathBuf>,
     script_tried: bool,
+    /// The run has ended and one poll after that read its journal to the end: it is not read again
+    /// until a new launch of the run (a resume) or a row opened in the panel asks.
+    pub(super) settled: bool,
 }
 
 impl Follow {
@@ -470,6 +473,7 @@ impl Follow {
             meta: launch.meta.clone(),
             script: launch.script_path.clone(),
             script_tried: false,
+            settled: false,
         }
     }
 

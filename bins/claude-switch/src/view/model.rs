@@ -875,7 +875,7 @@ impl Worker {
             }
         }
         // The runs' folders are read on every poll, so their rows are compared on every poll.
-        let workflows = reader.workflows();
+        let workflows = root.workflows();
         if rebuild || self.workflows != workflows {
             self.workflows.clone_from(&workflows);
             u.workflows = Some(workflows);
