@@ -9,6 +9,7 @@ use std::io::Write;
 const SESSION: &str = include_str!("fixtures/waiting-2.1.332/session.jsonl");
 const USER_SHAPE: &str = include_str!("fixtures/waiting-2.1.332/session-user-shape.jsonl");
 const AGENT: &str = include_str!("fixtures/waiting-2.1.332/agent-ae1935788bf934973.jsonl");
+const HANDBACK: &str = include_str!("fixtures/waiting-2.1.332/agent-handback.jsonl");
 const ID: &str = "ae1935788bf934973";
 
 struct Folder(PathBuf);
@@ -130,14 +131,7 @@ fn the_note_names_the_wait_when_the_summary_is_worded_differently() {
 #[test]
 fn a_stop_ends_a_waiting_agent_and_a_failed_notification_stops_it() {
     let folder = Folder::new("stop");
-    let stop = [
-        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"k1","name":"TaskStop","input":{"task_id":ID}}]}}),
-        json!({"type":"user","toolUseResult":{"task_id":ID,"task_type":"local_agent","message":"Successfully stopped task"},
-            "message":{"content":[{"type":"tool_result","tool_use_id":"k1","content":"Successfully stopped task"}]}}),
-    ]
-    .iter()
-    .map(|v| format!("{v}\n"))
-    .collect::<String>();
+    let stop = stop_records();
     let reader = open(&folder, &format!("{}{stop}", lines(0..4)), AGENT);
     assert!(!agent(&reader).waiting);
     assert_eq!(agent(&reader).end, Some((AgentEnd::Stopped, EndSource::Stop)));
@@ -260,15 +254,12 @@ fn an_agent_that_works_again_after_the_notice_is_not_waiting_until_it_answers_ag
     let session = format!("{}{}{}", lines(0..2), lines(4..5), lines(2..3));
     let mut reader = open(&folder, &session, &without_monitor());
     assert!(agent(&reader).waiting);
-    let working = [
-        json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}}),
-    ];
+    let working = json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}});
     append(
         &folder.agent_file(),
         &format!(
-            "{}
-",
-            working[0]
+            "{working}
+"
         ),
     );
     reader.poll().unwrap();
@@ -276,22 +267,36 @@ fn an_agent_that_works_again_after_the_notice_is_not_waiting_until_it_answers_ag
     assert!(!resumed.waiting, "it is working again");
     assert_eq!(resumed.end, None, "the older completed does not end it either");
     assert!(resumed.tool_pending);
-    let answered = [
+    let answered: String = [
         json!({"isSidechain":true,"type":"user","message":{"role":"user","content":[{"tool_use_id":"r1","type":"tool_result","content":"ok"}]}}),
         json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}),
-    ];
-    append(
-        &folder.agent_file(),
-        &answered
-            .iter()
-            .map(|v| {
-                format!(
-                    "{v}
-"
-                )
-            })
-            .collect::<String>(),
-    );
+    ]
+    .iter()
+    .map(|v| format!("{v}
+"))
+    .collect();
+    append(&folder.agent_file(), &answered);
     reader.poll().unwrap();
     assert!(agent(&reader).waiting, "its answer is final again and the notice still stands");
+}
+
+#[test]
+fn an_agent_that_stopped_on_a_handback_that_ends_the_turn_waits_on_the_notice() {
+    let folder = Folder::new("handback");
+    // Recorded shape: the last record is a SubagentHandback result with `toolEndsTurn`, no text.
+    let user = USER_SHAPE.replace("a55e7a9e32e29895a", ID);
+    let mut reader = open(&folder, &format!("{}{user}", lines(0..2)), HANDBACK);
+    assert!(agent(&reader).waiting);
+    assert_eq!(agent(&reader).end, None);
+    // Working again after the hand-back: the notice no longer counts.
+    let working = json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}});
+    append(
+        &folder.agent_file(),
+        &format!(
+            "{working}
+"
+        ),
+    );
+    reader.poll().unwrap();
+    assert!(!agent(&reader).waiting);
 }

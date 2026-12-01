@@ -124,6 +124,11 @@ impl Sidechain {
             incoming::field(head, "task-id").zip(incoming::field(head, "status").and_then(|s| status(s, None)))
         {
             self.open.remove(id);
+        } else if let Some(id) = incoming::field(head, "task-id")
+            && incoming::field(head, "event").is_some_and(|event| event.trim_start().starts_with("[Monitor expired"))
+        {
+            // A monitor that ran out writes no status, only this event (recorded in 2.1.332).
+            self.open.remove(id);
         }
     }
 
@@ -205,6 +210,27 @@ mod tests {
         feed(&mut side, note("bl9vuo19t", "completed"));
         assert!(side.open());
         feed(&mut side, note("b894ymotx", "completed"));
+        assert!(!side.open());
+    }
+
+    #[test]
+    fn a_monitor_that_expired_is_closed_by_its_event_without_a_status() {
+        let mut side = Sidechain::default();
+        monitor(&mut side, "m1", "beh9o7uu1");
+        let event = |text: &str| {
+            json!({"type":"user","message":{"content":format!(
+                "<task-notification>
+<task-id>beh9o7uu1</task-id>
+<summary>Monitor event: \"wait for tests\"</summary>
+<event>{text}</event>
+</task-notification>")}})
+        };
+        feed(&mut side, event("a line it matched"));
+        assert!(side.open(), "an ordinary event leaves the monitor open");
+        feed(
+            &mut side,
+            event("[Monitor expired after 5s with no events delivered. Re-arm it if you still need the watch.]"),
+        );
         assert!(!side.open());
     }
 

@@ -29,9 +29,12 @@ impl AgentCalls {
 /// One record of an agent's own transcript. `end` follows its newest message: an answer that
 /// ended its turn (`stop_reason` `end_turn` or `stop_sequence`, no tool call) is its final report,
 /// Claude Code's "[Request interrupted by user]" an Esc; anything else means it was mid-step.
+/// `turn_ended` is set by a tool result flagged `toolEndsTurn` (a hand-back call that ends the
+/// agent's turn with no text after it) and cleared by any later record of the agent.
 pub(super) fn agent_line(
     info: &mut Subagent,
     end: &mut Option<AgentEnd>,
+    turn_ended: &mut bool,
     tools: &mut AgentCalls,
     floor_ms: Option<i64>,
     bytes: &[u8],
@@ -55,6 +58,7 @@ pub(super) fn agent_line(
         info.started_at.get_or_insert_with(|| time.into());
         info.last_activity_at = Some(time.into());
     }
+    *turn_ended = false;
     match kind {
         LineKind::Assistant => {
             tools.begin_message(message["id"].as_str());
@@ -81,6 +85,7 @@ pub(super) fn agent_line(
                 tools.pending.clear();
             }
             *end = esc.then_some(AgentEnd::Interrupted);
+            *turn_ended = has_result && flag(&line, "toolEndsTurn") && tools.pending.is_empty();
         }
         LineKind::System | LineKind::Attachment => {}
     }

@@ -557,14 +557,14 @@ impl Reader {
                 agent.info.tool_use_id = string(&meta["toolUseId"]);
                 agent.sidecar_stamp = stamp;
             }
-            let (info, end) = (&mut agent.info, &mut agent.transcript_end);
+            let (info, end, turn_ended) = (&mut agent.info, &mut agent.transcript_end, &mut agent.turn_ended);
             let floor_ms = agent.read_floor_ms;
             let mut appended = false;
             let complete = agent.tail.append_until(
                 || false,
                 |_, line| {
                     if let Some(line) = line {
-                        agent_line(info, end, &mut agent.calls, floor_ms, line);
+                        agent_line(info, end, turn_ended, &mut agent.calls, floor_ms, line);
                         agent.sidechain.line(line);
                         appended = true;
                     }
@@ -625,6 +625,8 @@ struct AgentFollow {
     /// What the newest record of the agent's own transcript says: its final answer, an Esc, or
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
+    /// Its newest record is a tool result that ends the turn (a hand-back with no text after it).
+    turn_ended: bool,
     calls: decode::AgentCalls,
     /// Background work its own transcript started and nothing in it has closed.
     sidechain: background::Sidechain,
@@ -647,6 +649,7 @@ impl AgentFollow {
             sidecar_end: None,
             sidecar_stamp: None,
             transcript_end: None,
+            turn_ended: false,
             calls: decode::AgentCalls::default(),
             sidechain: background::Sidechain::default(),
         }
@@ -660,12 +663,13 @@ impl AgentFollow {
         // The notice says it may resume on its own: it counts only while the agent's own newest
         // record is still its final answer. Once its file shows it working again it falls through
         // to the running evidence, and `end` ignores an end the notice overtook.
-        let session = view.background.agent_waiting(&self.info.id) && self.transcript_end == Some(AgentEnd::Finished);
+        let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
+        let session = view.background.agent_waiting(&self.info.id) && stopped;
         // Without the session's notice, open launches in its own file count after its final
         // answer, unless something firmer (a notification, a result, its sidecar) ended it.
         let own = self.sidechain.open()
-            && matches!(end, Some((AgentEnd::Finished, EndSource::Transcript)))
-            && self.transcript_end == Some(AgentEnd::Finished);
+            && (matches!(end, Some((AgentEnd::Finished, EndSource::Transcript))) || (end.is_none() && self.turn_ended))
+            && stopped;
         self.info.waiting = session || own;
         self.info.end = if self.info.waiting { None } else { end };
     }

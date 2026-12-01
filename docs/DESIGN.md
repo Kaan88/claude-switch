@@ -849,11 +849,14 @@ a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch r
 `<task-notification>` or TaskStop in that file closes one): launches still open after its final
 answer also mean Waiting, unless a notification, result or sidecar ended it. The card says Waiting
 with a half-filled mark, is sorted, counted and timed with the running (display only: `Status::active`), is not "ended" so a
-message can be sent to it as to a running one (the terminal's list must still show it; Waiting is
-shown before the list's Running, so the card that can be messaged says Waiting), and the terminal's
-own Stopped word still wins. When the tab's Claude Code process has exited it is Unknown,
-"Claude Code exited while it waited on its own background work", for nothing will report. The goal,
-handover and send gates are unchanged: `Status::running` is Running only.
+message can be sent to it as to a running one (the terminal's list must still show it; the card shows Waiting over the list's Running, but the
+gates still read the list's Running through `Status::recorded`), and the terminal's own Stopped
+word still wins. When the tab's Claude Code process has exited, or was resumed in a new process
+after the agent's last record, it is Unknown, "Claude Code exited while it waited on its own
+background work", for nothing will report. An agent whose own file ends on a hand-back result with
+`toolEndsTurn` (no text after it) counts as stopped for the notice, as one with a final answer does;
+a Monitor's expiry event (no status) closes it. The goal, handover and send gates are unchanged:
+`Status::running` is Running only.
 
 Chat and Session view use the same conversation projection, painting and input. Prompts sit in
 right-aligned tinted bubbles; cardless answers use a palette-accent Claude mark and body-size prose

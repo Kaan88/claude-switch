@@ -83,10 +83,26 @@ pub const UNKNOWN_WHY: &str = "No end is recorded, the transcript has no recent 
 
 impl Status {
     pub(super) fn of(agent: &Subagent, listed: Option<Listed>, parent: Parent) -> Self {
-        let recorded =
-            Self::recorded(agent, listed.filter(|&state| parent != Parent::Exited || state != Listed::Running));
-        if recorded.state == State::Waiting && parent == Parent::Exited {
-            // Nothing will report any more: the process that held the work is gone.
+        let listed = listed.filter(|&state| parent != Parent::Exited || state != Listed::Running);
+        let mut recorded = Self::recorded(agent, listed);
+        if agent.waiting && recorded.state == State::Running && listed == Some(Listed::Running) {
+            // Shown as waiting over the list's Running; the gates read `recorded`, which keeps
+            // Running here (a message goes through that list, and the goal holds for it).
+            recorded = Self { state: State::Waiting, word: "Waiting", why: WAITING_WHY };
+        }
+        // Nothing will report any more when the process that held the work is gone: the tab's
+        // Claude Code exited, or the session was resumed in a new process after the agent's last
+        // record (the old process held its shells and monitors).
+        let resumed_since = |start: i64| {
+            agent
+                .last_activity_at
+                .as_deref()
+                .and_then(claude_switch_core::transcript::timestamp_ms)
+                .is_some_and(|at| at < start)
+        };
+        if recorded.state == State::Waiting
+            && (parent == Parent::Exited || matches!(parent, Parent::Running(start) if resumed_since(start)))
+        {
             return Self { state: State::Unknown, word: "Unknown", why: WAITING_EXITED_WHY };
         }
         if recorded.state != State::Unknown {
@@ -113,12 +129,11 @@ impl Status {
             (Some(Listed::Stopped), _) => {
                 status(State::Stopped, "Stopped", "The terminal's agent list shows it stopped.")
             }
-            // Before the list's Running: sending goes through that list, so a waiting agent the
-            // list shows is the one a message can reach. One that works again is not `waiting`.
-            (_, _) if agent.waiting => status(State::Waiting, "Waiting", WAITING_WHY),
             (Some(Listed::Running), _) => {
                 status(State::Running, "Running", "The terminal's agent list shows it running.")
             }
+            // Unlisted only: the gates see a listed waiting agent as running, as before.
+            (None, _) if agent.waiting => status(State::Waiting, "Waiting", WAITING_WHY),
             (None, Some((end, source))) => {
                 let (state, word) = match end {
                     AgentEnd::Finished => (State::Finished, "Finished"),
@@ -228,6 +243,8 @@ mod tests {
         assert!(status.active() && !status.running() && !status.ended(), "shown with the running, gates unchanged");
         // The list's Running does not hide it (a message goes through that list); its Stopped wins.
         assert_eq!(shown(&waiting, Some(Listed::Running)).state, State::Waiting);
+        // The gates read `recorded`, which still says Running for a listed one (goal, handover).
+        assert!(Status::recorded(&waiting, Some(Listed::Running)).running());
         assert_eq!(shown(&waiting, Some(Listed::Stopped)).state, State::Stopped);
     }
 
@@ -239,6 +256,15 @@ mod tests {
         assert_eq!(status.why, "Claude Code exited while it waited on its own background work.");
         assert_eq!(Status::of(&waiting, None, Parent::Running(1)).state, State::Waiting);
         assert_eq!(Status::of(&waiting, None, Parent::Unverified).state, State::Waiting);
+    }
+
+    #[test]
+    fn a_waiting_agent_from_before_a_resume_is_unknown() {
+        let at = |t: &str| Subagent { waiting: true, last_activity_at: Some(t.into()), ..agent(None) };
+        let start = claude_switch_core::transcript::timestamp_ms("2026-11-21T03:00:00.000Z").unwrap();
+        let old = Status::of(&at("2026-11-21T02:00:00.000Z"), None, Parent::Running(start));
+        assert_eq!((old.state, old.why), (State::Unknown, WAITING_EXITED_WHY));
+        assert_eq!(Status::of(&at("2026-11-21T03:00:01.000Z"), None, Parent::Running(start)).state, State::Waiting);
     }
 
     #[test]

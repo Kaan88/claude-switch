@@ -2844,6 +2844,22 @@ fn a_turn_a_question_or_work_left_running_keeps_a_tab_from_resting_and_a_typed_l
     assert_eq!(unrest(&mut f, false), Some("a rename is on its way"));
 }
 
+/// A waiting agent the terminal's list still shows running is held for like a running one: the
+/// waiting state is for what is shown, the gates read the recorded state (review, 2026-12-01).
+#[test]
+fn a_waiting_agent_the_list_shows_running_still_holds_the_goal() {
+    use crate::view::agent_status::Listed;
+    use claude_switch_core::transcript::Subagent;
+    let mut f = live();
+    {
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        model.agents = vec![Subagent { id: "agent-1".into(), waiting: true, ..Subagent::default() }];
+        model.listed.insert("agent-1".into(), Listed::Running);
+    }
+    assert!(agents_running(f.tab().pane.as_ref().unwrap()));
+    assert_eq!(unrest(&mut f, false), Some("a subagent runs"));
+}
+
 /// A live tab that may sleep: its session verified, its account and folder known.
 fn sleepy() -> Live {
     let mut f = live();
