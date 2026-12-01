@@ -3222,3 +3222,159 @@ fn an_ask_that_cannot_be_sent_gives_way_to_the_rollover_without_a_note() {
     assert_eq!(f.tab().auto.note, Some(Note::Ready { session: OLD.into(), note: None }));
     assert!(f.writes().is_empty());
 }
+
+/// A cleared goal's notice is pasted alone once the session rests (see
+/// `a_cleared_goal_tells_claude_alone_once_the_session_rests`).
+fn notice_pasted(f: &mut Live) {
+    turn(f, 100, "The build is still running.\n\nGOAL STATUS: WAITING - the build");
+    assert!(tick(f, SECOND));
+    assert_eq!(pasted_notices(&f.writes()), 1, "the notice is typed");
+    assert!(f.chat().goal_echo_pending(), "staged as Switch's own paste");
+}
+
+/// Review F10 (2026-12-01): the notice sent alone was an ordinary message: a failed echo left it
+/// on Claude Code's input with "Message not submitted", nothing took it back, and every later
+/// send waited for that text.
+#[test]
+fn a_lone_notice_whose_echo_fails_is_taken_back_and_tried_again() {
+    let mut f = cleared_after_a_reminder();
+    notice_pasted(&mut f);
+    input_holds(&mut f, "[Pasted text #3]");
+    f.now += submission::ECHO_TIMEOUT * 2;
+    tick(&mut f, SECOND);
+    let all = f.writes();
+    assert!(!all.contains(&b"\r".to_vec()), "never entered without its echo: {all:?}");
+    assert!(all.contains(&b"\x15".to_vec()) || f.chat().goal_withdrawing(), "taken back off the input: {all:?}");
+    assert!(f.chat().editor.text.is_empty(), "nothing of Switch's in the box");
+    let error = f.chat().error;
+    assert!(error.is_none_or(|e| e.starts_with("Switch's message not sent")), "{error:?}");
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()), "not told");
+    // Once the input is clear it goes again, after its wait.
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(!f.chat().goal_withdrawing());
+    assert!(!tick(&mut f, SECOND) && f.writes().is_empty(), "not at once");
+    tick(&mut f, OVER_RETRY);
+    assert_eq!(pasted_notices(&f.writes()), 1, "tried again");
+}
+
+/// Review F10: a goal set while the notice waits for its echo cancels it; its Enter never goes
+/// after the new goal (Claude would read the goal as over, and its prompt pause the new goal).
+#[test]
+fn a_goal_set_while_the_lone_notice_waits_for_its_echo_cancels_it() {
+    use crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER;
+    let mut f = cleared_after_a_reminder();
+    notice_pasted(&mut f);
+    set(&mut f);
+    assert!(!f.chat().goal_echo_pending() && f.chat().goal_withdrawing());
+    f.show(PLAIN_PASTED_MARKER);
+    f.pass(SECOND / 10);
+    let all = f.writes();
+    assert!(!all.contains(&b"\r".to_vec()), "{all:?}");
+    assert_eq!(f.tab().goal_over, goal::Over::None);
+}
+
+/// Review F32: the notice goes only where a reminder would: not while the session's context has
+/// reached the automatic handover's point (nor while its handover is written).
+#[test]
+fn the_lone_notice_waits_for_the_automatic_handover() {
+    let mut f = cleared_after_a_reminder();
+    f.tab().auto.managed = true;
+    f.tab().pane.as_mut().unwrap().model.chat.context = Some(195_000);
+    turn(&mut f, 100, "The build is still running.\n\nGOAL STATUS: WAITING - the build");
+    tick(&mut f, SECOND * 5);
+    assert!(f.writes().is_empty(), "a full session gets no turn of Switch's own");
+    f.tab().pane.as_mut().unwrap().model.chat.context = Some(120_000);
+    tick(&mut f, SECOND);
+    assert_eq!(pasted_notices(&f.writes()), 1);
+}
+
+/// Review F31: a notice that cannot go alone (a met goal waits for the user's next message, the
+/// tries are used up, the tab runs another session) does not keep the tab watched and polled.
+#[test]
+fn a_notice_that_cannot_go_alone_is_not_watched() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "All 41 tests pass.\n\nGOAL STATUS: MET");
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
+    let now = f.now;
+    f.app.goal_next = Some(now + POLL);
+    assert!(!f.tab().goal_watches() && !f.app.goal_due(now) && !f.app.goal_waiting(), "a met goal");
+    // A cleared one may go alone, until its tries are used up or the tab moved on.
+    let mut f = cleared_after_a_reminder();
+    assert!(f.tab().goal_watches());
+    f.tab().goal_over_tried = Some((f.now, OVER_TRIES));
+    assert!(!f.tab().goal_watches());
+    f.tab().goal_over_tried = None;
+    f.tab().session = Some(NEW.into());
+    f.tab().resume_id = Some(NEW.into());
+    let now = f.now;
+    f.app.goal_next = Some(now + POLL);
+    assert!(!f.tab().goal_watches() && !f.app.goal_due(now));
+}
+
+/// Review F17: a background shell an earlier process launched (before this one attached to the
+/// session) never reports its end; it holds neither the reminder nor the tab's memory.
+#[test]
+fn a_shell_from_before_the_process_attached_holds_nothing() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    let shell = |offset| BackgroundShell {
+        tool: ItemId { offset, block: 0 },
+        id: "server".into(),
+        command: "npm run dev".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    };
+    f.tab().pane.as_mut().unwrap().attached_at = Some(30);
+    f.tab().pane.as_mut().unwrap().model.shells.push(shell(10));
+    // One this process started holds.
+    f.tab().pane.as_mut().unwrap().model.shells.insert(0, shell(40));
+    assert_eq!(unrest(&mut f, false), Some("a background shell runs"));
+    f.tab().pane.as_mut().unwrap().model.shells.remove(0);
+    assert_eq!(unrest(&mut f, false), None);
+    set(&mut f);
+    reminded(&mut f);
+}
+
+/// Review F33: a record written while the reminder waits for its echo (a title, a hook's summary)
+/// is read before the Enter, not taken as an interruption that pauses the goal.
+#[test]
+fn a_record_written_during_the_reminders_echo_is_read_before_its_enter() {
+    use claude_switch_core::transcript::Reader;
+    use std::io::Write;
+    let root = crate::testing::Scratch::created("goal-echo-record");
+    let path = root.join("session.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    writeln!(file, "{}\n{}", rows::user("Fix the cache"), rows::text("Started on it.")).unwrap();
+    let mut reader = Reader::open(&path, 8192).unwrap();
+    let mut f = live();
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.verified_path = Some(path.clone());
+    pane.model.chat = reader.chat();
+    pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+    assert!(current_sample(pane));
+    set(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!(f.writes(), paste());
+    let latest = f.tab().pane.as_ref().unwrap().model.chat.latest;
+    writeln!(file, "{}", serde_json::json!({"type":"custom-title","customTitle":"Cache","sessionId":OLD})).unwrap();
+    drop(file);
+    input_holds(&mut f, &goal::nudge(GOAL));
+    tick(&mut f, SECOND / 10);
+    assert!(f.writes().is_empty(), "no Enter before the record is read");
+    assert!(f.chat().goal_echo_pending() && !f.chat().goal_withdrawing(), "still waiting, not taken back");
+    assert!(goal(&mut f).active());
+    reader.poll().unwrap();
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.model.chat = reader.chat();
+    assert!(current_sample(pane));
+    assert_eq!(pane.model.chat.latest, latest, "a bookkeeping record");
+    tick(&mut f, SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(goal(&mut f).active());
+}

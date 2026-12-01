@@ -122,9 +122,11 @@ pub(super) const COMMAND_INTERRUPTED: &str =
 const LINES_TIMEOUT: &str =
     "The message did not appear on the CLI input line, so Enter was not pressed. Check the terminal.";
 const LINES_INTERRUPTED: &str = "Message not submitted. Check the terminal for text left on its input line.";
-const GOAL_WITHDRAWING: &str = "Reminder not sent. Waiting to take it off Claude Code's input.";
-const GOAL_LEFT: &str = "Reminder not sent. Check the terminal for text left on its input line.";
-const GOAL_WITHDRAWN: &str = "Reminder not sent. Claude Code's input is clear.";
+// Said for every message Switch sends by itself: a goal's reminder, the rollover's ask for the
+// agent's note, a cleared goal's notice.
+const GOAL_WITHDRAWING: &str = "Switch's message not sent. Waiting to take it off Claude Code's input.";
+const GOAL_LEFT: &str = "Switch's message not sent. Check the terminal for text left on its input line.";
+const GOAL_WITHDRAWN: &str = "Switch's message not sent. Claude Code's input is clear.";
 const ENTER_ONLY: &str = "Input is already in the CLI. Use Press Enter to submit without pasting again.";
 const ENTER_WAIT: &str = "Staged input not confirmed. Check the terminal; Press Enter will not paste again.";
 const NO_PASTE: &str = "Bracketed paste is unavailable. Open the terminal to check.";
@@ -929,15 +931,12 @@ impl AppState {
                     || tab.in_place.is_some()
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
-                    || pane
-                        .model
-                        .shells
-                        .iter()
-                        .take(pane.model.running_shells())
-                        .any(|s| !paste.shells.contains(&s.tool))
+                    || super::goal::live_shells(pane).any(|s| !paste.shells.contains(&s.tool))
                     || super::goal::agents_running(pane)
-                    || pane.model.running_shells() != 0
-                    || super::goal::work_hold(tab).is_some()
+                    || super::goal::live_shells(pane).next().is_some()
+                    // Records not read yet are no interruption: the Enter waits for them (within
+                    // the echo's deadline) and the fresh records decide (review F33, 2026-12-01).
+                    || super::goal::current_sample(pane) && super::goal::work_hold(tab).is_some()
                     || super::question::screens::list_has_keys(&tab.term.screen)
                     || super::question::screens::agent_shown(&tab.term.screen)
                     || chat.question.cli_agent.is_some()
@@ -948,6 +947,7 @@ impl AppState {
                 Some(Err(LINES_TIMEOUT))
             } else if may_write
                 && chat.output_epoch != wait.stamp.epoch
+                && (!goal || super::goal::current_sample(pane))
                 && if wait.shell {
                     super::shell::shows(&tab.term.screen, &wait.expected)
                 } else {
@@ -2293,10 +2293,7 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     let goal = session.map(|(session, for_goal)| GoalPaste {
         session,
         for_goal,
-        shells: {
-            let model = &tab.pane.as_ref().unwrap().model;
-            model.shells.iter().take(model.running_shells()).map(|s| s.tool).collect()
-        },
+        shells: super::goal::live_shells(tab.pane.as_ref().unwrap()).map(|s| s.tool).collect(),
         marker: None,
         retry_on_clean: false,
     });

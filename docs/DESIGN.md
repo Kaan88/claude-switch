@@ -684,7 +684,7 @@ with its transcript view, goal, split panes and message box. It sleeps only when
 idle, nothing that ending the process would lose or break is there (`sleep_hold`): Claude Code's
 input line is visibly empty (text typed there lives only in that process; Chat's own draft stays in
 the tab), its session is verified and the tab has its account and folder, no goal may still send
-(an active goal, or the notice that a goal is over), no handover is being written for the session,
+(an active goal, or the notice that a goal is over while it may still go alone), no handover is being written for the session,
 and the process never called a tool that starts a turn by itself later (`ScheduleWakeup` of a
 `/loop`, `CronCreate`, `Monitor`, `RemoteTrigger`; the transcript does not say when they end). The
 tab shown never sleeps, behind a minimized window too.
@@ -1721,8 +1721,7 @@ GOAL MET, GOAL BLOCKED or GOAL WAITING) are still recognized as Switch's own, ne
 
 **When the goal is over.** The reminders stay in the conversation, so Claude would go on ending
 its replies with the status line. When a goal that was reminded at least once ends (Claude said
-MET, or the user chose Clear goal), Switch tells Claude once, with the user's next message and
-never as a turn of its own: that message is sent with `[Claude Switch: the goal is over. Do not end
+MET, or the user chose Clear goal), Switch tells Claude once, with the user's next message: that message is sent with `[Claude Switch: the goal is over. Do not end
 your replies with a GOAL STATUS line any more.]` and a blank line in front of it (`goal::OVER_NOTICE`;
 `Tab::goal_over` remembers the session). Nothing is sent while no message goes. A message that
 starts with `/`, a shell line, a message with attachments only and the goal's own reminders do
@@ -1732,7 +1731,15 @@ goal set or taken up again forgets a notice not yet sent. Pause, the limit, BLOC
 WAITING sleep are not the end: the goal may go on, and no notice goes. A goal cleared before any
 reminder went has nothing to take back unless the session learned the protocol from its
 handover or an earlier reminder before a pause or edit. A status line after the end changes nothing:
-only an active goal reads one. Not kept across a restart of Switch. The
+only an active goal reads one. Not kept across a restart of Switch. A cleared goal (not a met one,
+which Claude ended itself) also tells Claude alone once the session rests, since the turns Claude
+starts by itself never carry the notice (owner, 2026-12-01): at most three tries, 30 seconds apart,
+held by everything that holds a reminder (a draft, a card, open work, a handover being written or
+due, the rollover) and staged as Switch's own paste, like a reminder: Enter only on its echo, a
+failed echo taken back off the input with Ctrl+U, a goal set meanwhile cancels it, and the window's
+pauses do not hold its deadline. A notice that cannot go alone (a met goal's, tries used up, the
+tab now runs another session) waits for the user's next message without keeping the tab polled or
+awake (review F10, F30 to F32, 2026-12-01). The
 notice is not the user's text: the transcript reader, the history list, search and handovers
 take it off the front of a prompt (`goal::without_over_notice`), so the bubble, copies, recall
 and the queued-message match show and use only what was written.
@@ -1770,7 +1777,9 @@ the terminal within the last three seconds; a subagent's conversation open in th
 then sends to that agent and the model holds its records: nothing is read or sent until ‹ Back);
 and anything else that keeps the input from reading idle.
 
-**Background work.** After a turn ends, a running background shell holds the reminder. After
+**Background work.** After a turn ends, a running background shell holds the reminder: one the
+tab's own process launched (from where it attached to the session on). A shell a process that is
+gone started never gets an end record and holds nothing, nor keeps the tab awake (review F17). After
 ten minutes Switch pauses instead of typing; Resume checks for open work again. A background shell is a
 `Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
 while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
@@ -1824,7 +1833,9 @@ completion, even if the envelope says `completed`.
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
 line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
 permission prompt nor a new turn gets the Enter. A shell first seen between paste and echo
-also interrupts it; a shell the goal already waited out does not. The box is locked only while the send is staged.
+also interrupts it; a shell the goal already waited out does not. Records not read yet are no
+interruption: the Enter waits (within the five seconds) until they are read, and what they say
+decides (a bookkeeping record written meanwhile no longer pauses the goal; review F33). The box is locked only while the send is staged.
 If nothing was typed, Switch drops the draft and tries again later. The staging records what
 became of the paste (entered, withdrawn after a delivery, or not entered) where it ends, and the
 goal counts a reminder only when Enter went on its echo, never from what the box shows: an echo

@@ -637,6 +637,18 @@ fn open_tasks(pane: &crate::view::Pane) -> impl Iterator<Item = (&str, u64)> {
     mcp.chain(launched)
 }
 
+/// The background shells that may still report: running as far as the records go, and launched
+/// by the process the tab runs (from where it attached on). A shell a process that is gone started
+/// (before a `/resume`, or a dev server killed with its tab) never gets an end record, and would
+/// otherwise hold every reminder and keep the tab awake for good (review F17, 2026-12-01).
+pub(super) fn live_shells(
+    pane: &crate::view::Pane,
+) -> impl Iterator<Item = &claude_switch_core::transcript::BackgroundShell> {
+    let from = pane.attached_at().unwrap_or(0);
+    let model = &pane.model;
+    model.shells.iter().take(model.running_shells()).filter(move |shell| shell.tool.offset >= from)
+}
+
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
     open_tasks(pane).any(|(id, start)| goal.holds_mcp(id, start))
 }
@@ -699,7 +711,7 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     if agents_running(pane) {
         return Some("a subagent runs");
     }
-    if pane.model.running_shells() > 0 {
+    if live_shells(pane).next().is_some() {
         return Some("a background shell runs");
     }
     if open_tasks(pane).next().is_some() {
@@ -749,7 +761,18 @@ impl Tab {
     pub(super) fn goal_watches(&self) -> bool {
         self.pane.is_some()
             && self.term.ended.is_none()
-            && (self.goal.as_ref().is_some_and(Goal::active) || matches!(self.goal_over, Over::Pending(_)))
+            && (self.goal.as_ref().is_some_and(Goal::active) || self.goal_over_may_go())
+    }
+
+    /// A cleared goal's notice that may still go alone (`goal_over_send`): no goal in the tab (a
+    /// met one is told with the user's next message only), tries left, and the tab still runs the
+    /// session that heard the goal. A pending notice that cannot go alone waits for the user's
+    /// next message without keeping the tab watched, polled and awake (review F31, 2026-12-01).
+    pub(crate) fn goal_over_may_go(&self) -> bool {
+        let Over::Pending(session) = &self.goal_over else { return false };
+        self.goal.is_none()
+            && self.goal_over_tried.is_none_or(|(_, tries)| tries < OVER_TRIES)
+            && matches_session(self, session)
     }
 }
 
@@ -785,7 +808,7 @@ impl AppState {
     /// not wait for it. Setting, clearing, pausing or carrying a goal makes it due at once.
     pub(super) fn goal_due(&self, now: Instant) -> bool {
         self.goal_next.is_none_or(|at| at <= now)
-            || self.tabs.list.iter().any(|t| t.goal_sending.is_some() || matches!(t.goal_over, Over::Pending(_)))
+            || self.tabs.list.iter().any(|t| t.goal_sending.is_some() || t.goal_over_may_go())
     }
 
     /// Whether a goal may still send (the tick then polls).
@@ -871,7 +894,7 @@ impl AppState {
             facts.idle = goal.active() && may_write && rests(tab, now);
             if goal.active() && (read.ended.is_some() || read.empty) {
                 facts.agents = agents_running(pane);
-                facts.background = pane.model.running_shells() > 0;
+                facts.background = live_shells(pane).next().is_some();
                 facts.work_hold = work_hold(tab);
                 let handover = tab.in_place.is_some()
                     || self.auto_handover_making(id)
@@ -947,32 +970,21 @@ impl AppState {
     /// after every met goal would cost more than it saves. The same checks as a reminder; at most
     /// `OVER_TRIES` times, `OVER_RETRY` apart. True when the tab's state changed.
     fn goal_over_send(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
-        let shown = self.tabs.active == Some(id);
         let Some(tab) = self.tabs.get(id) else { return false };
         let Over::Pending(session) = &tab.goal_over else { return false };
         let session = session.clone();
         let tried = tab.goal_over_tried;
-        if tab.goal.is_some()
+        if !tab.goal_over_may_go()
             || tab.goal_sending.is_some()
-            || tab.in_place.is_some()
-            || tried.is_some_and(|(at, n)| n >= OVER_TRIES || now.saturating_duration_since(at) < OVER_RETRY)
-            || !matches_session(tab, &session)
-        {
-            return false;
-        }
-        let Some(pane) = &tab.pane else { return false };
-        let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
-        if pane.model.agent.is_some()
-            || !current_sample(pane)
-            || pane.model.chat.pending.is_some()
-            || !rests(tab, now)
-            || held(tab, now, may_write, false).is_some()
-            || self.auto_handover_making(id)
+            || tried.is_some_and(|(at, _)| now.saturating_duration_since(at) < OVER_RETRY)
+            || self.goal_over_held(id, &session, now, window_allows_writes)
         {
             return false;
         }
         self.pump_terms();
-        if tab_resume_mismatch(self, id, &session) {
+        // What the pump brought (a turn of its own starting, a prompt drawn) is looked at again,
+        // as for a reminder (review F30, 2026-12-01).
+        if tab_resume_mismatch(self, id, &session) || self.goal_over_held(id, &session, now, window_allows_writes) {
             return false;
         }
         let Some(tab) = self.tabs.get_mut(id) else { return false };
@@ -980,20 +992,66 @@ impl AppState {
         let pane = tab.pane.as_mut().unwrap();
         let before = (pane.chat.error, pane.chat.retry);
         // With `echo_first` the send adds no notice of its own; it marks it told at the Enter of
-        // a line that starts with it (`submission`).
-        let text = goal::with_over_notice(OVER_BODY);
-        pane.chat.editor.set(text.clone());
+        // a line that starts with it (`submission`). Staged as Switch's own paste, as the
+        // rollover's ask is: a failed echo takes it back off Claude Code's input, the window's
+        // pauses do not hold its deadline, a new goal cancels it, and it reports to no goal
+        // (review F10, 2026-12-01).
+        pane.chat.editor.set(goal::with_over_notice(OVER_BODY));
         pane.chat.echo_first = true;
+        pane.chat.own_paste = Some(session);
         Self::chat_send(tab, now, false);
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.echo_first = false;
-        if chat.editor.text == text {
-            // Not taken: nothing of Switch's stays in the box.
-            chat.editor.set(String::new());
-            chat.editor.clear_history();
-            (chat.error, chat.retry) = before;
+        chat.own_paste = None;
+        if chat.goal_echo_pending() {
+            // On Claude Code's input: told at its Enter (`submission`), else taken back off it
+            // and tried again later.
+            return true;
         }
+        if chat.queue.is_some() {
+            // Held by the gate after all: taken back, so nothing of Switch's waits in the box.
+            chat.stop_waiting();
+        }
+        if chat.goal_withdrawing() {
+            return true;
+        }
+        // Told already (the demo), or not taken: nothing of Switch's stays in the box.
+        chat.editor.set(String::new());
+        chat.editor.clear_history();
+        (chat.error, chat.retry) = before;
         true
+    }
+
+    /// Why the cleared goal's notice may not go alone now: what holds a reminder (the session not
+    /// at rest, a draft, a card, open work, a handover being written or due, the rollover) and its
+    /// own paste still on its way (review F32, 2026-12-01).
+    fn goal_over_held(&self, id: u64, session: &str, now: Instant, window_allows_writes: bool) -> bool {
+        let shown = self.tabs.active == Some(id);
+        let Some(tab) = self.tabs.get(id) else { return true };
+        let Some(pane) = &tab.pane else { return true };
+        let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
+        let handover = tab.in_place.is_some()
+            || self.auto_handover_making(id)
+            || self
+                .compact
+                .jobs
+                .of(session)
+                .is_some_and(|job| !matches!(job.state, crate::handover_jobs::State::Failed(_)));
+        let info = &pane.model.chat;
+        let context = info.context.filter(|_| !info.compacted);
+        pane.model.agent.is_some()
+            || pane.chat.goal_echo_pending()
+            || pane.chat.goal_withdrawing()
+            || !current_sample(pane)
+            || info.pending.is_some()
+            || !rests(tab, now)
+            || held(tab, now, may_write, handover).is_some()
+            // What the paste's own checks would take as an interruption is waited out first.
+            || work_hold(tab).is_some()
+            || agents_running(pane)
+            || live_shells(pane).next().is_some()
+            || tab.auto.note.as_ref().is_some_and(|note| note.session().eq_ignore_ascii_case(session))
+            || context.is_some_and(|context| self.auto_handover_reached(tab, context, info.model.as_deref()))
     }
 
     /// The agent's rollover note is to be asked for (`auto_handover::Note::Ask`): sent once the
@@ -1070,7 +1128,7 @@ impl AppState {
         if pane.model.agent.is_some()
             || work_hold(tab).is_some()
             || agents_running(pane)
-            || pane.model.running_shells() > 0
+            || live_shells(pane).next().is_some()
             || open_tasks(pane).next().is_some()
         {
             tab.auto.note = Some(Note::Ask { session, percent, since: now });
@@ -1151,7 +1209,7 @@ impl AppState {
             || tab.pane.as_ref().is_none_or(|p| {
                 p.model.agent.is_some()
                     || agents_running(p)
-                    || p.model.running_shells() > 0
+                    || live_shells(p).next().is_some()
                     || tab.goal.as_ref().is_some_and(|g| mcp_holds(p, g))
             })
         {

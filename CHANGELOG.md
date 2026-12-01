@@ -29,6 +29,12 @@
 - **Handover pin fixes.** A new tab that closes before Claude Code writes its session no longer
   leaves the original marked "Handed over" to a session that never existed; and when the moved
   pin could not be saved yet, the kept original's notice says so instead of "Unpin it first".
+- **Goal fixes.** The notice Switch sends alone after a goal is cleared is taken back off Claude
+  Code's input if it does not show there, and no longer leaves "Message not submitted" or a locked
+  box; it waits for a handover and for a full context like a reminder, and a tab whose notice can
+  no longer go alone may sleep again. A background shell left from an earlier Claude Code process no
+  longer holds the goal for ten minutes after every turn, and a record written while a reminder is
+  being typed no longer pauses the goal.
 - **A goal no longer spends a reminder** when a slash command (`/model`, `/effort`) was typed
   while the reminder's turn ran, or when two deliveries came before Switch read its status.
 
