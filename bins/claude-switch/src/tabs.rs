@@ -51,6 +51,9 @@ pub struct Tab {
     pub(crate) goal_sending: Option<(u64, u64)>,
     /// Whether Claude was told that the goal ended (`goal::OVER_NOTICE`).
     pub(crate) goal_over: claude_switch_core::goal::Over,
+    /// The last time the notice that the goal is over was sent alone, and how many times
+    /// (`view::chat::goal`, `goal_over_send`).
+    pub(crate) goal_over_tried: Option<(std::time::Instant, u8)>,
     pub color: [u8; 3],
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
@@ -269,6 +272,7 @@ impl Tabs {
             goal: None,
             goal_sending: None,
             goal_over: Default::default(),
+            goal_over_tried: None,
             color,
             resume_id: session.clone(),
             last_verified: None,

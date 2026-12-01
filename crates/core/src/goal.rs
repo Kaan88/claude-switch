@@ -40,8 +40,9 @@ const EARLIER_TAIL: &str = "When the goal is met, you are blocked or need me, or
      STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING - <what for>. Without that line, or with \
      anything after it, Claude Switch reminds you again.";
 /// What goes in front of the user's next message once the goal is over (met, or cleared): the
-/// reminders before it stay in the conversation and Claude goes on following them. One line, and
-/// never a message of its own.
+/// reminders before it stay in the conversation and Claude goes on following them. One line. For a
+/// cleared goal it goes alone once the session rests before the user writes (owner, 2026-12-01:
+/// turns Claude starts by itself kept ending with a status line).
 pub const OVER_NOTICE: &str =
     "[Claude Switch: the goal is over. Do not end your replies with a GOAL STATUS line any more.]";
 

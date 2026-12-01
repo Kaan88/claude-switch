@@ -2565,6 +2565,30 @@ fn a_cleared_goal_is_told_once_but_one_never_reminded_is_not() {
 }
 
 #[test]
+fn a_cleared_goal_tells_claude_alone_once_the_session_rests() {
+    use crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER;
+    let mut f = cleared_after_a_reminder();
+    // While the turn runs nothing goes.
+    assert!(!tick(&mut f, SECOND * 5) && f.writes().is_empty());
+    // Claude ends a turn of its own (a background task's report) with a status line, and rests.
+    turn(&mut f, 100, "The build is still running.\n\nGOAL STATUS: WAITING - the build");
+    assert!(tick(&mut f, SECOND));
+    let writes = f.writes();
+    let paste = String::from_utf8_lossy(&writes[0]).replace('\r', "\n");
+    assert!(paste.contains(&goal::with_over_notice(OVER_BODY)), "{paste:?}");
+    assert_eq!(pasted_notices(&writes), 1);
+    assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()), "spent only at its Enter");
+    f.show(PLAIN_PASTED_MARKER);
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+    // Once: the next rest sends nothing, and the user's next message goes as typed.
+    idle(&mut f);
+    assert!(!tick(&mut f, SECOND * 60) && f.writes().is_empty());
+    assert_eq!(user_sends(&mut f, "next"), "next");
+}
+
+#[test]
 fn a_new_goal_cancels_the_notice_and_a_status_line_after_the_end_changes_nothing() {
     let mut f = live();
     set(&mut f);
@@ -2586,7 +2610,15 @@ fn a_new_goal_cancels_the_notice_and_a_status_line_after_the_end_changes_nothing
     f.app.clear_goal(id);
     user_turn(&mut f, 1000, "again", "GOAL STATUS: WAITING");
     tick(&mut f, SECOND * 5);
-    assert!(f.tab().goal.is_none() && f.writes().is_empty());
+    assert!(f.tab().goal.is_none());
+    // The session rests with Claude not told: the notice goes alone (see
+    // `a_cleared_goal_tells_claude_alone_once_the_session_rests`) and is spent at its Enter.
+    assert_eq!(pasted_notices(&f.writes()), 1);
+    f.show(crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER);
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert_eq!(f.tab().goal_over, goal::Over::Told);
+    idle(&mut f);
     // A goal set again makes the pending notice moot: the reminder asks for the line afresh.
     set(&mut f);
     assert_eq!(f.tab().goal_over, goal::Over::None);

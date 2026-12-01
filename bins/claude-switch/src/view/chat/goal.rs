@@ -237,6 +237,17 @@ fn unrest(tab: &Tab, now: Instant) -> &'static str {
 /// Stop hook may run after the turn's last record before it writes anything.
 const SETTLE: Duration = Duration::from_secs(2);
 
+/// What goes after the notice that the goal is over when it is sent alone.
+const OVER_BODY: &str = "The user cleared the goal. Nothing to do for it; reply in one short line.";
+const OVER_TRIES: u8 = 3;
+const OVER_RETRY: Duration = Duration::from_secs(30);
+
+/// The tab runs a resumed session that cannot be verified as `session` right now.
+fn tab_resume_mismatch(state: &mut AppState, id: u64, session: &str) -> bool {
+    state.tabs.get(id).is_some_and(|t| t.resume_id.is_some())
+        && state.recheck_tab_identity(id).is_none_or(|live| !live.eq_ignore_ascii_case(session))
+}
+
 /// The CLI's input has rested, with no output or keys, for [`SETTLE`].
 fn settled(tab: &Tab, now: Instant) -> bool {
     let Some(pane) = tab.pane.as_ref() else { return false };
@@ -581,7 +592,9 @@ pub(super) fn work_hold(tab: &Tab) -> Option<&'static str> {
 impl Tab {
     /// A goal that may still send: the tab is then looked at while it is hidden too.
     pub(super) fn goal_watches(&self) -> bool {
-        self.pane.is_some() && self.term.ended.is_none() && self.goal.as_ref().is_some_and(Goal::active)
+        self.pane.is_some()
+            && self.term.ended.is_none()
+            && (self.goal.as_ref().is_some_and(Goal::active) || matches!(self.goal_over, Over::Pending(_)))
     }
 }
 
@@ -607,6 +620,7 @@ impl AppState {
                 }
                 Step::Send => changed |= self.goal_send(id, now),
             }
+            changed |= self.goal_over_send(id, now, window_allows_writes);
         }
         changed
     }
@@ -744,9 +758,68 @@ impl AppState {
                 && tab.goal_over == Over::None
             {
                 tab.goal_over = Over::Pending(session.clone());
+                tab.goal_over_tried = None;
             }
             self.goal_persist(&session, None);
         }
+    }
+
+    /// The goal was cleared and Claude was not told yet: it goes on ending its
+    /// replies with a status line, and the turns it starts by itself (a background task's
+    /// report) or that are typed in the terminal never carry the notice that goes in front of the
+    /// user's next Chat message. So once the session rests the notice goes alone (owner,
+    /// 2026-12-01: it kept replying WAITING, BLOCKED and MET after the goal was cleared). A met
+    /// goal still waits for the user's next message: Claude ended it itself, and a turn of its own
+    /// after every met goal would cost more than it saves. The same checks as a reminder; at most
+    /// `OVER_TRIES` times, `OVER_RETRY` apart. True when the tab's state changed.
+    fn goal_over_send(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
+        let shown = self.tabs.active == Some(id);
+        let Some(tab) = self.tabs.get(id) else { return false };
+        let Over::Pending(session) = &tab.goal_over else { return false };
+        let session = session.clone();
+        let tried = tab.goal_over_tried;
+        if tab.goal.is_some()
+            || tab.goal_sending.is_some()
+            || tab.in_place.is_some()
+            || tried.is_some_and(|(at, n)| n >= OVER_TRIES || now.saturating_duration_since(at) < OVER_RETRY)
+            || !matches_session(tab, &session)
+        {
+            return false;
+        }
+        let Some(pane) = &tab.pane else { return false };
+        let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
+        if pane.model.agent.is_some()
+            || !current_sample(pane)
+            || pane.model.chat.pending.is_some()
+            || !rests(tab, now)
+            || held(tab, now, may_write, false).is_some()
+            || self.auto_handover_making(id)
+        {
+            return false;
+        }
+        self.pump_terms();
+        if tab_resume_mismatch(self, id, &session) {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        tab.goal_over_tried = Some((now, tried.map_or(1, |(_, n)| n + 1)));
+        let pane = tab.pane.as_mut().unwrap();
+        let before = (pane.chat.error, pane.chat.retry);
+        // With `echo_first` the send adds no notice of its own; it marks it told at the Enter of
+        // a line that starts with it (`submission`).
+        let text = goal::with_over_notice(OVER_BODY);
+        pane.chat.editor.set(text.clone());
+        pane.chat.echo_first = true;
+        Self::chat_send(tab, now, false);
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        chat.echo_first = false;
+        if chat.editor.text == text {
+            // Not taken: nothing of Switch's stays in the box.
+            chat.editor.set(String::new());
+            chat.editor.clear_history();
+            (chat.error, chat.retry) = before;
+        }
+        true
     }
 
     /// Sends the reminder with the composer's own send. True when the tab's state changed.
@@ -866,6 +939,7 @@ impl AppState {
         // A goal that was never reminded left nothing to take back; a met one is told already or pending.
         if goal.exposed && tab.goal_over == Over::None {
             tab.goal_over = Over::Pending(goal.session.clone());
+            tab.goal_over_tried = None;
         }
         if let Some(pane) = &mut tab.pane {
             pane.chat.cancel_goal_echo(Instant::now());
