@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- **A see-through terminal no longer shows boxes.** Dim grey text that Claude Code draws on its own background ("Shell cwd was reset...", the submitted prompt) kept its background nearly opaque and showed as a block; the toolkit now keeps one even backdrop and lifts the text's lightness instead (toolkit pin 4969c96). Not seen on a real screen yet.
+- **Send reads "Queue" while a turn runs.** The button is a small labelled pill then (a message sent
+  during a turn waits in Claude Code's queue); it does the same as before.
+
 - **Long lines in Chat's edit diffs wrap.** A line wider than the column continues on the next
   rows under its text, keeping the green or red background and without a line number; a long word
   or address breaks anywhere. Selecting and Copy still give the original lines.

@@ -2743,6 +2743,9 @@ does not show an input at rest, and a newly observed `end_turn` still makes a qu
 screen ready. The OSC title is no protocol: explicit busy labels only veto a send. A successful
 write only means input was handed to the terminal, and there is still a race between observing the
 PTY and writing it.
+While a turn runs (and the text is no command, which is refused then) the round Send button is a pill
+reading "Queue", since the message waits in Claude Code's queue; the click is Send's, unchanged. The
+toolbar keeps room for the wider pill at all times, so a turn starting never restacks it.
 While a turn runs and the CLI's input reads visibly empty, Send types the message into it as
 **Send now** does (below), and Claude Code hands it to the running turn as when typed in the
 terminal; the box is free for the next message once it went. Into a running turn Enter goes only

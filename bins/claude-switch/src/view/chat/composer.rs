@@ -87,6 +87,10 @@ pub(super) const QUEUE_HINT: &str = "Message Claude while it works…";
 const FIRST_ROW: f32 = 15.0;
 /// The round Send button.
 const SEND: f32 = 32.0;
+/// Send while a turn runs: a message sent then waits in Claude Code's queue, so the button says so
+/// (item 12). A pill, wider than the round button; the toolbar keeps room for it at all times so
+/// that a turn starting never restacks the toolbar.
+const QUEUE_W: f32 = 54.0;
 const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
@@ -509,6 +513,12 @@ impl Draw<'_> {
         p.text(Face::Ui, 11.5, r.x + 7.0, r.cy(), note, self.pal.text, (x - r.x - 11.0).max(0.0));
     }
 
+    /// Send reads "Queue" while a send would queue (the toolbar always has room for the wider
+    /// button).
+    fn queue_pill(&self, chat: &Chat) -> bool {
+        queues(chat)
+    }
+
     fn toolbar(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo) {
         let l = chat.layout;
         let r = l.toolbar;
@@ -529,7 +539,8 @@ impl Draw<'_> {
         let level = effort.trim_end_matches(" (default)");
         let effort = format!("{level} ▾");
         let context = if compacted { format!("After {after}") } else { context };
-        let right = if l.stacked { 0.0 } else { TOOLBAR_RIGHT + if self.wide { DETAILS_W } else { 0.0 } };
+        let base = TOOLBAR_RIGHT + if self.wide { DETAILS_W } else { 0.0 };
+        let right = if l.stacked { 0.0 } else { base };
         let room = r.w - right - left_group(self.chips);
         // The permission mode, when the row has room left for it.
         let mode = chat.mode_label();
@@ -578,7 +589,8 @@ impl Draw<'_> {
             x += w + 4.0;
         }
         let row = r.y + if l.stacked { SEND - 2.0 } else { 0.0 };
-        let rsend = Rect::new(r.right() - SEND - 1.0, row, SEND, SEND);
+        let width = if self.queue_pill(chat) { QUEUE_W } else { SEND };
+        let rsend = Rect::new(r.right() - width - 1.0, row, width, SEND);
         let y = row + (SEND - 24.0) / 2.0;
         // The slot left of Send is kept for the small Stop, so nothing moves when it shows.
         let mut x = rsend.x - STOP_SLOT - 4.0;
@@ -641,7 +653,12 @@ impl Draw<'_> {
         } else {
             (if hot { pal.hover } else { look::quiet_fill(pal, ground) }, if enabled { pal.muted } else { pal.faint })
         };
-        look::round_icon(p, r, fill, look::ARROW_UP, 16.0, ink);
+        if self.queue_pill(chat) {
+            p.rbox(r, r.h / 2.0, fill);
+            p.text_center(Face::Semibold, PILL_FONT, r, "Queue", ink);
+        } else {
+            look::round_icon(p, r, fill, look::ARROW_UP, 16.0, ink);
+        }
         if enabled {
             self.hits.push((r, target));
         }
@@ -819,7 +836,7 @@ const MODEL_W: f32 = 104.0;
 const STOP_SLOT: f32 = 26.0;
 /// The right-hand group on the toolbar's line: Attach, Terminal, the Stop slot and Send with
 /// their gaps.
-const TOOLBAR_RIGHT: f32 = 59.0 + 4.0 + 82.0 + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0;
+const TOOLBAR_RIGHT: f32 = 59.0 + 4.0 + 82.0 + 4.0 + STOP_SLOT + 4.0 + QUEUE_W + 1.0;
 /// The Details chip and its gap, when the right group has it.
 const DETAILS_W: f32 = 62.0;
 /// The widest short Effort chip ("Effort medium ▾") and Context chip ("Context 999.9k"):
@@ -831,6 +848,12 @@ pub(super) const CONTEXT_CHIP_MAX: f32 = 92.0;
 /// layout puts the groups on two lines rather than let a chip shrink below its label.
 pub(super) fn toolbar_one_line(wide: bool, left: f32) -> f32 {
     TOOLBAR_RIGHT + if wide { DETAILS_W } else { 0.0 } + left
+}
+
+/// Whether a click on Send now queues the message: a turn runs and the text is no command (a
+/// command is refused during a turn, see `submission`). The action is Send's either way.
+fn queues(chat: &Chat) -> bool {
+    chat.last_gate == Some(Gate::Running) && !chat.locked() && !chat.editor.text.trim_start().starts_with('/')
 }
 
 fn model_label(p: &mut Painter, model: &str) -> String {
@@ -1143,6 +1166,18 @@ mod tests {
         // Its checks fail: dimmed, and no click.
         assert_eq!(hits_for("", Some(false)), (Some(idle_send), None));
         assert_eq!(hits_for("next", Some(false)), (Some(idle_send), None));
+    }
+
+    #[test]
+    fn send_reads_queue_only_while_a_send_would_queue() {
+        let mut chat = Chat { last_gate: Some(Gate::Running), ..Default::default() };
+        assert!(queues(&chat));
+        chat.editor.set("/model".into());
+        assert!(!queues(&chat), "a command is refused during a turn, not queued");
+        chat.editor.set("next".into());
+        chat.last_gate = Some(Gate::Ready);
+        assert!(!queues(&chat));
+        assert!(QUEUE_W > SEND);
     }
 
     #[test]

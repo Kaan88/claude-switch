@@ -751,7 +751,8 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
       Claude mark, tool calls as compact one-line mono rows on a darker ground (status, tool name,
       target, duration), expandable, indented under the answer they belong to.
     - The composer per item 11: picture thumbnail inside the box, the waiting notice kept as a bar with
-      "Send now" and "Cancel", and Send becoming "Queue" during a turn.
+      "Send now" and "Cancel", and Send becoming "Queue" during a turn (Done on branch chat-ui-1201: the
+      Send button reads "Queue" while a turn runs; the rest of this bullet is not built).
     - Today every item is the same grey card with a small name label (screenshot, owner, same day):
       the user's own messages go right-aligned in a tinted bubble, Claude's answers without a card,
       tool calls as the rows above. The path highlighting also marks words that are not files (seen:
