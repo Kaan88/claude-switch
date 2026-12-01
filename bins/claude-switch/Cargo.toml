@@ -7,12 +7,12 @@ license.workspace = true
 [dependencies]
 claude-switch-core = { path = "../../crates/core" }
 opencode-cli = { path = "../../crates/opencode" }
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4969c96aab4ba11bb81f3af6da46e666604f8cdd", features = ["host", "term"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4969c96aab4ba11bb81f3af6da46e666604f8cdd" }
-mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4969c96aab4ba11bb81f3af6da46e666604f8cdd" }
-mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4969c96aab4ba11bb81f3af6da46e666604f8cdd" }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4969c96aab4ba11bb81f3af6da46e666604f8cdd" }
-mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4969c96aab4ba11bb81f3af6da46e666604f8cdd" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472", features = ["host", "term"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
+mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
+mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
+mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
 mdview-preview = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99" }
 mdview-render = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99" }
 mdview-core = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99" }

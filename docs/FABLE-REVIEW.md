@@ -243,12 +243,30 @@ Fixed:
   package/asset changes. The reviewed-git list in `tools/write-third-party-notices.ps1`
   is a license/asset allowlist, not a runtime safety certificate. The viewer still
   brings its own older toolkit revision. No toolkit source was changed.
-- **Toolkit `7613c96..4969c96` (not read):** the pin is on the allowlist of
-  `tools/write-third-party-notices.ps1`, which only says licence and assets were looked at; the
-  range changes 134 files, among them the host's `host/run.rs`, `host/frame.rs`, `host/children.rs`,
-  `dropdown.rs` and `controls/field.rs`, in the release that moved Switch's ticks off the draw
-  path (2026-12-01 review, F58). Before the next release those five files are to be read and what
-  was seen written here. Until then this pin counts as unreviewed for runtime behaviour.
+- **Toolkit `7613c96..4969c96`, then up to `f70174e` (read 2026-12-01, F58; pin now `f70174e`):**
+  Read the diffs of `mdshared-ui` `host/run.rs`, `host/frame.rs`, `host.rs`, `host/children.rs`,
+  `host/child_window.rs`, `dropdown.rs`, `controls/field.rs`, `gfx.rs` and `gfx/fixed.rs`,
+  `splitter.rs`, `textarea/input.rs`, `termview/draw.rs`, `mdshared-text` (`fonts.rs`,
+  `text.rs`, `text/directwrite.rs`) and the file list of the rest. `mdshared-pty` and
+  `mdshared-term` are unchanged. Findings: (1) wake and redraw: the only change in `host/run.rs`
+  and `host/frame.rs` is `Config::release_when_hidden`, off by default and not set by Switch,
+  so when the host wakes or redraws is as at `7613c96`; "a frame no longer asks for the next
+  one" is Switch's own change, not the toolkit's. (2) `host.rs`: `background(true)` now exits
+  rather than open an activatable window; Switch does not use background mode in the app.
+  (3) `children.rs`: child ids are unique in the process (an atomic counter); Switch uses no
+  native children. (4) `field.rs`: `with_face` and `with_underline_edge` are opt-in, a field
+  that does not call them draws as before; focus and keys untouched. (5) `dropdown.rs`: a doc
+  line only. (6) `gfx.rs`: the layout cache turns over by text size as well as count and keeps
+  what is asked again; a heavier long-text chat is bounded, drawing is the same. (7) `splitter`
+  and textarea menu paste: bug fixes, no API change. (8) `termview`: the see-through backdrop
+  (829d66b) now gives every default-background cell one alpha and lifts ink instead; block
+  elements stay opaque; screenshots of the Chat view were looked at, the terminal itself was
+  not seen on a real screen. (9) DirectWrite: a failed loader restart drops the cache and
+  starts a new one instead of using a broken one; emoji ranges are capped (parley panic).
+  Non-Rust changes: docs, CI and `.github` files only; no new embedded asset in the crates
+  Switch ships; the notices script was run and the list names `f70174e`. Verdict: nothing that
+  changes focus, keyboard or timing for Switch; no deprecation warning in the build. Not
+  checked: the terminal backdrop on a real screen.
 
 Severity: handover rollback losing the user's pin and name, and a goal pressing Enter when a
 shell appeared after the paste, are High; the hour of echo time, the watcher believing foreground

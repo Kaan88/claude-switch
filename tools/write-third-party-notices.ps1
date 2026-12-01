@@ -52,6 +52,7 @@ $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=48eedb886610709fa7b6732fdeb5c2197de55d31#48eedb886610709fa7b6732fdeb5c2197de55d31'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=7613c96608f83d49789684baf8a3e8a60936b0d6#7613c96608f83d49789684baf8a3e8a60936b0d6'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd'
+    'git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472#f70174ed8a0f55d460ef7d67a79c60f7546e3472'
     'git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99'
 )
 $packages = @(
