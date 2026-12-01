@@ -462,7 +462,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   disk: Claude Code 2.1.333 writes its Ultracode state to neither the transcript nor
   `settings.json` or `.claude.json`, so it is set only through the `/effort` panel. Needs a
   recording of that panel (keys to toggle Ultracode, how it confirms) and of where the state shows
-  on screen, so Switch can read it back. Also: **the effort chip turns purple while Ultracode is on**,
+  on screen, so Switch can read it back. For later (owner, 2026-12-02): if driving or reading
+  Claude Code's own Ultracode turns out unreliable, keep the current keyword switch as it is and
+  make only the colour change. Also: **the effort chip turns purple while Ultracode is on**,
   as Claude Code's CLI shows it (today it turns the accent colour, `composer.rs:722`); a purple
   token in the palette for light and dark, checked for contrast.
 
