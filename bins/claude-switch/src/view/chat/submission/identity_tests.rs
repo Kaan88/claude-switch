@@ -598,3 +598,20 @@ fn a_new_chat_read_late_is_its_own_from_the_start() {
     f.tab().apply_live_identity(Some(B));
     assert!(f.tab().pane.as_ref().unwrap().attached_at().is_some_and(|at| at > 0));
 }
+/// Round 3, R3-N1: a new chat that `/resume`s an old session before its first verified read
+/// takes that session from its launch on, not from the start, so a shell an earlier process left
+/// "running" there does not read as this process's.
+#[test]
+fn a_new_chat_that_resumed_an_old_session_takes_it_from_the_launch() {
+    let mut f = Fixture::new("new-resumed", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    let a = f.transcript(A, &root);
+    let mut log = std::fs::OpenOptions::new().append(true).open(&a).unwrap();
+    std::io::Write::write_all(&mut log, b"{\"type\":\"user\",\"timestamp\":\"2020-01-01T00:00:00Z\"}\n").unwrap();
+    let old = std::fs::metadata(&a).unwrap().len();
+    f.tab().pane.as_mut().unwrap().launched_new();
+    // The process's own first turn in the resumed session comes before the first read.
+    std::io::Write::write_all(&mut log, b"{\"type\":\"user\",\"timestamp\":\"2099-01-01T00:00:00Z\"}\n").unwrap();
+    assert!(f.tab().apply_live_identity(Some(A)));
+    assert_eq!(f.tab().pane.as_ref().unwrap().attached_at(), Some(old));
+}

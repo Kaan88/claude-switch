@@ -319,7 +319,7 @@ fn percent(value: &Value) -> Option<f64> {
 }
 
 /// Parse an extended ISO timestamp. Fractions are not displayed.
-pub(crate) fn timestamp(text: &str) -> Option<i64> {
+pub fn timestamp(text: &str) -> Option<i64> {
     let (date, time) = text.split_once(['T', 't'])?;
     let [y, m, d] = <[&str; 3]>::try_from(date.split('-').collect::<Vec<_>>()).ok()?;
     let digits =

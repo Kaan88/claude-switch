@@ -108,8 +108,10 @@ pub struct Pane {
     /// relaunch makes a new pane, and this starts empty again.
     attached: std::collections::HashMap<String, u64>,
     /// The process was launched as a new chat (no session): the first session it shows is its
-    /// own from the start, also when its first verified read comes late (round 2, V2-N2).
-    launched_new: bool,
+    /// own from the start, also when its first verified read comes late (round 2, V2-N2). Holds
+    /// the launch time (Unix seconds): a session it `/resume`d before that read is not its own
+    /// from the start, only from its first record at or after the launch (round 3, R3-N1).
+    launched_new: Option<i64>,
     ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
@@ -122,6 +124,27 @@ pub struct Pane {
 fn file_len(path: &Path) -> Option<u64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     meta.is_file().then_some(meta.len())
+}
+
+/// Where a new chat's process starts in the transcript it shows first: the end of the last record
+/// stamped before its launch (a second's slack, towards holding), so an old session it `/resume`d
+/// is its own only from the launch on and a shell an earlier process left "running" there does
+/// not read as live (round 3, R3-N1). Its own new session has no such record: 0, as for a file
+/// that cannot be read.
+fn own_from(path: &Path, launch: i64) -> u64 {
+    let Ok(text) = std::fs::read(path) else { return 0 };
+    let mut at = 0;
+    let mut end = 0;
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        end += line.len() as u64;
+        let stamp = serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("timestamp")?.as_str().and_then(claude_switch_core::usage::timestamp));
+        if stamp.is_some_and(|t| t < launch - 1) {
+            at = end;
+        }
+    }
+    at
 }
 
 impl Pane {
@@ -283,7 +306,12 @@ impl Pane {
         if self.attached_at.is_none() {
             // The first sight of this session in this process (a `follow` sets it itself).
             let at = match &path {
-                Some(_) if self.launched_new && self.attached.is_empty() => Some(0),
+                Some(path)
+                    if self.attached.is_empty()
+                        && let Some(launch) = self.launched_new =>
+                {
+                    Some(own_from(path, launch))
+                }
                 Some(path) => file_len(path),
                 None => awaiting.then_some(0),
             };
@@ -323,7 +351,8 @@ impl Pane {
 
     /// The process was started as a new chat, on no session: see `launched_new`.
     pub(crate) fn launched_new(&mut self) {
-        self.launched_new = true;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.launched_new = Some(i64::try_from(now).unwrap_or(i64::MAX));
     }
 
     /// `at`, or the lower point this process attached to `id` at before (`attached`).
@@ -508,7 +537,7 @@ impl AppState {
             verified_path: None,
             attached_at: None,
             attached: Default::default(),
-            launched_new: false,
+            launched_new: None,
             ui,
             working: Default::default(),
             cwd,

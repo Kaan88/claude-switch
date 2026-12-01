@@ -599,6 +599,9 @@ as the second account, Windows Terminal, the desktop hand-over.
     is an ordinary message, no link, pin or goal moved (W1-N1); sleeping's refused Ctrl+U is retried
     (W2-N1); a balloon queued behind a stuck one wakes the app (R2-N1). Needs a recording: W2-N2
     (`/exit` with Claude Code's suggestion list under it, run against `exit_enter`/`exit_take_back`).
+    Round 3 (`fix/verify-round4`): a new chat that `/resume`d an old session before its first
+    verified read counts it from its last record stamped before the launch, not from 0 (R3-N1); the
+    drawer is sized against a fixed notice allowance, so a notice never resizes the terminal (R3-N2).
   - **Fable review of 2026-12-01, goal fixes** (`fix/review-goal`): a cleared goal's notice sent
     alone is staged as Switch's own paste, like the rollover's ask (a failed echo is taken back, a
     new goal cancels it; F10), re-checked after the pump and never left as a held queue (F30), held
