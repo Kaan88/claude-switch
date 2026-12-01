@@ -450,6 +450,25 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
+- **Automatic handover in a live conversation: three summaries made and thrown away, then the
+  dialog pops up.** Owner, 23:40: "at 62 percent a handover began and the dialogue appeared".
+  Session e3b10474 (this kweb-mail session), settings automatic, 40 %, fixed, continue in this tab,
+  summary by OpenCode `openai/gpt-5.6-luna`. `handover-starts.log`: automatic at 23:32:42 (52 %),
+  23:33:58 (52 %), 23:38:49 (62 %), then "automatic, asks first" at 23:40:09 (63 %); no handover
+  file was written. The transcript shows each start seconds after a turn ended (23:32:52,
+  23:38:46, 23:39:58) and the owner's next message, or a task notification, starting a new turn
+  within about a minute. `auto_retry_changed` (`auto_handover.rs:1757`) drops a summary made while
+  the session changed and retries; after `AUTO_RETRIES` (2) it fails ("The session kept changing
+  while its summary was made (3 summaries were dropped)") and the tab asks with the dialog from
+  then on (DESIGN, Automatic). Cost: three summaries of over 200K tokens each, paid and dropped,
+  and a dialog over an active conversation. The flaw: "the turn has ended" is taken as a quiet
+  moment, but in a live conversation it lasts seconds. Options to weigh: wait for a quiet spell
+  (turn ended and no input for a while, or the window unfocused) before summarizing; or keep a
+  summary that is slightly behind and add only the turns since it (the handover prompt can carry
+  the tail), instead of dropping it; and never pop the dialog over a conversation being typed in
+  (a notice in the tab instead). Also check why it did not fire at 40 % (likely background work
+  holding it during the workflows and release; not verified).
+
 - **A new session's tab lost its terminal and never recovered; Chat shows it empty.** Session
   "Turkish subtitle translation Nine to Six Episode 10", started fresh in `Documents\Sfera` as
   kweb. Evidence collected at 23:35: transcript
