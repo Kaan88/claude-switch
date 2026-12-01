@@ -740,3 +740,13 @@ fn a_new_tab_that_ends_after_writing_its_session_still_deletes_the_original_on_t
     r.deleted();
     assert!(r.st.compact.launched.is_empty());
 }
+
+#[test]
+fn the_destructive_pair_is_in_the_error_ink_and_no_other_row_is() {
+    let items = vec![Item::new(1, "Open in CLI"), row_item(None), copy_item(None), Item::new(2, "Pinned")];
+    let menu = mdshared_ui::menu::Menu::new_marked(marked(items), 0.0, 0.0, false);
+    let danger: Vec<bool> = (0..4).map(|i| menu.is_danger(i)).collect();
+    assert_eq!(danger, [false, true, true, false]);
+    assert_eq!(menu.items[1].id, DELETE_ROW);
+    assert_eq!(menu.items[2].id, COPY_DELETE);
+}

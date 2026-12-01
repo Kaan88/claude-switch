@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use claude_switch_core::Session;
 use claude_switch_core::delete::Bin;
-use mdshared_ui::menu::Item;
+use mdshared_ui::menu::{Item, MarkedItem};
 
 use crate::dialogs::{Dialog, Pending};
 use crate::source::Source;
@@ -74,6 +74,12 @@ pub fn row_item(block: Option<&'static str>) -> Item<u32> {
 /// deleted (a running original can still be copied, but not deleted: so this item waits).
 pub fn copy_item(block: Option<&'static str>) -> Item<u32> {
     Item::new(COPY_DELETE, "Open a copy, then delete the original…").enabled(block.is_none()).hint(block.unwrap_or(""))
+}
+
+/// The row menu's items with the destructive pair in the error ink (2026-12-01: toolkit
+/// `Item::danger`); every other item is an ordinary one. The ids are not changed.
+pub fn marked(items: Vec<Item<u32>>) -> Vec<MarkedItem<u32>> {
+    items.into_iter().map(|i| if matches!(i.id, DELETE_ROW | COPY_DELETE) { i.danger() } else { i.into() }).collect()
 }
 
 impl AppState {

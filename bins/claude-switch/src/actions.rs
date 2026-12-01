@@ -7,7 +7,7 @@ use std::time::Instant;
 use claude_switch_core::{App, Launch, Place, Refusal};
 use mdshared_ui::commands::Command;
 use mdshared_ui::gfx::Rect;
-use mdshared_ui::menu::{Item, Menu};
+use mdshared_ui::menu::{Item, MarkedItem, Menu};
 use mdshared_ui::palette::{Entry, Palette};
 
 use crate::archive::{
@@ -264,8 +264,10 @@ impl AppState {
             OPEN_AS => {
                 if self.selected.is_some() {
                     let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
-                    self.menu =
-                        Some((MenuKind::OpenAs, Menu::new(self.open_as_items(), 0.0, 0.0, false).around(anchor)));
+                    self.menu = Some((
+                        MenuKind::OpenAs,
+                        Menu::new_marked(self.open_as_items(), 0.0, 0.0, false).around(anchor),
+                    ));
                 }
             }
             x if (OPEN_AS_BASE..OPEN_AS_BASE + 200).contains(&x) => {
@@ -301,17 +303,19 @@ impl AppState {
     }
 
     /// The items of "Open as…": every account, in each app, independent of the folder default.
-    fn open_as_items(&self) -> Vec<Item<u32>> {
-        let mut items = Vec::new();
+    /// One heading per account over two short rows (toolkit `Item::heading`, 2026-12-01).
+    fn open_as_items(&self) -> Vec<MarkedItem<u32>> {
+        let mut items: Vec<MarkedItem<u32>> = Vec::new();
         for (k, a) in self.config.accounts.iter().enumerate() {
             let id = OPEN_AS_BASE + k as u32 * 2;
-            items.push(Item::new(id, format!("Open in CLI as {}", a.name)));
-            items.push(Item::new(id + 1, format!("Open in Desktop as {}", a.name)));
+            items.push(Item::new(0, a.name.clone()).heading());
+            items.push(Item::new(id, "CLI").into());
+            items.push(Item::new(id + 1, "Desktop").into());
         }
         if items.is_empty() {
-            items.push(Item::new(0, "There is no other account").enabled(false));
+            items.push(Item::new(0, "There is no other account").enabled(false).into());
         }
-        items.push(Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL).sep());
+        items.push(Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL).sep().into());
         items
     }
 
@@ -752,7 +756,10 @@ impl AppState {
             Item::new(REVEAL, "Reveal transcript in Explorer"),
         ];
         self.archive_view_items(&mut items);
-        self.menu = Some((MenuKind::Row, Menu::new(items, 0.0, 0.0, false).around(anchor).min_width(244.0)));
+        self.menu = Some((
+            MenuKind::Row,
+            Menu::new_marked(crate::delete::marked(items), 0.0, 0.0, false).around(anchor).min_width(244.0),
+        ));
     }
 
     pub(crate) fn row_switches(&self) -> [(u32, bool); 3] {

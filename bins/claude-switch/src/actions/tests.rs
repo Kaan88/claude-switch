@@ -182,3 +182,21 @@ fn a_transcript_reached_through_a_junction_is_the_same_file() {
     std::fs::remove_dir(&linked).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn open_as_has_one_heading_per_account_over_short_cli_and_desktop_rows() {
+    let app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let n = app.config.accounts.len();
+    let menu = Menu::new_marked(app.open_as_items(), 0.0, 0.0, false);
+    assert!(n > 0);
+    for (k, a) in app.config.accounts.iter().enumerate() {
+        let at = k * 3;
+        assert!(menu.is_heading(at));
+        assert_eq!((menu.items[at].label.as_str(), menu.items[at].enabled), (a.name.as_str(), false));
+        assert_eq!(menu.items[at + 1].label, "CLI");
+        assert_eq!(menu.items[at + 1].id, OPEN_AS_BASE + k as u32 * 2);
+        assert_eq!(menu.items[at + 2].label, "Desktop");
+        assert_eq!(menu.items[at + 2].id, OPEN_AS_BASE + k as u32 * 2 + 1);
+        assert!(!menu.is_heading(at + 1) && !menu.is_heading(at + 2));
+    }
+}
