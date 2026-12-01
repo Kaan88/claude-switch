@@ -50,23 +50,28 @@ pub struct Asleep {
     reported: bool,
     /// Its Claude Code was asked to leave and its program is not yet dropped (review F46).
     leaving: Option<Leaving>,
-    /// The user chose "Start fresh": a failure of this try is final (`WakeNote::Cannot`).
-    fresh: bool,
 }
 
-/// A gentle end: `/exit` typed at the idle prompt, Enter a moment later (as one write it would be
-/// taken for a paste), the program dropped once it has gone or after [`LEAVE_GRACE`].
+/// A gentle end: `/exit` typed at the idle, empty prompt, Enter a moment later (as one write it
+/// would be taken for a paste) once the input reads exactly `/exit`, the program dropped once it
+/// has gone or after [`LEAVE_GRACE`]. Both keys go through the gate's checks and write (review
+/// V3-N1): anything else on the screen and sleeping gives up, the tab staying awake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Leaving {
+    /// When `/exit` was typed, or, once entered, when its Enter went.
     since: Instant,
+    /// The screen's epoch when `/exit` was typed: its echo is a later frame.
+    epoch: u64,
     entered: bool,
 }
 
-/// How long Claude Code has to leave on its own before the program is ended as closing the tab
-/// ends it (it saves its state, runs its SessionEnd hook and lets its lock go).
+/// How long Claude Code has to leave on its own after the Enter before the program is ended as
+/// closing the tab ends it (it saves its state, runs its SessionEnd hook and lets its lock go).
 const LEAVE_GRACE: Duration = Duration::from_secs(8);
 /// The pause between the typed `/exit` and its Enter, and how often a leaving tab is looked at.
 const LEAVE_STEP: Duration = Duration::from_secs(1);
+/// How long the typed `/exit` may take to show exactly on the input before sleeping gives up.
+const LEAVE_ECHO: Duration = Duration::from_secs(3);
 
 impl Asleep {
     #[cfg(test)]
@@ -78,7 +83,6 @@ impl Asleep {
             failing_since: Some(failing_since),
             reported: false,
             leaving: None,
-            fresh: false,
         }
     }
 
@@ -143,8 +147,9 @@ impl AppState {
     /// setting on, the ones idle long enough sleep. A sleeping tab that is wanted wakes first, on
     /// every call. `minimized`: the window is, and its shown tab counts as hidden.
     pub(crate) fn memory_tick(&mut self, now: Instant, minimized: bool) {
-        let woken = self.wake_wanted(now);
+        // A tab shown while its `/exit` waits for the Enter gives up first and stays awake.
         let leaving = self.finish_leaving(now);
+        let woken = self.wake_wanted(now);
         if self.memory_look.is_some_and(|at| at > now) && !woken && !leaving {
             return;
         }
@@ -180,7 +185,7 @@ impl AppState {
             });
         }
         for id in due.sleep {
-            self.sleep_tab(id);
+            self.sleep_tab(id, now);
         }
     }
 
@@ -191,6 +196,7 @@ impl AppState {
         let prefs = self.config.idle_tabs;
         let sleep_after = Duration::from_secs(u64::from(prefs.sleep_minutes) * 60);
         let mut due = Due::default();
+        let mut followed = false;
         let ids: Vec<u64> = self.tabs.list.iter().map(|t| t.id).collect();
         for id in ids {
             // The tab shown never sleeps, behind a minimized window too: it would wake at once.
@@ -199,7 +205,7 @@ impl AppState {
             let Some(tab) = self.tabs.get_mut(id) else { continue };
             if Some(id) != active {
                 // Nothing else reads a hidden tab's transcript (review F16).
-                crate::view::chat::goal::refresh_for_memory(tab, now);
+                followed |= crate::view::chat::goal::refresh_for_memory(tab, now);
             }
             let idle = (Some(tab.id) != shown && crate::view::chat::goal::unrest_for_memory(tab, now, false).is_none())
                 .then(|| crate::view::chat::goal::activity(tab))
@@ -210,6 +216,10 @@ impl AppState {
             } else if prefs.trim && tab.memory.due_trim(idle_for) {
                 due.trim.push(id);
             }
+        }
+        if followed {
+            // A tab went on in another session: the list shows it so (as the shown tab's read does).
+            self.rebuild_view();
         }
         due
     }
@@ -254,47 +264,59 @@ impl AppState {
     }
 
     /// Ends the tab's Claude Code (as closing the tab does) and keeps the tab, its pane and its
-    /// draft until it is wanted again.
-    pub(crate) fn sleep_tab(&mut self, id: u64) {
+    /// draft until it is wanted again. Read again just before: what would be lost (`sleep_hold`)
+    /// and the screen the `/exit` goes to; if either says no, the tab stays awake.
+    pub(crate) fn sleep_tab(&mut self, id: u64, now: Instant) {
+        if self.sleep_hold(id, now).is_some() || self.tabs.active == Some(id) {
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return };
-        let mut asleep = Asleep {
-            session,
-            account,
-            failed: None,
-            failing_since: None,
-            reported: false,
-            leaving: None,
-            fresh: false,
-        };
-        if tab.term.running() {
+        let mut asleep = Asleep { session, account, failed: None, failing_since: None, reported: false, leaving: None };
+        use crate::view::chat::goal::{Exit, exit_type};
+        match exit_type(tab, now) {
             // Asked to leave first (review F46); the program is dropped when it has, or in time.
-            tab.term.write(b"/exit");
-            asleep.leaving = Some(Leaving { since: Instant::now(), entered: false });
-        } else {
-            drop(tab.term.pty.take());
+            Exit::Typed(epoch) => asleep.leaving = Some(Leaving { since: now, epoch, entered: false }),
+            // Not Claude Code's idle, empty input now (review V3-N1): awake, tried at a later look.
+            Exit::Held => return,
+            Exit::NotRunning => drop(tab.term.pty.take()),
         }
         tab.memory.asleep = Some(asleep);
     }
 
-    /// Follows the sleeping tabs that were asked to leave: Enter after the typed `/exit`, and the
-    /// program dropped (ending what shares its console: MCP servers, shells) once it has gone, or
-    /// after [`LEAVE_GRACE`] as closing the tab ends it. True while some are still leaving.
+    /// Follows the sleeping tabs that were asked to leave: Enter after the typed `/exit` once the
+    /// input reads exactly that (review V3-N1), and the program dropped (ending what shares its
+    /// console: MCP servers, shells) once it has gone, or [`LEAVE_GRACE`] after the Enter as
+    /// closing the tab ends it. A tab shown, a key typed, anything else on the screen, or no exact
+    /// echo within [`LEAVE_ECHO`]: no Enter, the `/exit` taken back while it is still exactly
+    /// that, and the tab stays awake. True while some are still leaving.
     pub(crate) fn finish_leaving(&mut self, now: Instant) -> bool {
+        use crate::view::chat::goal::{exit_enter, exit_keys_since, exit_runs, exit_take_back};
+        let active = self.tabs.active;
         let mut any = false;
         for tab in &mut self.tabs.list {
-            let Some(asleep) = tab.memory.asleep.as_mut() else { continue };
-            let Some(mut leaving) = asleep.leaving else { continue };
+            let Some(mut leaving) = tab.memory.asleep.as_ref().and_then(|a| a.leaving) else { continue };
             let waited = now.saturating_duration_since(leaving.since);
-            if !tab.term.running() || waited >= LEAVE_GRACE {
-                asleep.leaving = None;
+            if !exit_runs(tab) || leaving.entered && waited >= LEAVE_GRACE {
+                if let Some(asleep) = tab.memory.asleep.as_mut() {
+                    asleep.leaving = None;
+                }
                 drop(tab.term.pty.take());
                 continue;
             }
-            if !leaving.entered && waited >= LEAVE_STEP {
-                tab.term.write(b"\r");
-                leaving.entered = true;
-                asleep.leaving = Some(leaving);
+            if !leaving.entered {
+                let shown = active == Some(tab.id);
+                if !shown && waited >= LEAVE_STEP && exit_enter(tab, now, leaving.epoch, leaving.since) {
+                    leaving = Leaving { since: now, entered: true, ..leaving };
+                    if let Some(asleep) = tab.memory.asleep.as_mut() {
+                        asleep.leaving = Some(leaving);
+                    }
+                } else if shown || waited >= LEAVE_ECHO || exit_keys_since(tab, leaving.since) {
+                    exit_take_back(tab, now, leaving.since);
+                    // Awake, its idle time starting again.
+                    tab.memory = Rest::default();
+                    continue;
+                }
             }
             any = true;
         }
@@ -314,16 +336,18 @@ impl AppState {
     /// Wakes the sleeping tabs that are wanted (a failed wake waits [`WAKE_RETRY`]). True when
     /// one woke.
     pub(crate) fn wake_wanted(&mut self, now: Instant) -> bool {
-        let wanted: Vec<u64> = self
-            .tabs
-            .list
-            .iter()
-            .filter(|t| {
-                t.memory.asleep.as_ref().is_some_and(|a| a.failed.is_none_or(|at| now >= at + a.retry_after(now)))
-                    && self.tab_wanted(t)
-            })
-            .map(|t| t.id)
-            .collect();
+        let wanted: Vec<u64> =
+            self.tabs
+                .list
+                .iter()
+                .filter(|t| {
+                    // A tab still leaving wakes once its program is dropped: never two at once.
+                    t.memory.asleep.as_ref().is_some_and(|a| {
+                        a.leaving.is_none() && a.failed.is_none_or(|at| now >= at + a.retry_after(now))
+                    }) && self.tab_wanted(t)
+                })
+                .map(|t| t.id)
+                .collect();
         let mut woken = false;
         for id in wanted {
             woken |= self.wake_tab(id, now);
@@ -331,14 +355,18 @@ impl AppState {
         woken
     }
 
-    /// The user's own "Try again" or "Start fresh" on a tab whose wake keeps failing: the backoff
-    /// starts again and the wake is tried now. "Start fresh" is the reopening's launch for the same
-    /// session (`wake_tab`, with the safeguard against a session open twice): when it fails the tab
-    /// says that the session cannot be resumed. The message box is untouched either way.
-    pub(crate) fn retry_wake(&mut self, id: u64, fresh: bool, now: Instant) {
+    /// The user's own "Try again" on a tab whose wake keeps failing: the backoff starts again and
+    /// the wake is tried now, with the reopening's launch for the same session (`wake_tab`, with
+    /// the safeguard against a session open twice). The message box is untouched.
+    ///
+    /// There is no "Start fresh" beside it (review V3-N2): the owner's meaning of it, resuming the
+    /// same session as a normal reopen, is what this already does, and a new conversation in the
+    /// tab would change what the tab is (its session, goal, handover and crash-safety record).
+    /// A new conversation is a new tab; "Close tab" is the other way out.
+    pub(crate) fn retry_wake(&mut self, id: u64, now: Instant) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let Some(asleep) = tab.memory.asleep.as_mut() else { return };
-        (asleep.failed, asleep.failing_since, asleep.reported, asleep.fresh) = (None, None, false, fresh);
+        (asleep.failed, asleep.failing_since, asleep.reported) = (None, None, false);
         if let Some(pane) = tab.pane.as_mut() {
             pane.chat.wake_note = None;
         }
@@ -391,19 +419,13 @@ impl AppState {
                 true
             }
             Err(why) => {
-                // The wake has failed for as long as the slowest backoff, or the user's own
-                // "Start fresh" failed: the tab says so and offers a way out (`WakeNote`).
-                if let Some(asleep) = tab.memory.asleep.as_mut() {
-                    let note = if asleep.fresh {
-                        Some(crate::view::chat::WakeNote::Cannot)
-                    } else if asleep.retry_after(now) >= SLOWEST_RETRY {
-                        Some(crate::view::chat::WakeNote::Stuck)
-                    } else {
-                        None
-                    };
-                    if let (Some(note), Some(pane)) = (note, tab.pane.as_mut()) {
-                        pane.chat.wake_note = Some(note);
-                    }
+                // The wake has failed for as long as the slowest backoff: the tab says so and
+                // offers a way out (`WakeNote`).
+                if let Some(asleep) = tab.memory.asleep.as_mut()
+                    && asleep.retry_after(now) >= SLOWEST_RETRY
+                    && let Some(pane) = tab.pane.as_mut()
+                {
+                    pane.chat.wake_note = Some(crate::view::chat::WakeNote::Stuck);
                 }
                 if let Some(why) = why
                     && let Some(asleep) = tab.memory.asleep.as_mut()

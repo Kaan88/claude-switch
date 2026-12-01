@@ -34,9 +34,8 @@ pub enum Control {
     Override,
     SendWithoutClipboardBackup,
     DismissClipboardNotice,
-    /// A sleeping tab: wake it now, or start Claude Code again for the same session.
+    /// A sleeping tab whose wake keeps failing: wake it now, or close it (asking as any close).
     WakeAgain,
-    WakeFresh,
     CloseAsleep,
     SendNow,
     PressEnter,
@@ -796,6 +795,17 @@ impl AppState {
         self.chat_press_subject.is_some() && self.chat_press_subject == self.chat_subject(target)
     }
 
+    /// A sleeping tab's "Try again" or "Close tab" (`WakeNote`), for the tab shown.
+    pub(crate) fn asleep_control(&mut self, control: Control, now: std::time::Instant) {
+        let Some(id) = self.tabs.active else { return };
+        match control {
+            // The normal close: a split shell still running is asked about (review V3-N3).
+            Control::CloseAsleep => self.ask_close_tab(id),
+            Control::WakeAgain => self.retry_wake(id, now),
+            _ => {}
+        }
+    }
+
     pub fn chat_control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
         match control {
             Control::Stop(generation, prompt) => {
@@ -887,13 +897,8 @@ impl AppState {
                 }
                 return;
             }
-            Control::WakeAgain | Control::WakeFresh | Control::CloseAsleep => {
-                if let Some(id) = self.tabs.active {
-                    match control {
-                        Control::CloseAsleep => self.close_tab_now(id),
-                        _ => self.retry_wake(id, control == Control::WakeFresh, cx.now()),
-                    }
-                }
+            Control::WakeAgain | Control::CloseAsleep => {
+                self.asleep_control(control, cx.now());
                 return;
             }
             Control::Start(start) => {

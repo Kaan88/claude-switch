@@ -11,7 +11,9 @@
 - **Idle Claude tabs give their memory back.** A tab hidden and idle for 5 minutes, with nothing
   running, has its Claude Code paged out (it keeps running; Settings › Sessions to turn off). A new
   setting there, off by default, can also make tabs idle for a while sleep: Claude Code ends and
-  resumes the session when the tab is shown, with the message box as it was. Never with work running.
+  resumes the session when the tab is shown, with the message box as it was. Never with work running
+  or with a model, effort or folder chosen in that session, and only from Claude Code's idle, empty
+  prompt.
 - **Less CPU while idle and while Claude works.** Chat's checks run when something happens (input,
   output, a timer) instead of on every frame, and a frame no longer asks for the next one; settings
   files are read only when they change; a goal is checked once a second; Claude Code's spinner in

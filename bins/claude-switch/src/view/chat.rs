@@ -1126,17 +1126,15 @@ mod tests;
 /// What a sleeping tab's notice says about its wake that keeps failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeNote {
-    /// Tried again and again for a minute and more: "Try again" and "Start fresh".
+    /// Tried again and again for a minute and more: "Try again" and "Close tab" (review V3-N2:
+    /// no "Start fresh", which only did what "Try again" does).
     Stuck,
-    /// "Start fresh" failed too: the session cannot be resumed; "Close tab".
-    Cannot,
 }
 
 impl WakeNote {
     pub(super) fn text(self) -> &'static str {
         match self {
             Self::Stuck => "Claude Code could not be started again in this tab (the session may be open elsewhere).",
-            Self::Cannot => "The session cannot be resumed. Your message box is kept until the tab is closed.",
         }
     }
 }

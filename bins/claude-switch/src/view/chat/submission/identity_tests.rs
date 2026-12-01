@@ -413,6 +413,28 @@ fn a_fork_is_followed_by_the_record_it_leaves_in_the_transcript() {
     assert_eq!(f.tab().resume_id.as_deref(), Some(A), "the running-session guard sees the old session");
 }
 
+/// Review V3-N4: the memory look reads a hidden tab's transcript, so the shown tab's read later
+/// finds nothing new in it; a `continued-in` record that arrived while the tab was hidden is
+/// followed by the look itself.
+#[test]
+fn a_fork_recorded_while_the_tab_was_hidden_is_followed_by_the_memory_look() {
+    let mut f = Fixture::new("fork-hidden", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    let old = f.transcript(A, &root);
+    assert!(f.tab().apply_live_identity(Some(A)));
+    f.app.tabs.active = None;
+    let continued = serde_json::json!({"type":"continued-in","sessionId":A,"continuedInSessionId":B});
+    let mut file = std::fs::OpenOptions::new().append(true).open(&old).unwrap();
+    std::io::Write::write_all(&mut file, format!("{continued}\n").as_bytes()).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while f.tab().pane.as_ref().unwrap().pinned_id() != Some(B) {
+        assert!(Instant::now() < deadline, "never followed");
+        f.app.memory_due(Instant::now(), false);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(f.tab().pane.as_ref().unwrap().continued, Some((B.to_owned(), A.to_owned())));
+}
+
 /// Item 80 review: once the record names the session gone on in, the mapping from the old one ends,
 /// so a later `/resume` of the old session is followed.
 #[test]
