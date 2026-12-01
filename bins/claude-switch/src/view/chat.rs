@@ -9,6 +9,8 @@ mod in_place;
 mod input;
 mod layout;
 mod paint;
+#[cfg(test)]
+mod perf_tests;
 mod popups;
 pub(super) mod question;
 mod queued;
