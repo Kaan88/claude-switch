@@ -262,12 +262,17 @@ impl AppState {
         if self.cli_rename_waiting() || self.in_place_waiting() {
             cx.wake_at(now + SUBMISSION_POLL);
         }
-        // After the rename and the handover, which both go before a goal's reminder.
-        if self.goal_tick(now, window_allows_writes) {
-            cx.request_redraw_all();
+        // After the rename and the handover, which both go before a goal's reminder. At the
+        // goal's own pace, not on every tick (a look reads the transcript and the account's
+        // settings), except while a reminder or a cleared goal's notice is on its way.
+        if self.goal_due(now) {
+            self.goal_next = Some(now + super::goal::POLL);
+            if self.goal_tick(now, window_allows_writes) {
+                cx.request_redraw_all();
+            }
         }
         if self.goal_waiting() {
-            cx.wake_at(now + super::goal::POLL);
+            cx.wake_at(self.goal_next.filter(|at| *at > now).unwrap_or(now + super::goal::POLL));
         }
         for tab in &self.tabs.list {
             let Some(pane) = &tab.pane else { continue };

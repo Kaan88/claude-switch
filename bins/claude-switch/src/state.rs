@@ -236,6 +236,8 @@ pub struct AppState {
     pub scanned: bool,
     pub last_scan: Option<Instant>,
     pub next_poll: Option<Instant>,
+    /// When the goals are looked at next (`view::chat::goal`): once a second, not on every tick.
+    pub goal_next: Option<Instant>,
     pub toasts: Stack<String>,
     pub info: Option<InfoBar>,
     pub dialog: Option<Dialog>,
@@ -367,6 +369,7 @@ impl AppState {
             scanned: false,
             last_scan: None,
             next_poll: None,
+            goal_next: None,
             toasts: Stack::new(),
             info: None,
             dialog: None,

@@ -33,6 +33,7 @@ mod demo_terminal;
 mod details;
 mod dialogs;
 mod fieldmouse;
+mod file_cache;
 mod folder_defaults;
 mod handover_in_place;
 mod handover_jobs;

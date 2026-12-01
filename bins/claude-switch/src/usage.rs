@@ -28,6 +28,8 @@ pub struct Usage {
     pub popup: Popup,
     pub repaint_at: Option<Instant>,
     pub demo_echo: bool,
+    /// The committed `showUsage`, read again only when the settings file changed.
+    setting: crate::file_cache::FileCached<bool>,
     #[cfg(test)]
     pub(crate) demo_keys: Vec<u8>,
 }
@@ -179,7 +181,12 @@ impl AppState {
 
     pub fn sync_usage_setting(&mut self) -> bool {
         let Source::Real(roots) = &self.source else { return false };
-        let enabled = claude_switch_core::config::usage_enabled(roots);
+        // Asked on every event and wake (and by the tray's sync): the file is read only when it
+        // changed.
+        let enabled = self
+            .usage
+            .setting
+            .get(&roots.config_file(), Instant::now(), || claude_switch_core::config::usage_enabled(roots));
         let changed = enabled != self.config.show_usage;
         self.apply_committed_usage(enabled);
         changed

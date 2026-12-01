@@ -64,6 +64,19 @@ pub struct Watcher {
     job: Option<Job<Vec<(PathBuf, Sample, Limits)>>>,
     next: Option<Instant>,
     making: Option<Making>,
+    /// Each account's `settings.json` as `auto_handover_reached` last read it (the UI thread asks
+    /// on every goal look at an ended turn).
+    settings: std::cell::RefCell<std::collections::HashMap<PathBuf, crate::file_cache::FileCached<Settings>>>,
+}
+
+/// An account's `settings.json`, parsed (`Null` when it cannot be read).
+type Settings = std::sync::Arc<serde_json::Value>;
+
+fn read_account_settings(cli_dir: &std::path::Path) -> serde_json::Value {
+    claude_switch_core::read_bounded(&cli_dir.join("settings.json"), 1 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default()
 }
 
 struct Making {
@@ -804,10 +817,11 @@ fn settings_window(
 /// environment (which its launches inherit), then per-model and top-level `autoCompactWindow`
 /// in that file. A per-session `/autocompact` or `--autocompact` is not visible to Switch.
 pub fn account_limits(cli_dir: &std::path::Path, model: Option<&str>) -> Limits {
-    let settings = claude_switch_core::read_bounded(&cli_dir.join("settings.json"), 1 << 20)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .unwrap_or_default();
+    limits_in(&read_account_settings(cli_dir), model)
+}
+
+/// [`account_limits`] from the account's settings as read.
+fn limits_in(settings: &serde_json::Value, model: Option<&str>) -> Limits {
     let var = |name: &str| settings["env"][name].as_str().map(str::to_owned).or_else(|| std::env::var(name).ok());
     Limits {
         percent: var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
@@ -816,7 +830,7 @@ pub fn account_limits(cli_dir: &std::path::Path, model: Option<&str>) -> Limits 
         window: var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
             .as_deref()
             .and_then(tokens)
-            .or_else(|| settings_window(&settings, model, &var)),
+            .or_else(|| settings_window(settings, model, &var)),
         no_long: var("CLAUDE_CODE_DISABLE_1M_CONTEXT").as_deref().is_some_and(env_enabled),
     }
 }
@@ -1038,7 +1052,15 @@ impl AppState {
             .account
             .as_deref()
             .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-            .map(|a| account_limits(&a.cli_dir, model))
+            .map(|a| {
+                let path = a.cli_dir.join("settings.json");
+                let settings = self.compact.auto.settings.borrow_mut().entry(a.cli_dir.clone()).or_default().get(
+                    &path,
+                    Instant::now(),
+                    || std::sync::Arc::new(read_account_settings(&a.cli_dir)),
+                );
+                limits_in(&settings, model)
+            })
             .unwrap_or_default();
         let window = window(model, context, &limits);
         context >= threshold(window, self.config.compact.auto_percent, limits.percent)
