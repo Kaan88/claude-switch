@@ -536,6 +536,18 @@ as the second account, Windows Terminal, the desktop hand-over.
     rollovers were not built; the user-facing rename of the other
     "handover" texts is left for later, as decided; the setting is to be removed after a week of
     clean logs.
+  - **Fable review of 2026-12-01, fixed** (`fix/review-rollover`): the ask is followed to its Enter
+    and reports to no goal (F1, F2); no force while the note is asked for or written, and a force
+    no tool call took is taken back at the turn's end (F3); a summary made again counts once in the
+    loop guard (F4); an ask that cannot go gives way after 2 minutes and hidden tabs are looked at
+    (F5); the Stop hook's answer is the one after its feedback (F18); a stale note is dropped (F62);
+    the goal holds only on a marker the watcher takes, and the window's line waits for growth
+    (F63); the ask and the force only where the rollover runs by itself (F65); stale hints are
+    removed and leftovers pruned (F67); the start log gives the deciding sample and logs the dialog
+    at Make (F25). **Open:** whether a collapsed band (the 200K default, force at the threshold)
+    should force at all is the owner's call (F3); from which Claude Code version hooks in exec
+    form are read, to gate them (F64), and the record order when a hook stops one of two parallel
+    tool calls (F66), need a recording. The ask's withdrawal notices still say "Reminder".
 
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own

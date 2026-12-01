@@ -97,6 +97,9 @@ pub(super) struct Owned {
 
 pub(super) struct GoalPaste {
     pub session: String,
+    /// A goal's reminder (it reports to the tab's goal); false for Switch's other own message,
+    /// the rollover's ask, which no goal counts or waits for (review F2, 2026-12-01).
+    pub for_goal: bool,
     /// Shell launches the goal already waited out before allowing this paste.
     pub shells: std::collections::BTreeSet<claude_switch_core::transcript::ItemId>,
     /// The first fresh marker seen during echo, never inferred during withdrawal.

@@ -1488,6 +1488,45 @@ fn the_final_answer_is_the_ended_turns_last_text_and_nothing_else() {
 }
 
 #[test]
+fn a_stop_hooks_feedback_after_the_answer_says_the_turn_was_sent_back() {
+    // Review F18: a blocking Stop hook's "Stop hook feedback" comes after the answer it blocked
+    // and moves nothing else; the next answer (the agent's note) comes after it.
+    let folder = Folder::new();
+    let path = folder.session();
+    let say = |text: &str| {
+        record(json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+            "content":[{"type":"text","text":text}]}}))
+    };
+    fs::write(&path, prompt("go")).unwrap();
+    append(&path, say("Done with the parser."));
+    let turn = || Reader::chat_tail_turn(&path, 1 << 16).unwrap();
+    let (_, answer, fed_back) = turn();
+    assert_eq!(fed_back, None);
+    let first = answer.unwrap().0;
+    append(
+        &path,
+        record(json!({"type":"user","isMeta":true,"message":{"content":"Stop hook feedback:
+[hook]: note"}})),
+    );
+    let (info, answer, fed_back) = turn();
+    assert!(info.turn_closed(), "the reader still reads the blocked answer as the end");
+    assert_eq!(answer.map(|(at, _)| at), Some(first));
+    assert!(fed_back.is_some_and(|at| at > first), "but the feedback lies after it");
+    append(
+        &path,
+        say("Parser done; next the writer.
+
+ROLLOVER: READY"),
+    );
+    let (_, answer, fed_back2) = turn();
+    let (at, text) = answer.unwrap();
+    assert_eq!(fed_back2, fed_back);
+    assert!(fed_back.is_some_and(|fed| fed < at) && text.starts_with("Parser done"));
+    append(&path, prompt("next"));
+    assert_eq!(turn().2, None, "only the latest turn's feedback");
+}
+
+#[test]
 fn a_post_tool_use_hook_that_stops_the_turn_closes_it() {
     // As Claude Code 2.1.333 recorded a PostToolUse hook's `continue: false` (2026-12-01): the
     // tool's result, then this attachment, and nothing more.

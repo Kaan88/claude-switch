@@ -152,6 +152,10 @@ impl AppState {
         l.program = crate::run::native_program(&l.program)?;
         let managed = pane.is_some() && !signing_in && self.auto_handover_env(&mut l);
         let hooks = managed && self.rollover_hooks_env(&mut l);
+        if hooks && let Some(session) = session {
+            // A hint left for an earlier process of this session would stop or ask this one (F67).
+            self.forget_rollover_hints(session);
+        }
         Ok((l, pane, managed, hooks))
     }
 
@@ -297,6 +301,9 @@ impl AppState {
         // A handover that ends with its tab was not opened, and the window goes on: its file is no
         // longer one for the next start to offer (the closing question named it).
         self.in_place_failed(id, "the tab was closed");
+        if let Some(session) = self.tabs.get(id).filter(|t| t.auto.hooks).and_then(|t| t.resume_id.clone()) {
+            self.forget_rollover_hints(&session);
+        }
         let before = self.tabs.active;
         if before == Some(id) {
             self.tabs.close(id);

@@ -1473,24 +1473,35 @@ agent once for its note: one message, sent like a goal's reminder (the composer'
 `echo_first`, with every check a reminder meets) once the session rests, and never while a
 subagent, a background shell or an MCP or background task is open. The message asks it not to
 start anything new, to write what is done, in progress and left with the next step, and to end
-with the marker. The handover waits for the turn that message starts (or 10 minutes); that
+with the marker. The message is staged and withdrawn as a reminder is, but reports to no
+goal: its Enter is no reminder of the goal's and its prompt is not the user's message (so a
+running goal is not paused, and a paused one does not take it back). It counts as asked once its
+Enter went, as the staging says, never from what the box shows. A tab hidden meanwhile is looked
+at for it, as for a goal. An ask that could not go within 2 minutes (Chat off, a draft in the
+box, the window busy; a wait for background work does not count) lets the rollover go on without
+a note. The handover waits for the turn that message starts (or 10 minutes); that
 turn's final text is the note, with the marker or without. With nothing to read in time it goes
 on without a note. The watcher's background gate applies as before: no rollover while
-background work runs.
+background work runs. A note asked for or waited for is dropped when the context falls below the
+window again (`/compact`, a larger window, a higher threshold) or the handover no longer runs by
+itself (Ask first, the dialog), so the goal does not hold on it.
 
 The note goes on top of the generated handover, under "The previous session's own rollover note
 (unverified)", and one closing line asks the new session to check the state first (git status,
 re-reading the files the note names) and then continue with the note's next step. Without a note
 the handover goes as it is, with no automatic continue. The start log says "automatic, with the
-agent's rollover note" for such a rollover.
+agent's rollover note" for such a rollover. An automatic start's line gives the numbers of the sample it was decided
+on, not a later read; the dialog's line is written when Make is pressed, not when it opens.
 
-A goal holds as soon as the turn's final text carries a marker inside the window, and while the
+A goal holds as soon as the turn's final text carries a marker the watcher will take (inside the
+window, past the attach point, grown since a rollover), and while the
 note is asked for or waited for ("waiting for the rollover"): the goal looks every second and the
 watcher every five, so otherwise the goal's reminder would go first.
 
 Loop guard: after a rollover the new session's marker counts only once its context has grown by
 20K since it was first seen (a large handover may start inside the window); after two rollovers
-in a tab within 30 minutes, that tab asks first (the dialog) from then on.
+in a tab within 30 minutes, that tab asks first (the dialog) from then on. A rollover whose
+summary was dropped and made again counts once.
 
 **Hooks and the rule (agent mode only).** A model cannot see its token count, so Switch tells it.
 A Claude tab started with compaction off while the agent mode is chosen gets, for its own process
@@ -1509,18 +1520,30 @@ each is said once:
 
 - a line after the next tool call (PostToolUse `additionalContext`), once when the window opens
   and once at the threshold: "Claude Switch: context at 37%, rollover window open, hard limit
-  44%." with the next step (numbers as shares of the context window);
+  44%." with the next step (numbers as shares of the context window); after a rollover the
+  window's line waits until the new session has grown, as its marker does;
 - the ask for the note while a turn runs past the threshold (Stop hook, `decision: block` with
   the same request as the message above, never when `stop_hook_active`): the turn then goes on
   to write the note and the marker, and its final text is the note even without the marker; the
-  watcher takes the hint back when it asks through the send instead;
+  watcher takes the hint back when it asks through the send instead. The note is the answer
+  recorded after Claude Code's "Stop hook feedback" in that turn; feedback after the turn's last
+  record means the turn runs on, although the answer it blocked still reads as its end;
 - the force at the hard limit (PostToolUse `continue: false`): the turn stops after the tool
   that is running, never at a permission prompt, and a toast says so; the note is then asked
-  for through the send as above (Claude Code runs no Stop hook after a hook's stop).
+  for through the send as above (Claude Code runs no Stop hook after a hook's stop). Never while
+  the note is asked for or written (that turn is the note), and a force no tool call took is
+  taken back once the turn ended, so it does not stop the next turn.
+
+The ask and the force are left only where the rollover runs by itself (Automatic): with Ask first
+the dialog opens, and an agent told to stop would have stopped for nothing; the line stays.
 
 The hooks stay silent inside subagents (`agent_id` in the input) and for an input that names no
 session ID. All hints of a session are removed once it rolls over or is asked about with the
-dialog. Recorded with Claude Code 2.1.333 (2026-12-01, `claude -p` with Switch's own built
+dialog, when a tab with the hooks starts or resumes it, at its tab's first look at it and when
+its tab closes; at the first launch of a run, claims a killed hook left and cut writes older than a
+minute and hints no hook took for a day are removed (younger ones may be another window's).
+Not checked: from which Claude Code version the exec form (`args`) is read; an older one would
+run the bare program path (no version gate yet). Recorded with Claude Code 2.1.333 (2026-12-01, `claude -p` with Switch's own built
 program): hooks from `--settings` run, in shell and exec form; `additionalContext` reaches the
 model; the Stop hook's ask made the agent write its note and `ROLLOVER: READY`; PostToolUse's
 `continue: false` stops the turn after the tool's result, recorded as an `attachment` of type

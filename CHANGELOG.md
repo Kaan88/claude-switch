@@ -66,7 +66,7 @@
 - A tab's "waiting for you" and "in progress" marks are one badge on its colour dot instead of two
   loose dots above it.
 - Every handover start is noted in `handover-starts.log` beside `config.json`: how it started
-  (automatic, the dialog, the command line, or the plugin's skill and Chat's Handover chip from
+  (automatic, Make in the dialog, the command line, or the plugin's skill and Chat's Handover chip from
   Claude Code), the session, the context against its window and threshold, and whether the turn
   had ended; nothing of the conversation. A handover that started too early can now be traced to
   what started it.

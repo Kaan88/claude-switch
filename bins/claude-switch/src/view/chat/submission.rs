@@ -924,7 +924,8 @@ impl AppState {
                     || pane.model.chat.latest != wait.stamp.latest
                     || pane.model.chat.delivery != wait.stamp.delivery
                     || !super::goal::matches_session(tab, &paste.session)
-                    || tab.goal.as_ref().is_none_or(|g| !g.active() || super::goal::mcp_holds(pane, g))
+                    || paste.for_goal
+                        && tab.goal.as_ref().is_none_or(|g| !g.active() || super::goal::mcp_holds(pane, g))
                     || tab.in_place.is_some()
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
@@ -984,11 +985,13 @@ impl AppState {
                         if let Some(paste) = wait.goal {
                             let chat = &mut tab.pane.as_mut().unwrap().chat;
                             if entered {
-                                if let Some(goal) = &mut tab.goal {
-                                    goal.exposed = true;
+                                if paste.for_goal {
+                                    if let Some(goal) = &mut tab.goal {
+                                        goal.exposed = true;
+                                    }
+                                    tab.goal_sending = end;
                                 }
                                 chat.staging.goal_outcome = Some(GoalOutcome::Entered);
-                                tab.goal_sending = end;
                                 let sent = chat.staging.sent.last_mut().unwrap();
                                 sent.goal = true;
                                 sent.paste_marker = marker;
@@ -2280,8 +2283,16 @@ fn offer_clipboard_loss(chat: &mut Chat, stamp: Stamp, initial: Option<Initial>)
 fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, images: Vec<u32>, into_turn: bool) {
     let stamp = Stamp::at(tab);
     let echo_first = std::mem::take(&mut tab.pane.as_mut().unwrap().chat.echo_first);
-    let goal = tab.goal.as_ref().filter(|_| echo_first).map(|goal| GoalPaste {
-        session: goal.session.clone(),
+    let own = tab.pane.as_mut().unwrap().chat.own_paste.take().filter(|_| echo_first);
+    // A message of Switch's own that is no reminder (the rollover's ask) is never made the goal's:
+    // its Enter would count as a reminder and its prompt pause the goal (review F2).
+    let session = match own {
+        Some(session) => Some((session, false)),
+        None => tab.goal.as_ref().filter(|_| echo_first).map(|goal| (goal.session.clone(), true)),
+    };
+    let goal = session.map(|(session, for_goal)| GoalPaste {
+        session,
+        for_goal,
         shells: {
             let model = &tab.pane.as_ref().unwrap().model;
             model.shells.iter().take(model.running_shells()).map(|s| s.tool).collect()

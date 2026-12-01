@@ -93,6 +93,34 @@ pub fn forget(dir: &Path, session: &str) {
     }
 }
 
+/// Left files older than this are removed at the first launch of a run: a claim a hook left when
+/// it was killed (`.taken-<pid>`), a write cut short (`.part`), and a hint no hook took for a day.
+/// Younger ones may belong to another window's tab.
+const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const ORPHAN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Removes what is left over in the state folder (review F67): see [`STALE`].
+fn prune(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let hint = Hint::ALL.iter().any(|hint| name.ends_with(&format!(".{}", hint.extension())));
+        let orphan = name.contains(".taken-") || name.ends_with(".part");
+        let limit = match (orphan, hint) {
+            (true, _) => ORPHAN,
+            (false, true) => STALE,
+            (false, false) => continue,
+        };
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age >= limit));
+        if old && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The `--settings` JSON for a tab: the two hooks, running `exe` in exec form (no shell, so no
 /// quoting and no Git Bash or PowerShell differences).
 fn settings(exe: &Path, dir: &Path) -> String {
@@ -113,6 +141,8 @@ fn settings(exe: &Path, dir: &Path) -> String {
 /// go before a `--` that ends them. False when the file cannot be written: the tab then runs
 /// without hooks (the agent mode still works, asking for the note at the threshold).
 pub fn add_to_launch(launch: &mut claude_switch_core::Launch, dir: &Path, exe: &Path) -> bool {
+    static PRUNED: std::sync::Once = std::sync::Once::new();
+    PRUNED.call_once(|| prune(dir, std::time::SystemTime::now()));
     let path = dir.join(HOOKS_FILE);
     let text = settings(exe, dir);
     let current = claude_switch_core::read_bounded(&path, 64 * 1024).ok();
@@ -152,6 +182,27 @@ mod tests {
         leave(&dir, S, Hint::Force, "").unwrap();
         forget(&dir, S);
         assert!(Hint::ALL.iter().all(|hint| !waiting(&dir, S, *hint)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftovers_are_pruned_and_young_or_foreign_files_stay() {
+        let dir = std::env::temp_dir().join(format!("cs-rollover-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        leave(&dir, S, Hint::Force, "").unwrap();
+        std::fs::write(dir.join(format!("{S}.ask.taken-42")), "97").unwrap();
+        std::fs::write(dir.join(format!("{S}.line.part")), "x").unwrap();
+        std::fs::write(dir.join(HOOKS_FILE), "{}").unwrap();
+        let now = std::time::SystemTime::now();
+        prune(&dir, now);
+        assert!(waiting(&dir, S, Hint::Force), "a young hint may be another window's");
+        assert!(dir.join(format!("{S}.ask.taken-42")).is_file());
+        prune(&dir, now + ORPHAN);
+        assert!(!dir.join(format!("{S}.ask.taken-42")).exists() && !dir.join(format!("{S}.line.part")).exists());
+        assert!(waiting(&dir, S, Hint::Force));
+        prune(&dir, now + STALE);
+        assert!(!waiting(&dir, S, Hint::Force), "a hint no hook took for a day");
+        assert!(dir.join(HOOKS_FILE).is_file(), "the hooks file stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
