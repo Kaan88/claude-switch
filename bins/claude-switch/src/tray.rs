@@ -84,6 +84,7 @@ impl Tray {
         if self.hwnd.is_null() {
             return;
         }
+        self.show_waiting();
         if !enabled {
             self.remove_icon();
             self.requested_tip = None;
@@ -163,6 +164,16 @@ impl Tray {
         self.queue.push_back(balloon);
         self.next_balloon();
         self.active.is_some() || !self.queue.is_empty()
+    }
+
+    /// Called on every attention tick: lets go of a stuck balloon and shows the next one waiting, so a
+    /// notice queued behind it does not wait for a third notice to arrive.
+    fn show_waiting(&mut self) {
+        if !self.added || (self.active.is_none() && self.queue.is_empty()) {
+            return;
+        }
+        self.expire_stuck(Instant::now());
+        self.next_balloon();
     }
 
     /// Lets go of a balloon Windows never ended.
@@ -381,6 +392,20 @@ mod tests {
         });
         tray.discard_usage_notices();
         assert_eq!(tray.queue.iter().map(|balloon| balloon.tab).collect::<Vec<_>>(), [Some(8), Some(9)]);
+    }
+
+    #[test]
+    fn a_waiting_notice_is_shown_without_a_third_one_arriving() {
+        let mut tray = Tray::default();
+        tray.added = true;
+        let start = Instant::now() - BALLOON_STUCK;
+        tray.active = Some(Balloon { title: "t".into(), text: "x".into(), tab: Some(1), usage: false });
+        tray.shown_at = Some(start);
+        tray.queue.push_back(Balloon { title: "t".into(), text: "y".into(), tab: Some(2), usage: false });
+        tray.show_waiting();
+        // No window here, so Windows refuses the next balloon; what counts is that the stuck one was
+        // let go and the queue was taken up by the tick alone.
+        assert!(tray.queue.is_empty());
     }
 
     #[test]

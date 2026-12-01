@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Small fixes.** A notice queued behind a balloon Windows dropped now shows by itself, two Chat messages
+  lost their stray spaces, and of two accounts that changed the same setting the newer edit is kept.
+
 - **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
   terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
   A shell keeps its own size (Shift+wheel scrolls it sideways), and anything Claude Code asks, Stop

@@ -429,6 +429,27 @@ mod tests {
     }
 
     #[test]
+    fn of_two_other_accounts_that_changed_the_same_setting_the_newer_edit_stands() {
+        let t = TempDir::new("sync-newer");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
+        let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
+        let share = Share::default();
+        write(main, json!({"model": "opus"}));
+        sync(&roots, &config, &share).unwrap();
+        // The master changes one setting; Work and then Home both change another one.
+        write(main, json!({"model": "opus", "theme": "dark"}));
+        write(work, json!({"model": "opus", "effortLevel": "low"}));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        write(home, json!({"model": "opus", "effortLevel": "high"}));
+        sync(&roots, &config, &share).unwrap();
+        for account in [main, work, home] {
+            assert_eq!(settings(account)["effortLevel"], "high", "{}", account.slug);
+            assert_eq!(settings(account)["theme"], "dark", "{}", account.slug);
+        }
+    }
+
+    #[test]
     fn an_account_switched_off_keeps_its_own_and_a_broken_file_is_neither_copied_nor_replaced() {
         let t = TempDir::new("sync-off");
         let roots = t.roots();

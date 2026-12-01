@@ -1301,3 +1301,44 @@ fn a_shell_line_and_a_command_take_the_clipboard_as_plain_text() {
     chat.shell_mode = true;
     assert!(chat.takes_plain_paste());
 }
+
+/// A `\` line continuation in a string keeps the next line's indentation only when the break is
+/// missing; a run of spaces inside a sentence in shipped code is that mistake (2026-12-01 review).
+#[test]
+fn no_shipped_string_has_a_run_of_spaces_inside_a_sentence() {
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "tests") {
+                    walk(&path, hits);
+                }
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name.ends_with("tests.rs") || name == "recorded.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let shipped = text.split("#[cfg(test)]").next().unwrap();
+            for (i, line) in shipped.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") || !code.contains('"') {
+                    continue;
+                }
+                let bytes = code.as_bytes();
+                let run = (0..bytes.len().saturating_sub(4)).any(|k| {
+                    bytes[k].is_ascii_alphabetic()
+                        && &bytes[k + 1..k + 4] == b"   "
+                        && bytes[k + 4].is_ascii_alphabetic()
+                });
+                if run {
+                    hits.push(format!("{}:{}", path.display(), i + 1));
+                }
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
+    assert!(hits.is_empty(), "a run of spaces inside a string: {hits:?}");
+}

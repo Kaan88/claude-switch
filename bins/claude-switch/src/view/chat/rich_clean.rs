@@ -39,14 +39,18 @@ fn next_tag(html: &str, from: usize) -> Option<(usize, usize, String, bool)> {
 
 /// Whether the tags nest deeper than [`MAX_DEPTH`] (counted crudely: unclosed `<p>`s add up).
 pub fn too_deep(html: &str) -> bool {
-    let (mut depth, mut at) = (0usize, 0);
+    // A stack of the open names: a closing tag that matches nothing open is ignored, as the parser
+    // ignores it, so `<div></x>` repeated cannot read as shallow while it nests deep (2026-12-01).
+    let (mut open, mut at): (Vec<String>, usize) = (Vec::new(), 0);
     while let Some((_, end, name, close)) = next_tag(html, at) {
         at = end;
         if close {
-            depth = depth.saturating_sub(1);
+            if let Some(i) = open.iter().rposition(|n| *n == name) {
+                open.truncate(i);
+            }
         } else if !VOID.contains(&name.as_str()) && !html[..end].ends_with("/>") {
-            depth += 1;
-            if depth > MAX_DEPTH {
+            open.push(name);
+            if open.len() > MAX_DEPTH {
                 return true;
             }
         }
@@ -228,6 +232,14 @@ mod tests {
         assert!(only_code("```\ngit status\n```"));
         assert!(!only_code("run `git status` now"));
         assert!(!only_code("```\na\nb\n```"));
+    }
+
+    #[test]
+    fn a_stray_closing_tag_does_not_hide_the_depth() {
+        // The parser ignores `</x>`, so these nest 100000 deep; counting the close as a step up
+        // would read depth 1.
+        assert!(too_deep(&"<div></x>".repeat(100_000)));
+        assert!(!too_deep(&"<div></div></x>".repeat(1000)));
     }
 
     #[test]
