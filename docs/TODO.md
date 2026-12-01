@@ -468,6 +468,15 @@ as the second account, Windows Terminal, the desktop hand-over.
   the tail), instead of dropping it; and never pop the dialog over a conversation being typed in
   (a notice in the tab instead). Also check why it did not fire at 40 % (likely background work
   holding it during the workflows and release; not verified).
+  Owner's direction (2026-12-01): 40 % of a 400K window (160K) is too early for a live working
+  session; replace the single threshold with two, **both configurable** in Settings › Handovers:
+  a **soft point** (proposed 60 %) where a handover starts only in a quiet spell (turn ended, no
+  typing, nothing new for a set time; the quiet time configurable too, proposed a few minutes) and
+  a **hard point** (proposed 80 %) where it starts at the next turn end even in an active
+  conversation, kept below Claude Code's own compaction (about 92 %, as in the toolkit session).
+  The summary is cheap either way (a few cents on DeepSeek; the current summarizer is
+  `openai/gpt-5.6-luna`, DeepSeek also has consent), so the cost to avoid is lost detail and the
+  interruption, not money. Keep the rule that it never asks over a conversation being typed in.
 
 - **A new session's tab lost its terminal and never recovered; Chat shows it empty.** Session
   "Turkish subtitle translation Nine to Six Episode 10", started fresh in `Documents\Sfera` as
