@@ -777,6 +777,20 @@ impl Tab {
             && matches!(self.auto.note, Some(Note::Ask { .. } | Note::Sending { .. }))
     }
 
+    /// Drops the tab's rollover note. An ask still on Claude Code's input, waiting for its echo,
+    /// is taken back, so a note no longer wanted gets no Enter (verification V1-N4, 2026-12-01).
+    /// True when there was a note.
+    pub(crate) fn drop_rollover_note(&mut self, now: Instant) -> bool {
+        use crate::auto_handover::Note;
+        let Some(note) = self.auto.note.take() else { return false };
+        if matches!(note, Note::Sending { .. })
+            && let Some(pane) = self.pane.as_mut()
+        {
+            pane.chat.cancel_goal_echo(now);
+        }
+        true
+    }
+
     /// A goal that may still send: the tab is then looked at while it is hidden too.
     pub(super) fn goal_watches(&self) -> bool {
         self.pane.is_some()
@@ -1083,7 +1097,7 @@ impl AppState {
         if self.config.compact.trigger != claude_switch_core::rollover::Mode::Agent {
             // Switched back to the threshold meanwhile: nothing is asked.
             for tab in &mut self.tabs.list {
-                tab.auto.note = None;
+                tab.drop_rollover_note(now);
             }
             return false;
         }

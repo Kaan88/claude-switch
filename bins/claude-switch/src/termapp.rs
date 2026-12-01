@@ -171,6 +171,7 @@ impl AppState {
         let (l, pane, managed, hooks) = self.tab_launch(&l, Some(session), Some(account))?;
         let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
         let offset = pane.launch_transcript_offset();
+        pane.launched_at(session, offset);
         let term = Term::spawn(&term::command(&l), self.grid, self.term_wake())?;
         let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
         if let Some(old) = &tab.pane {
@@ -182,9 +183,7 @@ impl AppState {
         }
         tab.term = term;
         tab.program_title.clear();
-        tab.auto = Default::default();
-        tab.auto.managed = managed;
-        tab.auto.hooks = hooks;
+        tab.auto = tab.auto.relaunched(managed, hooks);
         tab.auto.attach(session, || offset, None, false);
         tab.session = Some(session.to_owned());
         tab.resume_id = Some(session.to_owned());
@@ -196,8 +195,11 @@ impl AppState {
     /// Opens a tab that runs `l` and shows it.
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
-        let (l, pane, managed, hooks) = self.tab_launch(l, session, account)?;
+        let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
+        if let (Some(pane), Some(session)) = (pane.as_mut(), session) {
+            pane.launched_at(session, offset);
+        }
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;

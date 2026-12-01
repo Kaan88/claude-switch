@@ -317,7 +317,7 @@ fn copy_written(file: &std::path::Path, copy: &str) -> bool {
 }
 
 /// Why an original whose pin moved in this window, but not yet in marks.json, is kept.
-const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another      window was writing it), so as saved it is still pinned. Switch saves it again; delete the original by hand      after that.";
+const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another window was writing it), so as saved it is still pinned. Switch saves it again; delete the original by hand after that.";
 
 fn block_text(block: &str) -> String {
     match block {

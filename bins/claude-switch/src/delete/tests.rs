@@ -88,6 +88,12 @@ fn digest(summary: &str) -> Digest {
     Digest { basis: 1, active_ms: 1, engine: "claude".into(), summary: summary.into(), keywords: vec![], subject: None }
 }
 
+/// A lost line continuation left runs of spaces mid-sentence in this notice (as in V1-N1).
+#[test]
+fn the_unsaved_pin_notice_has_one_space_between_words() {
+    assert!(!PIN_NOT_SAVED.contains("  "), "{PIN_NOT_SAVED}");
+}
+
 #[test]
 fn the_row_menu_offers_delete_after_archive_and_copy_then_delete_after_open_a_copy() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
@@ -312,12 +318,12 @@ fn a_handover_continued_in_place_deletes_the_session_the_tab_left_not_the_one_it
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     // Asked to delete the one it follows: kept.
     r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
-    r.st.delete_after_in_place(tab, NEW, "New", NEW);
+    r.st.delete_after_in_place(tab, (NEW, None), "New", NEW);
     r.kept();
     assert_eq!(r.info().0, "The original session was kept");
     // Followed: the old one goes.
     r.st.info = None;
-    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
     r.deleted();
     assert!(r.st.info.is_none(), "{:?}", r.info());
 }
@@ -331,7 +337,7 @@ fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().resume_id = None;
-    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
     r.kept();
     assert!(r.st.info.is_none(), "nothing said yet: {:?}", r.info());
     assert!(r.st.tabs.get(tab).unwrap().delete_after.is_some(), "it waits on the tab");
@@ -344,7 +350,7 @@ fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new
     let mut r = real("in-place-ended");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
-    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
     assert!(r.st.delete_after_tick(Instant::now()));
     r.kept();
     let (title, text) = r.info();
@@ -355,7 +361,7 @@ fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new
         crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None },
         crate::term::Term::empty((8, 4)),
     );
-    r.st.delete_after_in_place(tab, ID, "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
     r.st.close_tab_now(tab);
     r.kept();
     assert!(r.info().1.contains("closed"), "{:?}", r.info());
