@@ -450,6 +450,17 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Maybe: Chat over Claude Code's JSON mode** (owner, 2026-12-01: a maybe, not planned). The
+  desktop app does not drive a terminal: it runs Claude Code with `-p --input-format stream-json
+  --output-format stream-json`, the Agent SDK's mode. Chat could do the same: a message is sent as
+  JSON, not typed, so the send gate, echo waits, `/clear` take-backs and screen reading of
+  questions and permissions would not be needed. Still one process per session; same transcripts,
+  accounts and `--resume`. Costs: no live terminal on that session (Terminal view would end the
+  process and `--resume` it in a terminal, a restart of a second or two, never both at once);
+  interactive commands and screens (`/login`, `/config`, pickers) do not exist there; permission
+  prompts come as the SDK's control messages, which are thinly documented: check them against the
+  current CLI first.
+
 - **Agent effort levels: a test and a look** (owner, 2026-12-01: later). Shipped in 0.1.11 without
   either: a test that the card takes `effort` from an agent's assistant records (`decode.rs`
   `agent_line`) and that a workflow row reads it from the head of each agent file once
