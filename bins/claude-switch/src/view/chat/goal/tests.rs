@@ -2728,3 +2728,25 @@ fn a_message_with_a_picture_carries_the_notice_once_or_leaves_it_pending() {
         goal::Over::None => panic!("the notice is never dropped"),
     }
 }
+
+#[test]
+fn the_goals_are_looked_at_once_a_second_unless_one_has_something_on_its_way() {
+    let mut f = live();
+    let now = f.now;
+    assert!(f.app.goal_due(now), "the first look is at once");
+    f.app.goal_next = Some(now + POLL);
+    assert!(!f.app.goal_due(now) && f.app.goal_due(now + POLL));
+    set(&mut f);
+    assert!(f.app.goal_due(now), "a goal set is looked at at once");
+    f.app.goal_next = Some(now + POLL);
+    f.tab().goal_sending = Some((0, 0));
+    assert!(f.app.goal_due(now), "a reminder on its way is followed on every tick");
+    f.tab().goal_sending = None;
+    let id = f.tab().id;
+    f.app.goal_next = Some(now + POLL);
+    f.app.clear_goal(id);
+    assert!(f.app.goal_due(now), "a cleared goal is looked at at once");
+    f.app.goal_next = Some(now + POLL);
+    f.tab().goal_over = Over::Pending(OLD.into());
+    assert!(f.app.goal_due(now), "and so is its notice while it waits");
+}

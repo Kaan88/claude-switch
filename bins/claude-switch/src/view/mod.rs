@@ -482,16 +482,18 @@ impl AppState {
         }
     }
 
-    pub fn layout_session_view(&mut self, cx: &mut Cx<'_, Msg>, area: Rect) -> Rect {
+    /// Where the Session view or Chat goes in `area`, and what is left to the terminal. Layout
+    /// only: the tick (`session_tick`) runs from the events, messages and wakes that come before
+    /// a frame, never from a draw, where a redraw it asked for would start the next frame at once
+    /// (owner's approval of the CPU review, 2026-12-01).
+    pub fn layout_session_view(&mut self, area: Rect) -> Rect {
         self.session_view.area = area;
         if self.chat_active() {
-            self.session_tick(cx, false);
             return self.layout_chat(area);
         }
         if self.session_visible(area.w) {
             let (terminal, _, pane) = self.session_view.splitter.rects(area, AXIS);
             self.session_view.pane_area = pane;
-            self.session_tick(cx, false);
             terminal
         } else {
             self.session_view.pane_area = Rect::default();

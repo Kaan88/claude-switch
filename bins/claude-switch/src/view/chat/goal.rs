@@ -625,6 +625,14 @@ impl AppState {
         changed
     }
 
+    /// Whether the goals are to be looked at now: their second is up, or one has something on its
+    /// way (a reminder waiting for its echo or Enter, a cleared goal's notice) whose next step must
+    /// not wait for it. Setting, clearing, pausing or carrying a goal makes it due at once.
+    pub(super) fn goal_due(&self, now: Instant) -> bool {
+        self.goal_next.is_none_or(|at| at <= now)
+            || self.tabs.list.iter().any(|t| t.goal_sending.is_some() || matches!(t.goal_over, Over::Pending(_)))
+    }
+
     /// Whether a goal may still send (the tick then polls).
     pub(super) fn goal_waiting(&self) -> bool {
         self.tabs.list.iter().any(Tab::goal_watches)
@@ -907,6 +915,7 @@ impl AppState {
 
     /// Sets the tab's goal (blank text clears it). It starts running, with the counter at nought.
     pub(crate) fn set_goal(&mut self, now: Instant, id: u64, text: &str) {
+        self.goal_next = None;
         if goal::clean(text).is_none() {
             return self.clear_goal(id);
         }
@@ -934,6 +943,7 @@ impl AppState {
     }
 
     pub(crate) fn clear_goal(&mut self, id: u64) {
+        self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let Some(goal) = tab.goal.take() else { return };
         // A goal that was never reminded left nothing to take back; a met one is told already or pending.
@@ -950,6 +960,7 @@ impl AppState {
 
     /// Pause, or Resume (which also takes a met goal up again).
     pub(crate) fn toggle_goal(&mut self, id: u64) {
+        self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let (Some(goal), Some(pane)) = (&mut tab.goal, &mut tab.pane) else { return };
         if goal.pause() {
@@ -987,6 +998,7 @@ impl AppState {
     /// `handover` is what the handover told the new session: only a goal whose text its document
     /// names may take a status from that session's first turn.
     pub(crate) fn carry_goal(&mut self, old: &str, new: &str, to: u64, handover: Option<&goal::Handover>) {
+        self.goal_next = None;
         let same = |goal: &Goal| goal.session.eq_ignore_ascii_case(old);
         let kept = self.tabs.list.iter().find_map(|tab| tab.goal.as_ref().filter(|goal| same(goal)).cloned());
         let carried = match kept {

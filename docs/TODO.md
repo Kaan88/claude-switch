@@ -78,37 +78,54 @@ window, two identical queued drafts, and Stop held while a turn ends. Still to d
 
 ## Review later: CPU and memory (2026-11-29, for 0.1.10)
 
-Nothing here is built. Found while 0.1.9 was being reviewed; to be reviewed by the owner before
-any work starts.
+Found while 0.1.9 was being reviewed. The CPU part was approved by the owner on 2026-12-01 and
+built on `perf/cpu-1201` (c80ea25, e911309, 28d2bfc, a5986e3, e317237); the memory parts below
+are still options for the owner.
 
 **Switch's own CPU.** Sampled 5 minutes (read-only, every 15 s, build 0.1.8 + goal branch, 6 tabs):
 about 8 % of one core on average (1.4 to 20.7 %), almost all on the UI thread; workers under 0.1 s
 per 15 s; private memory flat at 263 to 269 MB; handles about 900, threads 30 to 39, stable. Code
-analysis (cc-opus, read-only) names the causes, most likely first:
-- Every frame runs all per-tab ticks inside layout (`app_draw.rs:38` → `layout_session_view` →
-  `session_tick` → `chat_input_tick`, about 8 full-screen text scans per tab), and the draw path
-  requests the next full redraw itself (`app/events.rs:380-381`, `view/chat/input.rs:229-255`,
-  `view/mod.rs:497/527/534`); `_damage` is ignored, so every frame repaints everything. Fix: run
-  the ticks from wakes and timers, cache each tab's screen text by the screen's change counter,
-  never request a redraw from inside `draw` (keep `pump_terms` before any send).
-- `goal_tick` runs per frame, not once a second, and `context_full` → `auto_handover_reached`
-  reads and parses the account's `settings.json` on the UI thread (`auto_handover.rs:209,
-  316-320`). Fix: its own 1 s deadline; cache `Limits` per account by mtime.
-- `sync_usage_setting` reads the app's settings file every frame and wake (`app_draw.rs:12`,
-  `events.rs:185`, `config/coordination.rs:38-39`). Fix: check mtime first.
-- A title change (Claude Code's spinner) rebuilds the session list while it shows
-  (`termapp.rs:307-310, 712-718`); `pump_terms` hashes every row of each tab with output. Fix:
-  compare titles without the spinner glyph; rate-limit the rebuild.
-- The shown tab's transcript poll (every 500 ms and per output burst) re-reads every subagent's
-  `.meta.json` (`core/src/transcript.rs:414-474`). Fix: skip when the folder mtime and lengths are
-  unchanged.
-- Stats for the selected session re-read the whole transcript from byte 0 whenever it grew
-  (`core/src/stats.rs:60-70`, every 5 s via `poll_running` → `session_marks.rs:112-113`); on a
-  120–167 MB transcript 0.5–1.5 s per pass, and a pass over 5 s is cancelled and restarted. Did not
-  show in the sample (the selected session did not change), may matter at other times. Fix: only
-  while the details panel shows, at most every 30–60 s, then incremental by offset.
-- Smaller: `attention_tick` and the tray sync on every event; `poll_running` clones the session map
-  every 5 s.
+analysis (cc-opus, read-only) named the causes, most likely first. Timings below are from
+`view/chat/perf_tests.rs` (debug build, run by hand with `--ignored perf_`), not from the GUI:
+the window was not launched, so frames per second before and after were not measured.
+- Done (e317237): every frame ran all per-tab ticks inside layout and the tick asked for the next
+  frame from inside the draw. The tick (`session_tick`) now runs after each input event, message
+  and terminal output that leads to a frame and at the wakes it sets; never in a draw. One tick of
+  Chat's gate over a tab costs 8.4 ms (debug); before, every frame paid it (caret blinks and other
+  animation frames included) and an output burst paid it at least twice (the output's tick, then
+  the frame's), now once. Left, with why:
+  - Screen text cached by a change counter: the gate's tests (and the screen recordings they use)
+    put screens into `term.screen` directly, so a counter moved only by `Term::feed` would serve a
+    stale screen; it needs every screen write to go through one place first. Where a tick's 8.4 ms
+    go (debug, one tab): the gate's decision 2.7 ms, made twice (again in
+    `advance_submission_in_tab`, 2.7 ms), the question card's sync 2.6 ms, `screen_asks` 1.9 ms,
+    the next-prompt read 1.0 ms, the rest under 0.3 ms each. Making the decision once per tick
+    would be the next cheap step.
+  - `_damage` is still ignored: a frame repaints the whole window (the host clips to the damage).
+    Drawing only the damage touches every draw path; not started.
+- Done (c80ea25): `goal_tick` ran per frame and `auto_handover_reached` read and parsed the
+  account's `settings.json` on the UI thread. The goals are now looked at once a second (`goal_next`;
+  on every tick only while a reminder or a cleared goal's notice is on its way, at once after a goal
+  is set, cleared, paused or carried), and the account's settings are read again only when the
+  file's write time or length changed or 2 s after the last read (`file_cache`). Reading the
+  limits: 41 µs, cached 15 µs (debug).
+- Done (c80ea25): `sync_usage_setting` read the app's settings file every frame and event (and the
+  tray's sync on every event). Same cache: 211 µs per read, 16 µs cached (debug).
+- Done (e911309): a title change (Claude Code's spinner) rebuilt the session list while it showed;
+  now only a tab's end does (the list shows what runs, not titles), so no rate limit was needed.
+  `pump_terms` no longer hashes the screen (120 µs per burst on 100 x 40, debug) nor scans it for a
+  permission prompt when the output changed no row. Output that changes rows is still hashed.
+- Done (28d2bfc): the shown tab's transcript poll re-read every subagent's `.meta.json`; each is now
+  read again only when its length or write time changed (always while written in the last 2 s).
+  The folder listing and each agent's tail check stay.
+- Done (a5986e3), in part: stats for the selected session re-read the whole transcript whenever it
+  grew, every 5 s, cancelling the count before. Now at most every 30 s, only while the details
+  panel shows; the counts shown stay meanwhile and when a count raced an append. Not done:
+  incremental counting by offset (the count's state, the sets of message and tool ids, would have
+  to be kept per file; left until a 30 s recount proves too slow).
+- Left (smaller): `attention_tick` and the tray sync still run on every event (their settings read
+  is cached now); `poll_running` still clones the config and the session map every 5 s. Not
+  measured; small next to the above.
 
 **Switch's own memory** (not leaking): 10,000 scrollback lines per terminal (`term.rs:18`, about
 25 MB per full terminal at 160 columns); a 48 MB decoded-picture cache per model

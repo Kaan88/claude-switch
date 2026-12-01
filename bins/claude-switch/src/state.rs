@@ -236,6 +236,8 @@ pub struct AppState {
     pub scanned: bool,
     pub last_scan: Option<Instant>,
     pub next_poll: Option<Instant>,
+    /// When the goals are looked at next (`view::chat::goal`): once a second, not on every tick.
+    pub goal_next: Option<Instant>,
     pub toasts: Stack<String>,
     pub info: Option<InfoBar>,
     pub dialog: Option<Dialog>,
@@ -367,6 +369,7 @@ impl AppState {
             scanned: false,
             last_scan: None,
             next_poll: None,
+            goal_next: None,
             toasts: Stack::new(),
             info: None,
             dialog: None,
@@ -641,7 +644,12 @@ impl AppState {
         self.load_related(i);
         self.load_handover_history(id);
         let wake = self.wake_fn();
-        self.session_size.start(&session, self.source.is_demo(), wake);
+        if again {
+            let shown = self.details_shown();
+            self.session_size.refresh(&session, self.source.is_demo(), wake, Instant::now(), shown);
+        } else {
+            self.session_size.start(&session, self.source.is_demo(), wake);
+        }
         self.last_account = self.source.last_account(&self.config, &session).map(|account| (id.to_string(), account));
         if let Some(reader) = self.details_reader.as_ref().filter(|r| r.id == id && r.file == session.file) {
             // The same session again (a rescan): the reader goes on from where it read.
@@ -656,6 +664,22 @@ impl AppState {
         } else {
             Some(crate::view::reader::Reader::new(id, session.file.clone(), session.cwd.clone(), wake))
         };
+    }
+
+    /// Whether the details panel (with the selected session's counts) is on screen.
+    pub(crate) fn details_shown(&self) -> bool {
+        !self.terminal_shown() && !self.tabs.workers_shown()
+    }
+
+    /// The selected session's counts again, when they went stale while the panel was hidden or
+    /// were counted less than `session_size::RECOUNT` ago (the running poll asks every 5 s).
+    pub(crate) fn recount_if_due(&mut self, now: Instant) {
+        let shown = self.details_shown();
+        let Some(session) = self.selected_session().cloned() else { return };
+        if self.session_size.recount_due(&session.file, now, shown) {
+            let wake = self.wake_fn();
+            self.session_size.count(&session, self.source.is_demo(), wake);
+        }
     }
 
     pub fn running_of(&self, id: &str) -> Option<&Running> {

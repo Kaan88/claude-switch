@@ -828,7 +828,17 @@ Rendered Markdown retains the renderer's existing fenced-code syntax highlightin
 
 Only the visible pane requests polling: on terminal output, with a 500 ms fallback. Reader and
 picture work run off the window thread; worker results wake the window rather than making it redraw
-every poll. Image bytes are decoded with `mdshared-text`'s existing PNG/JPEG decoder and cached for
+every poll. The tick that polls it and runs Chat's gate (`session_tick`) runs after each input
+event, message and wake that leads to a frame, never inside a draw: a redraw asked for from a draw
+starts the next frame at once, and animation frames (a caret, a spinner) need no tick. The gate's
+own timing is its wakes (250 ms while a send or a queue waits, the quiet time, the stage
+deadlines); a goal is looked at once a second, and on every tick only while a reminder or a
+cleared goal's notice is on its way (owner's approval of the CPU review, 2026-12-01). Output that
+changes no row of the screen (Claude Code's spinner in the title) is not hashed for Chat's quiet
+time nor scanned for a permission prompt, and a title change alone does not rebuild the session
+list. The app's settings (`showUsage`, asked on every event) and an account's `settings.json` (for
+the context limit a goal checks) are read again only when the file's write time or length changes,
+or two seconds after the last read; a subagent's `.meta.json` only when it changed. Image bytes are decoded with `mdshared-text`'s existing PNG/JPEG decoder and cached for
 inline previews and an enlarged overlay. Pictures (pasted ones, those in an expanded tool row, and
 tool-result pictures under the answer, where they were a "Picture" chip before) are thumbnails in a
 fixed 240 × 180 slot so a late decode never moves the conversation; the picture keeps its aspect,
@@ -2251,7 +2261,10 @@ input plus cache-read and cache-creation input. **Output so far** sums the lates
 for each assistant message ID. Missing fields are optional; absent context uses visible conversation
 characters / 4, and messages missing output contribute their visible assistant characters / 4.
 An estimate is marked **about**. Results are cached in memory by path, file size and modification
-time, also invalidated when the subagent directory's modification time changes. Demo uses synthetic
+time, also invalidated when the subagent directory's modification time changes. A growing
+transcript is counted again at most every 30 s and only while the details panel is on screen; the
+counts shown stay meanwhile, and a count that raced an append keeps them (2026-12-01; a count
+reads the whole file, 0.5 to 1.5 s on 120 to 167 MB, and was restarted every 5 s while it grew). Demo uses synthetic
 JSONL without touching the listed paths.
 `--demo --demo-search "width splitter"` opens the Sessions tab with an example search.
 

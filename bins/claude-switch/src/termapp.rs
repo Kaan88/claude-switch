@@ -32,6 +32,9 @@ pub struct Woken {
     pub rects: Vec<Rect>,
     pub all: bool,
     pub strip: bool,
+    /// A tab's program ended: the session list (which shows what runs) is projected again. A
+    /// title alone does not (Claude Code's spinner changes it several times a second).
+    pub list: bool,
     pub output: bool,
     /// The shown tab's cursor moved or changed: its blink starts again, on.
     pub cursor: bool,
@@ -304,11 +307,17 @@ impl AppState {
             {
                 sign_ins.push(slug.clone());
             }
+            let dirty = tab.term.screen.take_dirty();
             if let Some(pane) = &mut tab.pane {
-                let bell = tab.attention.terminal(&mut tab.term.screen, r.output, focused && shown == Some(tab.id));
-                pane.chat.output_on(Instant::now(), r.output, bell, &tab.term.screen);
+                // Output that changed no row (Claude Code's spinner in the title) cannot have
+                // changed what either reads from the screen.
+                let rows = !dirty.is_empty();
+                let bell =
+                    tab.attention.terminal(&mut tab.term.screen, r.output && rows, focused && shown == Some(tab.id));
+                pane.chat.output_rows(Instant::now(), r.output, rows, bell, &tab.term.screen);
             }
             w.strip |= r.ended;
+            w.list |= r.ended;
             let mut panes_output = false;
             for (_, t) in &mut tab.panes.extra {
                 let r = t.pump();
@@ -326,7 +335,6 @@ impl AppState {
                 w.strip |= title != tab.program_title;
                 tab.program_title = title;
             }
-            let dirty = tab.term.screen.take_dirty();
             if shown != Some(tab.id) || !r.output {
                 continue;
             }
@@ -711,8 +719,10 @@ impl AppState {
     pub fn term_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let w = self.pump_terms();
         self.attention_tick(cx);
-        if w.output {
-            self.session_tick(cx, true);
+        // Output of the tab shown, or a title or end that redraws the strip: the tick a frame used
+        // to run. A hidden tab's output alone ticks at the wakes, as it did.
+        if w.output || w.strip || w.all {
+            self.session_tick(cx, w.output);
         }
         // Only a cursor that changed starts its blink again. A program that repaints around a
         // parked cursor (Claude Code's counter while it works) would otherwise cut every off
@@ -729,10 +739,10 @@ impl AppState {
         }
         if w.strip {
             cx.request_redraw(crate::tabs::strip_rect(TITLE_H, cx.size().0));
-            if !self.terminal_shown() {
-                self.rebuild_view();
-                cx.request_redraw(self.list_area);
-            }
+        }
+        if w.list && !self.terminal_shown() {
+            self.rebuild_view();
+            cx.request_redraw(self.list_area);
         }
     }
 
