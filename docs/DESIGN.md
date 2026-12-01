@@ -792,17 +792,18 @@ and sidecar metadata over 1 MiB is ignored.
 
 **Agent cards.** Chat's Details › Background and the terminal's Agents page use the same cards:
 title, type and model when known, depth, tool-call count, elapsed time, last tool and status.
-Click a card to open the agent's transcript. Both lists put running agents first, then sort each
+Click a card to open the agent's transcript. Both lists put running and waiting agents first, then sort each
 group by start time, newest first. Agents without a recorded start go last in their group.
 An update elsewhere in the conversation does not cancel a press on an agent card. Releasing
 over a different agent after the cards move, or after following a different session, opens nothing.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
-conversation, the Agents page) says one of running, finished or stopped (the word "Interrupted"
-or "Failed" when that is how it stopped) in a word beside its mark (◉, ✓, ■), and `?` Unknown only
+conversation, the Agents page) says one of running, waiting, finished or stopped (the word "Interrupted"
+or "Failed" when that is how it stopped) in a word beside its mark (◉, ◐, ✓, ■), and `?` Unknown only
 when nothing tells. Chat's card tooltip says where the state was read, and both panes explain
 Unknown on the card. Claude Code 2.1.332 marks only an end: its sidecar (`agent-<id>.meta.json`)
-gets `finished: true` when the agent ends (also when it is stopped) and `stoppedByUser` or
+gets `finished: true` when the agent ends (also when it is stopped, and also when it starts
+waiting on its own background work) and `stoppedByUser` or
 `sweptByStop` for a stop, never `finished: false`, and an agent stopped from its list or cut off by
 a closed session may get no mark at all. The reader takes an agent's end from, first to last: a
 `<task-notification>` whose `<task-id>` is the agent's id (`completed`, `failed`, `killed` or
@@ -827,6 +828,48 @@ launch alone cannot tell whether an agent survived a closed session. Once the ta
 neither a pending call, a recent write, nor a stale Running row can keep the agent marked Running.
 If its ending is missing, the card says Unknown and explains that Claude Code exited. These
 fallbacks are for display; the goal and permission checks do not use them.
+
+**Waiting** (owner, 2026-12-01). An agent that stops while its own shells, monitors or agents still
+run leaves its own transcript ending in `end_turn` with no call, which alone reads Finished. Claude
+Code says so in a `<task-notification>` for the agent's task id with the summary `Agent "X" is
+waiting on its own background work` and a note beginning "This agent stopped with background work of
+its own still running" (the same task id notifies again when it really ends). The reader keeps the
+position of the newest such notice by task id (either text counts, in all three record shapes: a user
+record, a `task_notification` system record, a `queued_command` attachment; a notice comes as a user
+record and again as an attachment, so order is the position in the file, never the timestamp). The
+agent is waiting while that notice is newer than any later notification (`completed` is Finished,
+`failed` Failed, `killed` or `stopped` Stopped) or successful TaskStop of the id. A TaskStop
+is recorded on its own, wherever it is read, and ends a wait only when it is newer than the notice
+(source `Stop`), so paging history in later gives the same answer. A notice written after a stop
+(one queued before it and delivered late, seen in two recorded agents) does not reopen the agent
+unless a SendMessage to its id lies between the two, the only way a stopped agent resumes. The notice counts only while the
+agent's own newest record is still its final answer: if its file shows it working again (a call, a
+new write) it is Running by the usual evidence, and a notification older than the notice is ignored.
+A wait takes the
+place of the result, sidecar and own-transcript ends and shows no end (`Subagent::waiting`). Without
+a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch rules (a shell's
+`backgroundTaskId`, "Monitor started (task X, ...)", `async_launched` agents and workflows; a
+`<task-notification>` or TaskStop in that file closes one): launches still open after its final
+answer also mean Waiting, unless a notification, result or sidecar ended it. This applies only to
+agents with no sidecar end, and a sidecar end suppresses it on purpose: 2.1.332 writes
+`finished: true` when an agent starts waiting too (208 of 232 recorded waiting agents), and the
+agent's own file does not record the end of work that finished after it stopped, so it would hold
+launches open for good. The card says Waiting
+with a half-filled mark, is sorted, counted and timed with the running (display only: `Status::active`), is not "ended" so a
+message can be sent to it as to a running one (the terminal's list must still show it; the card shows Waiting over the list's Running, but the
+gates still read the list's Running through `Status::recorded`), and the terminal's own Stopped
+word still wins. When the tab's Claude Code process has exited, or was resumed in a new process
+after the agent's last record, it is Unknown, "Claude Code exited while it waited on its own
+background work", for nothing will report. With no tab at all (a session opened from history,
+or run outside Switch) and no list, a waiting agent shows Waiting only while its own transcript was
+written in the past two minutes; otherwise it is Unknown ("It was waiting ... when last recorded"),
+as every other active state needs fresh evidence. An agent whose own file ends on a hand-back result with
+`toolEndsTurn` (no text after it) counts as stopped for the notice, as one with a final answer does;
+a Monitor's expiry event (no status) closes it. The goal, handover and send gates are unchanged:
+`Status::running` is Running only. Two readings keep main's result: the goal's launch gate reads
+`Subagent::held_end` (the end a wait took the place of), so a wait without one holds the goal as
+Unknown did; and the permission-prompt check (`subagent_may_prompt`) counts a waiting agent as not
+ended, so a call whose agent waits is not assumed alone (a waiting agent may resume and ask).
 
 Chat and Session view use the same conversation projection, painting and input. Prompts sit in
 right-aligned tinted bubbles; cardless answers use a palette-accent Claude mark and body-size prose

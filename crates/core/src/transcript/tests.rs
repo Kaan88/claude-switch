@@ -59,7 +59,9 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("cs-transcript-{}-{nonce}", std::process::id()));
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("cs-transcript-{}-{nonce}-{n}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -1077,7 +1079,7 @@ fn an_agents_handback_supplies_one_report_row_and_its_mirror_only_sets_status() 
                 ItemKind::Assistant { thought: false, markdown: "Thanks for the report.".into() },
             ]
         );
-        assert_eq!(reader.view.background.agent_end("a1"), Some(AgentEnd::Finished));
+        assert_eq!(reader.view.background.agent_end("a1"), Some((AgentEnd::Finished, EndSource::Notification)));
         assert_eq!(reader.chat().prompt, None);
     }
 }

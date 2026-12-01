@@ -482,7 +482,7 @@ impl Ui {
             let used = p.measure(Face::Semibold, 13.0, title).min((room - word).max(room * 0.5));
             p.text(Face::Semibold, 13.0, x + 72.0, top + 13.0, title, pal.text, used);
             if let Some(s) = state.filter(|_| word < room) {
-                let ink = if s.running() { pal.accent } else { pal.muted };
+                let ink = if s.active() { pal.accent } else { pal.muted };
                 let label = format!("{}  {}", s.mark(), s.word);
                 p.text(Face::Ui, 12.0, x + 72.0 + used + 14.0, top + 13.0, &label, ink, room - used - 14.0);
             }

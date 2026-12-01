@@ -24,7 +24,7 @@ fn timestamp(raw: Option<&str>) -> Option<i64> {
 pub(super) fn ordered(model: &Model) -> Vec<(usize, &Subagent, Status)> {
     let mut agents: Vec<_> =
         model.agents.iter().enumerate().map(|(i, agent)| (i, agent, model.agent_status(agent))).collect();
-    agents.sort_by_cached_key(|(_, a, status)| (!status.running(), Reverse(timestamp(a.started_at.as_deref()))));
+    agents.sort_by_cached_key(|(_, a, status)| (!status.active(), Reverse(timestamp(a.started_at.as_deref()))));
     agents
 }
 
@@ -61,7 +61,7 @@ impl Card {
             info.push(format!("depth {depth}"));
         }
         info.push(format!("{} tool call{}", agent.tool_calls, if agent.tool_calls == 1 { "" } else { "s" }));
-        if !status.running()
+        if !status.active()
             && let (Some(start), Some(last)) = (start, timestamp(agent.last_activity_at.as_deref()))
             && last >= start
         {
@@ -81,7 +81,7 @@ impl Card {
     }
 
     pub fn has_timer(&self) -> bool {
-        self.status.running() && self.start.is_some()
+        self.status.active() && self.start.is_some()
     }
 
     pub fn detail_rect(frame: Rect) -> Rect {
@@ -92,7 +92,7 @@ impl Card {
     pub fn paint_heading(&self, p: &mut Painter, pal: &Palette, frame: Rect, hot: bool, opens: bool) {
         p.frame(frame, 7.0, if hot { pal.hover } else { pal.pane }, pal.line);
         let mut label = format!("{}  {}", self.status.mark(), self.status.word);
-        if let Some(start) = self.start.filter(|_| self.status.running())
+        if let Some(start) = self.start.filter(|_| self.status.active())
             && let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH)
             && let Some(elapsed) = (since_epoch.as_millis() as i64).checked_sub(start).filter(|&ms| ms >= 0)
         {
@@ -102,7 +102,7 @@ impl Card {
         let sw = (p.measure(Face::Ui, 11.5, &label) + 10.0).min(detail.w * 0.6);
         let title = if opens { format!("{}  ›", self.title) } else { self.title.clone() };
         let ink = match self.status.state {
-            State::Running => pal.accent,
+            State::Running | State::Waiting => pal.accent,
             State::Finished | State::Stopped => pal.muted,
             State::Unknown => pal.text,
         };
@@ -117,6 +117,7 @@ mod tests {
     use super::*;
     use crate::view::agent_status::Listed;
     use crate::view::model::Source;
+    use claude_switch_core::transcript::{AgentEnd, EndSource};
 
     #[test]
     fn a_long_last_call_is_cut_to_its_first_line_with_an_ellipsis() {
@@ -145,5 +146,28 @@ mod tests {
         ];
         model.set_listed([("older-running".into(), Listed::Running)].into());
         assert_eq!(ordered(&model).into_iter().map(|(i, _, _)| i).collect::<Vec<_>>(), [2, 5, 4, 3, 1, 0]);
+    }
+
+    #[test]
+    fn a_waiting_agent_is_sorted_with_the_running_not_under_the_finished() {
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        let agent = |id: &str, started: &str, waiting| Subagent {
+            id: id.into(),
+            started_at: Some(started.into()),
+            waiting,
+            recently_written: waiting,
+            ..Subagent::default()
+        };
+        model.agents = vec![
+            agent("old-waiting", "2026-11-30T00:00:00.001Z", true),
+            agent("newer-done", "2026-11-30T00:00:00.009Z", false),
+            agent("running", "2026-11-30T00:00:00.005Z", false),
+        ];
+        model.agents[1].end = Some((AgentEnd::Finished, EndSource::Notification));
+        model.set_listed([("running".into(), Listed::Running)].into());
+        let order = ordered(&model);
+        assert_eq!(order.iter().map(|(i, _, _)| *i).collect::<Vec<_>>(), [2, 0, 1]);
+        assert_eq!(order[1].2.word, "Waiting");
+        assert!(Card::new(order[1].1, order[1].2).has_timer(), "a waiting agent still counts its time");
     }
 }

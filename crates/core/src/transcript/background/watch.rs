@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{agent_waiting, mcp_start, start, status, status_xml, stopped_id, valid_id};
+use super::{header, mcp_start, start, status, status_xml, stopped_id, valid_id, waiting_notice};
 use crate::transcript::{LineKind, blocks, chat, flag, incoming, message_line_with_meta, tail, tool_use};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,13 +159,15 @@ impl Work {
         if let Some(payload) = incoming::task_payload(kind, record) {
             let header = super::header(payload);
             let field = |name| incoming::field(header, name);
-            if !agent_waiting(field("summary")) && field("status").and_then(|s| status(s, None)).is_some() {
+            if !waiting_notice(field("summary"), field("note"))
+                && field("status").and_then(|s| status(s, None)).is_some()
+            {
                 self.report(field("task-id"), field("tool-use-id"), time(record));
             }
             return;
         }
         if kind == LineKind::System && record["subtype"] == "task_notification" {
-            if !agent_waiting(record["summary"].as_str())
+            if !waiting_notice(record["summary"].as_str(), record["note"].as_str())
                 && record["status"].as_str().and_then(|s| status(s, None)).is_some()
             {
                 let task = record["task_id"].as_str().or(record["taskId"].as_str());
@@ -276,8 +278,13 @@ impl Work {
                 if stop && stopped_id("", structured, &task)
                     || chat::result_text(content).any(|text| {
                         stop && stopped_id(text, structured, &task)
-                            || status_xml(text)
-                                .is_some_and(|(id, _)| id == task && !agent_waiting(incoming::field(text, "summary")))
+                            || status_xml(text).is_some_and(|(id, _)| {
+                                id == task
+                                    && !waiting_notice(
+                                        incoming::field(text, "summary"),
+                                        incoming::field(header(text), "note"),
+                                    )
+                            })
                     }) =>
             {
                 self.ended(Some(&task), None);

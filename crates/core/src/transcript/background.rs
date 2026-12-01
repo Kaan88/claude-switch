@@ -11,9 +11,11 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::incoming::{field, result};
-use super::{AgentEnd, ItemId, ToolState, chat};
+use super::{AgentEnd, EndSource, ItemId, ToolState, chat};
 
+mod sidechain;
 mod watch;
+pub(super) use sidechain::Sidechain;
 pub use watch::{BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +140,26 @@ pub(super) struct Background {
     /// The newest `<task-notification>` status by task id. A background agent's task id is its
     /// agent id (the `agent-<id>.jsonl` file's).
     agent_ends: BTreeMap<String, (ItemId, AgentEnd)>,
+    /// The newest "is waiting on its own background work" notice by task id: where it stands in
+    /// the transcript. Claude Code writes it each time an agent stops while its own shells,
+    /// monitors or agents still run, and the same task id notifies again when it really ends.
+    /// Ordered by position, never by time: one notice comes as a user record and again as a queued
+    /// attachment, a moment apart (owner, 2026-12-01).
+    agent_waits: BTreeMap<String, ItemId>,
+    /// The newest successful TaskStop by task id, whether or not a notice is known yet: history
+    /// pages in backwards, so a stop may be read before the notice it ends (owner: order by
+    /// position, never by read order).
+    agent_stops: BTreeMap<String, ItemId>,
+    /// Where each SendMessage to an agent id stands. A stopped agent comes back only by one, so a
+    /// waiting notice written after a stop (a queued one delivered late) reopens the agent only
+    /// when a message lies between the two.
+    agent_sends: BTreeMap<String, std::collections::BTreeSet<ItemId>>,
+    /// The `name` an Agent call was given, by its tool call id, and (once it launched in the
+    /// background) by the agent id: SendMessage may address an agent by either.
+    agent_call_names: BTreeMap<String, String>,
+    agent_names: BTreeMap<String, String>,
+    /// The agent a launch result named, by the Agent call's id, so a name read after it still links.
+    agent_launch_ids: BTreeMap<String, String>,
 }
 
 struct McpStart {
@@ -210,8 +232,20 @@ impl Background {
         if name.starts_with("mcp__") {
             self.mcp_calls.insert(tool.into(), (item, timestamp.and_then(chat::clock_ms)));
         }
+        if name == "SendMessage"
+            && let Some(to) =
+                input["to"].as_str().or(input["recipient"].as_str()).filter(|s| !s.is_empty() && s.len() <= 128)
+        {
+            self.agent_sends.entry(to.into()).or_default().insert(item);
+        }
         if matches!(name, "Agent" | "Task") {
             self.agent_calls.insert(tool.into(), input["run_in_background"] == true);
+            if let Some(name) = input["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 128) {
+                self.agent_call_names.insert(tool.into(), name.into());
+                if let Some(id) = self.agent_launch_ids.get(tool) {
+                    self.agent_names.insert(id.clone(), name.into());
+                }
+            }
         }
         if matches!(name, "Bash" | "PowerShell")
             && let Some(command) = input["command"].as_str()
@@ -256,6 +290,12 @@ impl Background {
                 && self.launched.get(id).is_none_or(|(old, _)| *old < at)
             {
                 self.launched.insert(id.into(), (at, kind));
+                if kind == LaunchKind::Agent {
+                    self.agent_launch_ids.insert(tool.into(), id.into());
+                }
+                if let Some(name) = self.agent_call_names.get(tool).cloned() {
+                    self.agent_names.insert(id.into(), name);
+                }
             }
         }
         // A stop of any background task names it (`task_id`, `task_type`): it is over, as after
@@ -265,6 +305,11 @@ impl Background {
             && stopped_id(&details.text, structured, id)
         {
             let id = id.clone();
+            // A stop of an agent that waited ends it: nothing else would say so. Kept on its own,
+            // judged against the notice only when both are known (`agent_end`).
+            if valid_id(&id) && self.agent_stops.get(&id).is_none_or(|old| *old < at) {
+                self.agent_stops.insert(id.clone(), at);
+            }
             self.note_notification(at, &id, Some("stopped"), details.timestamp.as_deref());
             self.status(at, &id, ShellStatus::Killed, details.timestamp.as_deref());
         }
@@ -302,9 +347,58 @@ impl Background {
         })
     }
 
-    /// The newest notification's end for this task id.
-    pub(super) fn agent_end(&self, id: &str) -> Option<AgentEnd> {
-        self.agent_ends.get(id).map(|(_, end)| *end)
+    /// The agent's end from the session: the newest notification, or a TaskStop that came after
+    /// its newest waiting notice (a stop is then the only end there is). A notification older
+    /// than the newest notice was overtaken: the agent went on working after it.
+    pub(super) fn agent_end(&self, id: &str) -> Option<(AgentEnd, EndSource)> {
+        let wait = self.agent_waits.get(id);
+        let note = self.agent_ends.get(id).filter(|(at, _)| wait.is_none_or(|wait| wait < at));
+        let stop = self.agent_stops.get(id).filter(|_| wait.is_some_and(|wait| self.stop_ends(id, wait)));
+        match (note, stop) {
+            (Some((at, end)), Some(stop)) if at > stop => Some((*end, EndSource::Notification)),
+            (_, Some(_)) => Some((AgentEnd::Stopped, EndSource::Stop)),
+            (Some((_, end)), None) => Some((*end, EndSource::Notification)),
+            (None, None) => None,
+        }
+    }
+
+    /// The agent's newest notice says it waits on its own background work, and no later
+    /// notification or stop ended it.
+    pub(super) fn agent_waiting(&self, id: &str) -> bool {
+        let Some(wait) = self.agent_waits.get(id) else { return false };
+        let ended = |at: Option<&ItemId>| at.is_some_and(|at| at > wait);
+        !ended(self.agent_ends.get(id).map(|(at, _)| at)) && !self.stop_ends(id, wait)
+    }
+
+    /// The agent's stop ends the wait at `wait`: the stop is newer, or the notice came after it
+    /// with no SendMessage between (a late delivery of a notice queued before the stop).
+    fn stop_ends(&self, id: &str, wait: &ItemId) -> bool {
+        let Some(stop) = self.agent_stops.get(id) else { return false };
+        wait < stop || !self.resumed_between(id, stop, wait)
+    }
+
+    /// A SendMessage to the agent, by its id or by the name it was launched with, lies in `from..to`.
+    fn resumed_between(&self, id: &str, from: &ItemId, to: &ItemId) -> bool {
+        let sent = |to_whom: &str| {
+            from < to && self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(from..to).next().is_some())
+        };
+        sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name))
+    }
+
+    /// A successful TaskStop of the agent that no SendMessage has undone since.
+    pub(super) fn agent_stopped(&self, id: &str) -> bool {
+        let Some(stop) = self.agent_stops.get(id) else { return false };
+        let sent =
+            |to_whom: &str| self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(stop..).next().is_some());
+        !(sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name)))
+    }
+
+    fn note_wait(&mut self, at: ItemId, id: Option<&str>) {
+        if let Some(id) = id.filter(|id| valid_id(id))
+            && self.agent_waits.get(id).is_none_or(|old| *old < at)
+        {
+            self.agent_waits.insert(id.into(), at);
+        }
     }
 
     fn note_agent(&mut self, at: ItemId, id: &str, status: &str) {
@@ -361,7 +455,11 @@ impl Background {
         let attachment = &value["attachment"];
         if let Some(raw) = task_payload {
             let head = header(raw);
-            if agent_waiting(field(head, "summary")) || field(head, "status").and_then(|s| status(s, None)).is_none() {
+            if waiting_notice(field(head, "summary"), field(head, "note")) {
+                self.note_wait(at, field(head, "task-id"));
+                return true;
+            }
+            if field(head, "status").and_then(|s| status(s, None)).is_none() {
                 return true;
             }
             if let Some((id, status)) = status_xml(head) {
@@ -379,12 +477,14 @@ impl Background {
             return true;
         }
         if value["type"] == "system" && value["subtype"] == "task_notification" {
-            if agent_waiting(value["summary"].as_str())
-                || value["status"].as_str().and_then(|s| status(s, None)).is_none()
-            {
+            let task = value["task_id"].as_str().or_else(|| value["taskId"].as_str());
+            if waiting_notice(value["summary"].as_str(), value["note"].as_str()) {
+                self.note_wait(at, task);
                 return true;
             }
-            let task = value["task_id"].as_str().or_else(|| value["taskId"].as_str());
+            if value["status"].as_str().and_then(|s| status(s, None)).is_none() {
+                return true;
+            }
             if let Some((id, status)) = task.zip(
                 value["status"]
                     .as_str()
@@ -556,6 +656,13 @@ fn agent_waiting(summary: Option<&str>) -> bool {
         let line = line.trim().trim_end_matches('.');
         line.starts_with("Agent \"") && line.ends_with("\" is waiting on its own background work")
     })
+}
+
+/// A notice that an agent stopped with background work of its own still running: by its summary
+/// or, should a later Claude Code reword that, by its note (2.1.332 writes both).
+pub(super) fn waiting_notice(summary: Option<&str>, note: Option<&str>) -> bool {
+    agent_waiting(summary)
+        || note.is_some_and(|note| note.trim().starts_with("This agent stopped with background work of its own"))
 }
 
 /// `MCP tool "server/tool" started server-side task JOB. It was moved to the background as task

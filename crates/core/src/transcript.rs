@@ -182,10 +182,28 @@ pub struct Subagent {
     pub pending_call_ms: Option<i64>,
     pub spawn_depth: Option<u64>,
     pub tool_use_id: Option<String>,
+    /// It stopped with background work of its own still running (its shells, monitors or agents)
+    /// and may resume when that reports: the session's notice says so, or its own transcript
+    /// ends with open launches. Then `end` is `None` (owner, 2026-12-01).
+    pub waiting: bool,
+    /// Where the wait comes from; `None` when it does not wait.
+    pub wait_source: Option<WaitSource>,
+    /// The end the wait took the place of (a result, sidecar, final answer): what the agent
+    /// would have shown without it. The goal gate reads it so a wait changes nothing there.
+    pub held_end: Option<(AgentEnd, EndSource)>,
     pub started_at: Option<String>,
     pub last_activity_at: Option<String>,
     pub tool_calls: usize,
     pub last_tool_summary: Option<String>,
+}
+
+/// What says a subagent waits on its own background work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSource {
+    /// The session's notification.
+    Notice,
+    /// Only its own transcript: launches left open after its final answer.
+    OwnFile,
 }
 
 /// How a subagent's work ended. Claude Code 2.1.332 writes `finished: true` into the agent's
@@ -207,6 +225,8 @@ pub enum AgentEnd {
 pub enum EndSource {
     /// The `<task-notification>` a background agent reports through.
     Notification,
+    /// A successful TaskStop of an agent that waited on its own work (no notification follows).
+    Stop,
     /// The result of the Agent call that ran it in the foreground.
     Result,
     /// Claude Code's `agent-<id>.meta.json` (`finished`, `stoppedByUser`, `sweptByStop`).
@@ -551,14 +571,15 @@ impl Reader {
                 agent.info.tool_use_id = string(&meta["toolUseId"]);
                 agent.sidecar_stamp = stamp;
             }
-            let (info, end) = (&mut agent.info, &mut agent.transcript_end);
+            let (info, end, turn_ended) = (&mut agent.info, &mut agent.transcript_end, &mut agent.turn_ended);
             let floor_ms = agent.read_floor_ms;
             let mut appended = false;
             let complete = agent.tail.append_until(
                 || false,
                 |_, line| {
                     if let Some(line) = line {
-                        agent_line(info, end, &mut agent.calls, floor_ms, line);
+                        agent_line(info, end, turn_ended, &mut agent.calls, floor_ms, line);
+                        agent.sidechain.line(line);
                         appended = true;
                     }
                 },
@@ -571,7 +592,7 @@ impl Reader {
                 agent.info.tool_pending = agent.calls.pending();
                 agent.info.pending_call_ms = agent.calls.newest_pending_ms();
             }
-            agent.info.end = agent.end(&self.view);
+            agent.settle(&self.view);
             agent.info.recently_written = agent.info.end.is_none()
                 && agent
                     .tail
@@ -598,10 +619,11 @@ impl Reader {
     /// The agents' ends again, after the session's own records changed (a notification, a result).
     fn settle_agents(&mut self, changes: &mut Changes) {
         for agent in self.agents.values_mut() {
-            let end = agent.end(&self.view);
-            changes.subagents_changed |= agent.info.end != end;
-            agent.info.end = end;
-            if end.is_some() {
+            let key = |a: &Subagent| (a.end, a.waiting, a.held_end, a.wait_source);
+            let before = key(&agent.info);
+            agent.settle(&self.view);
+            changes.subagents_changed |= before != key(&agent.info);
+            if agent.info.end.is_some() {
                 agent.info.recently_written = false;
             }
         }
@@ -617,7 +639,11 @@ struct AgentFollow {
     /// What the newest record of the agent's own transcript says: its final answer, an Esc, or
     /// nothing (it was mid-step).
     transcript_end: Option<AgentEnd>,
+    /// Its newest record is a tool result that ends the turn (a hand-back with no text after it).
+    turn_ended: bool,
     calls: decode::AgentCalls,
+    /// Background work its own transcript started and nothing in it has closed.
+    sidechain: background::Sidechain,
     /// Undated records existed no earlier than file creation, or the poll before their append.
     read_floor_ms: Option<i64>,
 }
@@ -637,19 +663,57 @@ impl AgentFollow {
             sidecar_end: None,
             sidecar_stamp: None,
             transcript_end: None,
+            turn_ended: false,
             calls: decode::AgentCalls::default(),
+            sidechain: background::Sidechain::default(),
         }
+    }
+
+    /// Its end and whether it waits, from the files read so far. A wait takes the place of an end
+    /// the agent's own files give (its result, sidecar, final answer), never of a later
+    /// notification or stop.
+    fn settle(&mut self, view: &View) {
+        let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
+        // Claude Code marks the sidecar finished when the agent starts to wait, so once the notice
+        // is known and the agent's file shows it working again, that mark is no end.
+        let resumed = view.background.agent_waiting(&self.info.id) && !stopped;
+        let end = self.end(view, resumed);
+        // The notice says it may resume on its own: it counts only while the agent's own newest
+        // record is still its final answer. Once its file shows it working again it falls through
+        // to the running evidence, and `end` ignores an end the notice overtook.
+        // A sidecar stop mark can only have been written after the agent stopped (a finish mark
+        // is also written when it waits), so it ends a wait the notice alone still claims.
+        let session =
+            view.background.agent_waiting(&self.info.id) && stopped && self.sidecar_end != Some(AgentEnd::Stopped);
+        // Without the session's notice, open launches in its own file count after its final
+        // answer, unless something firmer (a notification, a result, its sidecar) ended it.
+        let own = self.sidechain.open()
+            && !view.background.agent_stopped(&self.info.id)
+            && (matches!(end, Some((AgentEnd::Finished, EndSource::Transcript))) || (end.is_none() && self.turn_ended))
+            && stopped;
+        self.info.waiting = session || own;
+        self.info.wait_source = if session {
+            Some(WaitSource::Notice)
+        } else if own {
+            Some(WaitSource::OwnFile)
+        } else {
+            None
+        };
+        self.info.end = if self.info.waiting { None } else { end };
+        self.info.held_end = if self.info.waiting { end } else { None };
     }
 
     /// The session's notification first (a background agent's own report), then its foreground
     /// call's result, then the sidecar, then the end of its own transcript.
-    fn end(&self, view: &View) -> Option<(AgentEnd, EndSource)> {
+    fn end(&self, view: &View, resumed: bool) -> Option<(AgentEnd, EndSource)> {
         let result = || view.agent_results.get(self.info.tool_use_id.as_deref()?).map(|(_, end)| *end);
         view.background
             .agent_end(&self.info.id)
-            .map(|end| (end, EndSource::Notification))
             .or_else(|| result().map(|end| (end, EndSource::Result)))
-            .or(self.sidecar_end.map(|end| (end, EndSource::Sidecar)))
+            .or(self
+                .sidecar_end
+                .filter(|end| !(resumed && *end == AgentEnd::Finished))
+                .map(|end| (end, EndSource::Sidecar)))
             .or(self.transcript_end.map(|end| (end, EndSource::Transcript)))
     }
 }
@@ -1459,3 +1523,5 @@ mod active_pages_tests;
 mod active_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod waiting_tests;

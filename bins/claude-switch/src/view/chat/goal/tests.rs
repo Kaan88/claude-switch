@@ -2844,6 +2844,37 @@ fn a_turn_a_question_or_work_left_running_keeps_a_tab_from_resting_and_a_typed_l
     assert_eq!(unrest(&mut f, false), Some("a rename is on its way"));
 }
 
+/// A waiting agent the terminal's list still shows running is held for like a running one: the
+/// waiting state is for what is shown, the gates read the recorded state (review, 2026-12-01).
+#[test]
+fn a_waiting_agent_the_list_shows_running_still_holds_the_goal() {
+    use crate::view::agent_status::Listed;
+    use claude_switch_core::transcript::Subagent;
+    let mut f = live();
+    {
+        let model = &mut f.tab().pane.as_mut().unwrap().model;
+        model.agents = vec![Subagent { id: "agent-1".into(), waiting: true, ..Subagent::default() }];
+        model.listed.insert("agent-1".into(), Listed::Running);
+    }
+    assert!(agents_running(f.tab().pane.as_ref().unwrap()));
+    assert_eq!(unrest(&mut f, false), Some("a subagent runs"));
+}
+
+/// A waiting agent holds the launch gate as the state it replaced did: open with no end held,
+/// closed when a result, sidecar or answer had ended it (review, 2026-12-01).
+#[test]
+fn a_waiting_agent_gives_the_launch_gate_what_it_read_before_waiting_existed() {
+    use claude_switch_core::transcript::{AgentEnd, EndSource, LaunchKind, Launched, Subagent};
+    let mut f = live();
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    let task =
+        Launched { at: ItemId { offset: 0, block: 0 }, id: "agent-1".into(), kind: LaunchKind::Agent, open: true };
+    model.agents = vec![Subagent { id: "agent-1".into(), waiting: true, ..Subagent::default() }];
+    assert_eq!(launched_open(model, &task), Some(true), "no end was held: Unknown before");
+    model.agents[0].held_end = Some((AgentEnd::Finished, EndSource::Sidecar));
+    assert_eq!(launched_open(model, &task), Some(false), "an end was held: Finished before");
+}
+
 /// A live tab that may sleep: its session verified, its account and folder known.
 fn sleepy() -> Live {
     let mut f = live();

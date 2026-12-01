@@ -450,7 +450,7 @@ impl Details {
                 self.side_lines(&mut out, p, f, width, Side::Tasks);
             }
         }
-        let running = m.agents.iter().filter(|a| m.agent_status(a).running()).count()
+        let running = m.agents.iter().filter(|a| m.agent_status(a).active()).count()
             + m.running_shells()
             + m.mcp_tasks.iter().filter(|t| m.mcp_running(t)).count();
         let background = m.agents.len() + m.shells.len() + m.mcp_tasks.len();
