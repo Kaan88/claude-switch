@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
+  terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
+  A shell keeps its own size (Shift+wheel scrolls it sideways), and anything Claude Code asks, Stop
+  and Press Enter bring Claude's terminal back, without passing it the keys meant for the shell.
+  Those keys no longer land in the message box either (Enter could send them to Claude): Chat takes
+  no key until you click, and says so.
+- **Idle Claude tabs give their memory back.** A tab hidden and idle for 5 minutes, with nothing
+  running, has its Claude Code paged out (it keeps running; Settings › Sessions to turn off). A new
+  setting there, off by default, can also make tabs idle for a while sleep: Claude Code ends and
+  resumes the session when the tab is shown, with the message box as it was. Never with work running.
+- **Less CPU while idle and while Claude works.** Chat's checks run when something happens (input,
+  output, a timer) instead of on every frame, and a frame no longer asks for the next one; settings
+  files are read only when they change; a goal is checked once a second; Claude Code's spinner in
+  the title no longer redraws the session list; a growing session's size is counted at most every
+  30 s, only while the details show.
+- **Rollover: the agent can choose the moment.** Settings › Handovers › Rollover moment: with "Chosen by
+  the agent", an agent that ends a turn with `ROLLOVER: READY` from 90% of the threshold rolls over
+  then, with its own note on top of the handover; at the threshold Switch first asks it once for that
+  note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
+  asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
+  its current tool. The default, "At the threshold", works as before, with no hooks.
 - **Smaller fixes from the review.** Settings > Claude Code > Status reads a `.claude.json` or
   `settings.json` that starts with a byte-order mark or is over 8 MiB; backups of `.claude.json`
   no longer keep an API key, the sign-in or MCP servers' secrets; two accounts that changed
@@ -24,12 +45,6 @@
   in its box or a permission mode set in Claude Code no longer sleeps, Ultracode stays on after a
   wake, and sleeping asks Claude Code to leave with `/exit` before ending it.
 
-- **Rollover: the agent can choose the moment.** Settings › Handovers › Rollover moment: with "Chosen by
-  the agent", an agent that ends a turn with `ROLLOVER: READY` from 90% of the threshold rolls over
-  then, with its own note on top of the handover; at the threshold Switch first asks it once for that
-  note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
-  asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
-  its current tool. The default, "At the threshold", works as before, with no hooks.
 - **A handover no longer leaves an empty session after `/clear` when a step runs late.** Following
   the new session gets one more try, a moment in which the session cannot be read no longer stops
   it, and a handover that stops after `/clear` waits in the new session's message box (also when
@@ -51,21 +66,10 @@
 - **A goal no longer spends a reminder** when a slash command (`/model`, `/effort`) was typed
   while the reminder's turn ran, or when two deliveries came before Switch read its status.
 
-- **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
-  terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
-  A shell keeps its own size (Shift+wheel scrolls it sideways), and anything Claude Code asks, Stop
-  and Press Enter bring Claude's terminal back, without passing it the keys meant for the shell.
-  Those keys no longer land in the message box either (Enter could send them to Claude): Chat takes
-  no key until you click, and says so.
 - **A very short terminal no longer reads as an empty prompt.** When every row above Claude Code's
   input box has text, Chat holds its sends and Stop and asks you to make the terminal taller: the
   "Recently blocked" list's footer could be cut there, where Chat's Enter would approve a call.
 - **A see-through terminal no longer shows boxes.** Dim grey text that Claude Code draws on its own background ("Shell cwd was reset...", the submitted prompt) kept its background nearly opaque and showed as a block; the toolkit now keeps one even backdrop and lifts the text's lightness instead (toolkit pin 4969c96). Not seen on a real screen yet.
-- **Less CPU while idle and while Claude works.** Chat's checks run when something happens (input,
-  output, a timer) instead of on every frame, and a frame no longer asks for the next one; settings
-  files are read only when they change; a goal is checked once a second; Claude Code's spinner in
-  the title no longer redraws the session list; a growing session's size is counted at most every
-  30 s, only while the details show.
 - **Pasting formatted text keeps its structure.** Text copied from a web page, Word or another app
   with headings, lists, bold, links, code or tables is pasted into Chat's message box as Markdown.
   Plain text, pictures and files paste as before.
@@ -77,10 +81,6 @@
   rows under its text, keeping the green or red background and without a line number; a long word
   or address breaks anywhere. Selecting and Copy still give the original lines.
 
-- **Idle Claude tabs give their memory back.** A tab hidden and idle for 5 minutes, with nothing
-  running, has its Claude Code paged out (it keeps running; Settings › Sessions to turn off). A new
-  setting there, off by default, can also make tabs idle for a while sleep: Claude Code ends and
-  resumes the session when the tab is shown, with the message box as it was. Never with work running.
 - **Chat's panel has the Session view's tabs.** Tasks, Agents, Shells, Files and Outputs, each with
   its count, replace the stacked sections; the Session view's Files page shows the lines added and
   removed as Chat did, and its Files and Outputs tabs have counts too.
