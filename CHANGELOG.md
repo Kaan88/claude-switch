@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **MCP tasks are listed with the agents.** Server-side tasks such as OpenCode jobs moved from
+  Shells to Agents (and Chat's Background section lists them after the agents). An OpenCode job's
+  row has **Output**, which opens the job in the Workers tab, where its output streams.
 - **A handover that continues in its tab no longer stops on a question to read its file.** The
   handover is pasted whole (up to 100,000 characters, up from 15,000), so the new session does not
   have to read the saved file, which Claude Code asked permission for and the new session waited on.

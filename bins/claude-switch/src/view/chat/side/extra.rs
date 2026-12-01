@@ -26,9 +26,6 @@ impl Details {
                 .then_some(())
                 .and_then(|_| Some(Action::Output(model.output_list.get(index)?.to.clone())));
         }
-        if let Some(i) = index.checked_sub(model.shells.len()) {
-            return self.mcp_action(model.mcp_tasks.get(i)?, part);
-        }
         let shell = model.shells.get(index)?;
         let key = Key::Shell(shell.tool);
         match part {
@@ -47,7 +44,7 @@ impl Details {
         }
     }
 
-    fn mcp_action(&self, task: &McpTask, part: Part) -> Option<Action> {
+    pub(super) fn mcp_action(&self, task: &McpTask, part: Part) -> Option<Action> {
         let key = Key::Mcp(task.id.clone());
         let result = task.result.is_some();
         match part {
@@ -58,11 +55,12 @@ impl Details {
             _ if !self.expanded.contains(&key) => None,
             Part::Full if result => Some(Action::McpResult(task.id.clone())),
             Part::Call => Some(Action::Jump(task.tool)),
+            Part::Workers if opencode(task) => Some(Action::WorkerJob(task.job.clone())),
             _ => None,
         }
     }
 
-    pub(super) fn extra_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32, side: Side) {
+    pub(super) fn extra_lines(&self, out: &mut Lines, _p: &mut Painter, f: &Frame<'_>, _width: f32, side: Side) {
         if side == Side::Outputs {
             for (i, output) in f.model.output_list.iter().enumerate() {
                 out.push(37.0, Line::Output(i, output.title.clone(), output.meta()));
@@ -112,16 +110,18 @@ impl Details {
             }
             self.reveal(out, &key, top);
         }
-        self.mcp_lines(out, p, f, width, now);
     }
 
-    fn mcp_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32, now: Option<i64>) {
+    /// MCP tasks (OpenCode jobs and other server-side tasks) under the agents, numbered after
+    /// them: they are agents at work too, and the owner looks for them there (2026-12-01).
+    pub(super) fn mcp_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32) {
         if f.model.mcp_tasks.is_empty() {
             return;
         }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|n| i64::try_from(n.as_millis()).ok());
         out.push(22.0, Line::Heading("MCP tasks"));
         for (i, task) in f.model.mcp_tasks.iter().enumerate() {
-            let index = f.model.shells.len() + i;
+            let index = f.model.agents.len() + i;
             let key = Key::Mcp(task.id.clone());
             let expanded = self.expanded.contains(&key);
             let running = task.status == McpStatus::Running;
@@ -135,7 +135,9 @@ impl Details {
             }
             let top = out.height - 17.0;
             let mut text = format!("Server task {}", task.job);
-            if running {
+            if running && opencode(task) {
+                text.push_str("\nIts output streams in the Workers tab.");
+            } else if running {
                 text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
             } else if let Some(summary) = &task.summary {
                 text.push('\n');
@@ -155,11 +157,19 @@ impl Details {
             if task.result.is_some() {
                 actions.push(("Full result", Part::Full));
             }
+            if opencode(task) {
+                actions.push(("Output", Part::Workers));
+            }
             actions.push(("Show call", Part::Call));
             out.push(ROW, Line::Actions(index, actions));
             self.reveal(out, &key, top);
         }
     }
+}
+
+/// A job of the OpenCode bridge: the Workers tab reads its output as it runs.
+fn opencode(task: &McpTask) -> bool {
+    task.name.starts_with("opencode/") && !task.job.is_empty()
 }
 
 /// Shows an MCP task's result, as the transcript holds it, in the viewer.

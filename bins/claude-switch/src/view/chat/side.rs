@@ -36,6 +36,8 @@ enum Part {
     Call,
     /// A section's head in Chat's panel: fold or unfold it.
     Fold,
+    /// An OpenCode job's row: its output in the Workers tab.
+    Workers,
 }
 
 impl Hit {
@@ -103,6 +105,8 @@ enum Action {
     ShellFull(ItemId),
     ShellStop(ItemId),
     McpResult(String),
+    /// The OpenCode bridge's job, by its id, shown in the Workers tab.
+    WorkerJob(String),
     /// Fold or unfold a section of Chat's panel.
     Fold(Side),
 }
@@ -203,6 +207,10 @@ impl Details {
             (_, Part::Fold) => Some(Action::Fold(side)),
             (Side::Tasks, Part::Expand) => Some(Action::Expand(task_key(i, &model.tasks.get(i)?.content))),
             (Side::Tasks, Part::Open) => model.tasks.get(i).and(plan_update(model)).map(Action::Jump),
+            // An MCP task (an OpenCode job, say) is listed with the agents, after them.
+            (Side::Agents, part) if i >= model.agents.len() => {
+                self.mcp_action(model.mcp_tasks.get(i - model.agents.len())?, part)
+            }
             (Side::Agents, Part::Open) => {
                 let agent = model.agents.get(i)?;
                 (model.agent.as_deref() != Some(agent.id.as_str())).then(|| Action::AgentTranscript(agent.id.clone()))
@@ -237,6 +245,8 @@ pub(in crate::view) enum Activated {
     None,
     Focus,
     Stop(ItemId),
+    /// Show this bridge job in the Workers tab.
+    Workers(String),
 }
 
 /// Shared for the Chat rail and the Session view's Details pages.
@@ -292,6 +302,7 @@ pub(in crate::view) fn activate(pane: &mut Pane, tab: u64, side: Side, hit: Hit)
                 return Activated::Focus;
             }
         }
+        Action::WorkerJob(job) => return Activated::Workers(job),
     }
     Activated::None
 }

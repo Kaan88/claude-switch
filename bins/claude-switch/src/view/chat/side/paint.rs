@@ -161,8 +161,7 @@ impl Details {
                 Side::Tasks => "Tasks",
                 Side::Agents => "Agents",
                 Side::Files => "Changed files · from tool results",
-                Side::Shells if f.model.mcp_tasks.is_empty() => "Background shells",
-                Side::Shells => "Background shells and MCP tasks",
+                Side::Shells => "Background shells",
                 Side::Outputs => "Session outputs",
             };
             p.text(Face::Semibold, 12.0, area.x + 12.0, area.y + 53.0, heading, pal.muted, area.w - 24.0);
@@ -532,6 +531,7 @@ impl Details {
                 {
                     out.push(agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP, Line::Agent(i));
                 }
+                self.mcp_lines(out, p, f, width);
             }
             Side::Files => {
                 for (index, file) in self.files.iter().enumerate() {

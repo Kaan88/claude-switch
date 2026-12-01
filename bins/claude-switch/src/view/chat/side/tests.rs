@@ -237,12 +237,26 @@ fn mcp_task(offset: u64, id: &str, status: McpStatus, result: Option<&str>) -> M
 }
 
 #[test]
-fn mcp_tasks_list_after_shells_and_open_their_result_or_their_call() {
+fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
+    let mut opencode = mcp_task(4, "kjob", McpStatus::Running, None);
+    opencode.name = "opencode/opencode_run".into();
+    let other = mcp_task(5, "kother", McpStatus::Running, None);
+    let mut details = Details::default();
+    for task in [&opencode, &other] {
+        details.expanded.insert(Key::Mcp(task.id.clone()));
+    }
+    assert_eq!(details.mcp_action(&opencode, Part::Workers), Some(Action::WorkerJob("job_4".into())));
+    assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in the Workers tab");
+}
+
+#[test]
+fn mcp_tasks_list_under_the_agents_and_open_their_result_or_their_call() {
     let demo = crate::demo::Transcript::new_chat().unwrap();
     let app = AppState::new(crate::source::Source::Demo, None, Default::default());
     let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
-    pane.chat.side = Side::Shells;
+    pane.chat.side = Side::Agents;
     pane.chat.layout.side = Rect::new(0.0, 0.0, 280.0, 500.0);
+    pane.model.agents.clear();
     pane.model.mcp_tasks = vec![
         mcp_task(4, "krunning", McpStatus::Running, None),
         mcp_task(2, "kdone", McpStatus::Completed, Some("# Report\n\nAll **done**.")),
@@ -252,13 +266,18 @@ fn mcp_tasks_list_after_shells_and_open_their_result_or_their_call() {
     let mut bmp = Bitmap::new(280, 500);
     let mut gfx = Gfx::new();
     let mut draw = |details: &mut Details, model: &Model| {
-        let frame = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Shells, model, demo.cwd(), None);
+        let frame = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Agents, model, demo.cwd(), None);
         details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame)
     };
     let hits = draw(details, model);
     assert_eq!(hits.len(), 4, "each task has an arrow and a name");
+    let shells = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Shells, model, demo.cwd(), None);
+    assert!(
+        details.draw(&mut Painter::new(&mut Bitmap::new(280, 500), &mut Gfx::new(), 1.0), &DARK, shells).is_empty(),
+        "not under the shells any more"
+    );
     let action =
-        |details: &Details, i, part| details.action(model, TAB, Side::Shells, hit(model, Side::Shells, i, part));
+        |details: &Details, i, part| details.action(model, TAB, Side::Agents, hit(model, Side::Agents, i, part));
     assert_eq!(
         action(details, 0, Part::Open),
         Some(Action::Jump(ItemId { offset: 4, block: 0 })),
@@ -270,13 +289,13 @@ fn mcp_tasks_list_after_shells_and_open_their_result_or_their_call() {
     let Some(Action::Expand(key)) = action(details, 1, Part::Expand) else { panic!("expected a disclosure") };
     details.toggle(key);
     let expanded = draw(details, model);
-    let full = hit(model, Side::Shells, 1, Part::Full);
-    let call = hit(model, Side::Shells, 1, Part::Call);
+    let full = hit(model, Side::Agents, 1, Part::Full);
+    let call = hit(model, Side::Agents, 1, Part::Call);
     assert!(expanded.iter().any(|(_, t)| *t == Target::Chat(Control::Detail(full))));
     assert!(expanded.iter().any(|(_, t)| *t == Target::Chat(Control::Detail(call))));
     assert_eq!(action(details, 1, Part::Call), Some(Action::Jump(ItemId { offset: 2, block: 0 })));
 
-    assert!(matches!(activate(&mut pane, TAB, Side::Shells, full), Activated::Focus));
+    assert!(matches!(activate(&mut pane, TAB, Side::Agents, full), Activated::Focus));
     assert_eq!(
         pane.ui.viewer(),
         Some(("fixture/long_job · result", "MCP task kdone · completed · from the transcript"))

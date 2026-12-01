@@ -148,6 +148,13 @@ impl AppState {
             super::side::Activated::None => {}
             super::side::Activated::Focus => self.session_view.text_focus = true,
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
+            super::side::Activated::Workers(job) => {
+                self.workers.select(&job);
+                if !self.tabs.activate(crate::tabs::WORKERS) {
+                    let off = "The Workers tab is off: turn it on in Settings to see the job's output.";
+                    self.toast(off.into(), std::time::Instant::now());
+                }
+            }
         }
     }
 
