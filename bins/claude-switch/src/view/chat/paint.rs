@@ -45,9 +45,14 @@ impl AppState {
         chat.side_hidden = !chat.side_choice.unwrap_or_else(|| details.wants_panel(model, cwd));
         if !chat.side_hidden {
             chat.details.refresh_all(&pane.model, &pane.cwd);
+            if !chat.side_picked
+                && let Some(first) = chat.details.first_side(&pane.model)
+            {
+                chat.side = first;
+            }
         }
         let running = chat.shell_count != 0 || chat.goal_line.is_some();
-        let reveal = matches!(chat.side, Side::Shells | Side::Outputs);
+        let reveal = chat.side_reveal;
         let (panel, drawer, chips, notice) = (
             !chat.side_hidden,
             chat.drawer != Drawer::Closed,

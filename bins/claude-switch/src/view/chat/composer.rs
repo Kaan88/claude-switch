@@ -1034,6 +1034,7 @@ mod tests {
         let chat = &mut super::super::readme_shots::tab(&mut st, id).pane.as_mut().unwrap().chat;
         chat.side_choice = Some(true);
         chat.side = super::super::Side::Shells;
+        chat.side_reveal = true;
         let mut animator = mdshared_ui::anim::Animator::new();
         super::super::readme_shots::frame_at(&mut st, &mut animator, std::time::Instant::now(), size);
         let l = super::super::readme_shots::tab(&mut st, id).pane.as_ref().unwrap().chat.layout;

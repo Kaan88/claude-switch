@@ -349,7 +349,7 @@ impl Ui {
             Action::Agent(id) => self.open_agent(&id, m),
             Action::Back => {
                 m.select_agent(None);
-                let page = self.agent_origin.take().unwrap_or(Page::Agents);
+                let page = self.agent_origin.take().unwrap_or(Page::Details(crate::view::chat::Side::Agents));
                 self.show(page);
             }
             Action::Picture(id, index) => self.overlay = Some(Overlay::open(m, id, index)),
@@ -443,7 +443,7 @@ impl Ui {
     /// The Agents page, for its pictures.
     #[cfg(test)]
     pub(in crate::view) fn show_agents(&mut self) {
-        self.show(Page::Agents);
+        self.show(Page::Details(crate::view::chat::Side::Agents));
     }
 
     pub(in crate::view) fn open_agent(&mut self, id: &str, model: &Model) {

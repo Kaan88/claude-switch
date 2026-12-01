@@ -148,16 +148,21 @@ pub(super) fn list_folder(root: &Path) -> Vec<String> {
 }
 
 impl Popups {
-    /// Starts listing `root` unless it is already listed or being listed.
-    pub fn want_files(&mut self, root: &Path) {
+    /// Starts listing `root` unless it is being listed, or already listed and `fresh` is false.
+    /// `fresh` (the pop-up just opened) lists again, so a file made since appears; the old list
+    /// stays until the new one arrives (review of 2026-12-01, F54).
+    pub fn want_files(&mut self, root: &Path, fresh: bool) {
         let index = &mut self.files;
-        if index.root.as_deref() == Some(root) {
+        let same = index.root.as_deref() == Some(root);
+        if same && (index.loading.is_some() || !fresh) {
             return;
         }
-        index.root = Some(root.to_path_buf());
-        index.list.clear();
+        if !same {
+            index.list.clear();
+        }
         let (tx, rx) = mpsc::channel();
         let root = root.to_path_buf();
+        let root_for_index = root.clone();
         if std::thread::Builder::new()
             .name("chat-files".into())
             .spawn(move || {
@@ -165,6 +170,8 @@ impl Popups {
             })
             .is_ok()
         {
+            // Set only once a listing started: a thread that could not start is tried again.
+            index.root = Some(root_for_index);
             index.loading = Some(rx);
         }
     }
@@ -318,11 +325,12 @@ impl Chat {
             return;
         }
         if !self.commands.open && at_token(&self.editor.text, self.editor.caret).is_some() {
-            if self.popups.open != Some(Kind::Files) {
+            let opening = self.popups.open != Some(Kind::Files);
+            if opening {
                 self.popups.selected = 0;
             }
             self.popups.open = Some(Kind::Files);
-            self.popups.want_files(cwd);
+            self.popups.want_files(cwd, opening);
         } else {
             self.popups.close();
         }
@@ -538,5 +546,36 @@ mod tests {
         assert!(chat.popup_key(&model, &KeyName::Tab, none, None));
         assert_eq!(chat.editor.text, "run the tests again");
         assert!(!chat.popup_key(&model, &KeyName::Tab, none, None));
+    }
+    #[test]
+    fn the_file_list_is_made_again_each_time_the_popup_opens() {
+        // Review of 2026-12-01, F54: a file made after the first `@` never appeared.
+        let scratch = crate::testing::Scratch::new("cs-popups-again");
+        let root = scratch.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("one.md"), b"x").unwrap();
+        let settle = |chat: &mut Chat| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while chat.popups.loading_files() {
+                chat.popups.collect();
+                assert!(std::time::Instant::now() < end, "the listing finished");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut chat = Chat::default();
+        chat.editor.insert("@");
+        chat.editor.move_to(1, false);
+        chat.popup_edited(&root);
+        settle(&mut chat);
+        assert_eq!(chat.popups.files(), ["one.md"]);
+        std::fs::write(root.join("two.md"), b"x").unwrap();
+        chat.popup_edited(&root);
+        settle(&mut chat);
+        assert_eq!(chat.popups.files(), ["one.md"], "typing in the open pop-up lists nothing again");
+        chat.popups.close();
+        chat.popup_edited(&root);
+        assert_eq!(chat.popups.files(), ["one.md"], "the old list shows until the new one arrives");
+        settle(&mut chat);
+        assert_eq!(chat.popups.files(), ["one.md", "two.md"]);
     }
 }

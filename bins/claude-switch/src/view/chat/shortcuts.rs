@@ -14,6 +14,8 @@ const UNDO: u32 = 4;
 const REDO: u32 = 5;
 /// The editor menu's entry for the goal Switch keeps (`goal`).
 const GOAL: u32 = 6;
+/// "Paste as plain text" (rich paste off for one paste).
+const PASTE_PLAIN: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MenuMode {
@@ -62,6 +64,7 @@ impl AppState {
             Item::new(0, "Cut").enabled(selected && !chat.locked()),
             Item::new(1, "Copy").enabled(selected),
             Item::new(2, "Paste").enabled(!chat.locked()),
+            Item::new(PASTE_PLAIN, "Paste as plain text").enabled(!chat.locked()),
             Item::new(3, "Select all").enabled(!chat.editor.text.is_empty()).sep(),
             Item::new(GOAL, if tab.goal.is_some() { "Edit goal…" } else { "Set goal…" }).sep(),
         ];
@@ -107,13 +110,14 @@ impl AppState {
                     0 if !chat.locked() => chat.editor_copy(true),
                     1 => chat.editor_copy(false),
                     2 if !chat.locked() => chat.paste_clipboard(false),
+                    PASTE_PLAIN if !chat.locked() => chat.paste_plain(),
                     3 => chat.editor.select_all(),
                     UNDO | REDO if !chat.locked() => {
                         chat.undo_or_redo(index == REDO);
                     }
                     _ => (),
                 }
-                if matches!(index, 0 | 2 | UNDO | REDO) {
+                if matches!(index, 0 | 2 | PASTE_PLAIN | UNDO | REDO) {
                     self.chat_editor_changed();
                 }
             }

@@ -735,7 +735,9 @@ naming another session first, or a file whose recorded folder differs, keeps the
 not yet routed, marked seen or restored.
 
 Session view has six pages over the incremental transcript reader: Conversation, Tasks, Agents,
-Shells, Files and Outputs. Chat shows the same five beside the conversation in its Details panel. Conversation
+Shells, Files and Outputs (Agents, like Chat's, is a Details page: agent cards, then the MCP tasks).
+In Chat's panel the first tab with something in it shows until the user picks one, and a panel asked
+for by the Shells chip below 900 px stays while another tab is shown. Chat shows the same five beside the conversation in its Details panel. Conversation
 opens on the newest messages and follows appends until the user scrolls back; Jump to latest resumes
 following. In Chat that is a round button at the foot of the conversation while it is scrolled back,
 in a strip of its own: no text is drawn (or taken by the pointer) under it, and the rows below the
@@ -3913,7 +3915,13 @@ carries an `<img>` and no text, and still pastes as a picture) and the HTML has 
 a plain selection or an editor's copy (only `span` and `div`) pastes as the plain text, unescaped.
 Pictures, scripts, styles and Word's conditional comments and `o:p` are left out, non-breaking
 spaces become spaces, runs of blank lines collapse. A conversion that fails or leaves nothing pastes
-the plain text. Shift+Ctrl+V (picture only) and files are unchanged.
+the plain text. Shift+Ctrl+V (picture only) and files are unchanged. Review of 2026-12-01 (F12, F13):
+htmd's backslashes are taken out of the text outside code (a path, `my_notes`, `$5` and `R&D` paste as
+copied); Google Docs' `font-weight:normal` wrapper is not bold and a one-cell table is its text;
+HTML over 1 MiB or nested over 200 deep is not converted; a paste that is only one code span or one
+fenced line (`git status`, `/model opus`) pastes as the plain text; in shell mode, and when the draft
+starts with `/` or `!`, the plain text is always used. The context menu has **Paste as plain text**
+for any other case (Ctrl+Shift+V stays picture only).
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text. Use
 Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps

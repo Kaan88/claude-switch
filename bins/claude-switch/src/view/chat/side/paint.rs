@@ -37,7 +37,7 @@ pub(in crate::view) struct Frame<'a> {
 impl<'a> Frame<'a> {
     /// One page under its heading, as the Session view shows it.
     #[cfg(test)]
-    pub(super) fn page(
+    pub(in crate::view) fn page(
         tab: u64,
         area: Rect,
         side: Side,
@@ -452,7 +452,7 @@ impl Details {
         }
         let running = m.agents.iter().filter(|a| m.agent_status(a).running()).count()
             + m.running_shells()
-            + m.mcp_tasks.iter().filter(|t| t.status == claude_switch_core::transcript::McpStatus::Running).count();
+            + m.mcp_tasks.iter().filter(|t| m.mcp_running(t)).count();
         let background = m.agents.len() + m.shells.len() + m.mcp_tasks.len();
         if background > 0 {
             let note = if running > 0 { format!("{running} running") } else { background.to_string() };

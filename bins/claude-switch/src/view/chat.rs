@@ -19,6 +19,7 @@ mod queued;
 pub(crate) mod readme_shots;
 mod recall;
 mod rename;
+mod rich_clean;
 mod rich_paste;
 mod screen_context;
 mod screen_report;
@@ -356,6 +357,12 @@ pub struct Chat {
     /// The user opened (`true`) or closed the panel: it then stays so, whatever it has to show.
     side_choice: Option<bool>,
     side: Side,
+    /// The user clicked a tab (or the Shells chip): until then the panel shows the first tab that
+    /// has something, not an empty Tasks page (review of 2026-12-01, F47).
+    side_picked: bool,
+    /// The panel was asked for by a chip (Shells) below the width that has room for it: it then
+    /// stays whichever tab is shown, until the user closes it (review of 2026-12-01, F48).
+    side_reveal: bool,
     pub(super) details: side::Details,
     shell_count: usize,
     editor: ComposerEditor,

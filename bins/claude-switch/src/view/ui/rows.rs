@@ -7,7 +7,6 @@ use claude_switch_core::transcript::{
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::theme::Palette;
 
-use super::super::agent_card;
 use super::super::links::{Files, NamedFile};
 use super::super::model::{Group, Model};
 use super::super::outputs::{Destination, Output};
@@ -23,7 +22,6 @@ pub(super) enum Id {
     Group(ItemId),
     Files(ItemId),
     Outputs(ItemId),
-    Agent(String),
     Task(usize),
     Empty,
 }
@@ -440,7 +438,6 @@ pub(super) struct Row {
     pub target: String,
     pub duration: String,
     pub open: bool,
-    pub agent_card: Option<agent_card::Card>,
     pub agent: Option<String>,
     pub tone: Tone,
     /// A folded group that holds the call the CLI offers to run in the background.
@@ -718,7 +715,6 @@ impl Rows<'_> {
             target: String::new(),
             duration: String::new(),
             open: false,
-            agent_card: None,
             agent: None,
             tone: Tone::Normal,
             offer: false,
@@ -1084,19 +1080,6 @@ impl Rows<'_> {
             row.body = Some(self.shape(&row.id, text, row.geo.tw, body, files));
         }
         row
-    }
-
-    pub fn agents(&mut self, model: &Model) {
-        for (_, agent, status) in agent_card::ordered(model) {
-            let card = agent_card::Card::new(agent, status);
-            let mut row = self.row(Id::Agent(agent.id.clone()), Style::Card);
-            row.body = Some(self.shape(&row.id, &card.detail, row.geo.tw, BodyKind::Plain, None));
-            row.agent_card = Some(card);
-            self.put(row);
-        }
-        if model.agents.is_empty() {
-            self.empty("No agents yet", "Delegated work will appear here.");
-        }
     }
 
     pub fn tasks(&mut self, tasks: &[Task]) {

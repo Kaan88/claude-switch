@@ -789,6 +789,7 @@ fn the_menu_offers_undo_and_redo_and_a_sent_message_clears_the_history() {
             ("Cut", false),
             ("Copy", false),
             ("Paste", true),
+            ("Paste as plain text", true),
             ("Select all", true),
             // The goal Switch keeps for the session is set from here too (`goal`).
             ("Set goal…", true)
@@ -1285,4 +1286,18 @@ fn output_that_changed_no_row_is_newer_output_but_not_activity() {
     screen.feed(b"new text");
     chat.output_rows(start + QUIET, true, true, true, &screen);
     assert_eq!((chat.output_epoch, chat.last_output, chat.bell), (epoch + 2, Some(start + QUIET), true));
+}
+
+#[test]
+fn a_shell_line_and_a_command_take_the_clipboard_as_plain_text() {
+    // Review of 2026-12-01, F13: Markdown around `git status` would run as command substitution.
+    let mut chat = Chat::default();
+    assert!(!chat.takes_plain_paste());
+    chat.editor.set("see ".into());
+    assert!(!chat.takes_plain_paste());
+    chat.editor.set("/model ".into());
+    assert!(chat.takes_plain_paste());
+    chat.editor.set(String::new());
+    chat.shell_mode = true;
+    assert!(chat.takes_plain_paste());
 }

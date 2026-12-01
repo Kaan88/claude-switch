@@ -306,10 +306,10 @@ fn mcp_tasks_list_under_the_agents_and_open_their_result_or_their_call() {
 #[test]
 fn an_mcp_tasks_running_time_and_missing_last_step_are_said_plainly() {
     let running = mcp_task(1, "krun", McpStatus::Running, None);
-    assert_eq!(extra::mcp_status(&running, Some(61_000)), "Running · 1:00");
-    assert_eq!(extra::mcp_status(&running, None), "Running");
+    assert_eq!(extra::mcp_status(&running, Some(61_000), false), "Running · 1:00");
+    assert_eq!(extra::mcp_status(&running, None, false), "Running");
     let stopped = McpTask { result: None, summary: None, ..mcp_task(1, "kstop", McpStatus::Stopped, None) };
-    assert_eq!(extra::mcp_status(&stopped, None), "Stopped · 2:05");
+    assert_eq!(extra::mcp_status(&stopped, None, false), "Stopped · 2:05");
 }
 
 #[test]
@@ -545,4 +545,33 @@ fn an_agent_row_names_its_state_and_its_tooltip_says_why() {
     let stale = hit(&model, Side::Agents, 0, Part::Open);
     model.replace_agents(vec![]);
     assert_eq!(Details::tip(&model, stale), None);
+}
+
+#[test]
+fn an_mcp_rows_press_goes_stale_with_the_tasks_order_not_the_agents_roster() {
+    // Review of 2026-12-01, F51: a press on an MCP row (an index past the agents) used the
+    // agents' roster, so a new order of the tasks left it "current" and it hit another task.
+    let mut m = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+    m.agents = ["a"].map(|id| Subagent { id: id.into(), ..Default::default() }).into();
+    let agent = hit(&m, Side::Agents, 0, Part::Open);
+    let task = hit(&m, Side::Agents, 1, Part::Open);
+    m.revision += 1;
+    assert!(agent.current(&m), "an agent's press survives an unrelated update");
+    assert!(!task.current(&m), "an MCP task's press does not");
+}
+
+#[test]
+fn an_mcp_task_of_a_claude_code_that_is_gone_is_not_reported_running() {
+    // Review of 2026-12-01, F53: no end record and no process left to write one.
+    use crate::view::agent_status::Parent;
+    let mut m = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+    let task = McpTask { start_ms: Some(1_000), ..mcp_task(1, "krun", McpStatus::Running, None) };
+    assert!(m.mcp_running(&task), "process not verified: as recorded");
+    m.set_agent_parent(Parent::Running(500));
+    assert!(m.mcp_running(&task), "started under this process");
+    m.set_agent_parent(Parent::Running(2_000));
+    assert!(!m.mcp_running(&task), "started before this process: it never ends");
+    m.set_agent_parent(Parent::Exited);
+    assert!(!m.mcp_running(&task));
+    assert_eq!(extra::mcp_status(&task, Some(9_000_000), true), "Not reported");
 }

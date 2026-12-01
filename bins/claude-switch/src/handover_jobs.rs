@@ -62,6 +62,9 @@ pub struct Jobs {
     pub open: bool,
     /// What finished since the window last flashed for it.
     pub(crate) flash: Option<String>,
+    /// The session's name and id the flash is about: the notice's title and the tab a click shows
+    /// (review of 2026-12-01, F57: the app's name alone says nothing).
+    pub(crate) flash_session: Option<(String, String)>,
     /// When a key was last pressed or text typed anywhere in the app.
     pub(crate) typed: Option<Instant>,
 }
@@ -180,7 +183,8 @@ impl AppState {
                 None => {}
                 Some(Ok(())) => {
                     job.state = State::Finished;
-                    self.compact.jobs.flash = Some(format!("Handover ready · {}", job.title()));
+                    self.compact.jobs.flash = Some("Handover ready".into());
+                    self.compact.jobs.flash_session = Some((job.title().to_owned(), job.session_id().to_owned()));
                     changed = true;
                 }
                 Some(Err(reason)) => {
@@ -192,7 +196,8 @@ impl AppState {
                                 .action(INFO_RETRY + job.id as u32, "Retry"),
                         );
                     }
-                    self.compact.jobs.flash = Some(format!("Handover failed · {}", job.title()));
+                    self.compact.jobs.flash = Some("Handover failed".into());
+                    self.compact.jobs.flash_session = Some((job.title().to_owned(), job.session_id().to_owned()));
                     job.state = State::Failed(reason);
                     changed = true;
                 }
@@ -351,11 +356,18 @@ impl AppState {
     /// takes the focus from another program.
     pub fn handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) {
         let Some(text) = self.compact.jobs.flash.take() else { return };
+        let session = self.compact.jobs.flash_session.take();
         if cx.focused() && !self.notifications.hidden {
             return;
         }
         if self.notifications.hidden {
-            self.notifications.tray.notice("Claude Switch", &text, None);
+            // The session's name is the title (the app's own name labels the notice already), and a
+            // click shows its tab when one is open.
+            let (title, tab) = match &session {
+                Some((title, id)) if !title.trim().is_empty() => (title.as_str(), self.tab_of_session(id)),
+                _ => ("Handover", None),
+            };
+            self.notifications.tray.notice(title, &text, tab);
         }
         crate::tray::flash(cx.window());
     }

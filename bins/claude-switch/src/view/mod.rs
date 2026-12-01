@@ -525,7 +525,7 @@ impl AppState {
             }
             // Chat's panel lists the shells among its sections; the Session view on their page.
             let shells = if pane.chat.enabled {
-                pane.chat.detail_side().is_some()
+                pane.chat.detail_side() == Some(chat::Side::Shells)
             } else {
                 pane.ui.detail_side() == Some(chat::Side::Shells)
             };
@@ -603,6 +603,7 @@ impl AppState {
         if let Some(pane) = self.shown_pane(area.w) {
             pane.ui.set_diff_colours(diff);
             pane.ui.set_terminal_colours(scheme);
+            pane.chat.details.refresh_all(&pane.model, &pane.cwd);
             let files = pane.chat.details.file_count(&pane.model);
             pane.ui.set_file_count(files);
             pane.ui.draw(p, pal, rects.2, &mut pane.model, mouse, cx.now(), motion);
