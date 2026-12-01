@@ -450,6 +450,25 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
+- **A running workflow disappears from the Agents page after a while.** Owner, 2026-12-02:
+  class-compass session, run s46. Evidence: session `43f3e04a` (class-points-mockups2, a Switch
+  tab). `s46-class-points-round2` (task `w45bj218p`, run `wf_a9633c49-dfa`) was launched at
+  23:18 local (transcript line 3270) and is still running: no end notice in the transcript, and
+  its `journal.jsonl` was written at 02:01 (last line: agent "fix:r3" started). `s47-student-page`
+  was launched later (01:04, line 4038), so two runs were live at once. The transcript is 10.2 MB
+  and the s46 launch sits about 790 KB before its end. The window reads a transcript from its
+  last 256 KB (`view/model.rs` `CHUNK`, `Reader::open_with_initial`), and the workflow rows are
+  built only from launch records that were read (`background.rs` `workflow_launches`). So after
+  any fresh read of the tab (reopening it, a wake after the idle memory trim, a replaced file) the
+  s46 launch is no longer loaded and its row is gone, while the newer s47 launch still is; paging
+  older history in would bring it back. Fix direction: find a session's runs from its run folders
+  (`<session>/subagents/workflows/wf_*/journal.jsonl`, with the launch's name and meta from the
+  script or journal) and from the end notices, not only from launch records in the loaded tail;
+  the handover's background check already looks past the context tail for launches (DESIGN,
+  "including launches that have fallen out of the context tail"): reuse that. The same holds for
+  ordinary background agents launched long ago. A test over a transcript whose launch lies before
+  the first 256 KB read.
+
 - **Chat's Ultracode switch should drive Claude Code's own Ultracode, not add a keyword**
   (owner, 2026-12-02: "it makes no sense to use the built-in switch"). Today the effort menu's
   Ultracode entry (`shortcuts.rs:84`, `chat.ultracode`) makes `message_bytes`
