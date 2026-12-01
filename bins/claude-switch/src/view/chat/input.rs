@@ -1081,7 +1081,7 @@ impl Chat {
 
     pub(super) fn paste_clipboard(&mut self, picture_only: bool) {
         let wake = self.clipboard_wake.clone();
-        self.paste_from(picture_only, platform::clipboard_text, |room| {
+        self.paste_from(picture_only, pasted_text, |room| {
             clipboard::picture(room, wake).map(|picture| picture.map(Chip::Loading))
         });
     }
@@ -1186,4 +1186,12 @@ impl Chat {
         let rect = self.layout.editor;
         (x - rect.x - super::composer::editor_left(self.shell_mode), y - rect.y)
     }
+}
+
+/// The clipboard's text for the message box: Markdown made from its HTML when it has structure
+/// (a heading, list, link, code, table, bold), else the plain text. The HTML is read only when
+/// there is text too, so a copied picture still pastes as a picture.
+fn pasted_text() -> Option<String> {
+    let text = platform::clipboard_text().filter(|s| !s.is_empty())?;
+    Some(platform::clipboard_html().and_then(|html| super::rich_paste::markdown_of(&html)).unwrap_or(text))
 }

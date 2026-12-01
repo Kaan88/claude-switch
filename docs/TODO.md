@@ -440,7 +440,7 @@ as the second account, Windows Terminal, the desktop hand-over.
     body; the app label alone says Claude Switch.
   - Done (31d2ff0, MCP tasks under Agents with an Output button that opens the Workers tab): Workers tab: show MCP-task agents (OpenCode jobs) together with normal agents. OpenCode agents
     already give message output like normal agents, so they can share one list and one card.
-  - Rich text paste in Chat's message box (owner, 2026-12-01): pasting from a browser, Word or
+  - Done (this branch, `htmd`; not tried with a live Word or browser copy): Rich text paste in Chat's message box (owner, 2026-12-01): pasting from a browser, Word or
     another app with formatting should keep its structure (headings, lists, bold, links, code,
     tables) as Markdown instead of flattening it to plain text. Read the clipboard's HTML format
     (`CF_HTML`) when present, convert it to Markdown, and fall back to plain text.
@@ -534,7 +534,7 @@ as the second account, Windows Terminal, the desktop hand-over.
      process has grown past a limit comes back smaller.
   4. **Share MCP servers between tabs.** Each tab starts its own; run a server once and connect the
      tabs over HTTP where the server supports it (~65 MB a tab here).
-- **Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
+- **Done (this branch, wrap; the sideways-scroll toggle was left out as the owner said): Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
   at the right edge). The patch view of an edit (line numbers, +/- and the changed text) cuts lines
   that are wider than the column. Wrap them instead: continuation rows keep the +/- background, are
   indented under the text (not under the number), and carry no line number; a long word or URL breaks
@@ -768,7 +768,8 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
       Claude mark, tool calls as compact one-line mono rows on a darker ground (status, tool name,
       target, duration), expandable, indented under the answer they belong to.
     - The composer per item 11: picture thumbnail inside the box, the waiting notice kept as a bar with
-      "Send now" and "Cancel", and Send becoming "Queue" during a turn.
+      "Send now" and "Cancel", and Send becoming "Queue" during a turn (Done on branch chat-ui-1201: the
+      Send button reads "Queue" while a turn runs; the rest of this bullet is not built).
     - Today every item is the same grey card with a small name label (screenshot, owner, same day):
       the user's own messages go right-aligned in a tinted bubble, Claude's answers without a card,
       tool calls as the rows above. The path highlighting also marks words that are not files (seen:

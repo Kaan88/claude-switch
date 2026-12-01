@@ -8,6 +8,17 @@
   files are read only when they change; a goal is checked once a second; Claude Code's spinner in
   the title no longer redraws the session list; a growing session's size is counted at most every
   30 s, only while the details show.
+- **Pasting formatted text keeps its structure.** Text copied from a web page, Word or another app
+  with headings, lists, bold, links, code or tables is pasted into Chat's message box as Markdown.
+  Plain text, pictures and files paste as before.
+
+- **Send reads "Queue" while a turn runs.** The button is a small labelled pill then (a message sent
+  during a turn waits in Claude Code's queue); it does the same as before.
+
+- **Long lines in Chat's edit diffs wrap.** A line wider than the column continues on the next
+  rows under its text, keeping the green or red background and without a line number; a long word
+  or address breaks anywhere. Selecting and Copy still give the original lines.
+
 - **Chat's panel has the Session view's tabs.** Tasks, Agents, Shells, Files and Outputs, each with
   its count, replace the stacked sections; the Session view's Files page shows the lines added and
   removed as Chat did, and its Files and Outputs tabs have counts too.

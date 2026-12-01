@@ -195,12 +195,7 @@ impl Ui {
                     // Command output drawn as the terminal draws it stands on the terminal.s background.
                     p.frame(r, 8.0, text.grid_background(&self.grid, pal).unwrap_or(pal.field), pal.line);
                 }
-                // A diff's lines are never wrapped: its row cuts them.
-                let cut = (row.style == Style::Edit).then(|| p.clip(Rect::new(tx, py, geo.tw, text.height())));
                 text.draw(p, Rect::new(tx, py, geo.tw, text.height()), body, range.clone(), pal, &mut self.grid);
-                if let Some(cut) = cut {
-                    p.restore(cut);
-                }
                 for block in text.code_blocks() {
                     let code = block.code;
                     let copied = self.copied.as_deref() == Some(code);
@@ -554,12 +549,16 @@ fn draw_edit(
     let Some(text) = row.body.as_ref().filter(|_| row.open && !row.diff.lines.is_empty()) else { return };
     p.fill(Rect::new(frame.x + 1.0, head.bottom(), frame.w - 2.0, p.px()), pal.line);
     let clip = p.clip(Rect::new(frame.x + 1.0, head.bottom() + 1.0, frame.w - 2.0, frame.h - row.head - 2.0));
-    let line = text.height() / row.diff.lines.len() as f32;
     let top = frame.y + row.geo.ty;
     let gutter = row.geo.tx - row.geo.x;
     let faint = legible(pal.faint, ground, 3.0);
+    // A long line wraps: its tint covers all its rows, the number and sign stay on the first.
+    let spans = text.line_spans();
+    let even = text.height() / row.diff.lines.len() as f32;
     for (i, diff) in row.diff.lines.iter().enumerate() {
-        let r = Rect::new(frame.x + 1.0, top + i as f32 * line, frame.w - 2.0, line);
+        let (from, to) = spans.get(i).copied().unwrap_or((i as f32 * even, (i + 1) as f32 * even));
+        let r = Rect::new(frame.x + 1.0, top + from, frame.w - 2.0, to - from);
+        let first = Rect::new(r.x, r.y, r.w, (12.0 * super::rows::DIFF_SPACING).min(r.h));
         let tone = match diff.sign {
             '+' => Some(ink.add),
             '-' => Some(ink.del),
@@ -572,11 +571,11 @@ fn draw_edit(
             p.fill(Rect::new(r.x, r.y, r.w, p.px()), pal.line);
         }
         if let Some(number) = diff.number {
-            p.text_right(Face::Mono, 11.0, frame.x + gutter - 26.0, r.cy(), &number.to_string(), faint);
+            p.text_right(Face::Mono, 11.0, frame.x + gutter - 26.0, first.cy(), &number.to_string(), faint);
         }
         if let Some(tone) = tone {
             let sign = if diff.sign == '+' { "+" } else { "−" };
-            p.text(Face::Mono, 12.0, frame.x + gutter - 16.0, r.cy(), sign, tone, 12.0);
+            p.text(Face::Mono, 12.0, frame.x + gutter - 16.0, first.cy(), sign, tone, 12.0);
         }
     }
     if row.diff.more > 0 {

@@ -18,6 +18,7 @@ mod queued;
 pub(crate) mod readme_shots;
 mod recall;
 mod rename;
+mod rich_paste;
 mod screen_context;
 mod screen_report;
 mod shell;

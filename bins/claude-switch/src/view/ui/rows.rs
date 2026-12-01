@@ -279,7 +279,7 @@ pub(super) const STEP_INDENT: f32 = 26.0;
 /// The padding of the box around an opened call's output.
 pub(super) const BOX_PAD: (f32, f32) = (12.0, 8.0);
 /// A diff's rows, as a multiple of its text's size.
-const DIFF_SPACING: f32 = 1.6;
+pub(super) const DIFF_SPACING: f32 = 1.6;
 /// Where a diff's text starts in its row, after the line number and the sign.
 pub(super) const DIFF_TEXT: f32 = 66.0;
 
@@ -503,7 +503,7 @@ enum BodyKind {
     Markdown,
     Mono,
     Shell,
-    /// A diff's lines: mono, in the text colour, never wrapped (its row clips them).
+    /// A diff's lines: mono, in the text colour, wrapped at the column.
     Diff,
     /// What a slash or shell-mode command printed, with its colour codes: drawn as the terminal
     /// draws it ([`Grid`]).
@@ -536,6 +536,14 @@ impl Body {
         match &self.layout {
             Layout::Markdown(t) => t.copy_range(range),
             _ => self.text()[range].to_owned(),
+        }
+    }
+
+    /// Where each line of a diff's text lies (top, bottom), wrapped continuations included.
+    pub fn line_spans(&self) -> Vec<(f32, f32)> {
+        match &self.layout {
+            Layout::Plain(t) => t.paragraph_spans(&self.raw),
+            _ => Vec::new(),
         }
     }
 
@@ -675,8 +683,8 @@ impl Rows<'_> {
             let mono = matches!(kind, BodyKind::Mono | BodyKind::Shell | BodyKind::Diff);
             let literal = matches!(kind, BodyKind::Shell | BodyKind::Diff);
             if kind == BodyKind::Diff {
-                // Never wrapped (its row cuts a long line), and spaced as rows.
-                let layout = TextLayout::spaced(raw, self.pal, self.scale, 100_000.0, 12.0, DIFF_SPACING);
+                // Wrapped at the column (a long word or URL breaks anywhere), and spaced as rows.
+                let layout = TextLayout::spaced(raw, self.pal, self.scale, width, 12.0, DIFF_SPACING);
                 let files = files.cloned().unwrap_or_default();
                 return Body { raw: raw.to_owned(), kind, width, layout: Layout::Plain(Box::new(layout)), files };
             }
