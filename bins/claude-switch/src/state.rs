@@ -196,6 +196,8 @@ pub struct AppState {
     /// What the New session list knows about the sessions' folders.
     pub folders: crate::recent_folders::Disk,
     pub marks_flush_at: Option<Instant>,
+    /// When the idle Claude tabs are looked at next (`tab_memory`).
+    pub memory_look: Option<Instant>,
     /// Saves left to retry for marks no one will set again (a handover's links); see `save_marks`.
     pub marks_retries: u8,
     pub undo_hide: Option<crate::session_marks::UndoHide>,
@@ -336,6 +338,7 @@ impl AppState {
             marks_read_only: marks_error.is_some(),
             folders: Default::default(),
             marks_flush_at: None,
+            memory_look: None,
             marks_retries: 0,
             undo_hide: None,
             search_scope: None,

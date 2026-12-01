@@ -59,6 +59,7 @@ impl AppState {
             self.toasts.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
+            self.memory_look,
             self.autosave.due,
             self.usage_warnings.next,
             self.usage.popup.due,

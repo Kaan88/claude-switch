@@ -9,6 +9,7 @@
 //!   "current": "main",
 //!   "workers": "same" | "other" | {"account": "work"},
 //!   "embeddedTerminal": true,
+//!   "idleTabs": {"trim": true, "sleepMinutes": 0},
 //!   "showArchived": false,
 //!   "showWorkers": false,
 //!   "terminalScheme": "auto",
@@ -26,11 +27,13 @@
 
 mod chat;
 mod coordination;
+mod idle_tabs;
 mod notifications;
 mod terminal;
 pub mod theme;
 pub use chat::{ChatPrefs, OWN_COMMANDS, QUICK_CHIPS, command_line};
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
+pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use notifications::{Attention, Notifications, WarningWindows, claim_warning, load_warning_windows};
 pub use terminal::*;
 
@@ -301,6 +304,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         workers,
         embedded_terminal,
         classic_terminal_view,
+        idle_tabs: IdleTabs::read(&file["idleTabs"]),
         show_archived,
         show_workers,
         show_usage: !damaged && flag("showUsage", true),
@@ -464,6 +468,7 @@ fn config_value(config: &Config) -> Value {
         "workers": workers,
         "embeddedTerminal": config.embedded_terminal,
         "classicTerminalView": config.classic_terminal_view,
+        "idleTabs": config.idle_tabs.json(),
         "showArchived": config.show_archived,
         "showWorkers": config.show_workers,
         "showUsage": config.show_usage,
@@ -595,6 +600,7 @@ mod tests {
         c.workers = WorkersUse::Account("work".into());
         c.embedded_terminal = false;
         c.classic_terminal_view = false;
+        c.idle_tabs = IdleTabs { trim: false, sleep_minutes: 60 };
         c.show_archived = true;
         c.show_workers = true;
         c.show_hidden = true;

@@ -119,8 +119,15 @@ impl AppState {
         }
     }
 
-    /// Opens a tab that runs `l` and shows it.
-    pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
+    /// What a Claude tab's launch `l` runs as, its pane, and whether automatic handover watches
+    /// it: the launch as [`open_tab`](Self::open_tab) and [`relaunch_tab`](Self::relaunch_tab)
+    /// start it.
+    fn tab_launch(
+        &self,
+        l: &Launch,
+        session: Option<&str>,
+        account: Option<&str>,
+    ) -> io::Result<(Launch, Option<crate::view::Pane>, bool)> {
         let mut pane = self.pane_for_launch(l, session, account);
         let signing_in = claude_switch_core::launch::is_login(l);
         let mut l = l.clone();
@@ -141,6 +148,45 @@ impl AppState {
         }
         l.program = crate::run::native_program(&l.program)?;
         let managed = pane.is_some() && !signing_in && self.auto_handover_env(&mut l);
+        Ok((l, pane, managed))
+    }
+
+    /// Starts a sleeping tab's session again in that tab (`tab_memory`): a new Claude Code for
+    /// `session` with `--resume`, and a new pane as a reopened tab gets, with what the old pane's
+    /// message box held and its layout. The tab keeps its place, name, goal and split panes.
+    pub(crate) fn relaunch_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
+        let mut l = l.clone();
+        if l.cwd.is_none() {
+            // The demo's launches name no folder; the session ran in the tab's.
+            l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
+        }
+        let (l, pane, managed) = self.tab_launch(&l, Some(session), Some(account))?;
+        let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
+        let offset = pane.launch_transcript_offset();
+        let term = Term::spawn(&term::command(&l), self.grid, self.term_wake())?;
+        let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
+        if let Some(old) = &tab.pane {
+            pane.restore_chat_layout(old.chat.enabled);
+            if let Some(draft) = old.chat.draft() {
+                pane.chat.restore_draft(draft);
+            }
+        }
+        tab.term = term;
+        tab.program_title.clear();
+        tab.auto = Default::default();
+        tab.auto.managed = managed;
+        tab.auto.attach(session, || offset, None, false);
+        tab.session = Some(session.to_owned());
+        tab.resume_id = Some(session.to_owned());
+        tab.attention.clear_transcript();
+        tab.pane = Some(pane);
+        Ok(())
+    }
+
+    /// Opens a tab that runs `l` and shows it.
+    pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
+        let signing_in = claude_switch_core::launch::is_login(l);
+        let (l, pane, managed) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
         if let Some(tab) = self.tabs.get_mut(id) {
@@ -793,7 +839,10 @@ impl AppState {
     /// The tab a session is open in, as the safeguard sees it.
     pub fn tab_of_session(&self, session: &str) -> Option<u64> {
         self.tabs
-            .by_session(session, |t| t.term.running() || self.source.is_demo() && t.term.ended.is_none())
+            // A sleeping tab holds its session: it resumes it when shown (`tab_memory`).
+            .by_session(session, |t| {
+                t.term.running() || t.memory.asleep().is_some() || self.source.is_demo() && t.term.ended.is_none()
+            })
             .map(|t| t.id)
     }
 

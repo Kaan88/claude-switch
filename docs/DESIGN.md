@@ -617,6 +617,65 @@ is where the shell was started; a later `cd` inside it is not known to the app. 
 as a layout (shape, leaf numbers, ratios outside 0.02–0.98, relative folders) reopens the tab
 unsplit; older builds ignore the field.
 
+### Idle tabs and memory
+
+Every Claude tab runs its own Claude Code (680-950 MB each on 2026-11-28, growing with the
+session) with its MCP servers and shells beside it; one process cannot serve several tabs. The owner
+found 4-5 tabs too much (2026-12-01), so idle tabs give their memory back (`tab_memory.rs`).
+
+**Idle.** A Claude tab is idle while it is not the one shown (behind a minimized window the shown
+tab counts as hidden) and its Claude Code is at rest by the facts a goal's reminder waits for
+(`goal::unrest_for_memory`): no turn on the screen or in the transcript, nothing asking (a
+question, permission prompt or menu), no send, queued message, goal reminder or `/rename` on its
+way, no handover continuing in it, no subagent running, no background shell, MCP task, workflow or
+background agent still to report, and the transcript read to its end (the automatic handover's
+background scan). A new transcript record or a key sent to Claude Code from Chat or the terminal
+starts the idle time again. The tabs are looked at every 30 seconds.
+
+**Free the memory** (Settings › Sessions, "Free the memory of idle Claude tabs", on by default).
+After 5 minutes idle Switch asks Windows to empty the working set of the tab's process and every
+process under it (`SetProcessWorkingSetSizeEx` with both sizes -1, on a thread of its own). Nothing
+is ended or limited: the pages go to the standby list and come back on first use, so the next turn
+in that tab may start a little slower; commit is not lowered. Once per idle time. The process tree
+is read from one ToolHelp snapshot; a "child" older than its parent (a parent id Windows has given
+to a newer process) is left out. Measured on 2026-12-01: a Node process holding 600 MB went from a
+650 MB working set to under 1 MB (`tab_memory::tests::measure_a_node_process_holding_600_mb`,
+`--ignored`).
+
+**Sleep** (Settings › Sessions, "Sleep idle Claude tabs": Never, the default, or after 15 min, 30
+min, 1 h, 2 h or 4 h idle; `idleTabs.sleepMinutes`, a time from 1 minute to a day typed into the
+file is kept). A tab idle that long ends its Claude Code as closing the tab ends it (the terminal's
+program and what shares its console: MCP servers, shells) and stays in the strip as "… · asleep",
+with its transcript view, goal, split panes and message box. It sleeps only when, besides being
+idle, nothing that ending the process would lose or break is there (`sleep_hold`): Claude Code's
+input line is visibly empty (text typed there lives only in that process; Chat's own draft stays in
+the tab), its session is verified and the tab has its account and folder, no goal may still send
+(an active goal, or the notice that a goal is over), no handover is being written for the session,
+and the process never called a tool that starts a turn by itself later (`ScheduleWakeup` of a
+`/loop`, `CronCreate`, `Monitor`, `RemoteTrigger`; the transcript does not say when they end). The
+tab shown never sleeps, behind a minimized window too.
+
+While it sleeps the tab holds its session as an open tab does: opening the session from the list
+shows the tab ("Already open in a tab"), and deleting it is refused. Nothing is sent to it: Chat's
+gate reads a tab without a program as ended, the automatic handover and the goals only watch tabs
+that run. Closing it asks nothing (nothing runs in it). The saved tabs keep it as an open tab, so a
+restart of Switch opens it running.
+
+It wakes when it is shown, or when something of Switch's is to go to it (a goal resumed from the
+tab's menu, a rename or a handover set for it): the session is resumed in the same tab by the
+launch that reopens a session (`prepare_resume`, the launch reservation, `relaunch_tab`), with a new
+pane as a reopened tab gets; the message box's draft and the Chat layout are carried over. The new
+Claude Code is sent nothing before its prompt is idle, as for any reopened tab (a message sent
+meanwhile waits in the gate). A wake that fails leaves the tab asleep with its pane and draft and is
+tried again every 2 seconds while the tab is wanted; a refusal is reported once, and "already
+running" only after 10 seconds (the ended process may still be on its way out; after that the
+session was opened somewhere else). Changing the setting to Never does not wake sleeping tabs; they
+wake when shown.
+
+Not done: restarting a tab whose process grew past a size (TODO's idea 3), sharing MCP servers
+between tabs (idea 4). Not seen in the running app (2026-12-01): both were built and tested
+against the gate with recorded screens and a stand-in process, not with a real Claude Code tab.
+
 **Not there:** links in the terminal,
 font-family settings; Shift+Insert and the Insert key (the window host
 has no name for Insert); input-method composition (the host turns input methods off on Windows).

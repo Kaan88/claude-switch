@@ -94,7 +94,7 @@ impl AppState {
     fn tab_holds(&self, id: &str) -> bool {
         self.tabs.list.iter().any(|t| {
             (t.session.as_deref() == Some(id) || t.resume_id.as_deref() == Some(id))
-                && (t.term.running() || self.source.is_demo() && t.term.ended.is_none())
+                && (t.term.running() || t.memory.asleep().is_some() || self.source.is_demo() && t.term.ended.is_none())
         })
     }
 
