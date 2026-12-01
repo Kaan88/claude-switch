@@ -58,9 +58,9 @@ pub(super) fn agent_line(
         info.started_at.get_or_insert_with(|| time.into());
         info.last_activity_at = Some(time.into());
     }
-    *turn_ended = false;
     match kind {
         LineKind::Assistant => {
+            *turn_ended = false;
             tools.begin_message(message["id"].as_str());
             let mut calls = 0;
             for (id, name, input) in blocks(content).filter_map(tool_use) {

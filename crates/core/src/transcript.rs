@@ -193,6 +193,8 @@ pub struct Subagent {
     /// and may resume when that reports: the session's notice says so, or its own transcript
     /// ends with open launches. Then `end` is `None` (owner, 2026-12-01).
     pub waiting: bool,
+    /// Where the wait comes from; `None` when it does not wait.
+    pub wait_source: Option<WaitSource>,
     /// The end the wait took the place of (a result, sidecar, final answer): what the agent
     /// would have shown without it. The goal gate reads it so a wait changes nothing there.
     pub held_end: Option<(AgentEnd, EndSource)>,
@@ -200,6 +202,15 @@ pub struct Subagent {
     pub last_activity_at: Option<String>,
     pub tool_calls: usize,
     pub last_tool_summary: Option<String>,
+}
+
+/// What says a subagent waits on its own background work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSource {
+    /// The session's notification.
+    Notice,
+    /// Only its own transcript: launches left open after its final answer.
+    OwnFile,
 }
 
 /// How a subagent's work ended. Claude Code 2.1.332 writes `finished: true` into the agent's
@@ -607,7 +618,6 @@ impl Reader {
             }
             agent.settle(&self.view);
             agent.info.recently_written = agent.info.end.is_none()
-                && !agent.info.waiting
                 && agent
                     .tail
                     .modified()
@@ -633,10 +643,11 @@ impl Reader {
     /// The agents' ends again, after the session's own records changed (a notification, a result).
     fn settle_agents(&mut self, changes: &mut Changes) {
         for agent in self.agents.values_mut() {
-            let before = (agent.info.end, agent.info.waiting);
+            let key = |a: &Subagent| (a.end, a.waiting, a.held_end, a.wait_source);
+            let before = key(&agent.info);
             agent.settle(&self.view);
-            changes.subagents_changed |= before != (agent.info.end, agent.info.waiting);
-            if agent.info.end.is_some() || agent.info.waiting {
+            changes.subagents_changed |= before != key(&agent.info);
+            if agent.info.end.is_some() {
                 agent.info.recently_written = false;
             }
         }
@@ -691,13 +702,24 @@ impl AgentFollow {
         // record is still its final answer. Once its file shows it working again it falls through
         // to the running evidence, and `end` ignores an end the notice overtook.
         let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
-        let session = view.background.agent_waiting(&self.info.id) && stopped;
+        // A sidecar stop mark can only have been written after the agent stopped (a finish mark
+        // is also written when it waits), so it ends a wait the notice alone still claims.
+        let session =
+            view.background.agent_waiting(&self.info.id) && stopped && self.sidecar_end != Some(AgentEnd::Stopped);
         // Without the session's notice, open launches in its own file count after its final
         // answer, unless something firmer (a notification, a result, its sidecar) ended it.
         let own = self.sidechain.open()
+            && !view.background.agent_stopped(&self.info.id)
             && (matches!(end, Some((AgentEnd::Finished, EndSource::Transcript))) || (end.is_none() && self.turn_ended))
             && stopped;
         self.info.waiting = session || own;
+        self.info.wait_source = if session {
+            Some(WaitSource::Notice)
+        } else if own {
+            Some(WaitSource::OwnFile)
+        } else {
+            None
+        };
         self.info.end = if self.info.waiting { None } else { end };
         self.info.held_end = if self.info.waiting { end } else { None };
     }

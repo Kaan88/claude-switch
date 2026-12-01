@@ -165,6 +165,10 @@ pub(super) struct Background {
     /// waiting notice written after a stop (a queued one delivered late) reopens the agent only
     /// when a message lies between the two.
     agent_sends: BTreeMap<String, std::collections::BTreeSet<ItemId>>,
+    /// The `name` an Agent call was given, by its tool call id, and (once it launched in the
+    /// background) by the agent id: SendMessage may address an agent by either.
+    agent_call_names: BTreeMap<String, String>,
+    agent_names: BTreeMap<String, String>,
 }
 
 struct McpStart {
@@ -242,12 +246,16 @@ impl Background {
             self.workflow_calls.insert(tool.into(), (item, meta));
         }
         if name == "SendMessage"
-            && let Some(to) = input["to"].as_str().or(input["recipient"].as_str()).filter(|s| valid_id(s))
+            && let Some(to) =
+                input["to"].as_str().or(input["recipient"].as_str()).filter(|s| !s.is_empty() && s.len() <= 128)
         {
             self.agent_sends.entry(to.into()).or_default().insert(item);
         }
         if matches!(name, "Agent" | "Task") {
             self.agent_calls.insert(tool.into(), input["run_in_background"] == true);
+            if let Some(name) = input["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 128) {
+                self.agent_call_names.insert(tool.into(), name.into());
+            }
         }
         if matches!(name, "Bash" | "PowerShell")
             && let Some(command) = input["command"].as_str()
@@ -303,6 +311,9 @@ impl Background {
                             self.workflow_launches.remove(id);
                         }
                     }
+                }
+                if let Some(name) = self.agent_call_names.get(tool).cloned() {
+                    self.agent_names.insert(id.into(), name);
                 }
             }
         }
@@ -382,7 +393,23 @@ impl Background {
     /// with no SendMessage between (a late delivery of a notice queued before the stop).
     fn stop_ends(&self, id: &str, wait: &ItemId) -> bool {
         let Some(stop) = self.agent_stops.get(id) else { return false };
-        wait < stop || !self.agent_sends.get(id).is_some_and(|sends| sends.range(stop..wait).next().is_some())
+        wait < stop || !self.resumed_between(id, stop, wait)
+    }
+
+    /// A SendMessage to the agent, by its id or by the name it was launched with, lies in `from..to`.
+    fn resumed_between(&self, id: &str, from: &ItemId, to: &ItemId) -> bool {
+        let sent = |to_whom: &str| {
+            from < to && self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(from..to).next().is_some())
+        };
+        sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name))
+    }
+
+    /// A successful TaskStop of the agent that no SendMessage has undone since.
+    pub(super) fn agent_stopped(&self, id: &str) -> bool {
+        let Some(stop) = self.agent_stops.get(id) else { return false };
+        let sent =
+            |to_whom: &str| self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(stop..).next().is_some());
+        !(sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name)))
     }
 
     fn note_wait(&mut self, at: ItemId, id: Option<&str>) {

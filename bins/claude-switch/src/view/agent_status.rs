@@ -9,7 +9,7 @@
 //! background agents only. A pending tool call and a live parent also show an agent is running;
 //! if neither tells, recent transcript writes suggest it. An exited parent rules out running.
 
-use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent};
+use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent, WaitSource};
 use mdshared_ui::gfx::Rgb;
 
 /// Claude Code's colours for subagents, as its own theme draws them (2.1.332's bundle).
@@ -76,12 +76,22 @@ pub struct Status {
 }
 
 pub const WAITING_WHY: &str = "Its notification says it is waiting on its own background work.";
+const WAITING_OWN_WHY: &str =
+    "Its own transcript started background work that has not reported, after its final      answer.";
 const WAITING_EXITED_WHY: &str = "Claude Code exited while it waited on its own background work.";
 const WAITING_STALE_WHY: &str = "It was waiting on its own background work when last recorded; no running Claude Code is \
      known for this session.";
 
 pub const UNKNOWN_WHY: &str = "No end is recorded, the transcript has no recent writes, and the terminal's \
      agent list does not show it. It may still run or have been cut off.";
+
+/// What says it waits, for the tooltip.
+fn waiting_why(agent: &Subagent) -> &'static str {
+    match agent.wait_source {
+        Some(WaitSource::OwnFile) => WAITING_OWN_WHY,
+        _ => WAITING_WHY,
+    }
+}
 
 impl Status {
     pub(super) fn of(agent: &Subagent, listed: Option<Listed>, parent: Parent) -> Self {
@@ -90,7 +100,7 @@ impl Status {
         if agent.waiting && recorded.state == State::Running && listed == Some(Listed::Running) {
             // Shown as waiting over the list's Running; the gates read `recorded`, which keeps
             // Running here (a message goes through that list, and the goal holds for it).
-            recorded = Self { state: State::Waiting, word: "Waiting", why: WAITING_WHY };
+            recorded = Self { state: State::Waiting, word: "Waiting", why: waiting_why(agent) };
         }
         // Nothing will report any more when the process that held the work is gone: the tab's
         // Claude Code exited, or the session was resumed in a new process after the agent's last
@@ -145,7 +155,7 @@ impl Status {
                 status(State::Running, "Running", "The terminal's agent list shows it running.")
             }
             // Unlisted only: the gates see a listed waiting agent as running, as before.
-            (None, _) if agent.waiting => status(State::Waiting, "Waiting", WAITING_WHY),
+            (None, _) if agent.waiting => status(State::Waiting, "Waiting", waiting_why(agent)),
             (None, Some((end, source))) => {
                 let (state, word) = match end {
                     AgentEnd::Finished => (State::Finished, "Finished"),
@@ -258,6 +268,16 @@ mod tests {
         // The gates read `recorded`, which still says Running for a listed one (goal, handover).
         assert!(Status::recorded(&waiting, Some(Listed::Running)).running());
         assert_eq!(shown(&waiting, Some(Listed::Stopped)).state, State::Stopped);
+    }
+
+    #[test]
+    fn a_wait_read_only_from_its_own_file_does_not_cite_a_notification() {
+        let own =
+            Subagent { waiting: true, wait_source: Some(WaitSource::OwnFile), recently_written: true, ..agent(None) };
+        let status = shown(&own, None);
+        assert_eq!(status.state, State::Waiting);
+        assert_eq!(status.why, WAITING_OWN_WHY);
+        assert!(!status.why.contains("notification"));
     }
 
     #[test]
