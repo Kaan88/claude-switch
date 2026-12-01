@@ -450,6 +450,23 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
+  toolkit at f70174e has a Unix pty (`mdshared-pty/src/unix.rs`), winit with Wayland and X11,
+  fontconfig and an AppImage updater (its README: Linux on `feat/linux`, "to become `main`", so
+  ask how far that is at the pin). `claude-switch-core` already type-checks for
+  `x86_64-unknown-linux-gnu` (two unused-function warnings). The app crate could not be checked
+  from Windows (fontique needs a Linux sysroot; no WSL here): first step a Linux CI job running
+  `cargo check` for the full error list. Work in the app crate (14 files touch `windows_sys`):
+  easy: paths, local clock, archive report, CLI args; medium: running-session detection (`/proc`),
+  the handover pipe (Unix socket), the usage fetch (off WinHTTP); desktop-dependent: clipboard
+  pictures and files (Wayland and X11, about 900 lines today), tray (none on plain GNOME); drop:
+  everything for the desktop app (no Linux build) and most of the idle tab memory trim. Then
+  the send gate and screen recordings again against Claude Code in a Linux terminal, on a real
+  Linux machine. Estimate: about 12 to 20 agent hours (implement and review; the Waiting state,
+  1,200 lines over 20 files, took about one hour with five review rounds), about 4 to 6 hours
+  of wall clock with 3 to 4 workers in parallel, plus live checks on Linux that need the owner
+  or a Linux machine; the CI error list can move this either way.
+
 - **Maybe: Chat over Claude Code's JSON mode** (owner, 2026-12-01: a maybe, not planned). The
   desktop app does not drive a terminal: it runs Claude Code with `-p --input-format stream-json
   --output-format stream-json`, the Agent SDK's mode. Chat could do the same: a message is sent as
