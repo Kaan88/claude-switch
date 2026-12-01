@@ -198,6 +198,8 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds (`docs/toolkit-suggestions-2026-12.md`). Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
+
 - The Sessions details show the conversation with the shared view, read-only, in a region that
   scrolls on its own (2026-11-28, branch `feature/workers-tab`; DESIGN.md, "Session organization").
   Seen in the picture test `sessions_details_shots` in both themes; not tried in the running app

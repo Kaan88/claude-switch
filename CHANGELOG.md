@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The session details use the toolkit's label and value grid (a long About text wraps), and the message box's notice is the toolkit's InfoBar: its text wraps and its buttons keep their actions.
+
 - Toolkit pieces replace hand-drawn ones: the delete rows of the session menu are in the error colour, "Open as…" has a heading per account, and the archive check boxes look like the toolkit's.
 - **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
   terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.

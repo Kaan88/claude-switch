@@ -57,7 +57,13 @@ impl AppState {
             !chat.side_hidden,
             chat.drawer != Drawer::Closed,
             !chat.chips.is_empty(),
-            chat.notice(&pane.model.chat).is_some(),
+            if chat.notice(&pane.model.chat).is_none() {
+                0.0
+            } else if chat.notice_h > 0.0 {
+                chat.notice_h
+            } else {
+                composer::NOTICE_ESTIMATE
+            },
         );
         // The draft's wrapped rows as last flowed; `draw_chat` flows again first and re-lays.
         let lines = chat.editor.rows.len().max(1);
@@ -132,6 +138,15 @@ impl AppState {
         let width = composer::editor_text_width(chat.layout.editor, chat.shell_mode);
         chat.editor.flow(p, width, chat.layout.editor.h);
         if chat.editor.rows.len() != before {
+            self.layout_chat(area);
+        }
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
+        let chat = &mut pane.chat;
+        // The notice is a wrapping bar: measure it at the box's width and lay out again when its
+        // height is not the one the layout holds.
+        let notice_h = composer::notice_height(p, chat, &pane.model.chat, chat.layout.notice.w);
+        if notice_h != chat.notice_h {
+            chat.notice_h = notice_h;
             self.layout_chat(area);
         }
         // A new session's greeting says what Claude Code's banner on the screen says.
