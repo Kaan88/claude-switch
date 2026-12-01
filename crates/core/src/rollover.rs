@@ -74,6 +74,25 @@ pub struct Band {
     pub force: u64,
 }
 
+impl Band {
+    /// Whether the band has room past the threshold. Where it collapses (a 200K window: Opus up
+    /// to 4.6, Sonnet 4.x, Haiku before 5.5, or a 1M window switched off or configured smaller),
+    /// the agent has no window to choose in and a forced stop would hit at the threshold itself
+    /// (owner, 2026-12-01).
+    pub fn has_room(&self) -> bool {
+        self.force > self.at
+    }
+}
+
+/// The mode a tab runs in for this band: the agent mode only where the band has room; otherwise
+/// the fixed rule, with no hooks, hints or forced stop (owner, 2026-12-01).
+pub fn effective(mode: Mode, band: &Band) -> Mode {
+    if mode == Mode::Agent && !band.has_room() { Mode::Fixed } else { mode }
+}
+
+/// The notice a tab gets once when the agent mode is chosen but its window is too small.
+pub const SMALL_WINDOW: &str = "Rollover: this model's context is too small for the agent to choose the moment; this tab rolls over at the      fixed point.";
+
 pub fn band(window: u64, threshold: u64) -> Band {
     let at = threshold;
     let force = (at * FORCE_PERCENT / 100).min(window.saturating_sub(FORCE_ROOM)).max(at);
@@ -509,6 +528,18 @@ mod tests {
             decide(&plain, &chain, now + CHAIN_SPAN + Duration::from_secs(1)),
             Decision::AskNote { percent: 40 }
         );
+    }
+
+    #[test]
+    fn a_window_that_leaves_the_band_no_room_runs_the_fixed_rule() {
+        // The 200K default: 95% threshold, force clamped onto it.
+        let small = band(200_000, 190_000);
+        assert!(!small.has_room());
+        assert_eq!(effective(Mode::Agent, &small), Mode::Fixed);
+        let large = band(1_000_000, 950_000);
+        assert!(large.has_room());
+        assert_eq!(effective(Mode::Agent, &large), Mode::Agent);
+        assert_eq!(effective(Mode::Fixed, &large), Mode::Fixed);
     }
 
     #[test]

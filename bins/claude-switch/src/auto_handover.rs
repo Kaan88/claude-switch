@@ -73,6 +73,8 @@ pub struct TabAuto {
     hints_of: Option<String>,
     /// The sample the latest due handover was decided on, for the start log.
     decided: Option<Decided>,
+    /// Told that the agent mode does not run here: the window is too small for its band.
+    small_told: bool,
 }
 
 /// The agent's rollover note for one session ([`rollover::Mode::Agent`], owner 2026-12-01): at
@@ -988,11 +990,13 @@ fn decision(
     chain: &rollover::Chain,
     now: Instant,
 ) -> rollover::Decision {
+    let band = sample_band(sample, prefs, limits);
     let facts = rollover::Facts {
-        mode: prefs.trigger,
+        // A window too small for the band runs the fixed rule (owner, 2026-12-01).
+        mode: rollover::effective(prefs.trigger, &band),
         session: &sample.session,
         context: sample.context,
-        band: sample_band(sample, prefs, limits),
+        band,
         ended: sample.ended,
         text: sample.answer.as_deref(),
     };
@@ -1091,8 +1095,15 @@ fn drop_stale_note(
     band: &rollover::Band,
     automatic: bool,
 ) -> bool {
-    let stale = !automatic || *decided == rollover::Decision::Wait && sample.context < band.open;
+    let stale = !automatic || !band.has_room() || *decided == rollover::Decision::Wait && sample.context < band.open;
     stale && tab.auto.note.take().is_some()
+}
+
+/// The notice, once per tab, that the agent mode is chosen but this tab's window is too small for
+/// it, so it rolls over at the fixed point (owner, 2026-12-01).
+fn small_window_notice(tab: &mut crate::tabs::Tab, mode: rollover::Mode, band: &rollover::Band) -> Option<String> {
+    let small = mode == rollover::Mode::Agent && !band.has_room();
+    (small && !std::mem::replace(&mut tab.auto.small_told, true)).then(|| rollover::SMALL_WINDOW.to_owned())
 }
 
 /// Whether this sample calls for a handover now, as a percentage of the window.
@@ -1429,7 +1440,8 @@ impl AppState {
         let limits = self.cached_limits(tab, model);
         let window = window(model, context, &limits);
         let band = rollover::band(window, threshold(window, self.config.compact.auto_percent, limits.percent));
-        context >= band.open
+        // A window too small for the band runs the fixed rule: no marker counts there.
+        band.has_room() && context >= band.open
     }
 
     fn cached_limits(&self, tab: &crate::tabs::Tab, model: Option<&str>) -> Limits {
@@ -1472,7 +1484,10 @@ impl AppState {
             }
             let status = tab.auto.background_status(Some(&sample.session));
             tab.auto.stamp = Some(sample.stamp);
-            let agent = self.config.compact.trigger == rollover::Mode::Agent;
+            let band = sample_band(&sample, &self.config.compact, &limits);
+            // Decided per sample from the same window as the trigger, so a model change counts.
+            let agent = rollover::effective(self.config.compact.trigger, &band) == rollover::Mode::Agent;
+            toasts.extend(small_window_notice(tab, self.config.compact.trigger, &band));
             if agent {
                 tab.auto.chain.observe(&sample.session, sample.context);
             }
@@ -1480,8 +1495,11 @@ impl AppState {
                 tab.auto.note = None;
             }
             let decided = decision(&sample, &self.config.compact, &limits, &tab.auto.chain, now);
-            let band = sample_band(&sample, &self.config.compact, &limits);
             changed |= drop_stale_note(tab, &sample, &decided, &band, automatic);
+            if let Some(dir) = hint_dir.as_deref().filter(|_| !agent && tab.auto.hooks) {
+                // Launched with the hooks, now on a window too small: they stay silent.
+                crate::rollover_hook::forget(dir, &sample.session);
+            }
             let hints = hint_dir.as_deref().filter(|_| agent && tab.auto.hooks);
             if let Some(dir) = hints {
                 toasts.extend(leave_hints(tab, &sample, &band, &decided, (dir, automatic)));
@@ -2088,6 +2106,47 @@ ROLLOVER: READY"
         assert!(plain.ended && !plain.hook_answered);
     }
 
+    /// Owner, 2026-12-01: a window that leaves the band no room runs the fixed rule (no ask, no
+    /// note, no hints), with one notice per tab; a model change is seen at the next sample.
+    #[test]
+    fn a_window_too_small_for_the_band_runs_the_fixed_rule_and_says_so_once() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        let prefs = compact::Preferences {
+            auto: AutoHandover::Automatic,
+            trigger: rollover::Mode::Agent,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let chain = rollover::Chain::default();
+        // 200K window, the default threshold: rolls over at 190K like the fixed mode, no ask.
+        let small = Sample { answer: Some("Done.".into()), turn: Some(10), ..sample(190_000, true) };
+        assert_eq!(
+            decision(&small, &prefs, &Limits::default(), &chain, now),
+            rollover::Decision::Roll { percent: 95, note: None }
+        );
+        let running = sample(199_000, false);
+        assert_eq!(decision(&running, &prefs, &Limits::default(), &chain, now), rollover::Decision::Wait, "no force");
+        let band = sample_band(&small, &prefs, &Limits::default());
+        assert_eq!(small_window_notice(tab, prefs.trigger, &band).as_deref(), Some(rollover::SMALL_WINDOW));
+        assert_eq!(small_window_notice(tab, prefs.trigger, &band), None, "once per tab");
+        // A note left from a larger window is dropped.
+        tab.auto.note = Some(Note::Asked { session: "s".into(), from: 0, at: now });
+        assert!(drop_stale_note(tab, &small, &rollover::Decision::Wait, &band, true));
+        // The same tab on a 1M model: the agent mode runs.
+        let large = Sample { model: Some("claude-opus-4-6[1m]".into()), context: 950_000, ..small };
+        assert_eq!(
+            decision(&large, &prefs, &Limits::default(), &chain, now),
+            rollover::Decision::AskNote { percent: 95 }
+        );
+        // The fixed mode never gets the notice.
+        tab.auto.small_told = false;
+        assert_eq!(small_window_notice(tab, rollover::Mode::Fixed, &band), None);
+    }
+
     /// Review F62: a note no longer due is dropped, so the goal does not hold on it.
     #[test]
     fn a_note_is_dropped_below_the_window_or_once_the_handover_asks_first() {
@@ -2115,9 +2174,11 @@ ROLLOVER: READY"
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
         let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: Some("main".into()) };
         let id = st.tabs.open(new, Term::empty((8, 4)));
+        // A threshold of half the 200K window leaves the band room (at 95% it would not).
         let prefs = compact::Preferences {
             auto: AutoHandover::Automatic,
             trigger: rollover::Mode::Agent,
+            auto_percent: Some(50),
             ..Default::default()
         };
         let now = Instant::now();
@@ -2183,7 +2244,7 @@ ROLLOVER: READY",
         assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: Some("Half done.".into()) }));
         // Below the window it says nothing.
         tab.auto.note = None;
-        assert_eq!(step(tab, &Sample { context: 170_000, ..early }, true, now), (None, false));
+        assert_eq!(step(tab, &Sample { context: 80_000, ..early }, true, now), (None, false));
     }
 
     #[test]

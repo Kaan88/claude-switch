@@ -1464,6 +1464,15 @@ nudging there); and the forced point for a turn that never ends is the lower of 
 threshold and the context window minus 40K, never below the threshold (with the 200K default,
 95 % of the window, the band has no room and collapses onto the threshold).
 
+Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.x, Haiku before
+5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
+does not run (owner, 2026-12-01): that tab uses the fixed rule, with no ask, note, hints or forced
+stop, and says so once ("Rollover: this model's context is too small for the agent to choose the
+moment; this tab rolls over at the fixed point"). It is decided per sample from the same window
+computation the trigger uses, so a model change counts at the next sample; a tab launched with the
+hooks that is now on a small window keeps them, silent (its hints are taken back). The setting's
+line says the agent mode needs a 1M-context model.
+
 The agent marks the moment by ending a turn with a line that says only `ROLLOVER: READY`. It is
 read as the goal's status line is (`goal::signal`): only the last non-empty line of the turn's
 final text, literal ASCII, in a top-level paragraph (not code, a quote, a list or a comment). A

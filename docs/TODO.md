@@ -569,6 +569,9 @@ as the second account, Windows Terminal, the desktop hand-over.
     should force at all is the owner's call (F3); from which Claude Code version hooks in exec
     form are read, to gate them (F64), and the record order when a hook stops one of two parallel
     tool calls (F66), need a recording. The ask's withdrawal notices still say "Reminder".
+    F3's open point, decided (owner, 2026-12-01; `fix/rollover-small-window`): where the band has
+    no room (200K windows) the tab runs the fixed rule with no hooks' hints or force, told once per
+    tab, and the setting says the agent mode needs a 1M-context model.
 
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own
