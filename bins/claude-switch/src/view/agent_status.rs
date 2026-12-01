@@ -77,6 +77,8 @@ pub struct Status {
 
 pub const WAITING_WHY: &str = "Its notification says it is waiting on its own background work.";
 const WAITING_EXITED_WHY: &str = "Claude Code exited while it waited on its own background work.";
+const WAITING_STALE_WHY: &str = "It was waiting on its own background work when last recorded; no running Claude Code is \
+     known for this session.";
 
 pub const UNKNOWN_WHY: &str = "No end is recorded, the transcript has no recent writes, and the terminal's \
      agent list does not show it. It may still run or have been cut off.";
@@ -104,6 +106,16 @@ impl Status {
             && (parent == Parent::Exited || matches!(parent, Parent::Running(start) if resumed_since(start)))
         {
             return Self { state: State::Unknown, word: "Unknown", why: WAITING_EXITED_WHY };
+        }
+        // With no tab and no list to confirm it, a notice alone does not show the work still runs
+        // (a session opened from history, or run outside Switch): it needs fresh writes, as every
+        // other active state without a known process does.
+        if recorded.state == State::Waiting
+            && listed.is_none()
+            && parent == Parent::Unverified
+            && !agent.recently_written
+        {
+            return Self { state: State::Unknown, word: "Unknown", why: WAITING_STALE_WHY };
         }
         if recorded.state != State::Unknown {
             return recorded;
@@ -236,7 +248,7 @@ mod tests {
 
     #[test]
     fn waiting_is_its_own_word_counted_with_the_running_and_open_to_messages() {
-        let waiting = Subagent { waiting: true, ..agent(None) };
+        let waiting = Subagent { waiting: true, recently_written: true, ..agent(None) };
         let status = shown(&waiting, None);
         assert_eq!((status.state, status.word, status.mark()), (State::Waiting, "Waiting", "\u{25d0}"));
         assert_eq!(status.why, WAITING_WHY);
@@ -256,6 +268,16 @@ mod tests {
         assert_eq!(status.why, "Claude Code exited while it waited on its own background work.");
         assert_eq!(Status::of(&waiting, None, Parent::Running(1)).state, State::Waiting);
         assert_eq!(Status::of(&waiting, None, Parent::Unverified).state, State::Waiting);
+    }
+
+    #[test]
+    fn a_waiting_notice_with_no_tab_and_no_fresh_writes_is_unknown_not_waiting() {
+        let old = Subagent { waiting: true, last_activity_at: Some("2026-11-21T02:00:00.000Z".into()), ..agent(None) };
+        let status = Status::of(&old, None, Parent::Unverified);
+        assert_eq!((status.state, status.word, status.why), (State::Unknown, "Unknown", WAITING_STALE_WHY));
+        // A list that shows it running is fresh evidence; so is a live tab.
+        assert_eq!(Status::of(&old, Some(Listed::Running), Parent::Unverified).state, State::Waiting);
+        assert_eq!(Status::of(&old, None, Parent::Running(1)).state, State::Waiting);
     }
 
     #[test]

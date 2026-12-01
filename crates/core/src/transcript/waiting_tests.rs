@@ -203,22 +203,12 @@ fn stop_records() -> String {
             "message":{"content":[{"type":"tool_result","tool_use_id":"k1","content":"Successfully stopped task"}]}}),
     ]
     .iter()
-    .map(|v| format!("{v}
-"))
+    .map(|v| format!("{v}\n"))
     .collect()
 }
 
 fn without_monitor() -> String {
-    AGENT
-        .lines()
-        .filter(|l| !l.contains("Monitor"))
-        .map(|l| {
-            format!(
-                "{l}
-"
-            )
-        })
-        .collect()
+    AGENT.lines().filter(|l| !l.contains("Monitor")).map(|l| format!("{l}\n")).collect()
 }
 
 #[test]
@@ -228,8 +218,7 @@ fn a_stop_in_the_first_window_ends_the_agent_when_the_notice_is_paged_in_later()
     let filler: String = (0..60)
         .map(|i| {
             format!(
-                "{}
-",
+                "{}\n",
                 json!({"type":"user","message":{"role":"user","content":format!("{i} {}", "x".repeat(600))}})
             )
         })
@@ -255,13 +244,7 @@ fn an_agent_that_works_again_after_the_notice_is_not_waiting_until_it_answers_ag
     let mut reader = open(&folder, &session, &without_monitor());
     assert!(agent(&reader).waiting);
     let working = json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}});
-    append(
-        &folder.agent_file(),
-        &format!(
-            "{working}
-"
-        ),
-    );
+    append(&folder.agent_file(), &format!("{working}\n"));
     reader.poll().unwrap();
     let resumed = agent(&reader);
     assert!(!resumed.waiting, "it is working again");
@@ -272,8 +255,7 @@ fn an_agent_that_works_again_after_the_notice_is_not_waiting_until_it_answers_ag
         json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}),
     ]
     .iter()
-    .map(|v| format!("{v}
-"))
+    .map(|v| format!("{v}\n"))
     .collect();
     append(&folder.agent_file(), &answered);
     reader.poll().unwrap();
@@ -290,13 +272,53 @@ fn an_agent_that_stopped_on_a_handback_that_ends_the_turn_waits_on_the_notice() 
     assert_eq!(agent(&reader).end, None);
     // Working again after the hand-back: the notice no longer counts.
     let working = json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}});
-    append(
-        &folder.agent_file(),
-        &format!(
-            "{working}
-"
-        ),
-    );
+    append(&folder.agent_file(), &format!("{working}\n"));
     reader.poll().unwrap();
     assert!(!agent(&reader).waiting);
+}
+
+#[test]
+fn a_waiting_notice_delivered_after_a_stop_does_not_reopen_the_agent() {
+    // Recorded: the notice was queued before the TaskStop, its attachment written after the result.
+    let stopped = format!("{}{}{}{}", lines(0..2), lines(2..3), stop_records(), lines(3..4));
+    let folder = Folder::new("late-notice");
+    let mut reader = open(&folder, &stopped, &without_monitor());
+    let a = agent(&reader);
+    assert!(!a.waiting);
+    assert_eq!(a.end, Some((AgentEnd::Stopped, EndSource::Stop)));
+    // Paged in backwards the answer is the same.
+    let folder = Folder::new("late-notice-paged");
+    let filler: String = (0..60)
+        .map(|i| {
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":format!("{i} {}", "x".repeat(600))}})
+            )
+        })
+        .collect();
+    fs::write(folder.session(), format!("{}{}{}{filler}", lines(0..3), stop_records(), lines(3..4))).unwrap();
+    fs::write(folder.agent_file(), without_monitor()).unwrap();
+    reader = Reader::open(folder.session(), 8 * 1024).unwrap();
+    while reader.has_earlier() {
+        reader.earlier().unwrap();
+    }
+    let a = agent(&reader);
+    assert!(!a.waiting);
+    assert_eq!(a.end, Some((AgentEnd::Stopped, EndSource::Stop)));
+}
+
+#[test]
+fn a_notice_after_a_stop_counts_when_a_message_revived_the_agent_between() {
+    let send = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"SendMessage","input":{"to":ID}}]}});
+    let session = format!(
+        "{}{}{}{send}
+{}",
+        lines(0..2),
+        lines(2..3),
+        stop_records(),
+        lines(3..4)
+    );
+    let folder = Folder::new("revived");
+    let reader = open(&folder, &session, &without_monitor());
+    assert!(agent(&reader).waiting);
 }

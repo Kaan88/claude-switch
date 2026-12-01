@@ -610,11 +610,13 @@ fn launched_open(model: &crate::view::model::Model, task: &Launched) -> Option<b
         return Some(false);
     }
     let agent = (task.kind == LaunchKind::Agent).then(|| model.agents.iter().find(|a| a.id == task.id)).flatten();
-    match agent.map(|agent| model.recorded_agent_status(agent).state) {
-        Some(State::Running) => None,
-        // Waiting reads as before it existed: the notice is held by watch.rs, not by this gate.
-        Some(State::Waiting | State::Finished | State::Stopped) => Some(false),
-        Some(State::Unknown) | None => Some(true),
+    match agent.map(|agent| (model.recorded_agent_status(agent).state, agent)) {
+        Some((State::Running, _)) => None,
+        // Waiting reads as it did before it existed: an end the wait took the place of ended the
+        // launch, and without one nothing did (watch.rs holds the notice, this gate does not).
+        Some((State::Waiting, agent)) => Some(agent.held_end.is_none()),
+        Some((State::Finished | State::Stopped, _)) => Some(false),
+        Some((State::Unknown, _)) | None => Some(true),
     }
 }
 

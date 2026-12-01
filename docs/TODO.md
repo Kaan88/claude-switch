@@ -724,7 +724,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   of recorded 2.1.332 transcripts (`transcript/fixtures/waiting-2.1.332`). Not seen in the running
   app. Left: the goal, handover and send gates do not count a waiting agent (watch.rs holds for the
   notice); a duplicate notice written after the real end reopens the agent by the
-  position rule (the owner's decision; not seen in the recordings).
+  position rule (the owner's decision), except after a TaskStop: a notice queued before a stop is
+  written after its result in 2 recorded agents, and it reopens nothing unless a SendMessage to the
+  agent lies between the stop and the notice. Claude Code 2.1.332 also writes the sidecar's
+  `finished: true` when an agent starts waiting, so the own-file fallback only helps agents with no
+  sidecar end.
 - Verify actual Claude Code image attachment via Alt+V and pasted paths in a real CLI session.
 
 ## For the toolkit (what the app's authors had to work around)

@@ -155,6 +155,7 @@ mod tests {
             id: id.into(),
             started_at: Some(started.into()),
             waiting,
+            recently_written: waiting,
             ..Subagent::default()
         };
         model.agents = vec![

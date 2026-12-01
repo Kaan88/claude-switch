@@ -150,6 +150,10 @@ pub(super) struct Background {
     /// pages in backwards, so a stop may be read before the notice it ends (owner: order by
     /// position, never by read order).
     agent_stops: BTreeMap<String, ItemId>,
+    /// Where each SendMessage to an agent id stands. A stopped agent comes back only by one, so a
+    /// waiting notice written after a stop (a queued one delivered late) reopens the agent only
+    /// when a message lies between the two.
+    agent_sends: BTreeMap<String, std::collections::BTreeSet<ItemId>>,
 }
 
 struct McpStart {
@@ -221,6 +225,11 @@ impl Background {
     pub(super) fn tool(&mut self, tool: &str, item: ItemId, name: &str, input: &Value, timestamp: Option<&str>) {
         if name.starts_with("mcp__") {
             self.mcp_calls.insert(tool.into(), (item, timestamp.and_then(chat::clock_ms)));
+        }
+        if name == "SendMessage"
+            && let Some(to) = input["to"].as_str().or(input["recipient"].as_str()).filter(|s| valid_id(s))
+        {
+            self.agent_sends.entry(to.into()).or_default().insert(item);
         }
         if matches!(name, "Agent" | "Task") {
             self.agent_calls.insert(tool.into(), input["run_in_background"] == true);
@@ -325,7 +334,7 @@ impl Background {
     pub(super) fn agent_end(&self, id: &str) -> Option<(AgentEnd, EndSource)> {
         let wait = self.agent_waits.get(id);
         let note = self.agent_ends.get(id).filter(|(at, _)| wait.is_none_or(|wait| wait < at));
-        let stop = self.agent_stops.get(id).filter(|stop| wait.is_some_and(|wait| wait < *stop));
+        let stop = self.agent_stops.get(id).filter(|_| wait.is_some_and(|wait| self.stop_ends(id, wait)));
         match (note, stop) {
             (Some((at, end)), Some(stop)) if at > stop => Some((*end, EndSource::Notification)),
             (_, Some(_)) => Some((AgentEnd::Stopped, EndSource::Stop)),
@@ -339,7 +348,14 @@ impl Background {
     pub(super) fn agent_waiting(&self, id: &str) -> bool {
         let Some(wait) = self.agent_waits.get(id) else { return false };
         let ended = |at: Option<&ItemId>| at.is_some_and(|at| at > wait);
-        !ended(self.agent_ends.get(id).map(|(at, _)| at)) && !ended(self.agent_stops.get(id))
+        !ended(self.agent_ends.get(id).map(|(at, _)| at)) && !self.stop_ends(id, wait)
+    }
+
+    /// The agent's stop ends the wait at `wait`: the stop is newer, or the notice came after it
+    /// with no SendMessage between (a late delivery of a notice queued before the stop).
+    fn stop_ends(&self, id: &str, wait: &ItemId) -> bool {
+        let Some(stop) = self.agent_stops.get(id) else { return false };
+        wait < stop || !self.agent_sends.get(id).is_some_and(|sends| sends.range(stop..wait).next().is_some())
     }
 
     fn note_wait(&mut self, at: ItemId, id: Option<&str>) {

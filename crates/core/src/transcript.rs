@@ -186,6 +186,9 @@ pub struct Subagent {
     /// and may resume when that reports: the session's notice says so, or its own transcript
     /// ends with open launches. Then `end` is `None` (owner, 2026-12-01).
     pub waiting: bool,
+    /// The end the wait took the place of (a result, sidecar, final answer): what the agent
+    /// would have shown without it. The goal gate reads it so a wait changes nothing there.
+    pub held_end: Option<(AgentEnd, EndSource)>,
     pub started_at: Option<String>,
     pub last_activity_at: Option<String>,
     pub tool_calls: usize,
@@ -672,6 +675,7 @@ impl AgentFollow {
             && stopped;
         self.info.waiting = session || own;
         self.info.end = if self.info.waiting { None } else { end };
+        self.info.held_end = if self.info.waiting { end } else { None };
     }
 
     /// The session's notification first (a background agent's own report), then its foreground
