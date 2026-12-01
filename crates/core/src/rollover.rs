@@ -46,7 +46,7 @@ pub enum Mode {
 
 impl Mode {
     pub const OPTIONS: [(Self, &'static str, &'static str); 2] =
-        [(Self::Fixed, "fixed", "At the threshold"), (Self::Agent, "agent", "Agent chooses the moment")];
+        [(Self::Fixed, "fixed", "At the threshold"), (Self::Agent, "agent", "Chosen by the agent")];
 
     pub fn index(self) -> usize {
         Self::OPTIONS.iter().position(|(mode, _, _)| *mode == self).unwrap_or(0)

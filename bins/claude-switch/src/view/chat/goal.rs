@@ -35,6 +35,7 @@ const WAIT_TYPING: &str = "waiting until you stop typing in the terminal";
 const WAIT_ANSWER: &str = "waiting for your answer";
 const WAIT_PROMPT: &str = "waiting for an idle Claude Code prompt";
 const WAIT_CONTEXT: &str = "the context is full: make a handover to continue";
+const WAIT_ROLLOVER: &str = "waiting for the rollover";
 
 /// The goal menu's entries (the chip's, and the same ids in the tab menu).
 const EDIT: u32 = 0;
@@ -567,6 +568,29 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
 
 /// The terminal's agent list shows a subagent running: Claude Code starts a turn by itself when
 /// it reports, and it may ask for permission at any moment.
+/// The final text of the main session's latest ended turn as Chat has it (none while a subagent's
+/// conversation is open), for the rollover marker.
+fn rollover_answer(pane: &crate::view::Pane) -> Option<&str> {
+    if pane.model.agent.is_some() {
+        return None;
+    }
+    let info = &pane.model.chat;
+    let items = &pane.model.items;
+    let (latest, phase) = info.latest?;
+    if phase != ChatPhase::EndTurn || info.pending.is_some() || info.delivery.is_some_and(|d| d >= latest) {
+        return None;
+    }
+    let from = info.prompt.max(info.delivery).map_or(0, |at| at.saturating_add(1));
+    let range = || items.range(ItemId { offset: from, block: 0 }..=ItemId { offset: latest, block: usize::MAX });
+    let (id, text) = range().rev().find_map(|(id, item)| match &item.kind {
+        ItemKind::Assistant { markdown, thought: false } if !markdown.trim().is_empty() => Some((*id, markdown)),
+        _ => None,
+    })?;
+    let after =
+        range().any(|(at, item)| *at > id && matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Assistant { .. }));
+    (id.offset == latest && info.ends_with(id) && !after).then_some(text.as_str())
+}
+
 pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
     use crate::view::agent_status::State;
     pane.model.agents.iter().any(|agent| pane.model.recorded_agent_status(agent).state == State::Running)
@@ -849,7 +873,18 @@ impl AppState {
                     let context = info.context.filter(|_| !info.compacted);
                     context.is_some_and(|context| self.auto_handover_reached(tab, context, info.model.as_deref()))
                 };
-                facts.hold = held(tab, now, may_write, handover).or_else(|| context_full().then_some(WAIT_CONTEXT));
+                // The agent asked for a rollover (its marker, inside the window), or its note is
+                // being asked for: the goal holds at once, before the watcher's next look.
+                let rollover = || {
+                    let context = info.context.filter(|_| !info.compacted);
+                    tab.auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(&goal.session))
+                        || context.is_some_and(|context| {
+                            self.auto_rollover_marked(tab, context, info.model.as_deref(), rollover_answer(pane))
+                        })
+                };
+                facts.hold = held(tab, now, may_write, handover)
+                    .or_else(|| rollover().then_some(WAIT_ROLLOVER))
+                    .or_else(|| context_full().then_some(WAIT_CONTEXT));
             }
         }
         let tab = self.tabs.get_mut(id).unwrap();
@@ -943,6 +978,87 @@ impl AppState {
             chat.editor.clear_history();
             (chat.error, chat.retry) = before;
         }
+        true
+    }
+
+    /// The agent's rollover note is to be asked for (`auto_handover::Note::Ask`): sent once the
+    /// session rests, with the same checks as a goal's reminder and never into open work (a
+    /// subagent, a background shell or task). True when the tab's state changed.
+    pub(super) fn rollover_ask_tick(&mut self, now: Instant, window_allows_writes: bool) -> bool {
+        if self.config.compact.trigger != claude_switch_core::rollover::Mode::Agent {
+            // Switched back to the threshold meanwhile: nothing is asked.
+            for tab in &mut self.tabs.list {
+                tab.auto.note = None;
+            }
+            return false;
+        }
+        let asks: Vec<u64> = self
+            .tabs
+            .list
+            .iter()
+            .filter(|t| matches!(t.auto.note, Some(crate::auto_handover::Note::Ask { .. })))
+            .map(|t| t.id)
+            .collect();
+        let mut changed = false;
+        for id in asks {
+            changed |= self.rollover_ask(id, now, window_allows_writes);
+        }
+        changed
+    }
+
+    /// A note is still to be asked for in some tab (the tick then polls).
+    pub(super) fn rollover_asking(&self) -> bool {
+        self.tabs.list.iter().any(|t| matches!(t.auto.note, Some(crate::auto_handover::Note::Ask { .. })))
+    }
+
+    fn rollover_ask(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
+        use crate::auto_handover::Note;
+        let shown = self.tabs.active == Some(id);
+        let Some(tab) = self.tabs.get(id) else { return false };
+        let Some(Note::Ask { session, percent }) = tab.auto.note.clone() else { return false };
+        if tab.resume_id.as_deref().is_none_or(|s| !s.eq_ignore_ascii_case(&session)) {
+            return false;
+        }
+        let Some(pane) = &tab.pane else { return false };
+        let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
+        if tab.goal_sending.is_some()
+            || tab.in_place.is_some()
+            || pane.model.agent.is_some()
+            || !current_sample(pane)
+            || pane.model.chat.pending.is_some()
+            || !rests(tab, now)
+            || held(tab, now, may_write, false).is_some()
+            || work_hold(tab).is_some()
+            || agents_running(pane)
+            || pane.model.running_shells() > 0
+            || open_tasks(pane).next().is_some()
+            || self.auto_handover_making(id)
+        {
+            return false;
+        }
+        self.pump_terms();
+        if tab_resume_mismatch(self, id, &session) {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        let pane = tab.pane.as_mut().unwrap();
+        let from = transcript_end(pane);
+        let before = (pane.chat.error, pane.chat.retry);
+        let text = claude_switch_core::rollover::ask(percent);
+        pane.chat.editor.set(text.clone());
+        pane.chat.echo_first = true;
+        Self::chat_send(tab, now, false);
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        chat.echo_first = false;
+        if chat.editor.text == text {
+            // Not taken: nothing of Switch's stays in the box; asked again at the next look.
+            chat.editor.set(String::new());
+            chat.editor.clear_history();
+            (chat.error, chat.retry) = before;
+            return false;
+        }
+        tab.auto.note = Some(Note::Asked { session, from, at: now });
+        self.toast(format!("Context at {percent}%: Rollover, asking the agent for its note…"), now);
         true
     }
 

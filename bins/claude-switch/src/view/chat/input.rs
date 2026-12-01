@@ -275,6 +275,12 @@ impl AppState {
                 cx.request_redraw_all();
             }
         }
+        if self.rollover_ask_tick(now, window_allows_writes) {
+            cx.request_redraw_all();
+        }
+        if self.rollover_asking() {
+            cx.wake_at(now + super::goal::POLL);
+        }
         if self.goal_waiting() {
             cx.wake_at(self.goal_next.filter(|at| *at > now).unwrap_or(now + super::goal::POLL));
         }

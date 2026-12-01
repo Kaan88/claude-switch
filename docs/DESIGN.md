@@ -1441,6 +1441,56 @@ again up to three times, 5 seconds apart, and the next save carries them after t
 that fails to start removes only its own links; an earlier handover's mark on the old session
 stays.
 
+### Rollover: the agent chooses the moment
+
+User-facing texts call a handover that continues the same work in a fresh session a
+**Rollover** (owner, 2026-12-01: "handover" suggests passing the work to someone else); the code
+keeps its handover names. **Settings → Handovers → Rollover moment** is **At the threshold**
+(`compact.auto.trigger: "fixed"`, the default) or **Chosen by the agent** (`"agent"`). The fixed
+mode is the rule above, unchanged. The decision for each sample is one pure function,
+`rollover::decide` in the core; the fixed mode is its threshold rule and nothing else.
+
+The agent mode works around the same threshold, as a band (`rollover::band`): the window opens
+at 90 % of the threshold (360K for 400K); the threshold itself (100 %) is where an ended turn
+rolls over with or without a marker, as before (otherwise a goal run would stall: the goal stops
+nudging there); and the forced point for a turn that never ends is the lower of 110 % of the
+threshold and the context window minus 40K, never below the threshold (with the 200K default,
+95 % of the window, the band has no room and collapses onto the threshold).
+
+The agent marks the moment by ending a turn with a line that says only `ROLLOVER: READY`. It is
+read as the goal's status line is (`goal::signal`): only the last non-empty line of the turn's
+final text, literal ASCII, in a top-level paragraph (not code, a quote, a list or a comment). A
+marker under a goal status line that ends the work (met, blocked) is no marker. It counts only
+from the latest ended turn of the main transcript, written past the point this process attached,
+inside the window, once per session. The text above it is the agent's **rollover note**, cut to
+8,000 characters (at a line break where one is near) so the whole rollover stays one inline
+paste. A marker inside the window brings the rollover forward; below the window it says nothing.
+
+At the threshold without a marker, and only where the handover runs by itself (Automatic, with
+the summary model's consent; Ask first opens the dialog at once as before), Switch asks the
+agent once for its note: one message, sent like a goal's reminder (the composer's own send,
+`echo_first`, with every check a reminder meets) once the session rests, and never while a
+subagent, a background shell or an MCP or background task is open. The message asks it not to
+start anything new, to write what is done, in progress and left with the next step, and to end
+with the marker. The handover waits for the turn that message starts (or 10 minutes); that
+turn's final text is the note, with the marker or without. With nothing to read in time it goes
+on without a note. The watcher's background gate applies as before: no rollover while
+background work runs.
+
+The note goes on top of the generated handover, under "The previous session's own rollover note
+(unverified)", and one closing line asks the new session to check the state first (git status,
+re-reading the files the note names) and then continue with the note's next step. Without a note
+the handover goes as it is, with no automatic continue. The start log says "automatic, with the
+agent's rollover note" for such a rollover.
+
+A goal holds as soon as the turn's final text carries a marker inside the window, and while the
+note is asked for or waited for ("waiting for the rollover"): the goal looks every second and the
+watcher every five, so otherwise the goal's reminder would go first.
+
+Loop guard: after a rollover the new session's marker counts only once its context has grown by
+20K since it was first seen (a large handover may start inside the window); after two rollovers
+in a tab within 30 minutes, that tab asks first (the dialog) from then on.
+
 ### Continuing in place
 
 A handover continues in the tab and CLI process that run the session, by default: from the

@@ -122,6 +122,7 @@ fn sleep_label(minutes: u16) -> String {
         m => format!("After {m} min idle"),
     }
 }
+const SET_ROLLOVER_TRIGGER: u32 = 133;
 const AUTO_STEPS: [u8; 6] = [40, 50, 60, 70, 80, 90];
 
 /// The threshold choice: Claude Code's own point first, then percentages (a saved one included).
@@ -431,6 +432,13 @@ fn handovers(st: &AppState) -> Vec<Row> {
         .help("Tabs started from now on, same account."),
         Row::choice(SET_AUTO_PERCENT, "When the context reaches", &percent_labels, percent_value)
             .help("After the turn ends. The old chat stays open."),
+        Row::choice(
+            SET_ROLLOVER_TRIGGER,
+            "Rollover moment",
+            &claude_switch_core::rollover::Mode::OPTIONS.map(|(_, _, label)| label),
+            st.config.compact.trigger.index(),
+        )
+        .help("Agent: at a break from 90%, with its own note."),
         Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
     ]);
     rows
@@ -518,6 +526,11 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id: SET_AUTO_HANDOVER, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&(mode, _, _)) = claude_switch_core::compact::AutoHandover::OPTIONS.get(i) {
                 update_handover_prefs(st, |prefs| prefs.auto = mode);
+            }
+        }
+        Outcome::Changed { id: SET_ROLLOVER_TRIGGER, value: Value::Choice(i) } if !st.config_damaged => {
+            if let Some(&(mode, _, _)) = claude_switch_core::rollover::Mode::OPTIONS.get(i) {
+                update_handover_prefs(st, |prefs| prefs.trigger = mode);
             }
         }
         Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(i) } if !st.config_damaged => {
@@ -900,6 +913,7 @@ mod tests {
                 SET_HANDOVER_AGENT,
                 SET_AUTO_HANDOVER,
                 SET_AUTO_PERCENT,
+                SET_ROLLOVER_TRIGGER,
                 FORGET_HANDOVER_CONSENTS,
             ],
             &[SET_WORKERS, opencode_rows::REFRESH, opencode_rows::RESTART, opencode_rows::STUDIO, SYNC_WORKERS],

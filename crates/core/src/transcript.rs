@@ -252,6 +252,33 @@ impl Reader {
         Ok(Self::open_transcript(path, chunk_bytes)?.chat())
     }
 
+    /// As [`Self::chat_tail`], with the final text of the latest turn when that turn has ended
+    /// (with its offset): the last answer text (not a thought) since the turn's prompt or
+    /// delivery, which is the record that ended the turn, with no tool call or other answer after
+    /// it. What the rollover watcher reads a marker from.
+    pub fn chat_tail_answer(path: &Path, chunk_bytes: usize) -> io::Result<(ChatInfo, Option<(u64, String)>)> {
+        let reader = Self::open_transcript(path, chunk_bytes)?;
+        let info = reader.chat();
+        let answer = reader.final_answer(&info);
+        Ok((info, answer))
+    }
+
+    fn final_answer(&self, info: &ChatInfo) -> Option<(u64, String)> {
+        let (latest, phase) = info.latest?;
+        if phase != ChatPhase::EndTurn || info.pending.is_some() || info.delivery.is_some_and(|d| d >= latest) {
+            return None;
+        }
+        let from = info.prompt.max(info.delivery).map_or(0, |at| at.saturating_add(1));
+        let in_turn = || self.items().filter(move |(id, _)| id.offset >= from && id.offset <= latest);
+        let (id, text) = in_turn().rev().find_map(|(id, item)| match &item.kind {
+            ItemKind::Assistant { markdown, thought: false } if !markdown.trim().is_empty() => Some((id, markdown)),
+            _ => None,
+        })?;
+        let after = in_turn()
+            .any(|(at, item)| at > id && matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Assistant { .. }));
+        (id.offset == latest && info.ends_with(id) && !after).then(|| (id.offset, text.clone()))
+    }
+
     fn open_transcript(path: &Path, chunk_bytes: usize) -> io::Result<Self> {
         let is_agent = path.parent().and_then(Path::file_name).is_some_and(|name| name == "subagents");
         let subagent_dir = (!is_agent).then(|| path.with_extension("").join("subagents"));
