@@ -73,6 +73,8 @@ pub enum Control {
     Start(super::welcome::Start),
     /// A button of the card that shows the terminal screen Chat cannot read.
     Screen(super::terminal_card::Hit),
+    /// An entry of the switcher in the drawer's header of a split tab: the pane to show.
+    DrawerPane(crate::panes::PaneId),
 }
 
 /// The slash command a chip sends as a direct command (with its checks and confirmation).
@@ -200,12 +202,14 @@ impl AppState {
         if tab.pane.as_ref().is_none_or(|pane| pane.chat.enabled == enabled) {
             return false;
         }
-        // Chat shows only the tab's own pane: a shell pane that had the keyboard loses it, and
-        // gets it back with the terminal layout. Programs that asked are told, as on a click.
+        // Chat's drawer opens on the tab's own pane: a shell pane that had the keyboard loses it,
+        // and gets it back with the terminal layout. Programs that asked are told, as on a click.
         let before = tab.focused_pane();
         tab.focused_term_mut().stop_pointer();
         if let Some(pane) = &mut tab.pane {
             pane.chat.enabled = enabled;
+            // Chat's drawer starts on Claude's terminal each time.
+            pane.chat.drawer_back_to_claude();
         }
         let after = tab.focused_pane();
         if window_focused && before != after {
@@ -609,8 +613,17 @@ impl AppState {
 
     /// Input to the tab's own terminal; keys for a shell pane beside it are not Claude's.
     pub fn note_chat_terminal_input(&mut self) {
-        let shown = self.tabs.shown_mut().filter(|t| t.focused_pane() == crate::panes::MAIN);
-        if let Some(pane) = shown.and_then(|t| t.pane.as_mut()) {
+        let Some(tab) = self.tabs.shown_mut() else { return };
+        if tab.focused_pane() != crate::panes::MAIN {
+            // A shell in Chat's drawer: its keys are no input to Claude, but they keep the
+            // keyboard from going to Claude's terminal by itself, and its view follows the cursor.
+            let shell = tab.drawer_shell().is_some();
+            if let Some(pane) = tab.pane.as_mut().filter(|_| shell) {
+                pane.chat.note_shell_input(Instant::now());
+            }
+            return;
+        }
+        if let Some(pane) = tab.pane.as_mut() {
             pane.note_terminal_input();
         }
     }
@@ -763,6 +776,7 @@ impl AppState {
                 return;
             }
             Control::Detail(hit) => return self.detail_control(hit),
+            Control::DrawerPane(id) => return self.pick_drawer_pane(id),
             Control::SideTab(side) => {
                 if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
                     pane.chat.side = side;
@@ -881,7 +895,10 @@ impl AppState {
         match control {
             Control::Drawer => chat.toggle_drawer(),
             Control::Open if chat.drawer == Drawer::Closed => chat.open_drawer(),
-            Control::Open => chat.drawer_focus = true,
+            Control::Open => {
+                chat.drawer_back_to_claude();
+                chat.drawer_focus = true;
+            }
             Control::Screen(hit) => super::terminal_card::press(chat, hit, cx.now()),
             // A window too narrow for the panel cannot show it: the click is not taken as a choice
             // that would keep the panel closed (or open) once the window is wide again.

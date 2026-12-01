@@ -114,6 +114,12 @@ impl AppState {
         let diff = crate::view::look::Diff::from_ansi(&self.term_colours.0.ansi);
         let scheme = self.term_colours.0;
         let focused = window_focused && self.chat_takes_input() && self.nothing_over() && !self.picture_overlay();
+        // A split tab's drawer has a switcher between its panes, the shown one picked.
+        let switcher = self
+            .tabs
+            .shown()
+            .map(|t| (super::drawer_panes::labels(t), t.focused_pane()))
+            .filter(|(entries, _)| !entries.is_empty());
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
         let chat = &mut pane.chat;
         // The box grows with the draft: wrap it at the box's width, then lay out for its rows.
@@ -276,6 +282,13 @@ impl AppState {
             p.fill(l.grip, pal.bar);
             p.fill(Rect::new(l.grip.x, l.grip.y, l.grip.w, p.px()), pal.line);
             p.rbox(Rect::new(l.grip.cx() - 18.0, l.grip.y + 3.0, 36.0, 2.0), 1.0, pal.thumb);
+            // The switcher of a split tab, at the right (left of Focus terminal when shown).
+            let right = l.grip.right() - if chat.reason == Some(Reason::Tool) { 136.0 } else { 12.0 };
+            let (placed, numbered) = switcher
+                .as_ref()
+                .map(|(entries, _)| super::drawer_panes::place(p, l.grip, right, entries))
+                .unwrap_or_default();
+            let label_w = placed.first().map_or(l.grip.w - 150.0, |(_, r)| r.x - l.grip.x - 26.0);
             p.text(
                 Face::Ui,
                 11.5,
@@ -283,9 +296,13 @@ impl AppState {
                 l.grip.cy() + 2.0,
                 chat.reason.map_or("Terminal drawer", Reason::label),
                 pal.muted,
-                (l.grip.w - 150.0).max(0.0),
+                label_w.max(0.0),
             );
             self.hits.push((l.grip, Target::Chat(Control::Grip)));
+            if let Some((entries, shown)) = &switcher {
+                let locked = chat.claude_wants_drawer();
+                super::drawer_panes::draw(p, pal, entries, &placed, numbered, *shown, locked, hover, &mut self.hits);
+            }
             if chat.reason == Some(Reason::Tool) {
                 let r = Rect::new(l.grip.right() - 128.0, l.grip.y + 2.0, 116.0, 20.0);
                 let target = Target::Chat(Control::Open);

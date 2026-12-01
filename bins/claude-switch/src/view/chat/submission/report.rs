@@ -178,6 +178,7 @@ impl Chat {
                 self.suppressed = None;
                 self.drawer_focus &= report.touched_terminal;
                 if let Some(choice) = report.expects.take().filter(|_| !report.confirmed) {
+                    self.drawer_back_to_claude();
                     self.drawer = Drawer::Manual;
                     self.error = Some(match choice {
                         Choice::Model => "Claude Code did not report a model change. Check the terminal.",

@@ -639,6 +639,46 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             shots::tab(&mut st, id).goal = Some(goal);
             (demo, st, later)
         }
+        "panes" | "panes-shell" | "panes-asking" => {
+            // A tab split in the terminal layout, in Chat: the drawer's switcher, on Claude's
+            // terminal, on a shell wider than the drawer (scrolled to its cursor), or greyed while
+            // Claude Code asks.
+            let demo = Transcript::new_showcase(Some(BENCH)).unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            let mut later = shots::show(&mut st, id, shots::IDLE, now);
+            let folders = if state == "panes" { ["tiles", "tiles"] } else { ["tiles", "server"] };
+            let mut shells = Vec::new();
+            for (n, folder) in folders.into_iter().enumerate() {
+                let mut t = crate::term::Term::empty((150, 30));
+                let long = "warning: unused import: `std::collections::HashMap` --> src/cache.rs:4:5 \
+                            (run `cargo fix --lib -p tiles` to apply 1 suggestion)";
+                let lines = [
+                    format!("PS C:\\work\\{folder}> cargo build -p tiles"),
+                    "   Compiling tiles v0.4.0 (C:\\work\\tiles)".to_owned(),
+                    format!("\x1b[33m{long}\x1b[0m"),
+                    "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.21s".to_owned(),
+                    format!(
+                        "PS C:\\work\\{folder}> cargo run --bin serve -- --port 80{n}0 --tiles C:\\data\\tiles \
+                         --log-level debug --watch"
+                    ),
+                ];
+                t.feed(lines.join("\r\n").as_bytes());
+                let tab = shots::tab(&mut st, id);
+                let pane = tab.panes.split(crate::panes::Axis::Right, t).unwrap();
+                tab.panes.folders.push((pane, PathBuf::from(format!("C:\\work\\{folder}"))));
+                shells.push(pane);
+            }
+            pane(&mut st, id).chat.open_drawer();
+            pane(&mut st, id).chat.drawer_height = Some(260.0);
+            if state == "panes-shell" {
+                st.pick_drawer_pane(shells[1]);
+            }
+            if state == "panes-asking" {
+                shots::running(&mut st, id, "Waiting for your approval");
+                later = shots::show(&mut st, id, shots::PERMISSION, later);
+            }
+            (demo, st, later)
+        }
         other => panic!("no such state: {other}"),
     };
     let bmp = shots::settled_at(&mut st, later, size);
@@ -700,6 +740,9 @@ fn chat_shots() {
         "goal-met",
         "long-final-reply",
         "screen-permission",
+        "panes",
+        "panes-shell",
+        "panes-asking",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {

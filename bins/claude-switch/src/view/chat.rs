@@ -2,6 +2,7 @@
 mod clipboard;
 mod commands;
 mod composer;
+mod drawer_panes;
 mod editor;
 pub(crate) mod effort;
 pub(crate) mod goal;
@@ -32,6 +33,7 @@ mod undo;
 mod welcome;
 
 pub(crate) use commands::valid_name as valid_command_name;
+pub(crate) use drawer_panes::shell_grid;
 pub use input::Control;
 pub use input::layout_shortcut;
 pub use layout::Layout;
@@ -319,6 +321,15 @@ pub struct Chat {
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,
+    /// The pane the user picked for the drawer of a split tab (`drawer_panes`): 0, Claude's own,
+    /// unless they picked a shell. Read through `Chat::drawer_pane`, which says when it counts.
+    drawer_pick: crate::panes::PaneId,
+    /// A shell shown in the drawer, scrolled sideways by the user: its first column shown. None
+    /// follows the cursor.
+    drawer_scroll_x: Option<usize>,
+    /// When a key last went to a shell shown in the drawer: the keyboard then does not go to
+    /// Claude's terminal by itself, where the next key meant for the shell would land.
+    shell_typed_at: Option<Instant>,
     /// When a key last went to the message box: the terminal does not take the keyboard from
     /// someone typing there.
     typed_at: Option<Instant>,
@@ -916,10 +927,12 @@ impl Chat {
     }
 
     /// The keyboard stays with Chat rather than going to the terminal by itself: a key went to the
-    /// message box a moment ago, the box or a card's field holds text, or the conversation has a
-    /// selection. The next key (Enter, a digit, Ctrl+C) would otherwise land on Claude Code's prompt.
+    /// message box or to a shell shown in the drawer a moment ago, the box or a card's field
+    /// holds text, or the conversation has a selection. The next key (Enter, a digit, Ctrl+C)
+    /// would otherwise land on Claude Code's prompt.
     pub(super) fn keeps_keyboard(&self, now: Instant) -> bool {
         self.typed_at.is_some_and(|at| now.saturating_duration_since(at) < TYPING)
+            || self.shell_typed_at.is_some_and(|at| now.saturating_duration_since(at) < TYPING)
             || !self.editor.text.trim().is_empty()
             || !self.chips.is_empty()
             || !self.question.field.text().is_empty()
@@ -934,6 +947,8 @@ impl Chat {
     fn react(&mut self, reason: Option<Reason>) -> bool {
         let before = (self.drawer, self.reason);
         self.reason = reason;
+        // Whatever Claude Code asks for, the drawer shows Claude's terminal, not a shell.
+        let back = self.claude_wants_drawer() && self.drawer_back_to_claude();
         // A question or request the card can answer does not open the drawer, and closes one it opened.
         // A command's results and menus now show in the conversation: a slash command alone does
         // not open it either. Nor does an unreadable question, unclear wait or bell: the
@@ -963,7 +978,7 @@ impl Chat {
             }
             _ => {}
         }
-        before != (self.drawer, self.reason)
+        back || before != (self.drawer, self.reason)
     }
 
     /// The transcript's pending call runs: the screen shows the CLI's working line, and the call
@@ -1033,8 +1048,11 @@ impl Chat {
         }
     }
 
+    /// Opens the drawer on Claude's terminal (never on a shell: whatever opens it is about Claude
+    /// Code) and gives it the keyboard.
     pub(super) fn open_drawer(&mut self) {
         terminal_card::keep(self);
+        self.drawer_back_to_claude();
         self.drawer = Drawer::Manual;
         self.drawer_focus = true;
     }

@@ -2,7 +2,8 @@
 //! tree. The tab's own terminal (`Tab::term`, the program it was opened for) is pane 0 and stays
 //! the one Chat, the session view, attention and the safeguard read; the others are shells
 //! started in the tab's folder and live here. Keys, the mouse, paste and find go to the focused
-//! pane. In Chat's layout only pane 0 is shown (in the drawer) and has the keyboard.
+//! pane. In Chat's layout the drawer shows one pane, pane 0 unless the user picked a shell in
+//! its switcher (`view::chat::drawer_panes`); only pane 0's input counts for Chat.
 
 use std::time::Instant;
 
@@ -256,9 +257,19 @@ impl Panes {
 }
 
 impl Tab {
-    /// The pane that has the keyboard: the tab's own in Chat, where only it is shown.
+    /// The pane that has the keyboard. In Chat it is the one its drawer shows: the tab's own,
+    /// unless the user picked a shell there (`Chat::drawer_pane` says when that counts).
     pub fn focused_pane(&self) -> PaneId {
-        if self.pane.as_ref().is_some_and(|p| p.chat.enabled) { MAIN } else { self.panes.focus }
+        match self.pane.as_ref().filter(|p| p.chat.enabled) {
+            Some(_) => self.drawer_shell().unwrap_or(MAIN),
+            None => self.panes.focus,
+        }
+    }
+
+    /// The shell pane Chat's drawer shows, if it shows one (never the tab's own).
+    pub fn drawer_shell(&self) -> Option<PaneId> {
+        let p = self.pane.as_ref().filter(|p| p.chat.enabled)?;
+        Some(p.chat.drawer_pane()).filter(|id| *id != MAIN && self.panes.get(*id).is_some())
     }
 
     pub fn focused_term(&self) -> &Term {
@@ -434,6 +445,11 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let before = Some(tab.focused_pane());
         if tab.panes.remove(pane).is_some() {
+            // Chat's drawer showed it: back to Claude's terminal, without the keyboard, so keys
+            // meant for the shell never land on Claude Code's input.
+            if let Some(p) = tab.pane.as_mut().filter(|p| p.chat.drawer_pick() == pane) {
+                p.chat.drawer_back_to_claude();
+            }
             self.pane_focus_moved(id, before.filter(|b| *b != pane));
         }
     }
@@ -476,7 +492,8 @@ impl AppState {
         {
             t.write(&b);
         }
-        if let Some(r) = tab.panes.rects.iter().find(|(p, _)| *p == now).map(|(_, r)| *r) {
+        // In Chat the drawer's own layout places the grid (`layout_terminals`).
+        if let Some(r) = tab.panes.rects.iter().find(|(p, _)| *p == now && tab.shows_panes()).map(|(_, r)| *r) {
             self.term_area = crate::termapp::inner(r);
         }
     }

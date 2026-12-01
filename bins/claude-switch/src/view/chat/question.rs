@@ -1216,7 +1216,7 @@ impl Chat {
         rewind || side || to_agent || answer
     }
 
-    fn question_failed(&mut self, error: &'static str) {
+    pub(super) fn question_failed(&mut self, error: &'static str) {
         if let Some(step) = self.question.step.take()
             && step.stage == Stage::Sent
         {
@@ -1231,6 +1231,8 @@ impl Chat {
             // card action failing here must not hand the keyboard to the CLI on its own.
             return;
         }
+        // The question is Claude's: the drawer shows its terminal, not a shell.
+        self.drawer_back_to_claude();
         if self.drawer == Drawer::Closed {
             self.drawer = Drawer::Manual;
         }
