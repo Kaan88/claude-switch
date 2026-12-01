@@ -132,19 +132,53 @@ fn file_len(path: &Path) -> Option<u64> {
 /// not read as live (round 3, R3-N1). Its own new session has no such record: 0, as for a file
 /// that cannot be read.
 fn own_from(path: &Path, launch: i64) -> u64 {
-    let Ok(text) = std::fs::read(path) else { return 0 };
-    let mut at = 0;
-    let mut end = 0;
-    for line in text.split_inclusive(|&b| b == b'\n') {
-        end += line.len() as u64;
-        let stamp = serde_json::from_slice::<serde_json::Value>(line)
-            .ok()
-            .and_then(|v| v.get("timestamp")?.as_str().and_then(claude_switch_core::usage::timestamp));
-        if stamp.is_some_and(|t| t < launch - 1) {
-            at = end;
+    own_from_chunked(path, launch, 64 * 1024)
+}
+
+/// Does this line carry a stamp before the launch (a second's slack)?
+fn stamped_before(line: &[u8], launch: i64) -> bool {
+    serde_json::from_slice::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("timestamp")?.as_str().and_then(claude_switch_core::usage::timestamp))
+        .is_some_and(|t| t < launch - 1)
+}
+
+/// `own_from` reading from the end in chunks of `chunk` bytes and stopping at the last record
+/// stamped before the launch, so a very large old session is not read whole on the window thread
+/// (round 5, R4-N1). The answer is the one a read from the start would give.
+fn own_from_chunked(path: &Path, launch: i64, chunk: usize) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return 0 };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return 0 };
+    let chunk = chunk.max(1) as u64;
+    // `tail`: the front of the oldest, not yet whole line read so far.
+    let mut tail: Vec<u8> = Vec::new();
+    let mut pos = len;
+    while pos > 0 {
+        let take = chunk.min(pos);
+        pos -= take;
+        let mut buf = vec![0u8; take as usize];
+        if file.seek(SeekFrom::Start(pos)).and_then(|_| file.read_exact(&mut buf)).is_err() {
+            return 0;
         }
+        buf.extend_from_slice(&tail);
+        // Whole lines start after the first newline, or at the file's start.
+        let first = if pos == 0 { 0 } else { buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1) };
+        let mut start = first;
+        let mut lines = Vec::new();
+        for line in buf[first..].split_inclusive(|&b| b == b'\n') {
+            lines.push((start, line));
+            start += line.len();
+        }
+        for (at, line) in lines.into_iter().rev() {
+            if stamped_before(line, launch) {
+                return pos + (at + line.len()) as u64;
+            }
+        }
+        buf.truncate(first);
+        tail = buf;
     }
-    at
+    0
 }
 
 impl Pane {
@@ -962,6 +996,47 @@ fn session_launch(launch: &Launch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_from_reads_from_the_end_and_agrees_with_a_read_from_the_start() {
+        fn whole(text: &[u8], launch: i64) -> u64 {
+            let (mut at, mut end) = (0, 0);
+            for line in text.split_inclusive(|&b| b == b'\n') {
+                end += line.len() as u64;
+                if stamped_before(line, launch) {
+                    at = end;
+                }
+            }
+            at
+        }
+        let launch = 1_800_000_000;
+        let old = "2026-12-01T10:00:00.000Z";
+        let new = "2027-06-01T10:00:00.000Z";
+        let root = crate::testing::Scratch::created("own-from");
+        let file = root.join("s.jsonl");
+        let line = |stamp: &str, pad: usize| format!("{{\"timestamp\":\"{stamp}\",\"x\":\"{}\"}}\n", "é".repeat(pad));
+        let cases = [
+            // Old records, then new ones, with lines of different lengths.
+            [line(old, 3), line(old, 40), line(new, 7), line(new, 1)].concat(),
+            // No record before the launch at all.
+            [line(new, 5), line(new, 30)].concat(),
+            // Old record last, and no final newline.
+            [line(new, 2), line(old, 60)].concat().trim_end().to_owned(),
+            // Lines that are not records.
+            ["not json\n".into(), line(old, 9), "{}\n".into(), line(new, 4)].concat(),
+            String::new(),
+        ];
+        for text in &cases {
+            std::fs::write(&file, text).unwrap();
+            let want = whole(text.as_bytes(), launch);
+            for chunk in [1, 2, 3, 7, 16, 50, 64, 1000, 64 * 1024] {
+                assert_eq!(own_from_chunked(&file, launch, chunk), want, "chunk {chunk} over {text:?}");
+            }
+            assert_eq!(own_from(&file, launch), want);
+        }
+        assert_eq!(whole(cases[0].as_bytes(), launch), (line(old, 3).len() + line(old, 40).len()) as u64);
+        assert_eq!(own_from(&root.join("gone.jsonl"), launch), 0);
+    }
 
     #[test]
     fn the_attach_point_measures_only_a_plain_file() {
