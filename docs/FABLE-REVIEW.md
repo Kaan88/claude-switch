@@ -243,6 +243,12 @@ Fixed:
   package/asset changes. The reviewed-git list in `tools/write-third-party-notices.ps1`
   is a license/asset allowlist, not a runtime safety certificate. The viewer still
   brings its own older toolkit revision. No toolkit source was changed.
+- **Toolkit `7613c96..4969c96` (not read):** the pin is on the allowlist of
+  `tools/write-third-party-notices.ps1`, which only says licence and assets were looked at; the
+  range changes 134 files, among them the host's `host/run.rs`, `host/frame.rs`, `host/children.rs`,
+  `dropdown.rs` and `controls/field.rs`, in the release that moved Switch's ticks off the draw
+  path (2026-12-01 review, F58). Before the next release those five files are to be read and what
+  was seen written here. Until then this pin counts as unreviewed for runtime behaviour.
 
 Severity: handover rollback losing the user's pin and name, and a goal pressing Enter when a
 shell appeared after the paste, are High; the hour of echo time, the watcher believing foreground

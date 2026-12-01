@@ -618,7 +618,15 @@ pub fn save(
             Store::Settings => "settings.json",
             Store::Global => "claude.json",
         };
-        settings_sync::backup_bytes(roots, account, name, before)?;
+        match entry.store {
+            Store::Settings => settings_sync::backup_bytes(roots, account, name, before)?,
+            Store::Global => {
+                // Only what the page can change: never a key, a sign-in or an MCP server's secrets.
+                if let Some(kept) = settings_sync::parse_object(before).map(scrub_claude_json) {
+                    settings_sync::backup_bytes(roots, account, name, &json_bytes(&path, &kept)?)?;
+                }
+            }
+        }
     }
     replace_if_same(&path, before.as_deref(), &bytes).map_err(|e| e.unwrap_or_else(changed))?;
     if let Some(first) = first {
@@ -633,6 +641,30 @@ pub fn save(
     }
     drop(turn);
     Ok(saved)
+}
+
+/// `.claude.json` without what is secret in it, for a backup in Switch's own folder (2026-12-01
+/// review): the API key, the sign-in, and the `env` and `headers` of every MCP server (the file's
+/// own and each project's). A backup exists to undo a setting, and none of those is one.
+fn scrub_claude_json(mut root: Value) -> Value {
+    fn servers(node: &mut Value) {
+        if let Some(map) = node.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            for server in map.values_mut().filter_map(Value::as_object_mut) {
+                server.shift_remove("env");
+                server.shift_remove("headers");
+            }
+        }
+    }
+    if let Some(map) = root.as_object_mut() {
+        for key in ["primaryApiKey", "oauthAccount", "customApiKeyResponses"] {
+            map.shift_remove(key);
+        }
+    }
+    servers(&mut root);
+    if let Some(projects) = root.get_mut("projects").and_then(Value::as_object_mut) {
+        projects.values_mut().for_each(servers);
+    }
+    root
 }
 
 /// Writes `bytes` beside `path`, then replaces `path` only if it still holds `before` (absent for
@@ -860,6 +892,27 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert!(backups.len() == 1 && backups[0].ends_with("-main-claude.json"), "{backups:?}");
+    }
+
+    #[test]
+    fn a_claude_json_backup_keeps_no_secret() {
+        let t = TempDir::new("ccc-scrub");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let main = &config.accounts[0];
+        let path = crate::accounts::claude_json(&roots, main);
+        put_file(
+            &path,
+            r#"{"primaryApiKey":"sk-SECRET-1","oauthAccount":{"emailAddress":"SECRET-2"},"copyOnSelect":false,
+               "mcpServers":{"a":{"command":"x","env":{"K":"SECRET-3"},"headers":{"A":"SECRET-4"}}},
+               "projects":{"p":{"mcpServers":{"b":{"url":"u","headers":{"A":"SECRET-5"}}}}}}"#,
+        );
+        save(&roots, &config, main, by_key("copyOnSelect"), Some(&json!(false)), Some(json!(true)), false).unwrap();
+        let dir = roots.config_file().with_file_name("settings-backups");
+        let name = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let kept = std::fs::read_to_string(name).unwrap();
+        assert!(!kept.contains("SECRET"), "a secret reached the backup");
+        assert!(kept.contains("copyOnSelect") && kept.contains("\"command\""), "the setting is kept");
     }
 
     #[test]

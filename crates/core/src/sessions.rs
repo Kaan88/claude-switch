@@ -285,7 +285,15 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
         if !first_visit(&mut seen, &projects) {
             continue;
         }
-        let Ok(folders) = std::fs::read_dir(&projects) else { continue };
+        let folders = match std::fs::read_dir(&projects) {
+            Ok(folders) => folders,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    next.mark_partial();
+                }
+                continue;
+            }
+        };
         for folder in folders.flatten() {
             if folder.file_name() == "subagents"
                 || crate::naming::is_private_project(&folder.file_name())
@@ -293,7 +301,10 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
             {
                 continue;
             }
-            let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
+            let Ok(files) = std::fs::read_dir(folder.path()) else {
+                next.mark_partial();
+                continue;
+            };
             for file in files.flatten() {
                 if !file.file_type().is_ok_and(|t| t.is_file()) {
                     continue;

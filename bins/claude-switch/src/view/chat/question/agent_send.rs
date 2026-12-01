@@ -37,6 +37,9 @@ pub(in crate::view::chat) const NOT_SELECTED: &str =
     "The terminal did not show this agent selected, so the message was held here. Check the terminal.";
 pub(in crate::view::chat) const NOT_TAKEN: &str =
     "The terminal did not take the message for the agent; it is still here. Check the terminal.";
+/// Enter went but the input never read empty: the message may well have gone, so a second Send
+/// could send it twice (2026-12-01 review).
+pub(in crate::view::chat) const MAY_BE_SENT: &str = "The message may have been sent to the agent: the terminal did not show      it finished. Check the terminal before sending it again.";
 pub(in crate::view::chat) const SHELL: &str =
     "A shell command goes to the main session only: ‹ Back first, then send it.";
 pub(in crate::view::chat) const ATTACHED: &str =
@@ -458,7 +461,8 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         _ if now >= step.due => {
             let why = match (&step.agent, step.stage) {
                 (None, _) => STILL_AGENT,
-                (Some(_), Stage::Pasted | Stage::Entered) => NOT_TAKEN,
+                (Some(_), Stage::Pasted) => NOT_TAKEN,
+                (Some(_), Stage::Entered) => MAY_BE_SENT,
                 (Some(_), Stage::Closing) => STILL_AGENT,
                 _ => NOT_SELECTED,
             };

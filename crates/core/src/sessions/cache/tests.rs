@@ -115,3 +115,20 @@ fn append_during_a_bounded_tail_read_does_not_advance_the_poll_stamp() {
     assert_eq!((last_prompt.as_str(), ended), ("final", false));
     assert!(changed_row_activity(&path, current).is_none());
 }
+
+#[test]
+fn a_projects_folder_that_cannot_be_read_makes_the_scan_partial_but_a_missing_one_does_not() {
+    let t = TempDir::new("scan-partial");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let mut cache = ScanCache::default();
+    cache.scan(&roots, &config);
+    assert!(!cache.partial(), "no projects folder yet is an empty account, not a failed read");
+    let projects = config.accounts[0].cli_dir.join("projects");
+    put(&projects, "a file where the folder should be");
+    cache.scan(&roots, &config);
+    assert!(cache.partial(), "an unreadable one is");
+    fs::remove_file(&projects).unwrap();
+    cache.scan(&roots, &config);
+    assert!(!cache.partial(), "the next scan starts clean");
+}

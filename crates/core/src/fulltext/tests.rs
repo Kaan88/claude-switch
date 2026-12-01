@@ -287,3 +287,22 @@ fn search_one_gib() {
     println!("{bytes} bytes across 64 synthetic transcripts; {hits} hits in {:.3?}", start.elapsed());
     assert_eq!(hits, 64);
 }
+
+#[test]
+fn a_phrase_is_matched_whole_not_as_separate_words() {
+    use serde_json::json;
+    let body: String = [
+        json!({"type":"assistant","message":{"content":"the exit code was 1"}}),
+        json!({"type":"assistant","message":{"content":"the code path will exit early"}}),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect();
+    let mut hits = Hits::default();
+    Query::from_terms(&["exit code".to_owned()])
+        .unwrap()
+        .scan(body.as_bytes(), || false, |h| hits = h.clone())
+        .unwrap();
+    assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["the exit code was 1"]);
+    assert_eq!(hits.shown[0].matches.len(), 1, "one highlight for the phrase");
+}

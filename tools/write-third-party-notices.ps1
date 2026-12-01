@@ -45,6 +45,7 @@ try {
 
 # These exact checkouts were reviewed for assets and have a repository-level MIT LICENSE,
 # but their crate manifests omit the licence expression. New pins require another audit.
+# This list says nothing about runtime behaviour: see docs/FABLE-REVIEW.md for what of a pin was read.
 $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779'

@@ -1115,6 +1115,11 @@ fn the_offer_leaves_out_rows_ignored_before_for_its_limit_and_rows_whose_session
     app.restore.pending = [row(A), with_draft.clone()].into();
     app.apply_scan(Default::default());
     assert_eq!(app.restore.pending.len(), 2);
+    // A scan that could not read a folder proves no session gone either.
+    let mut partial = crate::demo::scan(&app.config);
+    partial.partial = true;
+    app.apply_scan(partial);
+    assert_eq!(app.restore.pending.len(), 2, "a partial scan prunes nothing");
     app.apply_scan(crate::demo::scan(&app.config));
     assert_eq!(app.restore.pending, std::slice::from_ref(&with_draft));
     let known = Entry { id: app.sessions[0].id.clone(), ..row(A) };
