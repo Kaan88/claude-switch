@@ -652,6 +652,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   slowness that grows with system load points at work or waits per key rather than drawing. To
   find: time one key in the composer (and in the terminal view, to see which one) with a trace of
   what runs per key, compare with mdedit's field, and compare with 0.1.10.
+  **Priority (owner, 2026-12-02): text input must be smooth, always.** The rest of the window may
+  be sluggish under load (lists, cards, the Agents page, refreshes), but a typed key must show at
+  once in the composer and the terminal. So a key's own path (input, caret, redraw of the field)
+  comes first and does no other work: no screen reads, transcript polls, gate checks or layout of
+  the rest of the window on the keystroke; anything else a key causes is deferred or coalesced
+  behind it. A fix is done only when typing stays smooth with the machine under load.
 - **Starting a new session leaves the agent selection chip empty until one is picked.** Not yet
   pinned to a place: Chat's model chip falls back to "Model ▾" (`composer.rs:572`), and the
   handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),
