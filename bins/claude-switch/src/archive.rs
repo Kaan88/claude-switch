@@ -387,6 +387,28 @@ mod tests {
         assert!(st.marks.hidden(&id));
     }
 
+    /// A picture of the Archived view with one box ticked and one hovered, for a look by eye:
+    /// `CS_LIST_SHOTS=<folder> cargo test -p claude-switch -- --ignored the_archive_check_boxes`.
+    #[test]
+    #[ignore = "writes a picture; run by hand"]
+    fn the_archive_check_boxes_are_drawn_by_the_toolkit() {
+        use crate::view::chat::readme_shots::{self, Size};
+        let Some(dir) = std::env::var_os("CS_LIST_SHOTS").map(std::path::PathBuf::from) else { return };
+        std::fs::create_dir_all(&dir).unwrap();
+        for (dark, name) in [(true, "dark"), (false, "light")] {
+            let mut st = readme_shots::window(dark);
+            st.filter = Filter::Archived;
+            st.rebuild_view();
+            let ids: Vec<usize> = (0..st.sessions.len()).filter(|&i| st.is_archived(&st.sessions[i])).collect();
+            st.toggle_archive_pick(ids[0]);
+            if let Some(&i) = ids.get(1) {
+                st.hover = Some(crate::state::Target::ArchivePick(i));
+            }
+            let bmp = readme_shots::settled_at(&mut st, Instant::now(), Size { w: 900.0, h: 520.0, scale: 2.0 });
+            bmp.write_png(&dir.join(format!("archive-checks-{name}.png"))).unwrap();
+        }
+    }
+
     #[test]
     fn folder_preview_only_admits_eligible_sessions_in_that_folder() {
         let mut st = demo();

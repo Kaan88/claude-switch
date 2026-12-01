@@ -442,15 +442,12 @@ fn row(
     if archived && st.filter == Filter::Archived {
         let target = Target::ArchivePick(i);
         let checked = st.archive_picks.contains(&s.id);
-        p.frame(
-            star.inset(3.0),
-            4.0,
-            if checked || st.hover == Some(target) { pal.on } else { pal.pane },
-            if checked { fg } else { pal.muted },
-        );
-        if checked {
-            p.text_center(Face::Semibold, 12.0, star, "✓", fg);
+        // The toolkit's check box (2026-12-01); it has no hover state, so the hover fill is the
+        // cell's, as the pin's is, and the whole cell stays the hit.
+        if st.hover == Some(target) && !checked {
+            p.rbox(star, 5.0, pal.hover);
         }
+        mdshared_ui::table::draw_check(p, &pal, star, mdshared_ui::check::Tick::new(checked));
         st.hits.push((star, target));
     } else if !archived && (hovered || flags.pinned) {
         if st.hover == Some(Target::Pin(i)) {
