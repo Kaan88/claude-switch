@@ -547,7 +547,18 @@ as the second account, Windows Terminal, the desktop hand-over.
     at Make (F25). **Open:** whether a collapsed band (the 200K default, force at the threshold)
     should force at all is the owner's call (F3); from which Claude Code version hooks in exec
     form are read, to gate them (F64), and the record order when a hook stops one of two parallel
-    tool calls (F66), need a recording. The ask's withdrawal notices still say "Reminder".
+    tool calls (F66), need a recording. The ask's withdrawal notices now say "Switch's message
+    not sent" (`fix/review-goal`).
+  - **Fable review of 2026-12-01, goal fixes** (`fix/review-goal`): a cleared goal's notice sent
+    alone is staged as Switch's own paste, like the rollover's ask (a failed echo is taken back, a
+    new goal cancels it; F10), re-checked after the pump and never left as a held queue (F30), held
+    by a handover being written or due (F32), and watched only while it may still go alone (F31);
+    shells an earlier process launched no longer hold reminders or the tab's memory (F17); records
+    written during a reminder's echo are read before its Enter instead of pausing the goal (F33).
+    No test for F30 (no seam to inject output between the checks and the pump). **Open:** F20 (a
+    message taken back while its Enter is still on its way) needs a recording of what the
+    transcript holds after an interrupt before any answer, to know which record proves the message
+    went.
 
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own

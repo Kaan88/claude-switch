@@ -174,9 +174,7 @@ impl AppState {
         if tab.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified || pane.chat.awaiting_transcript) {
             return Some("its session is not verified");
         }
-        if tab.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::active)
-            || matches!(tab.goal_over, claude_switch_core::goal::Over::Pending(_))
-        {
+        if tab.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::active) || tab.goal_over_may_go() {
             return Some("a goal may still send");
         }
         let job = self.compact.jobs.of(session);
@@ -204,7 +202,7 @@ impl AppState {
     fn tab_wanted(&self, tab: &crate::tabs::Tab) -> bool {
         self.tabs.active == Some(tab.id)
             || tab.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::active)
-            || matches!(tab.goal_over, claude_switch_core::goal::Over::Pending(_))
+            || tab.goal_over_may_go()
             || tab.cli_rename.is_some()
             || tab.in_place.is_some()
     }
