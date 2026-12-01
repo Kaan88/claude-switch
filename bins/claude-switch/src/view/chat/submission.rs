@@ -28,6 +28,13 @@ pub(super) const IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const PREPARE_TIMED_OUT: &str = "Chat timed out preparing a pasted picture. Draft kept.";
 pub(super) const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The wait for several lines (or a paste marker) to show: `ECHO_TIMEOUT`, and one second more per
+/// 10,000 UTF-16 units, up to 20 seconds, so that a long in-place handover pasted whole has the
+/// time a terminal needs to take it.
+pub(super) fn lines_timeout(text: &str) -> Duration {
+    let extra = (text.encode_utf16().count() / 10_000).min(15) as u64;
+    ECHO_TIMEOUT + Duration::from_secs(extra)
+}
 /// How long a slash command waits for the CLI's prompt to go quiet before it is refused.
 const COMMAND_WAIT: Duration = Duration::from_secs(3);
 /// How long one Ctrl+U may take to show, and how many a put-back message may need.
@@ -2307,7 +2314,7 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         let Completion::Message(text) = completion else { unreachable!("commands are one line") };
         chat.error = None;
         chat.retry = None;
-        let due = now + ECHO_TIMEOUT;
+        let due = now + lines_timeout(&expected);
         chat.staging.lines =
             Some(LinesWait { stamp, due, blocked: None, expected, text, images, into_turn, shell, goal });
         return;

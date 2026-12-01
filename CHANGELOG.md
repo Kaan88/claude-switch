@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **A handover that continues in its tab no longer stops on a question to read its file.** The
+  handover is pasted whole (up to 100,000 characters, up from 15,000), so the new session does not
+  have to read the saved file, which Claude Code asked permission for and the new session waited on.
+- **A handover no longer leaves an empty session after `/clear`.** If the handover cannot be sent in
+  time, Switch tries once more; if that fails too, the handover waits in the message box for one
+  Send instead of leaving the cleared session empty. The notice says so.
+- Windows notices name the session in their title; the app's name is only the notice's label.
+- A message's time in Chat is drawn in the same muted colour as its buttons, so it no longer
+  stands out.
+- Agent cards show only the first line of the agent's last call, cut at 140 characters; a whole
+  shell script no longer fills the card. The agent's transcript has the call in full.
+- A tab's "waiting for you" and "in progress" marks are one badge on its colour dot instead of two
+  loose dots above it.
+- Each automatic handover is noted in `handover-auto.log` beside `config.json` (time, session,
+  context and threshold, nothing of the conversation), so a handover that started too early can be
+  told apart from one made by hand.
+
 ## 0.1.10 (2026-11-30)
 
 - **A slash command can take attached files.** In Chat, a skill, plugin or custom command with files

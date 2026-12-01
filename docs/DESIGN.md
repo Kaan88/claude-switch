@@ -1398,11 +1398,13 @@ that starts while another is in progress in another tab does not take the front;
 shown, and its clock starts, once the other has ended. Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;
 a paid automatic summary is kept on close if it still covers its source. A crash after the file
-is saved leaves its unopened mark for the next start. Up to the same 15,000 UTF-16 units as a new
-tab's first message the handover goes whole, pasted on the input (script `long-paste` of
-`recorder compat` checks that Claude Code shows such a paste within the gate's five-second echo
-wait); above it the first message asks the session to read the saved file, as for a new tab, since
-a longer paste could be slow to show and the wait would end after `/clear` already ran. The
+is saved leaves its unopened mark for the next start. Up to 100,000 UTF-16 units the handover goes
+whole, pasted on the input: Claude Code shows a paste as its marker (script `long-paste` of
+`recorder compat` checks one of 15,000 within the gate's echo wait, which grows by a second per
+10,000 units up to 20 seconds for a long paste). Until 2026-12-01 the limit was a new tab's
+15,000; above it the session read the saved file, and since the running session has no rule for
+that file the new session often sat on Claude Code's Read question (owner's report: up to 101
+minutes). Above 100,000 the first message still asks the session to read the saved file. The
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. The new transcript can start with the CLI's own local `/clear` command record; that

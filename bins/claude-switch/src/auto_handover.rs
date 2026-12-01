@@ -821,6 +821,24 @@ pub fn account_limits(cli_dir: &std::path::Path, model: Option<&str>) -> Limits 
     }
 }
 
+/// One line per automatic handover started, in `handover-auto.log` beside config.json: when,
+/// which session, the context it read and the percentage set. Handover files do not say what
+/// made them, and early handovers were reported that this path should not make (owner,
+/// 2026-12-01): a file with no line here was made by hand (dialog, skill or command line). The
+/// log is started again once it passes 256 KiB. Nothing of the conversation is written.
+fn log_start(roots: &Roots, session: &str, percent: u8, set: Option<u8>) {
+    use std::io::Write;
+    let Some(dir) = roots.config_file().parent().map(std::path::Path::to_owned) else { return };
+    let path = dir.join("handover-auto.log");
+    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+    let file = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let set = set.map_or("default".to_owned(), |p| format!("{p}%"));
+    if let Ok(mut file) = file {
+        let _ = writeln!(file, "{secs} automatic session={session} context={percent}% threshold={set}");
+    }
+}
+
 /// Whether this sample calls for a handover now.
 /// Only tabs started with compaction off are sampled, so this holds whatever the setting is now:
 /// such a tab has nothing else to keep its context in bounds (Off then asks, as Ask first).
@@ -1087,6 +1105,7 @@ impl AppState {
     fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8, sampled: Stamp) {
         let Source::Real(roots) = &self.source else { return };
         let roots: Roots = roots.clone();
+        log_start(&roots, &session.id, percent, self.config.compact.auto_percent);
         let program = match crate::compact_runner::opencode() {
             Ok(program) => program,
             Err(e) => return self.auto_failed(tab, &session.id, &e),

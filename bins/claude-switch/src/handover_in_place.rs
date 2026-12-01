@@ -103,6 +103,9 @@ pub(crate) struct Seen {
     pub noted: bool,
     /// The same is still to be said through the tray, once (the window may be minimized).
     pub alert: bool,
+    /// The step that sends the first message after `/clear` ran out of time once and was given
+    /// its time again: a cleared session is not left empty for one slow moment.
+    pub prompt_retried: bool,
 }
 
 /// The title of the notice for a handover held after its `/clear`.
@@ -185,7 +188,7 @@ impl InPlace {
         self.saved = claude_switch_core::compact::save_unopened(roots, &self.from_session, text)
             .map_err(|e| format!("the handover could not be saved: {e}"))?;
         self.auto_basis = Some((file.clone(), *stamp));
-        let prompt = crate::compact_open::first_prompt(text, &self.saved);
+        let prompt = crate::compact_open::in_place_prompt(text, &self.saved);
         self.pending_auto = None;
         self.prompt = sendable(prompt?);
         Ok(())
@@ -278,14 +281,14 @@ impl AppState {
         basis: u64,
         message: Message<'_>,
     ) -> Result<(), String> {
-        // The handover itself up to the same 15,000 characters as a new process's first message
-        // (`recorder compat`'s `long-paste` checks that Claude Code shows such a paste within the
-        // gate's echo wait); a longer one would be slow to show, so that the wait could end after
-        // `/clear` already ran: the new session reads it from its file instead (in manual mode
-        // Claude Code may ask first; the Chat gate can approve exactly that Read once).
+        // The handover itself, pasted, up to `IN_PLACE_INLINE` (Claude Code shows a paste as its
+        // marker; `recorder compat`'s `long-paste` checks one within the gate's echo wait). The
+        // running session has no rule for the handover folder, so a file to read made it ask in
+        // manual mode and left the new session waiting on that question (owner, 2026-12-01).
+        // Only a longer one is read from its file (the Chat gate can approve exactly that Read).
         let (saved, prompt, pending_auto, text) = match message {
             Message::Saved(file, text) => {
-                let prompt = sendable(crate::compact_open::first_prompt(text, &file)?);
+                let prompt = sendable(crate::compact_open::in_place_prompt(text, &file)?);
                 (file, prompt, None, text)
             }
             Message::Automatic(stamp, text) => {
@@ -323,7 +326,7 @@ impl AppState {
             name,
             prompt,
             saved,
-            file_prompt: crate::compact_open::uses_file(text),
+            file_prompt: crate::compact_open::in_place_uses_file(text),
             cwd: session.cwd.clone(),
             basis,
             pending_auto,
@@ -421,7 +424,26 @@ impl AppState {
             }
         }
         self.in_place_settled(&job);
-        self.warn("The handover did not continue here", failure_text(&reason, &job.saved));
+        // `/clear` ran and the tab still shows the empty session it started (the one this job
+        // followed and linked, never one the user went on to): an empty session is no use, so
+        // the handover's first message waits in the message box for one Send (never sent by
+        // itself).
+        let new = job.linked.as_ref().map(|link| link.new.as_str()).filter(|_| !job.prompt.is_empty());
+        let drafted = new.is_some_and(|new| {
+            self.tabs.get_mut(tab).is_some_and(|t| {
+                let shown =
+                    t.pane.as_ref().and_then(|pane| pane.pinned_id()).is_some_and(|id| id.eq_ignore_ascii_case(new));
+                match t.pane.as_mut() {
+                    Some(pane) if shown => pane.chat.offer_handover(&job.prompt),
+                    _ => false,
+                }
+            })
+        });
+        let mut text = failure_text(&reason, &job.saved);
+        if drafted {
+            text.push_str(" The handover is in the message box: press Send to continue from it.");
+        }
+        self.warn("The handover did not continue here", text);
     }
 
     /// The tab followed Claude Code to the new session after `/clear`: the new session is linked
@@ -543,7 +565,7 @@ mod tests {
         let snapshot = folder.join("transcript.jsonl");
         std::fs::write(&snapshot, "{}\n").unwrap();
         let now = Instant::now();
-        let text = format!("## Goal\n\n{}", "Keep the evidence. ".repeat(1000));
+        let text = format!("## Goal\n\n{}", "Keep the evidence. ".repeat(6000));
         let mut job = InPlace {
             from_session: "old".into(),
             from_name: "Old".into(),
@@ -625,13 +647,14 @@ mod tests {
             st.continue_in_place(tab, &session, names, text, (saved.clone(), 0))?;
             Ok::<_, String>(st.tabs.get(tab).unwrap().in_place.as_ref().unwrap().prompt.clone())
         };
-        // Up to the limit, the text itself goes through the input.
-        let fits = "## Goal\n\nKeep going.\n".repeat(700);
-        assert!(!crate::compact_open::uses_file(&fits));
+        // Up to the in-place limit, the text itself goes through the input, also above a new
+        // process's command-line limit: a file would need a Read the session may ask for.
+        let fits = "## Goal\n\nKeep going.\n".repeat(2000);
+        assert!(crate::compact_open::uses_file(&fits) && !crate::compact_open::in_place_uses_file(&fits));
         assert_eq!(start(&fits).unwrap(), fits);
-        // Longer, a paste could be slow to show after /clear already ran: the file is read instead.
-        let long = "## Goal\n\nKeep going.\n".repeat(2000);
-        assert!(crate::compact_open::uses_file(&long));
+        // Longer still, the file is read instead.
+        let long = "## Goal\n\nKeep going.\n".repeat(5000);
+        assert!(crate::compact_open::in_place_uses_file(&long));
         let prompt = start(&long).unwrap();
         assert!(prompt.starts_with("Read the handover file at") && prompt.contains("a-1.md"), "{prompt}");
         assert!(start("/clear").is_err());

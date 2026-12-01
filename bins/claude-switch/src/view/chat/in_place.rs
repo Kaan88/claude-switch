@@ -168,6 +168,16 @@ pub(super) fn read_gave_up(saved: &std::path::Path, why: &str) {
 }
 
 impl super::Chat {
+    /// Puts a stopped handover's first message in an empty message box, for one Send. False
+    /// when the box already holds something of the user's.
+    pub(crate) fn offer_handover(&mut self, prompt: &str) -> bool {
+        if self.has_draft() {
+            return false;
+        }
+        self.editor.set(prompt.to_owned());
+        true
+    }
+
     pub(super) fn drop_handover_read(&mut self, why: &str) {
         if let Some(read) = self.handover_read.take() {
             read_gave_up(&read.saved, why);
@@ -451,6 +461,15 @@ impl AppState {
             // Its own Enter went (done below), or the user is asked to press it: no deadline.
             let sending = job.stage == Stage::Sending;
             let waits_enter = sending && (job.seen.entered || chat.is_some_and(Chat::enter_only));
+            // After `/clear` the session is empty: a first message that could not go in time
+            // gets its time once more before the handover stops (owner, 2026-12-01: a retry a
+            // few minutes later went through where the first try left an empty window).
+            if job.stage == Stage::Prompt && !job.seen.prompt_retried {
+                let job = tab.in_place.as_mut().unwrap();
+                job.seen.prompt_retried = true;
+                job.since = now;
+                return Step::Wait;
+            }
             if !waits_enter {
                 return Step::Fail(match job.stage {
                     Stage::Clear if unverified || job.seen.unchecked => UNVERIFIED,
@@ -855,11 +874,17 @@ mod tests {
         assert_eq!(r.stage(), Some(Stage::Prompt));
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
         r.st.marks.pin(NEW, &r.root.join("new.jsonl"), true);
-        // The first message is never taken: the deadline stops it, and the links go back.
+        // The first message is never taken: the deadline gives it its time once more, then
+        // stops it, and the links go back. The cleared session is not left empty: the handover
+        // waits in the message box for one Send.
         r.st.marks.pin(NEW, &r.root, true);
         r.st.marks.rename(NEW, &r.root, "My own title");
-        assert!(r.st.in_place_tick(now + crate::handover_in_place::PROMPT_WAIT));
+        let late = now + crate::handover_in_place::PROMPT_WAIT;
+        r.st.in_place_tick(late);
+        assert_eq!(r.stage(), Some(Stage::Prompt), "one more try after the first deadline");
+        assert!(r.st.in_place_tick(late + crate::handover_in_place::PROMPT_WAIT));
         assert!(r.tab().in_place.is_none());
+        assert_eq!(r.tab().pane.as_ref().unwrap().chat.editor.text, "## Goal\n\nContinue.");
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(earlier), "the earlier handover's mark is back");
         assert_eq!(r.st.marks.parent(NEW), None);
         assert!(r.st.marks.pinned(NEW), "rolling back a link must not unpin the user's session");

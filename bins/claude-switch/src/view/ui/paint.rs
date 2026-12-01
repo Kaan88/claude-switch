@@ -301,7 +301,9 @@ impl Ui {
                 if let Some(time) = time {
                     let cy = top + super::rows::ACTION_H / 2.0;
                     let tx = if stacked && row.style == Style::Prompt { frame.right() - time_w.min(body.w) } else { x };
-                    p.text(Face::Ui, 11.0, tx, cy, &time, legible(pal.muted, pal.page, 4.5), time_w.min(body.w));
+                    // The buttons' own muted ink, not raised for contrast: a time is a quiet aid
+                    // that must not draw the eye from the conversation (owner, 2026-12-01).
+                    p.text(Face::Ui, 11.0, tx, cy, &time, pal.muted, time_w.min(body.w));
                     x += time_room;
                 }
                 // The time is always shown. Only the buttons depend on the pointer.

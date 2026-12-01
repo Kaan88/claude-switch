@@ -28,6 +28,23 @@ pub(super) fn ordered(model: &Model) -> Vec<(usize, &Subagent, Status)> {
     agents
 }
 
+/// The most of an agent's last call a card shows: a whole shell script or heredoc filled the card
+/// (owner, 2026-12-01). The agent's transcript, which the card opens, has the call in full.
+const LAST_CALL: usize = 140;
+
+/// An agent's last call as its card shows it: the first line, cut at `LAST_CALL` characters, with
+/// an ellipsis when anything was left out.
+fn last_call(tool: &str) -> String {
+    let tool = tool.trim();
+    let first = tool.lines().next().unwrap_or_default().trim_end();
+    let mut shown: String = first.chars().take(LAST_CALL).collect();
+    if shown.len() < tool.len() {
+        shown = shown.trim_end().to_owned();
+        shown.push_str(" …");
+    }
+    shown
+}
+
 pub(super) struct Card {
     title: String,
     pub detail: String,
@@ -53,7 +70,7 @@ impl Card {
         let mut detail = info.join(" · ");
         if let Some(tool) = &agent.last_tool_summary {
             detail.push('\n');
-            detail.push_str(tool);
+            detail.push_str(&last_call(tool));
         }
         if status.state == State::Unknown {
             detail.push('\n');
@@ -100,6 +117,14 @@ mod tests {
     use super::*;
     use crate::view::agent_status::Listed;
     use crate::view::model::Source;
+
+    #[test]
+    fn a_long_last_call_is_cut_to_its_first_line_with_an_ellipsis() {
+        assert_eq!(last_call("Read src/lib.rs"), "Read src/lib.rs");
+        assert_eq!(last_call("cd x && python - <<'EOF'\nprint(1)\nEOF"), "cd x && python - <<'EOF' …");
+        let long = "a".repeat(400);
+        assert_eq!(last_call(&long), format!("{} …", "a".repeat(LAST_CALL)));
+    }
 
     #[test]
     fn running_first_then_newest_start_in_each_group_with_missing_dates_last() {

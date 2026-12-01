@@ -112,8 +112,23 @@ pub(crate) fn read_rule(path: &Path) -> Option<String> {
     Some(format!("Read(//{}{})", drive.to_ascii_lowercase(), rest.replace('\\', "/")))
 }
 
+/// A handover continued in place is pasted on the running session's input, where no command-line
+/// limit applies: Claude Code shows a long paste as its marker. Only a handover above this goes
+/// by its file, which the running session has no rule to read (it asks first in manual mode).
+const IN_PLACE_INLINE: usize = 100_000;
+
+pub fn in_place_uses_file(text: &str) -> bool {
+    text.encode_utf16().count() > IN_PLACE_INLINE
+}
+
+/// The first message of a session continued in place: the handover itself up to
+/// `IN_PLACE_INLINE`, above it a request to read the saved file.
+pub fn in_place_prompt(text: &str, saved: &Path) -> Result<String, String> {
+    if in_place_uses_file(text) { first_prompt(text, saved) } else { validate_prompt(text).map(|()| text.into()) }
+}
+
 /// The first message: the handover itself, or above the command-line limit a request to read
-/// the saved file (the same rule for a new process and for a session continued in place).
+/// the saved file.
 pub fn first_prompt(text: &str, saved: &Path) -> Result<String, String> {
     validate_prompt(text)?;
     let prompt = if uses_file(text) {

@@ -507,19 +507,22 @@ pub fn draw(
             let color = if s.active { pal.accent } else { mdshared_ui::tokens::legible(pal.accent, under, 3.0) };
             p.rbox_a(Rect::new(x + 12.0, TITLE_H - 5.0, 16.0, 2.0), 1.0, color, mark);
         }
-        if tw >= 28.0 && tabs.get(*id).is_some_and(|t| t.attention.marked) {
-            let warn = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
-            p.rbox(Rect::new(x + 8.0, 7.0, 7.0, 7.0), 3.5, warn);
-        }
+        // Waiting for you, or something of Switch's own in progress (a rename, a handover, a
+        // background wait): one badge on the upper right of the tab's colour dot, ringed in the
+        // tab's colour, instead of two loose dots above it (owner, 2026-12-01).
         if tw >= 28.0
             && tabs.get(*id).is_some_and(|t| {
-                t.cli_rename_status.is_some()
+                t.attention.marked
+                    || t.cli_rename_status.is_some()
                     || t.handover_waiting().is_some()
                     || t.auto.background_status(t.resume_id.as_deref()).is_some()
             })
         {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
-            p.rbox(Rect::new(x + 19.0, 7.0, 6.0, 6.0), 3.0, ink);
+            let (gx, gy) = (x + 19.0, 23.0);
+            let badge = Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0);
+            p.rbox(badge.inset(-1.5), 5.5, under);
+            p.rbox(badge, 4.0, ink);
         }
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).

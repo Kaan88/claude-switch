@@ -287,8 +287,10 @@ impl AppState {
             return;
         }
         for id in ids {
+            // The app's own name is the notice's label: the title names the session.
+            let Some(title) = self.tabs.get(id).map(|tab| tab_name(self, tab)) else { continue };
             let text = "A handover is waiting. Show its tab in Chat to continue.";
-            self.notifications.tray.notice("Claude Switch", text, Some(id));
+            self.notifications.tray.notice(&title, text, Some(id));
             tray::flash(cx.window());
         }
     }
@@ -449,8 +451,10 @@ impl AppState {
         }
         for id in notices {
             let Some(tab) = self.tabs.get(id) else { continue };
-            let text = format!("{} is waiting for you", tab_name(self, tab));
-            self.notifications.tray.notice("Claude Switch", &text, Some(id));
+            // The app's own name is the notice's label: the title names the session.
+            let title = tab_name(self, tab);
+            let text = format!("{title} is waiting for you");
+            self.notifications.tray.notice(&title, "Waiting for you", Some(id));
             tray::flash(cx.window());
             if self.notifications.demo {
                 self.toast(text, now);

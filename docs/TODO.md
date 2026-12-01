@@ -401,6 +401,11 @@ as the second account, Windows Terminal, the desktop hand-over.
     grey lines such as "Shell cwd was reset…" and "Allowed by auto mode", the submitted-prompt
     band) shows as a boxed, opaque block over the see-through background. Such backgrounds
     should blend with the transparency (or be drawn as the default background) instead.
+    Cause (2026-12-01): the toolkit's `termview::backdrop::BackgroundOpacity::for_ink` raises a
+    cell's opacity until its ink keeps 4.5:1 against any desktop; dim grey ink cannot at the
+    requested opacity, so its cells go nearly opaque, one box per run of grey text. A toolkit
+    change (then a new pin and its audit): raise the opacity of the whole screen evenly, or keep
+    the requested opacity and lift the ink's lightness instead, so no single run stands out.
   - The colour dots in the window's top left (beside the session name) sit badly: the green and
     orange dots overlap the title area and are not aligned with each other or the text.
   - A message's time in Chat (e.g. "22:34" under a reply) does not fade like the rest of the
