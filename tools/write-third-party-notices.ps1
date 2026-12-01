@@ -15,7 +15,7 @@ if ($Offline) { $flags += '--offline' }
 
 # Review all alternatives, not just the first acceptable choice. Slash is Cargo's legacy OR.
 $allowed = 'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
-    'MPL-2.0', '0BSD', 'Unlicense', 'CC0-1.0', 'Unicode-DFS-2016', 'LicenseRef-Sublime-Text-Packages'
+    'MPL-2.0', '0BSD', 'BSL-1.0', 'Unlicense', 'CC0-1.0', 'Unicode-DFS-2016', 'LicenseRef-Sublime-Text-Packages'
 function Assert-License([string] $expression, [string] $label) {
     $tokens = [regex]::Matches($expression, '[A-Za-z0-9.-]+|[()/]|\S').Value
     $operand = $true
@@ -50,6 +50,7 @@ $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=48eedb886610709fa7b6732fdeb5c2197de55d31#48eedb886610709fa7b6732fdeb5c2197de55d31'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=7613c96608f83d49789684baf8a3e8a60936b0d6#7613c96608f83d49789684baf8a3e8a60936b0d6'
+    'git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd'
     'git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99'
 )
 $packages = @(

@@ -337,7 +337,9 @@ mod tests {
                     for desktop in [0_u16, 255] {
                         let over = |c, a| u16::from(c) + desktop * (255 - u16::from(a)) / 255;
                         let bg = over(ground[0], ground[3]);
-                        let fg = u16::from(ink);
+                        // The toolkit lifts dim ink towards white or black instead of boxing it (2026-12-01),
+                        // so the visible ink may lie anywhere between the scheme's grey and that end.
+                        let fg = if ink >= ground[0] { 255 } else { 0 };
                         let visible = over(r, a);
                         assert!((bg.min(fg).saturating_sub(1)..=bg.max(fg) + 1).contains(&visible));
                         partial |= visible > bg.min(fg) + 1 && visible + 1 < bg.max(fg);
@@ -363,7 +365,10 @@ mod tests {
         for (x, y) in [(8, 2), (2, 9), (104, 9), (10, 75)] {
             assert_eq!(pixel(&top, x, y), normal, "padding at {x},{y}");
         }
-        for (x, y) in [(16, 9), (24, 9), (98, 40)] {
+        // An explicit background such as the blue cell stays even with the screen unless its ink
+        // needs more (toolkit pin 4969c96); it must not be a box of its own, so not opaque here.
+        assert!(pixel(&top, 16, 9)[3] < 255, "explicit background boxed");
+        for (x, y) in [(24, 9), (98, 40)] {
             assert_eq!(pixel(&top, x, y)[3], 255, "overlay at {x},{y}");
         }
         assert_eq!(pixel(&live, 8, 9)[3], 255, "ended rows");

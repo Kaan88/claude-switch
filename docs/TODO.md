@@ -399,7 +399,7 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 - **From the owner's notes (2026-12-01; pictures in the owner's mdedit library,
   `apps/claude-switch-image-1..4.png`):**
-  - Transparent terminal: text that Claude Code draws with its own background colour (the dim
+  - Done (toolkit fix 829d66b, pin 4969c96; not seen on a real screen): Transparent terminal: text that Claude Code draws with its own background colour (the dim
     grey lines such as "Shell cwd was reset…" and "Allowed by auto mode", the submitted-prompt
     band) shows as a boxed, opaque block over the see-through background. Such backgrounds
     should blend with the transparency (or be drawn as the default background) instead.

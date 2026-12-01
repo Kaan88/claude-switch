@@ -48,10 +48,10 @@ cfg-if 1.0.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.i
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 16
 
-claude-switch 0.1.0 [MIT] (Claude Switch workspace)
+claude-switch 0.1.10 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
-claude-switch-core 0.1.0 [MIT] (Claude Switch workspace)
+claude-switch-core 0.1.10 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
 crc32fast 1.5.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
@@ -101,7 +101,7 @@ fontique 0.12.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crate
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 36
 
-getrandom 0.3.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
+getrandom 0.4.3 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 37
   LICENSE-MIT -> text 38
 
@@ -180,28 +180,31 @@ log 0.4.35 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 12
 
-mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f)
+mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
+mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
   Repository LICENSE -> text 17
 
 mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-pty 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f)
+mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
   Repository LICENSE -> text 17
 
-mdshared-term 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f)
+mdshared-pty 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
   Repository LICENSE -> text 17
 
-mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f)
+mdshared-term 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
   Repository LICENSE -> text 17
 
 mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-ui 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f)
+mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
+  Repository LICENSE -> text 17
+
+mdshared-ui 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd)
   Repository LICENSE -> text 17
 
 mdview-core 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99)
@@ -240,6 +243,9 @@ miniz_oxide 0.9.1 [MIT OR Zlib OR Apache-2.0] (registry+https://github.com/rust-
 notify 8.2.1 [CC0-1.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-CC0 -> text 54
 
+notify 9.0.0 [CC0-1.0] (registry+https://github.com/rust-lang/crates.io-index)
+  LICENSE-CC0 -> text 54
+
 notify-types 2.3.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 55
   LICENSE-MIT -> text 56
@@ -252,7 +258,7 @@ once_cell 1.21.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crat
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 3
 
-opencode-cli 0.1.0 [MIT] (Claude Switch workspace)
+opencode-cli 0.1.10 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
 parlance 0.1.1 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
@@ -487,13 +493,16 @@ winit 0.30.13 [Apache-2.0] (registry+https://github.com/rust-lang/crates.io-inde
 writeable 0.6.4 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE -> text 42
 
+xxhash-rust 0.8.21 [BSL-1.0] (registry+https://github.com/rust-lang/crates.io-index)
+  LICENSE -> text 92
+
 yaml-rust 0.4.5 [MIT/Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 92
+  LICENSE-MIT -> text 93
 
 yazi 0.2.2 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 93
+  LICENSE-MIT -> text 94
 
 yoke 0.8.4 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE -> text 42
@@ -515,14 +524,14 @@ zmij 1.0.23 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-MIT -> text 3
 
 zune-core 0.5.3 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 94
-  LICENSE-MIT -> text 95
-  LICENSE-ZLIB -> text 96
+  LICENSE-APACHE -> text 95
+  LICENSE-MIT -> text 96
+  LICENSE-ZLIB -> text 97
 
 zune-jpeg 0.5.15 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 94
-  LICENSE-MIT -> text 95
-  LICENSE-ZLIB -> text 96
+  LICENSE-APACHE -> text 95
+  LICENSE-MIT -> text 96
+  LICENSE-ZLIB -> text 97
 
 Bundled assets
 ==============
@@ -531,13 +540,13 @@ fonts, not bundled font files. The viewer icon and fixtures are not part of thes
 in Claude Switch. The toolkit highlighter loads the embedded Syntect syntax/theme packs.
 
 Sublime Text Packages default syntax definitions [LicenseRef-Sublime-Text-Packages]
-  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 97
+  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 98
 
 Sublime Text Packages Rust, C# and YAML syntax notices [MIT]
-  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 98
+  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 99
 
 Syntect default themes (InspiredGitHub, Solarized and Spacegray/Base16) [MIT]
-  Upstream theme notices (sources listed in the text) -> text 99
+  Upstream theme notices (sources listed in the text) -> text 100
 
 Licence and notice texts
 ========================
@@ -3084,7 +3093,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ----- text 38 -----
-Copyright (c) 2018-2025 The rust-random Project Developers
+Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -5850,6 +5859,31 @@ SOFTWARE.
     SOFTWARE
 
 ----- text 92 -----
+Boost Software License - Version 1.0 - August 17th, 2003
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+----- text 93 -----
 The MIT License (MIT)
 
 Copyright (c) 2015 Chen Yuheng
@@ -5872,7 +5906,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 93 -----
+----- text 94 -----
 Copyright (c) 2020 Chad Brokaw
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5893,7 +5927,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 94 -----
+----- text 95 -----
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -6096,7 +6130,7 @@ THE SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 95 -----
+----- text 96 -----
 MIT License
 
 Copyright (c) zune-image developers
@@ -6119,7 +6153,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 96 -----
+----- text 97 -----
 zlib License
 
 (C) zune-image developers
@@ -6140,7 +6174,7 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
------ text 97 -----
+----- text 98 -----
 If not otherwise specified (see below), files in this repository fall under the following license:
 
     Permission to copy, use, modify, sell and distribute this
@@ -6150,7 +6184,7 @@ If not otherwise specified (see below), files in this repository fall under the 
 
 An exception is made for files in readable text which contain their own license information, or files where an accompanying file exists (in the same directory) with a “-license” suffix added to the base-name name of the original file, and an extension of txt, html, or similar. For example “tidy” is accompanied by “tidy-license.txt”.
 
------ text 98 -----
+----- text 99 -----
 Rust/LICENSE.txt:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -6202,7 +6236,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
------ text 99 -----
+----- text 100 -----
 InspiredGitHub:
 https://github.com/sethlopezme/InspiredGitHub.tmtheme/blob/18ddb271179e118cfc2dd83abf88b915b7328a25/LICENSE
 Copyright (c) 2015 Seth Lopez
