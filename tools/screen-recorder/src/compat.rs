@@ -286,8 +286,29 @@ pub fn mmss(time: Duration) -> String {
     format!("{}:{:02}", time.as_secs() / 60, time.as_secs() % 60)
 }
 
+/// The work folder as Claude Code spells it: `%TEMP%` can be an 8.3 path
+/// (`C:\Users\LONGUS~1\AppData\Local\Temp`), while Claude Code names the project folder after
+/// the long one. `canonicalize` gives the long names (as the app's own path checks use it); its
+/// `\?\` prefix is dropped, as in `core::share::plain_path`. A path that cannot be resolved, or
+/// is not on a drive letter, is kept as given.
+fn long_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let Ok(canonical) = std::fs::canonicalize(path) else { return path.to_path_buf() };
+    let mut parts = canonical.components();
+    let mut out = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+            _ => return path.to_path_buf(),
+        },
+        Some(root @ Component::RootDir) => PathBuf::from(root.as_os_str()),
+        _ => return path.to_path_buf(),
+    };
+    out.extend(parts);
+    out
+}
+
 /// The folder Claude Code keeps a work folder's transcripts in: every character that is not a
-/// letter or digit becomes `-`.
+/// letter or digit becomes `-`. `work` is the long path ([`long_path`]).
 fn project_name(work: &Path) -> String {
     work.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
@@ -439,6 +460,8 @@ fn setup(options: Options) -> Result<(Setup, String), String> {
     let work = scratch.join("work");
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    // Claude Code runs in, and names its project folder after, the long path.
+    let work = long_path(&work);
     let (config, account, mut env) = if let Some(name) = &options.api_key_env {
         let key = std::env::var(name).ok().filter(|k| !k.trim().is_empty()).ok_or(format!("{name} is not set"))?;
         let key = key.trim().to_owned();
@@ -1185,6 +1208,33 @@ mod tests {
     fn a_work_folder_names_its_transcript_folder_as_claude_code_does() {
         let work = Path::new(r"C:\Users\some.one\AppData\Local\Temp\cs-compat\work");
         assert_eq!(project_name(work), "C--Users-some-one-AppData-Local-Temp-cs-compat-work");
+    }
+
+    /// `%TEMP%` given in its 8.3 form names the same project folder as its long form.
+    #[cfg(windows)]
+    #[test]
+    fn an_8_3_temp_path_names_the_same_transcript_folder_as_its_long_form() {
+        let long = std::env::temp_dir().join("cs-compat-test long folder name").join("work");
+        std::fs::create_dir_all(&long).unwrap();
+        let long = long_path(&long);
+        assert!(long.is_absolute() && !long.to_string_lossy().starts_with(r"\?\"), "{}", long.display());
+        // The short form as Windows gives it (`%~sI`), when the volume makes 8.3 names.
+        // Passed as written: cmd does not read the `\"` that quoting an argument would give.
+        use std::os::windows::process::CommandExt as _;
+        let out = std::process::Command::new("cmd")
+            .raw_arg(format!("/d /c for %I in (\"{}\") do @echo %~sI", long.display()))
+            .output()
+            .unwrap();
+        let short = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if short.is_dir() && short != long {
+            assert!(short.to_string_lossy().contains('~'), "{}", short.display());
+            assert_ne!(project_name(&short), project_name(&long), "the short form alone would miss it");
+            assert_eq!(project_name(&long_path(&short)), project_name(&long));
+        } else {
+            eprintln!("8.3 names are not made on this volume; only the long form was checked");
+        }
+        assert_eq!(project_name(&long_path(&long)), project_name(&long));
+        let _ = std::fs::remove_dir_all(long.parent().unwrap());
     }
 
     #[test]

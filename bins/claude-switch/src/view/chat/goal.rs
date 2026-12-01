@@ -389,6 +389,42 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
                     .all(|(_, item)| after_end(&item.kind))
         })
         .map(|(_, end)| end);
+    // A slash command typed while the reminder's turn still ran (a `/model` in a long turn) runs
+    // in the CLI by itself and only prints: its record (which Claude Code counts as the newest
+    // prompt) and its output sit inside the turn, which goes on to its own end. That used to cost
+    // one reminder (owner, 2026-12-01: fixed). The turn read is still the reminder's, up to its
+    // own end, when every prompt inside it is such a command with its output right after its
+    // record, no delivery came after the reminder, and the turn has ended; commands typed at rest
+    // after that end may follow, as above. The end is the turn's final text, which `final_text`
+    // checks is an end of its own. A command with no output on record (one still running, a
+    // custom command that started a turn) is not that, nor is a message typed into the turn.
+    let in_turn_end = nudge_prompt
+        .filter(|at| ended.is_some() && info.delivery.is_none_or(|delivery| delivery < *at))
+        .and_then(|at| {
+            // The turn's own end: the last record that is not what may follow an end (commands
+            // typed at rest after it, their output).
+            let (end, _) = items.iter().rev().find(|(_, item)| !after_end(&item.kind))?;
+            (end.offset > at).then_some((at, end.offset))
+        })
+        .filter(|(at, end)| {
+            let mut inside = range(at.saturating_add(1), *end).peekable();
+            let mut commands = 0;
+            while let Some((_, item)) = inside.next() {
+                if !matches!(item.kind, ItemKind::Prompt { .. }) {
+                    continue;
+                }
+                let output = inside
+                    .peek()
+                    .is_some_and(|(_, next)| matches!(&next.kind, ItemKind::Tool { .. }) && local_command(&next.kind));
+                if !local_command(&item.kind) || !output {
+                    return false;
+                }
+                commands += 1;
+            }
+            commands > 0
+        })
+        .map(|(_, end)| end);
+    let rest_end = rest_end.or(in_turn_end);
     let reminder_answer = nudge_prompt.is_some() && (nudge_prompt == boundary || rest_end.is_some());
     // The handover's own first turn: the turn that ended was started by the session's first and
     // only message, which is the handover's, and by no delivery. Not a notification's turn or one
@@ -458,7 +494,13 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         _ => false,
     };
     let wake = info.delivery.max(last.filter(|_| !switch_turn).map(|(at, _)| at));
-    let over_before_delivery = nudge_prompt.zip(info.delivery).filter(|(at, next)| at < next);
+    // The delivery that ended the reminder's turn is the first one after it, not the newest: when
+    // two came before Switch read the transcript, the second one's turn is not the reminder's
+    // (owner, 2026-12-01: two deliveries before the read used to cost one reminder).
+    let over_before_delivery = nudge_prompt
+        .zip(info.delivery)
+        .filter(|(at, next)| at < next)
+        .map(|(at, newest)| (at, info.delivery_after(at).filter(|first| *first <= newest).unwrap_or(newest)));
     let mut reminder_history_unknown = false;
     let prior_end = over_before_delivery.and_then(|(at, next)| match info.turn_end_before(at, next) {
         PriorTurn::Ended(end) => Some(end),

@@ -82,6 +82,15 @@ impl ChatInfo {
             .map_or(PriorTurn::Missing, PriorTurn::Ended)
     }
 
+    /// The first delivery recorded after `at` that started a turn of its own, while its boundary
+    /// is still kept: the end of a turn that began at `at`, however many deliveries came since.
+    pub fn delivery_after(&self, at: u64) -> Option<u64> {
+        self.boundaries
+            .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+            .find(|(_, kind)| matches!(kind, TurnBoundary::Delivery))
+            .map(|(&at, _)| at)
+    }
+
     pub(super) fn boundary(&mut self, at: u64, kind: TurnBoundary) {
         self.boundaries.insert(at, kind);
         if self.boundaries.len() > TURN_BOUNDARIES

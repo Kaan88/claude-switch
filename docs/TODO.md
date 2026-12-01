@@ -169,19 +169,27 @@ detects "owner GONE" but does not close the job by itself.
 Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 - **Handover pin**
-  - The "ghost pin" when a new tab never writes its session.
-  - A misleading "pinned" notice after a failed in-place save.
+  - Done (branch `fix/left-019`, 2026-12-01): the "ghost pin" when a new tab never writes its
+    session (the reservation is taken back when the tab ends with no transcript; one left by a
+    window that closed or restarted first can still stay), and the misleading "pinned" notice
+    after a failed in-place save (it now says the pin's move is not saved yet).
   - b6f0588 had no second review.
 - **Goal**
-  - A slash command typed during the reminder's turn costs one reminder.
-  - Two deliveries before the read cost one reminder.
-  - A pending ScheduleWakeup holds nothing.
-  - Background-task holds can last up to ten minutes.
+  - Done (branch `fix/left-019`, 2026-12-01): a slash command typed during the reminder's turn
+    no longer costs one reminder, nor do two deliveries before the read.
+  - By design, not to change: a pending ScheduleWakeup holds nothing. A wake-up may be hours
+    away and the reminder's WAITING is already its answer; holding for it would stall the goal
+    (DESIGN.md, "Background work").
+  - By design, not to change: background-task holds can last up to ten minutes. Each task has
+    its own ten-minute wait, after which the goal pauses with a note rather than prompting Claude
+    to poll; Resume checks again (DESIGN.md, "Background work"; CHANGELOG).
   - The fixes in 76da506 had no second review.
 - **Blocked list:** 14dcaa5 had no second review. The layouts still to record are already listed
   in this file.
 - **Accounts**
-  - The compat script's `project_name(work)` is untested against an 8.3-style `%TEMP%` path.
+  - Done (branch `fix/left-019`, 2026-12-01): the compat script's `project_name(work)` named the
+    wrong folder for an 8.3-style `%TEMP%` path; the work folder is now resolved to its long path
+    first, with a test that makes a real 8.3 name.
   - Not yet run: the `memory-write` and `symlink-write` recordings, and the in-app memory save as
     a further account.
 - **Handover:** the "Handover waiting" bar, the tab mark and the close confirmations were never

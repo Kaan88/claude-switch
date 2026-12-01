@@ -2255,8 +2255,10 @@ fn a_command_typed_at_rest_after_the_reminders_turn_does_not_hide_its_status() {
     assert!(goal(&mut f).active());
     assert_eq!(f.writes(), paste(), "no status: the next reminder is typed");
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
-    // The same command typed while the reminder's turn still ran: its end is not on record
-    // before the command, so the turn gives no status (one more reminder).
+    // The same command typed while the reminder's turn still ran: it ran by itself and printed,
+    // and the turn went on to its own end, so that end is the reminder's (owner, 2026-12-01: this
+    // used to cost one reminder). Covered with its edges in
+    // `a_command_typed_while_the_reminders_turn_ran_does_not_hide_its_status`.
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
@@ -2266,8 +2268,8 @@ fn a_command_typed_at_rest_after_the_reminders_turn_does_not_hide_its_status() {
     transcript(&mut f, "goal-rest-mid-turn", &all);
     idle(&mut f);
     tick(&mut f, SECOND * 3);
-    assert_ne!(goal(&mut f).status, Status::Met);
-    assert_eq!(f.app.marks.goal(OLD), Some(GOAL));
+    assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
+    assert!(f.writes().is_empty());
     // A blocking Stop hook sent Claude back after the status, then the command: no status.
     let mut f = live();
     set(&mut f);
@@ -2985,4 +2987,158 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
     let pane = tab.pane.as_ref().unwrap();
     assert!(!pane.chat.scripted, "a new pane, as for a reopened tab");
     assert_eq!(pane.chat.draft().map(|d| d.text), Some("keep me".into()));
+}
+
+#[test]
+fn a_command_typed_while_the_reminders_turn_ran_does_not_hide_its_status() {
+    let model = [rows::command("/model", "opus"), rows::stdout("Set model to Opus")];
+    let effort = [rows::command("/effort", "high"), rows::stdout("Set effort level to high")];
+    // One command, or two, typed while the turn ran; one more typed at rest after its end.
+    let shapes: [(&str, Vec<serde_json::Value>, Vec<serde_json::Value>); 3] = [
+        ("goal-in-turn-one", model.to_vec(), vec![]),
+        ("goal-in-turn-two", [model.clone(), effort.clone()].concat(), vec![]),
+        ("goal-in-turn-and-rest", model.to_vec(), effort.to_vec()),
+    ];
+    for (name, inside, after) in shapes {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::tool_use()];
+        all.extend(inside);
+        all.push(rows::text(
+            "All green.
+
+GOAL STATUS: MET",
+        ));
+        all.extend(after);
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        tick(&mut f, SECOND * 3);
+        assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None), "{name}");
+        assert!(f.writes().is_empty(), "{name}");
+    }
+    // WAITING the same: nothing is typed, and the reminder does not count toward the streak.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::tool_use()];
+    all.extend(model.iter().cloned());
+    all.push(rows::text("GOAL STATUS: WAITING - for the build"));
+    transcript(&mut f, "goal-in-turn-waiting", &all);
+    idle(&mut f);
+    tick(&mut f, SECOND * 3);
+    assert!(matches!(goal(&mut f).status, Status::Waiting(_)), "{:?}", goal(&mut f).status);
+    assert_eq!(goal(&mut f).nudges, 0);
+    assert!(f.writes().is_empty());
+    // Not the reminder's word: a command with no output on record (a custom command that
+    // started a turn, say), a message the user typed into the turn, a status before more work,
+    // and a Stop hook that sent Claude back after the status.
+    let not_status: [(&str, Vec<serde_json::Value>); 4] = [
+        (
+            "goal-in-turn-custom",
+            vec![
+                rows::command("/review", ""),
+                rows::text(
+                    "Reviewed.
+
+GOAL STATUS: MET",
+                ),
+            ],
+        ),
+        ("goal-in-turn-typed", vec![rows::user("also check the docs"), rows::text("GOAL STATUS: MET")]),
+        (
+            "goal-in-turn-more-work",
+            [model.to_vec(), vec![rows::text("GOAL STATUS: MET"), rows::tool_use(), rows::text("Done.")]].concat(),
+        ),
+        ("goal-in-turn-hook", [model.to_vec(), vec![rows::text("GOAL STATUS: MET"), rows::stop_hook()]].concat()),
+    ];
+    for (name, rest) in not_status {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        let mut all = vec![rows::user(&goal::nudge(GOAL)), rows::tool_use()];
+        all.extend(rest);
+        transcript(&mut f, name, &all);
+        idle(&mut f);
+        tick(&mut f, SECOND * 3);
+        assert_ne!(goal(&mut f).status, Status::Met, "{name}");
+        assert!(f.app.marks.goal(OLD).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_reminders_status_still_counts_when_two_deliveries_came_before_the_read() {
+    // The reminder's turn ended with MET; two peers' messages each started a turn of their own
+    // before Switch read the transcript. The status is the reminder's own, not lost.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [
+        rows::user(&goal::nudge(GOAL)),
+        rows::text(
+            "All green.
+
+GOAL STATUS: MET",
+        ),
+        rows::peer(),
+        rows::text("Noted."),
+        rows::peer(),
+        rows::text("Noted again."),
+    ];
+    transcript(&mut f, "goal-earlier-two", &rows);
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!((goal(&mut f).status, f.app.marks.goal(OLD)), (Status::Met, None));
+    assert!(f.writes().is_empty());
+    // BLOCKED, the second delivery's turn still running.
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    let rows = [
+        rows::user(&goal::nudge(GOAL)),
+        rows::text("GOAL STATUS: BLOCKED - need the API key"),
+        rows::peer(),
+        rows::text("Noted."),
+        rows::peer(),
+    ];
+    transcript(&mut f, "goal-earlier-two-blocked", &rows);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Blocked("need the API key".into())));
+    assert!(f.writes().is_empty());
+    // The rules stay: a Stop hook went on after the status before the first delivery, or the
+    // reminder's turn had no end of its own before it: no status.
+    for (name, rows) in [
+        (
+            "goal-earlier-two-hook",
+            vec![
+                rows::user(&goal::nudge(GOAL)),
+                rows::text("GOAL STATUS: MET"),
+                rows::stop_hook(),
+                rows::tool_use(),
+                rows::peer(),
+                rows::text("Noted."),
+                rows::peer(),
+            ],
+        ),
+        (
+            "goal-earlier-two-cut",
+            vec![
+                rows::user(&goal::nudge(GOAL)),
+                rows::tool_use(),
+                rows::peer(),
+                rows::text("GOAL STATUS: MET"),
+                rows::peer(),
+                rows::text("Noted."),
+            ],
+        ),
+    ] {
+        let mut f = live();
+        set(&mut f);
+        reminded(&mut f);
+        transcript(&mut f, name, &rows);
+        idle(&mut f);
+        tick(&mut f, SECOND);
+        assert_ne!(goal(&mut f).status, Status::Met, "{name}");
+        assert!(f.app.marks.goal(OLD).is_some(), "{name}");
+    }
 }

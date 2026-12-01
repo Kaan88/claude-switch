@@ -270,6 +270,7 @@ impl AppState {
                     file: request.pin_file,
                     goal: request.handover,
                     delete: None,
+                    earlier,
                 },
             );
         } else {
@@ -298,11 +299,13 @@ impl AppState {
 
 /// Operations belonging to this launch, never replayed as a new prompt after a restart.
 pub(crate) struct LaunchFollow {
-    tab: u64,
+    pub(crate) tab: u64,
     parent: String,
     file: PathBuf,
     goal: claude_switch_core::goal::Handover,
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
+    /// The session `parent` was handed over to before this launch, put back if it never starts.
+    earlier: Option<String>,
 }
 
 impl AppState {
@@ -319,7 +322,17 @@ impl AppState {
                 return; // A later scan retries with fresh marks.
             }
         }
-        self.compact.launched.retain(|_, job| self.tabs.get(job.tab).is_some_and(|tab| tab.term.running()));
+        let ended: Vec<_> = self
+            .compact
+            .launched
+            .iter()
+            .filter(|(_, job)| !self.tabs.get(job.tab).is_some_and(|tab| tab.term.running()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            let Some(job) = self.compact.launched.remove(&id) else { continue };
+            self.drop_unwritten_launch(&id, job);
+        }
         let ready: Vec<_> = self
             .compact
             .launched
@@ -354,6 +367,46 @@ impl AppState {
 }
 
 impl AppState {
+    /// The new tab ended (or was closed) and Claude Code never wrote the expected transcript: no
+    /// process is left to write it, so the reservation would only stay as a "ghost": a pending
+    /// pin and a link to a session that never existed, the original marked "Handed over" for
+    /// good. Its whole entry goes and the original gets back its earlier link, as after a failed
+    /// start; the original keeps its pin and, when its delete was asked for, is kept with a
+    /// notice. A transcript already on disk, or a session with that ID found elsewhere, is left to
+    /// the scan as before (owner, 2026-12-01: the 0.1.9 review's "ghost pin").
+    fn drop_unwritten_launch(&mut self, id: &str, job: LaunchFollow) {
+        if job.file.exists() || self.by_id.contains_key(id) || !self.marks.awaits_handover_pin(id, &job.file) {
+            return;
+        }
+        if let Err(e) = self.refresh_marks() {
+            self.error("Could not read session marks", e);
+            return;
+        }
+        // Another window or a restart may have finished or taken it back meanwhile.
+        if !self.marks.awaits_handover_pin(id, &job.file) || self.marks.parent(id) != Some(job.parent.as_str()) {
+            return;
+        }
+        self.marks.restore_entry(id, &Marks::default());
+        if self.marks.handed_over_to(&job.parent).is_some_and(|to| to.eq_ignore_ascii_case(id)) {
+            match job.earlier.as_deref() {
+                Some(to) => _ = self.marks.set_handed_over_to(&job.parent, to),
+                None => self.marks.clear_handed_over_to(&job.parent),
+            }
+        }
+        // As for a failed start: tried again, including at exit.
+        self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
+        self.save_marks();
+        if let Some((name, _)) = job.delete {
+            let why = "the handover's tab ended before Claude Code wrote the new session.".into();
+            self.report_delete(
+                std::time::Instant::now(),
+                &name,
+                crate::delete::Deleted::Kept(why),
+                Some("The handover did not start."),
+            );
+        }
+    }
+
     /// Takes in what another window saved to marks.json since this window last read or wrote it
     /// (`Marks::refresh`). Nothing in the demo or while the file is read-only here.
     pub(crate) fn refresh_marks(&mut self) -> Result<(), String> {

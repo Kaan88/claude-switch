@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Handover pin fixes.** A new tab that closes before Claude Code writes its session no longer
+  leaves the original marked "Handed over" to a session that never existed; and when the moved
+  pin could not be saved yet, the kept original's notice says so instead of "Unpin it first".
+- **A goal no longer spends a reminder** when a slash command (`/model`, `/effort`) was typed
+  while the reminder's turn ran, or when two deliveries came before Switch read its status.
+
 - **A see-through terminal no longer shows boxes.** Dim grey text that Claude Code draws on its own background ("Shell cwd was reset...", the submitted prompt) kept its background nearly opaque and showed as a block; the toolkit now keeps one even backdrop and lifts the text's lightness instead (toolkit pin 4969c96). Not seen on a real screen yet.
 - **Less CPU while idle and while Claude works.** Chat's checks run when something happens (input,
   output, a timer) instead of on every frame, and a frame no longer asks for the next one; settings

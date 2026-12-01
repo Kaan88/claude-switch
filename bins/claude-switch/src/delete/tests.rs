@@ -596,7 +596,9 @@ fn the_original_is_not_deleted_before_the_moved_pin_is_saved() {
     let writing = another_window_writing(&r);
     in_place(&mut r, true, true);
     r.kept();
-    assert!(r.info().1.contains("pinned"), "{:?}", r.info());
+    // The notice says the moved pin is not saved yet, not "Unpin it first": here it shows unpinned.
+    let (_, text) = r.info();
+    assert!(text.contains("could not be saved yet") && !text.contains("Unpin it first"), "{text}");
     assert!(r.st.marks.pinned(NEW) && !r.st.marks.pinned(ID), "moved in this window");
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.pinned(ID) && !disk.pinned(NEW), "as saved, the original still holds the pin");
@@ -625,4 +627,57 @@ fn an_undo_that_cannot_be_saved_keeps_the_pin_on_the_original_and_is_saved_later
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.pinned(ID) && !disk.pinned(NEW) && disk.handed_over_to(ID).is_none());
     assert!(saved_entries(&r).get(NEW).is_none());
+}
+
+#[test]
+fn a_new_tab_that_ends_without_writing_its_session_leaves_no_ghost_pin_or_link() {
+    const EARLIER: &str = "dddddddd-0000-4000-8000-000000000004";
+    let mut r = pinned_old("pin-ghost", true);
+    assert!(r.st.marks.set_handed_over_to(ID, EARLIER), "handed over once before");
+    assert!(r.st.save_marks());
+    r.st.open_handover_tab(new_tab_request(&r, true)).unwrap();
+    let tab = r.st.compact.launched[NEW].tab;
+    r.st.compact.launched.get_mut(NEW).unwrap().delete =
+        Some(("original".into(), crate::auto_handover::stamp(&r.transcript).unwrap()));
+    assert!(saved_entries(&r).get(NEW).is_some(), "reserved while the tab runs");
+    // Still running: nothing changes.
+    r.st.finish_launched_handovers();
+    assert_eq!(Marks::load(&r.roots).unwrap().handed_over_to(ID), Some(NEW));
+    // The tab is closed and no transcript was ever written.
+    drop(r.st.tabs.close(tab));
+    r.st.finish_launched_handovers();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(saved_entries(&r).get(NEW).is_none(), "nothing is left of the session that never started");
+    assert!(disk.pinned(ID) && !disk.pinned(NEW));
+    assert_eq!(disk.handed_over_to(ID), Some(EARLIER), "the earlier handover's link is back");
+    assert!(r.st.compact.launched.is_empty());
+    r.kept();
+    let (title, text) = r.info();
+    assert!(title.contains("kept") && text.contains("ended before"), "{title}: {text}");
+}
+
+#[test]
+fn a_new_tab_that_ends_after_writing_its_session_still_moves_the_pin_on_the_scan() {
+    let mut r = pinned_old("pin-ended-written", true);
+    let request = new_tab_request(&r, true);
+    let file = request.pin_file.clone();
+    r.st.open_handover_tab(request).unwrap();
+    let tab = r.st.compact.launched[NEW].tab;
+    put(
+        &file,
+        "{\"type\":\"user\"}
+",
+    );
+    drop(r.st.tabs.close(tab));
+    r.st.finish_launched_handovers();
+    assert!(r.st.compact.launched.is_empty());
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(ID) && disk.handed_over_to(ID) == Some(NEW), "the link stays for the scan");
+    let mut scan = crate::demo::scan(&r.st.config);
+    scan.sessions = r.st.sessions.clone();
+    scan.sessions.push(session(&r.st, NEW, &file));
+    r.st.apply_scan(scan);
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.pinned(NEW) && !disk.pinned(ID) && disk.parent(NEW) == Some(ID));
+    r.kept();
 }

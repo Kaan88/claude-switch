@@ -190,12 +190,19 @@ impl AppState {
         }
         let Source::Real(roots) = &self.source else { return Deleted::Demo };
         let roots = roots.clone();
+        // This window moved the pin to the session `id` was handed over to, but that save has not
+        // gone through yet: as saved, `id` is still pinned. "Unpin it first" would be wrong
+        // here (it shows unpinned), so the notice says what is really waiting (the 0.1.9 review).
+        let moved_to = self.marks.handed_over_to(id).filter(|to| self.marks.pinned(to)).map(str::to_owned);
         let saved_pin = || {
-            claude_switch_core::marks::Marks::load(&roots)
-                .map_err(|e| e.to_string())?
-                .pinned(id)
-                .then(|| block_text("Pinned"))
-                .map_or(Ok(()), Err)
+            let saved = claude_switch_core::marks::Marks::load(&roots).map_err(|e| e.to_string())?;
+            if !saved.pinned(id) {
+                return Ok(());
+            }
+            match moved_to.as_deref() {
+                Some(to) if !saved.pinned(to) => Err(PIN_NOT_SAVED.into()),
+                _ => Err(block_text("Pinned")),
+            }
         };
         let outcome = match claude_switch_core::delete::delete(
             &roots,
@@ -308,6 +315,9 @@ fn copy_written(file: &std::path::Path, copy: &str) -> bool {
             .is_ok_and(|v| v["sessionId"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(copy)))
     })
 }
+
+/// Why an original whose pin moved in this window, but not yet in marks.json, is kept.
+const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another      window was writing it), so as saved it is still pinned. Switch saves it again; delete the original by hand      after that.";
 
 fn block_text(block: &str) -> String {
     match block {

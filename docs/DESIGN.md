@@ -1706,9 +1706,14 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   read, up to its own end, when that end is on record before the first such command, no prompt
   of any kind sits inside the turn, no delivery came after the reminder, and nothing follows the
   end but such commands, their output and the records above. A command that started a turn of
-  its own (its answer follows it) gives no status, nor does a turn a command was typed into
-  while it still ran: its end is not on record before the command (one more reminder). A Stop
-  hook's stop is found the same way when only such commands follow it.
+  its own (its answer follows it) gives no status. A command typed while the reminder's turn
+  still ran (a `/model` in a long turn) runs in the CLI by itself and prints: its record and
+  output sit inside the turn, which goes on to its own end. The turn read is then still the
+  reminder's, up to that end, when every prompt inside it is such a command with its output
+  right after its record, no delivery came after the reminder, and nothing follows the end but
+  commands typed at rest and the records above (until 2026-12-01 this cost one reminder). A
+  command inside the turn with no output on record, or a message typed into it, still means no
+  status. A Stop hook's stop is found the same way when only such commands follow it.
   And a status is taken only once the CLI's screen has rested, with no turn, card, output or
   keys, for two seconds, from the records read at that moment: a blocking Stop hook may run for a
   while after the turn's last record before it writes anything. Until then the goal sends
@@ -1738,7 +1743,9 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   Switch read it, which can be minutes while a subagent's conversation is open or the tab is
   being carried. Switch then reads the reminder's turn up to its own end and nothing later, only
   when all of these hold: that end, before the delivery, is on record (not guessed or
-  remembered); the reminder is the newest one recorded for the goal's current text; Switch
+  remembered), and the delivery meant is the first one after the reminder, however many came
+  before the read (until 2026-12-01 a second one cost one reminder); the reminder is the newest
+  one recorded for the goal's current text; Switch
   entered a reminder at or before it since the goal was set, edited or resumed; no other prompt
   sits inside that turn; and nothing follows its end before the delivery (a Stop hook continuing
   the turn, a tool call, an Esc or another answer means no status). The final-text rules apply
@@ -2701,9 +2708,20 @@ Moving a pin never leaves a saved state with it missing from both sessions or ad
   the old session keeps its pin and gets back its earlier link, so changes another
   window saved in between stay. If that save fails, it is tried again and the exit saves it.
 
-If only the shell starts and no transcript appears, the original stays pinned. Its reserved
-link may outlive that launch. A request to delete the original is not replayed after a restart;
-in the launching window a changed original is also kept.
+If only the shell starts and no transcript appears, the original stays pinned. When that tab
+ends or is closed with no transcript at the expected path and no session with the new ID in the
+list, nothing can write it any more: the new ID's whole entry (its pending pin and links) is
+removed and the original gets back its earlier link, as after a failed start, so no "ghost"
+pin or "Handed over" mark is left for a session that never existed (2026-12-01). A ticked
+delete is then reported as kept. Only the launching window knows the tab, so a reservation
+whose window closed or restarted first may still outlive the launch. A request to delete the
+original is not replayed after a restart; in the launching window a changed original is also
+kept.
+
+When the in-place save of a moved pin fails (another window was writing marks.json), the
+original's delete is refused because the file still says it is pinned; the notice says the pin's
+move is not saved yet and to delete the original by hand afterwards, not "Unpin it first"
+(which the window, showing it unpinned, would contradict).
 
 ## Background notices and notification area
 
