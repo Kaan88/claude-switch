@@ -88,9 +88,10 @@ const FIRST_ROW: f32 = 15.0;
 /// The round Send button.
 const SEND: f32 = 32.0;
 /// Send while a turn runs: a message sent then waits in Claude Code's queue, so the button says so
-/// (item 12). A pill, wider than the round button; the toolbar keeps room for it at all times so
-/// that a turn starting never restacks the toolbar.
-const QUEUE_W: f32 = 54.0;
+/// (item 12). A pill, wider than the round button. The layout reserves the round one only, so the
+/// pill is drawn when its extra width fits the old budget (always when stacked), else the round
+/// button stays: the toolbar never stacks because of it.
+const QUEUE_W: f32 = 50.0;
 const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
@@ -513,10 +514,12 @@ impl Draw<'_> {
         p.text(Face::Ui, 11.5, r.x + 7.0, r.cy(), note, self.pal.text, (x - r.x - 11.0).max(0.0));
     }
 
-    /// Send reads "Queue" while a send would queue (the toolbar always has room for the wider
-    /// button).
+    /// Send reads "Queue" while a send would queue and the toolbar has the room for the wider
+    /// button (see `QUEUE_W`).
     fn queue_pill(&self, chat: &Chat) -> bool {
-        queues(chat)
+        let l = chat.layout;
+        let base = TOOLBAR_RIGHT + if self.wide { DETAILS_W } else { 0.0 };
+        queues(chat) && (l.stacked || l.toolbar.w - base - left_group(self.chips) >= QUEUE_W - SEND)
     }
 
     fn toolbar(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo) {
@@ -539,8 +542,9 @@ impl Draw<'_> {
         let level = effort.trim_end_matches(" (default)");
         let effort = format!("{level} ▾");
         let context = if compacted { format!("After {after}") } else { context };
+        let pill = self.queue_pill(chat);
         let base = TOOLBAR_RIGHT + if self.wide { DETAILS_W } else { 0.0 };
-        let right = if l.stacked { 0.0 } else { base };
+        let right = if l.stacked { 0.0 } else { base + if pill { QUEUE_W - SEND } else { 0.0 } };
         let room = r.w - right - left_group(self.chips);
         // The permission mode, when the row has room left for it.
         let mode = chat.mode_label();
@@ -836,7 +840,7 @@ const MODEL_W: f32 = 104.0;
 const STOP_SLOT: f32 = 26.0;
 /// The right-hand group on the toolbar's line: Attach, Terminal, the Stop slot and Send with
 /// their gaps.
-const TOOLBAR_RIGHT: f32 = 59.0 + 4.0 + 82.0 + 4.0 + STOP_SLOT + 4.0 + QUEUE_W + 1.0;
+const TOOLBAR_RIGHT: f32 = 59.0 + 4.0 + 82.0 + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0;
 /// The Details chip and its gap, when the right group has it.
 const DETAILS_W: f32 = 62.0;
 /// The widest short Effort chip ("Effort medium ▾") and Context chip ("Context 999.9k"):
