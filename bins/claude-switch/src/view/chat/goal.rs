@@ -839,6 +839,12 @@ pub(crate) fn exit_keys_since(tab: &Tab, since: Instant) -> bool {
     tab.pane.as_ref().is_some_and(|pane| pane.chat.input_since(since))
 }
 
+/// Sleeping's `/exit`, typed at `since`, still reads exactly so on the input with nothing typed
+/// since: it is still sleeping's to take back.
+pub(crate) fn exit_still_typed(tab: &Tab, since: Instant) -> bool {
+    !exit_keys_since(tab, since) && super::submission::screen::exact_command(&tab.term.screen, EXIT)
+}
+
 /// Sleeping gives up its `/exit` before the Enter: the line is emptied only while it still reads
 /// exactly `/exit`, nothing was typed since and a key may go; anything else on it is left as it
 /// is (it is someone's). True when the line was emptied.

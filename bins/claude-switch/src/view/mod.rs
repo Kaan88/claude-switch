@@ -107,6 +107,9 @@ pub struct Pane {
     /// then as a gone process's (verification V2-N2, 2026-12-01). One pane per process: a
     /// relaunch makes a new pane, and this starts empty again.
     attached: std::collections::HashMap<String, u64>,
+    /// The process was launched as a new chat (no session): the first session it shows is its
+    /// own from the start, also when its first verified read comes late (round 2, V2-N2).
+    launched_new: bool,
     ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
@@ -280,6 +283,7 @@ impl Pane {
         if self.attached_at.is_none() {
             // The first sight of this session in this process (a `follow` sets it itself).
             let at = match &path {
+                Some(_) if self.launched_new && self.attached.is_empty() => Some(0),
                 Some(path) => file_len(path),
                 None => awaiting.then_some(0),
             };
@@ -315,6 +319,11 @@ impl Pane {
     /// that is this process's, also what it writes before the first verified read (V2-N2).
     pub(crate) fn launched_at(&mut self, session: &str, offset: u64) {
         self.attach_point(session, Some(offset));
+    }
+
+    /// The process was started as a new chat, on no session: see `launched_new`.
+    pub(crate) fn launched_new(&mut self) {
+        self.launched_new = true;
     }
 
     /// `at`, or the lower point this process attached to `id` at before (`attached`).
@@ -499,6 +508,7 @@ impl AppState {
             verified_path: None,
             attached_at: None,
             attached: Default::default(),
+            launched_new: false,
             ui,
             working: Default::default(),
             cwd,

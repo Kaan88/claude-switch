@@ -3114,6 +3114,28 @@ fn sleeping_types_exit_only_on_the_idle_input_and_enters_it_only_when_it_reads_e
     f.app.finish_leaving(now);
     assert!(f.writes().is_empty());
     assert!(f.tab().memory.asleep().is_none());
+
+    // Round 2, W2-N1: the take-back refused at first (the title says a turn runs) is tried again
+    // at the next looks, and goes once the keys may go; `/exit` is not left on the input.
+    let mut f = sleepy();
+    typed(&mut f);
+    input_holds(&mut f, "/exit");
+    f.tab().program_title = "Claude Code — Working".into();
+    f.app.tabs.active = Some(id);
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(f.app.finish_leaving(now), "the take-back waits");
+    assert!(f.writes().is_empty(), "refused for now");
+    assert!(f.tab().memory.asleep().is_none(), "awake");
+    f.tab().program_title = "Claude Code".into();
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(!f.app.finish_leaving(now));
+    assert_eq!(f.writes(), [b"".to_vec()], "taken back on a later look");
+    f.pass(SECOND);
+    let now = f.now;
+    f.app.finish_leaving(now);
+    assert!(f.writes().is_empty(), "once");
 }
 
 /// A wake that keeps failing says so in the tab, once the backoff is at its slowest, and offers a

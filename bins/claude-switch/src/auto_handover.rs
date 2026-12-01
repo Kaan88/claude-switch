@@ -1249,6 +1249,12 @@ fn rollover_due(
             // Sent by `rollover_ask_tick`, which also ends the wait after `ASK_WAIT`.
             Some(Note::Ask { .. } | Note::Sending { .. }) => (None, false),
             None => {
+                // A Stop-hook ask whose answer was not recognised is over once its turn ended: the
+                // note is asked the usual way, and a later ask or force stays free (verification
+                // round 2, V1-N3).
+                if sample.ended {
+                    tab.auto.hook_ask = None;
+                }
                 tab.auto.note = Some(Note::Ask { session, percent, since: now });
                 (None, true)
             }
@@ -2334,6 +2340,22 @@ ROLLOVER: READY",
         let due = rollover::Decision::AskNote { percent: 41 };
         assert_eq!(rollover_due(tab, &answered, due, (true, true), Instant::now()), (Some(41), true));
         assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: Some("Writer next.".into()) }));
+        assert_eq!(tab.auto.hook_ask, None);
+    }
+
+    /// Verification round 2, V1-N3: a Stop-hook ask whose answer was not recognised is let go too.
+    #[test]
+    fn the_hooks_ask_is_let_go_when_its_answer_was_not_recognised() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.auto.hook_ask = Some("s".into());
+        let ended = Sample { answer: Some("Something else.".into()), turn: Some(10), ..sample(410_000, true) };
+        let due = rollover::Decision::AskNote { percent: 41 };
+        assert_eq!(rollover_due(tab, &ended, due, (true, false), Instant::now()), (None, true));
+        assert!(matches!(tab.auto.note, Some(Note::Ask { .. })));
         assert_eq!(tab.auto.hook_ask, None);
     }
 

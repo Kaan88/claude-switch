@@ -581,3 +581,20 @@ fn a_resume_away_and_back_keeps_where_the_process_first_attached() {
     assert_eq!(pane.pinned_id(), Some(A));
     assert_eq!(pane.attached_at(), Some(first), "A from where this process first attached");
 }
+
+/// Verification round 2, V2-N2: a new chat whose first verified read comes after its first turn
+/// was written takes its session from the start, not from the file's length then.
+#[test]
+fn a_new_chat_read_late_is_its_own_from_the_start() {
+    let mut f = Fixture::new("new-late", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    let a = f.transcript(A, &root);
+    assert!(std::fs::metadata(&a).unwrap().len() > 0);
+    f.tab().pane.as_mut().unwrap().launched_new();
+    assert!(f.tab().apply_live_identity(Some(A)));
+    assert_eq!(f.tab().pane.as_ref().unwrap().attached_at(), Some(0));
+    // A later session of the same process is judged as before.
+    f.transcript(B, &root);
+    f.tab().apply_live_identity(Some(B));
+    assert!(f.tab().pane.as_ref().unwrap().attached_at().is_some_and(|at| at > 0));
+}

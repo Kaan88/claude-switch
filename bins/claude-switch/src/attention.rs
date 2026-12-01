@@ -467,6 +467,10 @@ impl AppState {
         {
             cx.wake_at(at);
         }
+        // A notice queued behind a stuck balloon is shown once that one is let go of (R2-N1).
+        if let Some(at) = self.notifications.tray.stuck_wake() {
+            cx.wake_at(at.max(now));
+        }
     }
 }
 

@@ -176,6 +176,13 @@ impl Tray {
         self.next_balloon();
     }
 
+    /// When a shown balloon with others queued behind it is let go of as stuck: the app wakes then,
+    /// so the queued notice does not wait for the next event in an idle window (round 2, R2-N1).
+    pub fn stuck_wake(&self) -> Option<Instant> {
+        let waiting = self.added && self.active.is_some() && !self.queue.is_empty();
+        self.shown_at.filter(|_| waiting).map(|at| at + BALLOON_STUCK)
+    }
+
     /// Lets go of a balloon Windows never ended.
     fn expire_stuck(&mut self, now: Instant) {
         if self.active.is_some() && self.shown_at.is_some_and(|at| now.duration_since(at) >= BALLOON_STUCK) {
@@ -406,6 +413,18 @@ mod tests {
         // No window here, so Windows refuses the next balloon; what counts is that the stuck one was
         // let go and the queue was taken up by the tick alone.
         assert!(tray.queue.is_empty());
+    }
+
+    #[test]
+    fn a_notice_queued_behind_a_balloon_wakes_the_app_when_that_one_counts_as_stuck() {
+        let mut tray = Tray::default();
+        tray.added = true;
+        let start = Instant::now();
+        tray.active = Some(Balloon { title: "t".into(), text: "x".into(), tab: Some(1), usage: false });
+        tray.shown_at = Some(start);
+        assert_eq!(tray.stuck_wake(), None, "nothing waits");
+        tray.queue.push_back(Balloon { title: "t".into(), text: "y".into(), tab: Some(2), usage: false });
+        assert_eq!(tray.stuck_wake(), Some(start + BALLOON_STUCK));
     }
 
     #[test]
