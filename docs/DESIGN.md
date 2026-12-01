@@ -712,7 +712,7 @@ Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, E
 later, and the program is dropped when it has gone or after 8 seconds (closing the tab's own
 TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. A wake
 that keeps failing is tried every 2 s for 10 s, then every 10 s, then every 30 s (each try scans the
-running sessions); the tab still shows no way out of "asleep" besides closing it.
+running sessions). Once it has reached the 30 s step and failed again, the tab's notice says so with "Try again" (backoff starts over) and "Start fresh" (the reopening's launch for the same session; if that fails too the notice says the session cannot be resumed and offers "Close tab"); the message box is never touched.
 
 Not done: restarting a tab whose process grew past a size (TODO's idea 3), sharing MCP servers
 between tabs (idea 4). Not seen in the running app (2026-12-01): both were built and tested

@@ -50,6 +50,8 @@ pub struct Asleep {
     reported: bool,
     /// Its Claude Code was asked to leave and its program is not yet dropped (review F46).
     leaving: Option<Leaving>,
+    /// The user chose "Start fresh": a failure of this try is final (`WakeNote::Cannot`).
+    fresh: bool,
 }
 
 /// A gentle end: `/exit` typed at the idle prompt, Enter a moment later (as one write it would be
@@ -76,6 +78,7 @@ impl Asleep {
             failing_since: Some(failing_since),
             reported: false,
             leaving: None,
+            fresh: false,
         }
     }
 
@@ -97,6 +100,8 @@ const WAKE_RETRY: Duration = Duration::from_secs(2);
 /// How long the session may still count as running before that is reported: then it is open
 /// somewhere else (another window or terminal resumed it while the tab slept).
 const STILL_RUNNING: Duration = Duration::from_secs(10);
+/// The longest wait between tries of a wake that keeps failing.
+const SLOWEST_RETRY: Duration = Duration::from_secs(30);
 
 impl Rest {
     /// One look at the tab: `idle` with its transcript at `mark` and the last key at `input`, or
@@ -255,7 +260,15 @@ impl AppState {
     pub(crate) fn sleep_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return };
-        let mut asleep = Asleep { session, account, failed: None, failing_since: None, reported: false, leaving: None };
+        let mut asleep = Asleep {
+            session,
+            account,
+            failed: None,
+            failing_since: None,
+            reported: false,
+            leaving: None,
+            fresh: false,
+        };
         if tab.term.running() {
             // Asked to leave first (review F46); the program is dropped when it has, or in time.
             tab.term.write(b"/exit");
@@ -320,6 +333,22 @@ impl AppState {
         woken
     }
 
+    /// The user's own "Try again" or "Start fresh" on a tab whose wake keeps failing: the backoff
+    /// starts again and the wake is tried now. "Start fresh" is the reopening's launch for the same
+    /// session (`wake_tab`, with the safeguard against a session open twice): when it fails the tab
+    /// says that the session cannot be resumed. The message box is untouched either way.
+    pub(crate) fn retry_wake(&mut self, id: u64, fresh: bool, now: Instant) {
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        let Some(asleep) = tab.memory.asleep.as_mut() else { return };
+        (asleep.failed, asleep.failing_since, asleep.reported, asleep.fresh) = (None, None, false, fresh);
+        if let Some(pane) = tab.pane.as_mut() {
+            pane.chat.wake_note = None;
+        }
+        self.wake_tab(id, now);
+        // The next look is soon, not at the end of the idle look.
+        self.memory_look = Some(now + WAKE_RETRY);
+    }
+
     /// Resumes a sleeping tab's session in it (`relaunch_tab`): the same launch as reopening the
     /// session, so the safeguard against a session open twice applies. The new Claude Code is sent
     /// nothing until its prompt is idle, as for any reopened tab. A wake that fails leaves the tab
@@ -364,6 +393,20 @@ impl AppState {
                 true
             }
             Err(why) => {
+                // The wake has failed for as long as the slowest backoff, or the user's own
+                // "Start fresh" failed: the tab says so and offers a way out (`WakeNote`).
+                if let Some(asleep) = tab.memory.asleep.as_mut() {
+                    let note = if asleep.fresh {
+                        Some(crate::view::chat::WakeNote::Cannot)
+                    } else if asleep.retry_after(now) >= SLOWEST_RETRY {
+                        Some(crate::view::chat::WakeNote::Stuck)
+                    } else {
+                        None
+                    };
+                    if let (Some(note), Some(pane)) = (note, tab.pane.as_mut()) {
+                        pane.chat.wake_note = Some(note);
+                    }
+                }
                 if let Some(why) = why
                     && let Some(asleep) = tab.memory.asleep.as_mut()
                     && !std::mem::replace(&mut asleep.reported, true)

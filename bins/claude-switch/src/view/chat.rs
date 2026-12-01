@@ -317,6 +317,8 @@ pub struct Chat {
     mode_shown: Option<&'static str>,
     /// The first mode the screen showed for this process: what a resumed one starts in too.
     launch_mode: Option<&'static str>,
+    /// A sleeping tab whose wake keeps failing (`tab_memory`): the notice says so and offers a way out.
+    pub(crate) wake_note: Option<WakeNote>,
     drawer: Drawer,
     /// The closed drawer's terminal got more rows for the permission prompt on the screen
     /// (`question::prompt`): the size it got, and when.
@@ -1100,3 +1102,21 @@ impl Chat {
 
 #[cfg(test)]
 mod tests;
+
+/// What a sleeping tab's notice says about its wake that keeps failing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeNote {
+    /// Tried again and again for a minute and more: "Try again" and "Start fresh".
+    Stuck,
+    /// "Start fresh" failed too: the session cannot be resumed; "Close tab".
+    Cannot,
+}
+
+impl WakeNote {
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Self::Stuck => "Claude Code could not be started again in this tab (the session may be open elsewhere).",
+            Self::Cannot => "The session cannot be resumed. Your message box is kept until the tab is closed.",
+        }
+    }
+}

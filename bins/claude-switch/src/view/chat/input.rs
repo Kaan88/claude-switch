@@ -34,6 +34,10 @@ pub enum Control {
     Override,
     SendWithoutClipboardBackup,
     DismissClipboardNotice,
+    /// A sleeping tab: wake it now, or start Claude Code again for the same session.
+    WakeAgain,
+    WakeFresh,
+    CloseAsleep,
     SendNow,
     PressEnter,
     CancelSend,
@@ -863,6 +867,15 @@ impl AppState {
             Control::NextPrompt => {
                 if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) {
                     pane.chat.fill_next_prompt();
+                }
+                return;
+            }
+            Control::WakeAgain | Control::WakeFresh | Control::CloseAsleep => {
+                if let Some(id) = self.tabs.active {
+                    match control {
+                        Control::CloseAsleep => self.close_tab_now(id),
+                        _ => self.retry_wake(id, control == Control::WakeFresh, cx.now()),
+                    }
                 }
                 return;
             }

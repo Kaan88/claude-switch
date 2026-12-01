@@ -2995,6 +2995,42 @@ fn a_hidden_tab_left_in_a_turn_is_read_again_and_becomes_idle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A wake that keeps failing says so in the tab, once the backoff is at its slowest, and offers a
+/// way out; the message box stays whatever the user chooses.
+#[test]
+fn a_wake_that_keeps_failing_shows_a_notice_with_try_again_and_start_fresh() {
+    use crate::view::chat::WakeNote;
+    let mut f = sleepy();
+    let id = f.tab().id;
+    f.chat().editor.set("keep me".into());
+    f.app.tabs.active = None;
+    f.app.sleep_tab(id);
+    f.app.tabs.active = Some(id);
+    // The session is not listed: every try fails.
+    let t = f.now;
+    assert!(!f.app.wake_tab(id, t));
+    assert_eq!(f.chat().wake_note, None, "a first failure is only retried");
+    assert!(!f.app.wake_tab(id, t + Duration::from_secs(20)));
+    assert_eq!(f.chat().wake_note, None, "the backoff is not at its slowest yet");
+    assert!(!f.app.wake_tab(id, t + Duration::from_secs(70)));
+    assert_eq!(f.chat().wake_note, Some(WakeNote::Stuck));
+    let note = f.chat().wake_note.unwrap().text();
+    assert!(note.contains("could not be started again"));
+
+    // Try again: the note goes, the backoff starts over, nothing of the box is lost.
+    let now = t + Duration::from_secs(71);
+    f.app.retry_wake(id, false, now);
+    assert_eq!(f.chat().wake_note, None);
+    assert!(f.tab().memory.asleep().is_some());
+    assert_eq!(f.chat().draft().map(|d| d.text), Some("keep me".into()));
+
+    // Start fresh that fails too: the session cannot be resumed.
+    f.app.retry_wake(id, true, now + Duration::from_secs(1));
+    assert_eq!(f.chat().wake_note, Some(WakeNote::Cannot));
+    assert!(f.tab().memory.asleep().is_some(), "still asleep, with its pane");
+    assert_eq!(f.chat().draft().map(|d| d.text), Some("keep me".into()));
+}
+
 #[test]
 fn a_wake_that_keeps_failing_is_tried_less_and_less_often() {
     let t = Instant::now();

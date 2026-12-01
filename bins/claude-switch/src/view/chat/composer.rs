@@ -159,6 +159,7 @@ impl Chat {
             .filter(|r| matches!(r, super::Reason::Permission | super::Reason::QuestionTerminal))
             .map(super::Reason::label)
             .or_else(|| (self.clipboard_restore.failed() && !self.locked()).then_some(super::clipboard::RESTORE_FAILED))
+            .or_else(|| self.wake_note.map(super::WakeNote::text))
             .or(error)
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
@@ -480,7 +481,18 @@ impl Draw<'_> {
             self.hit(p, Rect::new(x, r.y + 2.0, w, r.h - 4.0), text, control, false);
             x -= 4.0;
         };
-        if restore_failed {
+        if let Some(note) = chat.wake_note {
+            match note {
+                super::WakeNote::Stuck => {
+                    add("Start fresh", 86.0, Control::WakeFresh);
+                    add("Try again", 76.0, Control::WakeAgain);
+                }
+                super::WakeNote::Cannot => {
+                    add("Try again", 76.0, Control::WakeAgain);
+                    add("Close tab", 74.0, Control::CloseAsleep);
+                }
+            }
+        } else if restore_failed {
             add("Dismiss", 66.0, Control::DismissClipboardNotice);
         } else if let Some(w) = consent_width {
             add(SEND_WITHOUT_BACKUP, w.min(r.w - 6.0), Control::SendWithoutClipboardBackup);
