@@ -517,7 +517,7 @@ as the second account, Windows Terminal, the desktop hand-over.
      process has grown past a limit comes back smaller.
   4. **Share MCP servers between tabs.** Each tab starts its own; run a server once and connect the
      tabs over HTTP where the server supports it (~65 MB a tab here).
-  - Ideas 2 and 1 built 2026-12-01 on `feature/tab-memory-1201` (DESIGN.md, "Idle tabs and
+  - Ideas 2 and 1 built 2026-12-01 on `feature/tab-memory-1201`, be8cb30 (DESIGN.md, "Idle tabs and
     memory"; owner, 2026-12-01: "memory usage is too high with 4-5 tabs open"). Trimming is on by
     default after 5 minutes idle; sleeping is a setting, off by default. Checked by tests against the
     gate with recorded screens, a stand-in process for the wake, a real process tree for the trim, and
