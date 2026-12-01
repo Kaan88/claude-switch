@@ -36,6 +36,10 @@ pub struct Rest {
     trimmed: bool,
     /// Its Claude Code was ended to be resumed when the tab is wanted again.
     asleep: Option<Asleep>,
+    /// Sleeping's `/exit`, typed at this time, could not be taken back yet: tried again at each
+    /// look while the line still reads exactly `/exit` and nothing was typed since (round 2,
+    /// W2-N1). Left otherwise: the line is then someone's.
+    take_back: Option<Instant>,
 }
 
 /// What a sleeping tab resumes.
@@ -163,7 +167,11 @@ impl AppState {
             .filter_map(|t| t.memory.asleep.as_ref().filter(|_| self.tab_wanted(t)))
             .map(|a| a.retry_after(now))
             .min();
-        let leaving = self.tabs.list.iter().any(|t| t.memory.asleep.as_ref().is_some_and(|a| a.leaving.is_some()));
+        let leaving = self
+            .tabs
+            .list
+            .iter()
+            .any(|t| t.memory.take_back.is_some() || t.memory.asleep.as_ref().is_some_and(|a| a.leaving.is_some()));
         self.memory_look = match (watched || asleep, retry) {
             _ if leaving => Some(now + LEAVE_STEP),
             (_, Some(after)) => Some(now + after),
@@ -291,10 +299,18 @@ impl AppState {
     /// echo within [`LEAVE_ECHO`]: no Enter, the `/exit` taken back while it is still exactly
     /// that, and the tab stays awake. True while some are still leaving.
     pub(crate) fn finish_leaving(&mut self, now: Instant) -> bool {
-        use crate::view::chat::goal::{exit_enter, exit_keys_since, exit_runs, exit_take_back};
+        use crate::view::chat::goal::{exit_enter, exit_keys_since, exit_runs, exit_still_typed, exit_take_back};
         let active = self.tabs.active;
         let mut any = false;
         for tab in &mut self.tabs.list {
+            if let Some(since) = tab.memory.take_back {
+                if !exit_runs(tab) || !exit_still_typed(tab, since) || exit_take_back(tab, now, since) {
+                    tab.memory.take_back = None;
+                } else {
+                    any = true;
+                }
+                continue;
+            }
             let Some(mut leaving) = tab.memory.asleep.as_ref().and_then(|a| a.leaving) else { continue };
             let waited = now.saturating_duration_since(leaving.since);
             if !exit_runs(tab) || leaving.entered && waited >= LEAVE_GRACE {
@@ -312,9 +328,12 @@ impl AppState {
                         asleep.leaving = Some(leaving);
                     }
                 } else if shown || waited >= LEAVE_ECHO || exit_keys_since(tab, leaving.since) {
-                    exit_take_back(tab, now, leaving.since);
-                    // Awake, its idle time starting again.
-                    tab.memory = Rest::default();
+                    // Awake, its idle time starting again; a refused take-back is tried again
+                    // at the next looks rather than leaving `/exit` typed (round 2, W2-N1).
+                    let taken = exit_take_back(tab, now, leaving.since);
+                    let again = (!taken && exit_still_typed(tab, leaving.since)).then_some(leaving.since);
+                    tab.memory = Rest { take_back: again, ..Rest::default() };
+                    any |= again.is_some();
                     continue;
                 }
             }

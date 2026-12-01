@@ -414,11 +414,31 @@ impl AppState {
         let mut changed = false;
         let mut notices = Vec::new();
         for id in ids {
+            // The original went on after the offer was made: the summary no longer covers it.
+            let went_on = self
+                .tabs
+                .get(id)
+                .and_then(|t| t.handover_offer.as_ref())
+                .and_then(|o| o.job.seen.original.map(|stamp| (o.job.from_session.clone(), stamp)))
+                .is_some_and(|(from, stamp)| self.original_stamp(&from) != Some(stamp));
             let Some(tab) = self.tabs.get_mut(id) else { continue };
             let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
             let current = tab.resume_id.clone();
             let (Some(pane), Some(offer)) = (tab.pane.as_mut(), tab.handover_offer.as_mut()) else { continue };
             let from = offer.job.from_session.clone();
+            if offer.entered && went_on {
+                // Sent late, after the original went on elsewhere: it went as an ordinary message.
+                // The original is not marked handed over, keeps its pin and its goal, and is not
+                // deleted (verification round 2, W1-N1, 2026-12-01).
+                let job = tab.handover_offer.take().unwrap().job;
+                self.in_place_settled(&job);
+                notices.push(format!(
+                    "\"{}\" changed after the handover was offered, so the summary was sent as an ordinary message: the original is kept as it is, with its pin and goal.",
+                    job.from_name
+                ));
+                changed = true;
+                continue;
+            }
             if offer.entered {
                 // The user sent it as it is: it finishes as the handover it was.
                 let new = offer.put.clone().unwrap_or_default();
@@ -1263,9 +1283,9 @@ mod tests {
         assert!(r.tab().delete_after.is_none());
     }
 
-    /// Verification V2-N1: the offer waits in the box with no time limit. The original went on
-    /// elsewhere meanwhile: the late Send still finishes the handover, but keeps the original
-    /// rather than deleting work the handover does not cover.
+    /// Verification V2-N1 and round 2 W1-N1: the offer waits in the box with no time limit. The
+    /// original went on elsewhere meanwhile: the late Send is an ordinary message, so the original
+    /// is neither deleted nor marked handed over (its pin and goal stay).
     #[test]
     fn an_offered_handover_sent_late_keeps_an_original_that_went_on() {
         let mut r = Real::new("offer-original-went-on");
@@ -1276,10 +1296,10 @@ mod tests {
         std::io::Write::write_all(&mut log, b"{\"type\":\"user\"}\n").unwrap();
         user_sends(&mut r, now);
         r.st.in_place_tick(now);
-        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW), "finished as the handover");
-        shows_new(&mut r, now);
+        assert!(r.st.marks.handed_over_to(OLD).is_none() && r.st.marks.parent(NEW).is_none());
+        assert!(r.tab().delete_after.is_none());
         let notice = r.notice();
-        assert!(notice.contains("was not deleted") && notice.contains("changed after the handover"), "{notice}");
+        assert!(notice.contains("ordinary message") && notice.contains("original is kept"), "{notice}");
 
         // Unchanged, it goes (here, the demo's stand-in for the Recycle Bin).
         let mut r = Real::new("offer-original-unchanged");

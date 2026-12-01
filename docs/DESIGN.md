@@ -730,7 +730,8 @@ only once a later frame shows the input holding exactly `/exit` with the cursor 
 typed since, no turn, dialog, menu or list with keys. Anything else (the tab shown, a key typed, a
 dialog, no exact echo within 3 seconds) and sleeping gives up: no Enter, the line emptied with
 Ctrl+U only while it still reads exactly `/exit`, otherwise left as it is, and the tab stays awake
-with its idle time starting again. A tab still leaving is not woken until its program is dropped.
+with its idle time starting again. A Ctrl+U the checks refuse at that moment is tried again at each
+look (every second) while the line still reads exactly `/exit` and nothing was typed since. A tab still leaving is not woken until its program is dropped.
 Each sleep leaves an `/exit` record in the transcript, which moves the session's modified time.
 A wake that keeps failing is tried every 2 s for 10 s, then every 10 s, then every 30 s (each try
 scans the running sessions). Once it has reached the 30 s step and failed again, the tab's notice
@@ -1720,10 +1721,11 @@ started: put there at once when the tab shows that session and the box is free o
 exactly it (the gate keeps the draft of a send it could not finish), otherwise once the tab
 shows it, for up to five minutes; the notice says which. It is never sent by itself. Sent by the
 user as it is, entered by the gate in that session, it finishes as the handover: linked and
-named, the pin moved, the goal carried, the original deleted if that was asked for and it is
-still as it was when the handover stopped (the offer has no time limit while its text stays in
-the box, so the original may have been resumed and worked on elsewhere meanwhile; it is then kept,
-with the reason). The user's
+named, the pin moved, the goal carried, the original deleted if that was asked for, as long as
+the original is still as it was when the offer was made. The offer has no time limit while its
+text stays in the box, so the original may have been resumed and worked on elsewhere meanwhile:
+the text then went as an ordinary message, and the original is neither marked handed over nor
+deleted and keeps its pin and goal, with a notice saying so. The user's
 own edit of it, or another session, makes it an ordinary draft. The early links were taken back
 when the job stopped and are made again only then.
 

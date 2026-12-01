@@ -586,6 +586,11 @@ as the second account, Windows Terminal, the desktop hand-over.
     was taken, are free again for a session that goes on; a dropped note takes back an ask still
     waiting for its echo; the small-window notice stays told across a sleeping tab's wake. Left: the
     residual double ask when the hook's answer is not recognised belongs with the F64/F66 recording.
+    Round 2 (`fix/verify-round3`): that unrecognised answer now lets the hook's ask go (V1-N3); a
+    new chat read late counts its session from 0 (V2-N2); an offer sent after the original changed
+    is an ordinary message, no link, pin or goal moved (W1-N1); sleeping's refused Ctrl+U is retried
+    (W2-N1); a balloon queued behind a stuck one wakes the app (R2-N1). Needs a recording: W2-N2
+    (`/exit` with Claude Code's suggestion list under it, run against `exit_enter`/`exit_take_back`).
   - **Fable review of 2026-12-01, goal fixes** (`fix/review-goal`): a cleared goal's notice sent
     alone is staged as Switch's own paste, like the rollover's ask (a failed echo is taken back, a
     new goal cancels it; F10), re-checked after the pump and never left as a held queue (F30), held

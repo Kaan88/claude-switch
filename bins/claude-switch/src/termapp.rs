@@ -197,8 +197,10 @@ impl AppState {
         let signing_in = claude_switch_core::launch::is_login(l);
         let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
-        if let (Some(pane), Some(session)) = (pane.as_mut(), session) {
-            pane.launched_at(session, offset);
+        match (pane.as_mut(), session) {
+            (Some(pane), Some(session)) => pane.launched_at(session, offset),
+            (Some(pane), None) => pane.launched_new(),
+            (None, _) => {}
         }
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
         if let Some(tab) = self.tabs.get_mut(id) {
