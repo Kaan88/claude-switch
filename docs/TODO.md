@@ -103,6 +103,7 @@ the window was not launched, so frames per second before and after were not meas
     would be the next cheap step.
   - `_damage` is still ignored: a frame repaints the whole window (the host clips to the damage).
     Drawing only the damage touches every draw path; not started.
+- Done (review F34): a goal's first scan (4 ms slices on the window thread) no longer counts toward the ten-minute background wait; the slice size is unchanged.
 - Done (c80ea25): `goal_tick` ran per frame and `auto_handover_reached` read and parsed the
   account's `settings.json` on the UI thread. The goals are now looked at once a second (`goal_next`;
   on every tick only while a reminder or a cleared goal's notice is on its way, at once after a goal

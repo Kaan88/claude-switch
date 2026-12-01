@@ -9,7 +9,7 @@
   matched as a phrase; a Windows balloon that was never ended no longer holds back later notices
   (and a session named "Usage" keeps its notice); a scan that could not read a folder no longer
   drops tabs from the reopen offer; an agent message that may have gone says so; a command with
-  attachments whose line is too long, or whose attached path cannot be passed, says so.
+  attachments whose line is too long, or whose attached path cannot be passed, says so; a goal set late in a long session is no longer paused while Switch is still reading the transcript.
 
 - **Paste into Chat's message box keeps ordinary text.** Rich-text paste no longer doubles backslashes
   or escapes `_`, `$` and `&`, no longer makes Google Docs text bold or a single spreadsheet cell a
