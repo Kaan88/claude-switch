@@ -8,6 +8,13 @@
   note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
   asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
   its current tool. The default, "At the threshold", works as before, with no hooks.
+- **A handover no longer leaves an empty session after `/clear` when a step runs late.** Following
+  the new session gets one more try, a moment in which the session cannot be read no longer stops
+  it, and a handover that stops after `/clear` waits in the new session's message box (also when
+  the tab gets there later); sending it from there links it as the handover, with its goal and the
+  original's deletion. "Delete the original afterwards" now waits for the tab to show the new
+  session instead of keeping the original. A new tab that ends right after starting still deletes
+  the original as asked, and of two unopened handovers of one session the newer is offered.
 - **Handover pin fixes.** A new tab that closes before Claude Code writes its session no longer
   leaves the original marked "Handed over" to a session that never existed; and when the moved
   pin could not be saved yet, the kept original's notice says so instead of "Unpin it first".

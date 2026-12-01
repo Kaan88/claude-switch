@@ -258,6 +258,29 @@ fn an_unopened_handover_is_offered_at_the_next_start_and_never_opened_by_itself(
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Review F27: of two unopened handovers of one session, the newer is offered.
+#[test]
+fn of_two_unopened_handovers_of_one_session_the_newer_is_offered() {
+    let scratch = crate::testing::Scratch::new("cs-unopened-newest");
+    let root = scratch.to_path_buf();
+    std::fs::create_dir(&root).unwrap();
+    let roots = claude_switch_core::Roots { home: root.clone(), appdata: root.clone() };
+    let mut st = app();
+    st.dialog = None;
+    let id = st.sessions[0].id.clone();
+    compact::save_unopened(&roots, &id, "## Goal\n\nOlder.").unwrap();
+    let newer = compact::save_unopened(&roots, &id, "## Goal\n\nNewer.").unwrap();
+    compact::release_owner(&roots);
+    st.source = Source::Real(roots.clone());
+    assert!(st.offer_unopened_handovers(Instant::now()));
+    assert_eq!(st.compact.jobs.list.len(), 1, "one per session");
+    let job = st.compact.jobs.list[0].id;
+    st.handover_act(job, crate::handover_jobs::Act::Review, Instant::now());
+    assert_eq!(compact(&st).preview_text(), "## Goal\n\nNewer.");
+    assert_eq!(compact(&st).saved.as_deref(), Some(newer.as_path()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn demo_requires_provider_consent_and_preview_before_the_open_action() {
     let mut st = app();

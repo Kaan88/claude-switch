@@ -322,11 +322,17 @@ impl AppState {
                 return; // A later scan retries with fresh marks.
             }
         }
+        // A tab that ended after Claude Code wrote the new transcript stays for the scan that
+        // lists it (below): its deletion of the original is then done or reported, not dropped.
         let ended: Vec<_> = self
             .compact
             .launched
             .iter()
-            .filter(|(_, job)| !self.tabs.get(job.tab).is_some_and(|tab| tab.term.running()))
+            .filter(|(id, job)| {
+                !self.tabs.get(job.tab).is_some_and(|tab| tab.term.running())
+                    && !job.file.exists()
+                    && !self.by_id.contains_key(*id)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in ended {

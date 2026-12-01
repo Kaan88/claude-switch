@@ -46,6 +46,12 @@ pub struct Tab {
     pub auto: crate::auto_handover::TabAuto,
     /// A handover continuing in this tab (`handover_in_place`).
     pub in_place: Option<crate::handover_in_place::InPlace>,
+    /// A handover that stopped after its `/clear`, its first message offered in the message box
+    /// (`handover_in_place::Offer`).
+    pub(crate) handover_offer: Option<crate::handover_in_place::Offer>,
+    /// "Delete the original afterwards" of a handover that continued here, waiting for the tab to
+    /// show the new session (`handover_in_place::DeleteAfter`).
+    pub(crate) delete_after: Option<crate::handover_in_place::DeleteAfter>,
     /// The goal Switch keeps for the session this tab runs (`view::chat::goal`).
     pub goal: Option<claude_switch_core::goal::Goal>,
     /// A reminder for the goal is on the CLI's input, waiting to be seen there before Enter:
@@ -273,6 +279,8 @@ impl Tabs {
             cli_rename_notice_floor: None,
             auto: Default::default(),
             in_place: None,
+            handover_offer: None,
+            delete_after: None,
             goal: None,
             goal_sending: None,
             goal_over: Default::default(),

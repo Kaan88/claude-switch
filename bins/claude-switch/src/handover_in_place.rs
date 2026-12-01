@@ -22,6 +22,12 @@ pub const FOLLOW_WAIT: Duration = Duration::from_secs(30);
 pub const ENTER_WAIT: Duration = Duration::from_secs(20);
 /// From following until the first message is taken.
 pub const PROMPT_WAIT: Duration = Duration::from_secs(60);
+/// How long a handover that stopped after its `/clear` (`Offer`) waits for its tab to show the
+/// new, empty session before it no longer puts its first message in the message box.
+pub const OFFER_WAIT: Duration = Duration::from_secs(300);
+/// How long "Delete the original afterwards" waits for the tab to show that it follows the new
+/// session (`DeleteAfter`) before the original is kept with a notice.
+pub const DELETE_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -106,7 +112,63 @@ pub(crate) struct Seen {
     /// The step that sends the first message after `/clear` ran out of time once and was given
     /// its time again: a cleared session is not left empty for one slow moment.
     pub prompt_retried: bool,
+    /// The same for following the new session once `/clear` was entered: a slow live record
+    /// does not end the handover at once, with the session already cleared.
+    pub follow_retried: bool,
 }
+
+/// A handover that stopped after its `/clear` ran, or may have (`in_place_failed`): an empty
+/// session is no use, so its first message waits in the message box of the new, empty session
+/// `/clear` started, for one Send by the user (never sent by itself). That Send, of exactly this
+/// text and entered by the gate in that session, finishes it as the handover it was: linked,
+/// named, the goal carried, the original deleted when that was asked for. The links were taken
+/// back when it stopped and are made again only then.
+#[derive(Debug)]
+pub struct Offer {
+    pub(crate) job: InPlace,
+    pub(crate) since: Instant,
+    /// The session the job had followed, when it got that far: only that one takes it.
+    pub(crate) expected: Option<String>,
+    /// The new, empty session the text was put in the message box for.
+    pub(crate) put: Option<String>,
+    /// The gate entered exactly this text, in that session (`submit_enter_kind`).
+    pub(crate) entered: bool,
+}
+
+impl Offer {
+    /// `text`, as the gate enters it, is this offer's handover, in the session it was put for.
+    pub(crate) fn is_prompt(&self, text: &str, pinned: Option<&str>) -> bool {
+        let put = self.put.as_deref();
+        put.zip(pinned).is_some_and(|(put, pin)| put.eq_ignore_ascii_case(pin))
+            && !self.job.prompt.is_empty()
+            && text == self.job.prompt
+    }
+}
+
+/// "Delete the original afterwards" for a handover that continued in place, waiting for the tab
+/// to show that it follows the new session: Claude Code may write the new transcript only after
+/// the first message, later than the Enter that finished the handover.
+#[derive(Debug)]
+pub struct DeleteAfter {
+    pub(crate) old: String,
+    pub(crate) title: String,
+    pub(crate) new: String,
+    /// The original's transcript when the handover finished: one that changed since is kept.
+    pub(crate) stamp: Option<crate::auto_handover::Stamp>,
+    pub(crate) since: Instant,
+}
+
+/// What became of a stopped handover's first message (`offer_after_clear`).
+pub(crate) enum Offered {
+    /// Put in the message box of the new, empty session the tab shows.
+    InBox,
+    /// Kept for that box until the tab shows that session (`OFFER_WAIT`).
+    Later,
+    No,
+}
+
+/// Why a handover stops when its tab is closed: nothing is offered in a box that is gone.
+pub(crate) const TAB_CLOSED: &str = "the tab was closed";
 
 /// The title of the notice for a handover held after its `/clear`.
 pub(crate) const HELD_TITLE: &str = "Handover waiting";
@@ -381,6 +443,7 @@ impl AppState {
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        let given = reason;
         // The gate can withdraw its own exact /clear without moving the user's keyboard focus.
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
         // as if never made, and so does the `/rename` waiting for its first turn.
@@ -424,24 +487,22 @@ impl AppState {
             }
         }
         self.in_place_settled(&job);
-        // `/clear` ran and the tab still shows the empty session it started (the one this job
-        // followed and linked, never one the user went on to): an empty session is no use, so
-        // the handover's first message waits in the message box for one Send (never sent by
-        // itself).
-        let new = job.linked.as_ref().map(|link| link.new.as_str()).filter(|_| !job.prompt.is_empty());
-        let drafted = new.is_some_and(|new| {
-            self.tabs.get_mut(tab).is_some_and(|t| {
-                let shown =
-                    t.pane.as_ref().and_then(|pane| pane.pinned_id()).is_some_and(|id| id.eq_ignore_ascii_case(new));
-                match t.pane.as_mut() {
-                    Some(pane) if shown => pane.chat.offer_handover(&job.prompt),
-                    _ => false,
-                }
-            })
-        });
         let mut text = failure_text(&reason, &job.saved);
-        if drafted {
-            text.push_str(" The handover is in the message box: press Send to continue from it.");
+        // `/clear` ran, or may have: an empty session is no use, so the handover's first message
+        // waits in the new session's message box for one Send (never sent by itself), now when
+        // the tab shows that session, or once it does (`Offer`). That Send finishes it as the
+        // handover (owner, 2026-12-01: no empty window after a handover).
+        let may_have_cleared = job.seen.clear_entered || crate::view::chat::clear_may_have_run(given);
+        if !job.prompt.is_empty() && may_have_cleared && given != TAB_CLOSED {
+            match self.offer_after_clear(tab, job) {
+                Offered::InBox => text.push_str(
+                    " The handover is in the message box: press Send to continue from it, as the handover.",
+                ),
+                Offered::Later => text.push_str(
+                    " If the tab goes on to the new, empty session that /clear started, the handover waits in its message box for one Send.",
+                ),
+                Offered::No => {}
+            }
         }
         self.warn("The handover did not continue here", text);
     }
@@ -540,18 +601,86 @@ impl AppState {
 
     /// The original of a handover that continued here, once the tab follows the new session:
     /// deleted, unless it is not the one the tab left (or still runs, is open, is pinned).
+    /// Claude Code may write the new transcript only after the first message, later than the
+    /// Enter that finished the handover: until the tab shows it, the request waits on the tab
+    /// (`DeleteAfter`, `delete_after_tick`).
     pub(crate) fn delete_after_in_place(&mut self, tab: u64, old: &str, title: &str, new: &str) {
-        let after = Some("The handover continued here.");
-        let follows = self.tabs.get(tab).is_some_and(|t| {
-            t.resume_id.as_deref().or(t.session.as_deref()).is_some_and(|id| id.eq_ignore_ascii_case(new))
-        });
-        let result = if old.eq_ignore_ascii_case(new) || !follows {
-            crate::delete::Deleted::Kept("the tab does not show that it follows the new session yet.".into())
-        } else {
-            self.delete_session(old)
-        };
-        self.report_delete(Instant::now(), title, result, after);
+        if old.eq_ignore_ascii_case(new) {
+            let why = "the tab does not show that it follows the new session.".into();
+            self.report_delete(Instant::now(), title, crate::delete::Deleted::Kept(why), Some(AFTER));
+            return;
+        }
+        if self.tabs.get(tab).is_some_and(|t| follows(t, new)) {
+            let result = self.delete_session(old);
+            self.report_delete(Instant::now(), title, result, Some(AFTER));
+            return;
+        }
+        let stamp = self.by_id.get(old).and_then(|&i| crate::auto_handover::stamp(&self.sessions[i].file));
+        let (old, title, new) = (old.to_owned(), title.to_owned(), new.to_owned());
+        let request = DeleteAfter { old, title, new, stamp, since: Instant::now() };
+        match self.tabs.get_mut(tab) {
+            Some(t) => t.delete_after = Some(request),
+            None => self.finish_delete_after(request, Err("its tab was closed.".into())),
+        }
     }
+
+    /// A waiting "Delete the original afterwards" (`DeleteAfter`): done once the tab shows that it
+    /// follows the new session and the original is unchanged since the handover finished; kept,
+    /// with a notice, when the tab ends or goes on elsewhere first, or after `DELETE_WAIT`.
+    pub(crate) fn delete_after_tick(&mut self, now: Instant) -> bool {
+        let demo = self.source.is_demo();
+        let mut due = Vec::new();
+        for t in &self.tabs.list {
+            let Some(request) = &t.delete_after else { continue };
+            let pin = t.pane.as_ref().and_then(|pane| pane.pinned_id());
+            let outcome = if follows(t, &request.new) {
+                Ok(())
+            } else if !t.term.running() && !demo {
+                Err("the tab's program ended before it showed the new session.")
+            } else if pin.is_some_and(|pin| !pin.eq_ignore_ascii_case(&request.new)) {
+                Err("the tab went on to another session.")
+            } else if now >= request.since + DELETE_WAIT {
+                Err("the tab does not show that it follows the new session.")
+            } else {
+                continue;
+            };
+            due.push((t.id, outcome));
+        }
+        let changed = !due.is_empty();
+        for (id, outcome) in due {
+            let Some(request) = self.tabs.get_mut(id).and_then(|t| t.delete_after.take()) else { continue };
+            self.finish_delete_after(request, outcome.map_err(str::to_owned));
+        }
+        changed
+    }
+
+    /// The tab of a waiting "Delete the original afterwards" is closed: the original is kept.
+    pub(crate) fn delete_after_dropped(&mut self, tab: u64) {
+        if let Some(request) = self.tabs.get_mut(tab).and_then(|t| t.delete_after.take()) {
+            self.finish_delete_after(request, Err("its tab was closed before it showed the new session.".into()));
+        }
+    }
+
+    fn finish_delete_after(&mut self, request: DeleteAfter, outcome: Result<(), String>) {
+        let DeleteAfter { old, title, stamp, .. } = request;
+        let current = self.by_id.get(&old).and_then(|&i| crate::auto_handover::stamp(&self.sessions[i].file));
+        let result = match outcome {
+            Ok(()) if stamp.is_some() && current != stamp => {
+                crate::delete::Deleted::Kept("the original changed after the handover.".into())
+            }
+            Ok(()) => self.delete_session(&old),
+            Err(why) => crate::delete::Deleted::Kept(why),
+        };
+        self.report_delete(Instant::now(), &title, result, Some(AFTER));
+    }
+}
+
+/// The lead of the notice about the original's deletion.
+const AFTER: &str = "The handover continued here.";
+
+/// The tab shows, verified, that it runs `new`.
+fn follows(t: &crate::tabs::Tab, new: &str) -> bool {
+    t.resume_id.as_deref().or(t.session.as_deref()).is_some_and(|id| id.eq_ignore_ascii_case(new))
 }
 
 #[cfg(test)]

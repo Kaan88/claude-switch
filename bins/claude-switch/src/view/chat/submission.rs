@@ -2388,6 +2388,10 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
     let first_read = if own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
     if own && let Some(job) = &mut tab.in_place {
         job.seen.entered = true;
+    } else if own && let Some(offer) = &mut tab.handover_offer {
+        // A stopped handover's first message, offered in the box and sent by the user as it is:
+        // it finishes as the handover (`Offer`).
+        offer.entered = true;
     }
     let pane = tab.pane.as_mut().unwrap();
     // Where the transcript ends now: Claude Code records the message only after this Enter.

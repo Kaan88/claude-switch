@@ -65,11 +65,34 @@ pub(super) struct FirstRead {
     blocker: &'static str,
 }
 
+/// `/clear` was typed and taken back, and the reason says it may have run all the same: Claude
+/// Code may have read the Enter later, or the user's own Enter in the terminal may have run it.
+const FOLLOW_NOT_SHOWN: &str =
+    "Claude Code did not show in time that it took /clear after its Enter, though it may still have run it";
+
 /// The message the gate is about to enter (the box's text) is the tab's in-place handover's own
-/// first message, sent by its step.
+/// first message, sent by its step, or the first message of one that stopped after its `/clear`,
+/// offered in the message box and sent by the user as it is (`Offer`).
 pub(super) fn own_first_message(tab: &Tab) -> bool {
-    let text = tab.pane.as_ref().map(|pane| pane.chat.editor.text.as_str());
-    tab.in_place.as_ref().zip(text).is_some_and(|(job, text)| job.is_prompt(text))
+    let Some(pane) = tab.pane.as_ref() else { return false };
+    let text = pane.chat.editor.text.as_str();
+    tab.in_place.as_ref().is_some_and(|job| job.is_prompt(text))
+        || tab.handover_offer.as_ref().is_some_and(|offer| offer.is_prompt(text, pane.pinned_id()))
+}
+
+/// The reason a handover stopped for says that its `/clear` may have run (`in_place_failed`).
+pub(crate) fn clear_may_have_run(reason: &str) -> bool {
+    use super::submission::{
+        WITHHELD_ENTER_UNSURE, WITHHELD_TERMINAL, WITHHELD_TERMINAL_ENTER_FAILED, WITHHELD_TERMINAL_NOT_TAKEN,
+    };
+    [
+        FOLLOW_NOT_SHOWN,
+        WITHHELD_ENTER_UNSURE,
+        WITHHELD_TERMINAL,
+        WITHHELD_TERMINAL_ENTER_FAILED,
+        WITHHELD_TERMINAL_NOT_TAKEN,
+    ]
+    .contains(&reason)
 }
 
 /// The gate runs before the handover step. Check the destination again before releasing its
@@ -336,7 +359,111 @@ impl AppState {
                 }
             }
         }
+        changed |= self.handover_offers_tick(now);
+        changed |= self.delete_after_tick(now);
         self.in_place_clear_held_notice(&held) | changed
+    }
+
+    /// A handover stopped after its `/clear` ran, or may have (`in_place_failed`): its first
+    /// message goes into the message box now when the tab shows the new, empty session and the
+    /// box is free (or already holds exactly it: the gate keeps the draft of a send it could not
+    /// finish), and is kept for that box otherwise (`Offer`).
+    pub(crate) fn offer_after_clear(
+        &mut self,
+        id: u64,
+        job: crate::handover_in_place::InPlace,
+    ) -> crate::handover_in_place::Offered {
+        use crate::handover_in_place::{Offer, Offered};
+        let demo = self.source.is_demo();
+        let Some(tab) = self.tabs.get_mut(id) else { return Offered::No };
+        let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
+        if !tab.term.running() && !simulated {
+            return Offered::No;
+        }
+        // The session this job followed, when it got that far: only that one takes it.
+        let expected = job.linked.as_ref().map(|link| link.new.clone()).or_else(|| job.seen.destination.clone());
+        let mut job = job;
+        (job.linked, job.seen.entered) = (None, false);
+        let mut offer = Offer { job, since: Instant::now(), expected, put: None, entered: false };
+        let put = tab.pane.as_mut().and_then(|pane| {
+            let pin = pane.pinned_id().filter(|pin| !pin.eq_ignore_ascii_case(&offer.job.from_session))?.to_owned();
+            if offer.expected.as_deref().is_some_and(|new| !new.eq_ignore_ascii_case(&pin)) {
+                return None;
+            }
+            if destination_not_ready(pane, &pin, &offer.job.from_session).is_some() {
+                return None;
+            }
+            let prompt = &offer.job.prompt;
+            (pane.chat.editor.text == *prompt || pane.chat.offer_handover(prompt)).then_some(pin)
+        });
+        let offered = if put.is_some() { Offered::InBox } else { Offered::Later };
+        offer.put = put;
+        tab.handover_offer = Some(offer);
+        offered
+    }
+
+    /// One step for every stopped handover kept for the message box (`Offer`). True when
+    /// something changed.
+    fn handover_offers_tick(&mut self, now: Instant) -> bool {
+        use crate::handover_in_place::OFFER_WAIT;
+        let demo = self.source.is_demo();
+        let ids: Vec<u64> = self.tabs.list.iter().filter(|t| t.handover_offer.is_some()).map(|t| t.id).collect();
+        let mut changed = false;
+        let mut notices = Vec::new();
+        for id in ids {
+            let Some(tab) = self.tabs.get_mut(id) else { continue };
+            let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
+            let current = tab.resume_id.clone();
+            let (Some(pane), Some(offer)) = (tab.pane.as_mut(), tab.handover_offer.as_mut()) else { continue };
+            let from = offer.job.from_session.clone();
+            if offer.entered {
+                // The user sent it as it is: it finishes as the handover it was.
+                let new = offer.put.clone().unwrap_or_default();
+                let mut job = tab.handover_offer.take().unwrap().job;
+                (job.stage, job.seen.entered) = (Stage::Sending, true);
+                tab.in_place = Some(job);
+                self.in_place_done(id, &new);
+                changed = true;
+                continue;
+            }
+            let keep = if !tab.term.running() && !simulated {
+                false
+            } else if let Some(put) = &offer.put {
+                // Kept while the box holds it (or the gate is sending it) in the session it was
+                // put for; the user's own edit, or another session, makes it theirs.
+                pane.pinned_id().is_some_and(|pin| pin.eq_ignore_ascii_case(put))
+                    && (pane.chat.locked() || pane.chat.editor.text == offer.job.prompt)
+            } else if let Some(new) = followed(pane, current.as_deref(), &from) {
+                let other = offer.expected.as_deref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&new));
+                match destination_not_ready(pane, &new, &from) {
+                    _ if other => false,
+                    Some(Step::Wait) => now < offer.since + OFFER_WAIT,
+                    Some(_) => false,
+                    None if pane.chat.has_draft() || pane.chat.locked() => now < offer.since + OFFER_WAIT,
+                    None => {
+                        pane.chat.editor.set(offer.job.prompt.clone());
+                        offer.put = Some(new);
+                        notices.push(format!(
+                            "The conversation of \"{}\" was cleared without its handover. The handover is in the message box: press Send to continue from it, as the handover. It is saved at {}.",
+                            offer.job.from_name,
+                            offer.job.saved.display()
+                        ));
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else {
+                now < offer.since + OFFER_WAIT
+            };
+            if !keep {
+                tab.handover_offer = None;
+                changed = true;
+            }
+        }
+        for text in notices {
+            self.warn("The handover did not continue here", text);
+        }
+        changed
     }
 
     /// A handover that started while another was in progress waits its turn (`Seen::queued`):
@@ -436,9 +563,15 @@ impl AppState {
         }
     }
 
-    /// Whether an in-place handover waits (the tick then polls).
+    /// Whether an in-place handover waits (the tick then polls), or something left of one: an
+    /// offer not yet in the box, a deletion waiting for the tab. One already in the box needs no
+    /// poll: its Send runs the tick that finishes it.
     pub(super) fn in_place_waiting(&self) -> bool {
-        self.tabs.list.iter().any(|t| t.in_place.is_some())
+        self.tabs.list.iter().any(|t| {
+            t.in_place.is_some()
+                || t.handover_offer.as_ref().is_some_and(|offer| offer.put.is_none())
+                || t.delete_after.is_some()
+        })
     }
 
     fn in_place_step(&mut self, id: u64, now: Instant) -> Step {
@@ -467,6 +600,15 @@ impl AppState {
             if job.stage == Stage::Prompt && !job.seen.prompt_retried {
                 let job = tab.in_place.as_mut().unwrap();
                 job.seen.prompt_retried = true;
+                job.since = now;
+                return Step::Wait;
+            }
+            // The same once `/clear` was entered and the tab has not yet followed it: a live record
+            // read late (a slow scan, a record being rewritten) is no reason to stop with the
+            // session cleared. Stopped after that, the handover waits for the box (`Offer`).
+            if job.stage == Stage::Follow && job.seen.clear_entered && !job.seen.follow_retried {
+                let job = tab.in_place.as_mut().unwrap();
+                job.seen.follow_retried = true;
                 job.since = now;
                 return Step::Wait;
             }
@@ -596,6 +738,12 @@ impl AppState {
                 // user's, say) is not about it: once /clear has run, stopping would leave the
                 // session cleared with no handover; the deadline covers a /clear never taken.
                 if let Some(why) = tab.pane.as_mut().and_then(|pane| pane.chat.clear_withheld.take()) {
+                    // Taken back after its Enter was written: Claude Code may still read that
+                    // Enter later and run /clear, so it is not said that it did not.
+                    let entered = tab.in_place.as_ref().is_some_and(|job| job.seen.clear_entered);
+                    if entered && why == super::submission::WITHHELD_NOT_TAKEN {
+                        return Step::Fail(FOLLOW_NOT_SHOWN);
+                    }
                     return Step::Fail(why);
                 }
                 let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
@@ -633,7 +781,21 @@ impl AppState {
             }
             Stage::Prompt | Stage::Sending => {
                 let Some(new) = followed(pane, current.as_deref(), &from) else {
-                    return Step::Fail("the tab went back to the old session");
+                    // The live record went missing for a moment (it is being rewritten, a scan
+                    // missed it): the pane still pins the new session and only its identity is
+                    // rechecked. Nothing is sent meanwhile, and the step's deadline decides, as
+                    // before /clear; an Enter already written for this session ends the job as
+                    // handed over (the original's deletion waits for the tab to show it).
+                    let pin = pane.pinned_id().filter(|pin| !pin.eq_ignore_ascii_case(&from));
+                    let link = job.linked.as_ref().map(|link| link.new.as_str());
+                    let same = pin.filter(|pin| link.is_none_or(|new| new.eq_ignore_ascii_case(pin)));
+                    match same {
+                        Some(pin) if pane.chat.identity_unverified && stage == Stage::Sending && entered => {
+                            return Step::Done(pin.to_owned());
+                        }
+                        Some(_) if pane.chat.identity_unverified => return Step::Wait,
+                        _ => return Step::Fail("the tab went back to the old session"),
+                    }
                 };
                 if job.linked.as_ref().is_some_and(|link| link.new != new) {
                     return Step::Fail("the tab left the handover's new session");
@@ -743,7 +905,7 @@ fn followed(pane: &crate::view::Pane, resume: Option<&str>, from: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handover_in_place::{FOLLOW_WAIT, InPlace};
+    use crate::handover_in_place::{FOLLOW_WAIT, InPlace, PROMPT_WAIT};
     use crate::{source::Source, tabs::NewTab, term::Term};
     use std::path::PathBuf;
 
@@ -781,7 +943,9 @@ mod tests {
         let (mut st, id) = app();
         let start = Instant::now();
         st.tabs.get_mut(id).unwrap().in_place = Some(job(Stage::Follow, start));
-        assert!(st.in_place_tick(start + FOLLOW_WAIT));
+        st.in_place_tick(start + FOLLOW_WAIT);
+        assert!(st.tabs.get(id).unwrap().in_place.is_some(), "after /clear, one more try");
+        assert!(st.in_place_tick(start + FOLLOW_WAIT * 2));
         assert!(st.tabs.get(id).unwrap().in_place.is_none());
         assert!(st.info.is_some(), "the reason is shown");
         st.tabs.get_mut(id).unwrap().in_place = Some(job(Stage::Clear, start));
@@ -879,7 +1043,7 @@ mod tests {
         // waits in the message box for one Send.
         r.st.marks.pin(NEW, &r.root, true);
         r.st.marks.rename(NEW, &r.root, "My own title");
-        let late = now + crate::handover_in_place::PROMPT_WAIT;
+        let late = now + PROMPT_WAIT;
         r.st.in_place_tick(late);
         assert_eq!(r.stage(), Some(Stage::Prompt), "one more try after the first deadline");
         assert!(r.st.in_place_tick(late + crate::handover_in_place::PROMPT_WAIT));
@@ -999,7 +1163,7 @@ mod tests {
         r.chat().last_output = Some(now - super::super::QUIET);
         r.st.in_place_tick(now);
         assert_eq!(r.stage(), Some(Stage::Sending));
-        let late = now + crate::handover_in_place::PROMPT_WAIT;
+        let late = now + PROMPT_WAIT;
         // A staged paste is held while the drawer has the keyboard.
         r.chat().drawer_focus = true;
         r.st.progress_chat_tabs(now, true);
@@ -1008,6 +1172,133 @@ mod tests {
         r.chat().drawer_focus = false;
         r.settle(late);
         assert!(!r.chat().writes.iter().any(|w| w == b"\r"));
+    }
+
+    /// A job past its `/clear`, from OLD, as the step leaves it.
+    fn cleared(r: &mut Real, stage: Stage, now: Instant) {
+        let mut h = job(stage, now);
+        h.from_session = OLD.into();
+        h.cwd = r.root.clone();
+        r.tab().in_place = Some(h);
+    }
+
+    /// Sends what the message box holds, as the user's Send does, through to its Enter.
+    fn user_sends(r: &mut Real, now: Instant) {
+        r.chat().last_output = Some(now - super::super::QUIET);
+        AppState::chat_send(r.tab(), now, false);
+        r.settle(now);
+        let error = r.chat().error;
+        assert!(r.chat().writes.iter().any(|w| w == b"\r"), "{error:?}");
+    }
+
+    /// Review F7 and F9: `/clear` was entered and the tab follows the new session only after the
+    /// deadline (a slow live record). The step gives it its time once more; stopped after that, the
+    /// handover still goes into the new, empty session's message box once the tab shows it, and
+    /// the user's Send of it finishes it as the handover: linked, never a plain message.
+    #[test]
+    fn a_follow_after_the_deadline_still_gets_the_handover_and_its_send_finishes_it() {
+        let mut r = Real::new("late-follow");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        let late = now + FOLLOW_WAIT;
+        r.st.in_place_tick(late);
+        assert_eq!(r.stage(), Some(Stage::Follow), "one more try after the first deadline");
+        assert!(r.st.in_place_tick(late + FOLLOW_WAIT));
+        assert!(r.tab().in_place.is_none());
+        let notice = r.notice();
+        assert!(notice.contains("old-1.md") && notice.contains("waits in its message box"), "{notice}");
+        assert!(r.chat().editor.text.is_empty(), "never in the old session's box");
+        // The tab follows the new, empty session at last.
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(late + FOLLOW_WAIT);
+        assert_eq!(r.chat().editor.text, "## Goal\n\nContinue.");
+        assert!(r.notice().contains("press Send"), "{}", r.notice());
+        assert!(r.st.marks.handed_over_to(OLD).is_none(), "not linked before the Send");
+        assert!(r.chat().writes.is_empty(), "never sent by itself");
+        user_sends(&mut r, now);
+        r.st.in_place_tick(now);
+        assert!(r.tab().handover_offer.is_none() && r.tab().in_place.is_none());
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        assert_eq!(r.st.marks.parent(NEW), Some(OLD));
+        assert!(r.tab().cli_rename.as_ref().is_some_and(|c| c.session == NEW), "named as the handover");
+    }
+
+    /// The offered text, changed by the user, is theirs: it is no handover.
+    #[test]
+    fn an_offered_handover_the_user_changes_is_their_own_message() {
+        let mut r = Real::new("offer-edited");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+        r.chat().editor.set("A draft of mine".into());
+        r.st.in_place_tick(now + PROMPT_WAIT);
+        r.st.in_place_tick(now + PROMPT_WAIT * 2);
+        assert!(r.tab().in_place.is_none());
+        assert!(r.tab().handover_offer.is_some(), "kept for the box while the draft is there");
+        r.chat().editor.set(String::new());
+        r.st.in_place_tick(now + PROMPT_WAIT * 2);
+        assert_eq!(r.chat().editor.text, "## Goal\n\nContinue.");
+        r.chat().editor.set("## Goal\n\nContinue, but differently.".into());
+        r.st.in_place_tick(now + PROMPT_WAIT * 2);
+        assert!(r.tab().handover_offer.is_none());
+        user_sends(&mut r, now);
+        r.st.in_place_tick(now);
+        assert!(r.st.marks.handed_over_to(OLD).is_none() && r.st.marks.parent(NEW).is_none());
+    }
+
+    /// Review F8: one missed read of the live record after `/clear` (the pane still pins the new
+    /// session, only unverified) holds the handover instead of stopping it at once.
+    #[test]
+    fn a_live_record_missed_once_after_clear_holds_the_handover_instead_of_stopping_it() {
+        let mut r = Real::new("missed-record");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+        r.tab().apply_live_identity(None);
+        assert!(r.tab().pane.as_ref().unwrap().chat.identity_unverified);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Prompt), "{}", r.notice());
+        assert!(r.chat().writes.is_empty(), "nothing is sent while the identity is rechecked");
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW), "the early link stays");
+        r.tab().apply_live_identity(Some(NEW));
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Sending));
+        r.settle(now);
+        // Missed again right after the Enter: it was entered in that session, so it is done.
+        r.tab().apply_live_identity(None);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none());
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
+        assert!(r.tab().handover_offer.is_none());
+    }
+
+    /// Review F29: `/clear` taken back after its Enter was written may still run: the notice does
+    /// not say it did not, and the handover waits for the new session's box should it run.
+    #[test]
+    fn a_clear_taken_back_after_its_enter_may_have_run_and_its_handover_waits_for_the_box() {
+        let mut r = Real::new("withdrawn-after-enter");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_TAKEN);
+        assert!(r.st.in_place_tick(now));
+        let notice = r.notice();
+        assert!(notice.contains("may still have run") && notice.contains("waits in its message box"), "{notice}");
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().editor.text, "## Goal\n\nContinue.");
+        // Not entered (typed and never taken): nothing ran, so nothing waits.
+        let mut r = Real::new("withdrawn-before-enter");
+        cleared(&mut r, Stage::Follow, now);
+        r.tab().in_place.as_mut().unwrap().seen.clear_entered = false;
+        r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_TAKEN);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.notice().contains("did not take /clear") && r.tab().handover_offer.is_none());
     }
 
     #[test]
@@ -1260,6 +1551,10 @@ mod tests {
         assert!(r.tab().in_place.is_none(), "stopped with the reason");
         assert!(r.chat().editor.text.contains("## Goal"), "the gate keeps the draft for its recovery");
         assert!(!r.chat().writes.iter().any(|w| w == b"\r"), "never entered");
+        // Review F24: the box does hold the handover, and the notice says so; its Send is the
+        // handover's.
+        assert!(r.notice().contains("is in the message box"), "{}", r.notice());
+        assert!(r.tab().handover_offer.as_ref().is_some_and(|offer| offer.put.as_deref() == Some(NEW)));
     }
 
     #[test]
@@ -2084,7 +2379,7 @@ mod tests {
         r.chat().queue_draft(generation);
         assert!(r.chat().locked());
         assert!(!r.st.in_place_tick(now), "queued: it waits");
-        assert!(r.st.in_place_tick(now + crate::handover_in_place::PROMPT_WAIT));
+        assert!(r.st.in_place_tick(now + PROMPT_WAIT));
         assert!(r.tab().in_place.is_none());
         assert!(!r.chat().locked(), "no longer queued");
         assert_eq!(r.chat().editor.text, prompt, "the text stays for the user");

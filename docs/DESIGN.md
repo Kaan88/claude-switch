@@ -1253,7 +1253,7 @@ first (with the terminal tabs' line when tabs run) and says what happens: one be
 canceled, and a written one that was not opened is kept and offered again next time. An open
 review is moved to the strip before the confirmation, so it is still there when you stay. After
 the first scan of the next start (a first window only), each handover still marked unopened whose
-session is indexed comes back into the strip as **Handover ready** with **Review** and ✕, as a
+session is indexed (of several of one session, the newest) comes back into the strip as **Handover ready** with **Review** and ✕, as a
 review closed without acting on it, and a toast says so. Nothing is opened, sent or cleared by
 itself; Review shows it, ✕ deletes it. A handover whose session is no longer indexed stays under
 the folder's files only.
@@ -1627,6 +1627,27 @@ taken back (the old session's earlier handed-over mark is restored) and the queu
 dropped. Only the link fields the job installed are rolled back; a new pin, edited name or
 other mark on the continuation is kept. Nothing else is sent, and the notice
 names the saved handover file, which is kept either way (an automatic summary still in memory is saved then, while the session is unchanged; see above).
+
+Once `/clear` has been entered, an empty session is no use (owner, 2026-12-01). Following the new
+session and sending the first message each get their time once more before the job stops, and a
+moment in which the tab's live record cannot be read (the pane still pins the new session, only
+unverified) holds the first message rather than stopping the job; an Enter already written for it
+in that session ends the job as handed over. A job that still stops after `/clear` ran, or may
+have (its Enter was written and the gate then took the line back, or terminal input came in
+between), keeps its first message for the message box of the new, empty session `/clear`
+started: put there at once when the tab shows that session and the box is free or already holds
+exactly it (the gate keeps the draft of a send it could not finish), otherwise once the tab
+shows it, for up to five minutes; the notice says which. It is never sent by itself. Sent by the
+user as it is, entered by the gate in that session, it finishes as the handover: linked and
+named, the pin moved, the goal carried, the original deleted if that was asked for. The user's
+own edit of it, or another session, makes it an ordinary draft. The early links were taken back
+when the job stopped and are made again only then.
+
+"Delete the original afterwards" needs the tab to show, verified, that it runs the new session.
+Claude Code may write the new transcript only after the first message, so a tab that does not
+show it at the Enter keeps the request and the original is deleted once it does (and is still as
+it was when the handover finished); the original is kept, with the reason, when the tab ends,
+closes or goes on to another session first, or after ten minutes.
 
 ## A goal kept by Switch
 
@@ -2829,7 +2850,9 @@ ends or is closed with no transcript at the expected path and no session with th
 list, nothing can write it any more: the new ID's whole entry (its pending pin and links) is
 removed and the original gets back its earlier link, as after a failed start, so no "ghost"
 pin or "Handed over" mark is left for a session that never existed (2026-12-01). A ticked
-delete is then reported as kept. Only the launching window knows the tab, so a reservation
+delete is then reported as kept. A tab that ends after Claude Code wrote the new transcript
+keeps its launch for the scan that lists the session, which moves the pin and
+deletes the original as asked. Only the launching window knows the tab, so a reservation
 whose window closed or restarted first may still outlive the launch. A request to delete the
 original is not replayed after a restart; in the launching window a changed original is also
 kept.
