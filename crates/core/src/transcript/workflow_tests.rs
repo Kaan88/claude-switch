@@ -315,6 +315,10 @@ fn a_workflow_agents_transcript_opens_as_a_subagent_and_a_run_without_a_folder_h
     let file = folder.run(RUN).join(format!("agent-{ENGINE}.jsonl"));
     fs::write(&file, RUNNING_AGENT).unwrap();
     assert!(reader.knows_agent(ENGINE) && !reader.knows_agent("nobody"));
+    // Only an agent whose file is on disk can be opened from its row.
+    let has = |reader: &Reader, id: &str| reader.workflows()[0].agents().find(|a| a.id == id).map(|a| a.has_transcript);
+    assert_eq!(has(&reader, ENGINE), Some(true));
+    assert_eq!(has(&reader, HOST), Some(false), "a journal line without a file");
     let agent = reader.open_subagent(ENGINE, 4096).unwrap();
     assert!(agent.view.is_agent && agent.subagent_dir.is_none(), "an agent, not a session with its own agents");
     assert!(reader.open_subagent("a../../escape", 4096).is_err());
@@ -408,4 +412,18 @@ fn a_run_that_ended_and_was_read_to_its_end_is_not_polled_until_it_is_resumed() 
     append(&folder.session(), &rows(launch("t2", "w2", RUN, Some(SCRIPT), "2026-12-01T11:00:00Z")));
     reader.poll().unwrap();
     assert_eq!(reader.workflows()[0].agents().count(), 6);
+}
+
+#[test]
+fn an_ended_run_with_no_folder_is_looked_for_once() {
+    let folder = Folder::new("gone");
+    fs::write(folder.session(), rows(launch("t1", "w1", "wf_0000", None, "2026-12-01T10:00:00Z"))).unwrap();
+    append(&folder.session(), &rows(vec![notice("w1", "completed", "2026-12-01T10:05:00Z")]));
+    let mut reader = Reader::open(folder.session(), 4096).unwrap();
+    reader.poll().unwrap();
+    // The folder turns up later: the run is over and was settled, so it is not read.
+    fs::create_dir_all(folder.run("wf_0000")).unwrap();
+    fs::write(folder.run("wf_0000").join("journal.jsonl"), LIVE).unwrap();
+    reader.poll().unwrap();
+    assert!(!reader.workflows()[0].found);
 }

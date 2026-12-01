@@ -1,7 +1,7 @@
 //! Ultracode workflow runs, as Claude Code 2.1.330 to 2.1.333 write them. Read from files only;
 //! nothing here is inferred from a process.
 //!
-//! What is on disk (checked against the 208 runs recorded on this machine, 2026-12-01):
+//! What is on disk (checked against the 212 run folders in this account's projects folder, 2026-12-01):
 //!
 //! - The `Workflow` call's input holds a script that begins with `export const meta = { name,
 //!   description, phases: [{ title, detail, model }] }`, a JavaScript literal (single quotes,
@@ -356,6 +356,9 @@ pub struct WorkflowAgent {
     pub state: AgentRun,
     /// The newest tool call in its own transcript, for a running one in an expanded run.
     pub last_tool: Option<String>,
+    /// Its transcript file is on disk: a failed agent may never have had one, and then there is
+    /// nothing to open.
+    pub has_transcript: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -609,6 +612,7 @@ impl Follow {
                 model: rec.model.clone().or_else(|| model.clone()),
                 state,
                 last_tool: rec.last_tool.clone(),
+                has_transcript: self.agent_path(&rec.id).is_some_and(|path| path.is_file()),
             });
         }
         phases.into_iter().map(|(p, _)| p).collect()

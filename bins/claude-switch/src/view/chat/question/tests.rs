@@ -2729,8 +2729,13 @@ fn send_over_a_workflow_agents_conversation_writes_nothing_to_the_terminal() {
     f.chat().editor.set("Reply with kilo".into());
     AppState::chat_send(f.tab(), now, false);
     assert!(f.writes().is_empty());
-    assert!(f.chat().error.is_some_and(|e| e.contains("workflow")));
+    assert!(f.chat().error.is_some_and(|e| e == agent_send::NOT_IN_LIST));
     assert_eq!(f.chat().editor.text, "Reply with kilo");
+    // An empty box has nothing to refuse.
+    f.chat().error = None;
+    f.chat().editor.set(String::new());
+    AppState::chat_send(f.tab(), now, false);
+    assert!(f.chat().error.is_none());
 }
 
 #[test]

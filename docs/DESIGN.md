@@ -4147,7 +4147,7 @@ CLI's `/tasks` does). Nothing is fetched or asked of a tool.
 above the MCP tasks, in the Session view's Agents page and Chat's Details; the Agents count includes
 them, and a workflow's agents are in its row and nowhere else (never among the ordinary agents).
 Everything comes from files Claude Code already writes
-(`crates/core/src/transcript/workflow.rs`, checked against the 208 run folders on this machine):
+(`crates/core/src/transcript/workflow.rs`, checked against the 212 run folders in this account's projects folder, 2026-12-01):
 
 - The `Workflow` call's inline script begins with `export const meta = { name, description, phases:
   [{ title, detail, model }] }`, a JavaScript literal. A strict small parser reads strings (single,
@@ -4175,7 +4175,7 @@ Everything comes from files Claude Code already writes
   owned by its newest launch (its time and end); the older launches are folded into it, and of a
   restarted key only the agent that started last is listed, in the place the key first had.
 - Expanded, the row lists the phases (the meta's in order, then the journal's own; a phase with no
-  agent yet says "waiting") with their counts, and each agent under its phase with its mark, label,
+  agent yet says "not started") with their counts, and each agent under its phase with its mark, label,
   model and, for a running one, its last tool call. Only for an expanded row (and only for agents without a
   result) the agent's own `agent-<id>.jsonl` is read, from its last 256 KiB, for the last call and
   to tell **Waiting** (its answer is in while its own background work is open: the same rule as an

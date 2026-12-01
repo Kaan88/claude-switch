@@ -736,7 +736,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   transcript (`Reader::open` now takes `subagents/workflows/wf_*/` for an agent's). Resumed runs
   (`resumeFromRunId`) keep their run id and folder on all 51 recorded calls, so they are one row. Tested
   over fixtures shaped from recorded runs and, by hand (`CS_WORKFLOW_SCRIPTS=<projects folder>`,
-  `--ignored every_recorded`), over all 169 scripts and 485 runs on this machine; pictures
+  `--ignored every_recorded`), over all 169 scripts and the 212 run folders in this account's projects folder; pictures
   `workflow_shots`. Not seen in the running app against a live run. Left: no separate workflow page, no
   result head per agent, and the log lines and phases without agents are not on disk. Touches the Waiting
   branch only where it must: the Reader's `is_agent` check and `open_subagent`, which now also know a

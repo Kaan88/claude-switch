@@ -301,10 +301,18 @@ fn a_row_expands_into_its_phases_and_agents_and_each_agent_opens_its_transcript(
     for agent in run(&model, RUNNING).agents() {
         let hit = flow(&model, RUNNING, Part::WfAgent(agent_hash(&agent.id)));
         assert!(has(&hits, hit), "{} has a row", agent.label);
-        assert_eq!(details.action(&model, TAB, Side::Agents, hit), Some(Action::AgentTranscript(agent.id.clone())));
+        // Only an agent with a file of its own opens; the others have nothing to show.
+        let opens = agent.has_transcript.then(|| Action::AgentTranscript(agent.id.clone()));
+        assert_eq!(details.action(&model, TAB, Side::Agents, hit), opens);
     }
     assert!(has(&hits, flow(&model, RUNNING, Part::Call)), "its call can be shown");
     assert_eq!(action(&details, &model, Part::Call), run(&model, RUNNING).call.map(Action::Jump));
+    let files: Vec<_> = run(&model, RUNNING).agents().map(|a| a.has_transcript).collect();
+    assert!(files.contains(&true) && files.contains(&false), "the demo has agents with and without a file");
+    // In an agent's view the call (an item of the main transcript) cannot be shown.
+    model.agent = Some(IME.into());
+    assert!(action(&details, &model, Part::Call).is_none(), "no jump from inside an agent");
+    model.agent = None;
     // The other rows stay closed.
     assert!(!has(&hits, flow(&model, AUDIT, Part::Call)));
 }

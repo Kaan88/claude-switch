@@ -119,7 +119,7 @@ fn open_word(state: RunState) -> &'static str {
 /// One phase's counts, under its heading.
 pub(super) fn phase_note(phase: &claude_switch_core::transcript::WorkflowPhase, state: RunState) -> String {
     if phase.agents.is_empty() {
-        return "waiting".into();
+        return "not started".into();
     }
     let mut parts = Vec::new();
     for (n, word) in [
@@ -175,9 +175,14 @@ impl Details {
             _ if !self.expanded.contains(&key) => None,
             Part::WfAgent(hash) => {
                 let agent = run.agents().find(|a| agent_hash(&a.id) == hash)?;
-                (run.found && !agent.id.is_empty() && model.agent.as_deref() != Some(agent.id.as_str()))
-                    .then(|| Action::AgentTranscript(agent.id.clone()))
+                (run.found
+                    && agent.has_transcript
+                    && !agent.id.is_empty()
+                    && model.agent.as_deref() != Some(agent.id.as_str()))
+                .then(|| Action::AgentTranscript(agent.id.clone()))
             }
+            // The call is an item of the main transcript: an agent's view does not hold it.
+            Part::Call if model.agent.is_some() => None,
             Part::Call => run.call.map(Action::Jump),
             _ => None,
         }
@@ -267,7 +272,11 @@ impl Details {
                     }
                 }
             }
-            let actions = if run.call.is_some() { vec![("Show call", Part::Call)] } else { Vec::new() };
+            let actions = if run.call.is_some() && f.model.agent.is_none() {
+                vec![("Show call", Part::Call)]
+            } else {
+                Vec::new()
+            };
             if !actions.is_empty() {
                 out.push(ROW, Line::Flow(at, Box::new(Line::Actions(0, actions))));
             }

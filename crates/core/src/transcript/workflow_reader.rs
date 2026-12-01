@@ -70,8 +70,10 @@ impl Reader {
             changed |= found != follow.found();
             follow.resolve_meta();
             changed |= follow.follow_agents(watched, over)?;
-            // A missing folder is not settled: it may still appear.
-            follow.settled = over && !watched && follow.found();
+            // An ended run is settled even without a folder (another machine, an older layout):
+            // polling for it on every pass would cost a failed open each time. A launch of it
+            // again or a click on its row (`watched`) looks once more.
+            follow.settled = over && !watched;
         }
         changes.background_changed |= changed;
         Ok(())

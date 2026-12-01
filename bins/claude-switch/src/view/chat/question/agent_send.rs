@@ -31,6 +31,7 @@ pub(in crate::view::chat) const ENDED: &str =
     "This agent has ended, so it cannot take a message. ‹ Back returns the box to the main session.";
 pub(in crate::view::chat) const UNLISTED: &str = "The terminal's agent list does not show this agent running, so \
      nothing was sent. ‹ Back returns the box to the main session.";
+pub(in crate::view::chat) const NOT_IN_LIST: &str = "This agent is not in the session's agent list, so it takes no message. ‹ Back returns the box to the main session.";
 pub(in crate::view::chat) const NOT_READY: &str = "Claude Code's input is not at rest with its agent list under it, \
      so the message is held here. Send it again once the turn has ended.";
 pub(in crate::view::chat) const NOT_SELECTED: &str =
@@ -145,10 +146,12 @@ fn idle_list(screen: &Screen) -> Option<AgentList> {
 pub(in crate::view::chat) fn send(tab: &mut Tab, now: Instant) -> bool {
     let pane = tab.pane.as_ref().expect("Chat pane");
     if target(&pane.model).is_none() {
-        // A workflow's agent is shown but takes no messages: nothing may fall through to the main session.
+        // An agent that is shown but not in the list (a workflow's, or one gone for a moment)
+        // takes no message: nothing may fall through to the main session.
         if pane.model.agent.is_some() {
-            tab.pane.as_mut().unwrap().chat.error =
-                Some("A workflow's agent takes no messages; go back to write to Claude Code");
+            if !pane.chat.editor.text.trim().is_empty() {
+                tab.pane.as_mut().unwrap().chat.error = Some(NOT_IN_LIST);
+            }
             return true;
         }
         return false;
