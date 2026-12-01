@@ -450,6 +450,22 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
+- **Chat's Ultracode switch should drive Claude Code's own Ultracode, not add a keyword**
+  (owner, 2026-12-02: "it makes no sense to use the built-in switch"). Today the effort menu's
+  Ultracode entry (`shortcuts.rs:84`, `chat.ultracode`) makes `message_bytes`
+  (`submission.rs:2116`) end every Chat message with a line `ultracode`: per tab, kept across a
+  wake, Chat messages only (not the terminal), stamped into the transcript, and dependent on
+  Claude Code's keyword trigger (`workflowKeywordTriggerEnabled`). Claude Code now has its own
+  session Ultracode in the `/effort` panel, which covers every prompt and leaves the text alone.
+  Wanted: the entry switches Claude Code's own Ultracode (through the send gate, like any
+  `/effort`), the label shows the session's real state, and nothing is appended. Not found on
+  disk: Claude Code 2.1.333 writes its Ultracode state to neither the transcript nor
+  `settings.json` or `.claude.json`, so it is set only through the `/effort` panel. Needs a
+  recording of that panel (keys to toggle Ultracode, how it confirms) and of where the state shows
+  on screen, so Switch can read it back. Also: **the effort chip turns purple while Ultracode is on**,
+  as Claude Code's CLI shows it (today it turns the accent colour, `composer.rs:722`); a purple
+  token in the palette for light and dark, checked for contrast.
+
 - **Automatic handover in a live conversation: three summaries made and thrown away, then the
   dialog pops up.** Owner, 23:40: "at 62 percent a handover began and the dialogue appeared".
   Session e3b10474 (this kweb-mail session), settings automatic, 40 %, fixed, continue in this tab,
