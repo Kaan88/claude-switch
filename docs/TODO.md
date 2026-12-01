@@ -472,8 +472,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   session; replace the single threshold with two, **both configurable** in Settings › Handovers:
   a **soft point** (proposed 60 %) where a handover starts only in a quiet spell (turn ended, no
   typing, nothing new for a set time; the quiet time configurable too, proposed a few minutes) and
-  a **hard point** (proposed 80 %) where it starts at the next turn end even in an active
-  conversation, kept below Claude Code's own compaction (about 92 %, as in the toolkit session).
+  a **hard point** where it starts at the next turn end even in an active conversation: exactly
+  the percentage the owner sets, with no cap tied to Claude Code's own compaction (the owner has
+  that off; the toolkit tab still compacted at 23:34 because it ran from before, so tabs need a
+  restart to take the setting). This is the fixed trigger only: the owner's config has
+  `compact.auto.trigger = fixed`; the agent-chosen Rollover moment (0.1.11) is the other choice and
+  needs a tab started with compaction off.
   The summary is cheap either way (a few cents on DeepSeek; the current summarizer is
   `openai/gpt-5.6-luna`, DeepSeek also has consent), so the cost to avoid is lost detail and the
   interruption, not money. Keep the rule that it never asks over a conversation being typed in.
