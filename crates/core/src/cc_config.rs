@@ -621,6 +621,7 @@ pub fn save(
         match entry.store {
             Store::Settings => settings_sync::backup_bytes(roots, account, name, before)?,
             Store::Global => {
+                scrub_old_backups(roots);
                 // Only what the page can change: never a key, a sign-in or an MCP server's secrets.
                 if let Some(kept) = settings_sync::parse_object(before).map(scrub_claude_json) {
                     settings_sync::backup_bytes(roots, account, name, &json_bytes(&path, &kept)?)?;
@@ -665,6 +666,40 @@ fn scrub_claude_json(mut root: Value) -> Value {
         projects.values_mut().for_each(servers);
     }
     root
+}
+
+/// Scrubs the `.claude.json` backups an older build wrote whole (2026-12-01, owner's decision on
+/// the review's F38), with the same [`scrub_claude_json`]: once at start and again before the next
+/// backup, so a file missed once is caught later. Each is rewritten through a temporary file and a
+/// rename, only when the scrub changes it; one that does not parse, or cannot be written, is kept
+/// as it is. `args` and `url` are left alone (a token there cannot be told from the rest). No value
+/// is read into a message. Returns how many files were rewritten.
+pub fn scrub_old_backups(roots: &Roots) -> usize {
+    let dir = roots.config_file().with_file_name("settings-backups");
+    let Ok(read) = std::fs::read_dir(&dir) else { return 0 };
+    let mut done = 0;
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stamped = name.split_once('-').is_some_and(|(t, _)| t.parse::<u128>().is_ok());
+        if !stamped || !name.ends_with("-claude.json") || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Some(root) = settings_sync::parse_object(&bytes) else { continue };
+        let kept = scrub_claude_json(root.clone());
+        if kept == root {
+            continue;
+        }
+        let Ok(mut out) = json_bytes(&path, &kept) else { continue };
+        if bytes.starts_with(settings_sync::BOM) {
+            out.splice(0..0, settings_sync::BOM.iter().copied());
+        }
+        if crate::util::write_atomic(&path, &out).is_ok() {
+            done += 1;
+        }
+    }
+    done
 }
 
 /// Writes `bytes` beside `path`, then replaces `path` only if it still holds `before` (absent for
@@ -913,6 +948,27 @@ mod tests {
         let kept = std::fs::read_to_string(name).unwrap();
         assert!(!kept.contains("SECRET"), "a secret reached the backup");
         assert!(kept.contains("copyOnSelect") && kept.contains("\"command\""), "the setting is kept");
+    }
+
+    #[test]
+    fn old_whole_backups_are_scrubbed_once_and_the_rest_is_left() {
+        let t = TempDir::new("ccc-old-backups");
+        let roots = t.roots();
+        let dir = roots.config_file().with_file_name("settings-backups");
+        let old = r#"{"primaryApiKey":"sk-SECRET-1","copyOnSelect":false,
+            "mcpServers":{"a":{"command":"x","args":["--t","KEEP-ARG"],"env":{"K":"SECRET-3"}}},
+            "projects":{"p":{"mcpServers":{"b":{"url":"https://h/KEEP-URL","headers":{"A":"SECRET-5"}}}}}}"#;
+        put_file(&dir.join("100-main-claude.json"), old);
+        put_file(&dir.join("101-main-claude.json"), "{ not json SECRET-6");
+        put_file(&dir.join("102-main-settings.json"), r#"{"env":{"X":"keep"}}"#);
+        assert_eq!(scrub_old_backups(&roots), 1);
+        let kept = std::fs::read_to_string(dir.join("100-main-claude.json")).unwrap();
+        assert!(!kept.contains("SECRET"), "a secret stayed in an old backup");
+        assert!(kept.contains("KEEP-ARG") && kept.contains("KEEP-URL") && kept.contains("copyOnSelect"));
+        assert!(std::fs::read_to_string(dir.join("101-main-claude.json")).unwrap().contains("SECRET-6"));
+        assert!(std::fs::read_to_string(dir.join("102-main-settings.json")).unwrap().contains("keep"));
+        assert_eq!(scrub_old_backups(&roots), 0, "a second run changes nothing");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file is left");
     }
 
     #[test]

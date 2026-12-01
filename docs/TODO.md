@@ -1751,3 +1751,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
     box before each search (`need`, which ends the script in any run). Tested in core on temporary
     folders; the tab check is not (a test cannot start a tab's program) and the background save
     is tested through the page with a wait. Not re-recorded.
+
+- Review F38 (2026-12-01): `.claude.json` backups written before the scrub are scrubbed at start and
+  before the next backup (`cc_config::scrub_old_backups`); tested with fake secrets. Done.

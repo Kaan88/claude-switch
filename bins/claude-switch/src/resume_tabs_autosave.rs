@@ -241,9 +241,11 @@ impl AppState {
         // in its own folder, and only stale ones, so another window's write under way is spared.
         if let crate::source::Source::Real(roots) = &self.source {
             let roots = roots.clone();
-            let _ = std::thread::Builder::new()
-                .name("temp-sweep".into())
-                .spawn(move || claude_switch_core::sweep_app_temp(&roots, claude_switch_core::STALE_TEMP));
+            let _ = std::thread::Builder::new().name("temp-sweep".into()).spawn(move || {
+                claude_switch_core::sweep_app_temp(&roots, claude_switch_core::STALE_TEMP);
+                // Old `.claude.json` backups were kept whole (review F38): scrub them once.
+                claude_switch_core::cc_config::scrub_old_backups(&roots);
+            });
         }
     }
 

@@ -2381,7 +2381,9 @@ The file as read is kept in the backups folder (`settings-backups`, the newest 3
 `…-settings.json` and `…-claude.json`). The `.claude.json` backup leaves out what is secret in it,
 so no second long-lived copy of a credential sits in Switch's folder: `primaryApiKey`,
 `oauthAccount`, `customApiKeyResponses` and the `env` and `headers` of every MCP server, the file's
-own and each project's (2026-12-01 review). The new file is written beside it, then the file is read
+own and each project's (2026-12-01 review). Backups an older build wrote whole are scrubbed the same
+way, at start and before the next such backup: each is rewritten through a temporary file and a
+rename, one that does not parse is kept as it is, and `args` and `url` are left alone. The new file is written beside it, then the file is read
 again and compared byte for byte with what was read, and only when equal renamed over it: the
 compare is the last step before the rename. A file that is not a JSON object is never replaced.
 

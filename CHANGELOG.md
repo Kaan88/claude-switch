@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Old `.claude.json` backups lose their secrets.** Backups written by earlier builds are scrubbed
+  once (API key, sign-in, MCP `env` and `headers`), as new ones already are.
 - **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
   terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
   A shell keeps its own size (Shift+wheel scrolls it sideways), and anything Claude Code asks, Stop
