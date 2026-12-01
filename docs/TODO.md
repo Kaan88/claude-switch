@@ -421,6 +421,10 @@ as the second account, Windows Terminal, the desktop hand-over.
     body; the app label alone says Claude Switch.
   - Workers tab: show MCP-task agents (OpenCode jobs) together with normal agents. OpenCode agents
     already give message output like normal agents, so they can share one list and one card.
+  - Rich text paste in Chat's message box (owner, 2026-12-01): pasting from a browser, Word or
+    another app with formatting should keep its structure (headings, lists, bold, links, code,
+    tables) as Markdown instead of flattening it to plain text. Read the clipboard's HTML format
+    (`CF_HTML`) when present, convert it to Markdown, and fall back to plain text.
 
 - **CPU and memory against the Claude desktop app** (owner, 2026-11-28). Measured once: Switch
   ~275 MB private in one process against the desktop app's ~1.8 GB in 13 (Claude Code's own
