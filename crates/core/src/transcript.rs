@@ -211,6 +211,8 @@ pub enum AgentEnd {
 pub enum EndSource {
     /// The `<task-notification>` a background agent reports through.
     Notification,
+    /// A successful TaskStop of an agent that waited on its own work (no notification follows).
+    Stop,
     /// The result of the Agent call that ran it in the foreground.
     Result,
     /// Claude Code's `agent-<id>.meta.json` (`finished`, `stoppedByUser`, `sweptByStop`).
@@ -655,11 +657,14 @@ impl AgentFollow {
     /// notification or stop.
     fn settle(&mut self, view: &View) {
         let end = self.end(view);
-        let session = view.background.agent_waiting(&self.info.id);
+        // The notice says it may resume on its own: it counts only while the agent's own newest
+        // record is still its final answer. Once its file shows it working again it falls through
+        // to the running evidence, and `end` ignores an end the notice overtook.
+        let session = view.background.agent_waiting(&self.info.id) && self.transcript_end == Some(AgentEnd::Finished);
         // Without the session's notice, open launches in its own file count after its final
         // answer, unless something firmer (a notification, a result, its sidecar) ended it.
         let own = self.sidechain.open()
-            && matches!(end, None | Some((AgentEnd::Finished, EndSource::Transcript)))
+            && matches!(end, Some((AgentEnd::Finished, EndSource::Transcript)))
             && self.transcript_end == Some(AgentEnd::Finished);
         self.info.waiting = session || own;
         self.info.end = if self.info.waiting { None } else { end };
@@ -671,7 +676,6 @@ impl AgentFollow {
         let result = || view.agent_results.get(self.info.tool_use_id.as_deref()?).map(|(_, end)| *end);
         view.background
             .agent_end(&self.info.id)
-            .map(|end| (end, EndSource::Notification))
             .or_else(|| result().map(|end| (end, EndSource::Result)))
             .or(self.sidecar_end.map(|end| (end, EndSource::Sidecar)))
             .or(self.transcript_end.map(|end| (end, EndSource::Transcript)))

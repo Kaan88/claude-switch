@@ -837,17 +837,23 @@ position of the newest such notice by task id (either text counts, in all three 
 record, a `task_notification` system record, a `queued_command` attachment; a notice comes as a user
 record and again as an attachment, so order is the position in the file, never the timestamp). The
 agent is waiting while that notice is newer than any later notification (`completed` is Finished,
-`failed` Failed, `killed` or `stopped` Stopped) or successful TaskStop of the id. A wait takes the
+`failed` Failed, `killed` or `stopped` Stopped) or successful TaskStop of the id. A TaskStop
+is recorded on its own, wherever it is read, and ends a wait only when it is newer than the notice
+(source `Stop`), so paging history in later gives the same answer. The notice counts only while the
+agent's own newest record is still its final answer: if its file shows it working again (a call, a
+new write) it is Running by the usual evidence, and a notification older than the notice is ignored.
+A wait takes the
 place of the result, sidecar and own-transcript ends and shows no end (`Subagent::waiting`). Without
 a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch rules (a shell's
 `backgroundTaskId`, "Monitor started (task X, ...)", `async_launched` agents and workflows; a
 `<task-notification>` or TaskStop in that file closes one): launches still open after its final
 answer also mean Waiting, unless a notification, result or sidecar ended it. The card says Waiting
-with a half-filled mark, is sorted, counted and timed with the running, is not "ended" so a message
-can be sent to it as to a running one (the terminal's list must still show it), and the terminal's
-own Running or Stopped word still wins. When the tab's Claude Code process has exited it is Unknown,
-"Claude Code exited while it waited on its own background work", for nothing will report. The goal
-holds for a waiting agent as for a running one.
+with a half-filled mark, is sorted, counted and timed with the running (display only: `Status::active`), is not "ended" so a
+message can be sent to it as to a running one (the terminal's list must still show it; Waiting is
+shown before the list's Running, so the card that can be messaged says Waiting), and the terminal's
+own Stopped word still wins. When the tab's Claude Code process has exited it is Unknown,
+"Claude Code exited while it waited on its own background work", for nothing will report. The goal,
+handover and send gates are unchanged: `Status::running` is Running only.
 
 Chat and Session view use the same conversation projection, painting and input. Prompts sit in
 right-aligned tinted bubbles; cardless answers use a palette-accent Claude mark and body-size prose

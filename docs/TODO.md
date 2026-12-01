@@ -722,8 +722,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   its own background work") once the tab's process is gone. Without a notice, open launches in the
   agent's own `agent-<id>.jsonl` after its final answer mean the same. Tested from fixtures cut out
   of recorded 2.1.332 transcripts (`transcript/fixtures/waiting-2.1.332`). Not seen in the running
-  app. Left: a goal now holds for a waiting agent as for a running one (the goal's own checks were
-  not otherwise changed); a duplicate notice written after the real end reopens the agent by the
+  app. Left: the goal, handover and send gates do not count a waiting agent (watch.rs holds for the
+  notice); a duplicate notice written after the real end reopens the agent by the
   position rule (the owner's decision; not seen in the recordings).
 - Verify actual Claude Code image attachment via Alt+V and pasted paths in a real CLI session.
 

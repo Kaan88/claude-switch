@@ -24,7 +24,7 @@ fn timestamp(raw: Option<&str>) -> Option<i64> {
 pub(super) fn ordered(model: &Model) -> Vec<(usize, &Subagent, Status)> {
     let mut agents: Vec<_> =
         model.agents.iter().enumerate().map(|(i, agent)| (i, agent, model.agent_status(agent))).collect();
-    agents.sort_by_cached_key(|(_, a, status)| (!status.running(), Reverse(timestamp(a.started_at.as_deref()))));
+    agents.sort_by_cached_key(|(_, a, status)| (!status.active(), Reverse(timestamp(a.started_at.as_deref()))));
     agents
 }
 
@@ -61,7 +61,7 @@ impl Card {
             info.push(format!("depth {depth}"));
         }
         info.push(format!("{} tool call{}", agent.tool_calls, if agent.tool_calls == 1 { "" } else { "s" }));
-        if !status.running()
+        if !status.active()
             && let (Some(start), Some(last)) = (start, timestamp(agent.last_activity_at.as_deref()))
             && last >= start
         {
@@ -81,7 +81,7 @@ impl Card {
     }
 
     pub fn has_timer(&self) -> bool {
-        self.status.running() && self.start.is_some()
+        self.status.active() && self.start.is_some()
     }
 
     pub fn detail_rect(frame: Rect) -> Rect {
@@ -92,7 +92,7 @@ impl Card {
     pub fn paint_heading(&self, p: &mut Painter, pal: &Palette, frame: Rect, hot: bool, opens: bool) {
         p.frame(frame, 7.0, if hot { pal.hover } else { pal.pane }, pal.line);
         let mut label = format!("{}  {}", self.status.mark(), self.status.word);
-        if let Some(start) = self.start.filter(|_| self.status.running())
+        if let Some(start) = self.start.filter(|_| self.status.active())
             && let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH)
             && let Some(elapsed) = (since_epoch.as_millis() as i64).checked_sub(start).filter(|&ms| ms >= 0)
         {

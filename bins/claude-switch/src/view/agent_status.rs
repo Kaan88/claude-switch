@@ -1,6 +1,6 @@
 //! What Chat says about a subagent: running, waiting on its own background work, finished, or
-//! stopped (interrupted, failed), and `?` only when nothing tells. The same everywhere agents show (Details › Background, the subagent
-//! view's header, the Agents page).
+//! stopped (interrupted, failed), and `?` only when nothing tells. The same everywhere agents
+//! show (Details › Background, the subagent view's header, the Agents page).
 //!
 //! The files tell how an agent ended (`transcript::AgentEnd`: a notification, its call's result,
 //! its sidecar, its own transcript's end). While the session runs in a tab, the terminal's list
@@ -110,13 +110,15 @@ impl Status {
     pub fn recorded(agent: &Subagent, listed: Option<Listed>) -> Self {
         let status = |state, word, why| Status { state, word, why };
         match (listed, agent.end) {
-            (Some(Listed::Running), _) => {
-                status(State::Running, "Running", "The terminal's agent list shows it running.")
-            }
             (Some(Listed::Stopped), _) => {
                 status(State::Stopped, "Stopped", "The terminal's agent list shows it stopped.")
             }
-            (None, _) if agent.waiting => status(State::Waiting, "Waiting", WAITING_WHY),
+            // Before the list's Running: sending goes through that list, so a waiting agent the
+            // list shows is the one a message can reach. One that works again is not `waiting`.
+            (_, _) if agent.waiting => status(State::Waiting, "Waiting", WAITING_WHY),
+            (Some(Listed::Running), _) => {
+                status(State::Running, "Running", "The terminal's agent list shows it running.")
+            }
             (None, Some((end, source))) => {
                 let (state, word) = match end {
                     AgentEnd::Finished => (State::Finished, "Finished"),
@@ -126,6 +128,7 @@ impl Status {
                 };
                 let why = match source {
                     EndSource::Notification => "From the notification Claude Code wrote when it ended.",
+                    EndSource::Stop => "From the result of the TaskStop that stopped it.",
                     EndSource::Result => "From the result of the call that ran it.",
                     EndSource::Sidecar => "From the end Claude Code recorded beside its transcript.",
                     EndSource::Transcript => "From the end of its own transcript.",
@@ -146,8 +149,13 @@ impl Status {
         }
     }
 
-    /// Running, or waiting on its own work: the cards sorted first, the ones a goal holds for.
+    /// Running now. The goal, handover and send gates read this and nothing else.
     pub fn running(self) -> bool {
+        self.state == State::Running
+    }
+
+    /// Running, or waiting on its own work: for what is shown only (sorting, timer, ink, count).
+    pub fn active(self) -> bool {
         matches!(self.state, State::Running | State::Waiting)
     }
 
@@ -217,9 +225,9 @@ mod tests {
         let status = shown(&waiting, None);
         assert_eq!((status.state, status.word, status.mark()), (State::Waiting, "Waiting", "\u{25d0}"));
         assert_eq!(status.why, WAITING_WHY);
-        assert!(status.running() && !status.ended(), "sorted with the running, and a message can reach it");
-        // Only the terminal's own word beats it.
-        assert_eq!(shown(&waiting, Some(Listed::Running)).state, State::Running);
+        assert!(status.active() && !status.running() && !status.ended(), "shown with the running, gates unchanged");
+        // The list's Running does not hide it (a message goes through that list); its Stopped wins.
+        assert_eq!(shown(&waiting, Some(Listed::Running)).state, State::Waiting);
         assert_eq!(shown(&waiting, Some(Listed::Stopped)).state, State::Stopped);
     }
 

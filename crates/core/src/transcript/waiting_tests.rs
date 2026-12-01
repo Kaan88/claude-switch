@@ -140,7 +140,7 @@ fn a_stop_ends_a_waiting_agent_and_a_failed_notification_stops_it() {
     .collect::<String>();
     let reader = open(&folder, &format!("{}{stop}", lines(0..4)), AGENT);
     assert!(!agent(&reader).waiting);
-    assert_eq!(agent(&reader).end, Some((AgentEnd::Stopped, EndSource::Notification)));
+    assert_eq!(agent(&reader).end, Some((AgentEnd::Stopped, EndSource::Stop)));
 
     let folder = Folder::new("failed");
     let failed = lines(4..5).replace("<status>completed</status>", "<status>failed</status>");
@@ -200,4 +200,98 @@ fn a_sidecar_end_beats_the_own_file_fallback() {
     let reader = open(&folder, &lines(0..2), AGENT);
     assert!(!agent(&reader).waiting);
     assert_eq!(agent(&reader).end, Some((AgentEnd::Finished, EndSource::Sidecar)));
+}
+
+fn stop_records() -> String {
+    [
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"k1","name":"TaskStop","input":{"task_id":ID}}]}}),
+        json!({"type":"user","toolUseResult":{"task_id":ID,"task_type":"local_agent","message":"Successfully stopped task"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"k1","content":"Successfully stopped task"}]}}),
+    ]
+    .iter()
+    .map(|v| format!("{v}
+"))
+    .collect()
+}
+
+fn without_monitor() -> String {
+    AGENT
+        .lines()
+        .filter(|l| !l.contains("Monitor"))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_stop_in_the_first_window_ends_the_agent_when_the_notice_is_paged_in_later() {
+    let folder = Folder::new("paged");
+    // The notices come first, then enough text to push them out of the first window, then the stop.
+    let filler: String = (0..60)
+        .map(|i| {
+            format!(
+                "{}
+",
+                json!({"type":"user","message":{"role":"user","content":format!("{i} {}", "x".repeat(600))}})
+            )
+        })
+        .collect();
+    fs::write(folder.session(), format!("{}{filler}{}", lines(0..4), stop_records())).unwrap();
+    fs::write(folder.agent_file(), without_monitor()).unwrap();
+    let mut reader = Reader::open(folder.session(), 8 * 1024).unwrap();
+    assert!(reader.has_earlier(), "the notices are not in the first window");
+    assert!(!agent(&reader).waiting);
+    while reader.has_earlier() {
+        reader.earlier().unwrap();
+    }
+    let agent = agent(&reader);
+    assert!(!agent.waiting, "a stop newer than the notice ends the wait whichever is read first");
+    assert_eq!(agent.end, Some((AgentEnd::Stopped, EndSource::Stop)));
+}
+
+#[test]
+fn an_agent_that_works_again_after_the_notice_is_not_waiting_until_it_answers_again() {
+    let folder = Folder::new("resume");
+    // completed, then the waiting notice: the earlier end is overtaken.
+    let session = format!("{}{}{}", lines(0..2), lines(4..5), lines(2..3));
+    let mut reader = open(&folder, &session, &without_monitor());
+    assert!(agent(&reader).waiting);
+    let working = [
+        json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{}}]}}),
+    ];
+    append(
+        &folder.agent_file(),
+        &format!(
+            "{}
+",
+            working[0]
+        ),
+    );
+    reader.poll().unwrap();
+    let resumed = agent(&reader);
+    assert!(!resumed.waiting, "it is working again");
+    assert_eq!(resumed.end, None, "the older completed does not end it either");
+    assert!(resumed.tool_pending);
+    let answered = [
+        json!({"isSidechain":true,"type":"user","message":{"role":"user","content":[{"tool_use_id":"r1","type":"tool_result","content":"ok"}]}}),
+        json!({"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}),
+    ];
+    append(
+        &folder.agent_file(),
+        &answered
+            .iter()
+            .map(|v| {
+                format!(
+                    "{v}
+"
+                )
+            })
+            .collect::<String>(),
+    );
+    reader.poll().unwrap();
+    assert!(agent(&reader).waiting, "its answer is final again and the notice still stands");
 }

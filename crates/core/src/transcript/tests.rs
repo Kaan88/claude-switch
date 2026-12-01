@@ -1077,7 +1077,7 @@ fn an_agents_handback_supplies_one_report_row_and_its_mirror_only_sets_status() 
                 ItemKind::Assistant { thought: false, markdown: "Thanks for the report.".into() },
             ]
         );
-        assert_eq!(reader.view.background.agent_end("a1"), Some(AgentEnd::Finished));
+        assert_eq!(reader.view.background.agent_end("a1"), Some((AgentEnd::Finished, EndSource::Notification)));
         assert_eq!(reader.chat().prompt, None);
     }
 }
