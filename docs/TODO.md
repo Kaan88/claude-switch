@@ -470,6 +470,23 @@ as the second account, Windows Terminal, the desktop hand-over.
     and a line in the notices naming the version taken.
   - The workflow fix this depends on: `${version}:` in the "Installed version" step (fixed
     2026-12-02, the first run with the API key failed on it).
+  **Agreed design (owner, 2026-12-02):**
+  - Automatic right after Switch starts. The lookup has a limit of up to 5 s and covers only the
+    lookup; the download has no limit and runs in a progress window (about 400 MB), with "Skip
+    this time" (open the tabs on the current version now, take the update next start).
+  - Until the lookup ends, reopening tabs and New session wait; the place where the tabs will
+    appear says so ("Checking for a checked Claude Code update…" with the seconds left).
+    Preferably a click meanwhile is queued and carried out when the check ends, not refused.
+  - The lookup runs while Switch is still starting (reading sessions, drawing), and its answer is
+    remembered for a few hours, so most starts do not wait at all.
+  - **One call, one configurable address** (Settings): by default GitHub; the owner points it at
+    his own Forgejo, where it answers at once. That one manifest answers both questions: the
+    newest Switch and the Claude Code versions the check passed. `hub.txt` is the shared manifest
+    of the owner's Hub launcher with a grammar fixed in Hub's parser (`tools/write-hub-txt.ps1`,
+    copied from Kaan88/mdhub), so Claude Code's list goes there only if that parser ignores unknown
+    lines; otherwise a small manifest of Switch's own at the same base address. The check
+    workflow writes the passed versions to it; the Forgejo copy is a mirror of it.
+  - Order when both have an update: Switch first, then Claude Code, then the tabs.
 
 - **Claude Code updated itself although the owner had switched updates off.** 2026-12-02 01:24:
   the native install replaced `~/.local/bin/claude.exe` with 2.1.334 and tabs showed "Update
