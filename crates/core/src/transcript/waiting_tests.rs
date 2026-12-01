@@ -67,7 +67,9 @@ fn a_waiting_notice_is_not_a_finish_even_when_the_agents_own_file_ends_with_its_
     let agent = agent(&reader);
     assert!(agent.waiting);
     assert_eq!(agent.end, None);
-    assert!(!agent.recently_written);
+    assert_eq!(agent.wait_source, Some(WaitSource::Notice));
+    // Its file was just written: the stale-wait rule in the app reads this for a session with no tab.
+    assert!(agent.recently_written);
 }
 
 #[test]
@@ -159,6 +161,7 @@ fn open_launches_in_its_own_file_after_the_final_answer_mean_waiting_without_any
     let reader = open(&folder, &lines(0..2), AGENT);
     let agent = agent(&reader);
     assert!(agent.waiting, "a Monitor started and never closed, then its hand-back and answer");
+    assert_eq!(agent.wait_source, Some(WaitSource::OwnFile));
     assert_eq!(agent.end, None);
 }
 
@@ -321,4 +324,63 @@ fn a_notice_after_a_stop_counts_when_a_message_revived_the_agent_between() {
     let folder = Folder::new("revived");
     let reader = open(&folder, &session, &without_monitor());
     assert!(agent(&reader).waiting);
+}
+
+#[test]
+fn a_record_after_the_handback_does_not_undo_its_end_of_turn() {
+    let folder = Folder::new("handback-trailer");
+    let user = USER_SHAPE.replace("a55e7a9e32e29895a", ID);
+    let reader = open(&folder, &format!("{}{user}", lines(0..2)), HANDBACK);
+    let trailer = json!({"isSidechain":true,"type":"attachment","attachment":{"type":"prompt_snapshot"}});
+    append(
+        &folder.agent_file(),
+        &format!(
+            "{trailer}
+"
+        ),
+    );
+    let mut reader = reader;
+    reader.poll().unwrap();
+    assert!(agent(&reader).waiting);
+}
+
+#[test]
+fn a_message_by_the_agents_name_revives_it_like_one_by_its_id() {
+    let named = lines(0..1).replace(r#""run_in_background":true"#, r#""run_in_background":true,"name":"mdplay""#);
+    assert!(named.contains("mdplay"));
+    let send = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"SendMessage","input":{"to":"mdplay"}}]}});
+    let session = format!(
+        "{named}{}{}{}{send}
+{}",
+        lines(1..2),
+        lines(2..3),
+        stop_records(),
+        lines(3..4)
+    );
+    let folder = Folder::new("revived-by-name");
+    let reader = open(&folder, &session, &without_monitor());
+    assert!(agent(&reader).waiting);
+    // The same history with no message stays stopped.
+    let session = format!("{named}{}{}{}{}", lines(1..2), lines(2..3), stop_records(), lines(3..4));
+    let folder = Folder::new("not-revived-by-name");
+    let reader = open(&folder, &session, &without_monitor());
+    assert_eq!(agent(&reader).end, Some((AgentEnd::Stopped, EndSource::Stop)));
+}
+
+#[test]
+fn a_stop_beats_the_own_file_fallback_when_no_notice_was_kept() {
+    let folder = Folder::new("stop-own");
+    let reader = open(&folder, &format!("{}{}", lines(0..2), stop_records()), AGENT);
+    let a = agent(&reader);
+    assert!(!a.waiting, "stopped by the user: its open launches do not make it wait");
+}
+
+#[test]
+fn a_sidecar_stop_mark_ends_a_wait_the_notice_alone_claims() {
+    let folder = Folder::new("sidecar-stop");
+    fs::write(folder.agent_file().with_extension("meta.json"), r#"{"stoppedByUser":true}"#).unwrap();
+    let reader = open(&folder, &lines(0..4), AGENT);
+    let a = agent(&reader);
+    assert!(!a.waiting);
+    assert_eq!(a.end, Some((AgentEnd::Stopped, EndSource::Sidecar)));
 }
