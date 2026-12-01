@@ -262,3 +262,67 @@ fn a_shell_is_never_resized_to_the_drawer_and_keeps_every_column() {
     assert!(f.app.set_shown_tab_chat(false));
     assert_eq!(f.tab().panes.get(shell).unwrap().screen.row_text(0).trim_end(), line);
 }
+
+#[test]
+fn keys_typed_for_the_shell_go_nowhere_once_claude_code_takes_the_drawer_back_until_a_click() {
+    // Review F6: the shell has the keyboard and Claude Code rings its bell (no card answers it).
+    let (mut f, shell) = idle_split();
+    f.app.pick_drawer_pane(shell);
+    assert!(f.chat().drawer_focus && !f.app.chat_takes_input());
+    let now = f.now;
+    f.chat().note_shell_input(now);
+    f.chat().react_at(Some(Reason::Bell), now);
+    assert_eq!(shown(&mut f), MAIN);
+    assert!(!f.chat().drawer_focus, "not Claude Code's prompt");
+    assert!(f.app.chat_takes_input(), "the keys come to Chat");
+    // ... where none is taken: no text, no paste, no Enter reaches the message box or the gate.
+    assert!(f.chat().shell_keys_notice().is_none(), "nothing said before a key went nowhere");
+    assert!(f.app.chat_paste(), "the paste is swallowed");
+    assert!(f.chat().editor.text.is_empty());
+    assert_eq!(f.chat().shell_keys_notice(), Some(SHELL_KEYS_HELD));
+    assert!(f.chat().hold_shell_key(), "every later key too");
+    // Long after the last key, the terminal still does not take the keyboard by itself.
+    assert!(f.chat().keeps_keyboard(now + Duration::from_secs(60)));
+    f.chat().question_failed("The question changed.");
+    assert!(!f.chat().drawer_focus);
+    assert!(f.writes().is_empty());
+    // A click lets Chat take keys again.
+    f.chat().release_shell_keys();
+    assert!(!f.chat().hold_shell_key() && f.chat().shell_keys_notice().is_none());
+
+    // With the keyboard outside the drawer (the message box clicked), nothing is held.
+    let (mut f, shell) = idle_split();
+    f.app.pick_drawer_pane(shell);
+    f.chat().drawer_focus = false;
+    let now = f.now;
+    f.chat().react_at(Some(Reason::Bell), now);
+    assert!(!f.chat().hold_shell_key());
+    // Nor when the user picks Claude's pane in the switcher: the keyboard goes there with it.
+    let (mut f, shell) = idle_split();
+    f.app.pick_drawer_pane(shell);
+    f.app.pick_drawer_pane(MAIN);
+    assert!(!f.chat().hold_shell_key() && f.chat().drawer_focus);
+}
+
+#[test]
+fn a_drag_or_reported_press_in_the_shell_ends_when_claude_code_takes_the_drawer_back() {
+    // Review F43: the release goes to Claude's terminal, so the shell would stay pressed.
+    let (mut f, shell) = idle_split();
+    f.app.pick_drawer_pane(shell);
+    let t = f.tab().panes.get_mut(shell).unwrap();
+    t.selecting = true;
+    t.reported = Some(mdshared_term::MouseButton::Left);
+    f.show(ASK_SINGLE);
+    f.pass(QUIET);
+    assert_eq!(shown(&mut f), MAIN);
+    let t = f.tab().panes.get(shell).unwrap();
+    assert!(!t.selecting && t.reported.is_none());
+    assert!(f.writes().is_empty(), "nothing to Claude's terminal");
+    // A shell the drawer shows keeps its drag.
+    let (mut f, shell) = idle_split();
+    f.app.pick_drawer_pane(shell);
+    f.tab().panes.get_mut(shell).unwrap().selecting = true;
+    f.pass(SECOND);
+    assert_eq!(shown(&mut f), shell);
+    assert!(f.tab().panes.get(shell).unwrap().selecting);
+}

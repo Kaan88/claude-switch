@@ -23,6 +23,10 @@ use crate::panes::{MAIN, PaneId};
 use crate::state::{AppState, Target};
 use crate::tabs::Tab;
 
+/// Said once a key typed for a shell was swallowed after Claude Code took the drawer back.
+pub(super) const SHELL_KEYS_HELD: &str =
+    "Claude Code took the terminal back from the shell: what you typed went nowhere. Click to type here.";
+
 /// The switcher's text size, the drawer label's.
 const SIZE: f32 = 11.5;
 /// A segment's padding beside its label.
@@ -51,15 +55,42 @@ impl Chat {
 
     /// The drawer shows Claude's terminal again. From a shell it lets go of the keyboard: the
     /// user's next key was meant for the shell, and on Claude Code's prompt a digit or Enter
-    /// answers. True when it was on a shell.
+    /// answers. Nor does the message box take it: with the keyboard in the shell, keys are held
+    /// until the user clicks (`shell_keys_held`), where Enter would send the rest of a shell
+    /// line to Claude. True when it was on a shell.
     pub(crate) fn drawer_back_to_claude(&mut self) -> bool {
         if self.drawer_pick == MAIN {
             return false;
+        }
+        if self.drawer_focus && self.drawer != Drawer::Closed {
+            self.shell_keys_held.get_or_insert(false);
         }
         self.drawer_pick = MAIN;
         self.drawer_scroll_x = None;
         self.drawer_focus = false;
         true
+    }
+
+    /// A key, a text or a paste for Chat while keys typed for a shell are held: swallowed, and
+    /// the composer says why. True when it was.
+    pub(crate) fn hold_shell_key(&mut self) -> bool {
+        match &mut self.shell_keys_held {
+            Some(noted) => {
+                *noted = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The user clicked: Chat takes keys again.
+    pub(crate) fn release_shell_keys(&mut self) {
+        self.shell_keys_held = None;
+    }
+
+    /// What the composer says after a key typed for a shell was swallowed.
+    pub(super) fn shell_keys_notice(&self) -> Option<&'static str> {
+        (self.shell_keys_held == Some(true)).then_some(SHELL_KEYS_HELD)
     }
 
     /// A key went to the shell the drawer shows: its view follows the cursor again, and the
@@ -232,6 +263,7 @@ impl AppState {
         }
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.drawer_back_to_claude();
+        chat.release_shell_keys();
         chat.drawer_pick = id;
         chat.drawer = Drawer::Manual;
         chat.drawer_focus = true;

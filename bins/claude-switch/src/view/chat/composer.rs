@@ -155,9 +155,12 @@ impl Chat {
             Some(card) if r == super::Reason::Menu => card,
             _ => r.label(),
         };
-        self.reason
-            .filter(|r| matches!(r, super::Reason::Permission | super::Reason::QuestionTerminal))
-            .map(super::Reason::label)
+        self.shell_keys_notice()
+            .or_else(|| {
+                self.reason
+                    .filter(|r| matches!(r, super::Reason::Permission | super::Reason::QuestionTerminal))
+                    .map(super::Reason::label)
+            })
             .or_else(|| (self.clipboard_restore.failed() && !self.locked()).then_some(super::clipboard::RESTORE_FAILED))
             .or(error)
             .or_else(|| self.recovery_notice())

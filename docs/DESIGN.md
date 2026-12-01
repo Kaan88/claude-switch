@@ -633,7 +633,13 @@ the shell manager, "Open terminal" or "Focus terminal", Press Enter and Stop, an
 shells are greyed and take no click while it asks. The drawer always opens on Claude's terminal,
 and Chat's layout starts on it each time; a closed shell takes the drawer back to it. Going back
 from a shell lets go of the keyboard (it goes to the message box): the next key was meant for the
-shell, and on Claude Code's prompt a digit or Enter answers. A key to a shell in the drawer also
+shell, and on Claude Code's prompt a digit or Enter answers. Nor does the message box take it
+when the shell had the keyboard: every key, text and paste is swallowed until the user clicks
+(`Chat::shell_keys_held`, review F6 of 2026-12-01), and once one was the composer says that
+Claude Code took the terminal back and to click to type there; the terminal does not take the
+keyboard by itself meanwhile. A drag or a press reported to a program in a shell the drawer no
+longer shows is ended on the next tick (`Tab::stop_hidden_shell_pointers`, F43): its release goes
+to the pane shown. A key to a shell in the drawer also
 counts as typing for a second (`keeps_keyboard`), so a drawer that opens for a permission does not
 take the keyboard then. While the drawer has the keyboard the gate writes nothing, whichever pane
 it shows, as before. A shell is never resized to the drawer: `Screen::resize` cuts lines and never
@@ -3352,7 +3358,15 @@ joined). Otherwise it cannot be told (a long reply quoting the footer with its `
 under a Markdown rule drawn full width), and Chat still holds every key, with a notice of its own:
 a line like the list's footer is just above the input, perhaps quoted, and Chat cannot tell which;
 if no list is open, send that message from the terminal, and Chat sends again once Claude's answer
-has pushed the line up. A generic card (a question or a permission prompt) presses no key while
+has pushed the line up. A terminal so short that every row from the top of the screen down to the
+input box has text (at most a footer's six rows and the eight under it, none a row only the
+conversation draws or a solid rule) and whose top row is in the footers' words only is held too, with its own notice to make the terminal taller
+or send from it (`BlockedSeen::Cut`, `Reason::ShortTerminal`; review F19 of 2026-12-01): a closed
+drawer dragged small keeps its terminal that size, and the footer's last row alone ("approve ·
+Esc to close") is no footer, with the list's rows in scrollback, so the screen would otherwise
+read as an empty prompt. No recorded screen is held; such a screen of the conversation costs a
+send, never a key. Not recorded at that size.
+A generic card (a question or a permission prompt) presses no key while
 that footer, wrapped anywhere, is where the live one would be; only the list's own card, which
 checks what it painted against the screen, sends keys then. Stop, Chat's generic Escape and every
 other Esc Chat writes on its own also refuse while any rows anywhere offer "Esc to approve n
