@@ -450,6 +450,20 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
+- **Claude Code updated itself although the owner had switched updates off.** 2026-12-02 01:24:
+  the native install replaced `~/.local/bin/claude.exe` with 2.1.334 and tabs showed "Update
+  installed · Restart to update". All four config folders had only `"autoUpdates": false` in
+  `.claude.json` (the old switch, not honoured by the native installer) and `"autoUpdatesChannel":
+  "latest"` in `settings.json`. Done by hand at the owner's request (02:18): 2.1.333 restored as
+  `claude.exe` (2.1.334 kept as `claude.exe.2.1.334.bak`, its copy still in
+  `~/.local/share/claude/versions/`), and `"DISABLE_AUTOUPDATER": "1"` added to the `env` of
+  `settings.json` in `~/.claude` and the idiot, kaankasim and kweb accounts (one key each, the old
+  files backed up). Tabs started 01:42, 01:57 and 02:11 still run 2.1.334 until restarted. For
+  Switch: show the Claude Code version each tab runs and warn when it is newer than the version
+  the send gate's recordings cover; offer the "updates off" choice in Settings (writes
+  `DISABLE_AUTOUPDATER` to each account through the settings sync), and check after a rollback
+  that the settings sync does not carry `autoUpdatesChannel` back.
+
 - **A running workflow disappears from the Agents page after a while.** Owner, 2026-12-02:
   class-compass session, run s46. Evidence: session `43f3e04a` (class-points-mockups2, a Switch
   tab). `s46-class-points-round2` (task `w45bj218p`, run `wf_a9633c49-dfa`) was launched at
