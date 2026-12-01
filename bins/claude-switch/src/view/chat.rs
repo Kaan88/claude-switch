@@ -460,6 +460,9 @@ pub struct Chat {
     #[cfg(test)]
     pub(super) scripted: bool,
     layout: Layout,
+    /// The height the notice bar last measured at the box's width, 0 without a notice; the layout
+    /// reserves it (`draw_chat_with` measures, the next layout takes it).
+    notice_h: f32,
 }
 
 impl Chat {

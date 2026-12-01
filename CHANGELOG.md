@@ -25,6 +25,7 @@
   note. Tabs started in that mode are told when the window opens (a hook line after a tool call), are
   asked for the note before a long turn ends, and a turn that runs past the hard limit is stopped after
   its current tool. The default, "At the threshold", works as before, with no hooks.
+- The session details use the toolkit's label and value grid (a long About text wraps), and the message box's notice is the toolkit's InfoBar: its text wraps and its buttons keep their actions.
 - Toolkit pieces replace hand-drawn ones: the delete rows of the session menu are in the error colour, "Open as…" has a heading per account, and the archive check boxes look like the toolkit's.
 - **Small fixes.** A notice queued behind a balloon Windows dropped now shows by itself, two Chat messages
   lost their stray spaces, and of two accounts that changed the same setting the newer edit is kept.

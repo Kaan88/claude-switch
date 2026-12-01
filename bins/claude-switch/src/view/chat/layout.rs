@@ -52,7 +52,20 @@ impl Layout {
     #[cfg(test)]
     pub fn new(area: Rect, panel: bool, drawer: bool, height: Option<f32>, chips: bool, notice: bool) -> Self {
         let left = super::composer::left_group(&super::composer::DEFAULT_CHIPS);
-        Self::with_shells(area, panel, drawer, height, chips, notice, false, false, 1, left, None, false)
+        Self::with_shells(
+            area,
+            panel,
+            drawer,
+            height,
+            chips,
+            if notice { super::composer::NOTICE_ESTIMATE } else { 0.0 },
+            false,
+            false,
+            1,
+            left,
+            None,
+            false,
+        )
     }
 
     /// The Details panel's width in `area`: nothing when it is hidden or the window too narrow.
@@ -87,7 +100,7 @@ impl Layout {
         drawer: bool,
         height: Option<f32>,
         chips: bool,
-        notice: bool,
+        notice: f32,
         shell_chip: bool,
         reveal: bool,
         lines: usize,
@@ -109,7 +122,7 @@ impl Layout {
         let wide = area.w >= 900.0 || panel_w > 0.0;
         let stacked = measure - 2.0 * BOX_PAD < super::composer::toolbar_one_line(wide, left);
         let chips_h = if chips { 46.0 } else { 0.0 };
-        let notice_h = if notice { 30.0 } else { 0.0 };
+        let notice_h = notice.max(0.0);
         let toolbar_h = if stacked { 64.0 } else { 34.0 };
         let shell_h = if shell_chip { 24.0 } else { 0.0 };
         // The box's margins (4 above, 12 below, where its shadow falls) and padding (6 above,
@@ -185,14 +198,14 @@ mod tests {
 
     fn box_for(area: Rect, drawer: bool, lines: usize) -> Layout {
         let left = super::super::composer::left_group(&super::super::composer::DEFAULT_CHIPS);
-        Layout::with_shells(area, false, drawer, None, false, false, false, false, lines, left, None, false)
+        Layout::with_shells(area, false, drawer, None, false, 0.0, false, false, lines, left, None, false)
     }
 
     #[test]
     fn a_new_sessions_box_is_in_the_middle_with_room_for_the_greeting_and_the_starts() {
         let left = super::super::composer::left_group(&super::super::composer::DEFAULT_CHIPS);
         let at =
-            |area: Rect| Layout::with_shells(area, false, false, None, false, false, false, false, 1, left, None, true);
+            |area: Rect| Layout::with_shells(area, false, false, None, false, 0.0, false, false, 1, left, None, true);
         let area = Rect::new(0.0, 80.0, 1100.0, 800.0);
         let l = at(area);
         let usual = box_for(area, false, 1);

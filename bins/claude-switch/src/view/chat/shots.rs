@@ -494,6 +494,23 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             );
             (demo, st, later)
         }
+        "notice" | "notice-wake" | "notice-unsaved" => {
+            // The composer's notice bar with its buttons: a check that can be overridden, a tab
+            // that could not be woken, and a notice that wraps in the narrow window.
+            let demo = Transcript::new_showcase(Some(BENCH)).unwrap();
+            let (mut st, id) = shots::chat_window(dark, &demo);
+            let later = shots::show(&mut st, id, shots::IDLE, now);
+            let chat = &mut pane(&mut st, id).chat;
+            match state {
+                "notice" => {
+                    chat.error = Some(super::submission::CHECK);
+                    chat.last_gate = Some(super::Gate::Check);
+                }
+                "notice-wake" => chat.wake_note = Some(super::WakeNote::Stuck),
+                _ => chat.error = Some(super::clipboard::UNSAVED),
+            }
+            (demo, st, later)
+        }
         "incoming" => {
             use serde_json::json;
             let demo = Transcript::new_empty().unwrap();
@@ -721,6 +738,9 @@ fn chat_shots() {
         "tall-permission",
         "new-session-card",
         "queued",
+        "notice",
+        "notice-wake",
+        "notice-unsaved",
         "denied-under-card",
         "form",
         "menu",

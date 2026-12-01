@@ -1,5 +1,6 @@
 use claude_switch_core::transcript::ChatInfo;
 use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::infobar::{ActionKind, Hit, InfoBar, Look, Severity, draw_infobar_with};
 use mdshared_ui::theme::Palette;
 
 use super::{Chat, Chip, Control, Drawer, Gate, commands, editor, paint::button, popups, submission};
@@ -72,6 +73,77 @@ fn chip_width(control: Control) -> f32 {
         Control::Clear => 44.0,
         _ => 32.0,
     }
+}
+/// The room the notice's bar needs above the toolbar when its text is not known yet (the first
+/// frame of a notice, before `notice_height` has measured the real bar).
+pub(super) const NOTICE_ESTIMATE: f32 = 30.0;
+
+/// The composer's notice as the toolkit's InfoBar (owner, 2026-12-01: the toolkit's piece
+/// replaces the hand-drawn strip), and the control each action id (its index) stands for. The
+/// buttons are the ones the strip had, left to right in the order it put them right to left;
+/// the text wraps, so the bar is as tall as it needs and the layout takes its height.
+pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<Control>)> {
+    let note = chat.notice(info)?;
+    let restore_failed = note == super::clipboard::RESTORE_FAILED;
+    // In the order the strip added them: the first is rightmost.
+    let mut add: Vec<(&str, Control)> = Vec::new();
+    let consent = note == super::clipboard::UNSAVED && chat.clipboard_offer.is_some() && !chat.locked();
+    if let Some(note) = chat.wake_note {
+        match note {
+            super::WakeNote::Stuck => {
+                add.push(("Try again", Control::WakeAgain));
+                add.push(("Close tab", Control::CloseAsleep));
+            }
+        }
+    } else if restore_failed {
+        add.push(("Dismiss", Control::DismissClipboardNotice));
+    } else if consent {
+        add.push((SEND_WITHOUT_BACKUP, Control::SendWithoutClipboardBackup));
+    } else if chat.enter_only() {
+        add.push(("Cancel", Control::CancelSend));
+        if chat.reason.is_none() {
+            add.push(("Press Enter", Control::PressEnter));
+        }
+    } else if chat.locked() {
+        if chat.cancellable_wait() {
+            add.push(("Cancel", Control::CancelSend));
+        }
+        if chat.queue.is_some() {
+            add.push(("Send now", Control::SendNow));
+            if chat.last_gate == Some(Gate::Running)
+                && chat.can_stop(info)
+                && let Some(turn) = chat.stop_turn
+            {
+                add.push(("Stop", Control::Stop(turn.0, turn.1)));
+            }
+        }
+    } else if chat.error == Some(submission::CHECK) && chat.last_gate == Some(Gate::Check) && chat.reason.is_none() {
+        add.push(("Send anyway", Control::Override));
+    } else if chat.last_gate == Some(Gate::Running)
+        && chat.can_stop(info)
+        && let Some(turn) = chat.stop_turn
+    {
+        add.push(("Stop", Control::Stop(turn.0, turn.1)));
+    }
+    let severity = if chat.error.is_some() || restore_failed { Severity::Warning } else { Severity::Info };
+    let mut bar = InfoBar::new(severity, "", note).closable(false).inline_actions(true);
+    let mut controls = Vec::new();
+    for (label, control) in add.into_iter().rev() {
+        let kind = match control {
+            Control::CancelSend | Control::DismissClipboardNotice => ActionKind::Subtle,
+            Control::SendNow | Control::PressEnter | Control::WakeAgain => ActionKind::Accent,
+            _ => ActionKind::Secondary,
+        };
+        bar = bar.action_with(controls.len() as u32, label, kind);
+        controls.push(control);
+    }
+    Some((bar, controls))
+}
+
+/// The notice's height in the layout (its bar and the 2 px around it) in a box `width` wide, or
+/// 0 without a notice.
+pub(super) fn notice_height(p: &mut Painter, chat: &Chat, info: &ChatInfo, width: f32) -> f32 {
+    notice_bar(chat, info).map_or(0.0, |(bar, _)| bar.height(p, (width - 4.0).max(0.0)).ceil() + 4.0)
 }
 
 /// What the left group takes on the toolbar's line: its chips but the permission mode (shown
@@ -472,57 +544,15 @@ impl Draw<'_> {
     }
 
     fn notice(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo) {
-        let Some(note) = chat.notice(info) else { return };
+        let Some((bar, controls)) = notice_bar(chat, info) else { return };
         let r = chat.layout.notice.inset(2.0);
-        let restore_failed = note == super::clipboard::RESTORE_FAILED;
-        p.rbox(r, 5.0, if chat.error.is_some() || restore_failed { self.pal.warn_bg } else { self.pal.bar });
-        let consent_width = (note == super::clipboard::UNSAVED && chat.clipboard_offer.is_some() && !chat.locked())
-            .then(|| p.measure(Face::Semibold, PILL_FONT, SEND_WITHOUT_BACKUP) + 18.0);
-        let mut x = r.right() - 3.0;
-        let mut add = |text: &str, w: f32, control| {
-            x -= w;
-            self.hit(p, Rect::new(x, r.y + 2.0, w, r.h - 4.0), text, control, false);
-            x -= 4.0;
-        };
-        if let Some(note) = chat.wake_note {
-            match note {
-                super::WakeNote::Stuck => {
-                    add("Try again", 76.0, Control::WakeAgain);
-                    add("Close tab", 74.0, Control::CloseAsleep);
-                }
+        let hover = controls.iter().position(|c| self.hover == Some(Target::Chat(*c))).map(|i| Hit::Action(i as u32));
+        draw_infobar_with(p, self.pal, r, &bar, Look { hover, ..Look::default() });
+        for (id, rect) in bar.parts(p, r).actions {
+            if let Some(&control) = controls.get(id as usize) {
+                self.hits.push((rect, Target::Chat(control)));
             }
-        } else if restore_failed {
-            add("Dismiss", 66.0, Control::DismissClipboardNotice);
-        } else if let Some(w) = consent_width {
-            add(SEND_WITHOUT_BACKUP, w.min(r.w - 6.0), Control::SendWithoutClipboardBackup);
-        } else if chat.enter_only() {
-            add("Cancel", 54.0, Control::CancelSend);
-            if chat.reason.is_none() {
-                add("Press Enter", 94.0, Control::PressEnter);
-            }
-        } else if chat.locked() {
-            if chat.cancellable_wait() {
-                add("Cancel", 54.0, Control::CancelSend);
-            }
-            if chat.queue.is_some() {
-                add("Send now", 76.0, Control::SendNow);
-                if chat.last_gate == Some(Gate::Running)
-                    && chat.can_stop(info)
-                    && let Some(turn) = chat.stop_turn
-                {
-                    add("Stop", 47.0, Control::Stop(turn.0, turn.1));
-                }
-            }
-        } else if chat.error == Some(submission::CHECK) && chat.last_gate == Some(Gate::Check) && chat.reason.is_none()
-        {
-            add("Send anyway", 100.0, Control::Override);
-        } else if chat.last_gate == Some(Gate::Running)
-            && chat.can_stop(info)
-            && let Some(turn) = chat.stop_turn
-        {
-            add("Stop", 47.0, Control::Stop(turn.0, turn.1));
         }
-        p.text(Face::Ui, 11.5, r.x + 7.0, r.cy(), note, self.pal.text, (x - r.x - 11.0).max(0.0));
     }
 
     /// Send reads "Queue" while a send would queue and the toolbar has the room for the wider
@@ -1067,7 +1097,7 @@ mod tests {
         let area = Rect::new(0.0, 0.0, 1100.0, 480.0);
         let left = left_group(&chips);
         assert!(left < left_group(&DEFAULT_CHIPS));
-        let layout = Layout::with_shells(area, true, false, None, false, false, false, false, 1, left, None, false);
+        let layout = Layout::with_shells(area, true, false, None, false, 0.0, false, false, 1, left, None, false);
         assert!(!layout.stacked);
         let chat = Chat { layout, ..Default::default() };
         let mut hits = Vec::new();
@@ -1103,7 +1133,7 @@ mod tests {
             false,
             None,
             false,
-            false,
+            0.0,
             false,
             false,
             1,

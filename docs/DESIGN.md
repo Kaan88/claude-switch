@@ -4063,6 +4063,8 @@ width, so neither the animation nor a ticking counter moves the line. Stop uses 
 fresh-turn safety checks as the composer and
 is inactive when those checks fail.
 
+The composer's notice (this one, Cancel, Send now, Stop, Press Enter, Try again) is the toolkit's InfoBar with its actions in the same order and with the same controls; its text wraps and the layout takes the bar's measured height (`Chat::notice_h`, measured in `draw_chat_with` at the box's width), where it was a fixed 30 px strip.
+
 **Shells** uses only `Bash` and `PowerShell` calls whose successful paired result names a task ID
 and output path: one that asked to run in the background ("Command running in background with
 ID: ..."), and one Claude Code moved there while it ran ("Command did not complete within its

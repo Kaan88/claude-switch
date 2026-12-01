@@ -5,12 +5,14 @@ use claude_switch_core::{App, Refusal};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::infobar::{InfoBar, Severity, draw_infobar};
 use mdshared_ui::overlay::draw_dialog_button;
+use mdshared_ui::propgrid::{self, PropGrid};
 
 use crate::list::{ago, now_ms};
 use crate::state::{AppState, Target};
 
 const PAD: f32 = 24.0;
-const LABEL_W: f32 = 104.0;
+/// The grid row (counting from 0) whose value is drawn by hand: "Last ran as", with its dot.
+const LAST_RAN_AS: usize = 4;
 
 #[derive(Default)]
 pub struct Scroll {
@@ -57,6 +59,8 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         ("Last active", when),
         ("Size", mdshared_app::fmt::size(s.bytes)),
         ("Last ran in", if s.last_app == App::Cli { "the CLI".into() } else { "the desktop app".into() }),
+        // Its value has a colour dot and is drawn over the empty cell below; the row is here so the label column fits it.
+        ("Last ran as", String::new()),
     ];
     if s.archived {
         facts.push(("Desktop archive", "yes".into()));
@@ -67,22 +71,34 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     if let Some(about) = st.meaning_summary(&s.id) {
         facts.push(("About", about.to_owned()));
     }
-    for (label, value) in facts {
-        p.text(Face::Ui, 12.0, x, y + 9.0, label, pal.muted, LABEL_W - 8.0);
-        p.text(Face::Ui, 13.0, x + LABEL_W, y + 9.0, &value, pal.text, w - LABEL_W);
-        y += 22.0;
+    facts.push(("Session", s.id.clone()));
+    // The toolkit's grid measures the label column and wraps a long value (an About text). The
+    // "Last ran as" value has a colour dot, so the grid holds an empty cell and the dot and name
+    // are drawn in it.
+    let mut grid = PropGrid::new();
+    for (label, value) in &facts {
+        grid.row(label, value);
     }
-    p.text(Face::Ui, 12.0, x, y + 9.0, "Last ran as", pal.muted, LABEL_W - 8.0);
-    if let Some(slug) = &last {
-        p.rbox(Rect::new(x + LABEL_W, y + 4.0, 10.0, 10.0), 5.0, st.account_color(slug));
-        p.text(Face::Ui, 13.0, x + LABEL_W + 16.0, y + 9.0, &st.account_name(slug), pal.text, w - LABEL_W - 16.0);
-    } else {
-        p.text(Face::Ui, 13.0, x + LABEL_W, y + 9.0, "Unknown", pal.muted, w - LABEL_W);
+    let layout = propgrid::measure(p, &pal, &grid, x, y, w);
+    propgrid::draw(p, &pal, &grid, &layout, false);
+    if let Some(cell) = layout.place(LAST_RAN_AS).map(|place| place.value) {
+        let cy = cell.y + propgrid::line_height(p) / 2.0;
+        if let Some(slug) = &last {
+            p.rbox(Rect::new(cell.x, cy - 5.0, 10.0, 10.0), 5.0, st.account_color(slug));
+            p.text(
+                Face::Ui,
+                propgrid::TEXT,
+                cell.x + 16.0,
+                cy,
+                &st.account_name(slug),
+                pal.text,
+                (cell.w - 16.0).max(0.0),
+            );
+        } else {
+            p.text(Face::Ui, propgrid::TEXT, cell.x, cy, "Unknown", pal.muted, cell.w);
+        }
     }
-    y += 22.0;
-    p.text(Face::Ui, 12.0, x, y + 9.0, "Session", pal.muted, LABEL_W - 8.0);
-    p.text(Face::Mono, 11.5, x + LABEL_W, y + 9.0, &s.id, pal.faint, w - LABEL_W);
-    y += 36.0;
+    y += layout.height + 14.0;
     y = crate::conversation_draw::size(st, p, x, y, w);
     y = crate::folder_defaults::draw_details(st, p, x, y, w, &s.cwd, s.last_app);
 
