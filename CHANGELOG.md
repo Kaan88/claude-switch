@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.11 (2026-12-01)
 
 - **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's
   terminal drawer, "Claude · tiles · server", to look at and type into a shell without leaving Chat.
