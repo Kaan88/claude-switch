@@ -517,7 +517,7 @@ as the second account, Windows Terminal, the desktop hand-over.
      process has grown past a limit comes back smaller.
   4. **Share MCP servers between tabs.** Each tab starts its own; run a server once and connect the
      tabs over HTTP where the server supports it (~65 MB a tab here).
-- **Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
+- **Done (this branch, wrap; the sideways-scroll toggle was left out as the owner said): Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
   at the right edge). The patch view of an edit (line numbers, +/- and the changed text) cuts lines
   that are wider than the column. Wrap them instead: continuation rows keep the +/- background, are
   indented under the text (not under the number), and carry no line number; a long word or URL breaks

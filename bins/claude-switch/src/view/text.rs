@@ -98,6 +98,26 @@ impl TextLayout {
         self.layout.height() / self.scale
     }
 
+    /// The vertical extent (top, bottom, in points) of each line of `raw` as laid out, wrapped
+    /// continuations included: a diff's rows when its lines wrap. `raw` is the text shaped.
+    pub fn paragraph_spans(&self, raw: &str) -> Vec<(f32, f32)> {
+        let mut at = 0;
+        raw.split('\n')
+            .map(|line| {
+                let (from, to) = (at, at + line.len());
+                at = to + 1;
+                let a = Cursor::from_byte_index(&self.layout, from, Affinity::Downstream);
+                let b = Cursor::from_byte_index(&self.layout, to, Affinity::Upstream);
+                let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+                for (r, _) in Selection::new(a, b).geometry(&self.layout) {
+                    top = top.min(r.y0 as f32);
+                    bottom = bottom.max(r.y1 as f32);
+                }
+                if top > bottom { (0.0, 0.0) } else { (top / self.scale, bottom / self.scale) }
+            })
+            .collect()
+    }
+
     pub fn at(&self, x: f32, y: f32) -> usize {
         Cursor::from_point(&self.layout, x * self.scale, y * self.scale).index()
     }
@@ -153,5 +173,25 @@ mod tests {
         let pal = &mdshared_ui::theme::DARK;
         let text = TextLayout::new(raw, pal, 1.0, 400.0, 13.0, None, true);
         assert!(text.links.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_line_takes_more_rows_and_the_next_line_starts_below_it() {
+        let pal = &mdshared_ui::theme::DARK;
+        let long = "x".repeat(200);
+        let raw = format!("short\n{long}\nshort");
+        let text = TextLayout::spaced(&raw, pal, 1.0, 200.0, 12.0, 1.6);
+        let spans = text.paragraph_spans(&raw);
+        assert_eq!(spans.len(), 3);
+        let row = spans[0].1 - spans[0].0;
+        assert!(row > 15.0 && row < 25.0, "{row}");
+        assert!(spans[1].1 - spans[1].0 > 2.5 * row, "a 200-character word breaks over several rows");
+        assert!(spans[2].0 >= spans[1].1 - 0.5 && spans[1].0 >= spans[0].1 - 0.5);
+        assert!((spans[2].1 - text.height()).abs() < 1.0);
     }
 }

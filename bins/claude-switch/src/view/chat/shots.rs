@@ -203,7 +203,7 @@ fn waiting_screen(cols: usize) -> String {
 fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
     let now = Instant::now() + Duration::from_secs(1);
     let (demo, mut st, later) = match state {
-        "conversation" | "steps" | "scrolled" | "pointing" => {
+        "conversation" | "steps" | "long-diff" | "scrolled" | "pointing" => {
             // Scrolled back needs a conversation longer than the window: a second, short turn.
             let more = (state == "scrolled").then_some((
                 "Does the counter survive a restart?",
@@ -220,9 +220,22 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             if state == "conversation" {
                 pane(&mut st, id).chat.editor.set("Now add elevation tiles to the same cache".into());
             }
-            if state == "steps" {
+            if state == "steps" || state == "long-diff" {
                 // The run of calls with its failed call, and the edit, opened as a click would.
                 let pane = pane(&mut st, id);
+                if state == "long-diff" {
+                    // Lines wider than the column: a table row, a URL without a break.
+                    for item in pane.model.items.values_mut() {
+                        if let ItemKind::Tool { card: Some(ToolCard::Edit { lines, patch, .. }), .. } = &mut item.kind {
+                            *patch = None;
+                            *lines = vec![
+                                "− | Old row | a long cell that does not fit | another long cell that does not fit | end |".into(),
+                                "+ | New row | a long cell that does not fit | another long cell that does not fit | end |".into(),
+                                "+ see https://example.test/a/very/long/path/without/any/break/that/goes/on/and/on/and/on/forever?x=1".into(),
+                            ];
+                        }
+                    }
+                }
                 let ids: Vec<_> = pane
                     .model
                     .items
@@ -648,6 +661,7 @@ fn chat_shots() {
     let states = [
         "conversation",
         "steps",
+        "long-diff",
         "question",
         "preview",
         "preview-hover",
