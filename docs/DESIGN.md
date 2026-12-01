@@ -4156,8 +4156,9 @@ prompt row (`screen::clean_prompt`) only as one unbroken faint run starting at t
 as the CLI's fixed hints (`Try "…"`, `<…>`, an ellipsis, "for shortcuts"). It shows as a chip in
 the empty composer; the chip or Tab fills the draft. Nothing is sent: no Tab reaches the CLI.
 The message box shows three lines when empty and grows with the draft's wrapped rows up to 40% of
-the chat column, then scrolls. The terminal drawer is sized against the smallest box, so typing
-never resizes the terminal; a window too short to keep 80 px of conversation gets the two-line box.
+the chat column, then scrolls. The terminal drawer is sized against the smallest box and a fixed
+30 px for the notice, so typing, or a notice that comes, goes or wraps, never resizes the terminal
+(a taller notice takes from the conversation); a window too short to keep 80 px of conversation gets the two-line box.
 Demo shows the waiting state, and its composer writes only to the synthetic terminal screen.
 
 ## Text fields

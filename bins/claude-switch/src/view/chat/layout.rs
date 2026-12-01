@@ -18,6 +18,8 @@ pub const MAX_SHARE: f32 = 0.4;
 /// `composer::editor`), and the editor shows `(h - 4) / LINE` rows.
 /// The editor's height in a cramped window: about two lines.
 const COMPACT_EDITOR: f32 = 46.0;
+/// The notice height the drawer is sized against, whatever the notice measures (R3-N2).
+const NOTICE_ALLOWANCE: f32 = 30.0;
 /// The conversation height the three-line box gives way to.
 const MIN_CONVERSATION: f32 = 80.0;
 
@@ -130,8 +132,12 @@ impl Layout {
         let chrome = 30.0 + chips_h + toolbar_h + notice_h + shell_h;
         // The drawer is sized against the smallest box, so a growing draft never resizes the terminal.
         let wanted = chrome + COMPACT_EDITOR;
+        // And against a fixed allowance for the notice, not its measured height: a notice that
+        // comes, goes or wraps while the gate waits for an echo or "Press Enter" must not resize
+        // Claude Code's terminal then (round 3, R3-N2). A taller notice takes from the conversation.
+        let sized = wanted - notice_h + NOTICE_ALLOWANCE;
         let drawer_h = if drawer {
-            let available = (area.h - wanted - 70.0 - 24.0).max((area.h - wanted - 24.0).min(area.h * 0.37));
+            let available = (area.h - sized - 70.0 - 24.0).max((area.h - sized - 24.0).min(area.h * 0.37));
             height.unwrap_or(area.h * 0.4).clamp(0.0, available.max(0.0))
         } else {
             0.0
@@ -253,5 +259,20 @@ mod tests {
         let cramped = box_for(tiny, false, 1);
         assert_eq!(cramped.editor.h, COMPACT_EDITOR);
         assert!(cramped.composer.h <= tiny.h);
+    }
+
+    /// Round 3, R3-N2: a notice that comes, goes or wraps never resizes a drawer at its limit
+    /// (and so Claude Code's terminal), also while the gate waits for an echo.
+    #[test]
+    fn a_notice_never_resizes_the_drawer() {
+        let left = super::super::composer::left_group(&super::super::composer::DEFAULT_CHIPS);
+        let area = Rect::new(0.0, 80.0, 760.0, 400.0);
+        let with = |notice: f32| {
+            Layout::with_shells(area, false, true, Some(1000.0), false, notice, false, false, 1, left, None, false)
+        };
+        let none = with(0.0);
+        for notice in [30.0, 52.0, 74.0] {
+            assert_eq!(with(notice).drawer, none.drawer, "notice {notice}");
+        }
     }
 }
