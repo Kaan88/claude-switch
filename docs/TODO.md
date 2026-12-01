@@ -472,11 +472,13 @@ as the second account, Windows Terminal, the desktop hand-over.
   heading after it (`side/workflows.rs:216`, called from `side/paint.rs:595`; screenshots
   `12-workflows-*` show the empty "Agents" heading above). Wanted: running and waiting workflows
   sorted in with the running agents, finished ones with the finished.
-- **"Clock still shows."** Not yet clear which clock: no earlier request about a clock was found in
-  the TODO, CHANGELOG, DESIGN or recent sessions. Candidates: the elapsed time on an agent card that
-  keeps counting (a Waiting agent keeps its timer: `agent_card.rs`, test "a waiting agent still
-  counts its time"), the workflow row's elapsed time, or a time in the tab or title bar. Ask the
-  owner which, with a screenshot.
+- **The message time beside Copy and Branch never disappears.** The owner means Chat's small time
+  under each prompt and answer (added in 0.1.10 with the message buttons). DESIGN ("In Chat a small,
+  muted time sits under each prompt and answer…") makes the time permanent and only the buttons
+  hover-only (shown while the pointer is over the message or its footer, and always under the
+  newest answer). Wanted: the time shows and hides with the buttons. Find the footer drawing in
+  Chat (the time comes first where there are buttons) and tie the time to the buttons' visibility;
+  update that DESIGN paragraph.
 - **Session list: the account dot shows only while a session runs (or is unseen).** `list.rs:359`
   draws the dot only `if flags.running || flags.unseen`, coloured by the tab's or running record's
   account. Wanted: the account dot always (for a stopped session, the account it last ran as:
