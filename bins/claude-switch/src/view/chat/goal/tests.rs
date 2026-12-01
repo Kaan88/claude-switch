@@ -3142,3 +3142,83 @@ GOAL STATUS: MET",
         assert!(f.app.marks.goal(OLD).is_some(), "{name}");
     }
 }
+
+/// The rollover's ask for the agent's note is due in the tab (agent mode, `auto_handover::Note`).
+fn ask_note(f: &mut Live) {
+    f.app.config.compact.trigger = claude_switch_core::rollover::Mode::Agent;
+    let now = f.now;
+    f.tab().auto.note = Some(crate::auto_handover::Note::Ask { session: OLD.into(), percent: 95, since: now });
+}
+
+/// The window's tick for the rollover's ask.
+fn rollover_tick(f: &mut Live, time: Duration) -> bool {
+    f.pass(time);
+    let now = f.now;
+    f.app.rollover_ask_tick(now, true)
+}
+
+fn ask_paste() -> Vec<Vec<u8>> {
+    vec![format!("\x1b[200~{}\x1b[201~", claude_switch_core::rollover::ask(95)).into_bytes()]
+}
+
+/// Review F1 and F2 (2026-12-01): the ask was read as "not taken" while it waited for its echo,
+/// so it was never marked asked and went again after every reply; and in a tab with a goal it
+/// was made the goal's reminder, so its Enter counted as one and its prompt paused the goal.
+#[test]
+fn the_rollover_ask_is_followed_to_its_enter_and_reports_to_no_goal() {
+    use crate::auto_handover::Note;
+    let mut f = live();
+    set(&mut f);
+    ask_note(&mut f);
+    assert!(rollover_tick(&mut f, SECOND), "the ask is typed");
+    assert_eq!(f.writes(), ask_paste());
+    assert!(matches!(f.tab().auto.note, Some(Note::Sending { .. })), "on its way, not yet asked");
+    assert!(!rollover_tick(&mut f, SECOND / 10) && f.writes().is_empty(), "no Enter before the echo");
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95));
+    assert!(rollover_tick(&mut f, SECOND / 10));
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(matches!(f.tab().auto.note, Some(Note::Asked { .. })), "asked once its Enter went");
+    assert!(f.chat().editor.text.is_empty() && f.chat().error.is_none(), "the box is the user's again");
+    assert_eq!(f.tab().goal_sending, None, "no reminder of the goal's is on its way");
+    // Its turn: the ask is in the transcript as a prompt; it is no message of the user's.
+    f.show(WORKING_TOOL);
+    prompt(&mut f, 100, &claude_switch_core::rollover::ask(95));
+    answer(&mut f, 150, "Parser done; next the writer.\n\nROLLOVER: READY");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    let g = goal(&mut f);
+    assert_eq!((g.status, g.nudges, g.hold), (Status::Active, 0, Some(WAIT_ROLLOVER)));
+    assert!(f.writes().is_empty(), "the goal waits for the rollover");
+    assert!(!rollover_tick(&mut f, SECOND) && f.writes().is_empty(), "asked once");
+}
+
+#[test]
+fn the_rollover_ask_goes_in_a_tab_whose_goal_is_paused() {
+    use crate::auto_handover::Note;
+    let mut f = live();
+    set(&mut f);
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    assert!(!goal(&mut f).active());
+    ask_note(&mut f);
+    assert!(rollover_tick(&mut f, SECOND));
+    assert_eq!(f.writes(), ask_paste());
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95));
+    rollover_tick(&mut f, SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "entered, not taken back as a paused goal's reminder");
+    assert!(matches!(f.tab().auto.note, Some(Note::Asked { .. })));
+}
+
+/// Review F5: an ask that cannot be sent (here Chat is off) no longer holds the rollover for good.
+#[test]
+fn an_ask_that_cannot_be_sent_gives_way_to_the_rollover_without_a_note() {
+    use crate::auto_handover::{ASK_WAIT, Note};
+    let mut f = live();
+    ask_note(&mut f);
+    f.chat().enabled = false;
+    assert!(!rollover_tick(&mut f, SECOND) && f.writes().is_empty());
+    assert!(matches!(f.tab().auto.note, Some(Note::Ask { .. })));
+    assert!(rollover_tick(&mut f, ASK_WAIT));
+    assert_eq!(f.tab().auto.note, Some(Note::Ready { session: OLD.into(), note: None }));
+    assert!(f.writes().is_empty());
+}

@@ -307,12 +307,6 @@ impl AppState {
             dialog.models = vec!["demo/summary-fast".into(), "demo/summary-thorough".into()];
             self.compact.models = Some(dialog.models.clone());
         } else {
-            if let Source::Real(roots) = &self.source {
-                let cli_dir =
-                    account.and_then(|a| claude_switch_core::account(&self.config, a).ok()).map(|a| a.cli_dir.clone());
-                let set = self.config.compact.auto_percent;
-                crate::auto_handover::log_handover(roots, "dialog", &dialog.session, cli_dir.as_deref(), set);
-            }
             dialog.load(self, false);
         }
         self.dialog = Some(Dialog::Compact(Box::new(dialog)));
@@ -547,6 +541,15 @@ impl Compact {
             }
         }
         self.phase = Phase::Setup;
+        // Logged when Make is pressed: opening the dialog (also from a usage warning, or by an
+        // automatic start that asks first and logs itself) starts nothing (review F25).
+        let cli_dir = self
+            .accounts
+            .get(self.account)
+            .and_then(|(slug, _)| claude_switch_core::account(&st.config, slug).ok())
+            .map(|a| a.cli_dir.clone());
+        let set = st.config.compact.auto_percent;
+        crate::auto_handover::log_handover(roots, "dialog", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         let roots = roots.clone();
         self.job = Job::start(st.wake_fn(), move |cancel, _| {

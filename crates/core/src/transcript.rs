@@ -65,6 +65,10 @@ pub enum ToolState {
     Failed,
 }
 
+/// The newest records of a transcript's tail: what the chat says, the final answer of its latest
+/// ended turn (where and what), and the newest Stop hook feedback in that turn.
+pub type TailTurn = (ChatInfo, Option<(u64, String)>, Option<u64>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
     Compaction,
@@ -257,10 +261,25 @@ impl Reader {
     /// delivery, which is the record that ended the turn, with no tool call or other answer after
     /// it. What the rollover watcher reads a marker from.
     pub fn chat_tail_answer(path: &Path, chunk_bytes: usize) -> io::Result<(ChatInfo, Option<(u64, String)>)> {
+        Self::chat_tail_turn(path, chunk_bytes).map(|(info, answer, _)| (info, answer))
+    }
+
+    /// As [`chat_tail_answer`](Self::chat_tail_answer), with where the newest "Stop hook feedback"
+    /// of the latest turn is recorded: a blocking Stop hook sent Claude back to work there. Claude
+    /// Code writes that record after the answer it blocked and before the next one, and it does
+    /// not move [`ChatInfo::latest`].
+    pub fn chat_tail_turn(path: &Path, chunk_bytes: usize) -> io::Result<TailTurn> {
         let reader = Self::open_transcript(path, chunk_bytes)?;
         let info = reader.chat();
         let answer = reader.final_answer(&info);
-        Ok((info, answer))
+        let from = info.prompt.max(info.delivery).map_or(0, |at| at.saturating_add(1));
+        let fed_back = reader
+            .items()
+            .rev()
+            .take_while(|(id, _)| id.offset >= from)
+            .find(|(_, item)| matches!(item.kind, ItemKind::Notice { kind: NoticeKind::StopHook, .. }))
+            .map(|(id, _)| id.offset);
+        Ok((info, answer, fed_back))
     }
 
     fn final_answer(&self, info: &ChatInfo) -> Option<(u64, String)> {

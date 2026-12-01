@@ -164,9 +164,13 @@ pub struct Chain {
 }
 
 impl Chain {
-    /// A rollover of `from` was started now.
+    /// A rollover of `from` was started now. A second start for the same session (its summary
+    /// was dropped and made again) is the same rollover: it counts once for the loop guard.
     pub fn rolled(&mut self, from: &str, now: Instant) {
         self.times.retain(|t| now.saturating_duration_since(*t) < CHAIN_SPAN);
+        if self.from.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(from)) && !self.times.is_empty() {
+            return;
+        }
         self.times.push(now);
         self.from = Some(from.to_owned());
         self.base = None;
@@ -187,7 +191,7 @@ impl Chain {
 
     /// Whether a marker of `session` at `context` may count: the session grew enough since it
     /// followed a rollover (always, for a session no rollover started).
-    fn grown(&self, session: &str, context: u64) -> bool {
+    pub fn grown(&self, session: &str, context: u64) -> bool {
         match &self.base {
             Some((s, base)) if s.eq_ignore_ascii_case(session) => context >= base.saturating_add(REGROW),
             _ => true,
@@ -505,6 +509,21 @@ mod tests {
             decide(&plain, &chain, now + CHAIN_SPAN + Duration::from_secs(1)),
             Decision::AskNote { percent: 40 }
         );
+    }
+
+    #[test]
+    fn a_rollover_whose_summary_is_made_again_counts_once_for_the_loop_guard() {
+        // Review F4: a dropped summary starts the same rollover again; that is no second one.
+        let now = Instant::now();
+        let mut chain = Chain::default();
+        chain.rolled(S, now);
+        chain.rolled(S, now + Duration::from_secs(60));
+        chain.rolled(S, now + Duration::from_secs(120));
+        let plain = Facts { session: T, ..facts(Mode::Agent, 400_000, true, Some("n")) };
+        assert_eq!(decide(&plain, &chain, now + Duration::from_secs(180)), Decision::AskNote { percent: 40 });
+        // The next session's own rollover is the second one.
+        chain.rolled(T, now + Duration::from_secs(600));
+        assert_eq!(decide(&plain, &chain, now + Duration::from_secs(700)), Decision::AskUser { percent: 40 });
     }
 
     #[test]

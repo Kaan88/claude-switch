@@ -324,8 +324,9 @@ impl AppState {
             }
             let work = Self::has_chat_work(tab);
             let notice = tab.watches_rename_notice(now);
-            // A running or waiting goal reads a hidden tab's turn end and gate once a second.
-            let goal = tab.goal_watches();
+            // A running or waiting goal reads a hidden tab's turn end and gate once a second, as
+            // does the rollover's ask for the agent's note.
+            let goal = tab.goal_watches() || tab.rollover_watches();
             if !shown && !work && !notice && !goal {
                 continue;
             }
