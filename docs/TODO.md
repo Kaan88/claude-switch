@@ -2476,3 +2476,16 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   reopen; if session identity is lost, it is filed under the tab's own ID.
 - Add tests that an explicit rename beats a live title and that opening another session does not show the
   closed-request notice.
+
+## Left from the agents list and MCP warning review
+
+- Avoid cloning task and run IDs on each frame just to check the expanded set in
+  `chat/side/paint.rs` and `chat/side/workflows.rs` (`expanded_runs`).
+- Give the MCP card's expand arrow a larger hit target than its current 12-pixel strip.
+- Match Claude Code's normalization for `claude.ai` server names in `chat/mcp_warning.rs`:
+  it also collapses repeated underscores and trims leading and trailing underscores.
+- Keep the stream crate light: it depends on all of `claude-switch-core` just to recognize the
+  MCP launch result. A small matcher in `crates/stream` could remove that dependency.
+- Add tests for `Chat::agent_timer_area` on the Session-view Agents page, pressing the warning's
+  **Switch to the terminal** while a turn runs, and MCP and workflow cards with unknown start
+  times sorting last within their groups.
