@@ -56,7 +56,12 @@ function Test-CanReclaim($asset) {
         if ($LASTEXITCODE -ne 0) { throw "Could not check the owner of asset $($asset.id)." }
         return $status -eq 'completed'
     }
-    # No Actions owner: only an unfinished upload (no bytes to recover) can be discarded.
+    # A local upload also says "starter" while gh is still sending it. Without a run
+    # to check, keep the reservation unless its creation time shows it is abandoned.
+    if ($asset.name -ceq $pending) {
+        $created = $asset.created_at -as [DateTimeOffset]
+        return $asset.state -eq 'starter' -and $null -ne $created -and $created -lt [DateTimeOffset]::UtcNow.AddMinutes(-10)
+    }
     return $asset.state -ne 'uploaded'
 }
 
@@ -136,10 +141,14 @@ try {
         $slot = Join-Path $dir $pending
         Copy-Item -LiteralPath $new -Destination $slot -Force
         gh release upload $target "$slot#$owner"
-        if ($LASTEXITCODE -ne 0) { continue }
+        $reserved = $LASTEXITCODE -eq 0
         $current = @(Get-Assets $target)
-        $ours = $current | Where-Object { $_.name -ceq $pending -and $_.label -ceq $owner -and $_.state -eq 'uploaded' }
-        if (!$ours) { throw "The reservation on $target could not be verified." }
+        $ours = $current | Where-Object { $_.name -ceq $pending -and $_.label -ceq $owner }
+        if (!$reserved) {
+            if ($ours.state -eq 'starter') { Remove-Asset $ours }
+            continue
+        }
+        if ($ours.state -ne 'uploaded') { throw "The reservation on $target could not be verified." }
         $clobbering = $false
         try {
             if ((Get-Stamp @(Get-Inputs $current)) -ne $stamp) { continue }

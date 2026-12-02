@@ -2007,13 +2007,16 @@ if ($args[0] -eq 'api') {
       $assets += @{ name='claude-code-ok.txt'; id=200; updated_at='broken'; state='uploaded' }
     }
     if ($tag -eq $env:FAKE_TAG -and (Test-Path $slot)) {
-      $assets += @{ name='claude-code-ok.pending.txt'; id=300; updated_at='1'; state='uploaded'; label=(Get-Content $label) }
+      $item = Get-Item $slot
+      $state = if ($item.Length -eq 0) { 'starter' } else { 'uploaded' }
+      $assets += @{ name='claude-code-ok.pending.txt'; id=300; updated_at='1'; state=$state; label=(Get-Content $label); created_at=$item.CreationTimeUtc }
     }
     if ($tag -eq $env:FAKE_TAG -and (Test-Path $recovery)) {
       $assets += @{ name='claude-code-ok.recover-300.txt'; id=301; updated_at='1'; state='uploaded' }
     }
     if ($tag -eq $env:FAKE_TAG -and (Test-Path $starter)) {
-      $assets += @{ name=$env:FAKE_STARTER; id=400; updated_at='1'; state='starter'; label=$env:FAKE_STARTER_LABEL }
+      $created = (Get-Item $starter).CreationTimeUtc.AddMinutes(-[int]$env:FAKE_STARTER_AGE_MINUTES)
+      $assets += @{ name=$env:FAKE_STARTER; id=400; updated_at='1'; state='starter'; label=$env:FAKE_STARTER_LABEL; created_at=$created }
     }
     ConvertTo-Json -InputObject $assets -Compress; exit 0
   }
@@ -2051,6 +2054,13 @@ switch ($args[1]) {
     if ((Test-Path $starter) -and $uploadName -eq $env:FAKE_STARTER) { exit 1 }
     if ($args[3] -match '^(.*claude-code-ok\.pending\.txt)#(.+)$') {
       if ((Test-Path $slot) -or $args -contains '--clobber') { exit 1 }
+      if ($env:FAKE_FAILED_SLOT -and !(Test-Path "$slot.failed")) {
+        $failedOwner = if ($env:FAKE_FAILED_SLOT -eq 'ours') { $Matches[2] } else { 'local-other' }
+        Set-Content $label $failedOwner
+        $null = New-Item $slot -ItemType File
+        $null = New-Item "$slot.failed" -ItemType File
+        exit 1
+      }
       Copy-Item -LiteralPath $Matches[1] $slot
       Set-Content $label $Matches[2]
       $source = Join-Path $env:FAKE_DIR "$($args[2]).txt"
@@ -2430,6 +2440,50 @@ exit 2
     }
 
     #[test]
+    fn another_local_publishers_starter_is_held_for_ten_minutes() {
+        for (age, abandoned) in [("9", false), ("11", true)] {
+            let (ok, up, log) = on_releases(
+                "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
+                &[
+                    ("FAKE_STARTER", "claude-code-ok.pending.txt"),
+                    ("FAKE_STARTER_LABEL", "local-abc"),
+                    ("FAKE_STARTER_AGE_MINUTES", age),
+                ],
+                "v2",
+                &[],
+                "",
+            );
+            assert_eq!(ok, abandoned, "{log}");
+            assert_eq!(log.contains("DELETE repos/{owner}/{repo}/releases/assets/400"), abandoned, "{log}");
+            if abandoned {
+                assert!(up.unwrap().contains("ok: 2.1.335"));
+            } else {
+                assert!(up.is_none() && log.contains("after five attempts"), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_reservation_upload_cleans_only_its_own_starter_before_retrying() {
+        for owner in ["ours", "theirs"] {
+            let (ok, up, log) = on_releases(
+                "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
+                &[("FAKE_FAILED_SLOT", owner)],
+                "v2",
+                &[],
+                "",
+            );
+            if owner == "ours" {
+                assert!(ok && up.unwrap().contains("ok: 2.1.335"), "{log}");
+                assert_eq!(log.matches("claude-code-ok.pending.txt#").count(), 2, "{log}");
+            } else {
+                assert!(!ok && up.is_none() && log.contains("after five attempts"), "{log}");
+                assert!(!log.contains("DELETE") && !log.contains("PATCH"), "{log}");
+            }
+        }
+    }
+
+    #[test]
     fn a_failed_download_from_an_older_release_is_retried_if_its_inputs_changed() {
         let (ok, up, log) = on_releases(
             "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
@@ -2498,6 +2552,8 @@ exit 2
         assert!(up.unwrap().contains("ok: 2.1.334"), "carried on");
         assert!(log.contains("release upload v0.1.12"), "{log}");
         let republish = std::fs::read_to_string(root.join(".github/workflows/claude-code-withdrawn.yml")).unwrap();
+        let (_, job) = republish.split_once("\n  republish:").unwrap();
+        assert!(job.lines().any(|line| line == "    if: github.ref == 'refs/heads/main'"));
         assert!(republish.contains("- tools/claude-code-withdrawn.txt") && republish.contains("workflow_dispatch"));
         assert!(!republish.contains("group: claude-code-ok"));
         let step = steps(&republish).into_iter().find(|s| s.contains("run: |")).unwrap().to_owned();

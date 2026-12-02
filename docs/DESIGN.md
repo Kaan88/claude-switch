@@ -2722,7 +2722,9 @@ checks the owning Actions attempt is complete, renames its pending copy to a rec
 merges that copy with the latest withdrawals. Only `uploaded` assets have bytes to merge.
 An abandoned `starter` pending or recovery asset is deleted rather than recovered, and a starter
 holding the public name is replaced under the reservation. Temporary assets are removed by ID after success.
-If a **local** publish was forcibly terminated, confirm it has stopped and rename its pending
+A local publisher's `starter` reservation is left alone until it is more than ten minutes old.
+A publisher that fails to upload its own reservation removes its own `starter` before retrying.
+If a **local** publish was forcibly terminated after its reservation was uploaded, confirm it has stopped and rename its pending
 asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the withdrawals workflow.
 
 Rejected: a tag per version (a list needs the API, rate-limited without credentials), a

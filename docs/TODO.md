@@ -2409,4 +2409,3 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - CI does not run the writer and mirror grammar vectors: their tests live in the recorder crate,
   outside the workspace. The mirror's bash loop also needs to handle CRLF vectors.
 - Make whitespace trimming agree across Rust, .NET and bash, including NBSP and vertical tab (`\v`).
-- Guard manual dispatch of the withdrawals workflow so it can only publish from `main`.
