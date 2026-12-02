@@ -751,6 +751,18 @@ as the second account, Windows Terminal, the desktop hand-over.
   write something"). Today a sent message pauses it (`Paused::User`). Wanted: the goal stays active;
   a message to a blocked goal counts as the answer and resumes it; Stop and Pause still pause.
 
+- **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›
+  Updates can point at it. Forgejo answers at `https://git.kweb.ovh/` (https; resolves to the LAN
+  here). Plan: a small Forgejo repository with a scheduled workflow on the owner's runner that pulls
+  `hub.txt` and `claude-code-ok.txt` from GitHub's newest release and commits them when they
+  change; Switch reads the raw files from it. A pull from the LAN needs no token on GitHub and no
+  exposure of Forgejo. Ship the workflow file and setup steps in the repository (the owner creates
+  the Forgejo repository). Away from home the lookup may fail; it then opens the tabs as usual.
+- **A URL copied from Chrome's address bar pastes as a Markdown link with the page title** (owner,
+  2026-12-02: "[Forgejo: Beyond coding. We forge.](https://git.kweb.ovh/)"). Chrome puts an `<a>`
+  with the title in the HTML and the bare URL in the plain text; the rich paste converts the HTML.
+  Wanted: when the plain text is a single URL, paste the plain text.
+
 ## Later (the owner's list)
 
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
