@@ -1406,6 +1406,19 @@ fn tell_unwatched_in(tabs: &mut [crate::tabs::Tab]) -> bool {
     told
 }
 
+/// Takes the notice back from every tab (the setting went Off: Claude Code's own compaction is what
+/// it asks for then), and lets each be told again. True when one showed it.
+fn untell_unwatched_in(tabs: &mut [crate::tabs::Tab]) -> bool {
+    let mut taken = false;
+    for tab in tabs.iter_mut() {
+        tab.auto.unwatched_told = false;
+        if let Some(pane) = tab.pane.as_mut() {
+            taken |= std::mem::take(&mut pane.chat.unwatched);
+        }
+    }
+    taken
+}
+
 /// A tab whose current session is watched: started with compaction off, running, verified, and
 /// not yet asked or handed over for this session.
 fn watching(tab: &crate::tabs::Tab) -> bool {
@@ -1585,11 +1598,15 @@ impl AppState {
     }
 
     /// Says once in each tab that still has Claude Code's own compaction while the setting is on
-    /// ([`unwatched`]) that it is not watched and needs a restart. True when a tab was told.
+    /// ([`unwatched`]) that it is not watched and needs a restart; with the setting Off, takes the
+    /// notice back and lets it be said again when the setting comes on. True when a tab changed.
     pub(crate) fn tell_unwatched(&mut self) -> bool {
         // The demo starts no tab with the variable: none of its tabs is watched.
-        if self.config.compact.auto == AutoHandover::Off || self.source.is_demo() {
+        if self.source.is_demo() {
             return false;
+        }
+        if self.config.compact.auto == AutoHandover::Off {
+            return untell_unwatched_in(&mut self.tabs.list);
         }
         tell_unwatched_in(&mut self.tabs.list)
     }
@@ -2224,6 +2241,14 @@ mod tests {
         let tab = st.tabs.get_mut(old).unwrap();
         tab.auto = tab.auto.relaunched(false, false);
         assert!(!tell_unwatched_in(&mut st.tabs.list));
+        // The setting goes Off: the notice is taken back, and said again once it is on again.
+        st.tabs.get_mut(old).unwrap().pane.as_mut().unwrap().chat.unwatched = true;
+        assert!(untell_unwatched_in(&mut st.tabs.list));
+        assert!(!notice(&st, old));
+        assert!(tell_unwatched_in(&mut st.tabs.list), "told again after the setting came back");
+        assert!(notice(&st, old));
+        // A JSON tab runs through its program link, as these tabs do: it is told the same way.
+        assert!(st.tabs.get(old).unwrap().term.program.is_some());
     }
 
     #[test]

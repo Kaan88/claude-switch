@@ -135,8 +135,6 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
         }
     } else if restore_failed {
         add.push(("Dismiss", Control::DismissClipboardNotice));
-    } else if note == UNWATCHED {
-        add.push(("Dismiss", Control::DismissUnwatched));
     } else if consent {
         add.push((SEND_WITHOUT_BACKUP, Control::SendWithoutClipboardBackup));
     } else if chat.enter_only() {
@@ -164,6 +162,8 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
         && let Some(turn) = chat.stop_turn
     {
         add.push(("Stop", Control::Stop(turn.0, turn.1)));
+    } else if note == UNWATCHED {
+        add.push(("Dismiss", Control::DismissUnwatched));
     }
     let severity = if chat.error.is_some() || restore_failed { Severity::Warning } else { Severity::Info };
     let mut bar = InfoBar::new(severity, "", note).closable(false).inline_actions(true);
@@ -284,7 +284,6 @@ impl Chat {
             .or_else(|| self.reason.map(reason))
             .or_else(|| self.user_waiting())
             .or_else(|| self.held_notice())
-            .or_else(|| self.unwatched.then_some(UNWATCHED))
             .or_else(|| (self.queue.is_some() && self.pictures_loading()).then_some("Preparing pasted pictures…"))
             .or_else(|| self.recall.waiting().then_some("Loading earlier prompts…"))
             .or_else(|| {
@@ -300,6 +299,14 @@ impl Chat {
                     }
                 })
             })
+            // Last, and only at rest with nothing on its way: a send's status and buttons (Cancel,
+            // Send now, Stop) never wait behind it (review 2026-12-02).
+            .or_else(|| self.unwatched_shown().then_some(UNWATCHED))
+    }
+
+    /// The compaction notice may show: nothing is queued, staged or running.
+    fn unwatched_shown(&self) -> bool {
+        self.unwatched && !self.locked() && !self.enter_only() && self.last_gate != Some(Gate::Running)
     }
 
     pub(super) fn attachment_pages(&self) -> usize {

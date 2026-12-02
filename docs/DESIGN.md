@@ -1420,7 +1420,10 @@ was off keep Claude Code's compaction and are not watched; once the setting is o
 says so once in its composer ("This tab still has Claude Code's own compaction: it started before
 automatic handover was on. Close and reopen it to have Switch hand it over instead.", with
 Dismiss): Claude Code reads the variable only when it starts, so only a new process can be
-watched. The toolkit tab of 2026-12-01 (session `eb8eeca8`) was one: resumed at 22:58, before the
+watched. It is the composer's last notice, shown only at rest with nothing queued, staged or
+running, so a send's status and its Cancel, Send now and Stop never wait behind it; with the
+setting Off it is taken back, and said again once the setting is on. JSON tabs get it the same way
+(a stream tab started before the setting is as unwatched). The toolkit tab of 2026-12-01 (session `eb8eeca8`) was one: resumed at 22:58, before the
 evening's first automatic handover at 23:06, and never restarted, it was compacted by Claude Code at
 its own point (367,490 of a 400,000-token window) while the other tabs were handed over at 40%. A
 tab started with compaction off
