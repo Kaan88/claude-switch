@@ -4501,8 +4501,11 @@ purple, as Claude Code draws the word: its theme's `effortUltra` (#af87ff dark, 
 No Ultracode on a handover (owner): a new or continued session starts as Claude Code starts it.
 `tools/screen-recorder/scripts/effort-ultracode.txt` records the panel and both commands for each
 new Claude Code version; it never sends a level and never presses Enter in the panel.
-JSON tabs: the entry stays greyed out ("not in JSON mode"); see JSON-MODE.md, "Ultracode", for what
-was recorded there and why.
+JSON tabs (JSON-MODE.md, "Ultracode"): the entry sends the same text, and the state comes from
+Claude Code's `get_settings` reply (`applied.ultracode`), asked when the process is accepted and
+after every turn; the entry is enabled only while that reply says `ultracodeAvailable` (or while
+it is on, to turn it off), as the protocol's schema asks of hosts, and says "not known yet" before
+the first reply.
 An unknown model name too long for the control is shown as Model rather than a cut-off name.
 **Composer conveniences**, all local (`view/chat/popups.rs`). `@` at the caret opens a list of
 the session folder's files and folders, read once per tab on a worker: breadth first, at most 8

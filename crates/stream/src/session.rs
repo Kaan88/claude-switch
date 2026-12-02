@@ -164,6 +164,9 @@ pub enum Event {
     },
 }
 
+/// What a `get_settings` request is called in [`Event::Replied`] and [`Event::NoReply`].
+pub const SETTINGS: &str = "settings";
+
 /// What a rewind request is called in [`Event::Rewound`] and [`Event::NoReply`].
 pub const REWIND_PREVIEW: &str = "rewind preview";
 pub const REWIND_FILES: &str = "rewind files";
@@ -203,6 +206,11 @@ pub struct Session {
     pub terminal_slash_commands: Vec<String>,
     pub mcp_pending: bool,
     pub title: Option<String>,
+    /// Claude Code's own Ultracode as the newest `get_settings` reply said: in effect, and
+    /// whether it can be turned on (dynamic workflows on, a model that has it). `None` until a
+    /// reply said it.
+    pub ultracode: Option<bool>,
+    pub ultracode_available: Option<bool>,
     asks: VecDeque<Ask>,
     sent: Vec<Sent>,
     /// Messages written while starting: they go out once the host accepted the version
@@ -250,6 +258,8 @@ impl Session {
             terminal_slash_commands: Vec::new(),
             mcp_pending: false,
             title: None,
+            ultracode: None,
+            ultracode_available: None,
             asks: VecDeque::new(),
             sent: Vec::new(),
             held: Vec::new(),
@@ -309,6 +319,7 @@ impl Session {
             "rewind_files" if body["dry_run"] == true => (REWIND_PREVIEW, None),
             "rewind_files" => (REWIND_FILES, None),
             "rewind_conversation" => (REWIND_CONVERSATION, None),
+            "get_settings" => (SETTINGS, None),
             _ => ("request", None),
         };
         let cancels = what == "stop" && body["cancel_queued"] == true;
@@ -603,6 +614,7 @@ impl Session {
             Request::SetModel { .. } => "model",
             Request::RenameSession { .. } => "rename",
             Request::McpStatus => "MCP status",
+            Request::GetSettings => SETTINGS,
             Request::RewindFiles { dry_run: true, .. } => REWIND_PREVIEW,
             Request::RewindFiles { .. } => REWIND_FILES,
             Request::RewindConversation { .. } => REWIND_CONVERSATION,
@@ -945,6 +957,13 @@ impl Session {
             return;
         }
         let ok = reply.result.is_ok();
+        if p.what == SETTINGS
+            && let Ok(v) = &reply.result
+        {
+            let applied = &v["applied"];
+            self.ultracode = applied["ultracode"].as_bool();
+            self.ultracode_available = applied["ultracodeAvailable"].as_bool();
+        }
         if p.what == "initialize" {
             if let Ok(v) = &reply.result {
                 self.version = v.get("claude_code_version").and_then(|s| s.as_str()).map(str::to_owned);

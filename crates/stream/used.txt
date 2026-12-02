@@ -106,6 +106,11 @@ stale_target
 unseen_later_turn
 target_not_found
 CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING
+# Claude Code's own Ultracode (docs/JSON-MODE.md, "Ultracode"): the settings request, its reply's
+# object and the two fields read from it (not checked against sdk.d.ts yet).
+get_settings
+applied
+ultracodeAvailable
 # Next-prompt suggestions: the flag, and the variable that wins over the account's own setting.
 --prompt-suggestions
 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION

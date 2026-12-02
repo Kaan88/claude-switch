@@ -901,12 +901,13 @@ mod tests {
         assert!(card(&app, tab).agents[1].stopping && !card(&app, tab).agents[0].stopping);
         assert!(press_on(&mut app, tab, Hit::StopAgent(1)));
         assert!(requests(&fake).is_empty(), "not asked twice");
-        // Claude Code refuses: the stop is offered again, with the reason.
+        // Claude Code refuses: the stop is offered again, with the reason. (`cs-2` was the
+        // settings request written at start.)
         feed(
             &mut app,
             tab,
             &fake,
-            r#"{"type":"control_response","response":{"subtype":"error","request_id":"cs-2","error":"no such task"}}"#,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"cs-3","error":"no such task"}}"#,
         );
         assert!(!card(&app, tab).agents[1].stopping);
         assert_eq!(card(&app, tab).error, Some(NOT_STOPPED));

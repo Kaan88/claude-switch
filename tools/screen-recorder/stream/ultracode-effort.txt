@@ -1,0 +1,18 @@
+# Claude Code's own Ultracode in JSON mode (docs/JSON-MODE.md, "Ultracode"): `get_settings` reports
+# it (`applied.ultracode`, `applied.ultracodeAvailable`), and `/effort ultracode` and
+# `/effort ultracode off` sent as text switch it, as Chat's effort menu sends them in a JSON tab.
+# No model request.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+request get_settings {}
+expect control_response 10000
+say u1 /effort ultracode
+expect result 30000
+request get_settings {}
+expect control_response 10000
+say u2 /effort ultracode off
+expect result 30000
+request get_settings {}
+expect control_response 10000
+close 10000

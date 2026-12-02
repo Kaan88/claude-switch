@@ -76,16 +76,23 @@ impl AppState {
         let choices = if control == Control::Model { &commands::MODELS[..] } else { &commands::EFFORT[..] };
         let mode = if control == Control::Model { MenuMode::Model } else { MenuMode::Effort };
         let mut items: Vec<_> = choices.iter().enumerate().map(|(i, label)| Item::new(i as u32, *label)).collect();
-        // JSON mode has no CLI menu to open, and Ultracode is not offered there yet (DESIGN.md,
-        // "Ultracode").
+        // JSON mode has no CLI menu to open.
         let stream = tab.stream.is_some();
         if mode == MenuMode::Model {
             items.push(Item::new(choices.len() as u32, "Open the CLI’s own /model menu…").enabled(!stream).sep());
         } else {
-            // Claude Code's own session switch, checked as its screen last said.
-            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode_on()) && !stream;
-            let hint = if stream { "not in JSON mode" } else { "dynamic workflows on every task" };
-            items.push(Item::new(choices.len() as u32, "Ultracode").hint(hint).checked(on).enabled(!stream).sep());
+            // Claude Code's own session switch, checked as its screen (a JSON tab: `get_settings`)
+            // last said. A JSON tab offers it only while Claude Code says it can be turned on, as
+            // its schema asks of hosts (DESIGN.md, "Ultracode").
+            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode_on());
+            let available = tab.stream.as_ref().map_or(Some(true), |st| st.session.ultracode_available);
+            let hint = match available {
+                Some(true) => "dynamic workflows on every task",
+                Some(false) => "not available in this session",
+                None => "not known yet",
+            };
+            let enabled = available == Some(true) || on;
+            items.push(Item::new(choices.len() as u32, "Ultracode").hint(hint).checked(on).enabled(enabled).sep());
         }
         let Some(anchor) = self.hits.iter().find_map(|(r, t)| (*t == Target::Chat(control)).then_some(*r)) else {
             return;

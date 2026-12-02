@@ -5,7 +5,7 @@
 use super::{Gate, Reason};
 use crate::tabs::Tab;
 use claude_switch_stream::caps::Version;
-use claude_switch_stream::session::{Event, Hold, Session};
+use claude_switch_stream::session::{Event, Hold, SETTINGS, Session};
 use claude_switch_stream::wire::{Content, Part, Request};
 use std::time::Instant;
 
@@ -148,6 +148,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 } else {
                     // The version is taken: what was said while starting goes now, after it.
                     st.session.accept(now);
+                    // Claude Code's own Ultracode, for the effort menu and chip (asked again after
+                    // each turn: `/effort ultracode` ends as one).
+                    st.session.request(Request::GetSettings, now);
                     if let Some(first) = st.first.take() {
                         let _ = st.session.say(new_uuid(), Content::Text(first), now);
                     }
@@ -163,6 +166,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 pane.chat.drop_handover_read("the first turn ended");
                 attention.signal(attended);
                 pane.model.poll();
+                st.session.request(Request::GetSettings, now);
             }
             Event::Read | Event::Tasks | Event::Compacting(_) => pane.model.poll(),
             Event::Reset { old, new } => {
@@ -193,6 +197,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 pane.chat.refused(NOT_STARTED_IN_TIME, None);
             }
             Event::NoReply { what: "stop" } => pane.chat.refused(NO_STOP_REPLY, None),
+            // Asked by Switch alone: no answer leaves the Ultracode entry as it was.
+            Event::NoReply { what: SETTINGS } | Event::Replied { what: SETTINGS, .. } => {}
             Event::NoReply { what } => {
                 super::question::stream_card::background_failed(&mut pane.chat, what);
                 pane.chat.refused(NO_REPLY, None)
@@ -229,6 +235,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
     st.flush();
     let (gate, reason) = gate(&st.session);
     let chat = &mut pane.chat;
+    changed |= std::mem::replace(&mut chat.cli_report.ultracode, st.session.ultracode) != st.session.ultracode;
     let mode = mode_label(st.session.mode.as_deref());
     changed |= std::mem::replace(&mut chat.mode_shown, mode) != mode;
     if !st.session.slash_commands.is_empty() && st.offered != st.session.slash_commands {

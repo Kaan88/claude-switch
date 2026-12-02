@@ -89,6 +89,7 @@ fn request_name(body: &Request) -> &'static str {
         Request::SetModel { .. } => "set_model",
         Request::RenameSession { .. } => "rename_session",
         Request::McpStatus => "mcp_status",
+        Request::GetSettings => "get_settings",
         Request::RewindFiles { .. } => "rewind_files",
         Request::RewindConversation { .. } => "rewind_conversation",
     }

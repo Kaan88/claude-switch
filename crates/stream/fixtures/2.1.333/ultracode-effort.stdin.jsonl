@@ -1,0 +1,6 @@
+{"type":"control_request","request_id":"req_1_2fb55591","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"control_request","request_id":"req_2_714794c0","request":{"subtype":"get_settings"}}
+{"type":"user","message":{"role":"user","content":"/effort ultracode"},"parent_tool_use_id":null,"session_id":"","uuid":"f747cc7a-be6e-41ed-8902-5b5d1b1052ce"}
+{"type":"control_request","request_id":"req_3_7e56863c","request":{"subtype":"get_settings"}}
+{"type":"user","message":{"role":"user","content":"/effort ultracode off"},"parent_tool_use_id":null,"session_id":"","uuid":"572d413f-01d5-458f-bf93-9448830c9a2c"}
+{"type":"control_request","request_id":"req_4_2fcaaf29","request":{"subtype":"get_settings"}}

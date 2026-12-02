@@ -608,3 +608,26 @@ fn an_unreadable_request_during_a_reset_does_not_cut_the_reset_short() {
     assert!(s.deny("r9", None));
     assert_eq!(s.hold(), None, "answered: free again");
 }
+
+#[test]
+fn get_settings_says_whether_ultracode_is_on_and_can_be() {
+    // 2.1.333: `/effort ultracode` and `/effort ultracode off` as text, each followed by
+    // `get_settings` (fixture `ultracode-effort`, its replies kept to `applied`).
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/2.1.333/ultracode-effort.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let stdin = std::fs::read_to_string(path.with_extension("").with_extension("stdin.jsonl")).unwrap();
+    let mut seen = Vec::new();
+    // Up to each reply in turn: the state the session holds after it.
+    for (n, line) in text.lines().enumerate() {
+        if line.contains(r#""applied""#) {
+            let upto: Vec<&str> = text.lines().take(n + 1).collect();
+            let r = crate::compat::replay(&upto.join("\n"), &stdin, None);
+            seen.push((r.session.ultracode, r.session.ultracode_available));
+        }
+    }
+    assert_eq!(seen, [(Some(false), Some(true)), (Some(true), Some(true)), (Some(false), Some(true))]);
+    let (s, events) = replay("ultracode-effort", None);
+    assert!(events.iter().filter(|e| matches!(e, Event::Replied { what: SETTINGS, ok: true, .. })).count() == 3);
+    assert!(events.iter().filter(|e| matches!(e, Event::TurnEnded { error: false, .. })).count() >= 2);
+    assert!(s.at_rest());
+}

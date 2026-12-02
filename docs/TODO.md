@@ -220,11 +220,13 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   reply), nothing is appended to messages (the keyword line, its queue matching and the wake
   carry-over are gone), and the effort chip's label and dots turn purple while it is on (`look::ultra`,
   Claude Code's own `effortUltra`, #af87ff dark and #8700ff light, raised to 4.5:1 on the chip's
-  ground; tested for both themes and the hover fill). JSON tabs: greyed out, decided and written
-  down in JSON-MODE.md. No Ultracode on a handover. New compat script `effort-ultracode` (panel and
+  ground; tested for both themes and the hover fill). JSON tabs: the same text, the state and
+  availability from `get_settings` (asked at start and after each turn; JSON-MODE.md, "Ultracode";
+  new stream script and fixture `ultracode-effort`, a session test, an app test over the fake
+  process, `recorder stream-check` and `recorder names` passed). No Ultracode on a handover. New compat script `effort-ultracode` (panel and
   both commands, 9 states) passed against the installed 2.1.333; seven redacted screens are
   fixtures with reader tests. Not seen in the running app: the menu entry, the chip's purple and
-  the round trip were tested over recorded screens only.
+  the round trip were tested over recorded screens and a fake JSON process only.
 - **The toolkit tab compacted by Claude Code** (owner's question, 2026-12-01; answered 2026-12-02
   on `ultracode`). By design, not a bug: the tab's process was resumed at 22:58 (the transcript's
   `deferred_tools_record` right after "resume") and ran on, never restarted, past the evening's
@@ -915,7 +917,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   model into the account's `settings.json` (its per-model table); Chat's effort
   menu sends exactly that text. Whether Chat should ask for the session only (the `/effort` panel's
   `s`) is for the owner. The recording itself changed the `kweb` account's Haiku entry from medium
-  to high (line 61 of its `settings.json`); restoring it by hand is left to the owner.
+  to high (line 61 of its `settings.json`); restoring it by hand is left to the owner. The stream
+  compat script `commands` sends `/effort low` the same way, so each run of it saves "low" for
+  Haiku in the recording account.
 
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›

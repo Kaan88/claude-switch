@@ -1343,6 +1343,8 @@ fn a_suggestion_shows_under_the_empty_box_tab_only_fills_it_and_nothing_sends_it
     use mdshared_ui::keys::{KeyName, Mods};
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
+    // The settings request written once the version was taken (Ultracode).
+    fake.take_sent();
     let suggestion = r#"{"type":"prompt_suggestion","suggestion":"write the script","uuid":"x","session_id":"s"}"#;
     // Off (the default): nothing is shown.
     fake.push(suggestion);
@@ -1369,4 +1371,62 @@ fn a_suggestion_shows_under_the_empty_box_tab_only_fills_it_and_nothing_sends_it
     fake.push(suggestion);
     drain(&mut app);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.suggestion(), None);
+}
+
+/// What the session wrote since the last look: the messages' uuids and texts, and the ids of its
+/// `get_settings` requests.
+fn sent_split(fake: &Fake) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut says, mut settings) = (Vec::new(), Vec::new());
+    for o in fake.take_sent() {
+        match o {
+            Outgoing::Say { uuid, content: Content::Text(t) } => says.push((uuid, t)),
+            Outgoing::Request { request_id, body: Request::GetSettings } => settings.push(request_id),
+            _ => {}
+        }
+    }
+    (says, settings)
+}
+
+#[test]
+fn ultracode_is_read_from_get_settings_and_switched_with_claude_codes_effort_command() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let (_, asked) = sent_split(&fake);
+    assert_eq!(asked.len(), 1, "asked once the version is taken");
+    let reply = |id: &str, on: bool| {
+        format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"applied":{{"effort":"high","ultracode":{on},"ultracodeRequested":{on},"ultracodeAvailable":true}}}}}}}}"#
+        )
+    };
+    fake.push(&reply(&asked[0], false));
+    drain(&mut app);
+    let ultra = |app: &mut AppState| tab(app).pane.as_ref().unwrap().chat.cli_report.ultracode;
+    assert_eq!(ultra(&mut app), Some(false));
+    assert_eq!(tab(&mut app).stream.as_ref().unwrap().session.ultracode_available, Some(true));
+    // The menu's command goes as text, as `/effort <level>` does; its result ends a turn, after
+    // which Claude Code is asked again.
+    AppState::submit_slash(
+        tab(&mut app),
+        Instant::now(),
+        crate::view::chat::submission::ultracode_command(true),
+        false,
+    );
+    let (said, _) = sent_split(&fake);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].1, "/effort ultracode");
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{}"]}}"#,
+        said[0].0
+    ));
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","result":"Ultracode on (this session only): dynamic workflows on every task. Effort stays high.","user_message_uuids":["{}"]}}"#,
+        said[0].0
+    ));
+    drain(&mut app);
+    let (_, asked) = sent_split(&fake);
+    assert_eq!(asked.len(), 1, "asked again after the turn");
+    fake.push(&reply(&asked[0], true));
+    drain(&mut app);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.ultracode_on());
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.error.is_none());
 }

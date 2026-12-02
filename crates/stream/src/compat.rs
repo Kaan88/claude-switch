@@ -67,6 +67,8 @@ pub struct Replay {
     /// The host's rewind requests and whether Claude Code did each: `rewind_files` (not a dry
     /// run) answered `canRewind: true`, `rewind_conversation` answered `rewound: true`.
     pub rewinds: Vec<(String, bool)>,
+    /// What each `get_settings` reply said of Ultracode (`applied.ultracode`), in order.
+    pub ultracode: Vec<Option<bool>>,
     /// The texts of the messages a Stop's reply listed as cancelled: each must come back into the
     /// box (owner, Q9).
     pub cancelled: Vec<String>,
@@ -126,7 +128,15 @@ pub fn replay(stdout: &str, stdin: &str, id: Option<&str>) -> Replay {
         }
         events.extend(new);
     }
-    Replay { session, events, malformed, unknown, rewinds: rewinds(stdout, stdin), cancelled: cancelled(stdout, stdin) }
+    Replay {
+        session,
+        events,
+        malformed,
+        unknown,
+        rewinds: rewinds(stdout, stdin),
+        cancelled: cancelled(stdout, stdin),
+        ultracode: ultracode(stdout),
+    }
 }
 
 /// The texts of the messages the recorder's Stops (`interrupt` with `cancel_queued`) cancelled,
@@ -153,6 +163,16 @@ fn cancelled(stdout: &str, stdin: &str) -> Vec<String> {
             let ids = r["response"]["response"]["cancelled"].as_array().cloned().unwrap_or_default();
             ids.into_iter().filter_map(|u| u.as_str().and_then(text)).collect::<Vec<_>>()
         })
+        .collect()
+}
+
+/// What each `get_settings` reply said of Ultracode, in order.
+fn ultracode(stdout: &str) -> Vec<Option<bool>> {
+    stdout
+        .lines()
+        .filter(|l| l.contains(r#""control_response""#) && l.contains(r#""applied""#))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .map(|r| r["response"]["response"]["applied"]["ultracode"].as_bool())
         .collect()
 }
 
@@ -201,6 +221,9 @@ pub enum Expect {
     Suggested,
     /// A Stop cancelled queued messages and each one's text came back (owner, Q9).
     PutBack,
+    /// `get_settings` said Ultracode off, on after `/effort ultracode`, and off after
+    /// `/effort ultracode off` (what a JSON tab's effort menu reads and sends).
+    Ultracode,
 }
 
 /// The expectations of each stream script the check records (`tools/screen-recorder/stream`).
@@ -219,6 +242,7 @@ pub fn expected(script: &str) -> &'static [Expect] {
         "agent-asks" => &[Ready, Asked(2)],
         "rewind" => &[Ready, TurnOk, Rewound, AtRest],
         "suggest" => &[Ready, TurnOk, Suggested, AtRest],
+        "ultracode-effort" => &[Ready, TurnOk, Ultracode, AtRest],
         _ => &[Ready],
     }
 }
@@ -255,6 +279,7 @@ pub fn check(script: &str, r: &Replay) -> Vec<String> {
                     .collect();
                 !r.cancelled.is_empty() && r.cancelled.iter().all(|t| back.contains(&t))
             }
+            Expect::Ultracode => r.ultracode == [Some(false), Some(true), Some(false)],
             Expect::Rewound => {
                 let did = |what: &str| r.rewinds.iter().any(|(s, done)| s == what && *done);
                 r.rewinds.iter().all(|(_, done)| *done) && did("rewind_files") && did("rewind_conversation")

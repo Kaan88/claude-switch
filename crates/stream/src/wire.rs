@@ -399,6 +399,9 @@ pub enum Request {
         title: String,
     },
     McpStatus,
+    /// The session's settings as Claude Code applies them (`get_settings`, recorded with 2.1.333):
+    /// its reply's `applied` says whether Ultracode is in effect and can be turned on.
+    GetSettings,
     /// The files Claude Code changed since this user message, back as they were before it
     /// (`rewind_files`, public). `dry_run`: only what would change. Needs file checkpointing,
     /// which a stream process has only with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`.
@@ -796,6 +799,7 @@ fn request_body(body: &Request) -> Value {
         Request::SetModel { model: None } => json!({"subtype": "set_model"}),
         Request::RenameSession { title } => json!({"subtype": "rename_session", "title": title}),
         Request::McpStatus => json!({"subtype": "mcp_status"}),
+        Request::GetSettings => json!({"subtype": "get_settings"}),
         Request::RewindFiles { user_message_id, dry_run: true } => {
             json!({"subtype": "rewind_files", "user_message_id": user_message_id, "dry_run": true})
         }
