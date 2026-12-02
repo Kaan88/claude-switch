@@ -935,6 +935,13 @@ as the second account, Windows Terminal, the desktop hand-over.
     fresh", which only repeated "Try again" (N2); "Close tab" asks as any close (N3); a fork recorded
     while the tab was hidden is followed (N4); `/model`, `/effort`, `/add-dir` hold sleep (F23).
     Not tried on a live Claude Code: that its slash menu leaves `/exit` readable as exactly that.
+  - Measured 2026-12-02 (Claude Code 2.1.333, Haiku, one short turn then idle; n=1 per mode): an
+    interactive session's tree has about 630 MB private, a stream-json one about the same (620-640
+    MB); working set about 30-40 MB lower in JSON mode. So JSON mode (docs/JSON-MODE.md) is not a
+    memory fix. The owner's five live sessions held about 4.1 GB private (about 820 MB each, before
+    their node and MCP children); claude-switch.exe itself about 375 MB private. What moves the
+    total: fewer live processes (sleeping, and JSON-MODE.md's restored tabs that start only when
+    shown) and idea 4 (an MCP server per tab is 60-70 MB). Long-session growth was not measured.
 - **Done (this branch, wrap; the sideways-scroll toggle was left out as the owner said): Wrap long lines in Chat's edit diffs** (owner, 2026-11-28, screenshot of a Markdown table row cut
   at the right edge). The patch view of an edit (line numbers, +/- and the changed text) cuts lines
   that are wider than the column. Wrap them instead: continuation rows keep the +/- background, are
