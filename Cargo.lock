@@ -449,6 +449,7 @@ dependencies = [
  "opencode-cli",
  "png",
  "regex-automata",
+ "same-file",
  "serde_json",
  "windows-sys 0.61.2",
  "winit",

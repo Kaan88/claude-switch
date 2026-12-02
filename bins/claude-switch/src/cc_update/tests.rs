@@ -87,11 +87,22 @@ fn seams(dir: &Path, program: Option<PathBuf>, running: Vec<String>) -> Seams {
         fetch: no_fetch(),
         running: Arc::new(move || running.clone()),
         remembered: Some(dir.join("claude-code-ok.json")),
+        native: None,
+        versions: None,
     }
 }
 
 fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch, now_ms: u64) -> lookup::Ask {
-    lookup::Ask { base, remembered: Some(dir.join("claude-code-ok.json")), program, fetch, now_ms, limit: LOOKUP_LIMIT }
+    lookup::Ask {
+        base,
+        remembered: Some(dir.join("claude-code-ok.json")),
+        program,
+        native: None,
+        versions: None,
+        fetch,
+        now_ms,
+        limit: LOOKUP_LIMIT,
+    }
 }
 
 #[test]
@@ -456,4 +467,115 @@ fn a_tabs_version_is_read_from_its_running_record_and_a_newer_unchecked_one_is_s
     app.info = None;
     app.cc_warn_newer();
     assert!(app.info.is_none(), "once per version");
+}
+
+#[test]
+fn a_running_program_is_the_native_one_by_its_file_not_by_how_its_path_is_spelled() {
+    let dir = Scratch::created("cs-cc-identity");
+    let bin = dir.join("bin");
+    let versions = dir.join("versions");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&versions).unwrap();
+    let native = bin.join("claude.exe");
+    std::fs::write(&native, "x").unwrap();
+    std::fs::write(versions.join("2.1.333"), "x").unwrap();
+    std::fs::write(dir.join("other.exe"), "x").unwrap();
+    let programs = [native.clone()];
+    // Another spelling of the same file: other case, a `.` and a `..` on the way.
+    let spelled = PathBuf::from(dir.display().to_string().to_uppercase()).join("bin").join(".").join("CLAUDE.EXE");
+    assert!(install::is_native(&spelled, &programs, &versions));
+    assert!(install::is_native(&bin.join("..").join("versions").join("2.1.333"), &programs, &versions));
+    // Not the same file though its name is (the desktop app's copy, elsewhere).
+    assert!(!install::is_native(&dir.join("other.exe"), &programs, &versions));
+    // A file whose name starts like the versions folder but is beside it.
+    std::fs::write(dir.join("versions-old"), "x").unwrap();
+    assert!(!install::is_native(&dir.join("versions-old"), &programs, &versions));
+}
+
+/// Seams with a native install at `dir/bin/claude.cmd` and kept versions in `dir/versions`.
+fn native_seams(dir: &Path, program: Option<PathBuf>) -> Seams {
+    let mut s = seams(dir, program, Vec::new());
+    s.native = Some(dir.join("bin").join("claude.cmd"));
+    s.versions = Some(dir.join("versions"));
+    s
+}
+
+/// A kept version in `dir/versions` that answers `--version` with `says` (or fails, for `None`).
+fn kept(dir: &Path, version: &str, says: Option<&str>) {
+    std::fs::create_dir_all(dir.join("versions")).unwrap();
+    let body = match says {
+        Some(says) => format!("@echo {says} (Claude Code)\r\n"),
+        None => "@exit /b 3\r\n".to_owned(),
+    };
+    std::fs::write(dir.join("versions").join(version), body).unwrap();
+}
+
+#[test]
+fn a_claude_first_on_the_path_that_is_not_the_native_install_is_not_updated_and_this_is_said_once() {
+    let dir = Scratch::created("cs-cc-not-native");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let program = stand_in(&elsewhere, "2.1.333");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin").join("claude.cmd"), "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    let base = served(&dir, &["2.1.335"]);
+    for start in 0..2 {
+        let mut app = window(native_seams(&dir, Some(program.clone())));
+        app.config.updates.base = base.clone();
+        app.start_cc_update(Instant::now());
+        until_released(&mut app);
+        assert!(!calls(&elsewhere).iter().any(|c| c.starts_with("install")), "never installed");
+        let said = format!("{:?}", app.info).contains("is not Claude Code's native install");
+        assert_eq!(said, start == 0, "said at the first start only");
+        assert!(!app.tabs.list.is_empty());
+    }
+}
+
+#[test]
+fn a_missing_or_broken_native_program_is_put_back_from_a_kept_checked_version() {
+    // Missing: there is no claude on the PATH, the versions folder keeps two.
+    let dir = Scratch::created("cs-cc-repair");
+    kept(&dir, "2.1.333", Some("2.1.333"));
+    kept(&dir, "2.1.335", None);
+    let base = served(&dir, &["2.1.333", "2.1.335"]);
+    let mut app = window(native_seams(&dir, None));
+    app.config.updates.base = base.clone();
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    let native = dir.join("bin").join("claude.cmd");
+    // 2.1.335's kept file does not answer: 2.1.333 is put back, and then 2.1.335 is installed
+    // through it (the stand-in kept file installs nothing, so the install says it failed).
+    assert_eq!(lookup::read_version(&native, lookup::VERSION_LIMIT).unwrap(), v("2.1.333"));
+    assert!(format!("{:?}", app.info).contains("2.1.333") || app.cc_update.outcome.is_some());
+    assert!(!app.tabs.list.is_empty());
+
+    // Broken: the program is there but does not start; it is kept aside.
+    let dir = Scratch::created("cs-cc-repair-broken");
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let native = dir.join("bin").join("claude.cmd");
+    std::fs::write(&native, "@exit /b 5\r\n").unwrap();
+    let mut app = window(native_seams(&dir, Some(native.clone())));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert_eq!(lookup::read_version(&native, lookup::VERSION_LIMIT).unwrap(), v("2.1.335"));
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+    assert!(format!("{:?}", app.info).contains("Switch put back 2.1.335"), "{:?}", app.info);
+    let aside = std::fs::read_dir(dir.join("bin"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("claude.cmd.broken."));
+    assert_eq!(aside.count(), 1, "the broken program is kept aside");
+
+    // Nothing to put back: the notice says plainly how to reinstall.
+    let dir = Scratch::created("cs-cc-repair-none");
+    kept(&dir, "2.1.335", None);
+    let mut app = window(native_seams(&dir, None));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    let info = format!("{:?}", app.info);
+    assert!(info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
+    assert!(!dir.join("bin").join("claude.cmd").exists());
 }

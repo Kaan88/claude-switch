@@ -76,6 +76,8 @@ pub struct Remembered {
     pub passed: Vec<Version>,
     /// The installed version as last read, with the program it was read from.
     pub installed: Option<(Version, Stamp)>,
+    /// The `claude.exe` first on the PATH that is not the native install, once it was said.
+    pub not_native: Option<String>,
 }
 
 impl Remembered {
@@ -99,6 +101,7 @@ impl Remembered {
             checked_ms: v["checkedMs"].as_u64()?,
             passed,
             installed,
+            not_native: v["notNative"].as_str().map(str::to_owned),
         })
     }
 
@@ -112,6 +115,7 @@ impl Remembered {
             "checkedMs": self.checked_ms,
             "passed": self.passed.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "installed": installed,
+            "notNative": self.not_native,
         });
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {
@@ -192,6 +196,7 @@ mod tests {
             checked_ms: 1_000,
             passed: vec![v("2.1.333"), v("2.1.335")],
             installed: Some((v("2.1.333"), stamp.clone())),
+            not_native: Some("C:/elsewhere/claude.exe".into()),
         };
         r.write(&path).unwrap();
         let back = Remembered::read(&path).unwrap();

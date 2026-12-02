@@ -2689,7 +2689,8 @@ base address and holds the start there.
    cookies, credentials or referrer, redirects followed by hand and never down to http, 16 KiB at
    most), limited to 5 s, which covers only the lookup. A base that is a folder (a mirror, the
    tests) is read as a file. Beside it, `claude --version` of the `claude.exe` the tabs start (the
-   first on the PATH), no window, ended after 15 s.
+   first on the PATH), no window, ended after 15 s; its output is read on a thread and not to its
+   end (another process started at the same moment can inherit the pipe and hold it open).
 2. The answer is remembered in `claude-code-ok.json` beside Switch's settings: the base, the time
    and the versions, and the installed version with the program's path, size and time. A start
    within three hours of a lookup from the same base asks nothing when the remembered list has
@@ -2703,10 +2704,13 @@ base address and holds the start there.
    bar where the tabs appear says "Checking for a checked Claude Code update… 4 s" and what opens
    after it. Opening a session from the list is not held (it is not a start-up action).
 4. The newest passed version is taken only when it is newer than the installed one (never a
-   downgrade; an installed version newer than every passed one stays, and Settings says so). Then,
-   if a Claude Code of the native install runs anywhere (a `claude.exe` whose file is the program
-   or under `~/.local/share/claude/versions`, in any window or terminal; the desktop app and its
-   own Claude Code, also named `claude.exe`, run from elsewhere and do not count; one whose file
+   downgrade; an installed version newer than every passed one stays, and Settings says so). It
+   is installed only into the native install: when the `claude.exe` first on the PATH is not the
+   same file as `~/.local/bin/claude.exe` (an npm or other copy), nothing is installed, and this
+   is said once (remembered with the program's path). Then, if a Claude Code of the native install
+   runs anywhere (a `claude.exe` that is the same file as either program, by file identity, or
+   lies under `~/.local/share/claude/versions` by its canonical path; the desktop app and its own
+   Claude Code, also named `claude.exe`, run from elsewhere and do not count; one whose file
    cannot be read counts), nothing is installed and a notice says why. Else, once no dialog is
    open, `claude install <version>` runs (exactly that version, the native installer, no window),
    in a progress window: the version from and to, a moving bar, the time and the installer's last
@@ -2719,6 +2723,12 @@ base address and holds the start there.
    install finishes. Its output is read on threads that are not waited for longer than 2 s after
    it ends (a process it left may hold the pipes). After the installer, `claude --version` must
    say the version, or it counts as failed.
+   **Repair.** When the native install is there (its versions folder) but its program is missing
+   or does not answer `--version` (an install cut off while it replaced it), the newest passed
+   version kept in the versions folder whose file answers with its version (tried as a copy beside
+   the program first) is moved into the program's place, a broken program kept beside it as
+   `claude.exe.broken.<time>`, and a notice says so. With none, the notice says plainly that Claude
+   Code needs reinstalling, with the command (`irm https://claude.ai/install.ps1 | iex`).
 5. Then the tabs open. A notice names the version taken ("Claude Code 2.1.335 is installed (was
    2.1.333): the compatibility check passed it."). No network, a timeout, a list that does not
    read, a failed install or an unreadable version: the tabs open on the installed version and one

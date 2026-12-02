@@ -227,6 +227,51 @@ mod tree {
     }
 }
 
+/// What to do when no repair works: the official installer, run by the owner.
+pub const REINSTALL: &str =
+    "Claude Code needs reinstalling: in PowerShell, run irm https://claude.ai/install.ps1 | iex";
+
+/// Puts back a working native Claude Code from the versions the native installer keeps, when the
+/// program is missing or does not answer `--version` (an install cut off while it replaced it).
+/// `candidates` are versions the check passed, newest first; the first whose kept file answers
+/// with its version is copied beside the program, checked, and moved into its place. A program
+/// file that was there is kept beside it as `<name>.broken.<time>`.
+pub fn repair(native: &Path, versions: &Path, candidates: &[Version]) -> Result<Version, String> {
+    let ms = claude_switch_core::usage::now_ms();
+    let name = native.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = native.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = native.extension().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = native.parent().ok_or_else(|| REINSTALL.to_owned())?;
+    std::fs::create_dir_all(dir).map_err(|_| REINSTALL.to_owned())?;
+    for version in candidates {
+        let kept = versions.join(version.to_string());
+        if !kept.is_file() {
+            continue;
+        }
+        let trial = dir.join(format!("{stem}-repair-{ms}.{ext}"));
+        if std::fs::copy(&kept, &trial).is_err() {
+            let _ = std::fs::remove_file(&trial);
+            continue;
+        }
+        match lookup::read_version(&trial, lookup::VERSION_LIMIT) {
+            Ok(got) if got == *version => {
+                if native.exists() && std::fs::rename(native, dir.join(format!("{name}.broken.{ms}"))).is_err() {
+                    let _ = std::fs::remove_file(&trial);
+                    return Err(REINSTALL.to_owned());
+                }
+                return match std::fs::rename(&trial, native) {
+                    Ok(()) => Ok(version.clone()),
+                    Err(_) => Err(REINSTALL.to_owned()),
+                };
+            }
+            _ => {
+                let _ = std::fs::remove_file(&trial);
+            }
+        }
+    }
+    Err(REINSTALL.to_owned())
+}
+
 /// A line of output as shown: escape sequences and control characters taken out, at most 160
 /// characters.
 fn clean(text: &str) -> String {
@@ -256,19 +301,30 @@ fn clean(text: &str) -> String {
     out.trim().chars().take(160).collect()
 }
 
-/// The processes of the native install that run now: a `claude.exe` whose file is the program
-/// the tabs start or one of `~/.local/share/claude/versions`. The desktop app's own copy (and the
-/// desktop app, also `claude.exe`) runs from elsewhere and does not count. A `claude.exe` whose
-/// file cannot be read (another user's, an elevated one) counts: it may hold the file.
-pub fn native_running(program: Option<PathBuf>, home: PathBuf) -> Vec<String> {
-    let versions = home.join(".local").join("share").join("claude").join("versions");
-    let ours = |image: &Path| {
-        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-        program.as_deref().is_some_and(|p| lower(p) == lower(image)) || lower(image).starts_with(&lower(&versions))
-    };
+/// Whether two paths name one file (by the file's identity, not by how the path is spelled).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Whether a running `claude.exe` is of the native install: one of `programs` (the one first on
+/// the PATH, `~/.local/bin/claude.exe`), by file identity, or a file of the versions folder, by
+/// the canonical path.
+pub fn is_native(image: &Path, programs: &[PathBuf], versions: &Path) -> bool {
+    programs.iter().any(|p| same_file(image, p))
+        || std::fs::canonicalize(image)
+            .ok()
+            .zip(std::fs::canonicalize(versions).ok())
+            .is_some_and(|(image, versions)| image.starts_with(versions))
+}
+
+/// The processes of the native install that run now ([`is_native`]). The desktop app's own copy
+/// (and the desktop app, also `claude.exe`) runs from elsewhere and does not count. A
+/// `claude.exe` whose file cannot be read (another user's, an elevated one) counts: it may hold
+/// the file.
+pub fn native_running(programs: Vec<PathBuf>, versions: PathBuf) -> Vec<String> {
     processes("claude.exe")
         .into_iter()
-        .filter(|(_, image)| image.as_deref().is_none_or(ours))
+        .filter(|(_, image)| image.as_deref().is_none_or(|image| is_native(image, &programs, &versions)))
         .map(|(pid, image)| match image {
             Some(_) => format!("process {pid}"),
             None => format!("process {pid}, whose file could not be read"),

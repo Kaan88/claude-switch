@@ -53,17 +53,26 @@ pub struct Seams {
     pub running: install::Running,
     /// The remembered answer's file.
     pub remembered: Option<PathBuf>,
+    /// The native install's program and kept versions (`lookup::Ask`).
+    pub native: Option<PathBuf>,
+    pub versions: Option<PathBuf>,
 }
 
 impl Seams {
     fn production(roots: &claude_switch_core::Roots) -> Seams {
         let program = crate::compact_runner::native_program("claude");
-        let (for_running, home) = (program.clone(), roots.home.clone());
+        let local = roots.home.join(".local");
+        let native = local.join("bin").join("claude.exe");
+        let versions = local.join("share").join("claude").join("versions");
+        let programs: Vec<PathBuf> = program.iter().cloned().chain([native.clone()]).collect();
+        let for_running = versions.clone();
         Seams {
             program,
             fetch: lookup::fetch(),
-            running: Arc::new(move || install::native_running(for_running.clone(), home.clone())),
+            running: Arc::new(move || install::native_running(programs.clone(), for_running.clone())),
             remembered: Some(roots.config_file().with_file_name("claude-code-ok.json")),
+            native: Some(native),
+            versions: Some(versions),
         }
     }
 }
@@ -156,6 +165,8 @@ impl AppState {
             base: self.config.updates.base.clone(),
             remembered: seams.remembered.clone(),
             program: seams.program.clone(),
+            native: seams.native.clone(),
+            versions: seams.versions.clone(),
             fetch: seams.fetch.clone(),
             now_ms: claude_switch_core::usage::now_ms(),
             limit: LOOKUP_LIMIT,
@@ -269,6 +280,15 @@ impl AppState {
             Ok(passed) => passed,
             Err(why) => return self.cc_fail(why, now),
         };
+        if let Some(v) = &answer.repaired {
+            self.note(
+                "Claude Code repaired",
+                format!(
+                    "Claude Code's program was missing or did not start; Switch put back {v}, a checked \
+                     version the installer had kept."
+                ),
+            );
+        }
         let installed = match answer.installed {
             Ok(v) => v,
             Err(why) => return self.cc_fail(format!("its version could not be read: {why}"), now),
@@ -282,6 +302,20 @@ impl AppState {
             });
             return self.cc_release(now);
         };
+        if let Some(program) = &answer.not_native {
+            self.cc_update.outcome = Some("Not updated: not the native install.".to_owned());
+            if answer.tell_not_native {
+                self.warn(
+                    "Claude Code is not updated by Switch",
+                    format!(
+                        "The claude.exe first on the PATH ({}) is not Claude Code's native install \
+                         (~/.local/bin/claude.exe), so Switch does not install {version} into it. This is said once.",
+                        program.display()
+                    ),
+                );
+            }
+            return self.cc_release(now);
+        }
         self.cc_try_install(version, installed, now);
     }
 
@@ -321,12 +355,12 @@ impl AppState {
     }
 
     fn cc_install(&mut self, version: Version, from: Version, now: Instant) {
-        let Some(program) = self
-            .cc_update
-            .seams
-            .as_ref()
-            .map_or_else(|| crate::compact_runner::native_program("claude"), |s| s.program.clone())
-        else {
+        // The native program (the one first on the PATH is the same file, or there is none).
+        let seams = self.cc_update.seams.clone().or_else(|| match &self.source {
+            crate::source::Source::Real(roots) => Some(Seams::production(roots)),
+            crate::source::Source::Demo => None,
+        });
+        let Some(program) = seams.and_then(|s| s.native.filter(|n| n.exists()).or(s.program)) else {
             return self.cc_fail("no claude.exe was found on the PATH".into(), now);
         };
         let shared = Arc::new(install::Shared::default());

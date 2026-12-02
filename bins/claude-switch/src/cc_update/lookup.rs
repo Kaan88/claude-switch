@@ -31,6 +31,10 @@ pub struct Ask {
     pub remembered: Option<PathBuf>,
     /// The `claude` the tabs start (`None`: not found on the PATH).
     pub program: Option<PathBuf>,
+    /// The native install's program (`~/.local/bin/claude.exe`) and the versions its installer
+    /// keeps (`~/.local/share/claude/versions`); `None` in tests that do not need them.
+    pub native: Option<PathBuf>,
+    pub versions: Option<PathBuf>,
     pub fetch: Fetch,
     pub now_ms: u64,
     /// The lookup's limit (5 s); the version has its own.
@@ -49,6 +53,13 @@ pub struct Answer {
     /// version warning when the lookup failed).
     pub known: Vec<Version>,
     pub checked_ms: Option<u64>,
+    /// The `claude.exe` first on the PATH, when it is not the native install's: Switch does not
+    /// update it.
+    pub not_native: Option<PathBuf>,
+    /// Say so: it was not said for this program before.
+    pub tell_not_native: bool,
+    /// The native program was missing or broken and was put back at this version.
+    pub repaired: Option<Version>,
 }
 
 /// Runs the lookup; `listed` is called once the passed versions are known, before the version
@@ -72,15 +83,39 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         if looked_up && let Some(listed) = listed.take() {
             listed();
         }
-        let installed = match (known_version, reading) {
+        let mut installed = match (known_version, reading) {
             (Some(v), _) => Ok(v),
             (None, Some(handle)) => handle.join().unwrap_or_else(|_| Err("reading it failed".into())),
             (None, None) => Err("no claude.exe was found on the PATH".into()),
         };
+        let not_native = match (&ask.program, &ask.native) {
+            (Some(program), Some(native)) if !super::install::same_file(program, native) => Some(program.clone()),
+            _ => None,
+        };
+        // The native install is there (its versions folder) but its program is missing or does
+        // not answer: put it back from a kept version the check passed.
+        let mut repaired = None;
+        let mut stamp = stamp;
+        if let (Err(why), None, Some(native), Some(versions)) = (&installed, &not_native, &ask.native, &ask.versions)
+            && versions.is_dir()
+        {
+            let mut candidates: Vec<Version> =
+                passed.as_ref().ok().into_iter().flatten().chain(&remembered.passed).cloned().collect();
+            candidates.sort_by(|a, b| b.cmp(a));
+            candidates.dedup();
+            installed = match super::install::repair(native, versions, &candidates) {
+                Ok(v) => {
+                    repaired = Some(v.clone());
+                    stamp = Stamp::of(native);
+                    Ok(v)
+                }
+                Err(hint) => Err(format!("{why}. {hint}")),
+            };
+        }
         // A remembered list is enough to know there is nothing to do, never to install: a version
         // may have been withdrawn since. Before an install the address is asked again, and only
         // what it lists now counts; when it cannot be asked, nothing is installed.
-        if let (Some(cached), Ok(v)) = (&remembered_list, &installed)
+        if let (Some(cached), Ok(v), None) = (&remembered_list, &installed, &not_native)
             && list::to_install(cached, v).is_some()
         {
             passed = look_up(ask).map_err(|why| format!("the remembered list could not be confirmed: {why}"));
@@ -96,6 +131,9 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         if let (Ok(v), Some(stamp)) = (&installed, stamp) {
             next.installed = Some((v.clone(), stamp));
         }
+        let shown = not_native.as_ref().map(|p| p.display().to_string());
+        let tell_not_native = shown.is_some() && remembered.not_native != shown;
+        next.not_native = shown;
         if next != remembered
             && let Some(file) = &ask.remembered
         {
@@ -106,7 +144,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             Err(_) => next.passed.clone(),
         };
         let checked_ms = (!next.passed.is_empty()).then_some(next.checked_ms);
-        Answer { passed, looked_up, installed, known, checked_ms }
+        Answer { passed, looked_up, installed, known, checked_ms, not_native, tell_not_native, repaired }
     })
 }
 
@@ -134,6 +172,20 @@ pub fn read_version(program: &Path, limit: Duration) -> Result<Version, String> 
     command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     no_window(&mut command);
     let mut child = command.spawn().map_err(|e| format!("claude --version could not start ({e})"))?;
+    // Read on a thread of its own, its lines handed over as they come: after the program has
+    // ended, the pipe may stay open for as long as another process holds its other end (one
+    // started at the same moment elsewhere in Switch can inherit it), so it is not read to its end.
+    let (lines, said) = std::sync::mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok).take(64) {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     let until = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -147,9 +199,11 @@ pub fn read_version(program: &Path, limit: Duration) -> Result<Version, String> 
         }
     };
     let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read as _;
-        let _ = (&mut stdout).take(64 * 1024).read_to_string(&mut out);
+    while let Ok(line) = said.recv_timeout(Duration::from_millis(500)) {
+        if !line.trim().is_empty() {
+            out = line;
+            break;
+        }
     }
     if !status.success() {
         return Err(format!("claude --version ended with {status}"));
