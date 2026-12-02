@@ -8,7 +8,10 @@ message it instead; the agent's own SendMessage is a tool and is unaffected. Sta
 whether a stream session receives messages from other sessions. More answers (2026-12-02): Q1 no: a version is taken only
 if every check passes, JSON and terminal alike (the start-up version check in TODO, not built yet,
 stays the gate); Q7 a setting, off by default; Q8 yes, restored tabs start when shown; Q10 Stop
-ends only the turn, as the desktop app does. Open: Q6, Q9, Q11 (explained to the owner). Measured the same day: no memory
+ends only the turn, as the desktop app does; Q6 build rewind in Chat; Q9 Stop cancels queued
+messages and puts their text back in the box; Q11 a plain Deny sends exactly what the terminal's
+"No" sends (Stage 0 records it) and stops the turn; a typed reason replaces it. Agent cards and
+their live conversations stay (read from the transcripts, as now). Measured the same day: no memory
 gain per session (TODO, memory); the gain is update resistance.
 Design only, reviewed once the same day. Nothing here is built. The review's points are worked in; "Review answers" at the end lists what was not taken.
 
