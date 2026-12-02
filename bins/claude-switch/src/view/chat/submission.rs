@@ -875,7 +875,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn chat_stop(tab: &mut Tab, now: Instant) {
+    pub(crate) fn chat_stop(tab: &mut Tab, now: Instant) {
         if tab.stream.is_some() {
             // Stopping a turn is the user taking over, in a JSON tab too: a goal waits for Resume.
             if super::stream::stop(tab, now) {

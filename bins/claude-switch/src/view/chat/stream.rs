@@ -164,6 +164,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 }
             }
             Event::TurnEnded { .. } => {
+                pane.chat.layout_notice = None;
                 // The handover's first turn is over: its one Read is not answered any more.
                 pane.chat.drop_handover_read("the first turn ended");
                 attention.signal(attended);

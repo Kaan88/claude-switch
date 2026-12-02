@@ -4,7 +4,7 @@
 //! what runs" comes from here (docs/JSON-MODE.md, "The state machine").
 
 use crate::wire::{Answer, Ask, Content, Incoming, Outgoing, Refusal, Request, TERMINAL_NO};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// A request of the host's without a reply in this time is reported once.
@@ -234,6 +234,7 @@ pub struct Session {
     late: Vec<Pending>,
     turn: Option<Turn>,
     stopping: bool,
+    background: BTreeMap<String, &'static str>,
     compacting: bool,
     reset_since: Option<Instant>,
     last_line: Option<Instant>,
@@ -280,6 +281,7 @@ impl Session {
             late: Vec::new(),
             turn: None,
             stopping: false,
+            background: BTreeMap::new(),
             compacting: false,
             reset_since: None,
             last_line: None,
@@ -493,6 +495,15 @@ impl Session {
 
     pub fn stopping(&self) -> bool {
         self.stopping
+    }
+
+    pub fn background_hold(&self) -> Option<&'static str> {
+        self.background.values().next().copied()
+    }
+
+    /// A late Stop reply may still put cancelled messages back in the box.
+    pub fn awaiting_stop_text(&self) -> bool {
+        self.pending.iter().chain(&self.late).any(|p| p.cancels && !p.texts.is_empty())
     }
 
     pub fn retrying(&self) -> Option<u32> {
@@ -868,7 +879,36 @@ impl Session {
                 self.title = Some(title.clone());
                 events.push(Event::Title(title));
             }
-            Incoming::TasksChanged | Incoming::Task(_) => events.push(Event::Tasks),
+            Incoming::TasksChanged => events.push(Event::Tasks),
+            Incoming::Task(note) => {
+                if let Some(id) = note.task_id {
+                    if note.subtype == "task_notification"
+                        && matches!(
+                            note.status.as_deref(),
+                            Some(
+                                "completed"
+                                    | "failed"
+                                    | "finished"
+                                    | "error"
+                                    | "stopped"
+                                    | "killed"
+                                    | "cancelled"
+                                    | "canceled"
+                            )
+                        )
+                    {
+                        self.background.remove(&id);
+                    } else if note.backgrounded {
+                        let why = match note.task_type.as_deref() {
+                            Some("local_bash") => "a background shell runs",
+                            Some("local_agent") => "a subagent runs",
+                            _ => "a background task has not reported",
+                        };
+                        self.background.entry(id).or_insert(why);
+                    }
+                }
+                events.push(Event::Tasks);
+            }
             Incoming::Suggestion(text) => {
                 if self.turn.is_none() && self.sent.is_empty() {
                     events.push(Event::Suggestion(text));

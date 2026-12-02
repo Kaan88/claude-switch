@@ -461,6 +461,7 @@ pub struct Chat {
     /// A message or command Chat submitted: the output it was written after, and when.
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
+    pub(crate) layout_notice: Option<(&'static str, Instant)>,
     /// A stream tab's gate, from its session (`stream::drain`); `decision` answers with it and
     /// reads no screen. `None` for every other tab.
     pub(crate) stream_gate: Option<(Gate, Option<Reason>)>,

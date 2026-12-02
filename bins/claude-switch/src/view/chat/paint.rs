@@ -231,6 +231,7 @@ impl AppState {
         // A new session's greeting says what Claude Code's banner on the screen says.
         let greets = |t: &&crate::tabs::Tab| t.pane.as_ref().is_some_and(|p| p.chat.layout.greeting.h > 0.0);
         let banner = self.tabs.shown().filter(greets).and_then(|t| super::welcome::banner(&t.term.screen));
+        let stream = self.tabs.shown().is_some_and(|t| t.stream.is_some());
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
         let chat = &mut pane.chat;
         let l = chat.layout;
@@ -470,7 +471,7 @@ impl AppState {
                 (a.agent_type.clone().unwrap_or_else(|| "the agent".into()), crate::view::agent_status::colour(a))
             }),
         }
-        .composer(p, chat, &pane.model.chat, suggestions, popup);
+        .composer(p, chat, &pane.model.chat, suggestions, popup, stream);
         frame
     }
 }

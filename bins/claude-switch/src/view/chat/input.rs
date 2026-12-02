@@ -201,25 +201,48 @@ impl AppState {
     }
 
     pub fn set_chat_layout(&mut self, enabled: bool) {
-        // JSON mode: the layout decides the engine; a move that cannot happen now keeps the
-        // Chat layout of a JSON tab, and says why (`stream_tab`).
+        let Some(id) = self.tabs.active else { return };
         let now = Instant::now();
-        if !self.layout_may_move(enabled, now) {
+        if let Some(st) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()) {
+            st.switch_when_idle = false;
+        }
+        if !enabled && !self.layout_may_move(id, now) {
             return;
         }
-        if self.set_shown_tab_chat(enabled) {
-            self.win_file.chat_default = enabled;
-            self.save_window();
-            self.move_for_layout(enabled, now);
+        self.apply_chat_layout(id, enabled, now);
+    }
+
+    pub(crate) fn apply_chat_layout(&mut self, id: u64, enabled: bool, now: Instant) -> bool {
+        if self.tabs.get(id).and_then(|t| t.pane.as_ref()).is_none_or(|p| p.chat.enabled == enabled) {
+            return false;
         }
+        if !enabled && !self.move_for_layout(id, false, now) {
+            return false;
+        }
+        self.set_tab_chat(id, enabled);
+        if self.tabs.active == Some(id) {
+            self.win_file.chat_default = enabled;
+        }
+        self.save_window();
+        if enabled {
+            self.move_for_layout(id, true, now);
+        }
+        true
     }
 
     /// Switches only the shown tab between Chat and the terminal, leaving the saved default
     /// alone. True when it changed.
     pub fn set_shown_tab_chat(&mut self, enabled: bool) -> bool {
-        self.clear_session_text_focus();
-        let window_focused = self.window_focused;
-        let Some(tab) = self.tabs.shown_mut() else { return false };
+        self.tabs.active.is_some_and(|id| self.set_tab_chat(id, enabled))
+    }
+
+    fn set_tab_chat(&mut self, id: u64, enabled: bool) -> bool {
+        let shown = self.tabs.active == Some(id);
+        if shown {
+            self.clear_session_text_focus();
+        }
+        let window_focused = shown && self.window_focused;
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
         if tab.pane.as_ref().is_none_or(|pane| pane.chat.enabled == enabled) {
             return false;
         }
@@ -228,6 +251,7 @@ impl AppState {
         let before = tab.focused_pane();
         tab.focused_term_mut().stop_pointer();
         if let Some(pane) = &mut tab.pane {
+            pane.chat.layout_notice = None;
             pane.chat.enabled = enabled;
             // Chat's drawer starts on Claude's terminal each time.
             pane.chat.drawer_back_to_claude();
@@ -347,6 +371,12 @@ impl AppState {
         let mut redraw = false;
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
+            if let Some(pane) = &mut tab.pane
+                && pane.chat.layout_notice.is_some_and(|(_, until)| now >= until)
+            {
+                pane.chat.layout_notice = None;
+                redraw |= shown;
+            }
             if tab.stream.is_some() {
                 // A stream tab has no screen to read and no terminal to write: `drain_stream_tabs`.
                 continue;
@@ -422,6 +452,9 @@ impl AppState {
             chat.settle(idle, super::submission::screen::working(&tab.term.screen), asks, now);
             let queued = chat.reconcile_queued(&pane.model, idle, now);
             let decision = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
+            if chat.last_gate.is_some_and(|gate| gate != super::Gate::Ready) && decision.0 == super::Gate::Ready {
+                chat.layout_notice = None;
+            }
             // An ended program has no queue left: its bubbles (and the poll for them) end too.
             let queued = queued | (decision.0 == super::Gate::Ended && chat.forget_queued());
             let tool = decision.1 == Some(super::Reason::Tool) && chat.reason != Some(super::Reason::Tool);

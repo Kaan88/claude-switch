@@ -268,6 +268,20 @@ impl AppState {
         if tab.stream.as_ref().is_some_and(|st| st.waiting.is_some()) {
             return Some("Claude Code has not started");
         }
+        if let Some(st) = &tab.stream {
+            if st.ended || st.leaving.is_some() {
+                return Some("Claude Code does not run");
+            }
+            if let Some(why) = st.session.background_hold() {
+                return Some(why);
+            }
+            if st.session.awaiting_stop_text() {
+                return Some("Stop has not been answered");
+            }
+            if st.session.identity_lost() {
+                return Some("Claude Code named another session");
+            }
+        }
         if let Some(why) = crate::view::chat::goal::unrest_for_memory(tab, now, true) {
             return Some(why);
         }
@@ -311,6 +325,9 @@ impl AppState {
     /// Sleeps the tab; `moving`: for a move to the other engine, the tab shown (`stream_tab`).
     /// Whether it went to sleep (its Claude Code asked to leave, or gone).
     pub(crate) fn sleep_tab_as(&mut self, id: u64, now: Instant, moving: bool) -> bool {
+        if !moving && self.tabs.get(id).and_then(|t| t.stream.as_ref()).is_some_and(|st| st.switch_when_idle) {
+            return false;
+        }
         if self.sleep_hold(id, now).is_some() {
             return false;
         }
@@ -368,9 +385,10 @@ impl AppState {
             let Some(mut leaving) = tab.memory.asleep.as_ref().and_then(|a| a.leaving) else { continue };
             let moving = tab.memory.asleep.as_ref().is_some_and(|a| a.moving);
             if let Some(st) = tab.stream.as_mut() {
-                // JSON mode: what is still running past the clean end's wait is ended, as closing
-                // the tab ends it; once gone, the tab holds no process until it wakes.
-                st.poll_leave(now);
+                // A layout switch waits for a clean exit even if background work delays it.
+                if !moving {
+                    st.poll_leave(now);
+                }
                 if st.link.running() {
                     any = true;
                     continue;
@@ -418,6 +436,7 @@ impl AppState {
     /// slept, a rename or a handover set for it).
     fn tab_wanted(&self, tab: &crate::tabs::Tab) -> bool {
         self.tabs.active == Some(tab.id)
+            || tab.memory.asleep().is_some_and(|a| a.moving)
             || tab.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::active)
             || tab.goal_over_may_go()
             || tab.cli_rename.is_some()

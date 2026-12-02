@@ -284,6 +284,7 @@ impl Chat {
             .or_else(|| self.wake_note.map(super::WakeNote::text))
             .or_else(|| self.effort_step.as_ref().map(|step| step.notice()))
             .or(error)
+            .or_else(|| self.layout_notice.map(|(text, _)| text))
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
             .or_else(|| self.user_waiting())
@@ -362,6 +363,7 @@ impl Draw<'_> {
         info: &ChatInfo,
         suggestions: Option<Suggestions>,
         popup: Option<popups::Plan>,
+        stream: bool,
     ) {
         chat.field_look = Some(FieldLook {
             focused: self.focused,
@@ -383,7 +385,7 @@ impl Draw<'_> {
         self.editor(p, chat);
         self.shell_chip(p, l.shell_chip, chat.shell_count, chat.goal_line.as_ref());
         self.notice(p, chat, info);
-        self.toolbar(p, chat, info);
+        self.toolbar(p, chat, info, stream);
         p.restore(clip);
         chat.layout.suggestions =
             suggestions.as_ref().map(|s| s.bounds).or(popup.as_ref().map(|s| s.bounds)).unwrap_or_default();
@@ -634,7 +636,7 @@ impl Draw<'_> {
         queues(chat) && (l.stacked || l.toolbar.w - base - left_group(self.chips) >= QUEUE_W - SEND)
     }
 
-    fn toolbar(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo) {
+    fn toolbar(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo, stream: bool) {
         let l = chat.layout;
         let r = l.toolbar;
         let mut x = r.x + 1.0;
@@ -681,7 +683,14 @@ impl Draw<'_> {
             if control == Control::Effort {
                 self.effort_pill(p, chip, &effort, level, chat.ultracode_on());
             } else {
-                self.toolbar_pill(p, chip, label, control, control == Control::Commands && chat.commands.open, true);
+                self.toolbar_pill(
+                    p,
+                    chip,
+                    label,
+                    Target::Chat(control),
+                    control == Control::Commands && chat.commands.open,
+                    true,
+                );
             }
             x += w + 4.0;
         }
@@ -701,7 +710,14 @@ impl Draw<'_> {
             if x + w > end {
                 break;
             }
-            self.toolbar_pill(p, Rect::new(x, top, w, 24.0), label, Control::Own(n), false, !chat.locked());
+            self.toolbar_pill(
+                p,
+                Rect::new(x, top, w, 24.0),
+                label,
+                Target::Chat(Control::Own(n)),
+                false,
+                !chat.locked(),
+            );
             x += w + 4.0;
         }
         let row = r.y + if l.stacked { SEND - 2.0 } else { 0.0 };
@@ -719,21 +735,34 @@ impl Draw<'_> {
         }
         if self.wide {
             x -= 58.0;
-            self.toolbar_pill(p, Rect::new(x, y, 58.0, 24.0), "Details", Control::Panel, !chat.side_hidden, true);
+            self.toolbar_pill(
+                p,
+                Rect::new(x, y, 58.0, 24.0),
+                "Details",
+                Target::Chat(Control::Panel),
+                !chat.side_hidden,
+                true,
+            );
             x -= 4.0;
         }
         x -= 82.0;
         self.toolbar_pill(
             p,
             Rect::new(x, y, 82.0, 24.0),
-            if chat.drawer == Drawer::Closed { "Terminal ▴" } else { "Terminal ▾" },
-            Control::Drawer,
-            chat.drawer != Drawer::Closed,
+            if stream {
+                "Terminal"
+            } else if chat.drawer == Drawer::Closed {
+                "Terminal ▴"
+            } else {
+                "Terminal ▾"
+            },
+            if stream { Target::ChatMode(false) } else { Target::Chat(Control::Drawer) },
+            !stream && chat.drawer != Drawer::Closed,
             true,
         );
         x -= 63.0;
         let attach = Rect::new(x, y, 59.0, 24.0);
-        self.toolbar_pill(p, attach, "Attach…", Control::Attach, false, !chat.locked());
+        self.toolbar_pill(p, attach, "Attach…", Target::Chat(Control::Attach), false, !chat.locked());
     }
 
     /// Stop: a small plain button with a square, beside Send. It is dimmed and takes no click
@@ -798,10 +827,12 @@ impl Draw<'_> {
         self.hits.push((r, target));
     }
 
-    fn toolbar_pill(&mut self, p: &mut Painter, r: Rect, label: &str, control: Control, picked: bool, enabled: bool) {
-        let target = Target::Chat(control);
-        let state = matches!(control, Control::Model | Control::Effort | Control::Context | Control::Mode);
-        let panel = matches!(control, Control::Attach | Control::Drawer | Control::Panel);
+    fn toolbar_pill(&mut self, p: &mut Painter, r: Rect, label: &str, target: Target, picked: bool, enabled: bool) {
+        let state = matches!(target, Target::Chat(Control::Model | Control::Effort | Control::Context | Control::Mode));
+        let panel = matches!(
+            target,
+            Target::Chat(Control::Attach | Control::Drawer | Control::Panel) | Target::ChatMode(false)
+        );
         let fill = if enabled && self.hover == Some(target) {
             self.pal.hover
         } else if picked {
@@ -1138,7 +1169,7 @@ mod tests {
                                 welcome: false,
                                 agent: None,
                             }
-                            .toolbar(&mut p, &chat, &info);
+                            .toolbar(&mut p, &chat, &info, false);
                             let what = format!("{width} px at {scale}x, panel {panel}, {start:?} {model} {mode:?}");
                             for (i, (a, _)) in hits.iter().enumerate() {
                                 assert!(a.x >= layout.toolbar.x && a.right() <= layout.toolbar.right() + 0.5, "{what}");
@@ -1204,7 +1235,7 @@ mod tests {
             welcome: false,
             agent: None,
         }
-        .toolbar(&mut p, &chat, &ChatInfo::default());
+        .toolbar(&mut p, &chat, &ChatInfo::default(), false);
         let order: Vec<_> = hits.iter().map(|(_, t)| *t).collect();
         assert_eq!(
             order[..3],
@@ -1246,7 +1277,7 @@ mod tests {
             welcome: false,
             agent: None,
         }
-        .toolbar(&mut p, &chat, &ChatInfo::default());
+        .toolbar(&mut p, &chat, &ChatInfo::default(), false);
         for (r, t) in &hits {
             assert!(r.right() <= narrow.toolbar.right() + 0.5, "{t:?} leaves the toolbar");
         }
@@ -1286,7 +1317,7 @@ mod tests {
                 welcome: false,
                 agent: None,
             }
-            .composer(&mut p, &mut chat, &ChatInfo::default(), None, None);
+            .composer(&mut p, &mut chat, &ChatInfo::default(), None, None, false);
             let find = |t: Target| hits.iter().find_map(|(r, hit)| (*hit == t).then_some(*r));
             (find(send), find(stop))
         };
@@ -1348,7 +1379,7 @@ mod tests {
                     welcome: false,
                     agent: None,
                 }
-                .toolbar(&mut p, &chat, &info);
+                .toolbar(&mut p, &chat, &info, false);
                 positions.push(hits);
             }
             assert_eq!(positions[0], positions[1]);
@@ -1401,7 +1432,7 @@ mod tests {
                 welcome: false,
                 agent: None,
             }
-            .composer(&mut p, &mut chat, &info, suggestions, None);
+            .composer(&mut p, &mut chat, &info, suggestions, None, false);
             let tool = hits.iter().filter(|(r, _)| layout.toolbar.contains(r.cx(), r.cy())).collect::<Vec<_>>();
             // The mode chip shows only where the row has room for it.
             let mode = tool.iter().filter(|(_, t)| *t == Target::Chat(Control::Mode)).count();

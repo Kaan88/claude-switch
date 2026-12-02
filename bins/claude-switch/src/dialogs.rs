@@ -33,6 +33,7 @@ pub(crate) use settings::{
 
 pub const OK: u32 = 1;
 pub const CANCEL: u32 = 2;
+pub(crate) const STOP_AND_SWITCH: u32 = 3;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -87,6 +88,10 @@ pub enum Pending {
     /// Start a JSON-mode tab's Claude Code in a folder Claude Code does not trust yet
     /// (`stream_tab`, owner Q3).
     TrustFolder(u64),
+    SwitchTerminal {
+        tab: u64,
+        turn: Option<Instant>,
+    },
     Suggest {
         ids: Vec<String>,
         batch: bool,
@@ -112,7 +117,13 @@ impl Pending {
     /// Not for trusting a folder: Claude Code then runs there with its hooks and settings, so a
     /// stray Enter must not say Start.
     pub fn ok_is_primary(&self) -> bool {
-        matches!(self, Pending::Open { .. } | Pending::Copy { delete: false, .. } | Pending::RestoreTab)
+        matches!(
+            self,
+            Pending::Open { .. }
+                | Pending::Copy { delete: false, .. }
+                | Pending::RestoreTab
+                | Pending::SwitchTerminal { .. }
+        )
     }
 }
 
@@ -383,10 +394,12 @@ pub fn draw_with(
     };
     match &mut dialog {
         Dialog::Confirm { title, text, ok, then } => {
-            let tw = 460.0 - 2.0 * DIALOG_PAD;
+            let stop = matches!(then, Pending::SwitchTerminal { turn: Some(_), .. });
+            let width: f32 = if stop { 520.0 } else { 460.0 };
+            let tw = width.min(w) - 2.0 * DIALOG_PAD;
             let th = p.paragraph_height_wrapped(Face::Ui, 13.0, tw, text, Wrap::Words);
             let body = th.min((h - 110.0 - DIALOG_FOOTER).max(32.0));
-            let card = dialog_card(460.0, 90.0 + body + DIALOG_FOOTER, w, h);
+            let card = dialog_card(width, 90.0 + body + DIALOG_FOOTER, w, h);
             let footer = d.card(p, card);
             d.title(p, card, title);
             let r = Rect::new(card.x + DIALOG_PAD, card.y + 56.0, tw, body + 4.0);
@@ -398,7 +411,12 @@ pub fn draw_with(
                 p.text(Face::Ui, 11.0, r.x, r.bottom() + 14.0, "Scroll to review the full list.", pal.muted, tw);
             }
             let primary = then.ok_is_primary();
-            d.footer(p, footer, &[(ok.as_str(), primary, OK), ("Cancel", !primary, CANCEL)]);
+            let mut buttons = vec![(ok.as_str(), primary, OK)];
+            if stop {
+                buttons.push(("Stop the turn and switch", false, STOP_AND_SWITCH));
+            }
+            buttons.push(("Cancel", !primary, CANCEL));
+            d.footer(p, footer, &buttons);
         }
         Dialog::Name { title, field, hit, error, then } => {
             let card = dialog_card(420.0, 120.0 + DIALOG_FOOTER, w, h);
@@ -641,6 +659,10 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::CloseOtherTabs(tab)) => st.close_other_tabs(tab),
             (OK | CANCEL, Pending::RestoreTab) => st.confirm_restore_tab(now, id == OK),
             (OK | CANCEL, Pending::TrustFolder(tab)) => st.confirm_stream_trust(tab, id == OK),
+            (OK, Pending::SwitchTerminal { tab, .. }) => st.confirm_terminal_switch(tab, None, now),
+            (STOP_AND_SWITCH, Pending::SwitchTerminal { tab, turn: Some(turn) }) => {
+                st.confirm_terminal_switch(tab, Some(turn), now)
+            }
             (OK, Pending::ChatSlash { tab, session, line, from_editor }) => {
                 st.chat_confirm_slash(now, tab, session, &line, from_editor);
             }

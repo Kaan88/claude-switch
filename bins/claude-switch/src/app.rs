@@ -57,6 +57,7 @@ impl AppState {
             self.conversation_search.due.filter(|_| self.scanned),
             self.tip.deadline(),
             self.toasts.deadline(),
+            self.tabs.list.iter().filter_map(|t| t.pane.as_ref()?.chat.layout_notice.map(|(_, until)| until)).min(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
             self.memory_look,

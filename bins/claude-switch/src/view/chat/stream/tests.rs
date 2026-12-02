@@ -531,20 +531,158 @@ fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mo
     assert!(!t.term.running());
 }
 
-#[test]
-fn a_json_tab_keeps_chat_while_a_turn_runs_and_says_why() {
-    let (mut app, fake, _id) = resting_app();
-    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}"}}"#));
-    drain(&mut app);
+fn switch_during_turn() -> (AppState, Arc<Fake>, u64) {
+    let (mut app, fake, id) = resting_app();
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["first"]}}"#));
     app.set_chat_layout(false);
-    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
-    assert!(chat.enabled, "the layout stays");
-    assert_eq!(chat.error, Some(not_moved_text("a turn runs")));
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { text, then: crate::dialogs::Pending::SwitchTerminal { turn: Some(_), .. }, .. }) if text.contains("a turn runs"))
+    );
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.enabled);
+    assert!(!fake.was_left());
+    (app, fake, id)
+}
+
+fn end_turn(fake: &Fake) {
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","session_id":"{SID}","user_message_uuids":["first"]}}"#
+    ));
+}
+
+#[test]
+fn enter_waits_for_rest_and_moves_the_requested_tab_even_if_hidden() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::key(&mut app, now, &mdshared_ui::keys::KeyName::Enter, Default::default(), None);
+    assert!(app.dialog.is_none() && !fake.was_left());
+    app.tabs.active = None;
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    let t = app.tabs.get(id).unwrap();
+    assert!(fake.was_left() && t.memory.asleep().unwrap().moving);
+    assert!(!t.pane.as_ref().unwrap().chat.enabled && app.tabs.active.is_none());
+}
+
+#[test]
+fn cancel_or_choosing_chat_again_forgets_the_switch() {
+    for wait in [false, true] {
+        let (mut app, fake, _) = switch_during_turn();
+        let now = Instant::now();
+        let answer = if wait { crate::dialogs::OK } else { crate::dialogs::CANCEL };
+        crate::dialogs::click(&mut app, now, answer, 0.0);
+        if wait {
+            app.set_chat_layout(true);
+        }
+        end_turn(&fake);
+        app.drain_stream_tabs(now);
+        assert!(tab(&mut app).pane.as_ref().unwrap().chat.enabled && !fake.was_left());
+    }
+}
+
+#[test]
+fn stop_then_switch_waits_for_both_the_turn_and_the_text_stop_returns() {
+    let (mut app, fake, _) = switch_during_turn();
+    let now = Instant::now();
+    assert!(say_text(tab(&mut app), now, "queued text".into()));
+    let queued = says(&fake).remove(0).0;
+    crate::dialogs::click(&mut app, now, crate::dialogs::STOP_AND_SWITCH, 0.0);
+    let request = fake
+        .take_sent()
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::Request {
+                request_id,
+                body: Request::Interrupt { turn, spare_background: true, cancel_queued: true },
+            } if turn == ["first"] => Some(request_id),
+            _ => None,
+        })
+        .expect("Stop for this turn only");
+    fake.push(&format!(r#"{{"type":"command_lifecycle","command_uuid":"{queued}","state":"cancelled"}}"#));
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(!fake.was_left(), "the Stop reply may still return text");
+    fake.push(&format!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request}","response":{{"cancelled":["{queued}"]}}}}}}"#));
+    app.drain_stream_tabs(now);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "queued text");
+    assert!(fake.was_left());
+}
+
+#[test]
+fn a_background_shell_only_offers_waiting_and_outlives_the_turn() {
+    let (mut app, fake, _) = switch_during_turn();
+    let now = Instant::now();
+    fake.push(r#"{"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash","is_backgrounded":true}"#);
+    app.drain_stream_tabs(now);
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { text, then: crate::dialogs::Pending::SwitchTerminal { turn: None, .. }, .. }) if text.contains("background shell"))
+    );
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(!fake.was_left());
+    fake.push(r#"{"type":"system","subtype":"task_notification","task_id":"shell","status":"completed"}"#);
+    app.drain_stream_tabs(now);
+    assert!(fake.was_left());
+}
+
+#[test]
+fn a_stop_click_cannot_interrupt_a_later_turn() {
+    let (mut app, fake, _) = switch_during_turn();
+    end_turn(&fake);
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["later"]}}"#));
+    crate::dialogs::click(&mut app, Instant::now(), crate::dialogs::STOP_AND_SWITCH, 0.0);
+    assert!(app.dialog.is_some(), "ask again about the new turn");
+    assert!(!fake.take_sent().iter().any(|m| matches!(m, Outgoing::Request { body: Request::Interrupt { .. }, .. })));
     assert!(!fake.was_left());
 }
 
-fn not_moved_text(why: &str) -> &'static str {
-    crate::stream_tab::not_moved_for_test(why, true)
+#[test]
+fn a_closed_tab_cannot_switch_its_replacement() {
+    let (mut app, _, id) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    app.close_tab_now(id);
+    app.start_demo_session();
+    let next = tab(&mut app).id;
+    assert_ne!(id, next);
+    app.set_shown_tab_chat(true);
+    app.drain_stream_tabs(now);
+    assert!(app.chat_active() && app.tabs.get(id).is_none());
+}
+
+#[test]
+fn a_layout_notice_expires_without_clearing_other_errors() {
+    let (mut app, _, _) = resting_app();
+    tab(&mut app).stream.as_mut().unwrap().session.lose_identity();
+    app.set_chat_layout(false);
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    let (message, until) = chat.layout_notice.unwrap();
+    assert_eq!(message, crate::stream_tab::not_moved_for_test("Claude Code named another session", true));
+    assert_eq!(chat.notice(&Default::default()), Some(message));
+    app.progress_chat_tabs(until - std::time::Duration::from_millis(1), true);
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    assert!(chat.layout_notice.is_some());
+    chat.stream_notice(IDENTITY);
+    assert!(app.progress_chat_tabs(until, true));
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert!(chat.layout_notice.is_none());
+    assert_eq!(chat.notice(&Default::default()), Some(IDENTITY));
+}
+
+#[test]
+fn the_json_composer_terminal_chip_has_the_layout_buttons_target() {
+    use crate::state::Target;
+    use mdshared_ui::gfx::{Gfx, Painter, Rect};
+    let (mut app, _, _) = resting_app();
+    let mut bitmap = mdshared_text::Bitmap::new(1100, 720);
+    let mut gfx = Gfx::new();
+    let area = Rect::new(0.0, 0.0, 1100.0, 720.0);
+    let pal = *app.pal();
+    app.layout_chat(area);
+    app.draw_chat_with(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), area, &pal, Instant::now(), false, true);
+    let toolbar = tab(&mut app).pane.as_ref().unwrap().chat.layout.toolbar;
+    assert!(app.hits.iter().any(|(r, hit)| toolbar.contains(r.cx(), r.cy()) && *hit == Target::ChatMode(false)));
+    assert!(!app.hits.iter().any(|(_, hit)| *hit == Target::Chat(super::super::Control::Drawer)));
 }
 
 #[test]

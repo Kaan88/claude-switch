@@ -742,7 +742,7 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
 
 /// Background work the session still runs: a subagent, a background shell, a task that has not
 /// reported. Sleep, a move and a JSON tab's rewind wait for it.
-pub(super) fn background_hold(pane: &crate::view::Pane) -> Option<&'static str> {
+pub(crate) fn background_hold(pane: &crate::view::Pane) -> Option<&'static str> {
     if agents_running(pane) {
         return Some("a subagent runs");
     }

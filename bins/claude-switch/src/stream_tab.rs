@@ -124,6 +124,7 @@ pub struct Derived {
 }
 
 pub struct StreamTab {
+    pub(crate) switch_when_idle: bool,
     pub link: Arc<dyn Link + Sync>,
     pub session: Session,
     pub log: Log,
@@ -179,6 +180,7 @@ impl StreamTab {
     /// A tab whose process runs over `link` already (tests, and the demo's `--demo-stream`).
     pub fn new(link: Arc<dyn Link + Sync>, id: Option<String>, first: Option<String>) -> StreamTab {
         StreamTab {
+            switch_when_idle: false,
             link,
             session: Session::new(id),
             log: Log::default(),
@@ -197,6 +199,7 @@ impl StreamTab {
     /// A tab whose process starts later ([`AppState::start_stream_tab`]).
     pub fn waiting(spawn: Spawn, folder: PathBuf, id: Option<String>, first: Option<String>) -> StreamTab {
         StreamTab {
+            switch_when_idle: false,
             link: Arc::new(NotStarted),
             session: Session::waiting(id),
             log: Log::default(),
@@ -524,35 +527,112 @@ impl AppState {
         self.source.resume_moved(&self.config, session, account, &self.running)
     }
 
-    /// Before the shown tab's layout changes to `chat`: a JSON tab going to the Terminal layout
-    /// moves to the terminal only at rest. Whether the layout may change (if not, the tab says
-    /// why and keeps Chat).
-    pub(crate) fn layout_may_move(&mut self, chat: bool, now: Instant) -> bool {
-        let Some(id) = self.tabs.active else { return true };
+    /// Read any news that arrived between drawing a button and pressing it.
+    fn read_before_switch(&mut self, id: u64, now: Instant) {
+        let shown = self.tabs.active == Some(id);
+        if let Some(tab) = self.tabs.get_mut(id)
+            && tab.memory.asleep().is_none()
+            && tab.stream.as_ref().is_some_and(|st| st.link.has_news())
+        {
+            crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused);
+        }
+    }
+
+    fn terminal_hold(&self, id: u64, now: Instant) -> Option<&'static str> {
+        let why = self.sleep_hold(id, now)?;
+        let tab = self.tabs.get(id)?;
+        // A turn can mask a second hold. Say why Stop alone would not free the tab.
+        if stop_turn(tab, why).is_some()
+            && let Some(pane) = &tab.pane
+        {
+            return crate::view::chat::goal::background_hold(pane)
+                .or_else(|| tab.auto.goal_background(pane.verified_transcript(), pane.chat.awaiting_transcript))
+                .or(Some(why));
+        }
+        Some(why)
+    }
+
+    pub(crate) fn layout_may_move(&mut self, id: u64, now: Instant) -> bool {
+        self.read_before_switch(id, now);
         let Some(tab) = self.tabs.get(id) else { return true };
-        if chat || tab.memory.asleep().is_some() || tab.stream.as_ref().is_none_or(|st| st.waiting.is_some()) {
+        if tab.memory.asleep().is_some() || tab.stream.as_ref().is_none_or(|st| st.waiting.is_some()) {
             return true;
         }
-        let Some(why) = self.sleep_hold(id, now) else { return true };
-        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
-            pane.chat.stream_notice(not_moved(why, true));
-        }
+        let Some(why) = self.terminal_hold(id, now) else { return true };
+        self.offer_terminal_switch(id, why, now);
         false
     }
 
-    /// The shown tab's layout changed to `chat`: its session follows into the engine the layout
+    fn offer_terminal_switch(&mut self, id: u64, why: &'static str, now: Instant) {
+        if may_wait(why) {
+            let turn = self.tabs.get(id).and_then(|t| stop_turn(t, why));
+            self.dialog = Some(Dialog::Confirm {
+                title: "Switch to the terminal?".into(),
+                text: format!("Cannot switch yet: {why}."),
+                ok: if turn.is_some() || why == "a turn runs" {
+                    "Switch when the turn ends"
+                } else {
+                    "Switch when ready"
+                }
+                .into(),
+                then: Pending::SwitchTerminal { tab: id, turn },
+            });
+        } else {
+            self.layout_notice(id, why, true, now);
+        }
+    }
+
+    fn layout_notice(&mut self, id: u64, why: &'static str, terminal: bool, now: Instant) {
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
+            pane.chat.layout_notice = Some((not_moved(why, terminal), now + Duration::from_secs(4)));
+        }
+    }
+
+    pub(crate) fn confirm_terminal_switch(&mut self, id: u64, stop: Option<Instant>, now: Instant) {
+        self.read_before_switch(id, now);
+        if let Some(asked) = stop
+            && let Some(why) = self.terminal_hold(id, now)
+            && self.tabs.get(id).and_then(|t| stop_turn(t, why)) != Some(asked)
+        {
+            // A different turn or new background work needs a fresh choice.
+            self.offer_terminal_switch(id, why, now);
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        let Some(st) = tab.stream.as_mut() else { return };
+        st.switch_when_idle = true;
+        if stop.is_some() && st.session.turn().map(|turn| turn.began) == stop {
+            Self::chat_stop(tab, now);
+        }
+        self.try_terminal_switch(id, now);
+    }
+
+    fn try_terminal_switch(&mut self, id: u64, now: Instant) -> bool {
+        match self.sleep_hold(id, now) {
+            None => self.apply_chat_layout(id, false, now),
+            Some(why) if !may_wait(why) => {
+                if let Some(st) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()) {
+                    st.switch_when_idle = false;
+                }
+                self.layout_notice(id, why, true, now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Tab `id` is switching to `chat`: its session follows into the engine the layout
     /// asks for (docs/JSON-MODE.md, "Terminal view and Chat together"). A move is a sleep and a
     /// wake: the old process ends cleanly (stdin closed, or `/exit` typed at the idle input), and
     /// once it is gone the tab wakes in the other engine, never two processes at once. A terminal
     /// tab that is not at rest stays on the terminal, with Chat over it as before, and says why.
-    pub(crate) fn move_for_layout(&mut self, chat: bool, now: Instant) {
-        let Some(id) = self.tabs.active else { return };
-        let Some(tab) = self.tabs.get_mut(id) else { return };
+    pub(crate) fn move_for_layout(&mut self, id: u64, chat: bool, now: Instant) -> bool {
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
         if tab.memory.asleep().is_some() || tab.pane.is_none() {
-            return;
+            return true;
         }
         if !chat {
-            let Some(st) = tab.stream.as_mut() else { return };
+            let Some(st) = tab.stream.as_mut() else { return true };
             if st.waiting.is_some() {
                 // Never started: the tab wakes as a terminal at once.
                 st.ended = true;
@@ -561,10 +641,10 @@ impl AppState {
                     tab.memory.put_asleep_for_move(session, account);
                 }
             } else if !self.sleep_tab_as(id, now, true) {
-                return;
+                return false;
             }
             self.memory_look = Some(now);
-            return;
+            return true;
         }
         let terminal_session = tab.stream.is_none()
             && tab.term.pty.is_some()
@@ -577,7 +657,7 @@ impl AppState {
             || self.config.chat.engine() != ChatEngine::Json
             || self.marks_read_only
         {
-            return;
+            return true;
         }
         let why = match self.sleep_hold(id, now) {
             Some(why) => Some(why),
@@ -586,12 +666,11 @@ impl AppState {
         };
         match why {
             Some(why) => {
-                if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
-                    pane.chat.stream_notice(not_moved(why, false));
-                }
+                self.layout_notice(id, why, false, now);
             }
             None => self.memory_look = Some(now),
         }
+        true
     }
 
     fn mark_opened_in_tab(&mut self, id: &str, file: Option<&Path>) {
@@ -732,7 +811,28 @@ impl AppState {
             redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown) && shown;
             drained.push(tab.id);
         }
-        redraw | self.stream_identity(now, &drained)
+        redraw |= self.stream_identity(now, &drained);
+        for id in drained {
+            // The open question loses its Stop button if background work started.
+            if matches!(&self.dialog, Some(Dialog::Confirm { then: Pending::SwitchTerminal { tab, turn: Some(_) }, .. }) if *tab == id)
+                && let Some(why) = self.terminal_hold(id, now)
+                && self.tabs.get(id).and_then(|t| stop_turn(t, why)).is_none()
+            {
+                self.dialog = None;
+                self.offer_terminal_switch(id, why, now);
+                redraw = true;
+            }
+            if let Some(tab) = self.tabs.get_mut(id)
+                && let Some(st) = tab.stream.as_ref().filter(|st| st.switch_when_idle)
+            {
+                if st.session.at_rest() && crate::view::chat::goal::refresh_for_memory(tab, now) {
+                    self.rebuild_view();
+                    redraw = true;
+                }
+                redraw |= self.try_terminal_switch(id, now) && Some(id) == active;
+            }
+        }
+        redraw
     }
 
     /// The wake a stream tab's reader thread sends (once per batch of lines, until they are read).
@@ -782,6 +882,9 @@ impl AppState {
         if let Some(at) = self.stream_wake_at() {
             cx.wake_at(at.max(now));
         }
+        if let Some(at) = self.memory_look {
+            cx.wake_at(at.max(now));
+        }
         // A request or a turn's end raises attention (toast, tray) as a bell does.
         self.attention_tick(cx);
     }
@@ -796,7 +899,7 @@ impl AppState {
             .filter(|st| {
                 st.waiting.is_none()
                     && !st.ended
-                    && (!st.session.at_rest() || st.derived.is_some() || st.leaving.is_some())
+                    && (!st.session.at_rest() || st.switch_when_idle || st.derived.is_some() || st.leaving.is_some())
             })
             .filter_map(|st| st.next_check)
             .min()
@@ -881,6 +984,31 @@ impl AppState {
 
 pub(crate) const START_FAILED: &str = "Claude Code could not be started. Press Send to try again.";
 
+fn stop_turn(tab: &crate::tabs::Tab, why: &str) -> Option<Instant> {
+    let st = tab.stream.as_ref()?;
+    if !matches!(why, "a turn runs" | "Claude Code waits for an answer" | "a send is on its way")
+        || st.session.stopping()
+    {
+        return None;
+    }
+    st.session.turn().map(|turn| turn.began)
+}
+
+fn may_wait(why: &str) -> bool {
+    !matches!(
+        why,
+        "a model, effort or folder was set in this session"
+            | "a loop, timer or monitor may still wake it"
+            | "not a session tab"
+            | "not a Claude tab"
+            | "Claude Code does not run"
+            | "Claude Code named another session"
+            | "a picture waits in the message box"
+            | "a permission mode is set"
+            | "a subagent's conversation is open"
+    )
+}
+
 /// A stream tab about to be opened or woken: what [`AppState::build_stream`] made.
 struct Built {
     id: String,
@@ -916,9 +1044,9 @@ macro_rules! not_moved {
         fn not_moved(why: &str, to_terminal: bool) -> &'static str {
             match why {
                 $($why => if to_terminal {
-                    concat!("Not moved to the terminal: ", $why, ". Switch the layout again once that is over.")
+                    concat!("Not moved to the terminal: ", $why, ".")
                 } else {
-                    concat!("Chat stays on the terminal for this tab: ", $why, ". Switch the layout again once that is over.")
+                    concat!("Chat stays on the terminal for this tab: ", $why, ".")
                 },)*
                 _ if to_terminal => "Not moved to the terminal: Claude Code is not at rest. Switch the layout again once it is.",
                 _ => "Chat stays on the terminal for this tab: Claude Code is not at rest. Switch the layout again once it is.",
@@ -944,6 +1072,9 @@ not_moved!(
     "a picture waits in the message box",
     "a permission mode is set",
     "its session is not verified",
+    "Claude Code named another session",
+    "Claude Code does not run",
+    "not a session tab",
     "the transcript is not read",
     "the Claude Code input is not empty",
 );
