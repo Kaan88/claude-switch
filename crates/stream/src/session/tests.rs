@@ -26,6 +26,16 @@ fn a_plain_turn_ends_at_rest() {
 }
 
 #[test]
+fn auto_mode_follows_the_recorded_status_and_stays_in_plan_when_disabled() {
+    for (name, ok, mode) in [("auto-mode", true, "auto"), ("auto-mode-disabled", false, "plan")] {
+        let (session, events) = replay(name, None);
+        assert!(events.iter().any(|e| matches!(e, Event::Replied { what: AUTO_MODE, ok: reply, .. } if *reply == ok)));
+        assert_eq!(session.mode.as_deref(), Some(mode));
+        assert_eq!(session.auto_mode_refused, !ok);
+    }
+}
+
+#[test]
 fn a_message_from_another_session_opens_a_turn_by_itself() {
     let (s, events) = replay("messages-in", None);
     assert_eq!(events.iter().filter(|e| matches!(e, Event::TurnByItself)).count(), 1);

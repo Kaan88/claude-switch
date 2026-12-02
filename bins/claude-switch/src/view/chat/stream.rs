@@ -5,13 +5,15 @@
 use super::{Gate, Reason};
 use crate::tabs::Tab;
 use claude_switch_stream::caps::Version;
-use claude_switch_stream::session::{Event, Hold, SETTINGS, Session};
+use claude_switch_stream::session::{AUTO_MODE, Event, Hold, PERMISSION_MODE, SETTINGS, Session};
 use claude_switch_stream::wire::{Content, Part, Request};
 use std::time::Instant;
 
 pub(crate) const UNRECORDED: &str = "This Claude Code version has no JSON-mode recordings: switch Chat to the terminal in Settings › Chat and open the session again.";
 pub(crate) const IDENTITY: &str = "Claude Code named another session: Chat stopped sending to this tab.";
 const NO_REPLY: &str = "Claude Code did not answer a request from Chat.";
+const AUTO_REFUSED: &str = "Claude Code refused Auto mode. The mode chip will skip Auto for this session.";
+const MODE_REFUSED: &str = "Claude Code refused the permission mode change.";
 const NO_STOP_REPLY: &str = "Claude Code did not answer Stop in time; press Stop again if the turn still runs.";
 /// `initialize` got no answer: what was typed meanwhile is back in the box, and nothing goes
 /// unless the user sends it again (a late answer still starts the tab).
@@ -207,6 +209,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 super::question::rewind::stream_reply(st, pane, now, &request_id, what, result);
                 pane.model.poll();
             }
+            Event::Replied { what: AUTO_MODE, ok: false, .. } => pane.chat.refused(AUTO_REFUSED, None),
+            Event::Replied { what: PERMISSION_MODE, ok: false, .. } => pane.chat.refused(MODE_REFUSED, None),
             Event::Replied { what, ok: false, .. } => {
                 super::question::stream_card::background_failed(&mut pane.chat, what);
             }
@@ -427,6 +431,7 @@ pub(super) fn cycle_mode(tab: &mut Tab, now: Instant) {
     }
     let next = match st.session.mode.as_deref() {
         Some("acceptEdits") => "plan",
+        Some("plan") if !st.session.auto_mode_refused => "auto",
         Some("plan" | "auto" | "bypassPermissions" | "dontAsk") => "default",
         _ => "acceptEdits",
     };

@@ -1,0 +1,3 @@
+{"type":"control_request","request_id":"req_1_9123b58f","request":{"subtype":"initialize"}}
+{"type":"control_request","request_id":"req_2_6fa63e75","request":{"mode":"plan","subtype":"set_permission_mode"}}
+{"type":"control_request","request_id":"req_3_515fa9cd","request":{"mode":"auto","subtype":"set_permission_mode"}}

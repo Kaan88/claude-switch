@@ -167,6 +167,14 @@ pub enum Event {
 /// What a `get_settings` request is called in [`Event::Replied`] and [`Event::NoReply`].
 pub const SETTINGS: &str = "settings";
 
+/// The mode requests are distinguished so a refused Auto can be skipped by the chip.
+pub const AUTO_MODE: &str = "auto mode";
+pub const PERMISSION_MODE: &str = "permission mode";
+
+fn mode_request(mode: &str) -> &'static str {
+    if mode == "auto" { AUTO_MODE } else { PERMISSION_MODE }
+}
+
 /// What a rewind request is called in [`Event::Rewound`] and [`Event::NoReply`].
 pub const REWIND_PREVIEW: &str = "rewind preview";
 pub const REWIND_FILES: &str = "rewind files";
@@ -200,6 +208,7 @@ pub struct Session {
     pub named: Option<String>,
     pub model: Option<String>,
     pub mode: Option<String>,
+    pub auto_mode_refused: bool,
     pub version: Option<String>,
     pub capabilities: Vec<String>,
     pub slash_commands: Vec<String>,
@@ -254,6 +263,7 @@ impl Session {
             named: None,
             model: None,
             mode: None,
+            auto_mode_refused: false,
             version: None,
             capabilities: Vec::new(),
             slash_commands: Vec::new(),
@@ -323,6 +333,7 @@ impl Session {
             "rewind_files" => (REWIND_FILES, None),
             "rewind_conversation" => (REWIND_CONVERSATION, None),
             "get_settings" => (SETTINGS, None),
+            "set_permission_mode" => (mode_request(body["mode"].as_str().unwrap_or_default()), None),
             _ => ("request", None),
         };
         let cancels = what == "stop" && body["cancel_queued"] == true;
@@ -613,7 +624,7 @@ impl Session {
             Request::CancelMessage { .. } => "cancel a message",
             Request::StopTask { .. } => "stop a task",
             Request::BackgroundTasks { .. } => "run in background",
-            Request::SetPermissionMode { .. } => "permission mode",
+            Request::SetPermissionMode { mode } => mode_request(mode),
             Request::SetModel { .. } => "model",
             Request::RenameSession { .. } => "rename",
             Request::McpStatus => "MCP status",
@@ -772,6 +783,7 @@ impl Session {
                     let old = self.session.clone();
                     self.reset_since = None;
                     if old.as_deref() != Some(init.session_id.as_str()) {
+                        self.auto_mode_refused = false;
                         events.push(Event::Reset { old, new: init.session_id.clone() });
                     }
                     self.session = Some(init.session_id.clone());
@@ -960,6 +972,9 @@ impl Session {
             return;
         }
         let ok = reply.result.is_ok();
+        if p.what == AUTO_MODE {
+            self.auto_mode_refused = !ok;
+        }
         if p.what == SETTINGS
             && let Ok(v) = &reply.result
         {

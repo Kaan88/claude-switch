@@ -238,7 +238,7 @@ fn base64_is_the_standard_alphabet_with_padding() {
 
 /// Claude Code's own names as the recordings list them. A recording that lists another is looked at before it
 /// is kept: Claude Code's new one goes here, anything else gets an alias from `redact.py`.
-const BUILT_IN: [&str; 61] = [
+const BUILT_IN: [&str; 62] = [
     "__remote-workflow",
     "advisor",
     "agents",
@@ -279,6 +279,7 @@ const BUILT_IN: [&str; 61] = [
     "model",
     "output-style",
     "plugin-authoring",
+    "proactive", // Alias of the built-in loop command in the Auto mode recordings.
     "recap",
     "reload-plugins",
     "reload-skills",

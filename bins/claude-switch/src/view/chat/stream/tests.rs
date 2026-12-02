@@ -625,19 +625,64 @@ fn a_pasted_picture_goes_as_an_image_block_after_the_text() {
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.chips.is_empty(), "the box is free");
 }
 
+fn click_mode(app: &mut AppState, fake: &Fake, expected: &str) -> String {
+    AppState::chat_mode(tab(app), Instant::now());
+    let (id, mode) = fake
+        .take_sent()
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::Request { request_id, body: Request::SetPermissionMode { mode } } => Some((request_id, mode)),
+            _ => None,
+        })
+        .expect("a mode request");
+    assert_eq!(mode, expected);
+    id
+}
+
+fn report_mode(app: &mut AppState, fake: &Fake, mode: &str) {
+    fake.push(&format!(r#"{{"type":"system","subtype":"status","status":null,"permissionMode":"{mode}"}}"#));
+    drain(app);
+}
+
 #[test]
-fn the_mode_chip_asks_for_the_next_mode_and_shows_what_the_stream_says() {
+fn the_mode_chip_cycles_through_auto_and_shows_only_what_the_stream_reports() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
-    AppState::chat_mode(tab(&mut app), Instant::now());
-    let asked = fake.take_sent().into_iter().find_map(|o| match o {
-        Outgoing::Request { body: Request::SetPermissionMode { mode }, .. } => Some(mode),
-        _ => None,
-    });
-    assert_eq!(asked.as_deref(), Some("acceptEdits"), "nothing typed: a request");
-    fake.push(r#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#);
-    drain(&mut app);
-    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Accept edits");
+    report_mode(&mut app, &fake, "default");
+    for (label, next) in [("Default", "acceptEdits"), ("Accept edits", "plan"), ("Plan", "auto"), ("Auto", "default")] {
+        let id = click_mode(&mut app, &fake, next);
+        reply(&mut app, &fake, &id, &format!(r#"{{"mode":"{next}"}}"#));
+        assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), format!("Mode: {label}"));
+        report_mode(&mut app, &fake, next);
+    }
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Default");
+    for mode in ["bypassPermissions", "dontAsk"] {
+        report_mode(&mut app, &fake, mode);
+        click_mode(&mut app, &fake, "default");
+    }
+}
+
+#[test]
+fn a_refused_mode_leaves_the_chip_as_reported_and_only_a_refused_auto_is_skipped() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    for (current, next, notice) in [("acceptEdits", "plan", MODE_REFUSED), ("plan", "auto", AUTO_REFUSED)] {
+        report_mode(&mut app, &fake, current);
+        let id = click_mode(&mut app, &fake, next);
+        fake.push(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"mode unavailable"}}}}"#
+        ));
+        drain(&mut app);
+        let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+        assert_eq!(chat.error, Some(notice));
+        assert_eq!(chat.mode_shown, mode_label(Some(current)));
+    }
+    let id = click_mode(&mut app, &fake, "default");
+    reply(&mut app, &fake, &id, r#"{"mode":"default"}"#);
+    report_mode(&mut app, &fake, "default");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Default");
+    report_mode(&mut app, &fake, "plan");
+    click_mode(&mut app, &fake, "default");
 }
 
 #[test]

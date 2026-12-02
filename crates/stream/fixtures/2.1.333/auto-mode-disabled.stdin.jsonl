@@ -1,0 +1,4 @@
+{"type":"control_request","request_id":"req_1_f89dda71","request":{"subtype":"initialize"}}
+{"type":"control_request","request_id":"req_2_3855d1c9","request":{"subtype":"get_settings"}}
+{"type":"control_request","request_id":"req_3_4d638343","request":{"mode":"plan","subtype":"set_permission_mode"}}
+{"type":"control_request","request_id":"req_4_311a2b5c","request":{"mode":"auto","subtype":"set_permission_mode"}}
