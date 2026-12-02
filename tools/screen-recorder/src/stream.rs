@@ -463,7 +463,9 @@ impl Run {
                     self.say(label, Value::String(text.clone()), Some(extra))?
                 }
                 Op::Picture { label, file, text } => {
-                    let bytes = std::fs::read(self.workdir.join(file)).map_err(|e| format!("picture: {e}"))?;
+                    let path = self.workdir.join(file);
+                    let bytes =
+                        std::fs::read(&path).map_err(|e| format!("picture: could not read {}: {e}", path.display()))?;
                     let media = if file.ends_with(".png") { "image/png" } else { "image/jpeg" };
                     let content = json!([
                         {"type": "image", "source": {"type": "base64", "media_type": media, "data": base64(&bytes)}},

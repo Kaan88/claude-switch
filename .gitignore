@@ -3,6 +3,7 @@ dist/
 *.png
 !/docs/**/*.png
 !/assets/logo-256.png
+!/tools/screen-recorder/stream/files/picture/dot.png
 .idea/
 .vscode/
 .vs/
