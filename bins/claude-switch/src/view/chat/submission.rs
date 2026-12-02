@@ -2442,6 +2442,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         .transcript_end()
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)));
     let generation = pane.model.chat.generation;
+    let session = pane.pinned_id().map(str::to_owned);
     let chat = &mut pane.chat;
     super::question::disarm_handover_read(chat, "another message or command was submitted");
     chat.handover_read = first_read;
@@ -2453,7 +2454,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
             if input.into_turn {
                 // Into a running turn Claude Code queues it: Chat shows it waiting until the
                 // transcript has it.
-                chat.note_queued(text.clone(), !input.images.is_empty(), generation, floor);
+                chat.note_queued(text.clone(), !input.images.is_empty(), session.as_deref(), generation, floor);
             }
             // One sent at an idle input starts a turn: those before it are done with.
             if !input.into_turn {

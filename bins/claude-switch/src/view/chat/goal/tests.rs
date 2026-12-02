@@ -261,7 +261,8 @@ fn a_message_queued_into_the_blocked_turn_is_not_taken_for_its_answer() {
     f.show(WORKING_TOOL);
     // Sent from Chat while the reminder's turn runs: Claude Code queues it (its Enter went at 120).
     let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
-    f.chat().note_queued("Also look at the loader.".into(), false, generation, 120);
+    let session = f.tab().pane.as_ref().unwrap().pinned_id().map(str::to_owned);
+    f.chat().note_queued("Also look at the loader.".into(), false, session.as_deref(), generation, 120);
     answer(&mut f, 150, "GOAL STATUS: BLOCKED - which fixture password?");
     idle(&mut f);
     assert!(tick(&mut f, SECOND));
@@ -295,7 +296,8 @@ fn the_same_words_typed_again_after_blocked_are_its_answer() {
     prompt(&mut f, 100, &goal::nudge(GOAL));
     f.show(WORKING_TOOL);
     let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
-    f.chat().note_queued("continue".into(), false, generation, 120);
+    let session = f.tab().pane.as_ref().unwrap().pinned_id().map(str::to_owned);
+    f.chat().note_queued("continue".into(), false, session.as_deref(), generation, 120);
     answer(&mut f, 150, "GOAL STATUS: BLOCKED - shall I go on?");
     idle(&mut f);
     assert!(tick(&mut f, SECOND));
@@ -311,6 +313,56 @@ fn the_same_words_typed_again_after_blocked_are_its_answer() {
     idle(&mut f);
     tick(&mut f, SECOND);
     assert_eq!(goal(&mut f).status, Status::Active);
+}
+
+#[test]
+fn a_message_entered_in_the_session_before_a_clear_never_pairs_with_the_new_sessions_prompts() {
+    let mut f = live();
+    // Queued into a turn of the old session at 120, never recorded there (the session was left).
+    let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+    let session = f.tab().pane.as_ref().unwrap().pinned_id().map(str::to_owned);
+    f.chat().note_queued("continue".into(), false, session.as_deref(), generation, 120);
+    // `/clear`: the tab follows the new session, whose reader starts at the same generation.
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.model.items.clear();
+    let info = pane.model.chat.clone();
+    pane.chat.followed(&info, 0);
+    // In the new session (it grows past the old one's offsets), the goal blocks, and "continue"
+    // typed at rest is the answer.
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 200, "GOAL STATUS: BLOCKED - shall I go on?");
+    assert!(tick(&mut f, SECOND));
+    assert!(goal(&mut f).answerable());
+    prompt(&mut f, 300, "continue");
+    answer(&mut f, 350, "Going on.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+}
+
+#[test]
+fn nothing_is_paired_while_a_subagents_conversation_is_open() {
+    let mut f = live();
+    let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+    let session = f.tab().pane.as_ref().unwrap().pinned_id().map(str::to_owned);
+    f.chat().note_queued("continue".into(), false, session.as_deref(), generation, 120);
+    // The agent's records, at offsets of its own file.
+    f.tab().pane.as_mut().unwrap().model.agent = Some("agent-1".into());
+    record(
+        &mut f,
+        200,
+        ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false },
+    );
+    let now = f.now;
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.chat.reconcile_queued(&pane.model, false, now);
+    pane.chat.pair_entered(&pane.model, session.as_deref());
+    assert_eq!(pane.chat.entered_at(session.as_deref(), generation, 200), None, "not the agent's prompt");
+    // Back in the main conversation: the same entry pairs with the session's own prompt.
+    pane.model.agent = None;
+    pane.chat.pair_entered(&pane.model, session.as_deref());
+    assert_eq!(pane.chat.entered_at(session.as_deref(), generation, 200), Some(120));
 }
 
 #[test]

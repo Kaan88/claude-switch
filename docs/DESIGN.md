@@ -2185,11 +2185,19 @@ input. A goal on a terminal whose Claude Code process exited pauses.
     (`queued::Entered`, terminal and JSON tabs; the goal's `user_entered`), and such a message is
     heard without answering. Each entry is paired with exactly one prompt, as the queue's bubbles
     are: the first after its Enter that reads the same and that no earlier entry took, so the same
-    words typed again at rest after BLOCKED ("continue") are the answer. Entries are kept until
-    paired (for the transcript's generation; a JSON message Stop put back goes), never dropped for
-    room or because the input rested, so a queued message never reads as typed at rest because
-    Chat forgot it; the cost is a terminal message Esc gave back and sent again later with the same
-    words, which then does not answer (Resume does). BLOCKED counts from its own record (the turn's
+    words typed again at rest after BLOCKED ("continue") are the answer. Entries belong to one
+    session and one reading of its transcript: following another session (`/clear`, a handover's
+    `/clear`, a JSON tab's reset) forgets them, since the new session's reader starts at the same
+    generation and old offsets would pair with its prompts; nothing is paired while a subagent's
+    conversation is open (the model then holds the agent's records). Pairing looks on from where
+    it last stopped and compares last words before anything that allocates. Entries are kept until
+    paired (a JSON message Stop put back goes, matched as a prompt is, attachment paths in front),
+    never dropped because the input rested, so a queued message does not read as typed at rest
+    because Chat forgot it. Past 32 unpaired ones the oldest goes conservatively: until an entry
+    entered after it is paired (Claude Code releases its queue in order), a prompt no entry pairs
+    with reads as entered where the dropped one was, so it is no answer. The cost the other way is
+    a terminal message Esc gave back and sent again later with the same words, which then does not
+    answer either (Resume does). BLOCKED counts from its own record (the turn's
     final text, which is where the goal takes the turn's end): a message entered after Claude Code
     wrote it is the answer. Only one entered in the instant between the terminal drawing BLOCKED
     and Claude Code writing that record reads as queued into the turn (Chat shows BLOCKED only

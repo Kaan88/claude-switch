@@ -320,29 +320,70 @@ fn prompts(texts: &[(u64, &str)]) -> Model {
     model
 }
 
+const A: Option<&str> = Some("aaaaaaaa-0000-4000-8000-000000000001");
+const B: Option<&str> = Some("bbbbbbbb-0000-4000-8000-000000000002");
+
 #[test]
-fn an_entered_message_pairs_with_one_prompt_and_no_unpaired_one_is_forgotten_for_room() {
+fn an_entered_message_pairs_with_one_prompt_of_its_own_session_and_reading() {
     let mut chat = Chat::default();
     let generation = prompts(&[]).chat.generation;
     // Two "continue"s queued, each into its own turn; a third typed at rest.
-    chat.note_entered("continue", generation, 100);
-    chat.note_entered("continue", generation, 300);
+    chat.note_entered("continue", A, generation, 100);
+    chat.note_entered("continue", A, generation, 300);
     let model = prompts(&[(200, "continue"), (400, "continue"), (600, "continue")]);
-    chat.pair_entered(&model);
-    assert_eq!(chat.entered_at(generation, 200), Some(100));
-    assert_eq!(chat.entered_at(generation, 400), Some(300));
-    assert_eq!(chat.entered_at(generation, 600), None, "typed at rest: its own");
-    // Many more messages entered than are paired: none of the unpaired ones is forgotten, so
-    // its prompt, once recorded, still reads as entered into the turn.
-    for i in 0..40 {
-        chat.note_entered(&format!("message {i}"), generation, 1_000 + i);
-    }
-    let model = prompts(&[(5_000, "message 0")]);
-    chat.pair_entered(&model);
-    assert_eq!(chat.entered_at(generation, 5_000), Some(1_000));
-    // Another generation (a rewritten transcript): its offsets mean nothing.
-    let mut other = prompts(&[(5_000, "message 0")]);
+    chat.pair_entered(&model, A);
+    assert_eq!(chat.entered_at(A, generation, 200), Some(100));
+    assert_eq!(chat.entered_at(A, generation, 400), Some(300));
+    assert_eq!(chat.entered_at(A, generation, 600), None, "typed at rest: its own");
+    // Another session (the same generation, as a new session's reader has): A's entries go.
+    chat.note_entered("again", A, generation, 700);
+    chat.pair_entered(&prompts(&[(800, "again")]), B);
+    assert_eq!(chat.entered_at(B, generation, 800), None);
+    // Another generation of the same session (a rewritten transcript): they go too.
+    chat.note_entered("again", A, generation, 700);
+    let mut other = prompts(&[(800, "again")]);
     other.chat.generation = generation + 1;
-    chat.pair_entered(&other);
-    assert_eq!(chat.entered_at(generation, 5_000), None);
+    chat.pair_entered(&other, A);
+    assert_eq!(chat.entered_at(A, generation + 1, 800), None);
+    // Following another session forgets them all.
+    chat.note_entered("later", A, generation, 900);
+    chat.forget_entered();
+    chat.pair_entered(&prompts(&[(1_000, "later")]), A);
+    assert_eq!(chat.entered_at(A, generation, 1_000), None);
+}
+
+#[test]
+fn pairing_looks_on_from_where_it_stopped_and_finds_a_prompt_recorded_later() {
+    let mut chat = Chat::default();
+    let mut model = prompts(&[(150, "other"), (180, "continue later")]);
+    let generation = model.chat.generation;
+    chat.note_entered("continue", A, generation, 100);
+    chat.pair_entered(&model, A);
+    assert_eq!(chat.entered_at(A, generation, 180), None, "other words");
+    let kind = ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    model.items.insert(ItemId { offset: 250, block: 0 }, Item { timestamp: None, kind });
+    chat.pair_entered(&model, A);
+    assert_eq!(chat.entered_at(A, generation, 250), Some(100));
+}
+
+#[test]
+fn a_message_put_back_with_its_attachment_paths_goes_and_a_dropped_one_is_no_answer() {
+    let mut chat = Chat::default();
+    let generation = prompts(&[]).chat.generation;
+    // A JSON tab's Stop gives the text back with the attached file in front, as a prompt has it.
+    chat.note_entered("look at this", A, generation, 100);
+    chat.drop_entered_texts(&["C:\\work\\notes.txt look at this".to_owned()]);
+    chat.pair_entered(&prompts(&[(200, "look at this")]), A);
+    assert_eq!(chat.entered_at(A, generation, 200), None, "gone");
+    // Past 32 unpaired entries the oldest goes: until a later entry is paired, a prompt no entry
+    // pairs with reads as entered where the dropped one was (queued, so no answer).
+    let mut chat = Chat::default();
+    for i in 0..33 {
+        chat.note_entered(&format!("message {i}"), A, generation, 1_000 + i);
+    }
+    let model = prompts(&[(5_000, "message 0"), (5_100, "message 1"), (5_200, "typed at rest")]);
+    chat.pair_entered(&model, A);
+    assert_eq!(chat.entered_at(A, generation, 5_000), Some(1_000), "the dropped one's: queued");
+    assert_eq!(chat.entered_at(A, generation, 5_100), Some(1_001), "paired");
+    assert_eq!(chat.entered_at(A, generation, 5_200), None, "after a later entry's prompt: typed at rest");
 }

@@ -483,12 +483,13 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             let pane = pane(&mut st, id);
             let generation = pane.model.chat.generation;
             let chat = &mut pane.chat;
-            chat.note_queued("Also compare the memory use.".into(), false, generation, u64::MAX);
+            chat.note_queued("Also compare the memory use.".into(), false, None, generation, u64::MAX);
             chat.note_queued(
                 "And keep the old numbers in the notes, with the date and the commit they were measured at, \
                  so the next run can be compared with them."
                     .into(),
                 false,
+                None,
                 generation,
                 u64::MAX,
             );

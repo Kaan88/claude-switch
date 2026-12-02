@@ -144,16 +144,18 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
         let kind = ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false };
         pane.model.items.insert(ItemId { offset, block: 0 }, Item { timestamp: None, kind });
     }
-    pane.chat.pair_entered(&pane.model);
-    assert_eq!(pane.chat.entered_at(generation, at + 200), Some(at), "the first prompt after it is its own");
-    assert_eq!(pane.chat.entered_at(generation, at + 400), None, "the same words later are not");
+    let session = pane.pinned_id().map(str::to_owned);
+    let session = session.as_deref();
+    pane.chat.pair_entered(&pane.model, session);
+    assert_eq!(pane.chat.entered_at(session, generation, at + 200), Some(at), "the first prompt after it is its own");
+    assert_eq!(pane.chat.entered_at(session, generation, at + 400), None, "the same words later are not");
     // A message Stop gave back is never recorded: it pairs with nothing.
-    pane.chat.note_entered("again", generation, at + 500);
+    pane.chat.note_entered("again", session, generation, at + 500);
     pane.chat.drop_entered_texts(&["again".to_owned()]);
     let kind = ItemKind::Prompt { text: "again".into(), pictures: Vec::new(), synthetic: false, queued: false };
     pane.model.items.insert(ItemId { offset: at + 600, block: 0 }, Item { timestamp: None, kind });
-    pane.chat.pair_entered(&pane.model);
-    assert_eq!(pane.chat.entered_at(generation, at + 600), None);
+    pane.chat.pair_entered(&pane.model, session);
+    assert_eq!(pane.chat.entered_at(session, generation, at + 600), None);
 }
 
 #[test]

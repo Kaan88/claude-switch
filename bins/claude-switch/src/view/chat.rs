@@ -395,8 +395,7 @@ pub struct Chat {
     queued: Vec<queued::Queued>,
     /// The last messages entered into a running turn, kept after the transcript shows them: a
     /// goal asks where one's Enter went (`queued::Entered`).
-    entered: Vec<queued::Entered>,
-    entered_seq: u64,
+    entered: queued::Entries,
     send_now: Option<Instant>,
     /// What the last refused Send now said, which its next success takes back.
     send_now_refused: Option<&'static str>,
@@ -975,6 +974,8 @@ impl Chat {
         question::disarm_handover_read(self, "the tab followed another session");
         self.interrupt_submission();
         self.forget_queued();
+        // Messages entered into the old session's turns: their offsets are another file's.
+        self.forget_entered();
         self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;
