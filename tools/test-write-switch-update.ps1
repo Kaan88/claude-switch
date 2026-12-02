@@ -1,5 +1,6 @@
 # Check the release manifest writer without an installer or network.
 $ErrorActionPreference = 'Stop'
+$fixture = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/claude-switch-update.txt')
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('cs-update-manifest-' + [guid]::NewGuid())
 $null = [IO.Directory]::CreateDirectory($scratch)
 $exe = Join-Path $scratch 'claude-switch.exe'
@@ -10,16 +11,9 @@ try {
     [IO.File]::WriteAllText($exe, 'abc')
     foreach ($version in '0.2.0', '0.2.0-rc.1') {
         & $writer -Version $version -Exe $exe -Out $out
-        $expected = @(
-            'manifest: 1'
-            "version: $version"
-            'windows-x86_64.asset: claude-switch.exe'
-            "windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v$version/claude-switch.exe"
-            'windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
-            'windows-x86_64.size: 3'
-        )
+        $expected = (($fixture -join "`n") + "`n").Replace('0.2.0', $version)
         $actual = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($out))
-        if ($actual -cne (($expected -join "`n") + "`n")) {
+        if ($actual -cne $expected) {
             throw "Unexpected manifest for $version."
         }
     }

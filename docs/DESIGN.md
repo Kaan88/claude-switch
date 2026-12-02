@@ -2771,7 +2771,10 @@ Settings › Claude Code › Updates and About can check on demand.
 Switch reads `<base>/claude-switch-update.txt` over HTTPS with a five-second limit. The release
 publishes this toolkit manifest beside Hub's `hub.txt`. It names the version, the tagged Windows
 executable URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
-stable updates. The same address setting works for the Forgejo mirror.
+stable updates. The manifest can come from the Forgejo mirror. The asset must be named
+`claude-switch.exe` and its URL must match
+`https://github.com/Kaan88/claude-switch/releases/download/v{version}/claude-switch.exe`
+exactly, using the version in the manifest. A mismatch fails the check.
 
 Once the app check returns, the executable downloads in the background and Claude Code's check
 can start. The toolkit keeps the download in memory under the size limit, checks its exact size

@@ -7,14 +7,13 @@ use std::time::{Duration, Instant};
 use claude_switch_core::config::{UpdatePrefs, file_at, is_address};
 use mdshared_app::job::Job;
 use mdshared_app::relaunch;
-use mdshared_app::update::{MAX_MANIFEST_BYTES, Version};
+use mdshared_app::update::{Download, MAX_MANIFEST_BYTES, Platform, UpdateManifest, Version, newer};
 use mdshared_app::updater::{self, App, Fetch, Files, Offer};
 
 use crate::cc_update::Notice;
 use crate::state::AppState;
 
 const FILE: &str = "claude-switch-update.txt";
-#[cfg(windows)]
 const EXE: &str = "claude-switch.exe";
 const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,8 +28,7 @@ const UNINSTALL: &str =
 const APP: App = App {
     name: "Claude Switch",
     version: env!("CARGO_PKG_VERSION"),
-    // The address is read from settings. Use `offer` directly so an environment variable
-    // cannot replace that address, even in a debug build.
+    // The check reads the manifest address from settings.
     manifest_url: "",
     manifest_env: "",
     engine: None,
@@ -48,17 +46,32 @@ fn check(base: &str, current: &Version, fetch: Fetch<'_>) -> Result<Option<Offer
     }
     let bytes = fetch(&file_at(base, FILE), MAX_MANIFEST_BYTES, CHECK_TIMEOUT)
         .map_err(|why| format!("Could not download the update list ({why})."))?;
-    let Some(offer) = updater::offer(&APP, &bytes, current).map_err(|why| format!("Invalid update list ({why})."))?
-    else {
+    let Some(platform) = Platform::current() else {
         return Ok(None);
     };
-    if offer.version.is_prerelease() && !current.is_prerelease() {
+    let manifest = UpdateManifest::parse(&bytes).map_err(|why| format!("Invalid update list ({why})."))?;
+    let Some(asset) = newer(current, &manifest, platform) else {
+        return Ok(None);
+    };
+    // A mirror can provide the manifest. The executable must come from the matching GitHub release.
+    let url = format!("https://github.com/Kaan88/claude-switch/releases/download/v{}/{EXE}", manifest.version);
+    if asset.name != EXE || asset.url != url {
+        return Err("The update list names an unexpected app download.".into());
+    }
+    if manifest.version.is_prerelease() && !current.is_prerelease() {
         return Ok(None);
     }
-    if !matches!(offer.app.size(), Some(size) if size <= MAX_EXE_BYTES as u64) {
+    let size = asset.size();
+    if !matches!(size, Some(size) if size <= MAX_EXE_BYTES as u64) {
         return Err("The update list has no valid download size.".into());
     }
-    Ok(Some(offer))
+    Ok(Some(Offer {
+        version: manifest.version,
+        notes: manifest.notes,
+        app: Download::new(url, asset.sha256).with_size(size),
+        engine: None,
+        extras: Vec::new(),
+    }))
 }
 
 fn may_check(automatic: bool, enabled: bool, second_window: bool) -> bool {
@@ -389,35 +402,25 @@ mod tests {
     use std::fs;
 
     const BASE: &str = "https://mirror.example/raw/branch/main";
-    const URL: &str = "https://example.org/releases/v2.0.0/claude-switch.exe";
+    const FIXTURE: &str = include_str!("../../../tools/fixtures/claude-switch-update.txt");
+    const URL: &str = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe";
     const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-
-    fn manifest(version: &str, url: &str, size: &str) -> Vec<u8> {
-        format!(
-            "manifest: 1\nversion: {version}\nwindows-x86_64.asset: claude-switch.exe\n\
-             windows-x86_64.url: {url}\nwindows-x86_64.sha256: {SHA256}\n{size}"
-        )
-        .into_bytes()
-    }
 
     fn look(current: &str, offered: &str) -> Option<Offer> {
         check(BASE, &current.parse().unwrap(), &|url, cap, timeout| {
             assert_eq!(url, format!("{BASE}/{FILE}"));
             assert_eq!(cap, MAX_MANIFEST_BYTES);
             assert_eq!(timeout, CHECK_TIMEOUT);
-            Ok(manifest(offered, URL, "windows-x86_64.size: 3\n"))
+            Ok(FIXTURE.replace("0.2.0", offered).into_bytes())
         })
         .unwrap()
     }
 
     #[test]
     fn checks_the_saved_base_and_only_offers_newer_versions() {
-        let offer = look("1.0.0", "2.0.0").unwrap();
-        assert_eq!(offer.version.to_string(), "2.0.0");
-        assert_eq!(offer.app.size(), Some(3));
-        assert_eq!(offer.app.url, URL);
-        assert!(look("2.0.0", "2.0.0").is_none());
-        assert!(look("3.0.0", "2.0.0").is_none());
+        assert!(look("0.1.12", "0.2.0").is_some());
+        assert!(look("0.2.0", "0.2.0").is_none());
+        assert!(look("0.3.0", "0.2.0").is_none());
     }
 
     #[test]
@@ -470,21 +473,54 @@ mod tests {
     }
 
     #[test]
-    fn failed_fetch_and_invalid_urls_or_sizes_are_reported() {
-        let version = "1.0.0".parse().unwrap();
+    fn failed_fetch_and_invalid_addresses_or_sizes_are_reported() {
+        let version = "0.1.12".parse().unwrap();
         let result = check(BASE, &version, &|_, _, _| Err("timed out".into()));
         assert!(result.unwrap_err().contains("timed out"));
         let no_fetch = |_: &str, _, _| panic!("should not fetch");
         assert!(check("http://mirror.example", &version, &no_fetch).is_err());
         assert!(check(r"C:\fixture", &version, &no_fetch).is_err());
-        for (url, size) in [
-            ("http://example.org/claude-switch.exe", "windows-x86_64.size: 3\n"),
-            ("https://user@example.org/claude-switch.exe", "windows-x86_64.size: 3\n"),
-            (URL, ""),
-            (URL, "windows-x86_64.size: 134217729\n"),
-        ] {
-            assert!(check(BASE, &version, &|_, _, _| Ok(manifest("2.0.0", url, size))).is_err());
+        for size in ["", "windows-x86_64.size: 134217729"] {
+            let manifest = FIXTURE.replace("windows-x86_64.size: 3", size);
+            assert!(check(BASE, &version, &|_, _, _| Ok(manifest.as_bytes().to_vec())).is_err());
         }
+    }
+
+    #[test]
+    fn accepts_the_manifest_written_by_the_release_fixture() {
+        let version = "0.1.12".parse().unwrap();
+        let offer = check(BASE, &version, &|_, _, _| Ok(FIXTURE.as_bytes().to_vec())).unwrap().unwrap();
+        assert_eq!(offer.version.to_string(), "0.2.0");
+        assert_eq!(offer.app.url, URL);
+        assert_eq!(offer.app.size(), Some(3));
+        assert_eq!(offer.app.sha256, SHA256);
+    }
+
+    #[test]
+    fn a_mirror_cannot_choose_a_different_executable_url() {
+        let version = "0.1.12".parse().unwrap();
+        for (from, to) in [
+            ("github.com", "example.org"),
+            ("github.com", "user@github.com"),
+            ("Kaan88", "other-owner"),
+            ("/claude-switch/", "/other-repo/"),
+            ("/v0.2.0/", "/v0.2.1/"),
+            ("https://", "http://"),
+            ("/claude-switch.exe", "/extra/claude-switch.exe"),
+            ("claude-switch.exe", "claude-switch.exe?download=1"),
+        ] {
+            let manifest = FIXTURE.replace(URL, &URL.replace(from, to));
+            let result = check(BASE, &version, &|_, _, _| Ok(manifest.as_bytes().to_vec()));
+            assert!(result.is_err(), "{to}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn the_update_list_must_name_the_claude_switch_executable() {
+        let version = "0.1.12".parse().unwrap();
+        let manifest = FIXTURE.replace("asset: claude-switch.exe", "asset: other.exe");
+        let result = check(BASE, &version, &|_, _, _| Ok(manifest.as_bytes().to_vec()));
+        assert_eq!(result.unwrap_err(), "The update list names an unexpected app download.");
     }
 
     #[test]
