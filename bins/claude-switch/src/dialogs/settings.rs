@@ -12,6 +12,7 @@ use mdshared_ui::settings::{Form, Outcome, Row, Value};
 mod appearance;
 mod cc_advanced;
 mod cc_status;
+mod cc_updates;
 mod chat_page;
 mod claude_code;
 mod meaning;
@@ -41,6 +42,7 @@ const PAGES: &[Page] = &[
     (claude_code::CLAUDE_CODE, claude_code::rows),
     (cc_advanced::ADVANCED, cc_advanced::rows),
     (cc_status::STATUS, cc_status::rows),
+    (cc_updates::UPDATES, cc_updates::rows),
     (USAGE, usage),
     (HANDOVERS, handovers),
     (OPENCODE, opencode),
@@ -587,6 +589,8 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             }
         }
         Outcome::Changed { id, value } if cc_status::owns(id) => cc_status::apply(st, id, Some(value)),
+        Outcome::Changed { id, value } if cc_updates::owns(id) => cc_updates::apply(st, id, Some(value)),
+        Outcome::Action(id) if cc_updates::owns(id) => cc_updates::apply(st, id, None),
         Outcome::Action(id) if chat_page::owns(id) => {
             chat_page::apply(st, id, None);
         }
@@ -1021,6 +1025,13 @@ mod tests {
             ],
             &advanced,
             &status,
+            &[
+                cc_updates::SET_AT_START,
+                cc_updates::FOUND,
+                cc_updates::SET_BASE,
+                cc_updates::SAVE_BASE,
+                cc_updates::RESET_BASE,
+            ],
             &[SET_USAGE, SET_USAGE_WARNINGS],
             &[
                 SET_CONTINUE_IN,
@@ -1301,8 +1312,8 @@ mod tests {
         assert!(!config::load(&roots).embedded_terminal);
         st.dialog = Some(settings(&mut st, Some(TERMINAL)));
         assert_eq!(current(&st).form.value(SET_TERM_FONT), Some(Value::Number(21)));
-        // Down the rail: Sessions, Chat, Claude Code, Advanced, Status, Usage.
-        for _ in 0..6 {
+        // Down the rail: Sessions, Chat, Claude Code, Advanced, Status, Updates, Usage.
+        for _ in 0..7 {
             navigate(&mut st, KeyName::Down);
         }
         assert_eq!(current(&st).form.value(SET_USAGE), Some(Value::Bool(false)));

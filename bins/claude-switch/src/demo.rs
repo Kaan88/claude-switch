@@ -124,6 +124,7 @@ pub fn config() -> Config {
         chat: Default::default(),
         compact: Default::default(),
         meaning: Default::default(),
+        updates: Default::default(),
     }
 }
 

@@ -32,6 +32,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     cx.set_maximize_button(Some(max));
     let top = topbar::draw_below_title(st, cx, p, w);
     let top = st.draw_tab_restore(p, top, w);
+    let top = st.draw_cc_update_bar(p, top, w, cx.now());
     st.main_top = top;
 
     let area = Rect::new(0.0, top, w, (h - top).max(0.0));

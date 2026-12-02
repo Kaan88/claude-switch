@@ -126,9 +126,23 @@ pub enum NameFor {
 }
 
 pub enum Dialog {
-    Confirm { title: String, text: String, ok: String, then: Pending },
-    Accounts { scroll: f32, shares: Vec<(String, Vec<ShareState>)> },
-    Name { title: String, field: TextField, hit: Option<FieldHit>, then: NameFor, error: Option<String> },
+    Confirm {
+        title: String,
+        text: String,
+        ok: String,
+        then: Pending,
+    },
+    Accounts {
+        scroll: f32,
+        shares: Vec<(String, Vec<ShareState>)>,
+    },
+    Name {
+        title: String,
+        field: TextField,
+        hit: Option<FieldHit>,
+        then: NameFor,
+        error: Option<String>,
+    },
     NewSession(Box<newsession::NewSession>),
     FolderOpen(Box<crate::folder_defaults::Editor>),
     Archive(Box<crate::archive::ArchiveDialog>),
@@ -137,6 +151,8 @@ pub enum Dialog {
     Session(Box<Panel>),
     Settings(Box<settings::Settings>),
     About,
+    /// Claude Code's install at the start, with "Skip this time" (`cc_update`).
+    CcUpdate,
 }
 
 pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
@@ -434,6 +450,11 @@ pub fn draw_with(
         Dialog::Compact(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Session(panel) => panel.draw(&mut d, p, window),
         Dialog::Settings(_) => {}
+        Dialog::CcUpdate => {
+            let moving = crate::cc_update::draw_dialog(&st.cc_update, &mut d, p, anim, now, (w, h));
+            st.dialog = Some(dialog);
+            return moving;
+        }
     }
     st.dialog = Some(dialog);
     false
@@ -680,6 +701,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             }
         }
         d @ Dialog::Settings(_) => st.dialog = Some(d),
+        Dialog::CcUpdate => st.cc_update_click(id),
     }
 }
 

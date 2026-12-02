@@ -19,6 +19,7 @@ mod archive;
 mod archive_report;
 mod attention;
 mod auto_handover;
+mod cc_update;
 mod cli_args;
 mod compact_cli;
 mod compact_dialog;

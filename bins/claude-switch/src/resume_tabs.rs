@@ -837,6 +837,7 @@ impl AppState {
             && !self.autosave.blocked
             && !self.restore.pending.is_empty()
             && self.win_file.restore_tabs == RestoreTabs::Always
+            && !self.cc_update.holds()
         {
             // A crash inside a launch must not launch the same batch at every startup.
             // Commit a manual-only copy first; if that fails, leave the offer manual.
@@ -858,6 +859,10 @@ impl AppState {
     }
 
     pub fn begin_tab_restore(&mut self, now: Instant) {
+        // Claude Code's update at the start comes first; the reopen follows it (`cc_update`).
+        if self.cc_update_queue(crate::cc_update::Queued::Restore) {
+            return;
+        }
         if !self.restore.started && self.scanned && self.restore.pending.is_empty() {
             let count = self.restore.deferred.len().min(offer::OFFER_CAP);
             self.restore.pending.extend(self.restore.deferred.drain(..count));
@@ -1164,6 +1169,11 @@ fn apply_live_identity(tab: &mut crate::tabs::Tab, found: Option<&str>) -> bool 
 }
 
 impl Restore {
+    /// Saved tabs wait to be reopened.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// [`load_snapshot`](Self::load_snapshot), tried three times with a moment between: another
     /// program may hold the file for a moment (a scanner, a backup).
     fn load_snapshot_retrying(&mut self, file: &Path) -> io::Result<()> {

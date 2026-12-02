@@ -1,0 +1,329 @@
+//! The start-up update against a stand-in `claude` (a batch file answering `--version` and
+//! `install <version>`) and a list served from a folder or a stand-in transport. The real Claude
+//! Code is never run, installed or updated here.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mdshared_app::update::Version;
+
+use super::*;
+use crate::source::Source;
+use crate::testing::Scratch;
+use crate::winfile::{RestoreTabs, WindowFile};
+
+fn v(s: &str) -> Version {
+    Version::parse(s).unwrap()
+}
+
+/// A stand-in `claude.cmd` in `dir` that says `version`, records each call in `calls.txt`, and
+/// installs by rewriting its version; a file `slow` makes the install wait, `fail` makes it fail.
+fn stand_in(dir: &Path, version: &str) -> PathBuf {
+    let program = dir.join("claude.cmd");
+    let script = [
+        "@echo off",
+        ">>\"%~dp0calls.txt\" echo %*",
+        "if \"%~1\"==\"--version\" goto version",
+        "if \"%~1\"==\"install\" goto install",
+        "exit /b 9",
+        ":version",
+        "type \"%~dp0version.txt\"",
+        "exit /b 0",
+        ":install",
+        "echo Downloading %~2",
+        "if exist \"%~dp0slow\" ping -n 8 127.0.0.1 >nul",
+        "if exist \"%~dp0fail\" goto fail",
+        ">\"%~dp0version.txt\" echo %~2 (Claude Code)",
+        "echo Installed %~2",
+        "exit /b 0",
+        ":fail",
+        "echo Could not download %~2",
+        "exit /b 1",
+        "",
+    ]
+    .join("\r\n");
+    std::fs::write(&program, script).unwrap();
+    std::fs::write(dir.join("version.txt"), format!("{version} (Claude Code)\r\n")).unwrap();
+    program
+}
+
+fn calls(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("calls.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// A folder serving `claude-code-ok.txt` with these versions.
+fn served(dir: &Path, versions: &[&str]) -> String {
+    let base = dir.join("mirror");
+    std::fs::create_dir_all(&base).unwrap();
+    let mut text = String::from("claude-code-ok: 1\nupdated: 2026-12-02\n");
+    for v in versions {
+        text.push_str(&format!("ok: {v}\n"));
+    }
+    std::fs::write(base.join(list::FILE), text).unwrap();
+    base.display().to_string()
+}
+
+fn no_fetch() -> lookup::Fetch {
+    Arc::new(|url, _| panic!("no address is asked here: {url}"))
+}
+
+fn seams(dir: &Path, program: Option<PathBuf>, running: Vec<String>) -> Seams {
+    Seams {
+        program,
+        fetch: no_fetch(),
+        running: Arc::new(move || running.clone()),
+        remembered: Some(dir.join("claude-code-ok.json")),
+    }
+}
+
+fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch, now_ms: u64) -> lookup::Ask {
+    lookup::Ask { base, remembered: Some(dir.join("claude-code-ok.json")), program, fetch, now_ms, limit: LOOKUP_LIMIT }
+}
+
+#[test]
+fn the_lookup_reads_the_list_and_the_version_and_remembers_both_for_the_next_start() {
+    let dir = Scratch::created("cs-cc-lookup");
+    let program = stand_in(&dir, "2.1.333");
+    let base = served(&dir, &["2.1.333", "2.1.335"]);
+    let mut listed = false;
+    let answer = lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), 10_000), || listed = true);
+    assert!(listed);
+    assert_eq!(answer.passed.unwrap(), [v("2.1.333"), v("2.1.335")]);
+    assert!(answer.looked_up);
+    assert_eq!(answer.installed.unwrap(), v("2.1.333"));
+    assert_eq!(calls(&dir), ["--version"]);
+
+    // A start an hour later asks neither the address nor the program (still the same file).
+    std::fs::remove_dir_all(dir.join("mirror")).unwrap();
+    let later = lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), 10_000 + 3_600_000), || {});
+    assert_eq!(later.passed.unwrap(), [v("2.1.333"), v("2.1.335")]);
+    assert!(!later.looked_up);
+    assert_eq!(later.installed.unwrap(), v("2.1.333"));
+    assert_eq!(calls(&dir).len(), 1, "the version was remembered");
+
+    // Four hours later the address is asked again: it is gone, so the lookup fails, but what
+    // was known is kept for the tabs' warning.
+    let stale = lookup::run(&ask(&dir, base, Some(program), no_fetch(), 10_000 + 4 * 3_600_000), || {});
+    assert!(stale.passed.unwrap_err().contains("could not be read"));
+    assert_eq!(stale.known, [v("2.1.333"), v("2.1.335")]);
+}
+
+#[test]
+fn an_address_that_times_out_or_gives_no_list_is_a_reason_and_only_the_file_is_asked_for() {
+    let dir = Scratch::created("cs-cc-fetch");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let timeout: lookup::Fetch = Arc::new(move |url, limit| {
+        seen.lock().unwrap().push((url.to_owned(), limit));
+        Err("Timeout".into())
+    });
+    let base = "https://updates.example/cs".to_owned();
+    let answer = lookup::run(&ask(&dir, base.clone(), None, timeout, 1), || {});
+    assert_eq!(answer.passed.unwrap_err(), "the update address did not answer in time");
+    assert_eq!(answer.installed.unwrap_err(), "no claude.exe was found on the PATH");
+    assert_eq!(*asked.lock().unwrap(), [("https://updates.example/cs/claude-code-ok.txt".to_owned(), LOOKUP_LIMIT)]);
+    let page: lookup::Fetch = Arc::new(|_, _| Ok(b"<html>404</html>".to_vec()));
+    let answer = lookup::run(&ask(&dir, base, None, page, 1), || {});
+    assert!(answer.passed.unwrap_err().contains("list of checked versions"));
+}
+
+#[test]
+fn the_installer_installs_exactly_the_version_and_checks_it_after() {
+    let dir = Scratch::created("cs-cc-install");
+    let program = stand_in(&dir, "2.1.333");
+    let line = Arc::new(std::sync::Mutex::new(String::new()));
+    let their = line.clone();
+    let job =
+        Job::start(|| {}, move |cancel, progress| install::run(&program, &v("2.1.335"), cancel, progress, &their))
+            .unwrap();
+    let outcome = wait(|| job.take());
+    assert_eq!(outcome, Outcome::Installed(v("2.1.335")));
+    assert_eq!(calls(&dir), ["install 2.1.335", "--version"]);
+
+    // An installer that fails says so with its last line.
+    std::fs::write(dir.join("fail"), "").unwrap();
+    let program = dir.join("claude.cmd");
+    let job = Job::start(
+        || {},
+        move |cancel, progress| install::run(&program, &v("2.1.340"), cancel, progress, &Default::default()),
+    )
+    .unwrap();
+    let Outcome::Failed(why) = wait(|| job.take()) else { panic!("it failed") };
+    assert!(
+        why.starts_with("claude install 2.1.340 ended with") && why.ends_with("Could not download 2.1.340"),
+        "{why}"
+    );
+}
+
+fn wait<T>(mut take: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(t) = take() {
+            return t;
+        }
+        assert!(Instant::now() < until, "it did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A demo window whose tabs reopen by themselves, with the sessions read and these seams.
+fn window(seams: Seams) -> AppState {
+    let prefs = WindowFile { restore_tabs: RestoreTabs::Always, ..Default::default() };
+    let mut app = AppState::new(Source::Demo, Some(false), prefs);
+    app.load_tab_restore();
+    app.apply_scan(crate::demo::scan(&app.config));
+    app.cc_update = CcUpdate::with_seams(seams);
+    app
+}
+
+/// Wakes the window until the check lets go.
+fn until_released(app: &mut AppState) {
+    wait(|| {
+        app.cc_update_tick(Instant::now());
+        (!app.cc_update.holds()).then_some(())
+    })
+}
+
+#[test]
+fn the_tabs_wait_for_the_check_and_open_on_the_newer_passed_version_after_its_install() {
+    let dir = Scratch::created("cs-cc-flow");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
+    let now = Instant::now();
+    app.start_cc_update(now);
+    assert!(app.cc_update.holds());
+    assert!(!app.restore_tabs_if_always(now), "the tabs wait");
+    // New session meanwhile is queued, not refused, and not opened yet.
+    app.ask_new_session();
+    assert!(app.dialog.is_none());
+    // The lookup ends: the install runs in its window.
+    wait(|| {
+        app.cc_update_tick(Instant::now());
+        matches!(app.dialog, Some(Dialog::CcUpdate)).then_some(())
+    });
+    assert!(app.tabs.list.is_empty(), "no tab before the install ends");
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version", "install 2.1.335", "--version"]);
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+    assert!(app.info.as_ref().is_some_and(|i| format!("{i:?}").contains("Claude Code 2.1.335 is installed")));
+    assert!(!app.tabs.list.is_empty(), "the tabs opened after it");
+    assert!(matches!(app.dialog, Some(Dialog::NewSession(_))), "the queued New session opened");
+}
+
+#[test]
+fn nothing_is_installed_while_claude_code_runs_or_when_the_installed_one_is_as_new() {
+    let dir = Scratch::created("cs-cc-busy");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program.clone()), vec!["process 42".into()]));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version"], "no install");
+    assert!(app.info.as_ref().is_some_and(|i| format!("{i:?}").contains("Claude Code runs (process 42)")));
+    assert!(!app.tabs.list.is_empty(), "the tabs opened on the installed version");
+
+    // Never a downgrade: an installed version newer than every passed one stays, silently.
+    let dir = Scratch::created("cs-cc-newer");
+    let program = stand_in(&dir, "2.1.340");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version"]);
+    assert!(app.info.is_none());
+    assert_eq!(app.cc_update.newest(), Some(&v("2.1.335")));
+}
+
+#[test]
+fn a_failed_lookup_opens_the_tabs_on_the_installed_version_and_says_why_once() {
+    let dir = Scratch::created("cs-cc-fail");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = dir.join("no-such-mirror").display().to_string();
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    let info = format!("{:?}", app.info.as_ref().expect("said why"));
+    assert!(info.contains("claude-code-ok.txt could not be read") && info.contains("2.1.333"), "{info}");
+    assert!(!app.tabs.list.is_empty());
+}
+
+#[test]
+fn an_address_that_does_not_answer_lets_the_tabs_open_after_five_seconds() {
+    let dir = Scratch::created("cs-cc-slow");
+    let mut s = seams(&dir, None, Vec::new());
+    s.fetch = Arc::new(|_, _| {
+        std::thread::sleep(Duration::from_secs(20));
+        Err("late".into())
+    });
+    let mut app = window(s);
+    app.config.updates.base = "https://slow.example/cs".into();
+    let start = Instant::now();
+    app.start_cc_update(start);
+    assert!(!app.cc_update_tick(start + Duration::from_millis(4_900)) || app.cc_update.holds());
+    assert!(app.cc_update.holds(), "still within the limit");
+    app.cc_update_tick(start + LOOKUP_LIMIT);
+    assert!(!app.cc_update.holds());
+    assert!(format!("{:?}", app.info).contains("did not answer within 5 seconds"));
+    assert!(!app.tabs.list.is_empty());
+}
+
+#[test]
+fn skip_this_time_ends_the_installer_and_opens_the_tabs_on_the_installed_version() {
+    let dir = Scratch::created("cs-cc-skip");
+    let program = stand_in(&dir, "2.1.333");
+    std::fs::write(dir.join("slow"), "").unwrap();
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.start_cc_update(Instant::now());
+    wait(|| {
+        app.cc_update_tick(Instant::now());
+        matches!(app.dialog, Some(Dialog::CcUpdate)).then_some(())
+    });
+    // Neither Enter nor Escape skips: only the button does.
+    for key in [mdshared_ui::keys::KeyName::Enter, mdshared_ui::keys::KeyName::Escape] {
+        crate::dialogs::key(&mut app, Instant::now(), &key, Default::default(), None);
+        assert!(matches!(app.dialog, Some(Dialog::CcUpdate)));
+        assert!(matches!(app.cc_update.phase, Phase::Installing { skipping: false, .. }));
+    }
+    app.cc_update_click(SKIP);
+    until_released(&mut app);
+    assert_eq!(std::fs::read_to_string(dir.join("version.txt")).unwrap().trim(), "2.1.333 (Claude Code)");
+    assert_eq!(app.cc_update.installed, Some(v("2.1.333")));
+    assert!(app.dialog.is_none() && !app.tabs.list.is_empty());
+}
+
+#[test]
+fn with_the_setting_off_nothing_is_looked_up_and_nothing_waits() {
+    let dir = Scratch::created("cs-cc-off");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.claude_code = false;
+    app.start_cc_update(Instant::now());
+    assert!(!app.cc_update.holds());
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    assert!(calls(&dir).is_empty());
+}
+
+#[test]
+fn reopen_pressed_while_the_check_runs_is_carried_out_after_it() {
+    let dir = Scratch::created("cs-cc-reopen");
+    let program = stand_in(&dir, "2.1.335");
+    let mut app = AppState::new(Source::Demo, Some(false), WindowFile::default());
+    app.load_tab_restore();
+    app.apply_scan(crate::demo::scan(&app.config));
+    app.cc_update = CcUpdate::with_seams(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
+    app.start_cc_update(Instant::now());
+    app.begin_tab_restore(Instant::now());
+    assert!(app.tabs.list.is_empty(), "Reopen waits for the check");
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version"], "the installed one is the newest checked");
+    assert!(!app.tabs.list.is_empty(), "and the tabs reopened after it");
+}

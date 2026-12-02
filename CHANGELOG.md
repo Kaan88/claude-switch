@@ -20,6 +20,14 @@
 - **A key in the message box draws only the box's text.** Typing, deleting or moving the caret
   repaints just the text field instead of the whole window: about 0.15 ms from key to screen
   instead of 4 to 5 ms, and 0.3 ms instead of 5 ms with every core busy.
+- **Claude Code is updated at Switch's start, only to versions the compatibility check passed.**
+  Before any tab opens, Switch looks up the versions the daily check passed (at most 5 seconds;
+  an answer from the last three hours is reused) and, when a newer one exists and no Claude Code
+  runs, installs exactly that version with Claude Code's own installer in a window with "Skip this
+  time"; then the tabs open and a notice names the version. Reopen and New session pressed
+  meanwhile wait and open after it. Never a downgrade; without a network the tabs open on the
+  installed version and Switch says why once. Settings › Claude Code › Updates switches it off and
+  sets the address (GitHub by default, or a mirror).
 - **Typing is immediate again, also under load.** A key in the message box or the terminal does
   only its own work before it is drawn. Since 0.1.10 every key in the message box saved the open
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks

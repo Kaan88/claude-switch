@@ -1,0 +1,478 @@
+//! Claude Code updated at Switch's start to the newest version the compatibility check passed,
+//! before any tab opens (docs/DESIGN.md, "Claude Code updates at the start").
+//!
+//! The lookup starts with the window, while the sessions are read: the passed versions from the
+//! configured base address (at most [`LOOKUP_LIMIT`]; an answer from the last three hours is used
+//! without asking) and the installed version. Until it ends, reopening the tabs and New session
+//! wait: a click meanwhile is queued and carried out after, and a bar where the tabs appear says
+//! so with the seconds left. A newer passed version, while no Claude Code of the native install
+//! runs anywhere, is installed with `claude install <version>` in a progress window with "Skip
+//! this time"; then the tabs open. Any failure opens them on the installed version and says why
+//! once. Switch has no updater of its own (Hub updates it): when it gets one, its check comes
+//! first ([`AppState::switch_update_first`]).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mdshared_app::job::Job;
+use mdshared_app::update::Version;
+use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
+
+use crate::dialogs::{Dialog, Draw};
+use crate::state::AppState;
+
+mod install;
+mod list;
+mod lookup;
+#[cfg(test)]
+mod tests;
+
+pub use install::Outcome;
+
+/// How long the lookup may take; it covers only the lookup, not the download.
+pub const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
+/// The dialog's button: an id of its own, so neither Enter (OK) nor Escape (Cancel) skips.
+const SKIP: u32 = 77;
+
+/// What opens once the check has ended, asked for while it ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    Restore,
+    NewSession,
+}
+
+/// Where the program, the list and the running check come from: the real ones, or a test's.
+#[derive(Clone)]
+pub struct Seams {
+    /// The `claude` the tabs start.
+    pub program: Option<PathBuf>,
+    pub fetch: lookup::Fetch,
+    pub running: install::Running,
+    /// The remembered answer's file.
+    pub remembered: Option<PathBuf>,
+}
+
+impl Seams {
+    fn production(roots: &claude_switch_core::Roots) -> Seams {
+        let program = crate::compact_runner::native_program("claude");
+        let (for_running, home) = (program.clone(), roots.home.clone());
+        Seams {
+            program,
+            fetch: lookup::fetch(),
+            running: Arc::new(move || install::native_running(for_running.clone(), home.clone())),
+            remembered: Some(roots.config_file().with_file_name("claude-code-ok.json")),
+        }
+    }
+}
+
+#[derive(Default)]
+enum Phase {
+    /// Nothing holds the tabs back.
+    #[default]
+    Idle,
+    Looking {
+        job: Job<lookup::Answer>,
+        started: Instant,
+        /// Once the list is known, the installed version may still be read.
+        listed: bool,
+    },
+    /// A version to install while a dialog is open: it starts once the dialog closes.
+    Ready { version: Version, from: Version },
+    Installing {
+        job: Job<Outcome>,
+        version: Version,
+        from: Version,
+        started: Instant,
+        line: Arc<Mutex<String>>,
+        skipping: bool,
+    },
+}
+
+#[derive(Default)]
+pub struct CcUpdate {
+    phase: Phase,
+    queued: Vec<Queued>,
+    seams: Option<Seams>,
+    /// The passed versions known (also from an answer too old to act on), oldest first.
+    pub passed: Vec<Version>,
+    /// The installed version as read at the start, or after an install.
+    pub installed: Option<Version>,
+    /// When the passed versions were read (ms since 1970).
+    pub checked_ms: Option<u64>,
+    /// The passed versions were looked up at this start (false: remembered from an earlier one).
+    pub looked_up: bool,
+    /// What the start's check came to, for Settings (a line).
+    pub outcome: Option<String>,
+    /// Settings' address as typed, until Save (`dialogs::settings::cc_updates`).
+    pub typed_base: Option<String>,
+    /// The second the bar last showed, so a wake redraws it only when it changes.
+    shown_seconds: Option<u64>,
+}
+
+impl CcUpdate {
+    /// True while reopening tabs and New session wait.
+    pub fn holds(&self) -> bool {
+        !matches!(self.phase, Phase::Idle)
+    }
+
+    /// The newest version the check passed, as far as known.
+    pub fn newest(&self) -> Option<&Version> {
+        self.passed.iter().max()
+    }
+
+    /// For tests: the program, list and running check to use instead of the real ones.
+    #[cfg(test)]
+    pub fn with_seams(seams: Seams) -> CcUpdate {
+        CcUpdate { seams: Some(seams), ..Default::default() }
+    }
+}
+
+impl AppState {
+    /// The order seam: Switch's own update first, then Claude Code's, then the tabs. Switch has no
+    /// updater of its own (Hub updates it from `hub.txt`), so nothing comes first yet. When it
+    /// gets one, it runs here, reading `hub.txt` from the same base address
+    /// (`config.updates.base`), and returns true while it holds the start.
+    fn switch_update_first(&mut self) -> bool {
+        false
+    }
+
+    /// Starts the lookup, at the window's start. Not in the demo, a second window, or with the
+    /// setting off.
+    pub fn start_cc_update(&mut self, now: Instant) {
+        if !self.config.updates.claude_code || self.restore.second_window || self.switch_update_first() {
+            return;
+        }
+        let seams = match (&self.cc_update.seams, &self.source) {
+            (Some(seams), _) => seams.clone(),
+            (None, crate::source::Source::Real(roots)) => Seams::production(roots),
+            (None, crate::source::Source::Demo) => return,
+        };
+        let ask = lookup::Ask {
+            base: self.config.updates.base.clone(),
+            remembered: seams.remembered.clone(),
+            program: seams.program.clone(),
+            fetch: seams.fetch.clone(),
+            now_ms: claude_switch_core::usage::now_ms(),
+            limit: LOOKUP_LIMIT,
+        };
+        let wake = self.wake_fn();
+        let job = Job::start(wake, move |_, progress| lookup::run(&ask, || progress.report(1, 1)));
+        match job {
+            Ok(job) => self.cc_update.phase = Phase::Looking { job, started: now, listed: false },
+            Err(e) => self.cc_told(format!("the lookup could not start ({e})")),
+        }
+    }
+
+    /// Asks for `what` once the check has ended; true when it was queued (the caller does
+    /// nothing now).
+    pub fn cc_update_queue(&mut self, what: Queued) -> bool {
+        if !self.cc_update.holds() {
+            return false;
+        }
+        if !self.cc_update.queued.contains(&what) {
+            self.cc_update.queued.push(what);
+        }
+        true
+    }
+
+    /// A finished lookup or install (on a wake); true when something changed.
+    pub fn take_cc_update(&mut self, now: Instant) -> bool {
+        match &self.cc_update.phase {
+            Phase::Looking { job, .. } => match job.take() {
+                Some(answer) => {
+                    self.cc_answer(answer, now);
+                    true
+                }
+                None => false,
+            },
+            Phase::Installing { job, .. } => match job.take() {
+                Some(outcome) => {
+                    self.cc_installed(outcome, now);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The time limits and the bar's seconds (on a timer); true when the window should redraw.
+    pub fn cc_update_tick(&mut self, now: Instant) -> bool {
+        let mut changed = self.take_cc_update(now);
+        match &mut self.cc_update.phase {
+            Phase::Looking { job, started, listed } => {
+                *listed |= job.progress() == (1, 1);
+                let waited = now.saturating_duration_since(*started);
+                if !*listed && waited >= LOOKUP_LIMIT {
+                    let base = self.config.updates.base.clone();
+                    self.cc_update.phase = Phase::Idle;
+                    self.cc_told(format!("{base} did not answer within {} seconds", LOOKUP_LIMIT.as_secs()));
+                    self.cc_release(now);
+                    return true;
+                }
+                if *listed && waited >= LOOKUP_LIMIT + lookup::VERSION_LIMIT + Duration::from_secs(1) {
+                    self.cc_update.phase = Phase::Idle;
+                    self.cc_told("claude --version did not answer".into());
+                    self.cc_release(now);
+                    return true;
+                }
+            }
+            Phase::Ready { .. } if self.dialog.is_none() => {
+                let Phase::Ready { version, from } = std::mem::take(&mut self.cc_update.phase) else { unreachable!() };
+                self.cc_try_install(version, from, now);
+                return true;
+            }
+            _ => {}
+        }
+        let seconds = self.cc_bar_seconds(now);
+        if seconds != self.cc_update.shown_seconds {
+            self.cc_update.shown_seconds = seconds;
+            changed = true;
+        }
+        changed || matches!(self.cc_update.phase, Phase::Installing { .. })
+    }
+
+    /// When [`AppState::cc_update_tick`] wants to run next.
+    pub fn cc_update_deadline(&self, now: Instant) -> Option<Instant> {
+        match &self.cc_update.phase {
+            Phase::Idle => None,
+            Phase::Looking { started, .. } | Phase::Installing { started, .. } => {
+                // The next whole second since the start, for the countdown and the elapsed time.
+                let n = now.saturating_duration_since(*started).as_secs() + 1;
+                Some(*started + Duration::from_secs(n))
+            }
+            Phase::Ready { .. } => Some(now + Duration::from_millis(250)),
+        }
+    }
+
+    fn cc_bar_seconds(&self, now: Instant) -> Option<u64> {
+        match &self.cc_update.phase {
+            Phase::Looking { started, .. } | Phase::Installing { started, .. } => {
+                Some(now.saturating_duration_since(*started).as_secs())
+            }
+            _ => None,
+        }
+    }
+
+    fn cc_answer(&mut self, answer: lookup::Answer, now: Instant) {
+        self.cc_update.phase = Phase::Idle;
+        self.cc_update.passed = answer.known;
+        self.cc_update.checked_ms = answer.checked_ms;
+        self.cc_update.looked_up = answer.looked_up;
+        self.cc_update.installed = answer.installed.as_ref().ok().cloned();
+        let passed = match answer.passed {
+            Ok(passed) => passed,
+            Err(why) => return self.cc_fail(why, now),
+        };
+        let installed = match answer.installed {
+            Ok(v) => v,
+            Err(why) => return self.cc_fail(format!("its version could not be read: {why}"), now),
+        };
+        let Some(version) = list::to_install(&passed, &installed) else {
+            let newest = passed.iter().max().map_or_else(String::new, ToString::to_string);
+            self.cc_update.outcome = Some(if installed > *passed.iter().max().unwrap_or(&installed) {
+                format!("Newer than the newest checked, {newest}.")
+            } else {
+                "The installed one is the newest checked.".to_owned()
+            });
+            return self.cc_release(now);
+        };
+        self.cc_try_install(version, installed, now);
+    }
+
+    /// Installs `version` unless Claude Code runs anywhere (then says so and the tabs open), or
+    /// once the open dialog has closed.
+    fn cc_try_install(&mut self, version: Version, installed: Version, now: Instant) {
+        let running = self.cc_update.seams.as_ref().map(|s| s.running.clone()).or_else(|| match &self.source {
+            crate::source::Source::Real(roots) => Some(Seams::production(roots).running),
+            crate::source::Source::Demo => None,
+        });
+        let busy = running.map(|r| r()).unwrap_or_default();
+        if !busy.is_empty() {
+            let text = format!(
+                "Claude Code {version} passed the compatibility check but was not installed: Claude Code runs \
+                 ({}). The tabs run {installed}; {version} is installed at a start when no Claude Code runs.",
+                busy.join(", ")
+            );
+            self.cc_update.outcome = Some(format!("{version} waits: Claude Code was running."));
+            self.warn("Claude Code was not updated", text);
+            return self.cc_release(now);
+        }
+        if self.dialog.is_some() {
+            self.cc_update.phase = Phase::Ready { version, from: installed };
+        } else {
+            self.cc_install(version, installed, now);
+        }
+    }
+
+    fn cc_install(&mut self, version: Version, from: Version, now: Instant) {
+        let Some(program) = self
+            .cc_update
+            .seams
+            .as_ref()
+            .map_or_else(|| crate::compact_runner::native_program("claude"), |s| s.program.clone())
+        else {
+            return self.cc_fail("no claude.exe was found on the PATH".into(), now);
+        };
+        let line = Arc::new(Mutex::new(String::new()));
+        let (their_line, their_version) = (line.clone(), version.clone());
+        let job = Job::start(self.wake_fn(), move |cancel, progress| {
+            install::run(&program, &their_version, cancel, progress, &their_line)
+        });
+        match job {
+            Ok(job) => {
+                self.cc_update.phase = Phase::Installing { job, version, from, started: now, line, skipping: false };
+                self.dialog = Some(Dialog::CcUpdate);
+            }
+            Err(e) => self.cc_fail(format!("the installer could not start ({e})"), now),
+        }
+    }
+
+    fn cc_installed(&mut self, outcome: Outcome, now: Instant) {
+        let Phase::Installing { version, from, .. } = std::mem::take(&mut self.cc_update.phase) else { return };
+        if matches!(self.dialog, Some(Dialog::CcUpdate)) {
+            self.dialog = None;
+        }
+        match outcome {
+            Outcome::Installed(v) => {
+                self.cc_update.installed = Some(v.clone());
+                self.cc_update.outcome = Some(format!("Updated from {from} at this start."));
+                self.note(
+                    "Claude Code updated",
+                    format!("Claude Code {v} is installed (was {from}): the compatibility check passed it."),
+                );
+            }
+            Outcome::Skipped => {
+                self.cc_update.outcome = Some(format!("{version} was skipped at this start."));
+                self.toast(format!("Claude Code {version} is installed at the next start; the tabs run {from}."), now);
+            }
+            Outcome::Failed(why) => {
+                self.cc_update.outcome = Some(format!("{version} could not be installed."));
+                self.warn(
+                    "Claude Code was not updated",
+                    format!("Claude Code {version} could not be installed: {why}. The tabs run {from}."),
+                );
+            }
+        }
+        self.cc_release(now);
+    }
+
+    /// The lookup or install failed: said once, then the tabs open on the installed version.
+    fn cc_fail(&mut self, why: String, now: Instant) {
+        self.cc_update.phase = Phase::Idle;
+        self.cc_told(why);
+        self.cc_release(now);
+    }
+
+    fn cc_told(&mut self, why: String) {
+        let on = self.cc_update.installed.as_ref().map_or_else(
+            || "the installed Claude Code".to_owned(),
+            |v| format!("Claude Code {v}, the installed version"),
+        );
+        self.cc_update.outcome = Some("Not updated at this start: see its notice.".to_owned());
+        self.warn("Claude Code was not updated", format!("Claude Code was not updated: {why}. The tabs run {on}."));
+    }
+
+    /// The check has ended: the tabs open (by themselves, or as Reopen asked meanwhile), then a
+    /// New session asked meanwhile opens over them.
+    fn cc_release(&mut self, now: Instant) {
+        self.cc_update.shown_seconds = None;
+        let queued = std::mem::take(&mut self.cc_update.queued);
+        if !self.restore_tabs_if_always(now) && queued.contains(&Queued::Restore) {
+            self.begin_tab_restore(now);
+        }
+        if queued.contains(&Queued::NewSession) && self.dialog.is_none() {
+            self.ask_new_session();
+        }
+    }
+
+    /// "Skip this time" in the progress window.
+    pub fn cc_update_click(&mut self, id: u32) {
+        if id == SKIP
+            && let Phase::Installing { job, skipping, .. } = &mut self.cc_update.phase
+        {
+            job.cancel();
+            *skipping = true;
+        }
+        self.dialog = Some(Dialog::CcUpdate);
+    }
+
+    /// The bar where the tabs appear while the check holds them; the top below it.
+    pub fn draw_cc_update_bar(&mut self, p: &mut Painter, top: f32, w: f32, now: Instant) -> f32 {
+        let text = match &self.cc_update.phase {
+            Phase::Looking { started, .. } => {
+                let left = LOOKUP_LIMIT.as_secs().saturating_sub(now.saturating_duration_since(*started).as_secs());
+                format!(
+                    "Checking for a checked Claude Code update… {}",
+                    if left > 0 { format!("{left} s") } else { "…".into() }
+                )
+            }
+            Phase::Ready { version, .. } => {
+                format!("Claude Code {version} passed the check and is installed once this dialog closes.")
+            }
+            _ => return top,
+        };
+        let after = match (
+            self.cc_update.queued.contains(&Queued::Restore) || self.restore_waits_for_check(),
+            self.cc_update.queued.contains(&Queued::NewSession),
+        ) {
+            (true, true) => " Your tabs and New session open after it.",
+            (true, false) => " Your tabs open after it.",
+            (false, true) => " New session opens after it.",
+            (false, false) => "",
+        };
+        let pal = *self.pal();
+        let r = Rect::new(0.0, top, w, 32.0);
+        p.fill(r, pal.bar);
+        p.fill(Rect::new(r.x, r.bottom() - p.px(), r.w, p.px()), pal.line);
+        p.text(Face::Ui, 12.5, 14.0, r.cy(), &format!("{text}{after}"), pal.muted, (w - 28.0).max(0.0));
+        r.bottom()
+    }
+
+    /// Tabs reopen by themselves (Always) once the check ends.
+    fn restore_waits_for_check(&self) -> bool {
+        self.win_file.restore_tabs == crate::winfile::RestoreTabs::Always && self.restore.has_pending()
+    }
+}
+
+/// The progress window of the install.
+pub fn draw_dialog(
+    cc: &CcUpdate,
+    d: &mut Draw<'_>,
+    p: &mut Painter,
+    anim: &mut mdshared_ui::anim::Animator,
+    now: Instant,
+    (w, h): (f32, f32),
+) -> bool {
+    use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
+    let Phase::Installing { version, from, started, line, skipping, .. } = &cc.phase else { return false };
+    let card = dialog_card(480.0, 210.0 + DIALOG_FOOTER, w, h);
+    let footer = d.card(p, card);
+    d.title(p, card, "Updating Claude Code");
+    let x = card.x + DIALOG_PAD;
+    let tw = card.w - 2.0 * DIALOG_PAD;
+    let text = format!(
+        "Installing Claude Code {version} (now {from}), the newest version the compatibility check passed. \
+         It is a download of about 400 MB; the tabs open when it is done."
+    );
+    let pal = d.pal;
+    let th = p.paragraph_height_wrapped(Face::Ui, 13.0, tw, &text, Wrap::Words);
+    p.paragraph_wrapped(Face::Ui, 13.0, x, card.y + 58.0, tw, &text, pal.text, Wrap::Words);
+    let bar = Rect::new(x, card.y + 70.0 + th, tw, 4.0);
+    mdshared_ui::slider::draw_progress_indeterminate(p, &pal, anim, "cc-update", bar);
+    let elapsed = now.saturating_duration_since(*started).as_secs();
+    let said = line.lock().map(|l| l.clone()).unwrap_or_default();
+    let status = if *skipping {
+        "Ending the installer…".to_owned()
+    } else if said.is_empty() {
+        format!("{}:{:02}", elapsed / 60, elapsed % 60)
+    } else {
+        format!("{}:{:02} · {said}", elapsed / 60, elapsed % 60)
+    };
+    p.text(Face::Ui, 12.0, x, bar.bottom() + 20.0, &status, pal.muted, tw);
+    if !*skipping {
+        d.footer(p, footer, &[("Skip this time", false, SKIP)]);
+    }
+    true
+}

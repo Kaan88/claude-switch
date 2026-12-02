@@ -2394,7 +2394,7 @@ but a polling tick no longer redraws the window unless visible state changes.
 ## Settings pages
 
 The category list at left selects one page at right: Appearance, Terminal, Sessions, Chat,
-Claude Code (with its sub-pages Advanced and Status, indented under it), Usage, Handovers, OpenCode, or
+Claude Code (with its sub-pages Advanced, Status and Updates, indented under it), Usage, Handovers, OpenCode, or
 Notification area. A sub-page's name is "Parent › Name" in the code and its title; the rail shows
 "Name", indented. Only the current page scrolls. Up and Down change
 categories when the list has focus, Tab enters the page, and Escape dismisses a popup before
@@ -2675,6 +2675,54 @@ warning. Rejected: a tag per version (a list needs the API, rate-limited without
 file committed to a branch (the check would need write access to the code), a fixed release of
 its own (then not beside `hub.txt`). For the owner's Forgejo the two files are mirrored by hand or
 by a job of that server; this repository does not push there.
+
+### At the start (`cc_update.rs`)
+
+Order: Switch's own update first, then Claude Code, then the tabs. Switch has no updater of its
+own (Hub updates it from `hub.txt`), so the first step is only a seam
+(`AppState::switch_update_first`, false); an updater added later reads `hub.txt` from the same
+base address and holds the start there.
+
+1. The lookup starts first thing in the window's `start`, before the saved tabs are read and while
+   the sessions are scanned, on a job: `<base>/claude-code-ok.txt`, one GET through the toolkit's
+   updater download (`mdshared_fetch::fetch_file`: https only, user agent `claude-switch`, no
+   cookies, credentials or referrer, redirects followed by hand and never down to http, 16 KiB at
+   most), limited to 5 s, which covers only the lookup. A base that is a folder (a mirror, the
+   tests) is read as a file. Beside it, `claude --version` of the `claude.exe` the tabs start (the
+   first on the PATH), no window, ended after 15 s.
+2. The answer is remembered in `claude-code-ok.json` beside Switch's settings: the base, the time
+   and the versions, and the installed version with the program's path, size and time. A start
+   within three hours of a lookup from the same base asks nothing, and a program file that has not
+   changed is not run again, so most starts do not wait at all.
+3. Until the lookup ends, the tabs wait: `restore_tabs_if_always` does nothing, and Reopen and New
+   session (`begin_tab_restore`, `ask_new_session`, so the button, Ctrl+N, the palette and a
+   notification alike) are queued and carried out after it, the tabs first, then New session. A
+   bar where the tabs appear says "Checking for a checked Claude Code update… 4 s" and what opens
+   after it. Opening a session from the list is not held (it is not a start-up action).
+4. The newest passed version is taken only when it is newer than the installed one (never a
+   downgrade; an installed version newer than every passed one stays, and Settings says so). Then,
+   if a Claude Code of the native install runs anywhere (a `claude.exe` whose file is the program
+   or under `~/.local/share/claude/versions`, in any window or terminal; the desktop app and its
+   own Claude Code, also named `claude.exe`, run from elsewhere and do not count; one whose file
+   cannot be read counts), nothing is installed and a notice says why. Else, once no dialog is
+   open, `claude install <version>` runs (exactly that version, the native installer, no window),
+   in a progress window: the version from and to, a moving bar, the time and the installer's last
+   line, and "Skip this time" (neither Enter nor Escape), which ends the installer and opens the
+   tabs on the installed version; the next start offers it again. After the installer,
+   `claude --version` must say the version, or it counts as failed.
+5. Then the tabs open. A notice names the version taken ("Claude Code 2.1.335 is installed (was
+   2.1.333): the compatibility check passed it."). No network, a timeout, a list that does not
+   read, a failed install or an unreadable version: the tabs open on the installed version and one
+   notice says why. Settings › Claude Code › Updates shows the installed and newest checked
+   version and what this start's check came to.
+
+Not in the demo, not in a second window (the first one checks; its tabs would hold the file
+anyway), and not with the setting off. Settings › Claude Code › Updates: "Update to the newest
+checked version" (on by default) and the address, one base for both files (default
+`https://github.com/Kaan88/claude-switch/releases/latest/download`; an `https` address without
+user, query or fragment, or a full folder path); the address is kept as typed and saved only by
+Save, so typing does no work, and it is read at the next start. Plain `http` is refused (the
+toolkit's download is https only): a Forgejo without TLS can be mirrored to a folder instead.
 
 ## Recent sessions and local marks
 

@@ -327,6 +327,8 @@ pub struct Config {
     pub compact: compact::Preferences,
     /// Opt-in search, questions and grouping by meaning (off by default).
     pub meaning: meaning::Prefs,
+    /// Claude Code updates at the start, and where they are looked up (`config::UpdatePrefs`).
+    pub updates: config::UpdatePrefs,
 }
 
 /// Convenience for callers: the account with this slug.

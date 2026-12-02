@@ -31,11 +31,13 @@ mod idle_tabs;
 mod notifications;
 mod terminal;
 pub mod theme;
+mod updates;
 pub use chat::{ChatEngine, ChatPrefs, OWN_COMMANDS, QUICK_CHIPS, command_line, folder_key};
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use notifications::{Attention, Notifications, WarningWindows, claim_warning, load_warning_windows};
 pub use terminal::*;
+pub use updates::{DEFAULT_UPDATE_BASE, UpdatePrefs, check_base, file_at, is_address};
 
 use crate::accounts::COLORS;
 use crate::util::{io_refusal, lock_beside, str_field, write_json};
@@ -325,6 +327,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         chat: ChatPrefs::read(&file["chat"]),
         compact: crate::compact::Preferences::read(&file["compact"]),
         meaning: crate::meaning::Prefs::read(&file["meaning"]),
+        updates: UpdatePrefs::read(&file["updates"]),
     }
 }
 
@@ -486,6 +489,7 @@ fn config_value(config: &Config) -> Value {
         "chat": config.chat.json(),
         "compact": config.compact.json(),
         "meaning": config.meaning.json(),
+        "updates": config.updates.json(),
     })
 }
 

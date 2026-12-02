@@ -283,6 +283,8 @@ pub struct AppState {
     /// The terminal tabs, and what the last frame laid out for them.
     pub tabs: Tabs,
     pub restore: crate::resume_tabs::Restore,
+    /// Claude Code's update at the start (`cc_update`).
+    pub cc_update: crate::cc_update::CcUpdate,
     /// Stream tabs' window state (`stream_tab`, docs/JSON-MODE.md).
     pub streams: crate::stream_tab::Streams,
     /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
@@ -419,6 +421,7 @@ impl AppState {
             list_scroll_track: None,
             tabs: Tabs::default(),
             restore: Default::default(),
+            cc_update: Default::default(),
             streams: Default::default(),
             autosave: Default::default(),
             cell_font: CellFont::new(),

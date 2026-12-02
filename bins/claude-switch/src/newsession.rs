@@ -50,6 +50,9 @@ pub struct NewSession {
 
 impl AppState {
     pub fn ask_new_session(&mut self) {
+        if self.cc_update_queue(crate::cc_update::Queued::NewSession) {
+            return;
+        }
         self.check_folders();
         self.dialog = Some(Dialog::NewSession(Box::new(NewSession::new(self))));
     }

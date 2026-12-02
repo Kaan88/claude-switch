@@ -1,0 +1,127 @@
+//! Settings › Claude Code › Updates: whether Switch updates Claude Code at its start to versions
+//! the compatibility check passed, and the one base address it reads them from (docs/DESIGN.md,
+//! "Claude Code updates at the start").
+//!
+//! ```json
+//! "updates": {"claudeCode": true, "base": "https://github.com/Kaan88/claude-switch/releases/latest/download"}
+//! ```
+
+use serde_json::{Value, json};
+
+/// Where `hub.txt` and `claude-code-ok.txt` are by default: the assets of the newest release.
+pub const DEFAULT_UPDATE_BASE: &str = "https://github.com/Kaan88/claude-switch/releases/latest/download";
+
+/// The longest base address kept.
+const MAX_BASE: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatePrefs {
+    /// Install, at the start, the newest Claude Code the check passed (on by default, owner).
+    pub claude_code: bool,
+    /// The base address both files are read from: an `https` address without credentials, or a
+    /// folder on this computer or the network (a mirror; the tests). No trailing slash.
+    pub base: String,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        UpdatePrefs { claude_code: true, base: DEFAULT_UPDATE_BASE.into() }
+    }
+}
+
+impl UpdatePrefs {
+    pub(crate) fn read(v: &Value) -> Self {
+        let d = Self::default();
+        UpdatePrefs {
+            claude_code: v.get("claudeCode").and_then(Value::as_bool).unwrap_or(d.claude_code),
+            base: v.get("base").and_then(Value::as_str).and_then(|s| check_base(s).ok()).unwrap_or(d.base),
+        }
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        json!({"claudeCode": self.claude_code, "base": self.base})
+    }
+}
+
+/// A base address as typed, made the form kept (trimmed, no trailing slash), or why it cannot be
+/// one. An `https` address may not carry credentials (`user@`), a query or a fragment: Switch
+/// sends nothing but the file's name to it.
+pub fn check_base(typed: &str) -> Result<String, String> {
+    let s = typed.trim().trim_end_matches(['/', '\\']);
+    if s.is_empty() {
+        return Err("The address is empty.".into());
+    }
+    if s.len() > MAX_BASE || s.chars().any(char::is_control) {
+        return Err("The address is too long or has control characters.".into());
+    }
+    if let Some(rest) = s.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &s[8..]) {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || s.contains(char::is_whitespace) {
+            return Err("The address has no host, or has a space.".into());
+        }
+        if host.contains('@') {
+            return Err("The address may not carry a user name or password.".into());
+        }
+        if s.contains(['?', '#']) {
+            return Err("The address may not have a query (?) or a fragment (#).".into());
+        }
+        return Ok(s.to_owned());
+    }
+    if s.to_ascii_lowercase().starts_with("http://") {
+        return Err("Only https addresses are read (or a folder).".into());
+    }
+    if std::path::Path::new(s).is_absolute() {
+        return Ok(s.to_owned());
+    }
+    Err("Give an https address or a full folder path.".into())
+}
+
+/// The address of `file` under `base`: joined with `/` for an address, as a path for a folder.
+pub fn file_at(base: &str, file: &str) -> String {
+    if is_address(base) {
+        format!("{base}/{file}")
+    } else {
+        std::path::Path::new(base).join(file).display().to_string()
+    }
+}
+
+/// Whether the base is an `https` address (else a folder).
+pub fn is_address(base: &str) -> bool {
+    base.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_base_is_an_https_address_without_credentials_or_a_full_folder_path() {
+        assert_eq!(check_base(" https://example.org/a/b/ ").as_deref(), Ok("https://example.org/a/b"));
+        assert_eq!(check_base("HTTPS://example.org").as_deref(), Ok("HTTPS://example.org"));
+        for bad in [
+            "",
+            "http://example.org",
+            "https://user:pw@example.org/x",
+            "https://example.org/x?y=1",
+            "https://example.org/#a",
+            "https:///x",
+            "https://exa mple.org",
+            "ftp://x",
+            "relative\\folder",
+        ] {
+            assert!(check_base(bad).is_err(), "{bad}");
+        }
+        #[cfg(windows)]
+        assert_eq!(check_base(r"C:\mirror\updates\").as_deref(), Ok(r"C:\mirror\updates"));
+        assert_eq!(file_at("https://e.org/d", "claude-code-ok.txt"), "https://e.org/d/claude-code-ok.txt");
+    }
+
+    #[test]
+    fn the_settings_read_their_defaults_and_refuse_a_bad_base() {
+        assert_eq!(UpdatePrefs::read(&Value::Null), UpdatePrefs::default());
+        let read = UpdatePrefs::read(&json!({"claudeCode": false, "base": "http://plain.example"}));
+        assert_eq!(read, UpdatePrefs { claude_code: false, base: DEFAULT_UPDATE_BASE.into() });
+        let kept = UpdatePrefs { claude_code: true, base: "https://mirror.example/cs".into() };
+        assert_eq!(UpdatePrefs::read(&kept.json()), kept);
+    }
+}

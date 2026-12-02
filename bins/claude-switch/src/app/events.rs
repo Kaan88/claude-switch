@@ -14,6 +14,8 @@ impl App for AppState {
         if let Some(place) = &self.win_file.place {
             winfile::apply(cx.window(), place);
         }
+        // Before anything else: the lookup runs while the sessions are read (`cc_update`).
+        self.start_cc_update(cx.now());
         self.load_tab_restore();
         windowlook::apply(self, cx);
         let now = cx.now();
@@ -303,7 +305,7 @@ impl AppState {
                 if let Some(at) = self.typed_due(now) {
                     cx.wake_at(at);
                 }
-                if self.tip.tick(now) | self.toasts.tick(now) | self.field_tick(now) {
+                if self.tip.tick(now) | self.toasts.tick(now) | self.field_tick(now) | self.cc_update_tick(now) {
                     cx.request_redraw_all();
                 }
                 if self.usage_hover_due(now) {
@@ -456,7 +458,8 @@ impl AppState {
                     | self.take_background_handovers()
                     | self.autosave_collect(cx.now())
                     | self.take_opencode_job(cx.now())
-                    | crate::dialogs::take_claude_code_jobs(self);
+                    | crate::dialogs::take_claude_code_jobs(self)
+                    | self.cc_update_tick(cx.now());
                 let changed = changed | self.open_finished_handover(cx.now());
                 self.handover_attention(cx);
                 let changed = changed | self.restore_tabs_if_always(cx.now()) | self.wake_wanted(cx.now());
