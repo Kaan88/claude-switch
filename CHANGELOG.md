@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Worker task cards in Session view and Chat show the worker, effort and job label. Click the
+  detail line to see the directory, timing, status, result preview and available actions.
+
 - JSON Chat now accepts Claude Code versions that passed the published compatibility check,
   including 2.1.334. Withdrawn versions are refused even if their recordings shipped with Switch.
 

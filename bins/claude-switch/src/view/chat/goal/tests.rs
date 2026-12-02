@@ -1152,6 +1152,7 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
         id: id.into(),
         job: "fixture".into(),
         name: "workers/run".into(),
+        worker_call: None,
         status: McpStatus::Running,
         start_ms: None,
         end_ms: None,

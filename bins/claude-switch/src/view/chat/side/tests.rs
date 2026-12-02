@@ -350,6 +350,7 @@ pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result
         id: id.into(),
         job: format!("job_{offset}"),
         name: "fixture/long_job".into(),
+        worker_call: None,
         status,
         start_ms: Some(1_000),
         end_ms: (status != McpStatus::Running).then_some(126_000),
@@ -401,7 +402,7 @@ fn mcp_tasks_are_cards_among_the_agents() {
     assert_eq!(hits[0].0.y, 64.0, "the running MCP card starts immediately, without an MCP heading");
     assert!(details.visible_agent_timer);
     for ((_, target), (i, part)) in
-        hits.iter().zip([(1, Part::Open), (1, Part::Expand), (0, Part::Open), (2, Part::Open), (2, Part::Expand)])
+        hits.iter().zip([(1, Part::Expand), (1, Part::Open), (0, Part::Open), (2, Part::Expand), (2, Part::Open)])
     {
         assert_eq!(*target, Target::Chat(Control::Detail(hit(model, Side::Agents, i, part))));
     }
@@ -434,6 +435,64 @@ fn mcp_tasks_are_cards_among_the_agents() {
     assert_eq!(
         pane.ui.viewer(),
         Some(("fixture/long_job · result", "MCP task kdone · completed · from the transcript"))
+    );
+}
+
+#[test]
+fn worker_cards_use_only_named_fields_from_the_call_and_preview_the_end() {
+    use crate::view::agent_card::Card;
+    use claude_switch_core::transcript::Reader;
+    use serde_json::json;
+
+    let dir = crate::testing::Scratch::created("cs-worker-card");
+    let path = dir.join("session.jsonl");
+    let input = json!({"worker":"gpt-6.2-astra","effort":"high","label":"Review","directory":"demo/project","prompt":"private fixture prompt"});
+    let mut rows = Vec::new();
+    for (id, server, args) in [
+        ("one", "workers", input.clone()),
+        ("two", "fixture", input),
+        ("three", "workers", json!({"worker":"small","label":"  ","prompt":"private fixture prompt"})),
+    ] {
+        rows.push(json!({"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"content":[
+            {"type":"tool_use","id":id,"name":format!("mcp__{server}__run"),"input":args}
+        ]}}));
+        // Keep the first call before the initial page but its result inside that page.
+        if id == "one" {
+            rows.push(json!({"type":"user","message":{"content":"x".repeat(16384)}}));
+        }
+        rows.push(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,
+            "content":format!("MCP tool \"{server}/run\" started server-side task job_{id}. It was moved to the background as task {id}.")
+        }]}}));
+    }
+    rows.push(json!({"type":"user","timestamp":"2026-12-01T10:02:05Z","message":{"content":
+        "<task-notification><task-id>one</task-id><status>completed</status><summary>MCP task job_one (workers/run) completed.</summary><result>first\nsecond\nthird\nfourth\nfifth</result></task-notification>"}}));
+    std::fs::write(&path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    let reader = Reader::open(&path, 8192).unwrap();
+    let tasks = reader.mcp_tasks();
+    let task = |id| tasks.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(Card::mcp(task("two"), true).detail, "MCP task · two");
+    assert_eq!(Card::mcp(task("three"), true).detail, "small · MCP task · three");
+    let done = task("one");
+    assert!(reader.item(done.tool).is_none(), "the call came from the background history scan");
+    assert_eq!(Card::mcp(done, false).detail, "gpt-6.2-astra · high · Review · MCP task · one · 2:05");
+    let body = extra::mcp_text(done, false);
+    for field in [
+        "Label · Review",
+        "Worker · gpt-6.2-astra",
+        "Effort · high",
+        "Directory · demo/project",
+        "Started · ",
+        "Ended · ",
+        "Duration · 2:05",
+        "Status · Completed",
+        "first\nsecond\nthird\nfourth",
+    ] {
+        assert!(body.contains(field), "{body}");
+    }
+    assert!(!body.contains("fifth") && !body.contains("private fixture prompt"));
+    assert_eq!(
+        extra::mcp_actions(done),
+        [("Full result", Part::Full), ("Output", Part::Workers), ("Show call", Part::Call)]
     );
 }
 

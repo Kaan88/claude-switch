@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Instant;
 
@@ -79,6 +80,7 @@ pub(super) enum Line {
     Actions(usize, Vec<(&'static str, Part)>),
     Output(usize, String, String),
     Agent(usize, bool),
+    McpBody(usize),
     /// A section's head: its name, a note at the right (a count), and whether it is folded.
     Section {
         title: &'static str,
@@ -148,7 +150,15 @@ impl Lines {
 
 pub(super) struct AgentCards {
     key: (u64, u64, f32, f32, Palette),
-    cards: Vec<(Entry, Card, TextLayout)>,
+    cards: Vec<CachedCard>,
+}
+
+struct CachedCard {
+    entry: Entry,
+    card: Card,
+    detail: TextLayout,
+    /// Shaped on the first expansion in this model revision, at the cached width and scale.
+    body: OnceCell<TextLayout>,
 }
 
 impl Details {
@@ -201,9 +211,9 @@ impl Details {
         let text_w = Card::detail_rect(Rect::new(0.0, 0.0, width, agent_card::HEAD + agent_card::BOTTOM)).w;
         let cards = agent_card::entries(model)
             .into_iter()
-            .map(|(index, card)| {
+            .map(|(entry, card)| {
                 let detail = TextLayout::new(&card.detail, pal, scale, text_w, agent_card::DETAIL_SIZE, None, false);
-                (index, card, detail)
+                CachedCard { entry, card, detail, body: OnceCell::new() }
             })
             .collect();
         self.agent_cards = Some(AgentCards { key, cards });
@@ -316,6 +326,13 @@ impl Details {
                     };
                     p.text(Face::Ui, 12.0, main.x + 4.0, main.cy(), label, color, main.w - 8.0);
                 }
+                Line::McpBody(i) => {
+                    if let Some(body) =
+                        self.agent_cards.as_ref().and_then(|c| c.cards.get(*i)).and_then(|c| c.body.get())
+                    {
+                        body.draw(p, r.x + indent + 4.0, r.y + 4.0, None, pal);
+                    }
+                }
                 Line::Detail(text) => {
                     p.paragraph_wrapped(
                         Face::Ui,
@@ -395,7 +412,8 @@ impl Details {
                     p.text(Face::Ui, 10.5, tx, r.y + 25.0, meta, pal.muted, r.right() - tx - 7.0);
                 }
                 Line::Agent(i, expanded) => {
-                    let Some((entry, card, detail)) = self.agent_cards.as_ref().and_then(|cache| cache.cards.get(*i))
+                    let Some(CachedCard { entry, card, detail, .. }) =
+                        self.agent_cards.as_ref().and_then(|cache| cache.cards.get(*i))
                     else {
                         continue;
                     };
@@ -408,10 +426,11 @@ impl Details {
                         }
                         Entry::Mcp(i) => {
                             let index = f.model.agents.len() + i;
-                            let hot = button(r, index, Part::Open);
-                            // Hit testing takes the last match: only the head's strip expands.
-                            let arrow = Rect::new(r.x, r.y, agent_card::INSET, agent_card::HEAD);
-                            (true, button(arrow, index, Part::Expand) || hot)
+                            let hot = button(r, index, Part::Expand);
+                            // The name keeps its shortcut. The chevron and the details toggle the card.
+                            let title =
+                                Rect::new(r.x + agent_card::INSET, r.y, r.w - agent_card::INSET, agent_card::HEAD);
+                            (true, button(title, index, Part::Open) || hot)
                         }
                         Entry::Flow { .. } => (false, button(r, 0, Part::Expand)),
                     };
@@ -656,11 +675,12 @@ impl Details {
                 }
             }
             Side::Agents => {
-                let cards = &self.agent_cards.as_ref().expect("agent cards are laid out").cards;
+                let cache = self.agent_cards.as_ref().expect("agent cards are laid out");
+                let (_, _, _, scale, ref palette) = cache.key;
                 let width = width + INDENT - agent_card::INSET;
-                for (i, (entry, _, detail)) in cards.iter().enumerate() {
-                    let h = agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP;
-                    match *entry {
+                for (i, cached) in cache.cards.iter().enumerate() {
+                    let h = agent_card::HEAD + cached.detail.height() + agent_card::BOTTOM + agent_card::GAP;
+                    match cached.entry {
                         Entry::Agent(index) => {
                             if f.model.agents.get(index).is_some() {
                                 out.push(h, Line::Agent(i, false));
@@ -668,10 +688,21 @@ impl Details {
                         }
                         Entry::Mcp(index) => {
                             let Some(task) = f.model.mcp_tasks.get(index) else { continue };
-                            let expanded = self.expanded.contains(&Key::Mcp(task.id.clone()));
+                            let key = Key::Mcp(task.id.clone());
+                            let expanded = self.expanded.contains(&key);
                             out.push(h, Line::Agent(i, expanded));
                             if expanded {
-                                self.mcp_body(out, p, f, width, task, f.model.agents.len() + index);
+                                let body = cached.body.get_or_init(|| {
+                                    let text = super::extra::mcp_text(task, f.model.mcp_running(task));
+                                    TextLayout::new(&text, palette, scale, width, BODY_SIZE, None, false)
+                                });
+                                let top = out.height;
+                                out.push(body.height() + 10.0, Line::McpBody(i));
+                                out.push(
+                                    ROW,
+                                    Line::Actions(f.model.agents.len() + index, super::extra::mcp_actions(task)),
+                                );
+                                self.reveal(out, &key, top);
                             }
                         }
                         Entry::Flow { at, index } => {

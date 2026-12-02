@@ -136,11 +136,19 @@ impl Card {
     }
 
     pub fn mcp(task: &McpTask, running: bool) -> Self {
-        let mut detail = format!("MCP task · {}", task.id);
+        let mut fields = Vec::new();
+        if let Some(call) = &task.worker_call {
+            fields
+                .extend([call.worker.as_deref(), call.effort.as_deref(), call.label.as_deref()].into_iter().flatten());
+        }
+        fields.extend(["MCP task", &task.id]);
+        let mut detail = fields.join(" · ");
         if !running {
             ended_duration(&mut detail, task.start_ms, task.end_ms);
         }
-        if let Some(line) = task.summary.as_deref().and_then(|s| s.trim().lines().next()) {
+        if task.worker_call.is_none()
+            && let Some(line) = task.summary.as_deref().and_then(|s| s.trim().lines().next())
+        {
             detail.push('\n');
             detail.push_str(line);
         }

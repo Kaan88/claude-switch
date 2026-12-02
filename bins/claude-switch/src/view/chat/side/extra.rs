@@ -117,49 +117,61 @@ impl Details {
             self.reveal(out, &key, top);
         }
     }
+}
 
-    pub(super) fn mcp_body(
-        &self,
-        out: &mut Lines,
-        p: &mut Painter,
-        f: &Frame<'_>,
-        width: f32,
-        task: &McpTask,
-        index: usize,
-    ) {
-        let key = Key::Mcp(task.id.clone());
-        let running = f.model.mcp_running(task);
-        let top = out.height;
-        let mut text = format!("Server task {}", task.job);
-        if running && opencode(task) {
-            text.push_str("\nIts output streams in the Workers tab.");
-        } else if running {
-            text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
-        } else if let Some(summary) = &task.summary {
-            text.push('\n');
-            text.push_str(summary);
-        } else if task.status == McpStatus::Stopped {
-            text.push_str("\nStopped before it ended; there is no result.");
-        }
-        if let Some(result) = &task.result {
-            let head: Vec<&str> = result.lines().filter(|l| !l.trim().is_empty()).take(4).collect();
-            if !head.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&head.join("\n"));
+pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
+    let mut text = format!("Server task {}", task.job);
+    if let Some(call) = &task.worker_call {
+        for (label, value) in
+            [("Label", &call.label), ("Worker", &call.worker), ("Effort", &call.effort), ("Directory", &call.directory)]
+        {
+            if let Some(value) = value {
+                text.push_str(&format!("\n{label} · {value}"));
             }
         }
-        out.detail(p, width, text);
-        let mut actions = Vec::new();
-        if task.result.is_some() {
-            actions.push(("Full result", Part::Full));
-        }
-        if opencode(task) {
-            actions.push(("Output", Part::Workers));
-        }
-        actions.push(("Show call", Part::Call));
-        out.push(ROW, Line::Actions(index, actions));
-        self.reveal(out, &key, top);
     }
+    let status = crate::view::agent_card::mcp_status(task, running);
+    text.push_str(&format!("\nStatus · {}", status.word));
+    let offset = claude_switch_core::clock::local_offset_minutes();
+    for (label, time) in [("Started", task.start_ms), ("Ended", task.end_ms)] {
+        if let Some(ms) = time {
+            text.push_str(&format!("\n{label} · {}", mdshared_app::fmt::date_time(ms.div_euclid(1000), offset)));
+        }
+    }
+    if let Some(ms) = task.start_ms.zip(task.end_ms).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {
+        text.push_str(&format!("\nDuration · {}", mdshared_app::fmt::duration(ms as u64 / 1000)));
+    }
+    if running && opencode(task) {
+        text.push_str("\nIts output streams in the Workers tab.");
+    } else if running {
+        text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
+    } else if let Some(summary) = &task.summary {
+        text.push('\n');
+        text.push_str(summary);
+    } else if task.status == McpStatus::Stopped {
+        text.push_str("\nStopped before it ended; there is no result.");
+    }
+    if let Some(result) = &task.result {
+        let head: Vec<_> =
+            result.lines().filter(|l| !l.trim().is_empty()).take(4).map(crate::view::agent_card::last_call).collect();
+        if !head.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&head.join("\n"));
+        }
+    }
+    text
+}
+
+pub(super) fn mcp_actions(task: &McpTask) -> Vec<(&'static str, Part)> {
+    let mut actions = Vec::new();
+    if task.result.is_some() {
+        actions.push(("Full result", Part::Full));
+    }
+    if opencode(task) {
+        actions.push(("Output", Part::Workers));
+    }
+    actions.push(("Show call", Part::Call));
+    actions
 }
 
 /// A job of the worker bridge (its MCP server is registered as `workers`): the Workers tab reads

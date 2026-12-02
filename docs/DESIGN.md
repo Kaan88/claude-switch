@@ -4568,8 +4568,14 @@ and can send a single Down key only at a verified, unblocked, empty CLI prompt w
 “↓ to manage” footer. Otherwise it explains the manual path; it never selects a menu entry or
 stops a process.
 
-**MCP tasks** have cards in Agents, without a separate heading. The arrow opens details below
-the card. MCP hit indices stay `agents.len() + i` regardless of display order. An MCP tool call that Claude Code moved to the
+**MCP tasks** have cards in Agents in both Session view and Chat. The chevron or detail line
+expands a card. A workers call shows its worker, effort and job label when supplied. The reader
+keeps only these display fields and the directory from the call's input. The expanded card shows
+those fields, status, recorded start and end times, elapsed time and up to four lines of the
+result. Full result opens the recorded output, Output opens a bridge job in Workers, and Show call
+jumps to the original tool call. The expanded text is laid out on first expansion and cached with
+the card for the model generation, revision, width, scale and palette.
+MCP hit indices stay `agents.len() + i` regardless of display order. An MCP tool call that Claude Code moved to the
 background is known only from what the transcript holds: the call's result naming the task
 ("MCP tool "server/tool" started server-side task JOB. It was moved to the background as task
 ID"), a `<task-notification>` record when it ends (`taskKind: mcp-task`, its status, a summary and

@@ -90,6 +90,27 @@ impl State {
     }
 }
 
+/// Display fields from a workers tool call in a transcript.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerCall {
+    pub label: Option<String>,
+    pub worker: Option<String>,
+    pub effort: Option<String>,
+    pub directory: Option<String>,
+}
+
+impl WorkerCall {
+    pub(crate) fn from_input(input: &Value) -> Self {
+        let field = |key, max| str_field(input, key).map(|s| plain(s, max)).filter(|s| !s.is_empty());
+        Self {
+            label: field("label", 200),
+            worker: field("worker", 200),
+            effort: field("effort", 200),
+            directory: field("directory", MAX_PATH),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub id: String,

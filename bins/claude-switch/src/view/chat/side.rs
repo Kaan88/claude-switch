@@ -290,7 +290,7 @@ impl Details {
                 _ => None,
             };
         }
-        if hit.part != Part::Open {
+        if !(hit.part == Part::Open || hit.part == Part::Expand && hit.index >= model.agents.len()) {
             return None;
         }
         let status = if let Some(agent) = model.agents.get(hit.index) {

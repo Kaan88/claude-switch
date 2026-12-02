@@ -319,6 +319,7 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
         id: "k-bench".into(),
         job: "fixture".into(),
         name: "workers/run".into(),
+        worker_call: None,
         status: claude_switch_core::transcript::McpStatus::Running,
         start_ms: None,
         end_ms: None,

@@ -7,6 +7,9 @@
 //! completed." and the result), and a TaskStop result with `task_type: "mcp_task"` when it was
 //! stopped. Progress the server reports while it runs is kept by the CLI in memory only.
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::bridge::WorkerCall;
 
 use serde_json::Value;
 
@@ -58,6 +61,7 @@ pub struct McpTask {
     pub job: String,
     /// `server/tool`.
     pub name: String,
+    pub worker_call: Option<Arc<WorkerCall>>,
     pub status: McpStatus,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
@@ -131,7 +135,7 @@ pub(super) struct Background {
     observers: BTreeMap<String, (String, bool)>,
     observations: BTreeMap<String, (ItemId, ResultDetails, bool)>,
     /// MCP tool calls by tool use id: their row and start time.
-    mcp_calls: BTreeMap<String, (ItemId, Option<i64>)>,
+    mcp_calls: BTreeMap<String, McpCall>,
     /// MCP tasks started, by task id: the call's row, start time, server task id and name.
     mcp_starts: BTreeMap<String, McpStart>,
     /// How each MCP task ended, by task id.
@@ -173,10 +177,16 @@ pub(super) struct Background {
     agent_launch_ids: BTreeMap<String, String>,
 }
 
-struct McpStart {
+#[derive(Clone)]
+struct McpCall {
     tool: ItemId,
-    at: ItemId,
     time: Option<i64>,
+    worker_call: Option<Arc<WorkerCall>>,
+}
+
+struct McpStart {
+    call: McpCall,
+    at: ItemId,
     job: String,
     name: String,
 }
@@ -241,7 +251,13 @@ pub(super) fn bounded_text(content: &Value) -> String {
 impl Background {
     pub(super) fn tool(&mut self, tool: &str, item: ItemId, name: &str, input: &Value, timestamp: Option<&str>) {
         if name.starts_with("mcp__") {
-            self.mcp_calls.insert(tool.into(), (item, timestamp.and_then(chat::clock_ms)));
+            let worker_call = matches!(
+                name,
+                "mcp__workers__run" | "mcp__workers__result" | "mcp__workers__cancel" | "mcp__workers__list"
+            )
+            .then(|| Arc::new(WorkerCall::from_input(input)));
+            self.mcp_calls
+                .insert(tool.into(), McpCall { tool: item, time: timestamp.and_then(chat::clock_ms), worker_call });
         }
         if name == "Workflow" {
             let meta = input["script"].as_str().and_then(super::workflow::parse_meta);
@@ -277,6 +293,16 @@ impl Background {
         }
     }
 
+    /// Join a launch result to the original tool call, including when paging finds the call last.
+    pub(super) fn mcp_started(&mut self, tool: &str, at: ItemId, details: &ResultDetails) {
+        if let Some(call) = self.mcp_calls.get(tool)
+            && let Some((name, job, id)) = mcp_start(&details.text)
+            && self.mcp_starts.get(id).is_none_or(|old| old.at < at)
+        {
+            self.mcp_starts.insert(id.into(), McpStart { call: call.clone(), at, job: job.into(), name: name.into() });
+        }
+    }
+
     /// A shell call's result says Claude Code moved the command to the background.
     pub(super) fn moved(&mut self, tool: &str, start: Start) {
         self.starts.insert(tool.into(), start);
@@ -287,13 +313,8 @@ impl Background {
         if !self.starts.contains_key(tool) && self.launches.get(tool).is_some_and(|(_, _, _, asked)| !asked) {
             self.launches.remove(tool);
         }
-        if ok
-            && let Some(&(item, start)) = self.mcp_calls.get(tool)
-            && let Some((name, job, id)) = mcp_start(&details.text)
-            && self.mcp_starts.get(id).is_none_or(|old| old.at < at)
-        {
-            self.mcp_starts
-                .insert(id.into(), McpStart { tool: item, at, time: start, job: job.into(), name: name.into() });
+        if ok {
+            self.mcp_started(tool, at, details);
         }
         if ok && structured["status"] == "async_launched" {
             let task = match structured["taskType"].as_str() {
@@ -599,12 +620,13 @@ impl Background {
                     .filter(|end| end.at > start.at)
                     .or_else(|| self.notifications.get(id).filter(|end| end.at > start.at));
                 McpTask {
-                    tool: start.tool,
+                    tool: start.call.tool,
+                    worker_call: start.call.worker_call.clone(),
                     id: id.clone(),
                     job: start.job.clone(),
                     name: start.name.clone(),
                     status: end.map_or(McpStatus::Running, |e| e.status),
-                    start_ms: start.time,
+                    start_ms: start.call.time,
                     end_ms: end.and_then(|e| e.time),
                     summary: end.and_then(|e| e.summary.clone()),
                     result: end.and_then(|e| e.result.clone()),

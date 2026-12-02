@@ -897,6 +897,16 @@ struct ToolResult {
 }
 
 impl View {
+    fn background_tool(&mut self, tool: &str, item: ItemId, name: &str, input: &Value, timestamp: Option<&str>) {
+        self.background.tool(tool, item, name, input, timestamp);
+        if name.starts_with("mcp__")
+            && let Some((at, result)) = self.results.get(tool)
+            && result.state == ToolState::Ok
+        {
+            self.background.mcp_started(tool, *at, &result.details);
+        }
+    }
+
     /// A record before the tail, for the background state alone (`Reader::scan_head`): what
     /// [`View::line`] tells `background` of it, and nothing else.
     fn background_line(&mut self, offset: u64, line: &[u8]) {
@@ -951,7 +961,7 @@ impl View {
             LineKind::Assistant => {
                 for (i, block) in blocks(content).enumerate() {
                     if let Some((tool, name, input)) = tool_use(block) {
-                        self.background.tool(tool, id(i), name, input, timestamp);
+                        self.background_tool(tool, id(i), name, input, timestamp);
                     }
                 }
             }
@@ -1256,7 +1266,7 @@ impl View {
                         };
                         self.add(id(i), timestamp, item, changes);
                         self.tools.insert(tool.into(), id(i));
-                        self.background.tool(tool, id(i), name, input, timestamp);
+                        self.background_tool(tool, id(i), name, input, timestamp);
                         self.update_tool(tool, changes);
                         if let Some(plan) = Plan::parse(name, input) {
                             self.plans.insert(id(i), plan);
