@@ -16,16 +16,13 @@ name: Claude Code withdrawals
 permissions:
   contents: read
 
-concurrency:
-  group: claude-code-ok
-  cancel-in-progress: false
-
 jobs:
   republish:
     name: Publish the list again with the withdrawals
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

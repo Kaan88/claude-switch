@@ -2672,8 +2672,7 @@ is a version as `mdshared_app::update::Version` reads one (three numbers without
 at most 9 digits each, an optional pre-release of at most 32 characters whose numeric identifiers
 follow the same rule; no build metadata), else the whole list is refused.
 
-**Withdrawing a version** (a passed version that turns out bad; decided 2026-12-02: withdrawal
-must not depend on a download). The source of truth is a tracked file,
+**Withdrawing a version** (a passed version that turns out bad). The source of truth is a tracked file on `main`,
 `tools/claude-code-withdrawn.txt`: one version per line, `#` comments. To withdraw:
 
     pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335     # adds the line (or edit the file)
@@ -2681,10 +2680,13 @@ must not depend on a download). The source of truth is a tracked file,
     git push                                                   # to main
 
 The push starts `.github/workflows/claude-code-withdrawn.yml`, which publishes the newest
-release's list again with the file applied. If an older release becomes latest, or the release's
-carry fails, run Actions › Claude Code withdrawals › Run workflow on `main` to apply the current
-withdrawals to the latest release. Every publish (the check's, the release's carry, this one) runs
-`tools/publish-claude-code-ok.ps1`, which reads the file from its checkout, writes each of its
+release's list again with the file applied. **If any publisher fails or is cancelled, or an older
+release becomes latest**, run Actions › Claude Code withdrawals › Run workflow on `main`. This
+republishes the latest release with the current withdrawals. If a compatibility pass never reached
+the release, also rerun its failed publish job: the withdrawals workflow cannot reconstruct a
+check result that was never uploaded. Every publisher fetches the withdrawals file from `main`,
+even when its own checkout is a tag or an older commit. A missing or unreadable file fails the
+job. `tools/publish-claude-code-ok.ps1` writes each of its
 versions as a `withdrawn:` line and drops it from `ok:`, also when a downloaded list still names
 it as passed or the check passes it again: no failed or older download can bring it back. A line
 of the file that is not a version fails the publish. Switch stops installing the version at once
@@ -2696,17 +2698,31 @@ passed versions change on their own schedule.
 
 Where (decided 2026-12-02): an asset of the newest release, so it sits beside `hub.txt` under one
 base address, `https://github.com/<owner>/claude-switch/releases/latest/download/`, readable
-without credentials (the repository is public). The workflow's job `publish` runs only after the
-marker was written (`remember`) with the overall result `ok`, never for a partial run (`only`). It,
+without credentials (the repository is public). The workflow's job `publish` runs only for a
+whole, recorded `ok`. Only after it succeeds can `remember` save the `ok` marker, so a failed
+publish cannot make the next check skip that version. A whole mismatch is remembered without
+publishing; a partial run (`only`) does neither. The compatibility publisher,
 the release workflow's carry job (onto the new release) and the withdrawals workflow all
 run `tools/publish-claude-code-ok.ps1`: it lists the assets of the target release and of the five
-releases before it (`gh release view --json assets`), downloads the file from each that has it,
+releases before it (GitHub's release API), downloads the file from each that has it,
 joins their versions with the passed one (newest 20), applies the withdrawals file and uploads the
 result to the target (`--clobber`). A release that lists the file but whose download fails stops
 the publish with nothing uploaded (the job fails visibly): a list is never taken for a missing
-one. The three publishers share the `claude-code-ok` concurrency group so one cannot overwrite
-another's merge. The release build and the compatibility check can still run at the same time. A
-downloaded file that does not read as the grammar is left out of the join, with a warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
+one. A downloaded file that does not read as the grammar is left out of the join, with a warning.
+
+Publishers do not share an Actions concurrency group: a third arrival could cancel a pending
+pass or withdrawal. Each merge records the target assets' IDs and update times. Just before
+replacing the list it uploads the merged bytes as `claude-code-ok.pending.txt` **without**
+`--clobber`. Only one publisher can own that name on a release. While holding it, the publisher
+checks the IDs and times again; a change means it releases the pending asset and retries from
+fresh inputs. Five unsuccessful attempts fail the job. The pending copy also survives an
+interruption between `--clobber` deleting the old list and uploading the new one. A later run
+checks the owning Actions attempt is complete, renames its pending copy to a recovery asset, and
+merges that copy with the latest withdrawals. Temporary assets are removed by ID after success.
+If a **local** publish was forcibly terminated, confirm it has stopped and rename its pending
+asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the withdrawals workflow.
+
+Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
 file committed to a branch (the check would need write access to the code), a fixed release of
 its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the two files
 (`tools/forgejo-mirror/`); this repository does not push there.

@@ -454,8 +454,11 @@ jobs:
 
   remember:
     name: Remember the checked version
-    needs: [version, check]
-    if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && inputs.only == ''
+    needs: [check, publish]
+    if: >-
+      !cancelled() && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && inputs.only == '' &&
+      ((needs.check.outputs.overall == 'ok' && needs.publish.result == 'success') ||
+       (needs.check.outputs.overall == 'mismatch' && needs.publish.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -487,14 +490,12 @@ jobs:
   # skipped or a partial run (`only`) publishes nothing.
   publish:
     name: Publish the passed version
-    concurrency:
-      group: claude-code-ok
-      cancel-in-progress: false
-    needs: [check, remember]
-    if: needs.remember.result == 'success' && needs.check.outputs.overall == 'ok' && inputs.only == ''
+    needs: check
+    if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.overall == 'ok' && inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -511,7 +512,7 @@ jobs:
           if ($env:RESULT -ne 'ok') { "::notice::Claude Code $env:VERSION did not pass whole ($env:RESULT): nothing is published."; exit 0 }
           # The newest release's list joined with those of the five releases before it (a release
           # made meanwhile may not have received it yet), this version added, and the withdrawals
-          # of tools/claude-code-withdrawn.txt (this checkout) applied. A list a release has that
+          # of tools/claude-code-withdrawn.txt (main) applied. A list a release has that
           # cannot be downloaded fails the job: it is never taken for a missing one.
           pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published.' }

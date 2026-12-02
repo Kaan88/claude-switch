@@ -2402,12 +2402,11 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 ## Left from the start-up update review
 
-- If an older release becomes latest, or a release carry fails, run **Claude Code withdrawals**
+- If an older release becomes latest, or any publisher fails or is cancelled, run **Claude Code withdrawals**
   by hand on `main` to republish the latest release's list.
 - Skip: `SuspendThread` is asynchronous. Use `GetThreadContext` to confirm suspension before
   checking the program's stamp, and handle a failed `AssignProcessToJobObject` (its result is ignored).
 - CI does not run the writer and mirror grammar vectors: their tests live in the recorder crate,
   outside the workspace. The mirror's bash loop also needs to handle CRLF vectors.
 - Make whitespace trimming agree across Rust, .NET and bash, including NBSP and vertical tab (`\v`).
-- Fail publishing when the withdrawals file is missing; today it is treated as empty.
 - Guard manual dispatch of the withdrawals workflow so it can only publish from `main`.

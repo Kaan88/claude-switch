@@ -1899,14 +1899,6 @@ mod tests {
         starts.windows(2).map(|w| &job[w[0]..w[1]]).collect()
     }
 
-    /// Check the concurrency block at its workflow or job indentation (also on CRLF checkouts).
-    fn assert_publish_group(scope: &str, indent: &str) {
-        let mut lines = scope.lines();
-        assert!(lines.any(|l| l == format!("{indent}concurrency:")), "missing concurrency block");
-        assert_eq!(lines.next().unwrap(), format!("{indent}  group: claude-code-ok"));
-        assert_eq!(lines.next().unwrap(), format!("{indent}  cancel-in-progress: false"));
-    }
-
     #[test]
     fn in_the_workflow_a_version_already_checked_is_not_recorded_again_unless_started_by_hand() {
         let text = workflow();
@@ -1932,24 +1924,31 @@ mod tests {
         }
         assert!(steps[index("name: Fail when")].contains("if: steps.decide.outputs.record == 'true' &&"));
         assert!(check.contains("recorded: ${{ steps.decide.outputs.record }}"));
-        assert!(remember.contains("if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true'"));
+        assert!(remember.contains("needs.check.result == 'success' && needs.check.outputs.recorded == 'true'"));
     }
 
-    /// The publish job: only a whole run that passed, recorded and remembered, publishes.
+    /// Only a whole pass publishes. A failure or cancellation leaves no `ok` marker.
     #[test]
     fn only_a_whole_run_that_passed_publishes_the_version_and_it_publishes_the_installed_one() {
         let text = workflow();
         let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}"));
         let publish = &text[at("\n  publish:")..];
-        assert_publish_group(publish, "    ");
+        assert!(!text.contains("group: claude-code-ok"));
         let condition = publish.lines().find(|l| l.trim_start().starts_with("if:")).expect("a condition");
-        for part in ["needs.remember.result == 'success'", "needs.check.outputs.overall == 'ok'", "inputs.only == ''"] {
+        for part in [
+            "needs.check.result == 'success'",
+            "needs.check.outputs.recorded == 'true'",
+            "needs.check.outputs.overall == 'ok'",
+            "inputs.only == ''",
+        ] {
             assert!(condition.contains(part), "{part}: {condition}");
         }
-        assert!(publish.contains("needs: [check, remember]"));
-        // Remembered means recorded: a version already checked (not recorded again) publishes nothing.
+        assert!(publish.lines().any(|line| line.trim() == "needs: check"));
         let remember = &text[at("\n  remember:")..at("\n  publish:")];
         assert!(remember.contains("needs.check.outputs.recorded == 'true' && inputs.only == ''"));
+        assert!(remember.contains("needs: [check, publish]") && remember.contains("!cancelled()"));
+        assert!(remember.contains("needs.check.outputs.overall == 'ok' && needs.publish.result == 'success'"));
+        assert!(remember.contains("needs.check.outputs.overall == 'mismatch' && needs.publish.result == 'skipped'"));
         assert!(publish.contains("VERSION: ${{ needs.check.outputs.installed }}"));
         assert!(publish.contains("contents: write") && !publish.contains("secrets."), "no secret but its own token");
         // The release workflow carries the list on to each new release, with the same publish.
@@ -1988,25 +1987,67 @@ mod tests {
         // releases `FAKE_TAGS` (newest first), and each one's list in `FAKE_DIR/<tag>.txt`.
         let gh = r#"
 "$args" | Add-Content -LiteralPath $env:FAKE_LOG
+$slot = Join-Path $env:FAKE_DIR 'slot'
+$recovery = Join-Path $env:FAKE_DIR 'recovery'
+$label = "$slot.label"
+if ($args[0] -eq 'api') {
+  $url = $args | Where-Object { $_ -like 'repos/*' }
+  if ($url -ceq 'repos/{owner}/{repo}/contents/tools/claude-code-withdrawn.txt?ref=main') {
+    if ($env:FAKE_MAIN_MISSING) { exit 1 }
+    $env:FAKE_MAIN_WITHDRAWALS; exit 0
+  }
+  if ($url -match '/releases/tags/([^/]+)$') {
+    $tag = $Matches[1]
+    $source = Join-Path $env:FAKE_DIR "$tag.txt"
+    $assets = @()
+    if (Test-Path -LiteralPath $source) {
+      $assets += @{ name='claude-code-ok.txt'; id=100+[array]::IndexOf(($env:FAKE_TAGS -split ','), $tag); updated_at=(Get-FileHash $source).Hash }
+    } elseif ($tag -eq $env:FAKE_BROKEN) {
+      $assets += @{ name='claude-code-ok.txt'; id=200; updated_at='broken' }
+    }
+    if ($tag -eq $env:FAKE_TAG -and (Test-Path $slot)) {
+      $assets += @{ name='claude-code-ok.pending.txt'; id=300; updated_at='1'; state='uploaded'; label=(Get-Content $label) }
+    }
+    if ($tag -eq $env:FAKE_TAG -and (Test-Path $recovery)) {
+      $assets += @{ name='claude-code-ok.recover-300.txt'; id=301; updated_at='1' }
+    }
+    ConvertTo-Json -InputObject $assets -Compress; exit 0
+  }
+  if ($url -eq 'repos/{owner}/{repo}/actions/runs/17/attempts/1') { 'completed'; exit 0 }
+  if ($url -like '*/assets/300' -and $args -contains 'PATCH') { Move-Item $slot $recovery; exit 0 }
+  if ($url -like '*/assets/300' -and $args -contains 'DELETE') { Remove-Item $slot; exit 0 }
+  if ($url -like '*/assets/301' -and $args -contains 'DELETE') { Remove-Item $recovery; exit 0 }
+  exit 2
+}
 switch ($args[1]) {
   'view' {
-    if ($args -contains 'assets') {
-      'hub.txt'
-      if ((Test-Path -LiteralPath (Join-Path $env:FAKE_DIR "$($args[2]).txt")) -or $args[2] -eq $env:FAKE_BROKEN) { 'claude-code-ok.txt' }
-      exit 0
-    }
     if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 }
   }
   'list' { $env:FAKE_TAGS -split ',' | Where-Object { $_ }; exit 0 }
   'download' {
     $out = $args[$args.IndexOf('--output') + 1]
     $file = Join-Path $env:FAKE_DIR "$($args[2]).txt"
+    if ($args -contains 'claude-code-ok.recover-300.txt') { $file = $recovery }
     if ($args[2] -eq $env:FAKE_BROKEN) { [Console]::Error.WriteLine('connection reset'); exit 1 }
     if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file $out; exit 0 }
     [Console]::Error.WriteLine('no asset'); exit 1
   }
   'upload' {
-    if ($args[2] -ne $env:FAKE_TAG -or $args -notcontains '--clobber') { exit 1 }
+    if ($args[2] -ne $env:FAKE_TAG) { exit 1 }
+    if ($args[3] -match '^(.*claude-code-ok\.pending\.txt)#(.+)$') {
+      if ((Test-Path $slot) -or $args -contains '--clobber') { exit 1 }
+      Copy-Item -LiteralPath $Matches[1] $slot
+      Set-Content $label $Matches[2]
+      $source = Join-Path $env:FAKE_DIR "$($args[2]).txt"
+      if ($env:FAKE_RACE -and ($env:FAKE_RACE -eq 'always' -or !(Test-Path "$source.changed"))) {
+        if (!(Test-Path $source)) { Set-Content $source 'claude-code-ok: 1' }
+        Add-Content $source 'ok: 2.1.338'
+        Set-Content "$source.changed" 'another publisher won'
+      }
+      exit 0
+    }
+    if (!(Test-Path $slot) -or $args -notcontains '--clobber') { exit 1 }
+    Copy-Item -LiteralPath $args[3] (Join-Path $env:FAKE_DIR "$($args[2]).txt") -Force
     Copy-Item -LiteralPath $args[3] $env:FAKE_UPLOADED; exit 0
   }
 }
@@ -2018,6 +2059,10 @@ exit 2
             .unwrap();
         let served = dir.join("published");
         std::fs::create_dir_all(&served).unwrap();
+        if env.iter().any(|(name, _)| *name == "FAKE_CANCELLED") {
+            std::fs::write(served.join("slot"), "claude-code-ok: 1\nok: 2.1.331\n").unwrap();
+            std::fs::write(served.join("slot.label"), "actions/17/1/abc").unwrap();
+        }
         for (from, body) in published {
             std::fs::write(served.join(format!("{from}.txt")), body).unwrap();
         }
@@ -2038,11 +2083,17 @@ exit 2
             std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
         )
         .unwrap();
+        let checkout_tools = dir.join("tools");
+        std::fs::create_dir(&checkout_tools).unwrap();
+        for script in ["publish-claude-code-ok.ps1", "write-claude-code-ok.ps1"] {
+            std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(script), checkout_tools.join(script))
+                .unwrap();
+        }
         let mut command = Command::new("pwsh");
         command
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&file)
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .current_dir(&dir)
             .env("PATH", path)
             .env("FAKE_BROKEN", broken)
             .env("RUNNER_TEMP", &dir);
@@ -2278,26 +2329,55 @@ exit 2
     /// passed, and stays when it passes again.
     #[test]
     fn the_withdrawals_file_decides_whatever_the_downloaded_lists_say() {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let withdrawn = std::env::temp_dir().join(format!("rec-withdrawn-{}-{nonce}.txt", std::process::id()));
-        std::fs::write(&withdrawn, "# taken back\n2.1.334\n").unwrap();
-        let body = format!(
-            "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.334 -WithdrawnFile '{}'\n\
-             if ($LASTEXITCODE -ne 0) {{ throw 'not published' }}",
-            withdrawn.display()
-        );
+        let body = "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.334";
         let lists = [
             ("v0.1.12", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n"),
             ("v0.1.11", "claude-code-ok: 1\nok: 2.1.334\n"),
         ];
-        let (ok, up, log) = on_releases(&body, &[], "v0.1.12", &lists, "");
-        let _ = std::fs::remove_file(&withdrawn);
+        let (ok, up, log) = on_releases(body, &[("FAKE_MAIN_WITHDRAWALS", "2.1.334")], "v0.1.12", &lists, "");
         assert!(ok, "{log}");
         let up = up.unwrap();
         assert!(!up.contains("ok: 2.1.334") && up.contains("withdrawn: 2.1.334") && up.contains("ok: 2.1.333"), "{up}");
-        // The repository's own file is what every workflow reads.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        assert!(root.join("tools").join("claude-code-withdrawn.txt").is_file());
+        let (ok, up, log) = on_releases(body, &[("FAKE_MAIN_MISSING", "1")], "v0.1.12", &lists, "");
+        assert!(!ok && up.is_none() && log.contains("could not be read from main"), "{log}");
+    }
+
+    #[test]
+    fn a_concurrent_change_is_merged_before_upload_even_on_the_first_publication() {
+        let body = "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335";
+        for lists in [&[][..], &[("v1", "claude-code-ok: 1\nok: 2.1.330\n")][..]] {
+            let (ok, up, log) = on_releases(body, &[("FAKE_RACE", "1")], "v1", lists, "");
+            assert!(ok, "{log}");
+            let up = up.unwrap();
+            assert!(up.contains("ok: 2.1.335") && up.contains("ok: 2.1.338"), "{up}");
+            assert_eq!(log.lines().filter(|l| l.starts_with("release upload") && l.ends_with("--clobber")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_clobber_is_recovered_with_the_current_withdrawals() {
+        let (ok, up, log) = on_releases(
+            "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1",
+            &[("FAKE_CANCELLED", "1"), ("FAKE_MAIN_WITHDRAWALS", "2.1.334")],
+            "v1",
+            &[],
+            "",
+        );
+        assert!(ok, "{log}");
+        let up = up.unwrap();
+        assert!(up.contains("ok: 2.1.331") && up.contains("withdrawn: 2.1.334"), "{up}");
+    }
+
+    #[test]
+    fn persistent_conflicts_fail_without_overwriting_the_other_publisher() {
+        let (ok, up, log) = on_releases(
+            "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
+            &[("FAKE_RACE", "always")],
+            "v1",
+            &[],
+            "",
+        );
+        assert!(!ok && up.is_none() && log.contains("after five attempts"), "{log}");
     }
 
     /// A release that lists the file whose download fails stops the publish: nothing is uploaded,
@@ -2333,7 +2413,7 @@ exit 2
         let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
         let (_, job) = release.split_once("\n  carry:").expect("a separate carry job");
         assert!(job.lines().any(|l| l == "    needs: release"));
-        assert_publish_group(job, "    ");
+        assert!(!release.contains("group: claude-code-ok"));
         let carry = steps(job).into_iter().find(|s| s.contains("Carry on the passed")).unwrap().to_owned();
         assert!(!carry.contains("continue-on-error"), "a carry that fails is seen");
         let lists = [("v0.1.11", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n")];
@@ -2343,7 +2423,7 @@ exit 2
         assert!(log.contains("release upload v0.1.12"), "{log}");
         let republish = std::fs::read_to_string(root.join(".github/workflows/claude-code-withdrawn.yml")).unwrap();
         assert!(republish.contains("- tools/claude-code-withdrawn.txt") && republish.contains("workflow_dispatch"));
-        assert_publish_group(&republish, "");
+        assert!(!republish.contains("group: claude-code-ok"));
         let step = steps(&republish).into_iter().find(|s| s.contains("run: |")).unwrap().to_owned();
         assert!(script(&step).contains("tools/publish-claude-code-ok.ps1"));
         let (ok, up, log) =

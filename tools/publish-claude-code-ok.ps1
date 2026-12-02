@@ -1,79 +1,144 @@
 <#
 .SYNOPSIS
-  Publishes claude-code-ok.txt on a release: the lists of that release and of the five releases
-  before it joined, the passed -Version added, and every version of the tracked withdrawals file
-  (tools/claude-code-withdrawn.txt, read from the checkout) written as `withdrawn:` and dropped
-  from `ok:`. Used by the compatibility check (a version passed), the release workflow (the list
-  carried on to a new release) and claude-code-withdrawn.yml (a withdrawal pushed).
-
-.DESCRIPTION
-  -Tag is the release to publish on; by default the newest one (where releases/latest/download
-  points). Each release's assets are listed first: a release without the file has no list, and a
-  listed file that cannot be downloaded fails the run, nothing uploaded, so a list is never taken
-  for missing. Needs `gh` signed in (GH_TOKEN, GH_REPO) with write access to the releases. Exits
-  1 with a message on any failure. Works in Windows PowerShell 5.1 and PowerShell 7.
-
-.EXAMPLE
-  pwsh tools/publish-claude-code-ok.ps1 -Version 2.1.335
-  pwsh tools/publish-claude-code-ok.ps1 -Tag v0.1.12
-  pwsh tools/publish-claude-code-ok.ps1
+  Merge the checked Claude Code lists onto a release, applying withdrawals from main.
+  -Version adds a whole compatibility check's pass; without -Tag, publish on latest.
+  Needs gh with contents:write and actions:read. See docs/DESIGN.md, "Withdrawing a version".
 #>
 [CmdletBinding()]
 param(
     [string]$Version = '',
     [string]$Tag = '',
-    [string]$WithdrawnFile = '',
     [ValidateRange(0, 20)][int]$Before = 5
 )
 $ErrorActionPreference = 'Stop'
-# By default the repository's withdrawals file (Windows PowerShell 5.1 has no $PSScriptRoot in
-# a parameter's default).
-if ($WithdrawnFile -eq '') { $WithdrawnFile = Join-Path $PSScriptRoot 'claude-code-withdrawn.txt' }
-
-function Fail([string]$m) { [Console]::Error.WriteLine("publish-claude-code-ok: $m"); exit 1 }
-
 $file = 'claude-code-ok.txt'
-$dir = Join-Path ([IO.Path]::GetTempPath()) ("claude-code-ok-" + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force $dir | Out-Null
-
-if ($Tag -eq '') {
-    $Tag = "$(gh release view --json tagName --jq .tagName)".Trim()
-    if ($LASTEXITCODE -ne 0 -or $Tag -eq '') { Fail 'the newest release could not be found; nothing was published' }
+$pending = 'claude-code-ok.pending.txt'
+$api = 'repos/{owner}/{repo}'
+$nonce = [Guid]::NewGuid().ToString('N')
+$owner = "local-$nonce"
+if ($env:GITHUB_RUN_ID -and $env:GITHUB_RUN_ATTEMPT) {
+    $owner = "actions/$env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT/$nonce"
 }
-$listed = @(gh release list --exclude-drafts --exclude-pre-releases --limit ($Before + 5) --json tagName --jq '.[].tagName')
-if ($LASTEXITCODE -ne 0) { Fail 'the releases could not be listed; nothing was published' }
-$tags = @($Tag) + @($listed | Where-Object { $_ -and $_ -ne $Tag } | Select-Object -First $Before)
+$dir = Join-Path ([IO.Path]::GetTempPath()) "claude-code-ok-$nonce"
+$null = New-Item -ItemType Directory -Path $dir
 
-$existing = @()
-$n = 0
-foreach ($from in $tags) {
-    $assets = @(gh release view $from --json assets --jq '.assets[].name')
-    if ($LASTEXITCODE -ne 0) { Fail "the assets of $from could not be listed; nothing was published" }
-    if ($assets -notcontains $file) { continue }
-    $path = Join-Path $dir "published-$n.txt"
-    $n++
-    gh release download $from --pattern $file --output $path --clobber
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
-        Fail "$from lists $file but it could not be downloaded; nothing was published"
+function Get-Latest {
+    $latest = gh release view --json tagName --jq .tagName
+    if ($LASTEXITCODE -ne 0 -or !$latest) { throw 'The newest release could not be found.' }
+    return $latest
+}
+
+function Get-Assets($tagName) {
+    $escaped = [Uri]::EscapeDataString($tagName)
+    $json = gh api "$api/releases/tags/$escaped" --jq '.assets'
+    if ($LASTEXITCODE -ne 0 -or !$json) { throw "The assets of $tagName could not be listed." }
+    $decoded = $json -join "`n" | ConvertFrom-Json
+    foreach ($asset in $decoded) { $asset }
+}
+
+# A cancelled clobber can leave only the pending copy. Reclaim it by id, keeping the
+# merged bytes for the next attempt. Never take the reservation from a live workflow.
+function Save-Recovery($asset) {
+    $null = gh api --method PATCH "$api/releases/assets/$($asset.id)" -f "name=claude-code-ok.recover-$($asset.id).txt"
+    if ($LASTEXITCODE -ne 0) { throw "Could not preserve pending asset $($asset.id) for recovery." }
+}
+
+function Remove-Asset($asset) {
+    $null = gh api --method DELETE "$api/releases/assets/$($asset.id)"
+    if ($LASTEXITCODE -ne 0) { throw "Could not remove temporary asset $($asset.id)." }
+}
+
+function Get-Inputs($assets) {
+    $assets | Where-Object { $_.name -ceq $file -or $_.name -cmatch '^claude-code-ok\.recover-[0-9]+\.txt$' } |
+        Sort-Object id
+}
+
+function Get-Stamp($inputs) {
+    ($inputs | ForEach-Object { "$($_.id):$($_.updated_at)" }) -join ','
+}
+
+try {
+    :publishAttempt for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if ($attempt -gt 1) {
+            Write-Warning "The release changed or is busy; reading it again (attempt $attempt of 5)."
+            Start-Sleep -Milliseconds (Get-Random -Minimum 500 -Maximum 1500)
+        }
+        $target = if ($Tag) { $Tag } else { Get-Latest }
+        $assets = @(Get-Assets $target)
+        $held = $assets | Where-Object name -CEQ $pending
+        if ($held) {
+            if ($held.label -match '^actions/([0-9]+)/([0-9]+)/[0-9a-f]+$') {
+                $status = gh api "$api/actions/runs/$($Matches[1])/attempts/$($Matches[2])" --jq .status
+                if ($LASTEXITCODE -ne 0) { throw "Could not check the owner of pending asset $($held.id)." }
+                if ($status -eq 'completed') { Save-Recovery $held }
+            }
+            continue
+        }
+        $inputs = @(Get-Inputs $assets)
+        $stamp = Get-Stamp $inputs
+        $listed = @(gh release list --exclude-drafts --exclude-pre-releases --limit ($Before + 5) --json tagName --jq '.[].tagName')
+        if ($LASTEXITCODE -ne 0) { throw 'The releases could not be listed.' }
+        $tags = @($target) + @($listed | Where-Object { $_ -and $_ -ne $target } | Select-Object -First $Before)
+        $existing = @()
+        foreach ($from in $tags) {
+            $sources = $inputs
+            if ($from -ne $target) {
+                $other = @(Get-Assets $from)
+                $sources = @(Get-Inputs $other)
+                # During clobber the pending copy contains the list about to replace the old one.
+                $sources += @($other | Where-Object { $_.name -ceq $pending -and $_.state -eq 'uploaded' })
+            }
+            foreach ($asset in $sources) {
+                $path = Join-Path $dir "published-$($asset.id).txt"
+                gh release download $from --pattern $asset.name --output $path --clobber
+                if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $path -PathType Leaf)) {
+                    if ((Get-Stamp @(Get-Inputs @(Get-Assets $target))) -ne $stamp) { continue publishAttempt }
+                    throw "$from lists $($asset.name) but it could not be downloaded."
+                }
+                $existing += $path
+            }
+        }
+
+        $withdrawn = Join-Path $dir 'withdrawn.txt'
+        $lines = @(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/tools/claude-code-withdrawn.txt?ref=main")
+        if ($LASTEXITCODE -ne 0) { throw 'The withdrawals file could not be read from main; nothing was published.' }
+        [IO.File]::WriteAllLines($withdrawn, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+        $new = Join-Path $dir $file
+        $arguments = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'write-claude-code-ok.ps1'), '-WithdrawnFile', $withdrawn, '-Out', $new)
+        if ($existing.Count) { $arguments += @('-Existing', ($existing -join ';')) }
+        if ($Version) { $arguments += @('-Version', $Version) }
+        & (Get-Process -Id $PID).Path @arguments
+        if ($LASTEXITCODE -ne 0) { throw "$file could not be written." }
+        if (!(Select-String -LiteralPath $new -CaseSensitive -Pattern '^(ok|withdrawn):' -Quiet)) {
+            Write-Host "Nothing to publish on ${target}: no list, no passed version and no withdrawal."
+            return
+        }
+
+        # GitHub enforces unique asset names. Without --clobber only one contender gets
+        # this slot. It holds the merged bytes as well, since clobber deletes before upload.
+        $slot = Join-Path $dir $pending
+        Copy-Item -LiteralPath $new -Destination $slot -Force
+        gh release upload $target "$slot#$owner"
+        if ($LASTEXITCODE -ne 0) { continue }
+        $current = @(Get-Assets $target)
+        $ours = $current | Where-Object { $_.name -ceq $pending -and $_.label -ceq $owner }
+        if (!$ours) { throw "The reservation on $target could not be verified." }
+        $clobbering = $false
+        try {
+            if ((Get-Stamp @(Get-Inputs $current)) -ne $stamp) { continue }
+            $clobbering = $true
+            gh release upload $target $new --clobber
+            if ($LASTEXITCODE -ne 0) { throw "$file could not be uploaded to $target." }
+            $clobbering = $false
+            foreach ($old in $inputs | Where-Object name -CNE $file) { Remove-Asset $old }
+        } finally {
+            if ($clobbering) { Save-Recovery $ours } else { Remove-Asset $ours }
+        }
+        if (!$Tag -and (Get-Latest) -ne $target) { continue }
+        Write-Host "Published $file on $target."
+        return
     }
-    $existing += $path
+    throw "Could not publish $file after five attempts; inspect the conflicting release assets and retry."
+} finally {
+    Remove-Item -LiteralPath $dir -Recurse -Force
 }
-
-$new = Join-Path $dir $file
-$writer = Join-Path $PSScriptRoot 'write-claude-code-ok.ps1'
-# No empty argument: Windows PowerShell 5.1 would drop it and shift the ones after it.
-$arguments = @('-NoProfile', '-File', $writer, '-WithdrawnFile', $WithdrawnFile, '-Out', $new)
-if ($existing.Count -gt 0) { $arguments += @('-Existing', ($existing -join ';')) }
-if ($Version -ne '') { $arguments += @('-Version', $Version) }
-# Its own process: the exit code checked is its own.
-& (Get-Process -Id $PID).Path @arguments
-if ($LASTEXITCODE -ne 0) { Fail "$file could not be written; nothing was published" }
-Get-Content -LiteralPath $new
-if (-not (Select-String -LiteralPath $new -CaseSensitive -Pattern '^(ok|withdrawn):' -Quiet)) {
-    "Nothing to publish on ${Tag}: no list, no passed version and no withdrawal."
-    exit 0
-}
-gh release upload $Tag $new --clobber
-if ($LASTEXITCODE -ne 0) { Fail "$file could not be uploaded to $Tag" }
-"Published $file on $Tag."
-exit 0

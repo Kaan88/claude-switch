@@ -84,11 +84,10 @@ jobs:
             dist/notes.md
 
   carry:
+    name: Carry the checked Claude Code versions onto the release
     needs: release
-    concurrency:
-      group: claude-code-ok
-      cancel-in-progress: false
     permissions:
+      actions: read
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -99,7 +98,7 @@ jobs:
       # Claude Switch reads claude-code-ok.txt beside hub.txt, from the newest release
       # (cli-compat.yml, job `publish`): the versions the check has passed so far go on with this
       # release, joined from the releases before it, with the withdrawals of
-      # tools/claude-code-withdrawn.txt (this checkout) applied. A list a release has that cannot
+      # tools/claude-code-withdrawn.txt (main) applied. A list a release has that cannot
       # be downloaded fails the step (the release itself is out already): it is never taken for a
       # missing one.
       - name: Carry on the passed Claude Code versions
