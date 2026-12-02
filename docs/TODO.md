@@ -986,6 +986,11 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Drop Chat over the terminal once JSON mode proves stable (owner, 2026-12-02):** when JSON
+  mode has run as the default without trouble, remove Chat for terminal tabs (screen reading, typed
+  commands, the terminal-side queue and cards) and keep Chat only on JSON tabs; terminal tabs stay
+  plain terminals. It is the hardest part of the app to keep working across Claude Code versions.
+
 - **Left from the publishing review (2026-12-02, nits):** delete our own pending asset whatever its
   state after a failed upload (`publish-claude-code-ok.ps1:148`); compare reservation ages with the
   API response's `Date` header instead of the local clock; the withdrawals workflow's main-only guard
