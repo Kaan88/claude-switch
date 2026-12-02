@@ -450,20 +450,12 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Next release (after 0.1.11)
 
-- **Chat over Claude Code's JSON mode** (owner, 2026-12-02: for the next release, "it sounds promising";
-  was a maybe on 2026-12-01). The desktop app does not drive a terminal: it runs Claude Code with `-p --input-format stream-json
-  --output-format stream-json`, the Agent SDK's mode. Chat could do the same: a message is sent as
-  JSON, not typed, so the send gate, echo waits, `/clear` take-backs and screen reading of
-  questions and permissions would not be needed. Still one process per session; same transcripts,
-  accounts and `--resume`. Costs: no live terminal on that session (Terminal view would end the
-  process and `--resume` it in a terminal, a restart of a second or two, never both at once);
-  interactive commands and screens (`/login`, `/config`, pickers) do not exist there; permission
-  prompts come as the SDK's control messages, which are thinly documented: check them against the
-  current CLI first.
-  First step: record the stream-json exchange of the current CLI (a message, a tool call, a
-  permission prompt and its answer, a question, an interrupt, `--resume`) and decide from it how
-  much of the send gate and screen reading it replaces; the terminal-driven Chat stays as the
-  fallback until the JSON path has passed the same compatibility recordings.
+- **Chat over Claude Code's JSON mode: dropped** (owner, 2026-12-02). Designed and reviewed
+  (docs/JSON-MODE.md), then dropped: Chat would lose sending a message to a running subagent (no
+  equivalent in the protocol), and the measured memory per session is the same. The effort goes
+  into the terminal-driven Chat instead. Worth taking from the design anyway: restored tabs that
+  start only when shown, and one program handle per tab in place of the scattered
+  `term.running()` calls (both in JSON-MODE.md).
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 

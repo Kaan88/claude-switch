@@ -1,6 +1,11 @@
 # Chat over Claude Code's JSON mode: implementation design
 
-Status: design only (2026-12-02), reviewed once the same day. Nothing here is built. The review's
+Status: **dropped (owner, 2026-12-02).** Chat would lose sending a message to a running subagent
+(Q5: no equivalent found in the protocol), and the owner will not give that up: "scrap the idea".
+The effort goes into making the terminal-driven Chat as good as possible. Kept as a record; the
+owner's other answers, for if it is ever reopened: Q2 default only once fully built; Q3 Switch asks
+about an untrusted folder itself; Q4 keep the one screen read. Measured the same day: no memory gain
+per session (TODO, memory). Design only, reviewed once the same day. Nothing here is built. The review's
 points are worked in; "Review answers" at the end lists what was not taken.
 
 How sure each fact is:
