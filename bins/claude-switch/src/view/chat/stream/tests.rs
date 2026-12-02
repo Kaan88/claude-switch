@@ -315,7 +315,7 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
         tool: ItemId { offset: 120, block: 0 },
         id: "k-bench".into(),
         job: "fixture".into(),
-        name: "opencode/opencode_run".into(),
+        name: "workers/run".into(),
         status: claude_switch_core::transcript::McpStatus::Running,
         start_ms: None,
         end_ms: None,

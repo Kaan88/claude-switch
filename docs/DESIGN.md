@@ -406,14 +406,14 @@ tooltip is the full path.
 
 ## Workers
 
-The owner's bridge (`claude-flash-bridge`) runs Claude Code workers with `claude -p`. A setting here says
-which account they use; it is written to `%USERPROFILE%\.config\opencode-bridge\workers.json` as the
+The owner's bridge (`claude-workers`) runs Claude Code workers with `claude -p`. A setting here says
+which account they use; it is written to `%USERPROFILE%\.config\claude-workers\workers.json` as the
 top-level keys `claudeAccounts` (the CLI folders) and `claudeWorkersUse` (`"same"`, `"other"`, or one of
 the folders). The bridge reads them.
 
 ### The Workers tab
 
-The bridge's server instances share a state folder, `%TEMP%\opencode-agent` (Node's `os.tmpdir()`:
+The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Node's `os.tmpdir()`:
 `TEMP`, then `TMP`). While that folder exists a fixed **Workers** tab sits beside Sessions (the
 strip then shows even without a terminal tab); it is checked at start and with the five-second
 running-session poll, and the tab goes (Sessions shows) when the folder does. `crates/core`'s
@@ -455,7 +455,7 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   itself, and everything under it (a worker that ran `cargo run` on Switch), is never ended. The
   job file's texts are drawn as one line without control characters (the folder at most 1 024
   characters, the others 200). A queued job has no process: only the bridge
-  (`opencode_cancel`) can take it out of its queue, and the tab says so. With its owner there, the
+  (`cancel`) can take it out of its queue, and the tab says so. With its owner there, the
   bridge sees the worker end and marks the job; with the owner gone the file keeps saying running.
   The demo (`--demo --demo-jobs`) shows made-up jobs from a temporary folder of its own and ends
   nothing.

@@ -976,7 +976,7 @@ mod tests {
         let path = dir.0.join("session.jsonl");
         let start = |tool: &str, id| {
             json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":[
-                {"type":"text","text":format!("MCP tool \"opencode/opencode_run\" started server-side task job_demo. It was moved to the background as task {id} and keeps running on the server.")}
+                {"type":"text","text":format!("MCP tool \"workers/run\" started server-side task job_demo. It was moved to the background as task {id} and keeps running on the server.")}
             ]}]}})
         };
         let notice = |id, status| {
@@ -993,9 +993,9 @@ mod tests {
             &path,
             &rows(vec![
                 notice("kone", "completed"),
-                call("one", "mcp__opencode__opencode_run"),
+                call("one", "mcp__workers__run"),
                 start("one", "kone"),
-                call("two", "mcp__opencode__opencode_run"),
+                call("two", "mcp__workers__run"),
                 start("two", "ktwo"),
                 call("grep", "Bash"),
                 start("grep", "kfixture"),
