@@ -60,8 +60,31 @@ impl Notifications {
     }
 }
 
-pub type WarningWindows = BTreeMap<(String, String, String, Option<i64>), u8>;
+pub type WarningWindow = (String, String, String, Option<i64>);
+pub type WarningWindows = BTreeMap<WarningWindow, u8>;
 const FILE: &str = "usage-notices.json";
+const RESET_SLOP: u64 = 60;
+
+pub fn same_warning_window(a: &WarningWindow, b: &WarningWindow) -> bool {
+    a.0 == b.0
+        && a.1 == b.1
+        && a.2 == b.2
+        && match (a.3, b.3) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= RESET_SLOP,
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+pub fn warning_threshold(windows: &mut WarningWindows, key: WarningWindow) -> &mut u8 {
+    let key = windows.keys().find(|old| same_warning_window(old, &key)).cloned().unwrap_or(key);
+    windows.entry(key).or_default()
+}
+
+pub fn prune_warning_windows(windows: &mut WarningWindows, now: i64) {
+    // A later reading can still call this window active for another minute.
+    windows.retain(|(_, _, _, reset), _| reset.is_none_or(|at| at.saturating_add_unsigned(RESET_SLOP) > now));
+}
 
 pub fn load_warning_windows(roots: &Roots) -> WarningWindows {
     let path = roots.config_file().with_file_name(FILE);
@@ -85,7 +108,11 @@ fn read_warning_windows(path: &std::path::Path) -> Result<WarningWindows, Refusa
             let threshold = u8::try_from(row["threshold"].as_u64()?).ok()?;
             matches!(threshold, 80 | 95).then_some(((slug, slot, label, row["reset"].as_i64()), threshold))
         })
-        .collect())
+        .fold(WarningWindows::new(), |mut windows, (key, threshold)| {
+            let prior = warning_threshold(&mut windows, key);
+            *prior = (*prior).max(threshold);
+            windows
+        }))
 }
 
 pub fn save_warning_windows(roots: &Roots, windows: &WarningWindows) -> Result<(), Refusal> {
@@ -118,12 +145,14 @@ fn claim_warning_at(
     crate::util::regular_target(&path)?;
     let mut windows = read_warning_windows(&path)?;
     let len = windows.len();
-    windows.retain(|(_, _, _, reset), _| reset.is_none_or(|reset| reset > now));
-    let claimed = key.3.is_none_or(|reset| reset > now) && windows.get(&key).is_none_or(|prior| *prior < threshold);
+    prune_warning_windows(&mut windows, now);
     let pruned = len != windows.len();
-    if claimed {
-        windows.insert(key, threshold);
-    }
+    let claimed = key.3.is_none_or(|reset| reset > now) && {
+        let prior = warning_threshold(&mut windows, key);
+        let claimed = *prior < threshold;
+        *prior = (*prior).max(threshold);
+        claimed
+    };
     if claimed || pruned {
         save_warning_windows(roots, &windows)?;
     }
@@ -145,8 +174,25 @@ mod tests {
         assert!(!claim_warning_at(&roots, a.clone(), 80, 0).unwrap());
         assert!(claim_warning_at(&roots, a.clone(), 95, 0).unwrap());
         assert_eq!(load_warning_windows(&roots), BTreeMap::from([(a, 95), (b.clone(), 95)]));
-        assert!(!claim_warning_at(&roots, b.clone(), 95, 100).unwrap());
+        assert!(!claim_warning_at(&roots, b.clone(), 95, 160).unwrap());
         assert_eq!(load_warning_windows(&roots), BTreeMap::from([(b, 95)]));
+    }
+
+    #[test]
+    fn duplicate_rows_coalesce_and_claims_tolerate_reset_jitter() {
+        let dir = crate::util::testing::TempDir::new("usage-reset-jitter");
+        let roots = dir.roots();
+        let key = |reset| ("main".into(), "week".into(), "Week".into(), reset);
+        let early = 1796313599;
+        let late = 1796313600;
+        let old = BTreeMap::from([(key(Some(early)), 95), (key(Some(late)), 80)]);
+        save_warning_windows(&roots, &old).unwrap();
+        assert_eq!(load_warning_windows(&roots), BTreeMap::from([(key(Some(early)), 95)]));
+        assert!(!claim_warning_at(&roots, key(Some(late)), 95, early).unwrap());
+        assert!(!claim_warning_at(&roots, key(Some(early + 60)), 95, early).unwrap());
+        assert!(claim_warning_at(&roots, key(Some(early + 61)), 80, early).unwrap());
+        assert!(claim_warning_at(&roots, key(None), 80, early).unwrap());
+        assert!(!claim_warning_at(&roots, key(None), 80, late).unwrap());
     }
 
     #[test]

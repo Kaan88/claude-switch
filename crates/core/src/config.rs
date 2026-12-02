@@ -35,7 +35,10 @@ mod updates;
 pub use chat::{ChatEngine, ChatPrefs, OWN_COMMANDS, QUICK_CHIPS, command_line, folder_key};
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
-pub use notifications::{Attention, Notifications, WarningWindows, claim_warning, load_warning_windows};
+pub use notifications::{
+    Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,
+    prune_warning_windows, same_warning_window, warning_threshold,
+};
 pub use terminal::*;
 pub use updates::{DEFAULT_UPDATE_BASE, UpdatePrefs, check_base, file_at, is_address};
 

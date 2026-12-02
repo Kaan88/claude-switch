@@ -3,7 +3,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use claude_switch_core::config::{WarningWindows, claim_warning, load_warning_windows};
+use claude_switch_core::config::{
+    WarningWindow, WarningWindows, claim_warning, load_warning_windows, prune_warning_windows, same_warning_window,
+    warning_threshold,
+};
 use claude_switch_core::usage::{Demand, Limit, Reading, Slot};
 use claude_switch_core::{Account, sessions};
 use mdshared_ui::host::Cx;
@@ -31,6 +34,10 @@ fn active(limit: &Limit, now: u64) -> bool {
     limit.slot != Slot::Other && limit.reset.is_none_or(|at| at > (now / 1000) as i64)
 }
 
+fn window(slug: &str, limit: &Limit) -> WarningWindow {
+    (slug.into(), limit.slot.id().into(), limit.label.clone(), limit.reset)
+}
+
 impl Warnings {
     pub fn new(source: &Source) -> Self {
         match source {
@@ -42,20 +49,14 @@ impl Warnings {
     fn observe(&mut self, slug: &str, reading: &Reading, previous: Option<&Reading>) -> Vec<(Limit, u8)> {
         let mut notices = Vec::new();
         let clock = reading.read_at;
-        self.seen.retain(|(_, _, _, end), _| end.is_none_or(|at| at > (clock / 1000) as i64));
+        prune_warning_windows(&mut self.seen, (clock / 1000) as i64);
         for limit in reading.limits.iter().filter(|limit| active(limit, clock)) {
-            let same_window =
-                |old: &&Limit| old.slot == limit.slot && old.label == limit.label && old.reset == limit.reset;
+            let key = window(slug, limit);
+            let same_window = |old: &&Limit| same_warning_window(&key, &window(slug, old));
             let prior_used = previous.and_then(|old| old.limits.iter().find(same_window)).map_or(0.0, |old| old.used);
             let baseline = THRESHOLDS.into_iter().rev().find(|&n| f64::from(n) <= prior_used).unwrap_or(0);
-            let slot = match limit.slot {
-                Slot::Session => "session",
-                Slot::Week => "week",
-                Slot::Model => "model",
-                Slot::Other => continue,
-            };
-            let entry =
-                self.seen.entry((slug.into(), slot.into(), limit.label.clone(), limit.reset)).or_insert(baseline);
+            let entry = warning_threshold(&mut self.seen, key);
+            *entry = (*entry).max(baseline);
             for threshold in THRESHOLDS {
                 if threshold > *entry && limit.used >= f64::from(threshold) {
                     notices.push((limit.clone(), threshold));
@@ -135,11 +136,7 @@ impl AppState {
         while let Some((slug, limit, threshold)) = self.usage_warnings.pending.front() {
             let claimed = match &self.source {
                 Source::Demo => Ok(true),
-                Source::Real(roots) => claim_warning(
-                    roots,
-                    (slug.clone(), limit.slot.id().into(), limit.label.clone(), limit.reset),
-                    *threshold,
-                ),
+                Source::Real(roots) => claim_warning(roots, window(slug, limit), *threshold),
             };
             let Ok(claimed) = claimed else {
                 self.usage_warnings.next.get_or_insert(now + Duration::from_secs(15));
@@ -282,6 +279,17 @@ mod tests {
 
     fn week(used: f64, reset: i64) -> Reading {
         Reading { read_at: 0, limits: vec![Limit::legacy("seven_day", used, Some(reset))], breakdown: vec![] }
+    }
+
+    #[test]
+    fn reset_jitter_across_a_minute_preserves_the_previous_and_seen_thresholds() {
+        let mut w = Warnings::default();
+        let early = 1796313599;
+        let late = 1796313600;
+        assert!(w.observe("main", &week(81.0, late), Some(&week(80.0, early))).is_empty());
+        assert_eq!(w.observe("main", &week(96.0, early), None)[0].1, 95);
+        assert!(w.observe("main", &week(96.0, late), None).is_empty());
+        assert_eq!(w.seen.len(), 1);
     }
 
     #[test]
