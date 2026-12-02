@@ -12,6 +12,11 @@ name: Claude Code compatibility
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'Record only these scripts (comma-separated, e.g. working,permission). A partial run opens no issue and marks nothing as checked.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -167,18 +172,25 @@ jobs:
         if: steps.decide.outputs.record == 'true'
         run: cargo test --locked -p claude-switch --no-run
       # The only step with the key.
+      # Its own limit, below the job's, and `out` written first: a run that hangs still uploads
+      # what it recorded (on 2026-12-02 every script that needs a model answer timed out, the job
+      # hit its limit and nothing was uploaded).
       - name: Record every script and check the recordings
         id: run
         if: steps.decide.outputs.record == 'true'
+        timeout-minutes: 60
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ONLY: ${{ inputs.only }}
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'cli-compat'
-          & tools\screen-recorder\target\debug\recorder.exe compat --ci --api-key-env ANTHROPIC_API_KEY --out $out
+          "out=$out" >> $env:GITHUB_OUTPUT
+          $only = @()
+          if ($env:ONLY) { $only = @('--only', $env:ONLY) }
+          & tools\screen-recorder\target\debug\recorder.exe compat --ci --api-key-env ANTHROPIC_API_KEY --out $out @only
           $code = $LASTEXITCODE
           $result = switch ($code) { 0 { 'ok' } 1 { 'mismatch' } default { 'error' } }
           "result=$result" >> $env:GITHUB_OUTPUT
-          "out=$out" >> $env:GITHUB_OUTPUT
           $report = Join-Path $out 'report.md'
           if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report >> $env:GITHUB_STEP_SUMMARY }
           exit 0
@@ -191,7 +203,7 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
       - name: Open or update the issue for this version
-        if: steps.run.outputs.result == 'mismatch'
+        if: steps.run.outputs.result == 'mismatch' && inputs.only == ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -232,7 +244,7 @@ jobs:
   remember:
     name: Remember the checked version
     needs: [version, check]
-    if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true'
+    if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
