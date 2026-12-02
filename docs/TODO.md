@@ -753,6 +753,14 @@ as the second account, Windows Terminal, the desktop hand-over.
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short
   session but still waits for 475K if the session has already passed 200K.
+- **Two core tests failed for a few minutes, then passed again with nothing changed** (seen
+  2026-12-02 on `round4`). `launch::desktop::tests::known_layouts_include_versioned_squirrel_…` and
+  `…::native_but_unsigned_and_non_native_exes_are_refused` failed in a full run and in three runs
+  of their own (`lock_dirs` of the test's folder under `%TEMP%` gave `None`), and passed five
+  minutes later; opening each parent folder as `lock_dirs` does worked by then. Likely another
+  program held one of those folders without sharing delete (other test runs were using `%TEMP%`
+  at the time). Not looked into further: if it comes back, log which folder fails to open and
+  with what error.
 
 ## Next release (after 0.1.11)
 
