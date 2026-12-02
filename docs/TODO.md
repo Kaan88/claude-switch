@@ -376,6 +376,45 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   the scrub too); `taskkill` gets no secret. Tests: a file held without sharing, a junction, a
   missing folder; the binary run by hand on a junction (exit 1).
 
+- **Update Claude Code only to versions the compatibility check passed, at Switch's start**
+  (owner, 2026-12-02, with its agreed design; done 2026-12-02 on `startup-update`, docs/DESIGN.md
+  "Claude Code updates at the start"). The check's job `publish` adds a version that passed whole
+  (`ok`) to `claude-code-ok.txt`, an asset of the newest release (beside `hub.txt`, read without
+  credentials at `.../releases/latest/download/`); the release workflow carries it on to each new
+  release; a mismatch, error, skip or partial run publishes nothing. At the start the lookup (5 s,
+  only the lookup; an answer from the last three hours and the installed version of an unchanged
+  `claude.exe` are reused) runs while the sessions are read; until it ends the tabs, Reopen and New
+  session wait (queued, carried out after, tabs first) under a bar with the seconds left; a newer
+  passed version, while no `claude.exe` of the native install runs, is installed with `claude
+  install <version>` in a progress window with "Skip this time", checked with `claude --version`;
+  then the tabs open and a notice names the version. Never a downgrade; any failure opens the tabs
+  on the installed version and says why once. Settings › Claude Code › Updates: the switch (on by
+  default) and one base address for both files (https or a folder; saved by Save, read at the next
+  start). Switch has no updater of its own, so its step is a seam (`switch_update_first`). Decided
+  here: the file's place and grammar (`claude-code-ok: 1`, `ok:` lines, newest 20), https only
+  (plain http refused by the toolkit's download; mirror to a folder instead), no lookup in a second
+  window, "Skip" ends the installer process (a cut install is redone at the next start), a
+  `claude.exe` whose file cannot be read counts as running. Tested: the step's script in PowerShell
+  with a stand-in `gh` (recorder tests), the writer script in PowerShell 5.1 and 7, the lookup, the
+  queue, the install, Skip, a failing installer, no network, a timeout, Claude Code running, never a
+  downgrade, against a stand-in `claude.cmd` and a list in a folder or a stand-in transport. Not
+  seen: a real run of the workflow (the API account has no credit; nothing is published until a run
+  passes), the start-up in the running app against GitHub, a real `claude install` (never run while
+  building, by the owner's rule), the progress window and the bar on screen. Left: the mirror to
+  the owner's Forgejo (by hand or a job there); whether `claude install` prints progress worth
+  showing (the window shows its last line).
+- **Claude Code updated itself although the owner had switched updates off** (2026-12-02; done
+  2026-12-02 on `startup-update`). Each tab's tip names the Claude Code version its process runs
+  (read once per process from `sessions/<pid>.json`'s `version`), Settings › Claude Code › Updates
+  lists the versions the open tabs run, and a tab on a version newer than the newest checked one is
+  said once per version. "Claude Code updates off" in the same page writes only `env.DISABLE_AUTOUPDATER`
+  (`"1"`) to the master and to each account with settings of its own, under the settings sync's
+  turn and lock, each replaced file backed up, a file that already says it left untouched (the
+  owner's own `"1"` stays byte for byte); the sync after shares the master's file. Checked by tests:
+  `autoUpdatesChannel` taken out of the files does not come back, whether taken out in one account
+  that is not the master or in every file by hand (the master's file wins, which has none); Switch
+  never writes that key. Not seen in the running app.
+
 - **A new tab whose terminal is taken as ended while its process lives** (reported after 0.1.11,
   session `af386738`; done in part 2026-12-02 on `fixes-0112`). Not reproduced, and the cause was
   not found: the toolkit's pty reports an end only from its wait on the process handle, so a
@@ -904,63 +943,6 @@ as the second account, Windows Terminal, the desktop hand-over.
     `editor_locked()` rule as the keyboard while the panel owns terminal writes.
   - Enter on an ordinary draft during the panel can save a screen report on every press. Avoid
     repeated reports for this expected wait.
-
-- **Update Claude Code only to versions the compatibility check passed, at Switch's start**
-  (owner, 2026-12-02). Claude Code's own updater is off (`DISABLE_AUTOUPDATER` in every account,
-  see the next item). Wanted: when `.github/workflows/cli-compat.yml` passes a version, Switch
-  installs it at its next start, before it reopens the saved tabs, so every tab starts on it; when
-  the check fails, the workflow's issue for that version stays the only signal (already built:
-  "Open or update the issue for this version") and Switch keeps the installed version. To build:
-  - The pass must be readable from outside Actions: today it is only an Actions cache key
-    (`cli-compat-<version>`). On a pass the workflow also publishes it, for example a lightweight
-    tag `cli-ok/<version>` or a small `cli-ok.json` asset on a fixed release, listing the passed
-    versions; a failed or skipped run publishes nothing.
-  - At start, before `load_tab_restore`: read that list (a short timeout, GitHub only, no
-    credentials, nothing about the user), compare with `claude --version`; if a newer passed
-    version exists, install exactly it with the native installer (`claude install <version>`),
-    check `claude --version` again, and only then reopen the tabs. With no network, a timeout or
-    any failure: open the tabs on the installed version and say why once.
-  - Never while Claude Code runs anywhere (the exe is in use; tabs of other windows, the desktop
-    app's own copy is separate); never downgrade; a Settings switch (on by default, per the owner)
-    and a line in the notices naming the version taken.
-  - The workflow fix this depends on: `${version}:` in the "Installed version" step (fixed
-    2026-12-02, the first run with the API key failed on it).
-  **Agreed design (owner, 2026-12-02):**
-  - Automatic right after Switch starts. The lookup has a limit of up to 5 s and covers only the
-    lookup; the download has no limit and runs in a progress window (about 400 MB), with "Skip
-    this time" (open the tabs on the current version now, take the update next start).
-  - Until the lookup ends, reopening tabs and New session wait; the place where the tabs will
-    appear says so ("Checking for a checked Claude Code update…" with the seconds left).
-    Preferably a click meanwhile is queued and carried out when the check ends, not refused.
-  - The lookup runs while Switch is still starting (reading sessions, drawing), and its answer is
-    remembered for a few hours, so most starts do not wait at all.
-  - **One call, one configurable address** (Settings): by default GitHub; the owner points it at
-    his own Forgejo, where it answers at once. That one manifest answers both questions: the
-    newest Switch and the Claude Code versions the check passed. Checked 2026-12-02: Hub's parser
-    (`hub/crates/hub-core/src/manifest.rs`, the family's grammar `mdshared_app::update`) refuses
-    unknown keys ("no unknown keys": the whole `hub.txt` fails), and `hub.txt` is fixed per
-    release while the passed versions change on their own schedule. So Claude Code's list is a
-    small file of its own (for example `claude-code-ok.txt`) at the same configured base address
-    as `hub.txt`, rewritten by the check workflow on each pass and mirrored to the owner's
-    Forgejo; one setting, two tiny reads. (`#` comment lines in `hub.txt` would pass Hub's
-    parser but hide data in comments and need old releases edited: rejected.)
-  - Order when both have an update: Switch first, then Claude Code, then the tabs.
-  Not started on `fixes-0112` (2026-12-02): the nine reported items came first, and the install
-  path could not be tried there (that work was not to install or update Claude Code).
-
-- **Claude Code updated itself although the owner had switched updates off.** 2026-12-02 01:24:
-  the native install replaced `~/.local/bin/claude.exe` with 2.1.334 and tabs showed "Update
-  installed · Restart to update". All four config folders had only `"autoUpdates": false` in
-  `.claude.json` (the old switch, not honoured by the native installer) and `"autoUpdatesChannel":
-  "latest"` in `settings.json`. Done by hand at the owner's request (02:18): 2.1.333 restored as
-  `claude.exe` (2.1.334 kept as `claude.exe.2.1.334.bak`, its copy still in
-  `~/.local/share/claude/versions/`), and `"DISABLE_AUTOUPDATER": "1"` added to the `env` of
-  `settings.json` in `~/.claude` and the idiot, kaankasim and kweb accounts (one key each, the old
-  files backed up). Tabs started 01:42, 01:57 and 02:11 still run 2.1.334 until restarted. For
-  Switch: show the Claude Code version each tab runs and warn when it is newer than the version
-  the send gate's recordings cover; offer the "updates off" choice in Settings (writes
-  `DISABLE_AUTOUPDATER` to each account through the settings sync), and check after a rollback
-  that the settings sync does not carry `autoUpdatesChannel` back.
 
 
 

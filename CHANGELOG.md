@@ -28,6 +28,11 @@
   meanwhile wait and open after it. Never a downgrade; without a network the tabs open on the
   installed version and Switch says why once. Settings › Claude Code › Updates switches it off and
   sets the address (GitHub by default, or a mirror).
+- **Each tab shows the Claude Code version it runs, and Claude Code's own updates can be
+  switched off.** A tab's tip names its version, and a tab on a version newer than the newest
+  checked one is pointed out once. Settings › Claude Code › Updates › Claude Code updates off
+  writes `DISABLE_AUTOUPDATER` into every account's settings (backed up first; an account that
+  already has it is left as it is): Claude Code's installer ignores the old `autoUpdates` switch.
 - **Typing is immediate again, also under load.** A key in the message box or the terminal does
   only its own work before it is drawn. Since 0.1.10 every key in the message box saved the open
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks

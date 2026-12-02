@@ -1031,6 +1031,8 @@ mod tests {
                 cc_updates::SET_BASE,
                 cc_updates::SAVE_BASE,
                 cc_updates::RESET_BASE,
+                cc_updates::SET_UPDATER_OFF,
+                cc_updates::TABS,
             ],
             &[SET_USAGE, SET_USAGE_WARNINGS],
             &[

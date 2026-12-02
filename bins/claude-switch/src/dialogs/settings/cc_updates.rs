@@ -2,6 +2,7 @@
 //! (`crate::cc_update`), and the one base address it is looked up at.
 use super::{AppState, Dialog, Row};
 use claude_switch_core::config::{DEFAULT_UPDATE_BASE, check_base};
+use claude_switch_core::settings_sync::updater;
 use mdshared_ui::settings::Value;
 
 pub(crate) const UPDATES: &str = "Claude Code › Updates";
@@ -11,6 +12,9 @@ pub(super) const SAVE_BASE: u32 = 4102;
 pub(super) const RESET_BASE: u32 = 4103;
 /// The read-only row of what the start's check found.
 pub(super) const FOUND: u32 = 4104;
+pub(super) const SET_UPDATER_OFF: u32 = 4105;
+/// The read-only row of the versions the open tabs run.
+pub(super) const TABS: u32 = 4106;
 const LAST: u32 = 4110;
 
 pub(super) fn owns(id: u32) -> bool {
@@ -33,7 +37,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             "From a lookup less than 3 hours before."
         });
     }
-    vec![
+    let mut rows = vec![
         Row::header("At Switch's start"),
         Row::toggle(SET_AT_START, "Update to the newest checked version", st.config.updates.claude_code)
             .help("Before the tabs open; never a downgrade."),
@@ -44,7 +48,56 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             .help("https, or a folder. Read at the next start."),
         Row::action(SAVE_BASE, "Use the address above", "Save"),
         Row::action(RESET_BASE, "GitHub, the default", "Reset"),
-    ]
+        Row::header("Claude Code's own updater"),
+    ];
+    let state = updater_state(st);
+    let help = match &state {
+        Some(s) if !s.unreadable.is_empty() => format!("{} settings file(s) could not be read.", s.unreadable.len()),
+        Some(s) if !s.off.is_empty() && !s.on.is_empty() => {
+            format!("Off in {} of {} accounts.", s.off.len(), s.off.len() + s.on.len())
+        }
+        _ => "DISABLE_AUTOUPDATER in each account.".to_owned(),
+    };
+    let off = state.as_ref().is_some_and(|s| s.all_off());
+    rows.push(Row::toggle(SET_UPDATER_OFF, "Claude Code updates off", off).help(help));
+    let tabs = st.cc_tab_versions_line().unwrap_or_else(|| "No Claude tab read yet".to_owned());
+    rows.push(Row::choice(TABS, "Open tabs run", &[tabs.as_str()], 0).help("A newer one than checked is said once."));
+    rows
+}
+
+/// Where the accounts stand with Claude Code's own updater (`None` in the demo).
+fn updater_state(st: &AppState) -> Option<updater::State> {
+    match &st.source {
+        crate::source::Source::Real(_) => Some(updater::state(&st.config)),
+        crate::source::Source::Demo => None,
+    }
+}
+
+/// "Claude Code updates off": the one key in every account, through the settings sync.
+fn set_updater(st: &mut AppState, off: bool) {
+    let crate::source::Source::Real(roots) = &st.source else { return };
+    match updater::set(roots, &st.config, off) {
+        Ok(written) if written.failed.is_empty() => {
+            let text = match (off, written.written.is_empty()) {
+                (true, true) => "Claude Code's own updates were already off in every account.",
+                (true, false) => {
+                    "Claude Code's own updates are off in every account; the replaced files were backed up."
+                }
+                (false, true) => "Claude Code's own updates were already on in every account.",
+                (false, false) => "Claude Code's own updates are on again; the replaced files were backed up.",
+            };
+            st.toast(text.into(), std::time::Instant::now());
+        }
+        Ok(written) => {
+            let why: Vec<String> = written
+                .failed
+                .iter()
+                .map(|f| format!("{}: {}", st.account_name(&f.slug), f.why.trim_end_matches('.')))
+                .collect();
+            st.warn("Not every account was changed", format!("{}.", why.join("; ")));
+        }
+        Err(e) => st.error("Claude Code's updates were not changed", e.to_string()),
+    }
 }
 
 /// A change on the page. The address is kept as typed and saved only by Save, so typing does no
@@ -55,6 +108,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.config.updates.claude_code = on;
             st.save_config();
         }
+        (SET_UPDATER_OFF, Some(Value::Bool(off))) => set_updater(st, off),
         (SET_BASE, Some(Value::Text(text))) => {
             st.cc_update.typed_base = Some(text);
             return;

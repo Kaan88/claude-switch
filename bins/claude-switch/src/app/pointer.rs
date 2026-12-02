@@ -177,7 +177,11 @@ impl AppState {
                                     }
                                 });
                                 // The rename's word first: it is the one that asks for something.
-                                status.or(goal)
+                                let version = self.cc_tab_version_tip(tab);
+                                match (status.or(goal), version) {
+                                    (Some(said), Some(version)) => Some(format!("{said} · {version}")),
+                                    (said, version) => said.or(version),
+                                }
                             })?
                     }
                     Layer::Dialog => self.dialog_tip(key)?,

@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use crate::util::read_json;
 use crate::util::{io_refusal, write_atomic};
 mod plan;
+pub mod updater;
 use crate::{Account, Config, Refusal, Roots};
 pub(crate) use plan::check_master;
 

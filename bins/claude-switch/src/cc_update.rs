@@ -27,6 +27,7 @@ mod list;
 mod lookup;
 #[cfg(test)]
 mod tests;
+mod versions;
 
 pub use install::Outcome;
 
@@ -106,6 +107,8 @@ pub struct CcUpdate {
     pub outcome: Option<String>,
     /// Settings' address as typed, until Save (`dialogs::settings::cc_updates`).
     pub typed_base: Option<String>,
+    /// The version each tab's process runs, and the versions warned of (`versions`).
+    seen: versions::Seen,
     /// The second the bar last showed, so a wake redraws it only when it changes.
     shown_seconds: Option<u64>,
 }
@@ -378,6 +381,7 @@ impl AppState {
     /// New session asked meanwhile opens over them.
     fn cc_release(&mut self, now: Instant) {
         self.cc_update.shown_seconds = None;
+        self.cc_warn_newer();
         let queued = std::mem::take(&mut self.cc_update.queued);
         if !self.restore_tabs_if_always(now) && queued.contains(&Queued::Restore) {
             self.begin_tab_restore(now);

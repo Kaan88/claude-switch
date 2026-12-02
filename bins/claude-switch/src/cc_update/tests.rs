@@ -327,3 +327,45 @@ fn reopen_pressed_while_the_check_runs_is_carried_out_after_it() {
     assert_eq!(calls(&dir), ["--version"], "the installed one is the newest checked");
     assert!(!app.tabs.list.is_empty(), "and the tabs reopened after it");
 }
+
+#[test]
+fn a_tabs_version_is_read_from_its_running_record_and_a_newer_unchecked_one_is_said_once() {
+    let dir = Scratch::created("cs-cc-versions");
+    let cli = dir.join("cli");
+    std::fs::create_dir_all(cli.join("sessions")).unwrap();
+    std::fs::write(cli.join("sessions").join("4242.json"), r#"{"pid":4242,"version":"2.1.340","kind":"interactive"}"#)
+        .unwrap();
+    std::fs::write(cli.join("sessions").join("7.json"), r#"{"pid":7}"#).unwrap();
+    assert_eq!(versions::session_version(&cli, 4242), Some(v("2.1.340")));
+    assert_eq!(versions::session_version(&cli, 7), None);
+    assert_eq!(versions::session_version(&cli, 8), None);
+
+    let mut app = window(seams(&dir, None, Vec::new()));
+    app.cc_update.passed = vec![v("2.1.333"), v("2.1.335")];
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    let tabs: Vec<(u64, String)> =
+        app.tabs.list.iter().filter_map(|t| Some((t.id, t.resume_id.clone()?))).take(2).collect();
+    assert_eq!(tabs.len(), 2);
+    for (i, (_, session)) in tabs.iter().enumerate() {
+        app.running.push(claude_switch_core::Running {
+            session_id: session.clone(),
+            pid: 4242 + i as u32,
+            app: claude_switch_core::App::Cli,
+            account: "main".into(),
+            cwd: dir.to_path_buf(),
+        });
+    }
+    app.cc_update.seen.put(4242, Some(v("2.1.340")));
+    app.cc_update.seen.put(4243, Some(v("2.1.335")));
+    let first = app.tabs.get(tabs[0].0).unwrap();
+    assert_eq!(app.cc_tab_version_tip(first).unwrap(), "Claude Code 2.1.340, newer than the checked 2.1.335");
+    let second = app.tabs.get(tabs[1].0).unwrap();
+    assert_eq!(app.cc_tab_version_tip(second).unwrap(), "Claude Code 2.1.335");
+    assert_eq!(app.cc_tab_versions_line().unwrap(), "2.1.340 · 2.1.335");
+    app.info = None;
+    app.cc_warn_newer();
+    assert!(format!("{:?}", app.info).contains("A tab runs Claude Code 2.1.340, newer than 2.1.335"));
+    app.info = None;
+    app.cc_warn_newer();
+    assert!(app.info.is_none(), "once per version");
+}

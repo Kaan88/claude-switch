@@ -2724,6 +2724,30 @@ user, query or fragment, or a full folder path); the address is kept as typed an
 Save, so typing does no work, and it is read at the next start. Plain `http` is refused (the
 toolkit's download is https only): a Forgejo without TLS can be mirrored to a folder instead.
 
+### The version each tab runs, and Claude Code's own updater
+
+Claude Code writes its version into its record of a running session (`<config
+folder>/sessions/<pid>.json`, `"version"`). When the running sessions change, Switch reads it once
+for each tab's new process (`cc_update/versions.rs`) and forgets ended ones. The tab's tip ends with
+"Claude Code 2.1.333", or "Claude Code 2.1.340, newer than the checked 2.1.335"; Settings › Claude
+Code › Updates lists the versions the open tabs run; and a tab on a version newer than the newest
+passed one (Claude Code updated itself, or by hand) gets one warning per version and run: Chat may
+misread its screens.
+
+"Claude Code updates off" on the same page writes only `env.DISABLE_AUTOUPDATER` (`"1"`; off
+again removes the key and leaves `env`) in `settings.json`
+(`claude_switch_core::settings_sync::updater`). The native installer ignores `.claude.json`'s old
+`autoUpdates: false`, which is why the owner's Claude Code updated itself on 2026-12-02. Under the
+settings sync's turn and lock: a sync first (an account's change since the last one is brought in,
+and nothing is written when an account could not be read), then the master and every account that
+keeps settings of its own are edited, each replaced file backed up first, a byte-order mark kept,
+a file that already says it (any value but empty, `0` or `false`) not written at all; then a sync
+gives the master's file to the accounts that share. A file that is not a JSON object, or whose
+`env` is not one, is left alone and named. The switch shows on when every readable account says
+it. Switch never writes `autoUpdatesChannel`; the sync copies whole files, so a key taken out of
+one account (not the master) goes from all, and taken out of every file by hand the master's file
+wins (tests in `updater.rs`).
+
 ## Recent sessions and local marks
 
 Recent is the default. It sorts sessions across folders by activity, newest first, with local
