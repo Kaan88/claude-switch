@@ -55,8 +55,7 @@ impl Warnings {
             let same_window = |old: &&Limit| same_warning_window(&key, &window(slug, old));
             let prior_used = previous.and_then(|old| old.limits.iter().find(same_window)).map_or(0.0, |old| old.used);
             let baseline = THRESHOLDS.into_iter().rev().find(|&n| f64::from(n) <= prior_used).unwrap_or(0);
-            let entry = warning_threshold(&mut self.seen, key);
-            *entry = (*entry).max(baseline);
+            let entry = warning_threshold(&mut self.seen, key, baseline);
             for threshold in THRESHOLDS {
                 if threshold > *entry && limit.used >= f64::from(threshold) {
                     notices.push((limit.clone(), threshold));
@@ -290,6 +289,18 @@ mod tests {
         assert_eq!(w.observe("main", &week(96.0, early), None)[0].1, 95);
         assert!(w.observe("main", &week(96.0, late), None).is_empty());
         assert_eq!(w.seen.len(), 1);
+    }
+
+    #[test]
+    fn a_threshold_crossed_while_inactive_is_reported_once_on_return() {
+        let mut w = Warnings::default();
+        assert!(w.observe("main", &week(50.0, 1796313599), None).is_empty());
+        // Usage was refreshed while the account had no active tab, so no notice was observed.
+        let inactive = week(81.0, 1796313600);
+        let current = week(82.0, 1796313600);
+        let notices = w.observe("main", &current, Some(&inactive));
+        assert_eq!(notices.into_iter().map(|(_, n)| n).collect::<Vec<_>>(), [80]);
+        assert!(w.observe("main", &current, Some(&current)).is_empty());
     }
 
     #[test]

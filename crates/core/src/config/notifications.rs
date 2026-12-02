@@ -76,9 +76,9 @@ pub fn same_warning_window(a: &WarningWindow, b: &WarningWindow) -> bool {
         }
 }
 
-pub fn warning_threshold(windows: &mut WarningWindows, key: WarningWindow) -> &mut u8 {
+pub fn warning_threshold(windows: &mut WarningWindows, key: WarningWindow, baseline: u8) -> &mut u8 {
     let key = windows.keys().find(|old| same_warning_window(old, &key)).cloned().unwrap_or(key);
-    windows.entry(key).or_default()
+    windows.entry(key).or_insert(baseline)
 }
 
 pub fn prune_warning_windows(windows: &mut WarningWindows, now: i64) {
@@ -109,7 +109,7 @@ fn read_warning_windows(path: &std::path::Path) -> Result<WarningWindows, Refusa
             matches!(threshold, 80 | 95).then_some(((slug, slot, label, row["reset"].as_i64()), threshold))
         })
         .fold(WarningWindows::new(), |mut windows, (key, threshold)| {
-            let prior = warning_threshold(&mut windows, key);
+            let prior = warning_threshold(&mut windows, key, 0);
             *prior = (*prior).max(threshold);
             windows
         }))
@@ -148,7 +148,7 @@ fn claim_warning_at(
     prune_warning_windows(&mut windows, now);
     let pruned = len != windows.len();
     let claimed = key.3.is_none_or(|reset| reset > now) && {
-        let prior = warning_threshold(&mut windows, key);
+        let prior = warning_threshold(&mut windows, key, 0);
         let claimed = *prior < threshold;
         *prior = (*prior).max(threshold);
         claimed
