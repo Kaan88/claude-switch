@@ -296,6 +296,14 @@ impl Ui {
         self.empty_line = line;
     }
 
+    fn visible_empty_line<'a>(&self, model: &'a Model) -> Option<&'a str> {
+        if self.chat && self.rows.is_empty() && self.working_room(model) == 0.0 {
+            model.missing_notice.as_deref().or(self.empty_line)
+        } else {
+            None
+        }
+    }
+
     /// Chat's Details panel is closed: the task list's progress ("2 of 3") stands at the right
     /// end of the working line.
     pub(super) fn show_progress(&mut self, shown: bool) {
@@ -555,10 +563,7 @@ impl Ui {
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
             self.layout(m, pal, p.scale);
             self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
-            if self.chat
-                && self.rows.is_empty()
-                && let Some(line) = m.missing_notice.as_deref().or(self.empty_line)
-            {
+            if let Some(line) = self.visible_empty_line(m) {
                 p.text(Face::Ui, 13.0, self.body.x, self.body.y + 14.0, line, pal.muted, self.body.w);
             }
             if self.embedded && self.rows.is_empty() {

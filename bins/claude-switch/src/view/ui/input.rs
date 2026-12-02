@@ -564,6 +564,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_chat_text_yields_only_to_a_visible_working_line() {
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let model = Model::new(crate::view::model::Source::Demo(demo.path().into()), demo.cwd().into(), || {});
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.set_empty_line(Some("Reading the conversation…"));
+        assert!(ui.visible_empty_line(&model).is_some());
+        ui.set_working(Some(Footer { label: "Working… 2s".into(), stop: None }));
+        assert!(ui.visible_empty_line(&model).is_none());
+        ui.hide_working(true);
+        assert!(ui.visible_empty_line(&model).is_some());
+    }
+
+    #[test]
     fn the_session_views_stop_requires_the_same_turn_at_press_and_release_and_chat_has_none_in_the_pane() {
         let demo = crate::demo::Transcript::new_chat().unwrap();
         let mut model = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
