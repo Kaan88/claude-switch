@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Publish claude-code-ok.txt on the newest release
         shell: pwsh
@@ -34,5 +35,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -IncludeCheckoutWithdrawals
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published again.' }

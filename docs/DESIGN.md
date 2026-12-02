@@ -2685,8 +2685,9 @@ release becomes latest**, run Actions › Claude Code withdrawals › Run workfl
 republishes the latest release with the current withdrawals. If a compatibility pass never reached
 the release, also rerun its failed publish job: the withdrawals workflow cannot reconstruct a
 check result that was never uploaded. Every publisher fetches the withdrawals file from `main`,
-even when its own checkout is a tag or an older commit. A missing or unreadable file fails the
-job. `tools/publish-claude-code-ok.ps1` writes each of its
+even when its own checkout is a tag or an older commit. The withdrawals workflow also merges the
+file from its triggering commit, so a stale API response cannot omit a just-pushed withdrawal.
+A missing or unreadable file fails the job. `tools/publish-claude-code-ok.ps1` writes each of its
 versions as a `withdrawn:` line and drops it from `ok:`, also when a downloaded list still names
 it as passed or the check passes it again: no failed or older download can bring it back. A line
 of the file that is not a version fails the publish. Switch stops installing the version at once
@@ -2718,7 +2719,9 @@ checks the IDs and times again; a change means it releases the pending asset and
 fresh inputs. Five unsuccessful attempts fail the job. The pending copy also survives an
 interruption between `--clobber` deleting the old list and uploading the new one. A later run
 checks the owning Actions attempt is complete, renames its pending copy to a recovery asset, and
-merges that copy with the latest withdrawals. Temporary assets are removed by ID after success.
+merges that copy with the latest withdrawals. Only `uploaded` assets have bytes to merge.
+An abandoned `starter` pending or recovery asset is deleted rather than recovered, and a starter
+holding the public name is replaced under the reservation. Temporary assets are removed by ID after success.
 If a **local** publish was forcibly terminated, confirm it has stopped and rename its pending
 asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the withdrawals workflow.
 

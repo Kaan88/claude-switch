@@ -8,11 +8,13 @@
 param(
     [string]$Version = '',
     [string]$Tag = '',
+    [switch]$IncludeCheckoutWithdrawals,
     [ValidateRange(0, 20)][int]$Before = 5
 )
 $ErrorActionPreference = 'Stop'
 $file = 'claude-code-ok.txt'
 $pending = 'claude-code-ok.pending.txt'
+$recoveryName = '^claude-code-ok\.recover-[0-9]+\.txt$'
 $api = 'repos/{owner}/{repo}'
 $nonce = [Guid]::NewGuid().ToString('N')
 $owner = "local-$nonce"
@@ -48,13 +50,26 @@ function Remove-Asset($asset) {
     if ($LASTEXITCODE -ne 0) { throw "Could not remove temporary asset $($asset.id)." }
 }
 
-function Get-Inputs($assets) {
-    $assets | Where-Object { $_.name -ceq $file -or $_.name -cmatch '^claude-code-ok\.recover-[0-9]+\.txt$' } |
+function Test-CanReclaim($asset) {
+    if ($asset.label -match '^actions/([0-9]+)/([0-9]+)/[0-9a-f]+$') {
+        $status = gh api "$api/actions/runs/$($Matches[1])/attempts/$($Matches[2])" --jq .status
+        if ($LASTEXITCODE -ne 0) { throw "Could not check the owner of asset $($asset.id)." }
+        return $status -eq 'completed'
+    }
+    # No Actions owner: only an unfinished upload (no bytes to recover) can be discarded.
+    return $asset.state -ne 'uploaded'
+}
+
+function Get-Inputs($assets, [switch]$IncludePending) {
+    $assets | Where-Object {
+        $_.state -eq 'uploaded' -and
+        ($_.name -ceq $file -or $_.name -cmatch $recoveryName -or ($IncludePending -and $_.name -ceq $pending))
+    } |
         Sort-Object id
 }
 
 function Get-Stamp($inputs) {
-    ($inputs | ForEach-Object { "$($_.id):$($_.updated_at)" }) -join ','
+    ($inputs | ForEach-Object { "$($_.name):$($_.id):$($_.updated_at)" }) -join ','
 }
 
 try {
@@ -65,15 +80,14 @@ try {
         }
         $target = if ($Tag) { $Tag } else { Get-Latest }
         $assets = @(Get-Assets $target)
-        $held = $assets | Where-Object name -CEQ $pending
-        if ($held) {
-            if ($held.label -match '^actions/([0-9]+)/([0-9]+)/[0-9a-f]+$') {
-                $status = gh api "$api/actions/runs/$($Matches[1])/attempts/$($Matches[2])" --jq .status
-                if ($LASTEXITCODE -ne 0) { throw "Could not check the owner of pending asset $($held.id)." }
-                if ($status -eq 'completed') { Save-Recovery $held }
+        foreach ($asset in $assets) {
+            if ($asset.name -ceq $pending -or ($asset.name -cmatch $recoveryName -and $asset.state -ne 'uploaded')) {
+                if (Test-CanReclaim $asset) {
+                    if ($asset.state -eq 'uploaded') { Save-Recovery $asset } else { Remove-Asset $asset }
+                }
             }
-            continue
         }
+        if ($assets.name -ccontains $pending) { continue }
         $inputs = @(Get-Inputs $assets)
         $stamp = Get-Stamp $inputs
         $listed = @(gh release list --exclude-drafts --exclude-pre-releases --limit ($Before + 5) --json tagName --jq '.[].tagName')
@@ -82,17 +96,17 @@ try {
         $existing = @()
         foreach ($from in $tags) {
             $sources = $inputs
-            if ($from -ne $target) {
-                $other = @(Get-Assets $from)
-                $sources = @(Get-Inputs $other)
+            $older = $from -ne $target
+            if ($older) {
                 # During clobber the pending copy contains the list about to replace the old one.
-                $sources += @($other | Where-Object { $_.name -ceq $pending -and $_.state -eq 'uploaded' })
+                $sources = @(Get-Inputs @(Get-Assets $from) -IncludePending)
             }
             foreach ($asset in $sources) {
                 $path = Join-Path $dir "published-$($asset.id).txt"
                 gh release download $from --pattern $asset.name --output $path --clobber
                 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $path -PathType Leaf)) {
-                    if ((Get-Stamp @(Get-Inputs @(Get-Assets $target))) -ne $stamp) { continue publishAttempt }
+                    $fresh = @(Get-Inputs @(Get-Assets $from) -IncludePending:$older)
+                    if ((Get-Stamp $fresh) -ne (Get-Stamp $sources)) { continue publishAttempt }
                     throw "$from lists $($asset.name) but it could not be downloaded."
                 }
                 $existing += $path
@@ -102,6 +116,9 @@ try {
         $withdrawn = Join-Path $dir 'withdrawn.txt'
         $lines = @(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/tools/claude-code-withdrawn.txt?ref=main")
         if ($LASTEXITCODE -ne 0) { throw 'The withdrawals file could not be read from main; nothing was published.' }
+        if ($IncludeCheckoutWithdrawals) {
+            $lines += [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'claude-code-withdrawn.txt'))
+        }
         [IO.File]::WriteAllLines($withdrawn, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
         $new = Join-Path $dir $file
         $arguments = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'write-claude-code-ok.ps1'), '-WithdrawnFile', $withdrawn, '-Out', $new)
@@ -121,12 +138,16 @@ try {
         gh release upload $target "$slot#$owner"
         if ($LASTEXITCODE -ne 0) { continue }
         $current = @(Get-Assets $target)
-        $ours = $current | Where-Object { $_.name -ceq $pending -and $_.label -ceq $owner }
+        $ours = $current | Where-Object { $_.name -ceq $pending -and $_.label -ceq $owner -and $_.state -eq 'uploaded' }
         if (!$ours) { throw "The reservation on $target could not be verified." }
         $clobbering = $false
         try {
             if ((Get-Stamp @(Get-Inputs $current)) -ne $stamp) { continue }
             $clobbering = $true
+            # A starter can reserve the public name without appearing among gh's downloadable assets.
+            foreach ($starter in $current | Where-Object { $_.name -ceq $file -and $_.state -eq 'starter' }) {
+                Remove-Asset $starter
+            }
             gh release upload $target $new --clobber
             if ($LASTEXITCODE -ne 0) { throw "$file could not be uploaded to $target." }
             $clobbering = $false

@@ -1990,6 +1990,7 @@ mod tests {
 $slot = Join-Path $env:FAKE_DIR 'slot'
 $recovery = Join-Path $env:FAKE_DIR 'recovery'
 $label = "$slot.label"
+$starter = Join-Path $env:FAKE_DIR 'starter'
 if ($args[0] -eq 'api') {
   $url = $args | Where-Object { $_ -like 'repos/*' }
   if ($url -ceq 'repos/{owner}/{repo}/contents/tools/claude-code-withdrawn.txt?ref=main') {
@@ -2001,19 +2002,25 @@ if ($args[0] -eq 'api') {
     $source = Join-Path $env:FAKE_DIR "$tag.txt"
     $assets = @()
     if (Test-Path -LiteralPath $source) {
-      $assets += @{ name='claude-code-ok.txt'; id=100+[array]::IndexOf(($env:FAKE_TAGS -split ','), $tag); updated_at=(Get-FileHash $source).Hash }
+      $assets += @{ name='claude-code-ok.txt'; id=100+[array]::IndexOf(($env:FAKE_TAGS -split ','), $tag); updated_at=(Get-FileHash $source).Hash; state='uploaded' }
     } elseif ($tag -eq $env:FAKE_BROKEN) {
-      $assets += @{ name='claude-code-ok.txt'; id=200; updated_at='broken' }
+      $assets += @{ name='claude-code-ok.txt'; id=200; updated_at='broken'; state='uploaded' }
     }
     if ($tag -eq $env:FAKE_TAG -and (Test-Path $slot)) {
       $assets += @{ name='claude-code-ok.pending.txt'; id=300; updated_at='1'; state='uploaded'; label=(Get-Content $label) }
     }
     if ($tag -eq $env:FAKE_TAG -and (Test-Path $recovery)) {
-      $assets += @{ name='claude-code-ok.recover-300.txt'; id=301; updated_at='1' }
+      $assets += @{ name='claude-code-ok.recover-300.txt'; id=301; updated_at='1'; state='uploaded' }
+    }
+    if ($tag -eq $env:FAKE_TAG -and (Test-Path $starter)) {
+      $assets += @{ name=$env:FAKE_STARTER; id=400; updated_at='1'; state='starter'; label=$env:FAKE_STARTER_LABEL }
     }
     ConvertTo-Json -InputObject $assets -Compress; exit 0
   }
-  if ($url -eq 'repos/{owner}/{repo}/actions/runs/17/attempts/1') { 'completed'; exit 0 }
+  if ($url -eq 'repos/{owner}/{repo}/actions/runs/17/attempts/1') {
+    if ($env:FAKE_ACTIVE) { 'in_progress' } else { 'completed' }; exit 0
+  }
+  if ($url -like '*/assets/400' -and $args -contains 'DELETE') { Remove-Item $starter; exit 0 }
   if ($url -like '*/assets/300' -and $args -contains 'PATCH') { Move-Item $slot $recovery; exit 0 }
   if ($url -like '*/assets/300' -and $args -contains 'DELETE') { Remove-Item $slot; exit 0 }
   if ($url -like '*/assets/301' -and $args -contains 'DELETE') { Remove-Item $recovery; exit 0 }
@@ -2027,6 +2034,12 @@ switch ($args[1]) {
   'download' {
     $out = $args[$args.IndexOf('--output') + 1]
     $file = Join-Path $env:FAKE_DIR "$($args[2]).txt"
+    if ($args[2] -eq $env:FAKE_TAG -and (Test-Path $starter) -and $args -contains $env:FAKE_STARTER) { exit 1 }
+    if ($args[2] -eq $env:FAKE_REPLACED -and !(Test-Path "$file.changed")) {
+      Set-Content $file "claude-code-ok: 1`nok: 2.1.336"
+      Set-Content "$file.changed" 'replaced during download'
+      exit 1
+    }
     if ($args -contains 'claude-code-ok.recover-300.txt') { $file = $recovery }
     if ($args[2] -eq $env:FAKE_BROKEN) { [Console]::Error.WriteLine('connection reset'); exit 1 }
     if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file $out; exit 0 }
@@ -2034,6 +2047,8 @@ switch ($args[1]) {
   }
   'upload' {
     if ($args[2] -ne $env:FAKE_TAG) { exit 1 }
+    $uploadName = [IO.Path]::GetFileName(($args[3] -split '#')[0])
+    if ((Test-Path $starter) -and $uploadName -eq $env:FAKE_STARTER) { exit 1 }
     if ($args[3] -match '^(.*claude-code-ok\.pending\.txt)#(.+)$') {
       if ((Test-Path $slot) -or $args -contains '--clobber') { exit 1 }
       Copy-Item -LiteralPath $Matches[1] $slot
@@ -2059,6 +2074,9 @@ exit 2
             .unwrap();
         let served = dir.join("published");
         std::fs::create_dir_all(&served).unwrap();
+        if env.iter().any(|(name, _)| *name == "FAKE_STARTER") {
+            std::fs::write(served.join("starter"), "").unwrap();
+        }
         if env.iter().any(|(name, _)| *name == "FAKE_CANCELLED") {
             std::fs::write(served.join("slot"), "claude-code-ok: 1\nok: 2.1.331\n").unwrap();
             std::fs::write(served.join("slot.label"), "actions/17/1/abc").unwrap();
@@ -2085,6 +2103,9 @@ exit 2
         .unwrap();
         let checkout_tools = dir.join("tools");
         std::fs::create_dir(&checkout_tools).unwrap();
+        if let Some((_, lines)) = env.iter().find(|(key, _)| *key == "FAKE_CHECKOUT_WITHDRAWALS") {
+            std::fs::write(checkout_tools.join("claude-code-withdrawn.txt"), lines).unwrap();
+        }
         for script in ["publish-claude-code-ok.ps1", "write-claude-code-ok.ps1"] {
             std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(script), checkout_tools.join(script))
                 .unwrap();
@@ -2369,6 +2390,61 @@ exit 2
     }
 
     #[test]
+    fn abandoned_starter_assets_are_removed_without_downloading_or_recovering_them() {
+        let body = "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335";
+        for (name, label) in [
+            ("claude-code-ok.pending.txt", "actions/17/1/abc"),
+            ("claude-code-ok.txt", ""),
+            ("claude-code-ok.recover-99.txt", ""),
+        ] {
+            let (ok, up, log) = on_releases(
+                body,
+                &[("FAKE_STARTER", name), ("FAKE_STARTER_LABEL", label)],
+                "v2",
+                &[("v1", "claude-code-ok: 1\nok: 2.1.330\n")],
+                "",
+            );
+            assert!(ok, "{name}: {log}");
+            let up = up.unwrap();
+            assert!(up.contains("ok: 2.1.330") && up.contains("ok: 2.1.335"), "{up}");
+            assert!(log.contains("DELETE repos/{owner}/{repo}/releases/assets/400"), "{log}");
+            assert!(!log.contains(&format!("release download v2 --pattern {name}")), "{log}");
+        }
+    }
+
+    #[test]
+    fn a_live_workflows_starter_reservation_is_left_alone() {
+        let (ok, up, log) = on_releases(
+            "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
+            &[
+                ("FAKE_STARTER", "claude-code-ok.pending.txt"),
+                ("FAKE_STARTER_LABEL", "actions/17/1/abc"),
+                ("FAKE_ACTIVE", "1"),
+            ],
+            "v2",
+            &[],
+            "",
+        );
+        assert!(!ok && up.is_none() && log.contains("after five attempts"), "{log}");
+        assert!(!log.contains("DELETE") && !log.contains("PATCH"), "{log}");
+    }
+
+    #[test]
+    fn a_failed_download_from_an_older_release_is_retried_if_its_inputs_changed() {
+        let (ok, up, log) = on_releases(
+            "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
+            &[("FAKE_REPLACED", "v1")],
+            "v2",
+            &[("v1", "claude-code-ok: 1\nok: 2.1.330\n")],
+            "",
+        );
+        assert!(ok, "{log}");
+        let up = up.unwrap();
+        assert!(up.contains("ok: 2.1.335") && up.contains("ok: 2.1.336"), "{up}");
+        assert_eq!(log.matches("release download v1 --pattern").count(), 2);
+    }
+
+    #[test]
     fn persistent_conflicts_fail_without_overwriting_the_other_publisher() {
         let (ok, up, log) = on_releases(
             "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
@@ -2426,9 +2502,19 @@ exit 2
         assert!(!republish.contains("group: claude-code-ok"));
         let step = steps(&republish).into_iter().find(|s| s.contains("run: |")).unwrap().to_owned();
         assert!(script(&step).contains("tools/publish-claude-code-ok.ps1"));
-        let (ok, up, log) =
-            on_releases(&script(&step), &[], "v0.1.12", &[("v0.1.12", "claude-code-ok: 1\nok: 2.1.333\n")], "");
-        assert!(ok && up.is_some(), "{log}");
+        let (ok, up, log) = on_releases(
+            &script(&step),
+            &[("FAKE_CHECKOUT_WITHDRAWALS", "2.1.333\n"), ("FAKE_MAIN_WITHDRAWALS", "2.1.334")],
+            "v0.1.12",
+            &[("v0.1.12", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n")],
+            "",
+        );
+        assert!(ok, "{log}");
+        let up = up.unwrap();
+        assert!(
+            up.contains("withdrawn: 2.1.333") && up.contains("withdrawn: 2.1.334") && !up.contains("ok: 2."),
+            "{up}"
+        );
     }
 
     #[test]
