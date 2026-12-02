@@ -2414,3 +2414,15 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - CI does not run the writer and mirror grammar vectors: their tests live in the recorder crate,
   outside the workspace. The mirror's bash loop also needs to handle CRLF vectors.
 - Make whitespace trimming agree across Rust, .NET and bash, including NBSP and vertical tab (`\v`).
+
+## Left from the JSON Auto mode review
+
+- `docs/JSON-MODE.md` (about line 1038) still describes the chip cycle without Auto; add Auto and the
+  refusal notice.
+- A refused mode change leaves "Claude Code refused the permission mode change." on screen after a later
+  change succeeds: clear that notice in `cycle_mode` before sending the next request.
+- Any Auto refusal sets the skip flag, also one caused by the model; set it only for
+  `auto_mode_settings`, or clear it when the model changes.
+- The `get_settings` reply already shows `disableAutoMode`; use it to skip Auto without the first refusal.
+- No test covers the skip flag being cleared by `/clear` (Init in the Resetting phase).
+- The new Auto fixtures keep a temp `user_output_styles_dir`; `redact.py` could normalise it like the others.
