@@ -5,8 +5,6 @@
 //! A run's targets name the run (`Hit::flow`) and, for an agent, the agent (`Part::WfAgent`), never
 //! a place in a list: the list moves as runs start and end (review of 2026-12-01, F51).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use claude_switch_core::transcript::{AgentRun, ItemId, WorkflowEnd, WorkflowRun};
 use mdshared_ui::gfx::Painter;
 
@@ -36,7 +34,7 @@ impl RunState {
         }
     }
 
-    fn why(self, run: &WorkflowRun) -> &'static str {
+    pub(in crate::view) fn why(self, run: &WorkflowRun) -> &'static str {
         match self {
             Self::Running => "No end is recorded and the Claude Code that started it is still running.",
             Self::Completed | Self::Failed | Self::Stopped => "From the notification Claude Code wrote when it ended.",
@@ -71,24 +69,10 @@ pub(in crate::view) fn agent_mark(state: AgentRun, run: RunState) -> (&'static s
     }
 }
 
-fn now_ms() -> Option<i64> {
-    SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|n| i64::try_from(n.as_millis()).ok())
-}
-
-/// How long it ran (still running: until now). `None` without a known start.
-fn elapsed(run: &WorkflowRun, state: RunState, now: Option<i64>) -> Option<String> {
-    let end = match state {
-        RunState::Running => now,
-        _ => run.end_ms,
-    };
-    let ms = run.start_ms.zip(end).and_then(|(a, b)| b.checked_sub(a)).filter(|&v| v >= 0)?;
-    Some(mdshared_app::fmt::duration((ms / 1000) as u64))
-}
-
 /// "3 running · 7 of 12 done · 1 failed": the counts, with the zeros left out.
 ///
 /// Agents with no end in a run nobody is running any more are counted as "unknown", as their mark says.
-pub(super) fn counts_text(run: &WorkflowRun, state: RunState) -> String {
+pub(in crate::view) fn counts_text(run: &WorkflowRun, state: RunState) -> String {
     let all = run.agents().count();
     if all == 0 {
         return "no agents yet".into();
@@ -207,81 +191,49 @@ impl Details {
         Some(format!("{word}. {why}"))
     }
 
-    /// The runs that are `running`, or the others, in the model's order. Chat's panel and the
-    /// Agents page show the same rows, among the agents' cards and without a heading of their own.
-    pub(super) fn workflow_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32, running: bool) {
-        let now = now_ms();
-        for run in &f.model.workflows {
-            let state = run_state(f.model, run);
-            if (state == RunState::Running) != running {
-                continue;
-            }
-            let key = Key::Workflow(run.run_id.clone());
-            let expanded = self.expanded.contains(&key);
-            let at = run.at;
-            let active = state == RunState::Running;
-            let name = if run.name.is_empty() { "Workflow".to_owned() } else { run.name.clone() };
-            // The whole row expands: a run has nothing of its own to open.
-            let head = Line::Header { label: name, index: 0, expanded, active, split: false, opens: false };
-            out.push(ROW, Line::Flow(at, Box::new(head)));
-            if !run.description.is_empty() {
-                let description = Line::ShellMeta(run.description.split_whitespace().collect::<Vec<_>>().join(" "));
-                out.push(17.0, description);
-            }
-            let mut meta = vec![state.word().to_owned()];
-            meta.extend(elapsed(run, state, now));
-            meta.push(counts_text(run, state));
-            if run.resumed {
-                meta.push("resumed".into());
-            }
-            out.push(17.0, Line::ShellMeta(meta.join(" · ")));
-            if !expanded {
-                continue;
-            }
-            let top = out.height - 17.0;
-            if !run.found {
-                out.detail(p, width, "The run's folder is not on this machine, so its agents are not listed.".into());
-            }
-            for phase in &run.phases {
-                if phase.title.is_empty() && phase.agents.is_empty() {
-                    continue;
-                }
-                let current = phase.active() > 0 && state == RunState::Running;
-                let title = if phase.title.is_empty() { "Other".to_owned() } else { phase.title.clone() };
-                out.push(22.0, Line::Phase { title, note: phase_note(phase, state), current });
-                for agent in &phase.agents {
-                    let (mark, word) = agent_mark(agent.state, state);
-                    let busy =
-                        matches!(agent.state, AgentRun::Running | AgentRun::Waiting) && state != RunState::Unknown;
-                    // The model, and a word for the states the mark alone does not say.
-                    let mut note = Vec::new();
-                    note.extend(agent.model.clone());
-                    note.extend(agent.effort.clone());
-                    if !matches!(agent.state, AgentRun::Running | AgentRun::Done) {
-                        note.push(word.to_owned());
-                    }
-                    let row = Line::FlowAgent {
-                        hash: agent_hash(&agent.id),
-                        mark,
-                        label: agent.label.clone(),
-                        note: note.join(" · "),
-                        busy,
-                    };
-                    out.push(24.0, Line::Flow(at, Box::new(row)));
-                    if let Some(tool) = agent.last_tool.as_ref().filter(|_| busy) {
-                        out.push(16.0, Line::AgentTool(last_call(tool)));
-                    }
-                }
-            }
-            let actions = if run.call.is_some() && f.model.agent.is_none() {
-                vec![("Show call", Part::Call)]
-            } else {
-                Vec::new()
-            };
-            if !actions.is_empty() {
-                out.push(ROW, Line::Flow(at, Box::new(Line::Actions(0, actions))));
-            }
-            self.reveal(out, &key, top);
+    pub(super) fn flow_body(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32, run: &WorkflowRun) {
+        let state = run_state(f.model, run);
+        let key = Key::Workflow(run.run_id.clone());
+        let at = run.at;
+        let top = out.height;
+        if !run.found {
+            out.detail(p, width, "The run's folder is not on this machine, so its agents are not listed.".into());
         }
+        for phase in &run.phases {
+            if phase.title.is_empty() && phase.agents.is_empty() {
+                continue;
+            }
+            let current = phase.active() > 0 && state == RunState::Running;
+            let title = if phase.title.is_empty() { "Other".to_owned() } else { phase.title.clone() };
+            out.push(22.0, Line::Phase { title, note: phase_note(phase, state), current });
+            for agent in &phase.agents {
+                let (mark, word) = agent_mark(agent.state, state);
+                let busy = matches!(agent.state, AgentRun::Running | AgentRun::Waiting) && state != RunState::Unknown;
+                // The model, and a word for the states the mark alone does not say.
+                let mut note = Vec::new();
+                note.extend(agent.model.clone());
+                note.extend(agent.effort.clone());
+                if !matches!(agent.state, AgentRun::Running | AgentRun::Done) {
+                    note.push(word.to_owned());
+                }
+                let row = Line::FlowAgent {
+                    hash: agent_hash(&agent.id),
+                    mark,
+                    label: agent.label.clone(),
+                    note: note.join(" · "),
+                    busy,
+                };
+                out.push(24.0, Line::Flow(at, Box::new(row)));
+                if let Some(tool) = agent.last_tool.as_ref().filter(|_| busy) {
+                    out.push(16.0, Line::AgentTool(last_call(tool)));
+                }
+            }
+        }
+        let actions =
+            if run.call.is_some() && f.model.agent.is_none() { vec![("Show call", Part::Call)] } else { Vec::new() };
+        if !actions.is_empty() {
+            out.push(ROW, Line::Flow(at, Box::new(Line::Actions(0, actions))));
+        }
+        self.reveal(out, &key, top);
     }
 }

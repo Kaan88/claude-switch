@@ -50,6 +50,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use claude_switch_core::transcript::{ChatInfo, ChatPhase};
+use mdshared_ui::gfx::Rect;
 
 use editor::ComposerEditor;
 use submission::{ClipboardOffer, ImageWait, Intent, Queue};
@@ -1153,8 +1154,15 @@ impl Chat {
         (self.enabled && !self.side_hidden && self.layout.side.w > 0.0).then_some(self.side)
     }
 
-    pub(super) fn agent_timer_area(&self) -> Option<mdshared_ui::gfx::Rect> {
-        (self.details.visible_agent_timer && self.detail_side().is_some()).then_some(self.layout.side)
+    pub(super) fn agent_timer_area(&self, session_side: Option<Side>, session_area: Rect) -> Option<Rect> {
+        if !self.details.visible_agent_timer {
+            return None;
+        }
+        if self.enabled {
+            (self.detail_side() == Some(Side::Agents)).then_some(self.layout.side)
+        } else {
+            (session_side == Some(Side::Agents)).then_some(session_area)
+        }
     }
 }
 

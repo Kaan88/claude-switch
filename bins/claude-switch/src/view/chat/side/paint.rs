@@ -9,7 +9,7 @@ use mdshared_ui::theme::Palette;
 
 use super::{Details, Hit, Key, Model, Part, Side, plan_update, task_key, task_status};
 use crate::state::Target;
-use crate::view::agent_card::{self, Card};
+use crate::view::agent_card::{self, Card, Entry};
 use crate::view::chat::Control;
 use crate::view::look;
 use crate::view::scroll::{GUTTER, Scrollbar};
@@ -78,7 +78,7 @@ pub(super) enum Line {
     Tail(claude_switch_core::transcript::ItemId, Vec<String>),
     Actions(usize, Vec<(&'static str, Part)>),
     Output(usize, String, String),
-    Agent(usize),
+    Agent(usize, bool),
     /// A section's head: its name, a note at the right (a count), and whether it is folded.
     Section {
         title: &'static str,
@@ -148,7 +148,7 @@ impl Lines {
 
 pub(super) struct AgentCards {
     key: (u64, f32, f32, Palette),
-    cards: Vec<(usize, Card, TextLayout)>,
+    cards: Vec<(Entry, Card, TextLayout)>,
 }
 
 impl Details {
@@ -199,10 +199,9 @@ impl Details {
             return;
         }
         let text_w = Card::detail_rect(Rect::new(0.0, 0.0, width, agent_card::HEAD + agent_card::BOTTOM)).w;
-        let cards = agent_card::ordered(model)
+        let cards = agent_card::entries(model)
             .into_iter()
-            .map(|(index, agent, status)| {
-                let card = Card::new(agent, status);
+            .map(|(index, card)| {
                 let detail = TextLayout::new(&card.detail, pal, scale, text_w, agent_card::DETAIL_SIZE, None, false);
                 (index, card, detail)
             })
@@ -274,6 +273,7 @@ impl Details {
                 Line::Flow(at, inner) => (Some(*at), &**inner),
                 other => (None, other),
             };
+            let indent = if *side == Side::Agents { agent_card::INSET } else { INDENT };
             let mut button = |r: Rect, index, part| {
                 let hit = match flow {
                     Some(at) => Hit::flow(f.model, f.tab, *side, at, part),
@@ -289,8 +289,6 @@ impl Details {
             };
             match line {
                 Line::Header { label, index, expanded, active, split, opens } => {
-                    // A run's elapsed time ticks while it runs.
-                    self.visible_agent_timer |= flow.is_some() && *active;
                     let arrow = Rect::new(r.x, r.y + 1.0, INDENT, r.h - 2.0);
                     let main = Rect::new(arrow.right(), arrow.y, r.w - INDENT, arrow.h);
                     let toggle = if *split { arrow } else { Rect::new(r.x, arrow.y, r.w, arrow.h) };
@@ -322,9 +320,9 @@ impl Details {
                     p.paragraph_wrapped(
                         Face::Ui,
                         BODY_SIZE,
-                        r.x + INDENT + 4.0,
+                        r.x + indent + 4.0,
                         r.y + 4.0,
-                        width,
+                        width + INDENT - indent,
                         text,
                         pal.muted,
                         Wrap::Anywhere,
@@ -370,7 +368,7 @@ impl Details {
                     }
                 }
                 Line::Actions(index, actions) => {
-                    let mut x = r.x + 4.0;
+                    let mut x = r.x + if *side == Side::Agents { indent } else { 4.0 };
                     for (label, part) in actions {
                         let w = p.measure(Face::Semibold, 10.5, label) + 12.0;
                         let b = Rect::new(x, r.y + 2.0, w.min((r.right() - x).max(0.0)), r.h - 4.0);
@@ -396,12 +394,24 @@ impl Details {
                     p.text(Face::Semibold, 11.5, tx, r.y + 10.0, title, pal.text, r.right() - tx - 7.0);
                     p.text(Face::Ui, 10.5, tx, r.y + 25.0, meta, pal.muted, r.right() - tx - 7.0);
                 }
-                Line::Agent(i) => {
-                    let (index, card, detail) = &self.agent_cards.as_ref().expect("agent cards are laid out").cards[*i];
+                Line::Agent(i, expanded) => {
+                    let (entry, card, detail) = &self.agent_cards.as_ref().expect("agent cards are laid out").cards[*i];
                     let r = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
-                    let opens = f.model.agent.as_deref() != Some(f.model.agents[*index].id.as_str());
-                    let hot = opens && button(r, *index, Part::Open);
-                    card.paint_heading(p, pal, r, hot, opens);
+                    let (opens, hot) = match *entry {
+                        Entry::Agent(index) => {
+                            let opens = f.model.agent.as_deref() != Some(f.model.agents[index].id.as_str());
+                            (opens, opens && button(r, index, Part::Open))
+                        }
+                        Entry::Mcp(i) => {
+                            let index = f.model.agents.len() + i;
+                            let hot = button(r, index, Part::Open);
+                            // Hit testing takes the last match: only the head's strip expands.
+                            let arrow = Rect::new(r.x, r.y, agent_card::INSET, agent_card::HEAD);
+                            (true, button(arrow, index, Part::Expand) || hot)
+                        }
+                        Entry::Flow { .. } => (false, button(r, 0, Part::Expand)),
+                    };
+                    card.paint_heading(p, pal, r, hot, opens, *expanded);
                     let text = Card::detail_rect(r);
                     detail.draw(p, text.x, text.y, None, pal);
                     self.visible_agent_timer |= card.has_timer() && text.y > body.y;
@@ -497,14 +507,14 @@ impl Details {
                 }
                 Line::Flow(..) => {}
                 Line::Phase { title, note, current } => {
-                    let x = r.x + INDENT + 4.0;
+                    let x = r.x + indent + 4.0;
                     let right = r.right() - 6.0;
                     let note_w = p.text_right(Face::Ui, 10.5, right, r.cy() + 1.0, note, pal.muted);
                     let ink = if *current { pal.accent } else { pal.muted };
                     p.text(Face::Semibold, 11.5, x, r.cy() + 1.0, title, ink, (right - note_w - x - 8.0).max(0.0));
                 }
                 Line::FlowAgent { hash, mark, label, note, busy } => {
-                    let row = Rect::new(r.x + INDENT, r.y + 1.0, (r.w - INDENT).max(0.0), r.h - 2.0);
+                    let row = Rect::new(r.x + indent, r.y + 1.0, (r.w - indent).max(0.0), r.h - 2.0);
                     let hot = button(row, 0, Part::WfAgent(*hash));
                     if hot {
                         p.rbox(row, 5.0, pal.hover);
@@ -522,7 +532,7 @@ impl Details {
                     p.text(Face::Ui, 11.5, x, row.cy(), label, text, (right - note_w - x).max(0.0));
                 }
                 Line::AgentTool(call) => {
-                    let x = r.x + INDENT + 24.0;
+                    let x = r.x + indent + 24.0;
                     p.text(Face::Mono, 10.0, x, r.cy(), call, pal.faint, (r.right() - x - 6.0).max(0.0));
                 }
             }
@@ -642,23 +652,30 @@ impl Details {
                 }
             }
             Side::Agents => {
-                // Workflow runs sort in with the agents (owner, 2026-12-01): running ones after the
-                // running agents, the others after the finished ones.
                 let cards = &self.agent_cards.as_ref().expect("agent cards are laid out").cards;
-                let active = cards.iter().take_while(|(_, card, _)| card.active()).count();
-                let heights: Vec<f32> = cards
-                    .iter()
-                    .map(|(_, _, detail)| agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP)
-                    .collect();
-                for (i, h) in heights.iter().enumerate().take(active) {
-                    out.push(*h, Line::Agent(i));
+                let width = width + INDENT - agent_card::INSET;
+                for (i, (entry, _, detail)) in cards.iter().enumerate() {
+                    let h = agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP;
+                    match *entry {
+                        Entry::Agent(_) => out.push(h, Line::Agent(i, false)),
+                        Entry::Mcp(index) => {
+                            let task = &f.model.mcp_tasks[index];
+                            let expanded = self.expanded.contains(&Key::Mcp(task.id.clone()));
+                            out.push(h, Line::Agent(i, expanded));
+                            if expanded {
+                                self.mcp_body(out, p, f, width, task, f.model.agents.len() + index);
+                            }
+                        }
+                        Entry::Flow { at, index } => {
+                            let run = &f.model.workflows[index];
+                            let expanded = self.expanded.contains(&Key::Workflow(run.run_id.clone()));
+                            out.push(h, Line::Flow(at, Box::new(Line::Agent(i, expanded))));
+                            if expanded {
+                                self.flow_body(out, p, f, width, run);
+                            }
+                        }
+                    }
                 }
-                self.workflow_lines(out, p, f, width, true);
-                for (i, h) in heights.iter().enumerate().skip(active) {
-                    out.push(*h, Line::Agent(i));
-                }
-                self.workflow_lines(out, p, f, width, false);
-                self.mcp_lines(out, p, f, width);
             }
             Side::Files => {
                 for (index, file) in self.files.iter().enumerate() {

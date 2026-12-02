@@ -438,20 +438,30 @@ fn an_agent_of_a_run_opens_in_the_subagent_view_with_its_label_and_state_in_the_
 }
 
 #[test]
-fn running_runs_sort_in_with_the_running_agents_and_ended_ones_with_the_ended() {
+fn running_cards_sort_first_then_newest_start() {
     use claude_switch_core::transcript::{AgentEnd, EndSource};
     let demo = demo();
     let mut model = model_of(&demo);
     settle(&mut model, |m| m.workflows.len() == 3);
     model.agents = vec![
-        Subagent { id: "busy".into(), description: Some("Busy".into()), ..Default::default() },
+        Subagent {
+            id: "busy".into(),
+            started_at: Some(iso(now_ms() - 900_000)),
+            description: Some("Busy".into()),
+            ..Default::default()
+        },
         Subagent {
             id: "done".into(),
+            started_at: Some(iso(now_ms() - 2_500_000)),
             description: Some("Done".into()),
             end: Some((AgentEnd::Finished, EndSource::Notification)),
             ..Default::default()
         },
     ];
+    use claude_switch_core::transcript::McpStatus;
+    let mut task = super::tests::mcp_task(88, "build", McpStatus::Running, None);
+    task.start_ms = Some(now_ms() - 800_000);
+    model.mcp_tasks.push(task);
     model.set_listed([("busy".into(), crate::view::agent_status::Listed::Running)].into());
     model.revision += 1;
     let mut details = Details::default();
@@ -461,7 +471,15 @@ fn running_runs_sort_in_with_the_running_agents_and_ended_ones_with_the_ended() 
     };
     let card = |i| y(Hit::new(&model, TAB, Side::Agents, i, Part::Open));
     let row = |id| y(flow(&model, id, Part::Expand));
-    assert!(card(0) < row(RUNNING), "the running agent, then the running run");
-    assert!(row(RUNNING) < card(1), "then the finished agent");
-    assert!(card(1) < row(FLAKES) && row(FLAKES) < row(AUDIT), "then the ended runs, in the model's order");
+    assert!(row(RUNNING) < card(2) && card(2) < card(0));
+    assert!(card(0) < row(FLAKES) && row(FLAKES) < card(1) && card(1) < row(AUDIT));
+
+    let tied = run(&model, RUNNING).start_ms;
+    model.agents[0].started_at = tied.map(iso);
+    model.mcp_tasks[0].start_ms = tied;
+    use crate::view::agent_card::{Entry, entries};
+    let order: Vec<_> = entries(&model).into_iter().map(|(e, _)| e).collect();
+    assert!(matches!(order[..3], [Entry::Agent(0), Entry::Flow { .. }, Entry::Mcp(0)]));
+    model.mcp_tasks[0].status = McpStatus::Reported;
+    assert_eq!(crate::view::agent_card::mcp_status(&model.mcp_tasks[0], false).mark(), "?");
 }

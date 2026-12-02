@@ -3,11 +3,12 @@
 use std::cmp::Reverse;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use claude_switch_core::transcript::{Subagent, timestamp_ms};
+use claude_switch_core::transcript::{ItemId, McpStatus, McpTask, Subagent, WorkflowRun, timestamp_ms};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::theme::Palette;
 
 use super::agent_status::{State, Status};
+use super::chat::side::workflows::{RunState, counts_text, run_state};
 use super::model::Model;
 
 pub(super) const HEAD: f32 = 31.0;
@@ -20,12 +21,50 @@ fn timestamp(raw: Option<&str>) -> Option<i64> {
     raw.and_then(timestamp_ms)
 }
 
-/// Keep the original indices for Chat's hit targets. Unknown starts come last within each group.
-pub(super) fn ordered(model: &Model) -> Vec<(usize, &Subagent, Status)> {
-    let mut agents: Vec<_> =
-        model.agents.iter().enumerate().map(|(i, agent)| (i, agent, model.agent_status(agent))).collect();
-    agents.sort_by_cached_key(|(_, a, status)| (!status.active(), Reverse(timestamp(a.started_at.as_deref()))));
-    agents
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
+    Agent(usize),
+    Mcp(usize),
+    /// The index is for drawing within this revision; only `at` goes into hit targets.
+    Flow {
+        at: ItemId,
+        index: usize,
+    },
+}
+
+pub(super) fn entries(model: &Model) -> Vec<(Entry, Card)> {
+    let mut cards = Vec::new();
+    for (i, agent) in model.agents.iter().enumerate() {
+        cards.push((Entry::Agent(i), Card::new(agent, model.agent_status(agent))));
+    }
+    for (index, run) in model.workflows.iter().enumerate() {
+        cards.push((Entry::Flow { at: run.at, index }, Card::flow(run, run_state(model, run))));
+    }
+    for (i, task) in model.mcp_tasks.iter().enumerate() {
+        cards.push((Entry::Mcp(i), Card::mcp(task, model.mcp_running(task))));
+    }
+    cards.sort_by_cached_key(|(_, card)| (!card.active(), Reverse(card.start)));
+    cards
+}
+
+fn ended_duration(detail: &mut String, start: Option<i64>, end: Option<i64>) {
+    if let Some(ms) = start.zip(end).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {
+        detail.push_str(" · ");
+        detail.push_str(&mdshared_app::fmt::duration(ms as u64 / 1000));
+    }
+}
+
+pub(super) fn mcp_status(task: &McpTask, running: bool) -> Status {
+    let ended = "From the task outcome recorded in the transcript.";
+    let (state, word, why) = match task.status {
+        McpStatus::Running if running => (State::Running, "Running", "The task started and no end is recorded."),
+        McpStatus::Running => (State::Unknown, "Unknown", "Not reported"),
+        McpStatus::Reported => (State::Unknown, "Unknown", "Its notification came without an outcome."),
+        McpStatus::Completed => (State::Finished, "Completed", ended),
+        McpStatus::Failed => (State::Stopped, "Failed", ended),
+        McpStatus::Stopped => (State::Stopped, "Stopped", ended),
+    };
+    Status { state, word, why }
 }
 
 /// The most of an agent's last call a card shows: a whole shell script or heredoc filled the card
@@ -46,10 +85,18 @@ pub(super) fn last_call(tool: &str) -> String {
 }
 
 pub(super) struct Card {
+    kind: Kind,
     title: String,
     pub detail: String,
     status: Status,
     start: Option<i64>,
+}
+
+#[derive(PartialEq)]
+enum Kind {
+    Agent,
+    Mcp,
+    Flow,
 }
 
 impl Card {
@@ -85,11 +132,55 @@ impl Card {
             detail.push_str(status.why);
         }
         let title = agent.description.as_deref().unwrap_or(&agent.id).to_owned();
-        Self { title, detail, status, start }
+        Self { kind: Kind::Agent, title, detail, status, start }
+    }
+
+    pub fn mcp(task: &McpTask, running: bool) -> Self {
+        let mut detail = format!("MCP task · {}", task.id);
+        if !running {
+            ended_duration(&mut detail, task.start_ms, task.end_ms);
+        }
+        if let Some(line) = task.summary.as_deref().and_then(|s| s.trim().lines().next()) {
+            detail.push('\n');
+            detail.push_str(line);
+        }
+        Self {
+            kind: Kind::Mcp,
+            title: task.name.clone(),
+            detail,
+            status: mcp_status(task, running),
+            start: task.start_ms,
+        }
+    }
+
+    fn flow(run: &WorkflowRun, state: RunState) -> Self {
+        let mut detail = format!("Workflow · {}", counts_text(run, state));
+        if run.resumed {
+            detail.push_str(" · resumed");
+        }
+        if state != RunState::Running {
+            ended_duration(&mut detail, run.start_ms, run.end_ms);
+        }
+        if !run.description.is_empty() {
+            detail.push('\n');
+            detail.push_str(&run.description.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        let status = Status {
+            state: match state {
+                RunState::Running => State::Running,
+                RunState::Completed => State::Finished,
+                RunState::Failed | RunState::Stopped => State::Stopped,
+                RunState::Unknown => State::Unknown,
+            },
+            word: state.word(),
+            why: state.why(run),
+        };
+        let title = if run.name.is_empty() { "Workflow".into() } else { run.name.clone() };
+        Self { kind: Kind::Flow, title, detail, status, start: run.start_ms }
     }
 
     pub fn has_timer(&self) -> bool {
-        self.status.active() && self.start.is_some()
+        self.active()
     }
 
     pub fn detail_rect(frame: Rect) -> Rect {
@@ -97,7 +188,7 @@ impl Card {
         Rect::new(frame.x + inset, frame.y + HEAD, (frame.w - 2.0 * inset).max(1.0), frame.h - HEAD - BOTTOM)
     }
 
-    pub fn paint_heading(&self, p: &mut Painter, pal: &Palette, frame: Rect, hot: bool, opens: bool) {
+    pub fn paint_heading(&self, p: &mut Painter, pal: &Palette, frame: Rect, hot: bool, opens: bool, expanded: bool) {
         p.frame(frame, 7.0, if hot { pal.hover } else { pal.pane }, pal.line);
         let mut label = format!("{}  {}", self.status.mark(), self.status.word);
         if let Some(start) = self.start.filter(|_| self.status.active())
@@ -115,6 +206,15 @@ impl Card {
             State::Unknown => pal.text,
         };
         let y = frame.y + HEAD / 2.0;
+        if self.kind != Kind::Agent {
+            p.text_center(
+                Face::Semibold,
+                12.0,
+                Rect::new(frame.x, frame.y, INSET, HEAD),
+                if expanded { "▾" } else { "▸" },
+                ink,
+            );
+        }
         p.text(Face::Semibold, 13.0, detail.x, y, &title, ink, detail.w - sw);
         p.text(Face::Ui, 11.5, detail.right() - sw, y, &label, pal.muted, sw);
     }
@@ -153,7 +253,10 @@ mod tests {
             agent("older-running", Some("2026-11-30T00:00:00.010Z"), false),
         ];
         model.set_listed([("older-running".into(), Listed::Running)].into());
-        assert_eq!(ordered(&model).into_iter().map(|(i, _, _)| i).collect::<Vec<_>>(), [2, 5, 4, 3, 1, 0]);
+        assert_eq!(
+            entries(&model).into_iter().map(|(e, _)| e).collect::<Vec<_>>(),
+            [2, 5, 4, 3, 1, 0].map(Entry::Agent)
+        );
     }
 
     #[test]
@@ -173,9 +276,9 @@ mod tests {
         ];
         model.agents[1].end = Some((AgentEnd::Finished, EndSource::Notification));
         model.set_listed([("running".into(), Listed::Running)].into());
-        let order = ordered(&model);
-        assert_eq!(order.iter().map(|(i, _, _)| *i).collect::<Vec<_>>(), [2, 0, 1]);
-        assert_eq!(order[1].2.word, "Waiting");
-        assert!(Card::new(order[1].1, order[1].2).has_timer(), "a waiting agent still counts its time");
+        let order = entries(&model);
+        assert_eq!(order.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [2, 0, 1].map(Entry::Agent));
+        assert_eq!(order[1].1.status.word, "Waiting");
+        assert!(order[1].1.has_timer(), "a waiting agent still counts its time");
     }
 }

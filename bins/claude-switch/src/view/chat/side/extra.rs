@@ -118,59 +118,47 @@ impl Details {
         }
     }
 
-    /// MCP tasks (OpenCode jobs and other server-side tasks) under the agents, numbered after
-    /// them: they are agents at work too, and the owner looks for them there (2026-12-01).
-    pub(super) fn mcp_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32) {
-        if f.model.mcp_tasks.is_empty() {
-            return;
+    pub(super) fn mcp_body(
+        &self,
+        out: &mut Lines,
+        p: &mut Painter,
+        f: &Frame<'_>,
+        width: f32,
+        task: &McpTask,
+        index: usize,
+    ) {
+        let key = Key::Mcp(task.id.clone());
+        let running = f.model.mcp_running(task);
+        let top = out.height;
+        let mut text = format!("Server task {}", task.job);
+        if running && opencode(task) {
+            text.push_str("\nIts output streams in the Workers tab.");
+        } else if running {
+            text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
+        } else if let Some(summary) = &task.summary {
+            text.push('\n');
+            text.push_str(summary);
+        } else if task.status == McpStatus::Stopped {
+            text.push_str("\nStopped before it ended; there is no result.");
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|n| i64::try_from(n.as_millis()).ok());
-        out.push(22.0, Line::Heading("MCP tasks"));
-        for (i, task) in f.model.mcp_tasks.iter().enumerate() {
-            let index = f.model.agents.len() + i;
-            let key = Key::Mcp(task.id.clone());
-            let expanded = self.expanded.contains(&key);
-            let running = f.model.mcp_running(task);
-            out.push(
-                ROW,
-                Line::Header { label: task.name.clone(), index, expanded, active: running, split: true, opens: true },
-            );
-            let gone = task.status == McpStatus::Running && !running;
-            out.push(17.0, Line::ShellMeta(format!("{} · {}", task.id, mcp_status(task, now, gone))));
-            if !expanded {
-                continue;
+        if let Some(result) = &task.result {
+            let head: Vec<&str> = result.lines().filter(|l| !l.trim().is_empty()).take(4).collect();
+            if !head.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&head.join("\n"));
             }
-            let top = out.height - 17.0;
-            let mut text = format!("Server task {}", task.job);
-            if running && opencode(task) {
-                text.push_str("\nIts output streams in the Workers tab.");
-            } else if running {
-                text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
-            } else if let Some(summary) = &task.summary {
-                text.push('\n');
-                text.push_str(summary);
-            } else if task.status == McpStatus::Stopped {
-                text.push_str("\nStopped before it ended; there is no result.");
-            }
-            if let Some(result) = &task.result {
-                let head: Vec<&str> = result.lines().filter(|l| !l.trim().is_empty()).take(4).collect();
-                if !head.is_empty() {
-                    text.push_str("\n\n");
-                    text.push_str(&head.join("\n"));
-                }
-            }
-            out.detail(p, width, text);
-            let mut actions = Vec::new();
-            if task.result.is_some() {
-                actions.push(("Full result", Part::Full));
-            }
-            if opencode(task) {
-                actions.push(("Output", Part::Workers));
-            }
-            actions.push(("Show call", Part::Call));
-            out.push(ROW, Line::Actions(index, actions));
-            self.reveal(out, &key, top);
         }
+        out.detail(p, width, text);
+        let mut actions = Vec::new();
+        if task.result.is_some() {
+            actions.push(("Full result", Part::Full));
+        }
+        if opencode(task) {
+            actions.push(("Output", Part::Workers));
+        }
+        actions.push(("Show call", Part::Call));
+        out.push(ROW, Line::Actions(index, actions));
+        self.reveal(out, &key, top);
     }
 }
 
@@ -186,32 +174,14 @@ pub(super) fn open_result(pane: &mut Pane, id: &str) -> bool {
     let status = match task.status {
         McpStatus::Failed => "failed",
         McpStatus::Stopped => "stopped",
-        _ => "completed",
+        McpStatus::Completed => "completed",
+        McpStatus::Reported => "reported",
+        McpStatus::Running => "running",
     };
     let title = format!("{} · result", task.name);
     let subtitle = format!("MCP task {} · {status} · from the transcript", task.id);
     pane.ui.open_text(title, subtitle, result);
     true
-}
-
-/// `gone`: no end was recorded and the Claude Code that started it is gone, so it reads "Not
-/// reported", without a growing time.
-pub(super) fn mcp_status(task: &McpTask, now: Option<i64>, gone: bool) -> String {
-    if gone {
-        return "Not reported".into();
-    }
-    let status = match task.status {
-        McpStatus::Running => "Running",
-        McpStatus::Completed => "Completed",
-        McpStatus::Failed => "Failed",
-        McpStatus::Stopped => "Stopped",
-        McpStatus::Reported => "Reported",
-    };
-    let end = if task.status == McpStatus::Running { now } else { task.end_ms };
-    match task.start_ms.zip(end).and_then(|(a, b)| b.checked_sub(a)).filter(|&v| v >= 0) {
-        Some(ms) => format!("{status} · {}", mdshared_app::fmt::duration((ms / 1000) as u64)),
-        None => status.into(),
-    }
 }
 
 pub(super) fn open_full(pane: &mut Pane, id: ItemId) -> bool {

@@ -775,7 +775,7 @@ naming another session first, or a file whose recorded folder differs, keeps the
 not yet routed, marked seen or restored.
 
 Session view has six pages over the incremental transcript reader: Conversation, Tasks, Agents,
-Shells, Files and Outputs (Agents, like Chat's, is a Details page: agent cards, then the MCP tasks).
+Shells, Files and Outputs. Agents is the same list of cards as in Chat's panel.
 In Chat's panel the first tab with something in it shows until the user picks one, and a panel asked
 for by the Shells chip below 900 px stays while another tab is shown. Chat shows the same five beside the conversation in its Details panel. Conversation
 opens on the newest messages and follows appends until the user scrolls back; Jump to latest resumes
@@ -792,10 +792,11 @@ A cursor checkpoint detects a replacement or truncate-and-regrow near the read p
 Transcript lines over 48 MiB are skipped, picture reads respect the same containing-line limit,
 and sidecar metadata over 1 MiB is ignored.
 
-**Agent cards.** Chat's Details › Background and the terminal's Agents page use the same cards:
+**Agent cards.** Chat's panel and the Session view's Agents page list agents, MCP tasks and workflow
+runs together: running and waiting first, then newest start, unknown start last within each group.
+Equal starts keep agents before workflows before MCP tasks, in transcript model order. Agent cards show
 title, type and model when known, depth, tool-call count, elapsed time, last tool and status.
-Click a card to open the agent's transcript. Both lists put running and waiting agents first, then sort each
-group by start time, newest first. Agents without a recorded start go last in their group.
+Click an agent card to open its transcript.
 An update elsewhere in the conversation does not cancel a press on an agent card. Releasing
 over a different agent after the cards move, or after following a different session, opens nothing.
 
@@ -4567,7 +4568,8 @@ and can send a single Down key only at a verified, unblocked, empty CLI prompt w
 “↓ to manage” footer. Otherwise it explains the manual path; it never selects a menu entry or
 stops a process.
 
-**MCP tasks** follow the shells in the same tab. An MCP tool call that Claude Code moved to the
+**MCP tasks** have cards in Agents, without a separate heading. The arrow opens details below
+the card. MCP hit indices stay `agents.len() + i` regardless of display order. An MCP tool call that Claude Code moved to the
 background is known only from what the transcript holds: the call's result naming the task
 ("MCP tool "server/tool" started server-side task JOB. It was moved to the background as task
 ID"), a `<task-notification>` record when it ends (`taskKind: mcp-task`, its status, a summary and
@@ -4578,10 +4580,8 @@ output file for these tasks. A task's name opens its result (at most 64 KiB, as 
 held it) in the viewer, or jumps to its call while it runs; Switch does not stop MCP tasks (the
 CLI's `/tasks` does). Nothing is fetched or asked of a tool.
 
-**Workflow runs** (Ultracode; owner, 2026-12-01) are one expandable row each, among the agent cards
-and above the MCP tasks, in the Session view's Agents page and Chat's Details, with no heading of
-their own: a running run after the running and waiting agents, the others after the finished
-agents (owner, 2026-12-01: a running run sat below finished agents under a heading of its own).
+**Workflow runs** (Ultracode) each have one card among the agents and MCP tasks. The arrow or
+the rest of the card opens the run's details below it.
 The Agents count includes them, and a workflow's agents are in its row and nowhere else (never
 among the ordinary agents).
 Everything comes from files Claude Code already writes
@@ -4612,7 +4612,7 @@ Everything comes from files Claude Code already writes
   agent id (52 keys). The new Workflow call is a new task of the same run id, so the run is one row,
   owned by its newest launch (its time and end); the older launches are folded into it, and of a
   restarted key only the agent that started last is listed, in the place the key first had.
-- Expanded, the row lists the phases (the meta's in order, then the journal's own; a phase with no
+- Expanded, the card lists the phases (the meta's in order, then the journal's own; a phase with no
   agent yet says "not started") with their counts, and each agent under its phase with its mark, label,
   model and, for a running one, its last tool call. Only for an expanded row (and only for agents without a
   result) the agent's own `agent-<id>.jsonl` is read, from its last 256 KiB, for the last call and

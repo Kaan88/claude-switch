@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Agents, MCP tasks and Ultracode workflow runs share one list of cards** in Session view
+  and Chat. Running and waiting work comes first, then the newest start. Expand an MCP task
+  or workflow for details; an OpenCode task's **Output** opens the job in Workers.
+
 - **Chat's effort choices change only this session.** Claude Code saves a typed `/effort <level>`
   as the account's default for every new session; Chat now sets the level in Claude Code's own
   effort panel with its "this session only" key and waits for Claude Code to confirm it, also when
@@ -65,8 +69,6 @@
 - **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
   now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
   instead of always.
-- **Workflow runs sort in with the agents.** A running run is listed with the running agents, a
-  finished one with the finished agents, without a heading of its own.
 - **Workflows and agents launched long ago keep their rows.** A workflow still running whose
   launch lay before the session's last 256 KB disappeared from the Agents page once the tab was read
   again; an old agent's end could be missed the same way. The history before is now scanned for

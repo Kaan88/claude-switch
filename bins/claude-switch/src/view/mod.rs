@@ -646,7 +646,7 @@ impl AppState {
             pane.model.watch_workflows(pane.chat.details.visible_workflows.iter().cloned().collect());
             pane.model.poll();
             if !pane.ui.overlay_open()
-                && let Some(area) = pane.chat.agent_timer_area()
+                && let Some(area) = pane.chat.agent_timer_area(pane.ui.detail_side(), self.session_view.pane_area)
             {
                 cx.request_redraw(area);
             }

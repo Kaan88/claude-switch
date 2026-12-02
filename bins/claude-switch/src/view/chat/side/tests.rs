@@ -344,7 +344,7 @@ fn painted_file_name_and_arrow_are_disjoint_and_removed_markdown_is_not_opened()
     assert_eq!(pane.chat.details.message, Some("The file is no longer available."));
 }
 
-fn mcp_task(offset: u64, id: &str, status: McpStatus, result: Option<&str>) -> McpTask {
+pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result: Option<&str>) -> McpTask {
     McpTask {
         tool: ItemId { offset, block: 0 },
         id: id.into(),
@@ -372,13 +372,18 @@ fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
 }
 
 #[test]
-fn mcp_tasks_list_under_the_agents_and_open_their_result_or_their_call() {
+fn mcp_tasks_are_cards_among_the_agents() {
     let demo = crate::demo::Transcript::new_chat().unwrap();
     let app = AppState::new(crate::source::Source::Demo, None, Default::default());
     let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
     pane.chat.side = Side::Agents;
     pane.chat.layout.side = Rect::new(0.0, 0.0, 280.0, 500.0);
-    pane.model.agents.clear();
+    pane.model.agents = vec![Subagent {
+        id: "finished".into(),
+        end: Some((AgentEnd::Finished, EndSource::Result)),
+        started_at: Some("2026-11-30T00:00:00Z".into()),
+        ..Default::default()
+    }];
     pane.model.mcp_tasks = vec![
         mcp_task(4, "krunning", McpStatus::Running, None),
         mcp_task(2, "kdone", McpStatus::Completed, Some("# Report\n\nAll **done**.")),
@@ -392,14 +397,22 @@ fn mcp_tasks_list_under_the_agents_and_open_their_result_or_their_call() {
         details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame)
     };
     let hits = draw(details, model);
-    assert_eq!(hits.len(), 4, "each task has an arrow and a name");
+    assert_eq!(hits.len(), 5, "one agent and two hits per MCP card");
+    assert_eq!(hits[0].0.y, 64.0, "the running MCP card starts immediately, without an MCP heading");
+    assert!(details.visible_agent_timer);
+    for ((_, target), (i, part)) in
+        hits.iter().zip([(1, Part::Open), (1, Part::Expand), (0, Part::Open), (2, Part::Open), (2, Part::Expand)])
+    {
+        assert_eq!(*target, Target::Chat(Control::Detail(hit(model, Side::Agents, i, part))));
+    }
     let shells = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Shells, model, demo.cwd(), None);
     assert!(
         details.draw(&mut Painter::new(&mut Bitmap::new(280, 500), &mut Gfx::new(), 1.0), &DARK, shells).is_empty(),
         "not under the shells any more"
     );
-    let action =
-        |details: &Details, i, part| details.action(model, TAB, Side::Agents, hit(model, Side::Agents, i, part));
+    let action = |details: &Details, i: usize, part| {
+        details.action(model, TAB, Side::Agents, hit(model, Side::Agents, model.agents.len() + i, part))
+    };
     assert_eq!(
         action(details, 0, Part::Open),
         Some(Action::Jump(ItemId { offset: 4, block: 0 })),
@@ -411,8 +424,8 @@ fn mcp_tasks_list_under_the_agents_and_open_their_result_or_their_call() {
     let Some(Action::Expand(key)) = action(details, 1, Part::Expand) else { panic!("expected a disclosure") };
     details.toggle(key);
     let expanded = draw(details, model);
-    let full = hit(model, Side::Agents, 1, Part::Full);
-    let call = hit(model, Side::Agents, 1, Part::Call);
+    let full = hit(model, Side::Agents, 2, Part::Full);
+    let call = hit(model, Side::Agents, 2, Part::Call);
     assert!(expanded.iter().any(|(_, t)| *t == Target::Chat(Control::Detail(full))));
     assert!(expanded.iter().any(|(_, t)| *t == Target::Chat(Control::Detail(call))));
     assert_eq!(action(details, 1, Part::Call), Some(Action::Jump(ItemId { offset: 2, block: 0 })));
@@ -427,10 +440,12 @@ fn mcp_tasks_list_under_the_agents_and_open_their_result_or_their_call() {
 #[test]
 fn an_mcp_tasks_running_time_and_missing_last_step_are_said_plainly() {
     let running = mcp_task(1, "krun", McpStatus::Running, None);
-    assert_eq!(extra::mcp_status(&running, Some(61_000), false), "Running · 1:00");
-    assert_eq!(extra::mcp_status(&running, None, false), "Running");
+    use crate::view::agent_card::Card;
+    let card = Card::mcp(&running, true);
+    assert!(card.has_timer());
+    assert_eq!(card.detail, "MCP task · krun");
     let stopped = McpTask { result: None, summary: None, ..mcp_task(1, "kstop", McpStatus::Stopped, None) };
-    assert_eq!(extra::mcp_status(&stopped, None, false), "Stopped · 2:05");
+    assert_eq!(Card::mcp(&stopped, false).detail, "MCP task · kstop · 2:05");
 }
 
 #[test]
@@ -693,5 +708,5 @@ fn an_mcp_task_of_a_claude_code_that_is_gone_is_not_reported_running() {
     assert!(!m.mcp_running(&task), "started before this process: it never ends");
     m.set_agent_parent(Parent::Exited);
     assert!(!m.mcp_running(&task));
-    assert_eq!(extra::mcp_status(&task, Some(9_000_000), true), "Not reported");
+    assert_eq!(crate::view::agent_card::mcp_status(&task, false).why, "Not reported");
 }

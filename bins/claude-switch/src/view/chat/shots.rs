@@ -997,7 +997,7 @@ fn agent_state_shots() {
         let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
         ui.draw(&mut p, &pal, Rect::new(0.0, 0.0, w, h), &mut model, (-1.0, -1.0), Instant::now(), false);
-        // The page itself is Details' (as in Chat's panel): the cards, then the MCP tasks.
+        // The page itself is Details' (as in Chat's panel): one list of cards.
         let mut details = super::side::Details::default();
         let frame = super::side::Frame::page(
             0,
@@ -1009,6 +1009,25 @@ fn agent_state_shots() {
         );
         details.draw(&mut p, &pal, frame);
         bmp.write_png(&dir.join(format!("10-agents-page-{theme}.png"))).unwrap();
+        let mut task =
+            super::side::tests::mcp_task(71, "build", claude_switch_core::transcript::McpStatus::Running, None);
+        task.start_ms = Some(
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 65_000,
+        );
+        model.mcp_tasks.push(task);
+        model.revision += 1;
+        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+        ui.draw(&mut p, &pal, Rect::new(0.0, 0.0, w, h), &mut model, (-1.0, -1.0), Instant::now(), false);
+        let frame = super::side::Frame::page(
+            0,
+            Rect::new(0.0, 31.0, w, h - 31.0),
+            super::Side::Agents,
+            &model,
+            demo.cwd(),
+            None,
+        );
+        details.draw(&mut p, &pal, frame);
+        bmp.write_png(&dir.join(format!("10-running-mcp-{theme}.png"))).unwrap();
     }
 }
 
@@ -1065,8 +1084,10 @@ fn workflow_shots() {
         settle(&mut pane(&mut st, id).model, &|m| m.workflows.len() == 3);
         pane(&mut st, id).chat.side = super::Side::Agents;
         pane(&mut st, id).chat.side_picked = true;
+        // An explicit reveal keeps the panel visible below its automatic width breakpoint.
+        pane(&mut st, id).chat.side_reveal = true;
         let later = shots::show(&mut st, id, shots::IDLE, now);
-        for (size, label) in [(WIDE, "wide"), (NARROW, "narrow")] {
+        for (size, label) in [(WIDE, "wide"), (NARROW_150, "narrow")] {
             shots::settled_at(&mut st, later, size)
                 .write_png(&dir.join(format!("12-workflows-collapsed-{label}-{theme}.png")))
                 .unwrap();
@@ -1079,7 +1100,7 @@ fn workflow_shots() {
             m.workflows.iter().flat_map(|r| r.agents()).any(|a| a.id == IME && a.last_tool.is_some())
         });
         let later = shots::show(&mut st, id, shots::IDLE, later);
-        for (size, label) in [(WIDE, "wide"), (NARROW, "narrow")] {
+        for (size, label) in [(WIDE, "wide"), (NARROW_150, "narrow")] {
             shots::settled_at(&mut st, later, size)
                 .write_png(&dir.join(format!("12-workflows-open-{label}-{theme}.png")))
                 .unwrap();

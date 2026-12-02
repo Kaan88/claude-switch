@@ -1,7 +1,7 @@
 //! Details rows are a read-only projection of the current pane's transcript.
 mod extra;
 mod paint;
-mod workflows;
+pub(in crate::view) mod workflows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -277,16 +277,28 @@ impl Details {
 
     /// The tooltip of an agent's row: its state and where that was read, or why nothing tells.
     pub(in crate::view) fn tip(model: &Model, hit: Hit) -> Option<String> {
-        if let (Some(at), Part::WfAgent(hash)) = (hit.flow, hit.part)
-            && hit.side == Side::Agents
-            && hit.current(model)
-        {
-            return Self::workflow_tip(model, at, hash);
-        }
-        if hit.side != Side::Agents || hit.part != Part::Open || hit.flow.is_some() || !hit.current(model) {
+        if hit.side != Side::Agents || !hit.current(model) {
             return None;
         }
-        let status = model.agent_status(model.agents.get(hit.index)?);
+        if let Some(at) = hit.flow {
+            return match hit.part {
+                Part::WfAgent(hash) => Self::workflow_tip(model, at, hash),
+                Part::Expand => {
+                    let run = model.workflows.iter().find(|run| run.at == at)?;
+                    Some(workflows::run_state(model, run).why(run).into())
+                }
+                _ => None,
+            };
+        }
+        if hit.part != Part::Open {
+            return None;
+        }
+        let status = if let Some(agent) = model.agents.get(hit.index) {
+            model.agent_status(agent)
+        } else {
+            let task = model.mcp_tasks.get(hit.index - model.agents.len())?;
+            crate::view::agent_card::mcp_status(task, model.mcp_running(task))
+        };
         Some(format!("{}. {}", status.word, status.why))
     }
 
@@ -302,7 +314,7 @@ impl Details {
             (_, Part::Fold) => Some(Action::Fold(side)),
             (Side::Tasks, Part::Expand) => Some(Action::Expand(task_key(i, &model.tasks.get(i)?.content))),
             (Side::Tasks, Part::Open) => model.tasks.get(i).and(plan_update(model)).map(Action::Jump),
-            // An MCP task (an OpenCode job, say) is listed with the agents, after them.
+            // MCP indices follow agent indices regardless of the cards' display order.
             (Side::Agents, part) if i >= model.agents.len() => {
                 self.mcp_action(model.mcp_tasks.get(i - model.agents.len())?, part)
             }
@@ -489,6 +501,6 @@ fn changed_files(model: &Model, cwd: &Path) -> Vec<ChangedFile> {
 const REWOUND: &str = "from a rewound turn";
 
 #[cfg(test)]
-mod tests;
+pub(in crate::view) mod tests;
 #[cfg(test)]
 pub(in crate::view) mod workflow_tests;
