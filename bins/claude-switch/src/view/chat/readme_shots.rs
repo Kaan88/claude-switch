@@ -69,11 +69,24 @@ fn frame(st: &mut AppState, anim: &mut Animator, now: Instant) -> Bitmap {
 
 /// [`frame`] for a window of another size.
 pub(crate) fn frame_at(st: &mut AppState, anim: &mut Animator, now: Instant, size: Size) -> Bitmap {
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new((size.w * size.scale) as u32, (size.h * size.scale) as u32);
+    frame_onto(st, anim, now, size, &mut gfx, &mut bmp);
+    bmp
+}
+
+/// [`frame_at`] onto a bitmap that keeps what was drawn before, as the window's does.
+pub(crate) fn frame_onto(
+    st: &mut AppState,
+    anim: &mut Animator,
+    now: Instant,
+    size: Size,
+    gfx: &mut Gfx,
+    bmp: &mut Bitmap,
+) {
     let Size { w, h, scale } = size;
     let window = Rect::new(0.0, 0.0, w, h);
-    let mut gfx = Gfx::new();
-    let mut bmp = Bitmap::new((w * scale) as u32, (h * scale) as u32);
-    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    let mut p = Painter::new(bmp, gfx, scale);
     anim.begin_frame(now);
     let pal = *st.pal();
     st.hits.clear();
@@ -107,7 +120,6 @@ pub(crate) fn frame_at(st: &mut AppState, anim: &mut Animator, now: Instant, siz
     }
     dialogs::draw_with(st, anim, now, &mut p, window, 1.0);
     anim.end_frame();
-    bmp
 }
 
 /// A frame after the window's animations (tab marks, fades) have settled.
@@ -447,5 +459,67 @@ fn readme_screenshots() {
         let cols = tab(&mut st, id).term.screen.cols();
         tab(&mut st, id).term.feed(terminal_text(cols).as_bytes());
         save(dir, "terminal.png", &settled(&mut st, now));
+    }
+}
+
+/// A key that only types draws the message box's text field alone (`typing::KeyFrame::Field`):
+/// the window it leaves is, pixel for pixel, the one a whole frame draws; and a key that changes
+/// more of the box (its first character arms Send, a new row grows the box) is refused, for the
+/// whole frame.
+#[test]
+fn a_typing_frame_draws_the_field_alone_and_leaves_the_window_a_whole_frame_draws() {
+    let demo = crate::demo::Transcript::new_showcase(None).unwrap();
+    for dark in [true, false] {
+        let (mut st, id) = chat_window(dark, &demo);
+        let now = Instant::now();
+        let size = Size { w: 1000.0, h: 700.0, scale: 1.0 };
+        let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((size.w * size.scale) as u32, (size.h * size.scale) as u32));
+        let mut anim = Animator::new();
+        let type_text = |st: &mut AppState, text: &str| {
+            tab(st, id).pane.as_mut().unwrap().chat.insert_text(text);
+            st.chat_editor_changed();
+        };
+        let whole = |st: &mut AppState, gfx: &mut Gfx, bmp: &mut Bitmap, anim: &mut Animator| {
+            for k in 0..3 {
+                frame_onto(st, anim, now + Duration::from_millis(16 * k), size, gfx, bmp);
+            }
+            frame_onto(st, anim, now + Duration::from_secs(1), size, gfx, bmp);
+        };
+        type_text(&mut st, "Fix the tile");
+        whole(&mut st, &mut gfx, &mut bmp, &mut anim);
+        let field = st.chat_field_rect().expect("the message box's field");
+        type_text(&mut st, " cache");
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
+            p.clip(field);
+            assert!(st.draw_chat_field_with(&mut p, field, true), "dark {dark}: the field alone");
+        }
+        let (mut gfx2, mut fresh) =
+            (Gfx::new(), Bitmap::new((size.w * size.scale) as u32, (size.h * size.scale) as u32));
+        whole(&mut st, &mut gfx2, &mut fresh, &mut Animator::new());
+        let differ = bmp.pixels.iter().zip(&fresh.pixels).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "dark {dark}: the field frame left the window as a whole frame draws it");
+
+        // Emptied, Send is no longer armed: the box changes beyond its field.
+        let all = tab(&mut st, id).pane.as_ref().unwrap().chat.editor.text.len();
+        let chat = &mut tab(&mut st, id).pane.as_mut().unwrap().chat;
+        chat.editor.move_to(0, false);
+        chat.editor.move_to(all, true);
+        chat.insert_text("x");
+        chat.editor.move_to(0, false);
+        chat.editor.move_to(1, true);
+        chat.editor.delete_selection();
+        st.chat_editor_changed();
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
+            assert!(!st.draw_chat_field_with(&mut p, field, true), "an emptied box is drawn whole");
+        }
+        whole(&mut st, &mut gfx, &mut bmp, &mut anim);
+        // A draft that wraps onto a new row grows the box: drawn whole.
+        type_text(&mut st, "a");
+        whole(&mut st, &mut gfx, &mut bmp, &mut anim);
+        type_text(&mut st, &" word".repeat(60));
+        let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
+        assert!(!st.draw_chat_field_with(&mut p, field, true), "a new row is drawn whole");
     }
 }

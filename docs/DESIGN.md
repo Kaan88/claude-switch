@@ -1043,10 +1043,21 @@ every poll. The tick that polls it and runs Chat's gate (`session_tick`) runs af
 event, message and wake that leads to a frame, never inside a draw: a redraw asked for from a draw
 starts the next frame at once, and animation frames (a caret, a spinner) need no tick. A typed key
 and terminal output are the exception (owner, 2026-12-02: "text input must be smooth, always"):
-a key does only its input work and draws (the whole window for the composer, the terminal's
-region for bytes sent to the terminal, whose echo then draws the rows it changed), and its tick,
+a key does only its input work and draws (the composer's text field alone for a key that typed,
+deleted or moved the caret or selection there, the terminal's region for bytes sent to the
+terminal, whose echo then draws the rows it changed), and its tick,
 the attention and usage checks and a held handover run at a wake right after that frame
-(`typing.rs`); terminal output draws its rows first and ticks the same way. While keys keep coming
+(`typing.rs`); terminal output draws its rows first and ticks the same way. The field-only frame
+(`KeyFrame::Field`, `draw_chat_field`) paints the field's rectangle on the box's ground with its
+text, caret, selection and placeholder, and touches nothing else (the window's other hits stay);
+it draws only when the window is as the last whole frame left it but for that text: nothing over
+it (dialog, menu, palette, popup, tooltip, toast, picture or Session overlay), no other damage in
+the same frame, the field where it was, the draft on as many rows as the box was laid out for, no
+command or file list, and the same notice, Send look (something to send or not), shell mode,
+attachments, lock and next-prompt chip as that frame drew (`composer::FieldBasis`). Otherwise the
+whole window is drawn (a frame that had asked for the field alone asks for a whole one at once).
+A test draws a field-only frame over a whole one and compares it pixel for pixel with a fresh
+whole frame, in both themes. While keys keep coming
 (400 ms after the last), those ticks run at most every 100 ms, so an Enter that sends waits at
 most that long for the gate. `CLAUDE_SWITCH_KEYTRACE=<file>` writes each key's time from arrival
 to its frame (and a terminal key's to the frame of its echo) with what ran meanwhile, and

@@ -102,7 +102,7 @@ the window was not launched, so frames per second before and after were not meas
     `advance_submission_in_tab`, 2.7 ms), the question card's sync 2.6 ms, `screen_asks` 1.9 ms,
     the next-prompt read 1.0 ms, the rest under 0.3 ms each. Making the decision once per tick
     would be the next cheap step.
-  - `_damage` is still ignored: a frame repaints the whole window (the host clips to the damage).
+  - The damage is still ignored but in one case: a frame repaints the whole window (the host clips to the damage), except a typing key's frame of Chat's message box field (2026-12-02, "Composer-only repaint").
     Drawing only the damage touches every draw path; not started.
 - Done (review F34): a goal's first scan (4 ms slices on the window thread) no longer counts toward the ten-minute background wait; the slice size is unchanged.
 - Done (c80ea25): `goal_tick` ran per frame and `auto_handover_reached` read and parsed the
@@ -543,11 +543,25 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
     7.3 → 6.3 ms under load, p99 46 → 9 ms and max 91 → 15 ms under load; the key's own frame
     3.1 → 2.1 ms (the terminal's region only).
   Not measured: a real window with Claude tabs (the owner's case; a measuring run with the owner's
-  data would have needed a second Switch on the owner's accounts). Left: the frame is now the whole cost of
-  a composer key (3 to 6 ms at 1600x1000 to 2560x1400, the whole window repainted); drawing only
-  the composer box needs Chat's flow and popup checks moved before the draw (`draw_chat_with`
-  re-lays the box when the draft's rows change), not done to keep Chat's composer files apart from
-  the `json-mode` branch. Not seen in the running app with real tabs.
+  data would have needed a second Switch on the owner's accounts). The frame was then the whole
+  cost of a composer key (3 to 6 ms, the whole window repainted); done since (below, "Composer-only
+  repaint"). Not seen in the running app with real tabs.
+- **Composer-only repaint** (owner, 2026-12-02: "a key does only input work"; done 2026-12-02 on
+  `ultracode`). A key that types, deletes or moves the caret or selection in Chat's message box
+  asks for its text field only (`typing::KeyFrame::Field`), and the frame draws that field alone on
+  the box's ground (`draw_chat_field`) when the window is as the last whole frame left it but for
+  the text (no overlay, no other damage, the same rows, no command or file list, the same notice,
+  Send look, shell mode and attachments); else the whole window, as before. Numbers (release,
+  `--demo`, window 1600x1000, `tools/keybench.ps1` 200 letters and 200 Backspaces at 50 ms, twice
+  each; "load" = 28 busy jobs on 28 logical cores), before → after, both binaries built from this
+  branch: key to frame median 4.42/4.27 → 0.15/0.13 ms idle, p99 5.41/4.81 → 0.47/0.71 ms, max
+  6.55/6.81 → 1.63/2.02 ms; under load median 4.98/4.93 → 0.27/0.28 ms, p99 7.18/6.04 →
+  0.67/0.61 ms, max 9.45/7.55 → 5.56/2.81 ms; the frame itself median 4.32 → 0.08 ms idle and
+  4.87 → 0.12 ms under load. The handler stays at 0.01 to 0.03 ms. The slow keys left are the
+  ones that change more than the field (the first character arms Send, the last Backspace empties
+  the box), drawn whole. Tested: a field-only frame drawn over a whole frame matches a fresh whole
+  frame pixel for pixel in both themes, and an emptied box and a new row are drawn whole. Not seen
+  in the running app with real Claude tabs (the demo's Chat tab only, through the bench).
 
 - Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds (`docs/toolkit-suggestions-2026-12.md`). Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
 

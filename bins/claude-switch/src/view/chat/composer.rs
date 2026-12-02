@@ -7,6 +7,44 @@ use super::{Chat, Chip, Control, Drawer, Gate, commands, editor, paint::button, 
 use crate::state::Target;
 use crate::view::look;
 
+/// What the last full frame drew the message box with, for a field-only frame: the field is drawn
+/// with the same placeholder, caret focus and agent colour, and only while the rest of the box
+/// would come out the same.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FieldLook {
+    pub focused: bool,
+    pub wide: bool,
+    pub stop: Option<bool>,
+    pub welcome: bool,
+    pub agent: Option<(String, mdshared_ui::gfx::Rgb)>,
+    pub basis: FieldBasis,
+}
+
+/// What of the box besides its field a key can change: the notice, whether Send is armed for
+/// something to send, the shell mode, the attachments, a lock and the next prompt's chip.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FieldBasis {
+    notice: Option<&'static str>,
+    something: bool,
+    shell: bool,
+    chips: usize,
+    locked: bool,
+    next_prompt: bool,
+}
+
+impl FieldBasis {
+    pub(super) fn of(chat: &Chat, info: &ChatInfo) -> Self {
+        FieldBasis {
+            notice: chat.notice(info),
+            something: !chat.editor.text.trim().is_empty() || !chat.chips.is_empty(),
+            shell: chat.shell_mode,
+            chips: chat.chips.len(),
+            locked: chat.locked(),
+            next_prompt: chat.popups.next_prompt.is_some(),
+        }
+    }
+}
+
 pub(super) struct Draw<'a> {
     pub pal: &'a Palette,
     pub focused: bool,
@@ -313,6 +351,14 @@ impl Draw<'_> {
         suggestions: Option<Suggestions>,
         popup: Option<popups::Plan>,
     ) {
+        chat.field_look = Some(FieldLook {
+            focused: self.focused,
+            wide: self.wide,
+            stop: self.stop,
+            welcome: self.welcome,
+            agent: self.agent.clone(),
+            basis: FieldBasis::of(chat, info),
+        });
         let l = chat.layout;
         let clip = p.clip(l.composer);
         // A raised box: with the keyboard its border is a little stronger, not the accent.
@@ -334,6 +380,12 @@ impl Draw<'_> {
         } else if let Some(popup) = popup {
             self.popup(p, chat, popup);
         }
+    }
+
+    /// The text field alone, on the box's ground: a key's field-only frame (`draw_chat_field`).
+    pub fn field(mut self, p: &mut Painter, chat: &mut Chat) {
+        p.fill(chat.layout.editor, look::raised(self.pal));
+        self.editor(p, chat);
     }
 
     /// The `@` file list or the Ctrl+R prompt search, drawn like the command list.

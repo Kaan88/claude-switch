@@ -594,7 +594,12 @@ impl AppState {
                 self.chat_control(cx, Control::Send);
                 false
             }
-            name => chat.editor_key(&pane.model, name, mods, k.text.as_deref()),
+            name => {
+                // Typing, deleting, moving the caret or the selection: the field alone is drawn
+                // when that is all that changed (`typing::KeyFrame::Field`).
+                self.typing.frame = crate::typing::KeyFrame::Field;
+                chat.editor_key(&pane.model, name, mods, k.text.as_deref())
+            }
         };
         if changed {
             self.chat_editor_changed();
@@ -628,6 +633,7 @@ impl AppState {
         if !chat.locked() {
             chat.insert_text(text);
             self.chat_editor_changed();
+            self.typing.frame = crate::typing::KeyFrame::Field;
         }
         true
     }

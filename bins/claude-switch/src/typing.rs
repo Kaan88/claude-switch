@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::Cx;
 
 use crate::state::{AppState, Msg};
@@ -26,6 +27,10 @@ pub enum KeyFrame {
     All,
     /// Only bytes for the terminal: its region is drawn (its echo draws the rows it changes).
     Terminal,
+    /// Only Chat's message box text changed (typed, deleted, the caret or the selection moved):
+    /// its text field is drawn alone, when the frame finds the box as the last full frame left
+    /// it (`view::chat::paint`, `draw_chat_field`), else the whole window.
+    Field,
 }
 
 #[derive(Default)]
@@ -37,6 +42,8 @@ pub struct Typing {
     pub last_key: Option<Instant>,
     pub last_tick: Option<Instant>,
     pub frame: KeyFrame,
+    /// The text field a field-only frame was asked for; the next frame takes it.
+    pub field: Option<Rect>,
 }
 
 impl Typing {

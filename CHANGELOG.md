@@ -10,6 +10,9 @@
 - **A tab that Claude Code still compacts by itself says so.** With automatic handover on, a tab
   started before it was turned on keeps Claude Code's own compaction until it is reopened; it now
   tells you once, in its message box.
+- **A key in the message box draws only the box's text.** Typing, deleting or moving the caret
+  repaints just the text field instead of the whole window: about 0.15 ms from key to screen
+  instead of 4 to 5 ms, and 0.3 ms instead of 5 ms with every core busy.
 - **Typing is immediate again, also under load.** A key in the message box or the terminal does
   only its own work before it is drawn. Since 0.1.10 every key in the message box saved the open
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks

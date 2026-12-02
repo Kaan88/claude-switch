@@ -421,6 +421,10 @@ pub struct Chat {
     /// The tab runs with Claude Code's own compaction while automatic handover is on (it started
     /// before the setting was): said once in the composer until dismissed (`auto_handover`).
     pub unwatched: bool,
+    /// The draft's rows the box was last laid out for, and what the last full frame drew the box
+    /// with: a field-only frame draws when both still hold (`paint::draw_chat_field`).
+    laid_lines: usize,
+    field_look: Option<composer::FieldLook>,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,

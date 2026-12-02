@@ -67,6 +67,7 @@ impl AppState {
         );
         // The draft's wrapped rows as last flowed; `draw_chat` flows again first and re-lays.
         let lines = chat.editor.rows.len().max(1);
+        chat.laid_lines = lines;
         let left = composer::left_group(&composer::chips_of(&self.config.chat));
         // A session with no message yet has its box in the middle, under a greeting.
         let welcome = chat.welcome(&pane.model);
@@ -93,6 +94,84 @@ impl AppState {
         super::screen_context::place(chat, scale);
         self.session_view.pane_area = chat.layout.conversation;
         chat.layout.drawer
+    }
+
+    /// The message box's text field of the tab shown, where a key's field-only frame draws.
+    pub fn chat_field_rect(&self) -> Option<Rect> {
+        let pane = self.tabs.shown()?.pane.as_ref()?;
+        let field = pane.chat.layout.editor;
+        (self.chat_active() && !pane.chat.question.docked() && field.w > 0.0 && field.h > 0.0).then_some(field)
+    }
+
+    /// The frame of a key that only changed the message box's text (owner, 2026-12-02: "a key
+    /// does only input work"): the text field alone, on the box's own ground, with its caret,
+    /// selection and placeholder. False, with nothing drawn, unless the window is as the last
+    /// full frame left it but for that text: nothing over it (dialog, menu, palette, popup,
+    /// tooltip, toast, overlay), the field where it was, the draft on as many rows, no command
+    /// or file list, and the same notice, Send look, shell mode and attachments. The chips, Send
+    /// and the notices drawn from the draft come with the next full frame, which the deferred
+    /// tick asks for when they change.
+    pub fn draw_chat_field(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, field: Rect) -> bool {
+        self.draw_chat_field_with(p, field, cx.focused())
+    }
+
+    /// [`draw_chat_field`](Self::draw_chat_field) without a window, in one that has the keyboard
+    /// when `window_focused`.
+    pub fn draw_chat_field_with(&mut self, p: &mut Painter, field: Rect, window_focused: bool) -> bool {
+        if !self.chat_active()
+            || !self.nothing_over()
+            || self.picture_overlay()
+            || self.usage.popup.open
+            || self.undo_hide.is_some()
+            || self.tip.shown().is_some()
+            || !self.toasts.is_empty()
+        {
+            return false;
+        }
+        let focused = window_focused && self.chat_takes_input();
+        let pal = *self.pal();
+        let hover = self.hover;
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return false };
+        if pane.ui.overlay_open() {
+            return false;
+        }
+        let chat = &mut pane.chat;
+        let Some(look) = chat.field_look.clone() else { return false };
+        if chat.layout.editor != field
+            || chat.question.docked()
+            || chat.layout.suggestions != Rect::default()
+            || look.focused != focused
+        {
+            return false;
+        }
+        let width = composer::editor_text_width(field, chat.shell_mode);
+        chat.editor.flow(p, width, field.h);
+        if chat.editor.rows.len().max(1) != chat.laid_lines
+            || chat.suggestion_plan(&self.win_file.chat_pins).is_some()
+            || chat.popup_plan(&pane.model).is_some()
+            || composer::FieldBasis::of(chat, &pane.model.chat) != look.basis
+        {
+            return false;
+        }
+        // The field's hits are drawn again; the rest of the window's stay as they are.
+        self.hits.retain(|(r, _)| {
+            !(r.x >= field.x && r.y >= field.y && r.right() <= field.right() && r.bottom() <= field.bottom())
+        });
+        composer::Draw {
+            pal: &pal,
+            focused,
+            wide: look.wide,
+            hover,
+            hits: &mut self.hits,
+            pins: &self.win_file.chat_pins,
+            chips: &[],
+            own: &[],
+            stop: look.stop,
+            welcome: look.welcome,
+            agent: look.agent,
+        }
+        .field(p, chat);
+        true
     }
 
     pub fn draw_chat(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect, pal: &Palette) {

@@ -66,9 +66,21 @@ impl App for AppState {
         self.handle_raw(cx, event);
     }
 
-    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _damage: Rect) {
+    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let start = std::time::Instant::now();
+        // A key that only changed the message box's text: its field alone, when nothing else
+        // asked for a frame meanwhile and the box is as the last full frame left it (`typing`).
+        let field = self.typing.field.take().filter(|field| within(damage, *field));
+        if field.is_some_and(|field| self.draw_chat_field(cx, p, field)) {
+            self.timers(cx);
+            crate::keytrace::drawn(start.elapsed());
+            return;
+        }
         crate::app_draw::draw(self, cx, p);
+        if field.is_some() {
+            // This frame shows only the field's pixels: the box changed more than its text.
+            cx.request_redraw_all();
+        }
         // The frame just rebuilt the hit map. A tab or overlay can move under a stationary pointer.
         if self.refresh_pointer(cx) {
             cx.request_redraw_all();
@@ -76,6 +88,14 @@ impl App for AppState {
         self.timers(cx);
         crate::keytrace::drawn(start.elapsed());
     }
+}
+
+/// `damage` lies within `field` (the host rounds it out to whole device pixels).
+fn within(damage: Rect, field: Rect) -> bool {
+    damage.x >= field.x - 1.0
+        && damage.y >= field.y - 1.0
+        && damage.right() <= field.right() + 1.0
+        && damage.bottom() <= field.bottom() + 1.0
 }
 
 impl AppState {
@@ -359,6 +379,13 @@ impl AppState {
             match self.typing.frame {
                 crate::typing::KeyFrame::All => cx.request_redraw_all(),
                 crate::typing::KeyFrame::Terminal => cx.request_redraw(self.term_region),
+                crate::typing::KeyFrame::Field => match self.chat_field_rect() {
+                    Some(field) => {
+                        self.typing.field = Some(field);
+                        cx.request_redraw(field);
+                    }
+                    None => cx.request_redraw_all(),
+                },
             }
             self.timers(cx);
             return;
