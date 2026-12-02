@@ -7,6 +7,13 @@
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks
   before the frame; the draft is now saved 1.5 s after typing, on a thread of its own, and the
   checks run right after the frame, at most ten times a second while you type.
+- **Handover points count from the model's whole context, with an earlier point for quiet
+  moments.** Settings › Handovers › Roll over at now means a share of the model's context (40% of
+  Opus 5.5's 1M is 400K), no longer of Claude Code's compaction window (40% of a 400K window was
+  160K); a percentage you had set keeps its number and Switch says once what it means now. New:
+  Earlier, when quiet, from (off by default) starts a handover sooner when the turn has ended and
+  nothing was typed or written for Quiet means (3 minutes), and the page shows where Claude Code
+  would compact in tabs without automatic handover.
 - **A handover no longer steals the focus.** A handover from `/switch-compact`, `compact --open` or
   the automatic handover's agent flashes Switch's taskbar button (and shows a tray notice while
   Switch is hidden in the tray) instead of bringing the window to the front over other apps.

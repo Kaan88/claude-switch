@@ -1147,7 +1147,8 @@ failed spawn rolls both back); suggestions do not read it, as two sessions may s
 **Settings → Handovers** holds, in order: **Where it continues** (This tab, the default, or A new
 tab; `compact.continueIn`), **Summary written by**, **Default focus text**, **New chat starts as**
 (new tabs only: a session continued in place keeps its process and agent), then **Hand over
-automatically** and **When the context reaches**. **Default focus text**, **Focus for
+automatically**, **Roll over at (of context)**, **Earlier, when quiet, from**, **Quiet means** and, read
+only, **Claude Code would compact**. **Default focus text**, **Focus for
 coordination** and **Focus for non-code work** are the three picked focus texts (see above); each
 is built in until edited, saved as typed (`compact.focus`, at most 4,000 characters, control
 characters dropped), and its **Reset**, an emptied box, or the built-in text itself go back to the
@@ -1383,9 +1384,36 @@ it ask first, since nothing else keeps its context in bounds. Sign-in tabs never
 A worker reads each watched tab's verified transcript tail (512 KiB, at most every 5 seconds and
 only when the file changed) for the last request's context size (input plus cache tokens, as the
 Chat view's context chip), the model and whether the turn has ended with no tool pending. The
-threshold is **When the context reaches**: either a set percentage (40–90 %; a hand-edited value
-from 40 to 95 is kept) or, by default, where Claude Code would have compacted, as far as Switch
-can read it. Claude Code 2.1.332 resolves `CLAUDE_CODE_AUTO_COMPACT_WINDOW` first (the account's
+threshold, the hard point, is **Roll over at (of context)**: either a set percentage (40–90 %; a hand-edited
+value from 40 to 95 is kept) of **the model's whole context window** (owner, 2026-12-01, "make it
+simple"), or, by default, where Claude Code would have compacted, as far as Switch can read it.
+The whole context window is 1M for `[1m]` models and, per the model docs, Fable, Sonnet 5+, Haiku
+5.5+ and Opus 4.7+ (unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled and the context has not
+passed 200K), 200K otherwise, and 1M once the context is past 200K; Claude Code's compaction
+window plays no part in it (`auto_handover::model_window`). Until 0.1.11 the percentage counted
+from that compaction window, so the owner's 40 % with a 400K `autoCompactWindow` for Opus 5.5 came
+at 160K, said nowhere; it now comes at 400K, and a window started with a percentage set from
+before is told so once (`compact.auto.scaleTold`; the number itself is kept). The page shows
+where the point lands for a 1M and a 200K model ("Opus 5.5 400K · Sonnet 4.6
+80K"), and the start log and the notices name it the same way ("40% of Opus 5.5's 1M = 400K").
+
+The soft point, **Earlier, when quiet, from** (`compact.auto.soft`, off by default, 10–90 % of the
+same window, counting only below the hard point), starts the handover earlier, in a quiet spell
+only (owner, 2026-12-01: a live conversation's turn end lasts seconds, and three summaries were
+made and dropped in one evening): the turn has ended, no key was typed in the window and nothing
+was written to the transcript for **Quiet means** (`compact.auto.quietMinutes`, 3 minutes by
+default, 1 to 60). While a sample waits for it, the transcript is read again at each poll even
+if unchanged, since the spell ends by the clock. From the hard point the handover starts at the
+next turn end, quiet or not, as before. The soft point applies to the fixed moment only; the agent
+mode chooses its own. Background work still holds every automatic handover (below).
+
+**Claude Code would compact** shows, for the current account, where Claude Code's own compaction
+would come for the same two models and what in its settings decides it (its compaction window,
+an override, or its defaults). It matters only in tabs started without automatic handover:
+Switch's own tabs run with Claude Code's compaction off, so it cannot come first there, and
+Switch does not change the accounts' `settings.json` for it (the agreed option of raising
+`autoCompactWindow` to 1M where it would interfere was left: no watched tab can be interfered
+with). Where Claude Code would have compacted is read as follows. Claude Code 2.1.332 resolves `CLAUDE_CODE_AUTO_COMPACT_WINDOW` first (the account's
 `settings.json` `env` first, then Switch's inherited environment), then that file's
 `modelSettings.<model>.autoCompactWindow`, then its top-level `autoCompactWindow`. The transcript
 model's literal key wins when it has a valid value, then the canonical key, then the first

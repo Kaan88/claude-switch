@@ -18,6 +18,7 @@ impl App for AppState {
         windowlook::apply(self, cx);
         let now = cx.now();
         self.refresh(now);
+        self.tell_handover_scale();
         self.request_usage(now, Demand::Automatic, None);
         self.resume_polling(now);
         self.start_debug(cx);

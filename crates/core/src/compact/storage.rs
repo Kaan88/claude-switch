@@ -14,8 +14,18 @@ pub struct Preferences {
     pub default_agent: Option<String>,
     /// Handover instead of Claude Code's own compaction, in Claude Switch's tabs only.
     pub auto: AutoHandover,
-    /// The context percentage that triggers it; `None` is where Claude Code would compact.
+    /// The context percentage that triggers it at the next turn end (the hard point), of the
+    /// model's whole context window (1M for Opus 5.5, 200K for older models; before 0.1.12 of
+    /// Claude Code's compaction window); `None` is where Claude Code would compact.
     pub auto_percent: Option<u8>,
+    /// The soft point (`auto.soft`): from this percentage of the model's context a handover
+    /// starts earlier, but only in a quiet spell. `None`: off.
+    pub auto_soft: Option<u8>,
+    /// How long the session must be quiet for the soft point (`auto.quietMinutes`); `None` is
+    /// [`QUIET_MINUTES`].
+    pub quiet_minutes: Option<u8>,
+    /// The notice that the percentage now counts from the model's whole context was shown.
+    pub scale_told: bool,
     /// Who chooses the moment of an automatic rollover (`auto.trigger`): the threshold alone
     /// (the default) or the agent, inside the window around it (`rollover`).
     pub trigger: crate::rollover::Mode,
@@ -54,6 +64,11 @@ impl AutoHandover {
 /// The range a set percentage may take: below it a handover would come too early to be useful,
 /// above it Claude Code may run out of room for the summary turn.
 pub const AUTO_PERCENT: std::ops::RangeInclusive<u8> = 40..=95;
+/// The range of the soft point; it counts only below the hard point.
+pub const SOFT_PERCENT: std::ops::RangeInclusive<u8> = 10..=90;
+/// The quiet spell the soft point waits for, by default, and the range it may take.
+pub const QUIET_MINUTES: u8 = 3;
+pub const QUIET_RANGE: std::ops::RangeInclusive<u8> = 1..=60;
 
 impl Preferences {
     pub(crate) fn read(value: &Value) -> Self {
@@ -76,6 +91,15 @@ impl Preferences {
                 .as_u64()
                 .and_then(|n| u8::try_from(n).ok())
                 .filter(|n| AUTO_PERCENT.contains(n)),
+            auto_soft: value["auto"]["soft"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| SOFT_PERCENT.contains(n)),
+            quiet_minutes: value["auto"]["quietMinutes"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| QUIET_RANGE.contains(n)),
+            scale_told: value["auto"]["scaleTold"] == true,
             trigger: value["auto"]["trigger"].as_str().map_or_else(Default::default, crate::rollover::Mode::parse),
             new_tab: value["continueIn"].as_str() == Some("newTab"),
             focus: FocusKind::ALL.map(|kind| {
@@ -89,13 +113,25 @@ impl Preferences {
             "model": self.model,
             "consents": self.consents,
             "defaultAgent": self.default_agent,
-            "auto": {"mode": self.auto.key(), "percent": self.auto_percent, "trigger": self.trigger.key()},
+            "auto": {"mode": self.auto.key(), "percent": self.auto_percent, "trigger": self.trigger.key(),
+                "soft": self.auto_soft, "quietMinutes": self.quiet_minutes, "scaleTold": self.scale_told},
             "continueIn": if self.new_tab { "newTab" } else { "thisTab" },
             "focus": FocusKind::ALL
                 .iter()
                 .filter_map(|kind| Some((kind.key().to_owned(), Value::from(self.focus[kind.index()].clone()?))))
                 .collect::<serde_json::Map<_, _>>(),
         })
+    }
+
+    /// The quiet spell the soft point waits for.
+    pub fn quiet(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.quiet_minutes.unwrap_or(QUIET_MINUTES)) * 60)
+    }
+
+    /// The soft point when it counts: set and below the hard point (Claude Code's own point,
+    /// 95 %, when no hard point is set).
+    pub fn soft_point(&self) -> Option<u8> {
+        self.auto_soft.filter(|soft| *soft < self.auto_percent.unwrap_or(95))
     }
 
     /// The focus used for `kind` when the user gives none.

@@ -123,7 +123,75 @@ fn sleep_label(minutes: u16) -> String {
     }
 }
 const SET_ROLLOVER_TRIGGER: u32 = 133;
+const SET_AUTO_SOFT: u32 = 170;
+const SET_AUTO_QUIET: u32 = 171;
+const CLAUDE_POINT: u32 = 172;
 const AUTO_STEPS: [u8; 6] = [40, 50, 60, 70, 80, 90];
+const SOFT_STEPS: [u8; 9] = [20, 25, 30, 35, 40, 50, 60, 70, 80];
+const QUIET_STEPS: [u8; 6] = [1, 2, 3, 5, 10, 15];
+
+/// The models the page names the points for: one with a 1M context and one with 200K.
+const SHOWN_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-4-6"];
+
+/// The soft point's choices: off, then percentages below the hard point (a saved one included).
+fn soft_percents(st: &AppState) -> Vec<Option<u8>> {
+    let hard = st.config.compact.auto_percent.unwrap_or(95);
+    let mut steps: Vec<_> =
+        std::iter::once(None).chain(SOFT_STEPS.into_iter().filter(|s| *s < hard).map(Some)).collect();
+    if let Some(saved) = st.config.compact.auto_soft
+        && !steps.contains(&Some(saved))
+    {
+        let at = steps.iter().position(|step| step.is_some_and(|step| step > saved)).unwrap_or(steps.len());
+        steps.insert(at, Some(saved));
+    }
+    steps
+}
+
+fn quiet_choices(st: &AppState) -> Vec<u8> {
+    let saved = st.config.compact.quiet_minutes.unwrap_or(claude_switch_core::compact::QUIET_MINUTES);
+    let mut steps = QUIET_STEPS.to_vec();
+    if !steps.contains(&saved) {
+        steps.push(saved);
+        steps.sort_unstable();
+    }
+    steps
+}
+
+/// Where a percentage of the model's context lands for the shown models (Opus 5.5 has 1M,
+/// Sonnet 4.6 200K): "Opus 5.5 400K · Sonnet 4.6 80K". Short: a help line has one line.
+fn tokens_at(percent: u8) -> String {
+    use crate::auto_handover::{Limits, model_label, model_window, tokens_label};
+    SHOWN_MODELS
+        .map(|model| {
+            let window = model_window(Some(model), 0, &Limits::default());
+            format!("{} {}", model_label(model), tokens_label(window * u64::from(percent) / 100))
+        })
+        .join(" · ")
+}
+
+/// Where Claude Code would compact for the current account, read from its `settings.json` and
+/// environment (`autoCompactWindow` per model and top level, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+/// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`): the page's summary, and where each number comes from.
+fn claude_points(st: &AppState) -> (String, String) {
+    use crate::auto_handover::{account_limits, model_label, point, tokens_label};
+    let account = st.current();
+    let shown: Vec<String> = SHOWN_MODELS
+        .iter()
+        .map(|model| {
+            let limits = account_limits(&account.cli_dir, Some(model));
+            let (window, at) = point(Some(model), 0, &limits, None);
+            format!("{} at {} of {}", model_label(model), tokens_label(at), tokens_label(window))
+        })
+        .collect();
+    let limits = account_limits(&account.cli_dir, Some(SHOWN_MODELS[0]));
+    let source = match (limits.window, limits.percent) {
+        (None, None) => "its defaults".to_owned(),
+        (Some(w), None) => format!("{} window", tokens_label(w)),
+        (None, Some(p)) => format!("override {p}%"),
+        (Some(w), Some(p)) => format!("{} window, {p}%", tokens_label(w)),
+    };
+    (shown.join(" · "), format!("{}: {source}. Other tabs only.", account.name))
+}
 
 /// The threshold choice: Claude Code's own point first, then percentages (a saved one included).
 fn auto_percents(st: &AppState) -> Vec<Option<u8>> {
@@ -390,6 +458,27 @@ fn handovers(st: &AppState) -> Vec<Row> {
         .collect();
     let percent_labels: Vec<&str> = percent_labels.iter().map(String::as_str).collect();
     let percent_value = percents.iter().position(|p| *p == st.config.compact.auto_percent).unwrap_or(0);
+    let percent_help = match st.config.compact.auto_percent {
+        Some(p) => tokens_at(p),
+        None => "Claude Code's own point.".to_owned(),
+    };
+    let softs = soft_percents(st);
+    let soft_labels: Vec<String> =
+        softs.iter().map(|p| p.map_or_else(|| "Off".to_owned(), |p| format!("{p}%"))).collect();
+    let soft_labels: Vec<&str> = soft_labels.iter().map(String::as_str).collect();
+    let soft_value = softs.iter().position(|p| *p == st.config.compact.auto_soft).unwrap_or(0);
+    let soft_help = match st.config.compact.soft_point() {
+        Some(p) => tokens_at(p),
+        None => "Only at the point above.".to_owned(),
+    };
+    let quiets = quiet_choices(st);
+    let quiet_labels: Vec<String> = quiets.iter().map(|m| format!("{m} min")).collect();
+    let quiet_labels: Vec<&str> = quiet_labels.iter().map(String::as_str).collect();
+    let quiet_value = quiets
+        .iter()
+        .position(|m| Some(*m) == st.config.compact.quiet_minutes.or(Some(claude_switch_core::compact::QUIET_MINUTES)))
+        .unwrap_or(0);
+    let (claude_point, claude_help) = claude_points(st);
     let prefs = &st.config.compact;
     let focus_rows = FocusKind::ALL.into_iter().flat_map(|kind| {
         let (text, reset) = focus_ids(kind);
@@ -430,8 +519,10 @@ fn handovers(st: &AppState) -> Vec<Row> {
             st.config.compact.auto.index(),
         )
         .help("Tabs started from now on, same account."),
-        Row::choice(SET_AUTO_PERCENT, "When the context reaches", &percent_labels, percent_value)
-            .help("After the turn ends. The old chat stays open."),
+        Row::choice(SET_AUTO_PERCENT, "Roll over at (of context)", &percent_labels, percent_value).help(percent_help),
+        Row::choice(SET_AUTO_SOFT, "Earlier, when quiet, from", &soft_labels, soft_value).help(soft_help),
+        Row::choice(SET_AUTO_QUIET, "Quiet means", &quiet_labels, quiet_value).help("Nothing typed or new this long."),
+        Row::choice(CLAUDE_POINT, "Claude Code would compact", &[claude_point.as_str()], 0).help(claude_help),
         Row::choice(
             SET_ROLLOVER_TRIGGER,
             "Rollover moment",
@@ -550,6 +641,16 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id: SET_AUTO_PERCENT, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&percent) = auto_percents(st).get(i) {
                 update_handover_prefs(st, |prefs| prefs.auto_percent = percent);
+            }
+        }
+        Outcome::Changed { id: SET_AUTO_SOFT, value: Value::Choice(i) } if !st.config_damaged => {
+            if let Some(&soft) = soft_percents(st).get(i) {
+                update_handover_prefs(st, |prefs| prefs.auto_soft = soft);
+            }
+        }
+        Outcome::Changed { id: SET_AUTO_QUIET, value: Value::Choice(i) } if !st.config_damaged => {
+            if let Some(&minutes) = quiet_choices(st).get(i) {
+                update_handover_prefs(st, |prefs| prefs.quiet_minutes = Some(minutes));
             }
         }
         Outcome::Changed { id: SET_HANDOVER_MODEL, value: Value::Choice(i) } if !st.config_damaged => {
@@ -913,6 +1014,9 @@ mod tests {
                 SET_HANDOVER_AGENT,
                 SET_AUTO_HANDOVER,
                 SET_AUTO_PERCENT,
+                SET_AUTO_SOFT,
+                SET_AUTO_QUIET,
+                CLAUDE_POINT,
                 SET_ROLLOVER_TRIGGER,
                 FORGET_HANDOVER_CONSENTS,
             ],

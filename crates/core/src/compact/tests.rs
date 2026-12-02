@@ -19,6 +19,30 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
     assert_eq!(Preferences::read(&agent.json()), agent);
     let new_tab = Preferences { new_tab: true, ..Default::default() };
     assert_eq!(Preferences::read(&new_tab.json()), new_tab);
+    // The soft point, the quiet spell and the scale notice (owner, 2026-12-01/02).
+    let soft = Preferences {
+        auto_percent: Some(40),
+        auto_soft: Some(30),
+        quiet_minutes: Some(5),
+        scale_told: true,
+        ..Default::default()
+    };
+    assert_eq!(Preferences::read(&soft.json()), soft);
+    assert_eq!((soft.soft_point(), soft.quiet()), (Some(30), std::time::Duration::from_secs(300)));
+    let owner = read(serde_json::json!({"mode": "automatic", "percent": 40, "trigger": "fixed"}));
+    assert_eq!(
+        (owner.auto_percent, owner.auto_soft, owner.quiet(), owner.scale_told),
+        (Some(40), None, std::time::Duration::from_secs(180), false),
+        "an old file: no soft point, three minutes, not told"
+    );
+    assert_eq!(
+        read(serde_json::json!({"percent": 40, "soft": 60})).soft_point(),
+        None,
+        "above the hard point it does not count"
+    );
+    assert_eq!(read(serde_json::json!({"soft": 60})).soft_point(), Some(60), "below Claude Code's own point");
+    assert_eq!(read(serde_json::json!({"soft": 5, "quietMinutes": 0})).auto_soft, None);
+    assert_eq!(read(serde_json::json!({"quietMinutes": 0})).quiet_minutes, None);
     let mut prefs = Preferences::default();
     assert!(prefs.focus_text(FocusKind::Default).starts_with("The reader continues this work unattended"));
     prefs.set_focus(FocusKind::NonCode, "  Keep the glossary.\u{7}  ");

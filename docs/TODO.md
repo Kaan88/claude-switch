@@ -198,6 +198,32 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Handover thresholds: "make it simple", soft and hard points, a quiet spell** (reported after
+  0.1.11, session `e3b10474`; done 2026-12-02 on `fixes-0112`). The percentage now counts from the
+  model's whole context (`model_window`: 1M for Opus 5.5, 200K for older models), not from Claude
+  Code's `autoCompactWindow`; with none set, Claude Code's own point as before. Settings ›
+  Handovers: **Roll over at (of context)** (the hard point, the owner's existing `compact.auto.percent`, at the
+  next turn end, with the tokens shown for Opus 5.5 and Sonnet 4.6), **Earlier, when quiet,
+  from** (the soft point, new, off by default), **Quiet means** (the quiet spell, new, 3 minutes)
+  and **Claude Code would compact** (read only, from the current account's settings). Quiet: the
+  turn ended, no key typed in the window and nothing written to the transcript for the spell;
+  the watcher reads the tail again each poll while it waits. The start log and the notices name
+  the scale ("40% of Opus 5.5's 1M = 400K"). Background work still holds every automatic start.
+  Decided: the owner's 40 and `fixed` are kept as they are; 40 is the hard point and now lands at
+  400K on Opus 5.5 (was 160K) and 80K on a 200K model; a window started with it set is told once
+  (an info bar, `compact.auto.scaleTold`); the soft point stays off until chosen, since the
+  owner's proposed 60 % was on the old scale and above the hard point. Not done: raising an
+  account's `autoCompactWindow` to 1M where Claude Code would compact first. Switch's watched tabs
+  run with `DISABLE_AUTO_COMPACT=1`, so Claude Code cannot compact first in them. Writing the
+  accounts' `settings.json` was also out of bounds for this work. The page says where Claude
+  Code's point is and that it matters only in other tabs. Tests: the soft point in
+  `rollover::decide` (quiet or not, running turn, past the hard point, agent mode); the
+  preferences round trip with an old file (no soft point, 3 minutes, not told); the scale
+  (`the_percentage_counts_from_the_models_whole_context`, the owner's 40 % due at 400K and not
+  at 160K); the quiet check and the re-read; the one-time notice keeping 40 and `fixed`; the log
+  line. Not seen in the running app; the page was not looked at (no demo flag opens it). The
+  toolkit-compaction question (session `eb8eeca8`) did not fall out of this and stays open.
+
 - **The session list's account dot always shows** (reported after 0.1.11; done 2026-12-02 on
   `fixes-0112`). The dot is the tab's account, else the running record's, else the last verified
   launch or owner in `history.json` (`launch::last_accounts`, all sessions at once, read again
@@ -628,56 +654,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   make only the colour change. Also: **the effort chip turns purple while Ultracode is on**,
   as Claude Code's CLI shows it (today it turns the accent colour, `composer.rs:722`); a purple
   token in the palette for light and dark, checked for contrast.
-
-- **Automatic handover in a live conversation: three summaries made and thrown away, then the
-  dialog pops up.** Owner, 23:40: "at 62 percent a handover began and the dialogue appeared".
-  Session e3b10474 (this kweb-mail session), settings automatic, 40 %, fixed, continue in this tab,
-  summary by OpenCode `openai/gpt-5.6-luna`. `handover-starts.log`: automatic at 23:32:42 (52 %),
-  23:33:58 (52 %), 23:38:49 (62 %), then "automatic, asks first" at 23:40:09 (63 %); no handover
-  file was written. The transcript shows each start seconds after a turn ended (23:32:52,
-  23:38:46, 23:39:58) and the owner's next message, or a task notification, starting a new turn
-  within about a minute. `auto_retry_changed` (`auto_handover.rs:1757`) drops a summary made while
-  the session changed and retries; after `AUTO_RETRIES` (2) it fails ("The session kept changing
-  while its summary was made (3 summaries were dropped)") and the tab asks with the dialog from
-  then on (DESIGN, Automatic). Cost: three summaries of over 200K tokens each, paid and dropped,
-  and a dialog over an active conversation. The flaw: "the turn has ended" is taken as a quiet
-  moment, but in a live conversation it lasts seconds. Options to weigh: wait for a quiet spell
-  (turn ended and no input for a while, or the window unfocused) before summarizing; or keep a
-  summary that is slightly behind and add only the turns since it (the handover prompt can carry
-  the tail), instead of dropping it; and never pop the dialog over a conversation being typed in
-  (a notice in the tab instead). Also check why it did not fire at 40 % (likely background work
-  holding it during the workflows and release; not verified).
-  Owner's direction (2026-12-01): 40 % of a 400K window (160K) is too early for a live working
-  session; replace the single threshold with two, **both configurable** in Settings › Handovers:
-  a **soft point** (proposed 60 %) where a handover starts only in a quiet spell (turn ended, no
-  typing, nothing new for a set time; the quiet time configurable too, proposed a few minutes) and
-  a **hard point** where it starts at the next turn end even in an active conversation: exactly
-  the percentage the owner sets, with no cap tied to Claude Code's own compaction (the owner has
-  that off; the toolkit tab still compacted at 23:34 because it ran from before, so tabs need a
-  restart to take the setting). This is the fixed trigger only: the owner's config has
-  `compact.auto.trigger = fixed`; the agent-chosen Rollover moment (0.1.11) is the other choice and
-  needs a tab started with compaction off.
-  The summary is cheap either way (a few cents on DeepSeek; the current summarizer is
-  `openai/gpt-5.6-luna`, DeepSeek also has consent), so the cost to avoid is lost detail and the
-  interruption, not money. Keep the rule that it never asks over a conversation being typed in.
-  **Agreed direction (owner, 2026-12-01: "make it simple").** The percentage means a percentage of
-  the model's real context window (1M for Opus 5.5, 200K for older models), not of Claude Code's
-  `autoCompactWindow`. Today Switch multiplies the owner's 40 % by the account's
-  `settings.json` `modelSettings."claude-opus-5-5".autoCompactWindow` (400000), which is where the
-  160K came from, and nothing on screen says so. Instead:
-  - Settings › Handovers: "Roll over at [N] % of the model's context", with the resulting tokens
-    shown for the models in use (for example "Opus 5.5 (1M): at 400K, Sonnet 4.x (200K): at
-    80K"). The soft and hard points and the quiet spell use the same scale.
-  - The handover log and notices name it the same way ("40 % of Opus 5.5's 1M = 400K").
-  - **Expose Claude Code's own compaction point** on the same page, read from each account's
-    `settings.json` (`autoCompactWindow`, per model and top level, and the env overrides
-    `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`), so the owner sees
-    where Claude Code would compact.
-  - **If it would interfere** (Claude Code would compact before Switch's roll-over point, in a
-    tab where its compaction is on), set that account's `autoCompactWindow` for the model to 1M
-    so it cannot fire first. Through the settings-sync lock with a backup, only the keys it owns,
-    and say so on the page.
-  - Switch no longer derives its own point from `autoCompactWindow`.
 
 - **A new session's tab lost its terminal and never recovered; Chat shows it empty.** Session
   "Turkish subtitle translation Nine to Six Episode 10", started fresh in `Documents\Sfera` as

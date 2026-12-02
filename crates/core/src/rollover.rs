@@ -227,6 +227,11 @@ pub struct Facts<'a> {
     pub band: Band,
     /// The turn has ended, with no tool pending.
     pub ended: bool,
+    /// The soft point in tokens ([`Mode::Fixed`]): an ended turn rolls over from here when the
+    /// session has also been `quiet` for the configured spell. `None`: off.
+    pub soft: Option<u64>,
+    /// Nothing was typed in the window and nothing written to the transcript for the quiet spell.
+    pub quiet: bool,
     /// The final text of the latest ended turn of the main transcript, past the point this
     /// process attached; `None` otherwise.
     pub text: Option<&'a str>,
@@ -255,13 +260,20 @@ pub enum Decision {
     },
 }
 
-/// What is due for a sample. In [`Mode::Fixed`] exactly the rule before the redesign: an ended
-/// turn at or past the threshold rolls over, with no note, and nothing else.
+/// Whether the sample is past the soft point (below the threshold) and quiet: an ended turn
+/// there rolls over in [`Mode::Fixed`].
+pub fn soft_due(f: &Facts<'_>) -> bool {
+    f.soft.is_some_and(|soft| soft < f.band.at && f.context >= soft) && f.quiet
+}
+
+/// What is due for a sample. In [`Mode::Fixed`] the rule before the redesign, an ended turn at or
+/// past the threshold (the hard point) rolls over with no note, and earlier from the soft point
+/// when the session is quiet (owner, 2026-12-01).
 pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
     let percent = (f.context * 100 / f.band.window.max(1)).min(100) as u8;
     match f.mode {
         Mode::Fixed => {
-            if f.ended && f.context >= f.band.at {
+            if f.ended && (f.context >= f.band.at || soft_due(f)) {
                 Decision::Roll { percent, note: None }
             } else {
                 Decision::Wait
@@ -397,7 +409,7 @@ mod tests {
     const T: &str = "bbbbbbbb-0000-4000-8000-000000000002";
 
     fn facts(mode: Mode, context: u64, ended: bool, text: Option<&str>) -> Facts<'_> {
-        Facts { mode, session: S, context, band: band(1_000_000, 400_000), ended, text }
+        Facts { mode, session: S, context, band: band(1_000_000, 400_000), ended, text, soft: None, quiet: false }
     }
 
     /// Verification V1-N1 (2026-12-01): a lost line continuation left a run of spaces mid-sentence.
@@ -478,6 +490,31 @@ mod tests {
         }
         // A marker inside the window says nothing in fixed mode.
         assert_eq!(decide(&facts(Mode::Fixed, 380_000, true, Some("ROLLOVER: READY")), &chain, now), Decision::Wait);
+    }
+
+    #[test]
+    fn the_soft_point_rolls_an_ended_turn_over_only_when_quiet() {
+        let now = Instant::now();
+        let chain = Chain::default();
+        let at = |context, ended, quiet| {
+            let f = Facts { soft: Some(300_000), quiet, ..facts(Mode::Fixed, context, ended, None) };
+            decide(&f, &chain, now)
+        };
+        assert_eq!(at(299_999, true, true), Decision::Wait, "below the soft point");
+        assert_eq!(at(300_000, true, false), Decision::Wait, "not quiet: waits for the hard point");
+        assert_eq!(at(300_000, false, true), Decision::Wait, "a turn that runs");
+        assert_eq!(at(300_000, true, true), Decision::Roll { percent: 30, note: None });
+        assert_eq!(
+            at(400_000, true, false),
+            Decision::Roll { percent: 40, note: None },
+            "the hard point ignores quiet"
+        );
+        // A soft point at or past the hard point is no soft point.
+        let late = Facts { soft: Some(450_000), quiet: true, ..facts(Mode::Fixed, 420_000, true, None) };
+        assert!(!soft_due(&late));
+        // The agent mode chooses its own moment: the soft point does not apply there.
+        let agent = Facts { soft: Some(100_000), quiet: true, ..facts(Mode::Agent, 200_000, true, Some("n")) };
+        assert_eq!(decide(&agent, &chain, now), Decision::Wait);
     }
 
     #[test]
