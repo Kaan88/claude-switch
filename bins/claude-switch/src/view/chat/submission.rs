@@ -248,6 +248,12 @@ impl Chat {
         self.queue.is_some() || self.waiting().is_some() || self.enter_only()
     }
 
+    /// Takes back a command the gate parked for a settling prompt (`CommandWait`): a step that
+    /// types its own command tries again itself, and counts it sent only once written.
+    pub(in crate::view::chat) fn take_parked_command(&mut self) -> bool {
+        self.staging.command.take().is_some()
+    }
+
     /// A draft queued behind the running turn, as Queue makes it.
     #[cfg(test)]
     pub(super) fn queue_draft(&mut self, generation: u64) {
@@ -681,6 +687,12 @@ impl AppState {
         allow_clipboard_loss: bool,
         released: Option<Queue>,
     ) {
+        // `/effort <level>` is never pasted (Send anyway, Send now, a held draft let go): Claude Code
+        // would save the level as the account's default. It goes for this session only, as the
+        // effort menu's (owner, 2026-12-02).
+        if let Some(level) = tab.pane.as_ref().and_then(|p| effort_step::level_line(&p.chat.editor.text)) {
+            return Self::chat_effort(tab, now, level, true);
+        }
         if tab.stream.is_some() {
             // A stream tab writes the message to Claude Code's stdin: no screen, no gate wait.
             return super::stream::send(tab, now);
@@ -2477,6 +2489,11 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         }
     }
     true
+}
+
+/// Whether the gate lets a command go now (`None`), else why not.
+pub(in crate::view::chat) fn command_blocked(tab: &Tab, now: Instant) -> Option<&'static str> {
+    blocked(tab, now, Intent::Slash)
 }
 
 pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), &'static str> {

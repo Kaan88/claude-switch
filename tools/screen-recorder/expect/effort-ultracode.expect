@@ -5,6 +5,13 @@
 kind = idle
 ultracode = off
 
+# 2.1.333 answers "Ultracode off. Effort stays …" as when it was on.
+[off_when_off]
+kind = idle
+send = yes
+ultracode = off
+replied = off
+
 [panel]
 kind = panel
 rows = *Ultracode off*

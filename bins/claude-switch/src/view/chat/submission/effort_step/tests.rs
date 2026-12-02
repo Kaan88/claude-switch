@@ -22,6 +22,9 @@ fn the_panel_reads_where_its_marker_is_and_whether_it_offers_this_session_only()
 fn levels_from_the_box_and_claude_codes_replies_to_s() {
     assert_eq!(level_line("/effort high"), Some("high"));
     assert_eq!(level_line(" /effort XHigh "), Some("xhigh"));
+    // Claude Code reads the name in any case and the words split on any whitespace.
+    assert_eq!(level_line("/EFFORT\thigh"), Some("high"));
+    assert_eq!(level_line("/Effort \u{a0}max\n"), Some("max"));
     for other in ["/effort", "/effort ultracode", "/effort auto", "/efforts high", "/effort high now"] {
         assert_eq!(level_line(other), None, "{other}");
     }
@@ -32,8 +35,13 @@ fn levels_from_the_box_and_claude_codes_replies_to_s() {
     assert!(confirms("Kept effort level as medium", "medium"));
 }
 
+/// A step whose `/effort` was typed and entered: the panel is waited for.
 fn step(level: usize, now: Instant) -> EffortStep {
     EffortStep { level, stage: Stage::Opening, due: now + OPEN_WAIT, presses: 0, pressed: None, baseline: Vec::new() }
+}
+
+fn right(tab: &Tab) -> Vec<u8> {
+    arrow(true, &tab.term.screen)
 }
 
 fn writes(tab: &mut Tab) -> Vec<Vec<u8>> {
@@ -49,7 +57,7 @@ fn a_level_is_set_one_press_at_a_time_then_s_and_confirmed_by_claude_codes_reply
     writes(tab);
     tab.term.screen = recorded(EFFORT_PANEL_MEDIUM);
     assert!(advance(tab, now, true));
-    assert_eq!(writes(tab), [RIGHT.to_vec()]);
+    assert_eq!(writes(tab), [right(tab)]);
     assert!(!advance(tab, now, true), "not again before the marker moved");
     assert!(writes(tab).is_empty());
     tab.term.screen = recorded(EFFORT_PANEL_HIGH);
@@ -65,7 +73,7 @@ fn a_level_is_set_one_press_at_a_time_then_s_and_confirmed_by_claude_codes_reply
     tab.pane.as_mut().unwrap().chat.effort_step = Some(step(1, now));
     tab.term.screen = recorded(EFFORT_PANEL_XHIGH);
     assert!(advance(tab, now, true));
-    assert_eq!(writes(tab), [LEFT.to_vec()]);
+    assert_eq!(writes(tab), [arrow(false, &tab.term.screen)]);
 }
 
 #[test]
@@ -89,13 +97,39 @@ fn a_panel_that_does_not_follow_is_closed_with_esc_and_nothing_is_applied() {
     assert!(advance(tab, now, true));
     assert_eq!(writes(tab), [ESC.to_vec()]);
     assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(NO_SESSION_KEY));
-    // No panel at all.
+    // No panel at all, nor anything like one: nothing is pressed, and the notice says what is true.
     tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
     tab.term.screen = recorded(EFFORT_ULTRACODE_ON);
     assert!(!advance(tab, now, true));
     assert!(advance(tab, now + OPEN_WAIT, true));
     assert!(writes(tab).is_empty());
-    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(NO_PANEL));
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE));
+    // Something with the panel's footer Chat cannot read: closed with Esc.
+    let rule = "─".repeat(100);
+    let odd = format!(
+        "cursor 5 2
+{rule}
+  Effort
+
+  ←→ ▲ a slider drawn otherwise
+
+  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel"
+    );
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    tab.term.screen = recorded(&odd);
+    assert!(advance(tab, now + OPEN_WAIT, true));
+    assert_eq!(writes(tab), [ESC.to_vec()]);
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE_CLOSED));
+    // No key may go (the window takes no writes): the panel is not left open, its Esc waits.
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(3, now));
+    tab.term.screen = recorded(EFFORT_ULTRACODE_PANEL);
+    advance(tab, now, false);
+    assert!(writes(tab).is_empty());
+    assert!(tab.pane.as_ref().unwrap().chat.effort_step.is_some(), "closing");
+    assert!(!advance(tab, now, false), "still no key may go");
+    assert!(advance(tab, now, true));
+    assert_eq!(writes(tab), [ESC.to_vec()]);
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(NO_SESSION_KEY));
     // No reply after `s`.
     tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
     tab.term.screen = recorded(EFFORT_PANEL_HIGH);
@@ -106,6 +140,83 @@ fn a_panel_that_does_not_follow_is_closed_with_esc_and_nothing_is_applied() {
 }
 
 #[test]
+fn an_effort_chosen_while_the_prompt_settles_types_effort_once_it_is_quiet() {
+    // Review of 2026-12-02: the gate parked `/effort` for the settling prompt, the step's own lock
+    // then refused it, and the step ended with no panel.
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    assert_eq!(f.chat().error, None);
+    assert!(f.writes().is_empty(), "the prompt was just drawn: held");
+    f.pass(std::time::Duration::from_secs(1));
+    assert_eq!(f.writes(), [b"/effort".to_vec()], "{:?}", f.chat().error);
+    assert_eq!(f.chat().error, None);
+    let rule = "─".repeat(100);
+    f.show(&format!(
+        "cursor 1 9
+{rule}
+❯ /effort
+{rule}
+  ⏸ manual mode on"
+    ));
+    f.pass(std::time::Duration::from_secs(1));
+    assert!(f.writes().iter().any(|w| w == b"\r"), "entered once the input line shows it");
+    f.show(EFFORT_PANEL_MEDIUM);
+    f.pass(std::time::Duration::from_secs(1));
+    let screen = f.tab().term.screen.clone();
+    assert_eq!(f.writes(), [arrow(true, &screen)]);
+    assert_eq!(f.chat().error, None);
+}
+
+#[test]
+fn an_effort_chosen_right_after_a_model_waits_for_the_models_command() {
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    let second = std::time::Duration::from_secs(1);
+    let rule = "─".repeat(100);
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(second);
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/model sonnet", false);
+    assert_eq!(f.writes(), [b"/model sonnet".to_vec()]);
+    AppState::chat_effort(f.tab(), now, "high", false);
+    assert_eq!(f.chat().error, None, "not refused: it waits");
+    f.show(&format!(
+        "cursor 1 15
+{rule}
+❯ /model sonnet
+{rule}
+  ⏸ manual mode on"
+    ));
+    f.pass(second);
+    let written = f.writes();
+    assert!(written.iter().any(|w| w == b"\r"), "{written:?}");
+    assert!(!written.iter().any(|w| w == b"/effort"), "not before the model's command is through");
+    f.show(&format!(
+        "cursor 3 2
+❯ /model sonnet
+  ⎿  Set model to Sonnet 5.5 (this session only)
+{rule}
+❯ 
+{rule}
+  ⏸ manual mode on"
+    ));
+    let mut written = Vec::new();
+    for _ in 0..6 {
+        f.pass(second);
+        written.extend(f.writes());
+    }
+    let now = f.now;
+    let blocked = crate::view::chat::submission::command_blocked(f.tab(), now);
+    let waiting = f.chat().waiting();
+    assert!(written.iter().any(|w| w == b"/effort"), "{written:?} {:?} {blocked:?} {waiting:?}", f.chat().error);
+}
+
+#[test]
 fn the_effort_menu_and_a_level_from_the_box_open_the_panel_never_type_the_level() {
     let mut app = crate::view::chat::tests::demo();
     let tab = app.tabs.shown_mut().unwrap();
@@ -113,9 +224,43 @@ fn the_effort_menu_and_a_level_from_the_box_open_the_panel_never_type_the_level(
     tab.pane.as_mut().unwrap().chat.last_output = Some(now - crate::view::chat::QUIET);
     writes(tab);
     AppState::chat_effort(tab, now, "high", false);
+    assert!(writes(tab).is_empty(), "the step types it, at its next tick");
+    advance(tab, now, true);
     let chat = &tab.pane.as_ref().unwrap().chat;
     assert!(chat.effort_step.is_some(), "{:?}", chat.error);
     let written = writes(tab);
     assert!(written.iter().any(|w| w == b"/effort"), "{written:?}");
     assert!(!written.iter().any(|w| String::from_utf8_lossy(w).contains("high")), "the level is never typed");
+}
+
+#[test]
+fn a_queued_effort_that_never_finds_a_free_prompt_says_why_and_types_nothing() {
+    use crate::view::chat::question::screens::recorded::PLAIN_TYPED;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_TYPED);
+    f.pass(std::time::Duration::from_secs(1));
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "low", false);
+    f.pass(QUEUE_WAIT + std::time::Duration::from_secs(1));
+    assert!(f.writes().is_empty());
+    assert!(f.chat().effort_step.is_none());
+    assert!(f.chat().error.is_some(), "the gate's reason");
+}
+
+#[test]
+fn send_anyway_or_send_now_never_pastes_an_effort_level() {
+    // Review of 2026-12-02: Override pasted `/effort <level>` as a message, which Claude Code would
+    // run and save as the account's default.
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(std::time::Duration::from_secs(1));
+    let now = f.now;
+    f.chat().editor.set("/Effort\tHIGH".into());
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.writes().is_empty(), "nothing pasted");
+    assert!(f.chat().effort_step.is_some(), "the panel's way instead");
+    assert!(f.chat().editor.text.is_empty(), "taken from the box");
 }

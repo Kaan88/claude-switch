@@ -5,9 +5,15 @@
 # account's default in its settings.json. At the end: Ultracode survives /clear (why a handover in
 # place turns it off before its first message).
 #: args --permission-mode default
-#: seconds 45
+#: seconds 50
 start
 snap start
+# Off while already off: what Chat sends before a handover when it cannot read the state.
+send /effort ultracode off
+sleep 800
+send \r
+sleep 3000
+snap off_when_off
 send /effort
 sleep 800
 send \r

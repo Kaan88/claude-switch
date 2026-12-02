@@ -391,3 +391,20 @@ fn a_draft_of_several_lines_does_not_read_as_a_wrapped_rename() {
     full.feed(&screen::claude_wrapped_input(80, &format!("/rename {name} bar")));
     assert!(screen::rename_echo(&full, &format!("/rename {name} bar")));
 }
+
+#[test]
+fn ultracode_off_while_already_off_is_confirmed_by_its_recorded_reply() {
+    // Review of 2026-12-02: 2.1.333 answers it as when it was on ("Ultracode off. Effort stays
+    // medium."), which a handover sends when it cannot read the state.
+    use crate::view::chat::question::screens::recorded::{EFFORT_ULTRACODE_OFF_WHEN_OFF, recorded};
+    let screen = recorded(EFFORT_ULTRACODE_OFF_WHEN_OFF);
+    let replies: Vec<_> = local_reports(&screen).into_iter().map(|(_, line)| line).collect();
+    assert!(replies.iter().any(|line| reported_ultracode(line) == Some(false)), "{replies:?}");
+    let now = Instant::now();
+    let mut chat = Chat { slash: true, ..Default::default() };
+    chat.cli_report.begin(Vec::new(), chat.output_epoch, false, None, "/effort ultracode off");
+    chat.output(now - QUIET, true, false);
+    chat.observe_cli(&ChatInfo::default(), &screen, now);
+    assert_eq!(chat.cli_report.ultracode, Some(false));
+    assert!(chat.error.is_none(), "{:?}", chat.error);
+}

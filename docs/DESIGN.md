@@ -4474,16 +4474,25 @@ a multiline numbered draft through the ordinary send gate.
 **Effort for this session only** (owner, 2026-12-02). Claude Code 2.1.333 saves a typed
 `/effort <level>` as the account's default for new sessions (`effortLevel` in the account's
 `settings.json`), and Switch's settings sync then carries it to every account. Chat's effort choices
-change the session only: the effort menu and `/effort <level>` sent from Chat's box open Claude
-Code's `/effort` panel through the gate (`/effort`, echoed, then Enter), read where its marker is
-(`screens::effort_panel`: the five levels on one row, `▲` on the slider above), move it one Left or
-Right at a time, each once the screen shows the last, press `s` ("s to use this session only") at
-the level, and wait for "Set effort level to <level> (this session only)" (or "Kept effort level
-as …"), which the chip then shows. The box waits meanwhile ("Setting the effort for this session in
-Claude Code's panel…"). A panel that does not open (8 s), a marker that does not move (3 s a
-press, at most 8), a footer without `s` (Ultracode toggled in the panel: Enter would then apply,
-never pressed) or no reply (3 s) ends it: the panel is closed with Esc, nothing is applied, and the
-box says why. Enter in the panel is never pressed: it saves the default. `effort-session` records
+change the session only: the effort menu, and `/effort <level>` from Chat's box however it is sent
+(Send, Send anyway, Send now, a held draft let go; the name in any case, the words split on any
+whitespace, as Claude Code reads them), never paste the line. The choice waits until the gate lets
+a command go (another command of the chat still going, such as a model just chosen, a settling
+prompt, a turn; at most 10 s, then the gate's reason is said and nothing was typed); the step then
+types `/effort` itself, with its own lock lifted for that one call, never through the gate's own
+command wait (which its lock would refuse: review of 2026-12-02). Once `/effort` is echoed and
+entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
+one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the
+terminal's modes), each once the screen shows the last, presses `s` ("s to use this session only")
+at the level, and waits for "Set effort level to <level> (this session only)" (or "Kept effort
+level as …"), which the chip then shows. The box waits meanwhile. A panel that does not open
+(8 s), a marker that does not move (3 s a press, at most 8), a footer without `s` (Ultracode
+toggled in the panel: Enter would then apply, never pressed) or no reply (3 s) ends it with Esc,
+nothing applied, and the box says why. A screen Chat cannot read as the panel is closed with Esc
+only when it shows the panel's title or footer ("Chat could not read Claude Code's effort panel,
+so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
+terminal, press Esc there"). When the window takes no writes, the Esc waits for it rather than
+leave the panel open. Enter in the panel is never pressed: it saves the default. `effort-session` records
 the steps for each new Claude Code version. A JSON tab sends `/effort <level>` as text: print mode
 answers it "(this session only)" (recorded), and the chip reads the applied level from
 `get_settings`.
@@ -4504,8 +4513,8 @@ report an Ultracode change". The command form was chosen over the `/effort` pane
 toggles, `s` applies for this session): it needs no keys in a panel, and the panel's Enter, before
 Tab, saves the effort level as the account's default. Never `/effort <level>` for this either:
 Claude Code 2.1.333 answers a typed level with "(saved as your default for new sessions)" and
-writes `effortLevel` into the account's `settings.json` per model (seen while recording; Chat's
-level choices do the same, as typing them in the terminal does).
+writes `effortLevel` into the account's `settings.json` per model (seen while recording), which is
+why Chat's level choices go through the panel's `s` ("Effort for this session only").
 The entry's check mark and the chip show the session's real state, read back from the screen
 (`question::screens::ultracode`, recorded with 2.1.333, fixtures `effort_ultracode_*`): the effort
 indicator at the right end of a row under the input (`◐ medium · ultracode · /effort`, without the
@@ -4521,8 +4530,12 @@ purple, as Claude Code draws the word: its theme's `effortUltra` (#af87ff dark, 
 No Ultracode on a handover (owner). Claude Code keeps Ultracode over `/clear` (recorded with
 2.1.333: the rule's word and the logo's wand stay; in JSON mode `get_settings` still says on), so
 a handover continued in place sends `/effort ultracode off` after its `/clear` and before its
-first message, through the gate as any `/effort`, unless the tab reads Ultracode off; the first
-message waits for Claude Code's "Ultracode off" (a JSON tab: for `get_settings` to say off after
+first message, through the gate as any `/effort`, unless the tab reads Ultracode off (2.1.333
+answers it "Ultracode off. Effort stays …" also when it was already off, recorded). It counts as
+sent only once written: a line the gate would park for a settling prompt is taken back and tried
+again by the step; a prompt that does not let it go within 3 s gets 3 s more, then the handover
+stops ("Claude Code's prompt did not take /effort ultracode off in time"). The first message waits
+for Claude Code's "Ultracode off" (a JSON tab: for `get_settings` to say off after
 the command's turn, or the turn's end if no reply says), and a missing reply stops the handover
 ("Claude Code did not report Ultracode off before the handover's first message"). The command's
 record in the new transcript is the handover's own, as `/clear`'s is: the checks that the

@@ -216,8 +216,16 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   `effortLevel` also works for the session (recorded) but turns Ultracode off unless sent with it,
   so it is not used. Compat: the new `effort-session` script (panel, one Right, `s`) passed 3 of 3
   against 2.1.333 with no settings change; `commands` needs no change, its `/effort low` being
-  session-only in print mode (the note here that it saved "low" was wrong). Not seen in the
-  running app.
+  session-only in print mode (the note here that it saved "low" was wrong). Second review
+  (2026-12-02): an effort chosen while the prompt settled (or right after a model) was parked by
+  the gate, refused by the step's own lock and ended "no panel"; the step now types `/effort`
+  itself once the gate lets a command go. A panel Chat cannot read is closed only when it looks
+  like one, else the box says to press Esc; Esc waits for a window that takes writes; arrows are
+  encoded for the screen's modes; `/effort` matches in any case and spacing, and Send anyway or
+  Send now never paste a level line. The handover's `/effort ultracode off` counts as sent only
+  once written, its wait is renewed once, then the handover stops naming it; `effort-ultracode`
+  records it while already off (13 of 13, `effort-session` 3 of 3, no settings change). Not seen
+  in the running app.
 - The `kweb` Haiku effort the first round's probe saved was carried by Switch's settings sync to
   the other three accounts at 10:10:21 on 2026-12-02; the owner's restore of `kweb` was carried to
   `idiot` and `kaankasim` at 11:29:30. At 11:32:30 the first account's `settings.json` also got

@@ -234,6 +234,10 @@ pub(in crate::view::chat) const EFFORT_PANEL_MEDIUM: &str = include_str!("../fix
 pub(in crate::view::chat) const EFFORT_PANEL_HIGH: &str = include_str!("../fixtures/effort_panel_high.ansi");
 pub(in crate::view::chat) const EFFORT_PANEL_XHIGH: &str = include_str!("../fixtures/effort_panel_xhigh.ansi");
 pub(in crate::view::chat) const EFFORT_SESSION_SET: &str = include_str!("../fixtures/effort_session_set.ansi");
+/// `/effort ultracode off` while already off (2.1.333, recorded 2026-12-02): "Ultracode off.
+/// Effort stays medium.", as when it was on.
+pub(in crate::view::chat) const EFFORT_ULTRACODE_OFF_WHEN_OFF: &str =
+    include_str!("../fixtures/effort_ultracode_off_when_off.ansi");
 /// After `/clear` with Ultracode on (2.1.333, recorded 2026-12-02): still on, the word on the rule.
 pub(in crate::view::chat) const EFFORT_ULTRACODE_CLEARED: &str =
     include_str!("../fixtures/effort_ultracode_cleared.ansi");

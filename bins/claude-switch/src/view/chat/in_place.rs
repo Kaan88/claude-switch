@@ -227,6 +227,46 @@ fn newest_prompt_own(model: &crate::view::model::Model) -> bool {
 /// What a handover sends after `/clear` while Ultracode may be on.
 pub(super) const ULTRACODE_OFF: &str = "/effort ultracode off";
 
+/// Why a handover stopped when its `/effort ultracode off` never found a prompt that took it.
+pub(super) const ULTRACODE_NOT_SENT: &str =
+    "Claude Code's prompt did not take /effort ultracode off in time, so the handover was not sent under Ultracode";
+/// How long that command waits for a prompt that lets it go, before its one retry.
+const ULTRACODE_WAIT: Duration = Duration::from_secs(3);
+
+/// Types `/effort ultracode off` through the gate before the handover's first message; counts it
+/// sent only once it was written (a line the gate would park for a settling prompt is taken back
+/// and tried again here). A prompt that does not let it go gets its wait once more, then the
+/// handover stops naming it.
+fn ultracode_off_step(tab: &mut Tab, now: Instant) -> Step {
+    match super::submission::command_blocked(tab, now) {
+        None => {
+            AppState::submit_slash(tab, now, ULTRACODE_OFF, false);
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            let parked = chat.take_parked_command();
+            if !parked
+                && chat.error.is_none()
+                && let Some(job) = tab.in_place.as_mut()
+            {
+                job.seen.ultracode_off = Some(now);
+            }
+            Step::Wait
+        }
+        Some(why) if why == super::submission::NO_QUIET_PROMPT => {
+            let Some(job) = tab.in_place.as_mut() else { return Step::Wait };
+            let (since, tries) = *job.seen.ultracode_wait.get_or_insert((now, 0));
+            if now >= since + ULTRACODE_WAIT {
+                if tries >= 1 {
+                    return Step::Fail(ULTRACODE_NOT_SENT);
+                }
+                job.seen.ultracode_wait = Some((now, tries + 1));
+            }
+            Step::Wait
+        }
+        // A turn, a menu, a screen the gate cannot read: the step's deadline decides.
+        Some(_) => Step::Wait,
+    }
+}
+
 /// Why a handover stopped when Claude Code did not say Ultracode went off before its first message.
 pub(super) const ULTRACODE_NOT_OFF: &str =
     "Claude Code did not report Ultracode off before the handover's first message";
@@ -954,13 +994,7 @@ impl AppState {
                     if tab.in_place.as_ref().is_some_and(|job| job.seen.ultracode_off.is_some()) {
                         return Step::Wait;
                     }
-                    Self::submit_slash(tab, now, ULTRACODE_OFF, false);
-                    if tab.pane.as_ref().is_some_and(|pane| pane.chat.error.is_none())
-                        && let Some(job) = tab.in_place.as_mut()
-                    {
-                        job.seen.ultracode_off = Some(now);
-                    }
-                    return Step::Wait;
+                    return self::ultracode_off_step(tab, now);
                 }
                 let prompt = tab.in_place.as_ref().map(|j| j.prompt.clone()).unwrap_or_default();
                 // Only the send initiated here (including its staged Enter) can arm a Read.
@@ -1557,6 +1591,45 @@ mod tests {
         r.tab().pane.as_mut().unwrap().model.agent = Some("helper".into());
         r.settle(now);
         assert!(!r.chat().writes.iter().any(|w| w == b"\r"));
+    }
+
+    #[test]
+    fn ultracode_off_counts_as_sent_only_once_written_and_a_prompt_that_never_settles_stops_it() {
+        // Review of 2026-12-02: a line the gate parked was taken for sent, and its timed-out wait
+        // left the handover waiting for an "off" that could not come. A tab with the real gate.
+        use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+        use crate::view::chat::submission::ready_tests::Live;
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE); // Just drawn: not quiet yet.
+        let now = f.now;
+        f.tab().in_place = Some(job(Stage::Prompt, now));
+        let seen = |f: &mut Live| f.tab().in_place.as_ref().unwrap().seen.ultracode_off;
+        assert!(matches!(ultracode_off_step(f.tab(), now), Step::Wait));
+        assert!(f.writes().is_empty() && seen(&mut f).is_none());
+        assert!(!f.chat().take_parked_command(), "never parked behind the step's back");
+        // The prompt never settles: its wait is renewed once, then the handover stops naming it.
+        for (n, waits) in [(1, true), (2, false)] {
+            f.now += ULTRACODE_WAIT;
+            f.show(PLAIN_IDLE);
+            let now = f.now;
+            let step = ultracode_off_step(f.tab(), now);
+            assert_eq!(matches!(step, Step::Wait), waits, "wait {n}");
+            if !waits {
+                assert!(matches!(step, Step::Fail(why) if why == ULTRACODE_NOT_SENT));
+            }
+        }
+        assert!(f.writes().is_empty());
+        assert!(ULTRACODE_NOT_SENT.contains("/effort ultracode off"));
+
+        // A quiet prompt: typed, and only now counted as sent.
+        let mut f = Live::new();
+        f.show(PLAIN_IDLE);
+        f.pass(Duration::from_secs(1));
+        let now = f.now;
+        f.tab().in_place = Some(job(Stage::Prompt, now));
+        assert!(matches!(ultracode_off_step(f.tab(), now), Step::Wait));
+        assert_eq!(f.writes(), [ULTRACODE_OFF.as_bytes().to_vec()]);
+        assert_eq!(seen(&mut f), Some(now));
     }
 
     #[test]

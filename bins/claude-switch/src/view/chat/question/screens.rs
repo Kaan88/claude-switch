@@ -614,6 +614,20 @@ pub(in crate::view::chat) fn effort_panel(screen: &Screen) -> Option<EffortPanel
     Some(EffortPanel { at, session_key: footer.contains("s to use this session only") })
 }
 
+/// Something on the screen with the `/effort` panel's title or footer, read or not: a panel Chat
+/// opened and may close with Esc (a footer "←/→ to adjust · … · Esc to cancel", or a menu or
+/// panel titled "Effort" over it).
+pub(in crate::view::chat) fn effort_panel_shown(screen: &Screen) -> bool {
+    if effort_panel(screen).is_some() {
+        return true;
+    }
+    let footer = (0..screen.rows()).any(|r| {
+        let row = screen.row_text(r);
+        row.contains("to adjust") && row.contains("Esc to cancel")
+    });
+    footer || panel(screen).is_some_and(|p| p.title == "Effort" || p.rows.first().is_some_and(|row| row == "Effort"))
+}
+
 /// The effort indicator at the end of a row under the input: whether it names Ultracode.
 pub(in crate::view::chat) fn effort_indicator(row: &str) -> Option<bool> {
     let rest = row.trim_end().strip_suffix("/effort")?.trim_end().strip_suffix('·')?;
