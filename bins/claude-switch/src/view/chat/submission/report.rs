@@ -98,6 +98,10 @@ pub(in crate::view::chat) fn ultracode_args(args: &str) -> bool {
         && words.next().is_none()
 }
 
+/// Said when Claude Code gave no reply about Ultracode to `/effort ultracode [off]`.
+pub(in crate::view::chat) const ULTRACODE_NOT_REPORTED: &str =
+    "Claude Code did not report an Ultracode change. Check the terminal.";
+
 /// The command Chat sends to switch Claude Code's Ultracode `on` or off.
 pub(in crate::view::chat) fn ultracode_command(on: bool) -> &'static str {
     if on { "/effort ultracode" } else { "/effort ultracode off" }
@@ -280,7 +284,7 @@ impl Chat {
                     self.error = Some(match choice {
                         Choice::Model => "Claude Code did not report a model change. Check the terminal.",
                         Choice::Effort => "Claude Code did not report an effort change. Check the terminal.",
-                        Choice::Ultracode => "Claude Code did not report an Ultracode change. Check the terminal.",
+                        Choice::Ultracode => ULTRACODE_NOT_REPORTED,
                     });
                     self.retry = None;
                 }

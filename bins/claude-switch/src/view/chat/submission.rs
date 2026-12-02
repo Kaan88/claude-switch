@@ -14,7 +14,7 @@ use crate::auto_handover::Cover;
 use crate::{state::AppState, tabs::Tab};
 #[cfg(test)]
 pub(super) use report::reported_ultracode;
-pub(super) use report::{CliReport, local_reports, ultracode_command};
+pub(super) use report::{CliReport, ULTRACODE_NOT_REPORTED, local_reports, ultracode_command};
 use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
 pub(super) use stages::Staging;
 pub(super) use stages::{CommandResult, GoalOutcome};

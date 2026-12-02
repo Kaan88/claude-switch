@@ -128,7 +128,7 @@ impl FirstRead {
         if pane.chat.first_sent
             || pane.model.has_earlier
             || pane.model.agent.is_some()
-            || pane.model.chat.prompt.is_some_and(|at| Some(at) != pane.model.chat.local_clear)
+            || !newest_prompt_own(&pane.model)
             || real_prompts(&pane.model).next().is_some()
         {
             read_gave_up(&h.saved, "the handover would not be the first message");
@@ -200,8 +200,36 @@ fn real_prompts(model: &crate::view::model::Model) -> impl Iterator<Item = (u64,
     if prompts.peek().is_some_and(|&(at, text)| Some(at) == model.chat.local_clear && text == "/clear") {
         prompts.next();
     }
+    // The handover's own `/effort ultracode off` after `/clear`: Claude Code's command record
+    // reads `/effort` (its arguments are not kept), a JSON tab's typed text the whole line.
+    while prompts.peek().is_some_and(|&(_, text)| own_effort(text)) {
+        prompts.next();
+    }
     prompts
 }
+
+/// A prompt record of the handover's own `/effort ultracode off`.
+fn own_effort(text: &str) -> bool {
+    matches!(text.trim(), "/effort" | ULTRACODE_OFF)
+}
+
+/// The newest prompt record is one of the handover's own commands (`/clear`, then its
+/// `/effort ultracode off`), not a message: what the new transcript may hold before the
+/// handover's first message.
+fn newest_prompt_own(model: &crate::view::model::Model) -> bool {
+    let Some(at) = model.chat.prompt else { return true };
+    Some(at) == model.chat.local_clear
+        || model.items.iter().any(|(id, item)| {
+            id.offset == at && matches!(&item.kind, ItemKind::Prompt { text, synthetic: false, .. } if own_effort(text))
+        })
+}
+
+/// What a handover sends after `/clear` while Ultracode may be on.
+pub(super) const ULTRACODE_OFF: &str = "/effort ultracode off";
+
+/// Why a handover stopped when Claude Code did not say Ultracode went off before its first message.
+pub(super) const ULTRACODE_NOT_OFF: &str =
+    "Claude Code did not report Ultracode off before the handover's first message";
 
 pub(super) fn read_gave_up(saved: &std::path::Path, why: &str) {
     let name = saved.file_name().unwrap_or_default();
@@ -915,6 +943,25 @@ impl AppState {
                 if chat.has_draft() {
                     return Step::Wait; // Never replace the user's draft; the deadline says why.
                 }
+                if chat.error == Some(super::submission::ULTRACODE_NOT_REPORTED) {
+                    return Step::Fail(ULTRACODE_NOT_OFF);
+                }
+                // Owner, 2026-12-02: no Ultracode on a handover. Claude Code keeps it over the
+                // `/clear` above (recorded with 2.1.333), so unless the tab reads it off it is
+                // switched off first, through the gate as any `/effort`, and the first message
+                // waits for Claude Code's "Ultracode off".
+                if chat.cli_report.ultracode != Some(false) {
+                    if tab.in_place.as_ref().is_some_and(|job| job.seen.ultracode_off.is_some()) {
+                        return Step::Wait;
+                    }
+                    Self::submit_slash(tab, now, ULTRACODE_OFF, false);
+                    if tab.pane.as_ref().is_some_and(|pane| pane.chat.error.is_none())
+                        && let Some(job) = tab.in_place.as_mut()
+                    {
+                        job.seen.ultracode_off = Some(now);
+                    }
+                    return Step::Wait;
+                }
                 let prompt = tab.in_place.as_ref().map(|j| j.prompt.clone()).unwrap_or_default();
                 // Only the send initiated here (including its staged Enter) can arm a Read.
                 let job = tab.in_place.as_mut().unwrap();
@@ -1047,6 +1094,9 @@ mod tests {
             pane.chat.demo = true;
             pane.chat.demo_progress = true;
             pane.chat.enabled = true;
+            // Read off: the step that turns Ultracode off before the first message has its own
+            // test (`ultracode_is_turned_off_before_the_handovers_first_message`).
+            pane.chat.cli_report.ultracode = Some(false);
             let mut term = Term::empty((80, 12));
             term.feed("\x1b[?2004h❯ ".as_bytes());
             let id = st.tabs.open(NewTab { label: "t".into(), color: [0; 3], session: None, account: None }, term);
@@ -1507,6 +1557,69 @@ mod tests {
         r.tab().pane.as_mut().unwrap().model.agent = Some("helper".into());
         r.settle(now);
         assert!(!r.chat().writes.iter().any(|w| w == b"\r"));
+    }
+
+    #[test]
+    fn ultracode_is_turned_off_before_the_handovers_first_message() {
+        // Owner, 2026-12-02: no Ultracode on a handover. Claude Code keeps it over `/clear`
+        // (recorded with 2.1.333), so it goes off through the gate before the first message.
+        use claude_switch_core::transcript::{Item, ItemId};
+        let mut r = Real::new("ultra-off");
+        let now = Instant::now();
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        first.cwd = r.root.clone();
+        r.tab().in_place = Some(first);
+        r.chat().cli_report.ultracode = Some(true);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        let (child, parent) = r.tab().pane.as_mut().unwrap().continued.take().unwrap();
+        r.st.marks.set_parent(&child, &parent);
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+
+        r.chat().writes.clear();
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        let error = r.chat().error;
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(ULTRACODE_OFF.as_bytes()), "{error:?}");
+        assert_eq!(r.stage(), Some(Stage::Prompt), "the first message waits");
+        r.settle(now);
+        assert!(r.chat().writes.iter().any(|w| w == b"\r"), "entered once the input line shows it");
+        let goal = |r: &mut Real| r.chat().writes.iter().any(|w| String::from_utf8_lossy(w).contains("## Goal"));
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert!(!goal(&mut r), "not before Claude Code says it is off");
+
+        // Its reply read ("Ultracode off. …"), and its command record the new transcript's first.
+        r.chat().cli_report.ultracode = Some(false);
+        let pane = r.tab().pane.as_mut().unwrap();
+        pane.model.items.insert(
+            ItemId { offset: 1, block: 0 },
+            Item {
+                kind: ItemKind::Prompt { text: "/effort".into(), synthetic: false, queued: false, pictures: vec![] },
+                timestamp: None,
+            },
+        );
+        (pane.model.loaded, pane.model.chat.prompt) = (true, Some(1));
+        for _ in 0..3 {
+            r.settle(now);
+            r.chat().last_output = Some(now - super::super::QUIET);
+            r.st.in_place_tick(now);
+        }
+        let error = r.chat().error;
+        assert!(goal(&mut r), "the handover goes next: {error:?} {:?}", r.stage());
+        // Not said again, and a missing reply stops a handover instead of sending under Ultracode.
+        assert_eq!(r.chat().writes.iter().filter(|w| w.as_slice() == ULTRACODE_OFF.as_bytes()).count(), 1);
+        let mut late = job(Stage::Prompt, now);
+        late.seen.ultracode_off = Some(now);
+        r.tab().in_place = Some(late);
+        r.chat().cli_report.ultracode = Some(true);
+        r.chat().error = Some(super::super::submission::ULTRACODE_NOT_REPORTED);
+        r.st.in_place_tick(now);
+        assert!(r.tab().in_place.is_none(), "stopped");
     }
 
     #[test]

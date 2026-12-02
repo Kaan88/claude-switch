@@ -48,3 +48,18 @@ kind = idle
 send = yes
 ultracode = off
 replied = off
+
+[on_before_clear]
+kind = idle
+ultracode = on
+replied = on
+
+# Claude Code keeps Ultracode over /clear (2.1.333): a handover in place turns it off first.
+[after_clear]
+kind = idle
+ultracode = on
+
+[off_after_clear]
+kind = idle
+ultracode = off
+replied = off

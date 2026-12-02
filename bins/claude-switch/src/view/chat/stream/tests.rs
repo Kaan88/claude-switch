@@ -791,13 +791,15 @@ fn read_ask(id: &str, path: &str) -> String {
     )
 }
 
-#[test]
-fn a_handover_in_place_waits_for_rest_then_clears_follows_and_sends_its_first_message_once() {
+/// A JSON tab's handover in place, Ultracode on or off before it; every text said after `/clear`.
+fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     use crate::handover_in_place::Stage;
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
+    // What `get_settings` last said of Ultracode.
+    tab(&mut app).stream.as_mut().unwrap().session.ultracode = Some(ultracode);
     // A pane on a transcript in a project folder, so that the reset's new session can be followed.
-    let config = std::env::temp_dir().join(format!("jm-in-place-{}", std::process::id()));
+    let config = std::env::temp_dir().join(format!("jm-in-place-{}-{ultracode}", std::process::id()));
     let cwd = config.join("work");
     let project = crate::view::model::project(&config, &cwd);
     std::fs::create_dir_all(&project).unwrap();
@@ -847,20 +849,57 @@ fn a_handover_in_place_waits_for_rest_then_clears_follows_and_sends_its_first_me
     assert_eq!(tab(&mut app).resume_id.as_deref(), Some(new));
     // The new session's transcript is read by the pane's worker before the first message goes.
     let mut first: Vec<String> = Vec::new();
+    let mut on = ultracode;
     for _ in 0..300 {
         if let Some(pane) = tab(&mut app).pane.as_mut() {
             pane.model.collect();
         }
         app.in_place_tick(Instant::now());
-        first.extend(says(&fake).into_iter().map(|(_, t)| t));
+        // Claude Code answers `/effort ultracode off` at once, and `get_settings` after its turn.
+        let (said, asked) = sent_split(&fake);
+        for (uuid, text) in &said {
+            if text == crate::view::chat::in_place::ULTRACODE_OFF {
+                on = false;
+                fake.push(&format!(
+                    r#"{{"type":"system","subtype":"init","session_id":"{new}","user_message_uuids":["{uuid}"]}}"#
+                ));
+                fake.push(&format!(
+                    r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{new}","result":"Ultracode off. Effort stays medium.","user_message_uuids":["{uuid}"]}}"#
+                ));
+            }
+        }
+        for id in asked {
+            fake.push(&format!(
+                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"applied":{{"ultracode":{on},"ultracodeAvailable":true}}}}}}}}"#
+            ));
+        }
+        drain(&mut app);
+        first.extend(said.into_iter().map(|(_, t)| t));
         if tab(&mut app).in_place.is_none() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(first, ["Read the handover file first."], "the handover, once, as the first message");
     assert!(tab(&mut app).in_place.is_none(), "done");
     let _ = std::fs::remove_dir_all(&config);
+    first
+}
+
+#[test]
+fn a_handover_in_place_waits_for_rest_then_clears_follows_and_sends_its_first_message_once() {
+    assert_eq!(
+        handover_in_place_flow(false),
+        ["Read the handover file first."],
+        "the handover, once, as the first message"
+    );
+}
+
+#[test]
+fn ultracode_goes_off_before_a_json_handovers_first_message() {
+    // Claude Code keeps Ultracode over `/clear` (recorded with 2.1.333); owner: no Ultracode on a
+    // handover. Off first, and the handover once `get_settings` says it is off.
+    let said = handover_in_place_flow(true);
+    assert_eq!(said, [crate::view::chat::in_place::ULTRACODE_OFF, "Read the handover file first."]);
 }
 
 #[test]

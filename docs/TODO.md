@@ -223,7 +223,11 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   ground; tested for both themes and the hover fill). JSON tabs: the same text, the state and
   availability from `get_settings` (asked at start and after each turn; JSON-MODE.md, "Ultracode";
   new stream script and fixture `ultracode-effort`, a session test, an app test over the fake
-  process, `recorder stream-check` and `recorder names` passed). No Ultracode on a handover. New compat script `effort-ultracode` (panel and
+  process, `recorder stream-check` and `recorder names` passed). No Ultracode on a handover:
+  review of 2026-12-02 found it survives `/clear` (recorded: terminal and JSON), so an in-place
+  handover now turns it off after `/clear` and before its first message, unless read off (tests
+  for both kinds of tab; `effort-ultracode` records `/clear` too, 12 of 12 states); a new-tab
+  handover starts a new process without it. New compat script `effort-ultracode` (panel and
   both commands, 9 states) passed against the installed 2.1.333; seven redacted screens are
   fixtures with reader tests. Not seen in the running app: the menu entry, the chip's purple and
   the round trip were tested over recorded screens and a fake JSON process only.

@@ -228,6 +228,9 @@ pub(in crate::view::chat) const EFFORT_ULTRACODE_NAMED: &str = include_str!("../
 pub(in crate::view::chat) const EFFORT_ULTRACODE_NAMED_SHOWN: &str =
     include_str!("../fixtures/effort_ultracode_named_shown.ansi");
 pub(in crate::view::chat) const EFFORT_ULTRACODE_PANEL: &str = include_str!("../fixtures/effort_ultracode_panel.ansi");
+/// After `/clear` with Ultracode on (2.1.333, recorded 2026-12-02): still on, the word on the rule.
+pub(in crate::view::chat) const EFFORT_ULTRACODE_CLEARED: &str =
+    include_str!("../fixtures/effort_ultracode_cleared.ansi");
 pub(in crate::view::chat) const EFFORT_ULTRACODE_RESUMED: &str =
     include_str!("../fixtures/effort_ultracode_resumed.ansi");
 
@@ -1090,6 +1093,7 @@ fn ultracode_reads_from_the_effort_indicator_and_an_unnamed_sessions_rule() {
     assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_NAMED)), None, "a name on the rule and a notice below");
     assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_NAMED_SHOWN)), Some(true));
     assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_RESUMED)), Some(false), "a resumed session starts without it");
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_CLEARED)), Some(true), "`/clear` keeps it");
     // The panel, toggled but not applied, says nothing about the session.
     let panel_screen = recorded(EFFORT_ULTRACODE_PANEL);
     assert_eq!(ultracode(&panel_screen), None);

@@ -4501,7 +4501,16 @@ has said it the state is unknown and shown off. The transcript records the repli
 transcript's last reply still says on. While it is on, the effort chip's label and lit dots are
 purple, as Claude Code draws the word: its theme's `effortUltra` (#af87ff dark, #8700ff light) as
 `look::ultra`, raised to 4.5:1 on the chip's ground (a test checks both themes and the hover fill).
-No Ultracode on a handover (owner): a new or continued session starts as Claude Code starts it.
+No Ultracode on a handover (owner). Claude Code keeps Ultracode over `/clear` (recorded with
+2.1.333: the rule's word and the logo's wand stay; in JSON mode `get_settings` still says on), so
+a handover continued in place sends `/effort ultracode off` after its `/clear` and before its
+first message, through the gate as any `/effort`, unless the tab reads Ultracode off; the first
+message waits for Claude Code's "Ultracode off" (a JSON tab: for `get_settings` to say off after
+the command's turn, or the turn's end if no reply says), and a missing reply stops the handover
+("Claude Code did not report Ultracode off before the handover's first message"). The command's
+record in the new transcript is the handover's own, as `/clear`'s is: the checks that the
+handover is the new session's first message skip it. A handover in a new tab starts a new
+process, which starts without Ultracode (no account sets the `ultracode` settings key).
 `tools/screen-recorder/scripts/effort-ultracode.txt` records the panel and both commands for each
 new Claude Code version; it never sends a level and never presses Enter in the panel.
 JSON tabs (JSON-MODE.md, "Ultracode"): the entry sends the same text, and the state comes from

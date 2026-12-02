@@ -7,7 +7,9 @@
   the terminal does; messages are no longer sent with an extra line `ultracode`. The menu's check
   mark shows what Claude Code's screen says, and the effort chip turns purple while it is on. A
   woken tab starts without it, as Claude Code does. JSON tabs offer it too, while Claude Code says
-  the session can have it.
+  the session can have it. A handover never carries it on: continued in the same tab, where
+  Claude Code would keep it over `/clear`, Switch turns it off before the handover's first
+  message.
 - **A tab that Claude Code still compacts by itself says so.** With automatic handover on, a tab
   started before it was turned on keeps Claude Code's own compaction until it is reopened; it now
   tells you once, in its message box.

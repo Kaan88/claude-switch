@@ -129,6 +129,22 @@ impl AppState {
                 if pane.chat.has_draft() || st.session.hold().is_some() {
                     return Step::Wait;
                 }
+                // No Ultracode on a handover (as in a terminal tab): Claude Code keeps it over
+                // `/clear`; `get_settings`, asked after each turn, says when it is off.
+                if st.session.ultracode != Some(false) {
+                    if job.seen.ultracode_off.is_none() {
+                        if !crate::view::chat::stream::say_text(tab, now, super::ULTRACODE_OFF.into()) {
+                            return Step::Wait;
+                        }
+                        tab.in_place.as_mut().unwrap().seen.ultracode_off = Some(now);
+                        return Step::Wait;
+                    }
+                    // Sent: wait for the reply's state; a process that gives none (no
+                    // `get_settings` answer) goes on once the command's turn is over.
+                    if st.session.ultracode.is_some() || !at_rest {
+                        return Step::Wait;
+                    }
+                }
                 let prompt = job.prompt.clone();
                 tab.in_place.as_mut().unwrap().stage = Stage::Sending;
                 if !crate::view::chat::stream::say_text(tab, now, prompt) {

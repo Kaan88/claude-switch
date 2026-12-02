@@ -83,6 +83,10 @@ pub struct EarlyLink {
 /// What a job's steps have seen so far.
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
+    /// When this job sent `/effort ultracode off` after `/clear` (owner: no Ultracode on a
+    /// handover; Claude Code keeps it over `/clear`, recorded with 2.1.333). The first message
+    /// waits for Claude Code to say it is off.
+    pub ultracode_off: Option<Instant>,
     /// Set only by the successful Enter write, never by typing or by an identity change.
     pub clear_entered: bool,
     /// First verified destination observed after that Enter, even between two handover ticks.
