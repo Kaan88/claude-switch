@@ -237,6 +237,9 @@ pub struct AppState {
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
+    /// Each session's last verified account from the launch history, by lowercase id, and the
+    /// history file's stamp when it was read (`list::row_account`).
+    pub last_accounts: (Option<crate::auto_handover::Stamp>, std::collections::BTreeMap<String, String>),
     pub scanned: bool,
     pub last_scan: Option<Instant>,
     pub next_poll: Option<Instant>,
@@ -372,6 +375,7 @@ impl AppState {
             scan_job: None,
             running_job: None,
             running_ids: HashSet::new(),
+            last_accounts: Default::default(),
             scanned: false,
             last_scan: None,
             next_poll: None,

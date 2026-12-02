@@ -4309,6 +4309,14 @@ terminal text.
 
 ## Session organization
 
+Each row of the session list has its account's colour as a dot (owner, 2026-12-02; before, the
+dot showed only while a session ran or was unseen): the account of its tab or of its running
+record, else the account it last ran as, from the launch history (`history.json`, the verified
+launches and owners, read again only when the file changes) and then the Desktop index. With
+none of these there is no dot. A running session has a ring in the same colour around its dot,
+and its state line says Running or Waiting for you as before; Unseen is said in the state line
+only.
+
 Recent, Projects, Threads and (when at least one indexed session has a label) Topics are remembered in
 `config.json`. The old Folders setting migrates to Projects → Group by: Folder. Projects resolves each
 working folder once per refresh on the scan worker. It walks up to the first `.git` directory or file,

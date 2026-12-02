@@ -497,3 +497,20 @@ fn verified_ownership_is_persisted_without_creating_a_launch_cooldown() {
     assert_eq!(last_account(&roots, &config, &s).as_deref(), Some("work"));
     assert!(!launched_a_moment_ago(&roots, &s.id));
 }
+
+#[test]
+fn every_sessions_last_account_is_read_at_once_as_one_by_one() {
+    let t = TempDir::new("last-accounts");
+    let (roots, config) = setup(&t);
+    let s = session(&t.0);
+    assert!(last_accounts(&roots, &config).is_empty());
+    note_launch(&roots, &s.id, "main");
+    let other = "BBBBBBBB-0000-4000-8000-000000000000";
+    record_verified_owner(&roots, other, "work").unwrap();
+    note_launch(&roots, "cccc-gone", "nobody");
+    let all = last_accounts(&roots, &config);
+    assert_eq!(all.get(&s.id.to_ascii_lowercase()).map(String::as_str), Some("main"));
+    assert_eq!(all.get(&other.to_ascii_lowercase()).map(String::as_str), Some("work"), "by lowercase id");
+    assert!(!all.contains_key("cccc-gone"), "an unknown account is not believed");
+    assert_eq!(last_account(&roots, &config, &s), all.get(&s.id.to_ascii_lowercase()).cloned());
+}

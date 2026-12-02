@@ -10,6 +10,8 @@
 - **A handover no longer steals the focus.** A handover from `/switch-compact`, `compact --open` or
   the automatic handover's agent flashes Switch's taskbar button (and shows a tray notice while
   Switch is hidden in the tray) instead of bringing the window to the front over other apps.
+- **Every session in the list shows its account's colour.** A stopped session's dot is the account
+  it last ran as; a running session has a ring around its dot.
 - **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
   now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
   instead of always.

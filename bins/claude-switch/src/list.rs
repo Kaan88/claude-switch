@@ -88,6 +88,7 @@ pub fn draw_with(
 ) -> Vec<Rect> {
     let mut moving = Vec::new();
     let pal = *st.pal();
+    refresh_last_accounts(st);
     p.fill(area, pal.pane);
     controls(st, p, area);
     // Background handovers, between the filter chips and the list; no room when there are none.
@@ -306,6 +307,29 @@ fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now
     st.hits.push((r, Target::Entry(i)));
 }
 
+/// The account a session's dot shows: its tab's, its running record's, else the one it last ran
+/// as (the launch history, read again only when the file changed, then the Desktop index).
+pub(crate) fn row_account(st: &AppState, s: &claude_switch_core::Session) -> Option<String> {
+    if let Some(account) = st.tab_account(&s.id).or_else(|| st.running_of(&s.id).map(|r| r.account.clone())) {
+        return Some(account);
+    }
+    if st.source.is_demo() {
+        return Some(crate::demo::last_account(s));
+    }
+    st.last_accounts.1.get(&s.id.to_ascii_lowercase()).cloned().or_else(|| s.desktop_account.clone())
+}
+
+/// Reads the launch history again when it changed since the last frame (one stamp per frame).
+pub(crate) fn refresh_last_accounts(st: &mut AppState) {
+    let crate::source::Source::Real(roots) = &st.source else { return };
+    let file = claude_switch_core::launch::history_file(roots);
+    let stamp = crate::auto_handover::stamp(&file);
+    if stamp.is_some() && stamp == st.last_accounts.0 {
+        return;
+    }
+    st.last_accounts = (stamp, claude_switch_core::launch::last_accounts(roots, &st.config));
+}
+
 fn row(
     st: &mut AppState,
     anim: &mut Animator,
@@ -356,12 +380,15 @@ fn row(
         }
     }
     let line3 = if snippets.is_some() { rr.bottom() - 10.0 } else { rr.y + 48.0 };
-    if flags.running || flags.unseen {
-        let c = st
-            .tab_account(&s.id)
-            .or_else(|| st.running_of(&s.id).map(|r| r.account.clone()))
-            .map_or(pal.accent, |acct| st.account_color(&acct));
+    // The account's dot always, for a stopped session the account it last ran as (owner,
+    // 2026-12-02); a running session has a ring around it (the row's state says Running too).
+    let account = row_account(st, s);
+    let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));
+    if account.is_some() {
         p.rbox(Rect::new(rr.x + 9.0, line1 - 4.0, 8.0, 8.0), 4.0, c);
+    }
+    if flags.running {
+        p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
     }
     let star = Rect::new(right - 23.0, line1 - 10.0, 24.0, 22.0);
     let when = ago_at(clock.0, s.last_active_ms, clock.1);
@@ -548,6 +575,30 @@ mod tests {
         }
         st.search.set_text("in:x");
         assert_eq!(empty_list_text(&st), "No sessions match this view.");
+    }
+
+    #[test]
+    fn a_stopped_sessions_dot_is_the_account_it_last_ran_as() {
+        let scratch = crate::testing::Scratch::new("cs-row-account");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        st.source = crate::source::Source::Real(roots.clone());
+        let mut session = st.sessions.iter().find(|s| !st.row_flags(s).running).unwrap().clone();
+        session.desktop_account = None;
+        let slug = st.config.accounts[1].slug.clone();
+        refresh_last_accounts(&mut st);
+        assert_eq!(row_account(&st, &session), None, "nothing says where it ran");
+        session.desktop_account = Some(st.config.accounts[0].slug.clone());
+        assert_eq!(row_account(&st, &session), session.desktop_account, "the Desktop index");
+        std::fs::write(
+            claude_switch_core::launch::history_file(&roots),
+            serde_json::json!({ session.id.to_ascii_uppercase(): {"account": slug, "at": 1} }).to_string(),
+        )
+        .unwrap();
+        refresh_last_accounts(&mut st);
+        assert_eq!(row_account(&st, &session).as_deref(), Some(slug.as_str()), "the verified launch first");
     }
 
     #[test]

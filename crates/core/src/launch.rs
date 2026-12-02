@@ -377,7 +377,8 @@ pub fn shell(cwd: &Path) -> Launch {
     }
 }
 
-fn history_file(roots: &Roots) -> PathBuf {
+/// Where each session's verified launches are noted (`history.json` beside the app's settings).
+pub fn history_file(roots: &Roots) -> PathBuf {
     roots.config_file().with_file_name("history.json")
 }
 
@@ -428,6 +429,21 @@ pub fn last_account(roots: &Roots, config: &Config, session: &Session) -> Option
         })
         .filter(|s| known(s));
     noted.or_else(|| session.desktop_account.clone().filter(|s| known(s)))
+}
+
+/// [`last_account`] for every session in the launch history at once, by lowercase session id
+/// (the session list's account dots; the Desktop index is the session's own and is not here).
+pub fn last_accounts(roots: &Roots, config: &Config) -> BTreeMap<String, String> {
+    let known = |s: &str| config.accounts.iter().any(|a| a.slug == s);
+    let Some(Value::Object(entries)) = read_json(&history_file(roots)) else { return BTreeMap::new() };
+    entries
+        .iter()
+        .filter_map(|(id, entry)| {
+            let entry = history::previous(entry);
+            let account = entry.as_str().or_else(|| entry.get("account")?.as_str())?;
+            known(account).then(|| (id.to_ascii_lowercase(), account.to_owned()))
+        })
+        .collect()
 }
 
 /// A size in plain words: `850 KB`, `12.4 MB`.

@@ -198,6 +198,17 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **The session list's account dot always shows** (reported after 0.1.11; done 2026-12-02 on
+  `fixes-0112`). The dot is the tab's account, else the running record's, else the last verified
+  launch or owner in `history.json` (`launch::last_accounts`, all sessions at once, read again
+  only when the file's stamp changes, so no read per row), else the Desktop index; none, no dot.
+  Decided: running is a ring in the dot's colour around it (the state line still says Running or
+  Waiting for you); "the marks" named in the report hold no account, so they are not a source.
+  Tests: `every_sessions_last_account_is_read_at_once_as_one_by_one` (core) and
+  `a_stopped_sessions_dot_is_the_account_it_last_ran_as`. Looked at in the demo's list
+  (release build: every row has its dot, the running and the waiting session a ring); not with the
+  owner's sessions.
+
 - **Chat's message time shows and hides with Copy and Branch** (reported after 0.1.11; done
   2026-12-02 on `fixes-0112`). `ui/paint.rs` draws the time under the same condition as the
   buttons (pointer over the message or its footer, or the newest answer); its room is kept while
@@ -685,11 +696,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   blank tab), and make a tab whose process still runs recover (re-attach or say so), and save
   such a tab once its id is known. Also: Switch had restarted at 22:56 (all other tabs resumed
   then).
-- **Session list: the account dot shows only while a session runs (or is unseen).** `list.rs:359`
-  draws the dot only `if flags.running || flags.unseen`, coloured by the tab's or running record's
-  account. Wanted: the account dot always (for a stopped session, the account it last ran as:
-  the verified owner record or marks), and a running session marked by something else (a row
-  highlight or a separate running mark).
 - **Starting a new session leaves the agent selection chip empty until one is picked.** Not yet
   pinned to a place: Chat's model chip falls back to "Model ▾" (`composer.rs:572`), and the
   handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),
