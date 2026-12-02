@@ -1,16 +1,17 @@
-//! The user's own messages in Chat are rendered as the answers are when they carry a link,
-//! emphasis or code (owner, 2026-12-02: a pasted `[title](url)` showed raw), in a bubble as wide
+//! The user's own messages in Chat are rendered as the answers are when they carry a web link
+//! or code (owner, 2026-12-02: a pasted `[title](url)` showed raw), in a bubble as wide
 //! as their lines, while what was sent stays the message's text.
 use serde_json::{Value, json};
 
 use super::quiet_tests::{fixture, model, paint};
 use super::*;
 
-const LINKED: &str = "See [Forgejo: Beyond coding. We forge.](https://forge.example.test/) and **this**";
-const CODED: &str = "Run `cargo test` first\nthen *read* the log\n\n```rust\nfn main() {}\n```";
+const LINKED: &str = "See [the project docs](https://example.com/a(b))";
+const CODED: &str = "Run `cargo test` first\nthen read the log\n\n```rust\nfn main() {}\n```";
 const PLAIN: &str = "Check the caption files.";
 const TAGGED: &str = "Swap <T> for `U` here";
-const PATH: &str = r"Open `notes` in C:\Users\x\.claude\my_file.json, \\server\share and 2*3*4";
+const PATH: &str = r"C:\Users\x\.claude\my_file.json";
+const GLOB: &str = "src/**/foo and test/**/bar `x`";
 
 fn sent(sec: u8, text: &str) -> Value {
     json!({
@@ -35,10 +36,10 @@ fn near(a: [u8; 3], b: [u8; 3], by: u8) -> bool {
 }
 
 #[test]
-fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept() {
+fn sent_links_and_code_render_as_in_answers_and_copy_keeps_the_sent_text() {
     let scratch = crate::testing::Scratch::new("cs-sent-markdown");
     let dir = scratch.to_path_buf();
-    let extra = [sent(0, LINKED), sent(1, CODED), sent(2, TAGGED), sent(3, PATH)];
+    let extra = [sent(0, LINKED), sent(1, CODED), sent(2, TAGGED), sent(3, PATH), sent(4, GLOB)];
     let path = fixture(&dir, &extra);
     for (name, pal) in [("sent-dark", mdshared_ui::theme::DARK), ("sent-light", mdshared_ui::theme::LIGHT)] {
         let mut model = model(&path, &dir);
@@ -50,9 +51,9 @@ fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept(
             (*row, row.body.as_ref().unwrap())
         };
 
-        // The link reads as its title, the emphasis without its stars; the sent text is the source.
+        // The link shows its label; Copy message keeps the address and delimiters.
         let (linked, text) = body(LINKED);
-        assert_eq!(text.text().trim_end(), "See Forgejo: Beyond coding. We forge. and this", "{name}");
+        assert_eq!(text.text().trim_end(), "See the project docs", "{name}");
         assert_eq!(ui.message_source(&linked.id), Some(LINKED), "{name}: Copy gives what was sent");
         // Its bubble fits its line instead of the widest a bubble may be.
         let max = ui.body.w * 0.8;
@@ -67,9 +68,10 @@ fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept(
 
         // Plain text, and text that rendering would change (a tag hidden, a backslash taken by an
         // escape, stars inside a word dropped), are shown as typed: a selection copies what was sent.
-        for raw in [PLAIN, TAGGED, PATH] {
-            let (_, text) = body(raw);
+        for raw in [PLAIN, TAGGED, PATH, GLOB] {
+            let (row, text) = body(raw);
             assert_eq!(text.text(), raw, "{name}");
+            assert_eq!(ui.message_source(&row.id), Some(raw));
         }
 
         // On screen: the bubble's own colour behind the rendered text, to its edges (no page-coloured
@@ -102,7 +104,7 @@ fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept(
         };
         let found: Vec<_> = along(linked).into_iter().filter_map(|(x, y)| ui.sent_link_at(x, y)).collect();
         assert!(!found.is_empty(), "{name}: the link is found under the pointer");
-        assert!(found.iter().all(|(link, r)| *link == "https://forge.example.test/" && r.w > 0.0), "{name}");
+        assert!(found.iter().all(|(link, r)| *link == "https://example.com/a(b)" && r.w > 0.0), "{name}");
         let (x, y) = along(linked)[1];
         assert!(ui.sent_link_at(x, y).is_none(), "{name}: \"See\" is not the link");
         assert!(along(coded).into_iter().all(|(x, y)| ui.sent_link_at(x, y).is_none()), "{name}");

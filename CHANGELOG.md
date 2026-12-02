@@ -25,12 +25,12 @@
 - **An address copied from the browser's address bar pastes as the address.** Chrome copies its
   address bar as a link titled with the page, and Chat's message box pasted
   `[Page title](https://…)`; when the copied text is one address alone, it now goes in as copied.
-- **Your own messages in Chat show links, emphasis and code as the answers do.** A message you
-  sent with a Markdown link, `**bold**`, `*italic*`, `` `code` `` or a fenced block is drawn
-  rendered in its bubble, with its lines as you typed them; Copy and Branch still give the text you
-  sent. A link shows its title, as you wrote it; resting the pointer on it shows the address it goes
-  to. A plain message looks as before, and so does one that rendering would change (a Windows
-  path's backslashes, `&amp;`, a list).
+- **Your own messages in Chat render only web links and code.** `[label](url)` shows the label
+  when it has text, has no title and points to an address Switch can open. Hover shows the
+  address; bare web addresses can be links too. Code can be inline or fenced; an opening fence
+  may have at most one info word, such as `rust`. Other Markdown, including emphasis, lists and
+  rules, leaves the whole message as typed, as does anything that would lose characters from
+  a path or glob. Copy message and Branch keep the original text.
 - **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
   now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
   instead of always.

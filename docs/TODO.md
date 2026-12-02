@@ -327,8 +327,8 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   seen in the running app (no paste from a real Chrome).
 
 - **The user's own messages were not rendered as Markdown** (owner, 2026-12-02, "the look", with
-  the item above; done 2026-12-02 on `round4`, all of it: links, emphasis, strikethrough, inline
-  and fenced code). A sent message with one of those is drawn in Chat by the answers' renderer
+  the item above; done 2026-12-02 on `round4` for web links, inline code and fenced code).
+  A sent message with only those marks is drawn in Chat by the answers' renderer
   (`Preview::sent`) on the bubble's colour, its typed line ends kept, the bubble as wide as its
   widest line and ending at its last line. Only the drawing changed: the row's `raw` and every
   transcript item keep the sent text, so Copy, Branch, Rewind, recall, the queue's matching, the
@@ -347,12 +347,9 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   `<T>`, `&amp;`, `&copy;` and `:smile:` were decoded, `2*3*4` showed `234`), and a selection
   copies what is shown. Now the shown text is compared, in order, with the typed text with only
   the renderer's marks taken out (`preview::faithful`); any other difference, a link to anything
-  but a web address, or a picture draws the message as typed (lists, headings and quotes too, as
-  their marks are not among those taken out). Line breaks are no longer added inside indented
-  code or quotes; a last table, rule or picture is kept whole in the bubble. Tests: every case
-  above drawn as typed, ordinary messages still rendered with only their marks gone, an indented
-  block's code exact, the bubble's height with a last table, rule or picture, the pixel test with
-  a Windows path drawn as typed.
+  but an accepted web address, or unsupported Markdown draws the whole message as typed. The
+  parsed blocks and spans are checked first so lists, rules and emphasis cannot hide path or glob
+  characters. Tests cover these fallbacks, the supported links and code, and copying the sent text.
   A link in a message of the user's shows its address in a tooltip when the pointer rests on it
   (`Target::SentLink`); tested at the conversation (the address over the link, nothing over the
   rest or a message with no link); the tooltip itself not seen drawn. The queued bubble stays a
@@ -918,6 +915,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   queued entries leave the dropped-entry window open until a later one pairs; `observe_cli` parses
   the banner every frame while no model is known; end the recording steps' process tree before the
   scrub so no writer appends after it.
+
+- Render emphasis/lists in sent messages safely (path/glob characters, `*` lists).
 
 - **Jump lines for the user's own messages in Chat** (owner, 2026-12-02: "chatgpt like lines to
   quickly go back to my replies"). As in ChatGPT: a column of short horizontal marks at Chat's right

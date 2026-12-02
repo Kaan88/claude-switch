@@ -893,32 +893,24 @@ collapsed into one quiet "N tool calls" line. Expand a row for the bounded detai
 pictures; a group can be expanded independently of its rows.
 
 **The user's own messages, rendered** (owner, 2026-12-02: a pasted `[title](url)` showed raw). In
-Chat, a sent message with a link (a bare address counts), emphasis, strikethrough, a code span or a
-code block is drawn by the same renderer as the answers (`Preview::sent`, from `Rows::shape`), on
-the bubble's colour: the link is the accent's and opens on a click, and the pointer resting on it
-shows its address in a tooltip (review of 2026-12-02: a link shows its title, which may say
-something else than where it goes; `Ui::sent_link_at`, `Target::SentLink`; the same over a bare
-address in a plain bubble), code has its box, and a fenced
-block has a Copy button in its box beside its language (no header above it, as an answer's has).
-Its typed line ends stay line ends (two spaces are put before each line end inside a paragraph
-before rendering; never in a fenced or indented code block or a quote, so a code box copies its
-code exactly), and the bubble is as wide as its widest line (measured with the renderer's
-selection rectangles, plus 4 px for a code span's background) and ends at its last line (the
-renderer's 16 px under a paragraph or code box is left out; a last table, rule or picture is kept
-whole), so it sits as a plain bubble does; a code block, a table or a rule makes it the widest a
-bubble is.
+Chat, `Preview::sent` renders only web links and code. A `[label](url)` must have visible label
+text, no title and a destination accepted by `links::url`, the same check used to open it. The
+link shows its label in the accent colour; hovering shows the destination (`Ui::sent_link_at`,
+`Target::SentLink`). A bare web address can be linked too. Inline code and fenced code blocks
+use the answers' renderer on the bubble's colour. A fence may have at most one info word, such
+as `rust`; a block has its language and Copy button inside the box. Paragraphs keep their typed
+line ends and fit their widest line, with 4 px for a code span's background. A fenced block uses
+the available width. The bubble ends at the last line or code box, without the gap below it.
 
-**What is drawn never loses or changes a character the user typed** (review of 2026-12-02), other
-than the marks the renderer is meant to take out. This is checked, not listed: after parsing, the
-text the renderer will show is compared, in order, with the typed text (`preview::faithful`), and
-the only typed characters it may lack are emphasis and strikethrough marks at a word's edge (`*`,
-`_`, `~`), a link's brackets and its `(target)`, a code span's backticks, a fence line, and spaces
-and line ends. Anything else (a backslash an escape takes, as in `C:\Users\x\.claude` or
-`\\server`; an entity or emoji code decoded, `&lt;`, `&amp;`, `:smile:`; a tag hidden, `<T>`; a link
-definition line dropped; stars inside a word, `2*3*4`; a list's bullet, a heading's `#`, a quote's
-`>`) and the message is drawn as typed. A link to anything but an `http`/`https` address, a picture,
-and a message over 64 KB are drawn as typed too, as are plain text and the Session view. Only the
-look changes: the message's text is what was sent (`Body::raw`), so Copy, Copy message, Branch,
+**When the whole message stays as typed.** The parsed blocks must all be paragraphs or fenced
+code, and the only inline formatting allowed is code and accepted links. Emphasis or strikethrough
+(even in `pkg/__init__.py` or `src/**/foo`), any list or task box, a rule, heading, quote, table,
+picture, footnote, HTML or math leaves the whole message as typed. A second check
+(`preview::faithful`) compares the shown characters with the source in order, allowing for link
+and code delimiters, accepted destinations, fence lines and whitespace. An escape that takes a
+backslash, a decoded `&amp;` or a dropped link definition also keeps the whole message plain.
+Messages over 64 KiB, messages without links or code, and prompts in the Session view stay as
+typed. Only the look changes: the message's text is what was sent (`Body::raw`), so Copy, Copy message, Branch,
 Rewind, recall, the queue's matching, the send's echo checks and a goal's reminders all see the
 sent text; a selection copies what is shown, which the check keeps equal to what was typed but for
 the marks. Left: a non-Markdown file path in a rendered message (a `.png`, a `.pdf`) is not a link
@@ -3334,8 +3326,8 @@ order it was sent, with "Queued — waiting for its turn" under it (`chat/queued
 is a preview, not the message as it will stand: one muted line, its spaces and line ends made one
 space, cut at the bubble's width, outlined on the page. It is not rendered as Markdown (review of
 2026-12-02, kept on purpose): it already changes look when the transcript shows the message and
-the message's own bubble takes its place (lines, full text, the tint, rendered when it has a link,
-emphasis or code), and the queue's rows are one line each, with no room for a code box or a
+the message's own bubble takes its place (lines, full text, the tint, rendered for eligible web
+links and code), and the queue's rows are one line each, with no room for a code box or a
 second line. A bubble goes
 with the first prompt after its Enter (the transcript's length then) that reads the same,
 spacing aside (or the same after attached paths or picture markers), each prompt taken by one

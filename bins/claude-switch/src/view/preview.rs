@@ -70,7 +70,7 @@ pub struct Preview {
     spacers: Vec<Range<usize>>,
     code: Vec<CodePosition>,
     /// How wide its content is, in logical px: the widest line, or the whole width when a block
-    /// fills it (a code box, a table). Measured only for a sent message ([`Preview::sent`]).
+    /// fills it (a code box). Measured only for a sent message ([`Preview::sent`]).
     widest: f32,
 }
 
@@ -191,38 +191,49 @@ const MAX_SENT: usize = 64 * 1024;
 /// Room past the widest line for a code span's background, which reaches 3 px past its text.
 const SENT_SLACK: f32 = 4.0;
 
-/// The source a sent message is rendered from (its lines kept, [`typed_lines`]), when rendering
-/// it says more than its text and changes nothing of what was typed; `None` when it is drawn as
-/// typed. Rendered: a link (an address alone counts), emphasis, strikethrough, a code span or a
-/// code block. And only when the text shown, read in order, is the typed text with nothing taken
-/// out but those marks ([`faithful`]), and every link goes to a web address.
+/// Only web links, inline code and fenced code render in sent messages. Check the parsed
+/// structure first, then check what the renderer would actually show against the source.
 fn renderable(raw: &str) -> Option<String> {
     let source = typed_lines(raw);
     let doc = mdview_core::parse(&source);
-    let marked = doc.spans.iter().any(|s| {
-        matches!(s.kind, SpanKind::Emphasis | SpanKind::Strong | SpanKind::Strike | SpanKind::Code | SpanKind::Link(_))
-    }) || doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::CodeBlock { .. }));
-    let web = doc.links.iter().all(|l| !l.wiki && web_address(doc.str(l.dest)));
-    (marked && web && doc.images.is_empty() && faithful(&source, &doc.text)).then_some(source)
+    let mut marked = false;
+    for block in &doc.blocks {
+        match block.kind {
+            BlockKind::Paragraph { .. } => {}
+            BlockKind::CodeBlock { .. } => marked = true,
+            _ => return None,
+        }
+    }
+    for span in &doc.spans {
+        match span.kind {
+            SpanKind::Code => {}
+            SpanKind::Link(i) => {
+                let link = &doc.links[i as usize];
+                if doc.text[span.start as usize..span.end as usize].trim().is_empty()
+                    || link.wiki
+                    || link.title.len != 0
+                    || !web_address(doc.str(link.dest))
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        marked = true;
+    }
+    (marked && faithful(&source, &doc)).then_some(source)
 }
 
-/// An `http://` or `https://` address.
+/// The same web addresses that `build` makes actionable.
 fn web_address(dest: &str) -> bool {
-    let lower = dest.trim().trim_start_matches('<').to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    links::url(dest)
 }
 
-/// Whether `shown`, the text the renderer shows for `source`, is `source` with only the marks it
-/// is meant to take out: emphasis and strikethrough marks at a word's edge (`*`, `_`, `~`), a
-/// link's brackets and its `(web address)`, a code span's backticks, a fence line, and spaces and
-/// line ends. Checked character by character, in order: a backslash an escape took, an entity
-/// or an emoji code it decoded (`&lt;`, `&amp;`, `:smile:`), a tag it hid (`<T>`), a link
-/// definition line it dropped, or stars inside a word (`2*3*4`) fail it, and the message is drawn
-/// as typed.
-fn faithful(source: &str, shown: &str) -> bool {
-    let raw: Vec<char> = source.chars().collect();
-    let shown: Vec<char> = shown.chars().collect();
-    let fences = fence_lines(&raw);
+/// Read both texts in order, allowing only fence lines, link and code delimiters, link
+/// destinations and whitespace to disappear. Path and glob characters must survive.
+fn faithful(source: &str, doc: &Document) -> bool {
+    let Some(raw) = without_fences(source, doc) else { return false };
+    let shown: Vec<char> = doc.text.chars().collect();
     let (mut i, mut j) = (0, 0);
     while i < raw.len() || j < shown.len() {
         if i < raw.len() && j < shown.len() && raw[i] == shown[j] {
@@ -231,16 +242,10 @@ fn faithful(source: &str, shown: &str) -> bool {
         }
         if let Some(&c) = raw.get(i) {
             let skip = match c {
-                _ if c.is_whitespace() || fences[i] => Some(i + 1),
+                _ if c.is_whitespace() => Some(i + 1),
                 '`' | '[' => Some(i + 1),
                 ']' if raw.get(i + 1) == Some(&'(') => link_target(&raw, i + 1),
                 ']' => Some(i + 1),
-                '*' | '_' | '~' => {
-                    let end = raw[i..].iter().position(|&x| x != c).map_or(raw.len(), |n| i + n);
-                    let inner = |at: Option<&char>| at.is_some_and(|x| x.is_alphanumeric());
-                    let edge = !inner(i.checked_sub(1).and_then(|p| raw.get(p))) || !inner(raw.get(end));
-                    edge.then_some(end)
-                }
                 _ => None,
             };
             if let Some(next) = skip {
@@ -268,7 +273,9 @@ fn link_target(raw: &[char], open: usize) -> Option<usize> {
                 depth -= 1;
                 if depth == 0 {
                     let inner: String = raw[open + 1..k].iter().collect();
-                    return web_address(&inner).then_some(k + 1);
+                    let dest = inner.trim();
+                    let dest = dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest);
+                    return web_address(dest).then_some(k + 1);
                 }
             }
             '\n' => return None,
@@ -278,21 +285,39 @@ fn link_target(raw: &[char], open: usize) -> Option<usize> {
     None
 }
 
-/// Which characters of `raw` are on a code fence's line (its backticks or tildes and its
-/// language): the renderer shows none of them.
-fn fence_lines(raw: &[char]) -> Vec<bool> {
-    let mut out = vec![false; raw.len()];
-    let mut start = 0;
-    while start < raw.len() {
-        let end = raw[start..].iter().position(|&c| c == '\n').map_or(raw.len(), |n| start + n);
-        let line: String = raw[start..end].iter().collect();
-        let body = line.trim_start_matches(' ');
-        if line.len() - body.len() <= 3 && (body.starts_with("```") || body.starts_with("~~~")) {
-            out[start..end].fill(true);
-        }
-        start = end + 1;
+/// Marker, run length and info after up to three leading spaces.
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let body = line.trim_start_matches(' ');
+    let marker = *body.as_bytes().first()?;
+    if line.len() - body.len() > 3 || !matches!(marker, b'`' | b'~') {
+        return None;
     }
-    out
+    let n = body.bytes().take_while(|&b| b == marker).count();
+    (n >= 3).then_some((marker, n, body[n..].trim()))
+}
+
+/// Remove only a parsed code block's fences. The model doesn't distinguish indented code
+/// from fenced code, and stores only the first info word, so check the actual opening line.
+fn without_fences(source: &str, doc: &Document) -> Option<Vec<char>> {
+    let mut blocks = doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::CodeBlock { .. })).peekable();
+    let mut fence = None;
+    let mut raw = Vec::new();
+    for (i, line) in source.split_inclusive('\n').enumerate() {
+        if blocks.next_if(|b| b.line as usize == i + 1).is_some() {
+            let (marker, len, info) = fence_marker(line)?;
+            if info.split_whitespace().nth(1).is_some() {
+                return None;
+            }
+            fence = Some((marker, len));
+        } else if let Some((marker, len)) = fence
+            && fence_marker(line).is_some_and(|(c, n, info)| c == marker && n >= len && info.is_empty())
+        {
+            fence = None;
+        } else {
+            raw.extend(line.chars());
+        }
+    }
+    Some(raw)
 }
 
 /// `raw` with every line end between two lines of a paragraph made a line break (two spaces
@@ -302,19 +327,17 @@ fn fence_lines(raw: &[char]) -> Vec<bool> {
 fn typed_lines(raw: &str) -> String {
     let lines: Vec<&str> = raw.split('\n').collect();
     let mut out = String::with_capacity(raw.len() + 2 * lines.len());
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence = None;
     let mut paragraph = false;
     for (i, line) in lines.iter().enumerate() {
         let (text, cr) = line.strip_suffix('\r').map_or((*line, ""), |text| (text, "\r"));
         let start = text.trim_start_matches(' ');
         let indent = text.len() - start.len();
-        let marker = (indent <= 3)
-            .then(|| ['`', '~'].into_iter().map(|c| (c, start.chars().take_while(|&x| x == c).count())))
-            .and_then(|mut markers| markers.find(|&(_, n)| n >= 3));
+        let marker = fence_marker(text);
         let was_open = fence.is_some();
         fence = match (fence, marker) {
-            (None, Some(opened)) => Some(opened),
-            (Some((c, n)), Some((closing, m))) if c == closing && m >= n && start[m..].trim().is_empty() => None,
+            (None, Some((c, n, _))) => Some((c, n)),
+            (Some((c, n)), Some((closing, m, ""))) if c == closing && m >= n => None,
             (open, _) => open,
         };
         let code = was_open || fence.is_some() || marker.is_some();
@@ -335,7 +358,7 @@ fn typed_lines(raw: &str) -> String {
     out
 }
 
-/// The space the renderer keeps under a paragraph, a list or a code box (device px at scale 1).
+/// The space the renderer keeps under a code box (device px at scale 1).
 const BLOCK_GAP: f32 = 16.0;
 
 /// What a laid out message takes: the width it needs, in logical px (its widest line, with room
@@ -347,20 +370,9 @@ fn extent(r: &mut DocumentRenderer, doc: &Document, options: &Options) -> (f32, 
     let lines = r.selection_rects(doc, options, 0, len);
     let last = r.page_layout().and_then(|page| page.blocks().last().copied());
     let text = lines.iter().map(|line| line.y + line.h).reduce(f32::max);
-    // A block that is more than its lines (a table, a rule, a picture) is kept whole.
-    let block = last.and_then(|b| match doc.blocks.get(b.block as usize).map(|d| d.kind)? {
-        BlockKind::CodeBlock { .. } => Some(b.y + b.height - (BLOCK_GAP * options.scale).round()),
-        BlockKind::Paragraph { .. }
-        | BlockKind::Plain
-        | BlockKind::Heading { .. }
-        | BlockKind::List { .. }
-        | BlockKind::BlockQuote
-            if doc.images.is_empty() =>
-        {
-            None
-        }
-        _ => Some(b.y + b.height),
-    });
+    let block = last
+        .filter(|b| matches!(doc.blocks[b.block as usize].kind, BlockKind::CodeBlock { .. }))
+        .map(|b| b.y + b.height - (BLOCK_GAP * options.scale).round());
     let bottom = match (text, block) {
         (Some(text), Some(block)) => Some(text.max(block)),
         (text, block) => text.or(block),
@@ -369,18 +381,7 @@ fn extent(r: &mut DocumentRenderer, doc: &Document, options: &Options) -> (f32, 
 }
 
 fn widest(doc: &Document, options: &Options, lines: &[mdview_render::Rect]) -> f32 {
-    let text_only = doc.blocks.iter().all(|b| {
-        matches!(
-            b.kind,
-            BlockKind::Paragraph { .. }
-                | BlockKind::Plain
-                | BlockKind::Heading { .. }
-                | BlockKind::List { .. }
-                | BlockKind::ListItem { .. }
-                | BlockKind::BlockQuote
-        )
-    });
-    if !text_only || !doc.images.is_empty() {
+    if doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::CodeBlock { .. })) {
         return options.width;
     }
     let right = lines.iter().fold(0.0_f32, |right, line| right.max(line.x + line.w));
@@ -418,7 +419,7 @@ impl Preview {
         Self::build(raw, theme(pal, size), scale, width, files, &[], false)
     }
 
-    /// A message the user sent, rendered as the answers are when it has a link, emphasis or code
+    /// A message the user sent, rendered as the answers are when it has a web link or code
     /// in it (owner, 2026-12-02: a pasted `[title](url)` showed raw); `None` when it is plain text
     /// or rendering would lose or change anything typed but those marks ([`renderable`]), and it
     /// is shown as typed. On the bubble's
@@ -734,13 +735,38 @@ mod tests {
             "`x` &copy; 2026",
             "`x` :smile:",
             "**b** 2*3*4",
+            "**bold**, *it*, _it_ and ~~gone~~",
+            "edit pkg/__init__.py and `x`",
+            "/tmp/__pycache__/x `x`",
+            "src/**/foo and test/**/bar `x`",
+            "a/~~tmp~~/x `x`",
             "[mail](mailto:someone@example.test) `x`",
             "[file](notes.md) `x`",
             "![a picture](https://example.test/a.png) `x`",
             "- a list with `code`",
+            "* run `cargo test`\n* then `clippy`",
+            "+ run `x`",
+            "1. run `x`",
+            "* [ ] fix `x`",
+            "`x`\n\n***",
+            "`x`\n\n___",
+            "`x`\n\n* * *",
+            "`x`\n\n---",
+            "`x`\n\n| a | b |\n|---|---|\n| 1 | 2 |",
             "# a heading with `code`",
             "> a quote with `code`",
             "a footnote[^1] `x`\n\n[^1]: the note",
+            "math $x$ and `x`",
+            "[api](http://my_service:8080/docs) `x`",
+            "[api](https://é.test) `x`",
+            "[api](https://me@example.test) `x`",
+            "[api](<https://a b>) `x`",
+            "[x](https://a \"note\")",
+            "[](https://a)",
+            "[](https://a) and `x`",
+            "```see the log below",
+            "~~~rust more\ncode\n~~~",
+            "`x` then\n\n    let a = 1;\n    let b = 2;",
             "plain words, snake_case_name and a * b",
             "no marks at all",
         ] {
@@ -750,43 +776,18 @@ mod tests {
         for (raw, text) in [
             ("See [the docs](https://example.test/a_(b)) now", "See the docs now"),
             ("see https://example.test/x?a=1&b=2", "see https://example.test/x?a=1&b=2"),
-            ("**bold**, *it*, _it_ and ~~gone~~", "bold, it, it and gone"),
+            ("see [docs](https://example.com/a(b)) and `x`", "see docs and x"),
+            ("[docs](<https://example.test>)", "docs"),
             ("run `cargo test -- --nocapture` then `a\\b`", "run cargo test -- --nocapture then a\\b"),
             (r"the file `x` is C:\Users\x\my_file.json", r"the file x is C:\Users\x\my_file.json"),
             ("first `line`\nsecond line", "first line\nsecond line"),
             ("Swap `<T>` for `U` & co", "Swap <T> for U & co"),
             ("costs $5 and `x`", "costs $5 and x"),
+            ("look:\n```rust\nfn main() {}\n```", "look:\nfn main() {}"),
+            ("~~~~\n```see the log below\n__init__\n~~~~", "```see the log below\n__init__"),
         ] {
             assert_eq!(shown(raw).as_deref(), Some(text), "{raw:?}");
         }
-        let fenced = shown("look:\n```rust\nfn main() {}\n```").unwrap();
-        assert_eq!(fenced, "look:\nfn main() {}");
-        // An indented block's code is the code, without the spaces a line break would add.
-        let doc = mdview_core::parse(&renderable("`x` then\n\n    let a = 1;\n    let b = 2;").unwrap());
-        let code = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::CodeBlock { .. })).unwrap();
-        assert_eq!(&doc.text[code.text.usize()], "let a = 1;\nlet b = 2;");
-    }
-
-    #[test]
-    fn a_sent_bubble_keeps_a_last_table_rule_or_picture_whole() {
-        let theme = Theme { bg: [235, 235, 235], ..theme(&LIGHT, 15.0) };
-        let tall = |raw: &str| {
-            let sent = Preview::build(raw, theme, 1.0, 600.0, None, &[], true);
-            let page = Preview::build(raw, theme, 1.0, 600.0, None, &[], false);
-            (sent.height(), page.height())
-        };
-        for raw in [
-            "`x`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |",
-            "`x`\n\n---",
-            "`x`\n\n![a picture](https://example.test/a.png)",
-        ] {
-            let (sent, page) = tall(raw);
-            // The page keeps the block's gap and its own padding under it; the bubble keeps the block.
-            assert!(sent >= page - BLOCK_GAP - 1.0 && sent <= page + 1.0, "{raw:?}: {sent} beside {page}");
-        }
-        // A last paragraph ends at its line, without the gap under it.
-        let (sent, page) = tall("`x` and text");
-        assert!(sent < page - 8.0, "{sent} beside {page}");
     }
 
     #[test]

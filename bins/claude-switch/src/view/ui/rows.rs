@@ -667,7 +667,7 @@ impl Rows<'_> {
             let layout = Layout::Grid(Box::new(Grid::new(raw, self.cells, width)));
             return Body { raw: raw.to_owned(), kind, width, layout, files: Files::new() };
         }
-        // A message the user sent with a link, emphasis or code in it, rendered as answers are;
+        // A message the user sent with a web link or code in it, rendered as answers are;
         // `raw` stays what was sent, for Copy, Branch and every comparison.
         if kind == BodyKind::Prompt
             && self.chat

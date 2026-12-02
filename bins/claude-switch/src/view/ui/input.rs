@@ -13,12 +13,16 @@ impl Ui {
     }
 
     fn text_at(&self, x: f32, y: f32) -> Option<(&Row, usize, Option<&str>)> {
+        self.text_at_where(x, y, |_| true)
+    }
+
+    fn text_at_where(&self, x: f32, y: f32, accepts: impl FnOnce(&Row) -> bool) -> Option<(&Row, usize, Option<&str>)> {
         if self.overlay_open() || !self.shown_body().contains(x, y) {
             return None;
         }
         let yy = y - self.body.y + self.offset;
         let i = self.rows.partition_point(|r| r.top + r.h < yy);
-        let row = self.rows.get(i)?;
+        let row = self.rows.get(i).filter(|row| accepts(row))?;
         let layout = row.body.as_ref()?;
         let dx = x - self.body.x - row.geo.tx;
         let dy = yy - row.top - row.geo.ty;
@@ -254,11 +258,11 @@ impl Ui {
     }
 
     /// The web address of a link under the pointer in a message the user sent, and a box around
-    /// the pointer for its tooltip: a rendered link shows its title, so the address is said on
+    /// the pointer for its tooltip: a rendered link shows its label, so the address is said on
     /// hover (review of 2026-12-02).
     pub fn sent_link_at(&self, x: f32, y: f32) -> Option<(&str, Rect)> {
-        let (row, _, link) = self.text_at(x, y)?;
-        let link = link.filter(|link| row.style == Style::Prompt && links::url(link))?;
+        let (_, _, link) = self.text_at_where(x, y, |row| row.style == Style::Prompt)?;
+        let link = link.filter(|link| links::url(link))?;
         Some((link, Rect::new(x - 6.0, y - 10.0, 12.0, 20.0)))
     }
 
