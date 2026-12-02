@@ -2489,3 +2489,15 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - Add tests for `Chat::agent_timer_area` on the Session-view Agents page, pressing the warning's
   **Switch to the terminal** while a turn runs, and MCP and workflow cards with unknown start
   times sorting last within their groups.
+
+## Left from the JSON version gate and MCP task cards review
+
+- `json_refusal` (`cc_update.rs:180`) does not match the remembered list to the current update address; after the
+  address changes, JSON tabs trust the old list until restart. Store the base with the list, or clear it on save/reset.
+- The remembered list is read once per window (`cc_update.rs:226`); re-read it once before refusing a version.
+- With updates off, the remembered list has no age limit for JSON acceptance; say so in `docs/JSON-MODE.md`.
+- `crates/stream/tests/real.rs:69` still asserts `Version::recorded`, so it fails on a published version; and
+  `docs/JSON-MODE.md` still calls `caps.rs` the only version-dependent code.
+- The expanded MCP card text uses `pal.text` where it used `pal.muted` (`side/paint.rs:696`); check it is intended.
+- `mcp__workers__result`/`cancel`/`list` also get a `WorkerCall` (`transcript/background.rs:254`); match `run` only.
+- `json_refusal` lasts until the next Ready (`view/chat/stream.rs:239`); clear it when a new stream starts.
