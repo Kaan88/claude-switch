@@ -65,6 +65,8 @@ pub struct Missing {
 
 #[derive(Debug)]
 pub struct Answer {
+    /// The configured base when this lookup started.
+    pub base: String,
     /// The passed versions, or why they could not be read.
     pub passed: Result<Vec<Version>, String>,
     /// True when they were read from the address now (false: remembered).
@@ -209,6 +211,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         };
         let checked_ms = (!next.base.is_empty()).then_some(next.checked_ms);
         Answer {
+            base: ask.base.clone(),
             passed,
             looked_up,
             installed,
@@ -263,6 +266,20 @@ pub fn read_list(base: &str, fetch: &Fetch, limit: Duration) -> Result<List, Fai
             .map_err(|e| Failed::Transport(format!("{} could not be read ({e})", list::FILE)))?
     };
     list::parse(&bytes).map_err(Failed::Refused)
+}
+
+/// An install or put-back always reads the address again. Remember withdrawals seen on
+/// this read too, in case an older list is served at a later start.
+pub fn counting(base: String, fetch: Fetch, remembered: Option<PathBuf>) -> super::install::Counting {
+    Arc::new(move || {
+        let list = read_list(&base, &fetch, super::LOOKUP_LIMIT).map_err(|why| why.to_string())?;
+        let mut seen = remembered.as_deref().and_then(Remembered::read).unwrap_or_default();
+        seen.took(&base, claude_switch_core::usage::now_ms(), &list);
+        if let Some(file) = &remembered {
+            let _ = seen.write(file);
+        }
+        Ok(seen.passed)
+    })
 }
 
 /// `program --version`, ended after `limit`.

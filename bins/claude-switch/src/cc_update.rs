@@ -118,7 +118,7 @@ enum Phase {
         cancel: Arc<AtomicBool>,
     },
     /// A version to install while a dialog is open: it starts once the dialog closes.
-    Ready { version: Version, from: Version },
+    Ready { version: Version, from: Version, base: String },
     Installing {
         job: Job<Outcome>,
         version: Version,
@@ -292,8 +292,10 @@ impl AppState {
                 }
             }
             Phase::Ready { .. } if self.dialog.is_none() => {
-                let Phase::Ready { version, from } = std::mem::take(&mut self.cc_update.phase) else { unreachable!() };
-                self.cc_install(version, from, now);
+                let Phase::Ready { version, from, base } = std::mem::take(&mut self.cc_update.phase) else {
+                    unreachable!()
+                };
+                self.cc_install(version, from, base, now);
                 return true;
             }
             _ => {}
@@ -414,11 +416,7 @@ impl AppState {
         if !answer.busy.is_empty() {
             return self.cc_busy(&version, &installed, &answer.busy, now);
         }
-        if self.dialog.is_some() {
-            self.cc_update.phase = Phase::Ready { version, from: installed };
-        } else {
-            self.cc_install(version, installed, now);
-        }
+        self.cc_install(version, installed, answer.base, now);
     }
 
     /// The native program is missing: said with what can be put back (a button), or only how to
@@ -454,13 +452,7 @@ impl AppState {
         let (Some(version), Some(seams)) = (missing.offer.clone(), self.cc_seams()) else { return };
         let running = seams.running;
         // At the click, the list is read again: a version withdrawn since is not put back.
-        let (base, fetch, remembered) = (self.config.updates.base.clone(), seams.fetch, seams.remembered);
-        let counting: install::Counting = Arc::new(move || {
-            let list = lookup::read_list(&base, &fetch, LOOKUP_LIMIT).map_err(|why| why.to_string())?;
-            let seen = remembered.as_deref().and_then(list::Remembered::read).unwrap_or_default();
-            let gone = seen.withdrawn_from(&base);
-            Ok(list.passed.into_iter().filter(|v| !list.withdrawn.contains(v) && !gone.contains(v)).collect())
-        });
+        let counting = lookup::counting(self.config.updates.base.clone(), seams.fetch, seams.remembered);
         let job = Job::start(self.wake_fn(), move |_, _| {
             install::put_back(&missing.native, &missing.versions, &version, &running, &counting)
         });
@@ -506,7 +498,15 @@ impl AppState {
         self.cc_release(now);
     }
 
-    fn cc_install(&mut self, version: Version, from: Version, now: Instant) {
+    fn cc_install(&mut self, version: Version, from: Version, base: String, now: Instant) {
+        if !self.config.updates.claude_code || self.config.updates.base != base {
+            self.cc_update.outcome = Some("Not updated: the update settings changed.".into());
+            return self.cc_release(now);
+        }
+        if self.dialog.is_some() {
+            self.cc_update.phase = Phase::Ready { version, from, base };
+            return;
+        }
         let (Some(program), Some(seams)) = (self.cc_update.program.clone(), self.cc_seams()) else {
             return self.cc_fail("no claude.exe was found".into(), now);
         };
@@ -516,6 +516,7 @@ impl AppState {
             program,
             version: version.clone(),
             running: seams.running,
+            counting: lookup::counting(base, seams.fetch, seams.remembered),
             stamp: self.cc_update.stamp.clone(),
         };
         let theirs = shared.clone();

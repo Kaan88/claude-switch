@@ -48,9 +48,23 @@ pub struct Plan {
     pub program: PathBuf,
     pub version: Version,
     pub running: Running,
+    pub counting: Counting,
     /// The program as the start's check read its version: a program changed since (Claude Code
     /// updated itself meanwhile, say) is not installed over, as that could be a downgrade.
     pub stamp: Option<Stamp>,
+}
+
+impl Plan {
+    fn check_program(&self) -> Result<(), Outcome> {
+        let busy = (self.running)();
+        if !busy.is_empty() {
+            return Err(Outcome::Busy(busy));
+        }
+        if self.stamp.is_none() || Stamp::of(&self.program) != self.stamp {
+            return Err(Outcome::Failed("Claude Code changed since this start's check; nothing was installed".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Runs the install: nothing when Claude Code runs; else the installer in a job of its own (so
@@ -59,15 +73,20 @@ pub struct Plan {
 /// `program --version`.
 pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -> Outcome {
     let (program, version) = (&plan.program, &plan.version);
-    // Right before the installer starts: a Claude Code started since the window's check counts.
-    let busy = (plan.running)();
-    if !busy.is_empty() {
-        return Outcome::Busy(busy);
+    if let Err(outcome) = plan.check_program() {
+        return outcome;
     }
-    let original = Stamp::of(program);
-    if original.is_none() || original != plan.stamp {
-        return Outcome::Failed("Claude Code changed since this start's check; nothing was installed".into());
+    if let Err(why) = still_counts(version, &plan.counting) {
+        return Outcome::Failed(why);
     }
+    // The network read can take seconds: honour Skip and a program started or replaced meanwhile.
+    if cancel.cancelled() {
+        return Outcome::Skipped;
+    }
+    if let Err(outcome) = plan.check_program() {
+        return outcome;
+    }
+    let original = plan.stamp.clone();
     let mut command = Command::new(program);
     command.arg("install").arg(version.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, job) = match tree::spawn(&mut command) {
@@ -351,6 +370,14 @@ pub const REINSTALL: &str = "irm https://claude.ai/install.ps1 | iex";
 /// not be read). Injected for tests.
 pub type Counting = Arc<dyn Fn() -> Result<Vec<Version>, String> + Send + Sync>;
 
+fn still_counts(version: &Version, counting: &Counting) -> Result<(), String> {
+    match counting() {
+        Ok(now) if now.contains(version) => Ok(()),
+        Ok(_) => Err(format!("{version} is no longer a version the compatibility check passes")),
+        Err(why) => Err(format!("the list of checked versions could not be read now ({why})")),
+    }
+}
+
 /// Puts back a missing native program, when the owner asks (the notice's button), from the
 /// version the native installer kept: only while no native Claude Code runs, only while the
 /// list read now still counts `version`, and only a copy that answers `--version` with it. The
@@ -374,11 +401,7 @@ pub fn put_back(
         Ok(true) => return Err(there_again()),
         Err(e) => return Err(format!("whether {} is there could not be told ({e})", native.display())),
     }
-    match counting() {
-        Ok(now) if now.contains(version) => {}
-        Ok(_) => return Err(format!("{version} is no longer a version the compatibility check passes")),
-        Err(why) => return Err(format!("the list of checked versions could not be read now ({why})")),
-    }
+    still_counts(version, counting)?;
     let kept = versions.join(version.to_string());
     if !kept.is_file() {
         return Err(format!("the installer no longer keeps {version}"));

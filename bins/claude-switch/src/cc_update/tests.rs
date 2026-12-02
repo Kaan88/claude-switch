@@ -207,9 +207,11 @@ fn the_installer_installs_exactly_the_version_and_checks_it_after() {
 
 /// The installer on a job, with these processes said to run when it is to start.
 fn installing(program: &Path, version: &str, running: Vec<String>) -> (Job<Outcome>, Arc<install::Shared>) {
+    let version = v(version);
     let plan = install::Plan {
         program: program.to_owned(),
-        version: v(version),
+        version: version.clone(),
+        counting: Arc::new(move || Ok(vec![version.clone()])),
         running: Arc::new(move || running.clone()),
         stamp: list::Stamp::of(program),
     };
@@ -295,6 +297,84 @@ fn until_released(app: &mut AppState) {
         app.cc_update_tick(Instant::now());
         (!app.cc_update.holds()).then_some(())
     })
+}
+
+/// Hold the lookup's answer behind a dialog until the test changes the list or the settings.
+fn ready_window(dir: &Path) -> AppState {
+    let program = stand_in(dir, "2.1.333");
+    let mut app = window(seams(dir, Some(program), Vec::new()));
+    app.config.updates.base = served(dir, &["2.1.335"]);
+    app.dialog = Some(Dialog::About);
+    app.start_cc_update(Instant::now());
+    wait(|| {
+        app.cc_update_tick(Instant::now());
+        matches!(app.cc_update.phase, Phase::Ready { .. }).then_some(())
+    });
+    app
+}
+
+#[test]
+fn the_install_after_a_dialog_refuses_a_withdrawn_version_or_an_unreadable_list() {
+    for (label, why) in [("withdrawn", "no longer a version"), ("offline", "could not be read now")] {
+        let dir = Scratch::created(&format!("cs-cc-ready-{label}"));
+        let mut app = ready_window(&dir);
+        if label == "withdrawn" {
+            served_text(&dir, "claude-code-ok: 1\nok: 2.1.335\nwithdrawn: 2.1.335\n");
+        } else {
+            std::fs::remove_file(dir.join("mirror").join(list::FILE)).unwrap();
+        }
+        app.dialog = None;
+        until_released(&mut app);
+        assert_eq!(calls(&dir), ["--version"]);
+        assert!(shown(&app).contains(why), "{}", shown(&app));
+        assert!(!app.tabs.list.is_empty());
+        if label == "withdrawn" {
+            let remembered = list::Remembered::read(&dir.join("claude-code-ok.json")).unwrap();
+            assert_eq!(remembered.withdrawn, [v("2.1.335")]);
+        }
+    }
+}
+
+#[test]
+fn changing_the_update_setting_or_address_discards_the_install_waiting_for_a_dialog() {
+    for change_base in [false, true] {
+        let dir = Scratch::created("cs-cc-ready-settings");
+        let mut app = ready_window(&dir);
+        if change_base {
+            // Even if the new address lists the same version, the old answer is discarded.
+            app.config.updates.base = served(&dir.join("other"), &["2.1.335"]);
+        } else {
+            app.config.updates.claude_code = false;
+        }
+        app.dialog = None;
+        until_released(&mut app);
+        assert_eq!(calls(&dir), ["--version"]);
+        assert!(app.info.is_none() && !app.tabs.list.is_empty());
+    }
+}
+
+#[test]
+fn the_install_after_a_dialog_runs_when_the_version_still_counts() {
+    let dir = Scratch::created("cs-cc-ready-install");
+    let mut app = ready_window(&dir);
+    app.dialog = None;
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version", "install 2.1.335", "--version"]);
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+    assert!(!app.tabs.list.is_empty());
+}
+
+#[test]
+fn changing_the_address_before_the_lookup_answer_arrives_discards_it() {
+    let dir = Scratch::created("cs-cc-answer-settings");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.start_cc_update(Instant::now());
+    app.config.updates.base = served(&dir.join("other"), &["2.1.335"]);
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version"]);
+    assert!(app.info.is_none() && !app.tabs.list.is_empty());
 }
 
 #[test]
@@ -739,6 +819,7 @@ fn an_install_is_refused_when_the_program_changed_since_the_starts_check() {
         program: program.clone(),
         version: v("2.1.335"),
         running: Arc::new(Vec::new),
+        counting: Arc::new(|| panic!("a changed program is refused before reading the list")),
         stamp: list::Stamp::of(&program),
     };
     // Claude Code replaced itself meanwhile (a newer one, say): installing 2.1.335 could downgrade.
