@@ -327,6 +327,9 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
                 }
             } else if !goal::is_nudge(text)
                 && !text.trim_start().starts_with('/')
+                // A shell line is no message to the goal (Claude Code records shell mode as its
+                // own rows; a `!` prompt is kept out all the same).
+                && !text.trim_start().starts_with('!')
                 && !claude_switch_core::rollover::is_ask(text)
             {
                 // A reminder for an earlier wording of the goal is Switch's too, as is the
@@ -987,7 +990,7 @@ impl AppState {
                     }
                     changed = true;
                 }
-                Step::Send => changed |= self.goal_send(id, now),
+                Step::Send => changed |= self.goal_send(id, now, window_allows_writes),
             }
             changed |= self.goal_over_send(id, now, window_allows_writes);
         }
@@ -1017,6 +1020,43 @@ impl AppState {
         };
         self.tabs.get_mut(id).unwrap().goal = Some(goal);
         true
+    }
+
+    /// What holds a goal's reminder in tab `id` now, from everything the window knows: the gate
+    /// (`held`, with whether the window may write to this tab), a handover of the goal's session
+    /// being made, the rollover's ask, and a full context. `goal_step` and, right before it types,
+    /// `goal_send` ask the same (review of `round3`, 2026-12-02: the send asked the gate alone).
+    fn goal_hold(&self, id: u64, now: Instant, window_allows_writes: bool) -> Option<&'static str> {
+        let shown = self.tabs.active == Some(id);
+        let tab = self.tabs.get(id)?;
+        let (goal, pane) = (tab.goal.as_ref()?, tab.pane.as_ref()?);
+        let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
+        let handover = tab.in_place.is_some()
+            || self.auto_handover_making(id)
+            || self
+                .compact
+                .jobs
+                .of(&goal.session)
+                .is_some_and(|job| !matches!(job.state, crate::handover_jobs::State::Failed(_)));
+        // The automatic handover waits for an ended turn too: it goes first, so a goal never keeps
+        // a tab from being handed over. Asked last: it reads the account's settings.
+        let info = &pane.model.chat;
+        let context_full = || {
+            let context = info.context.filter(|_| !info.compacted);
+            context.is_some_and(|context| self.auto_handover_reached(tab, context, info.model.as_deref()))
+        };
+        // The agent asked for a rollover (its marker, inside the window), or its note is being
+        // asked for: the goal holds at once, before the watcher's next look.
+        let rollover = || {
+            let context = info.context.filter(|_| !info.compacted);
+            tab.auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(&goal.session))
+                || context.is_some_and(|context| {
+                    self.auto_rollover_marked(tab, context, info.model.as_deref(), rollover_answer(pane))
+                })
+        };
+        held(tab, now, may_write, handover)
+            .or_else(|| rollover().then_some(WAIT_ROLLOVER))
+            .or_else(|| context_full().then_some(WAIT_CONTEXT))
     }
 
     fn goal_step(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> Step {
@@ -1069,6 +1109,11 @@ impl AppState {
             facts.unsettled = (!facts.settled).then(|| unrest(tab, now));
             let read = read(pane, goal);
             facts.user_prompt = read.user_prompt;
+            facts.user_entered = read.user_prompt.and_then(|at| {
+                let item = pane.model.items.get(&ItemId { offset: at, block: 0 })?;
+                let ItemKind::Prompt { text, .. } = &item.kind else { return None };
+                pane.chat.entered_at(pane.model.chat.generation, at, text)
+            });
             facts.nudge_prompt = read.nudge_prompt;
             facts.ended = read.ended;
             facts.empty = read.empty;
@@ -1089,33 +1134,7 @@ impl AppState {
                 facts.background = live_shells(pane).next().is_some();
                 facts.work_hold = work_hold(tab);
                 facts.scanning = facts.work_hold == Some(crate::auto_handover::SCANNING);
-                let handover = tab.in_place.is_some()
-                    || self.auto_handover_making(id)
-                    || self
-                        .compact
-                        .jobs
-                        .of(&goal.session)
-                        .is_some_and(|job| !matches!(job.state, crate::handover_jobs::State::Failed(_)));
-                // The automatic handover waits for an ended turn too: it goes first, so a goal
-                // never keeps a tab from being handed over. Asked last: it reads the account's
-                // settings.
-                let info = &pane.model.chat;
-                let context_full = || {
-                    let context = info.context.filter(|_| !info.compacted);
-                    context.is_some_and(|context| self.auto_handover_reached(tab, context, info.model.as_deref()))
-                };
-                // The agent asked for a rollover (its marker, inside the window), or its note is
-                // being asked for: the goal holds at once, before the watcher's next look.
-                let rollover = || {
-                    let context = info.context.filter(|_| !info.compacted);
-                    tab.auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(&goal.session))
-                        || context.is_some_and(|context| {
-                            self.auto_rollover_marked(tab, context, info.model.as_deref(), rollover_answer(pane))
-                        })
-                };
-                facts.hold = held(tab, now, may_write, handover)
-                    .or_else(|| rollover().then_some(WAIT_ROLLOVER))
-                    .or_else(|| context_full().then_some(WAIT_CONTEXT));
+                facts.hold = self.goal_hold(id, now, window_allows_writes);
             }
         }
         let tab = self.tabs.get_mut(id).unwrap();
@@ -1383,7 +1402,7 @@ impl AppState {
     }
 
     /// Sends the reminder with the composer's own send. True when the tab's state changed.
-    fn goal_send(&mut self, id: u64, now: Instant) -> bool {
+    fn goal_send(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
         // As for every send Chat makes by itself: the newest screen and the live records first.
         self.pump_terms();
         let Some(tab) = self.tabs.get(id) else { return false };
@@ -1395,12 +1414,13 @@ impl AppState {
         {
             return false; // Not verified as the goal's session right now: looked at again next tick.
         }
+        let hold = self.goal_hold(id, now, window_allows_writes);
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         // The goal's first message goes while background work runs (owner, 2026-12-02); only the
         // reminders after it wait for that work.
         let first = tab.goal.as_ref().is_some_and(Goal::first_due);
         if !matches_session(tab, &session)
-            || held(tab, now, true, false).is_some()
+            || hold.is_some()
             || !first && work_hold(tab).is_some()
             || tab.pane.as_ref().is_none_or(|p| {
                 p.model.agent.is_some()

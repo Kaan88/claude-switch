@@ -380,8 +380,16 @@ pub(super) fn send(tab: &mut Tab, now: Instant) {
         Ok(None) => return,
         Err(error) => return chat.refused(error, None),
     };
+    // Into a running turn: Claude Code may record it only once that turn is over (a goal asks).
+    let text = chat.editor.text.clone();
+    let entered =
+        (!st.session.at_rest()).then(|| (text, pane.model.chat.generation, super::goal::transcript_end(pane)));
+    let chat = &mut pane.chat;
     match st.session.say(new_uuid(), content, now) {
         Ok(()) => {
+            if let Some((text, generation, at)) = entered {
+                chat.note_entered(&text, generation, at);
+            }
             chat.submitted();
             st.flush();
             sync_queued(chat, &st.session);

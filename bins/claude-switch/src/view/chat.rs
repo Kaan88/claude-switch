@@ -393,6 +393,9 @@ pub struct Chat {
     /// Messages sent into a running turn that Claude Code keeps in its queue, until the
     /// transcript shows them handed in (`queued.rs`), and when Send now's keys went.
     queued: Vec<queued::Queued>,
+    /// The last messages entered into a running turn, kept after the transcript shows them: a
+    /// goal asks where one's Enter went (`queued::Entered`).
+    entered: Vec<queued::Entered>,
     send_now: Option<Instant>,
     /// What the last refused Send now said, which its next success takes back.
     send_now_refused: Option<&'static str>,

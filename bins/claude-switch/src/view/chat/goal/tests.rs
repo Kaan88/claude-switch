@@ -253,6 +253,72 @@ fn a_message_to_a_blocked_goal_is_its_answer_and_the_reminders_go_on_after_its_t
 }
 
 #[test]
+fn a_message_queued_into_the_blocked_turn_is_not_taken_for_its_answer() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    f.show(WORKING_TOOL);
+    // Sent from Chat while the reminder's turn runs: Claude Code queues it (its Enter went at 120).
+    let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+    f.chat().note_queued("Also look at the loader.".into(), false, generation, 120);
+    answer(&mut f, 150, "GOAL STATUS: BLOCKED - which fixture password?");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert!(goal(&mut f).answerable());
+    // Claude Code releases it as the next prompt, after the BLOCKED end: still blocked.
+    prompt(&mut f, 200, "Also look at the loader.");
+    answer(&mut f, 250, "Looked at it.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(goal(&mut f).answerable(), "written before BLOCKED was read");
+    assert!(f.writes().is_empty());
+    // A message written after it is the answer.
+    prompt(&mut f, 300, "The password is in the vault.");
+    answer(&mut f, 350, "Found it.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    // A `!` prompt is no message to the goal.
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
+    prompt(&mut f, 400, "!git status");
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).nudges, 1, "the count in a row goes on");
+}
+
+#[test]
+fn an_answer_to_a_blocked_goal_never_lets_a_reminder_past_the_window_or_a_handover() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "GOAL STATUS: BLOCKED - which fixture password?");
+    assert!(tick(&mut f, SECOND));
+    // The answer and its whole turn are on record before the next look, and the window is
+    // minimized meanwhile: the look that takes the goal up again sends nothing.
+    prompt(&mut f, 200, "It is in the vault.");
+    answer(&mut f, 250, "Found it.");
+    idle(&mut f);
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(f.app.goal_tick(now, false));
+    assert_eq!(goal(&mut f).status, Status::Active);
+    assert!(f.writes().is_empty(), "not in the look that resumed it");
+    f.pass(SECOND);
+    let now = f.now;
+    f.app.goal_tick(now, false);
+    assert_eq!((goal(&mut f).hold, f.writes().len()), (Some(WAIT_WINDOW), 0), "nor while minimized");
+    // The send itself asks the whole hold again: the window, the drawer's terminal focused.
+    let id = f.tab().id;
+    assert!(!f.app.goal_send(id, now, false) && f.writes().is_empty());
+    f.chat().drawer_focus = true;
+    assert!(!f.app.goal_send(id, now, true) && f.writes().is_empty());
+    f.chat().drawer_focus = false;
+    // Free again: it goes.
+    reminded(&mut f);
+}
+
+#[test]
 fn nothing_goes_while_a_card_a_draft_a_queued_send_or_terminal_typing_holds_the_gate() {
     let mut f = live();
     set(&mut f);

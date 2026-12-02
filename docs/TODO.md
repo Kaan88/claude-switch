@@ -248,6 +248,13 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   needs Resume. Tests: core (running, waiting, blocked, other pauses, the status taken away), the
   window over recorded screens (a message, Stop, Resume, a blocked goal answered), Stop in a JSON
   tab. Not seen in the running app.
+  Review fixes (2026-12-02): the look that takes a blocked goal up again sends nothing (its facts
+  were read for a goal that sends nothing), and the send asks the whole hold again (`goal_hold`:
+  window, drawer focus, handover or compact job, rollover, full context); a message Chat queued
+  into the BLOCKED turn and Claude Code released after it is not the answer (`queued::Entered`,
+  terminal and JSON tabs); a message after the reminder's turn ended no longer takes its status
+  away; a `!` prompt is no message; a reminder in a rewritten transcript forgets what was heard.
+  Tests for each.
 
 - **The compatibility check on the owner's subscription** (owner, 2026-12-02, done on `round3`).
   The `ANTHROPIC_API_KEY` secret's account had only promotional credit, which Claude Code cannot

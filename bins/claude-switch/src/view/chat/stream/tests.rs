@@ -123,6 +123,27 @@ fn a_message_during_a_turn_is_written_at_once_and_stop_names_the_turn() {
 }
 
 #[test]
+fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("first");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let first = says(&fake).remove(0).0;
+    let generation = tab(&mut app).pane.as_ref().unwrap().model.chat.generation;
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.entered_at(generation, u64::MAX, "first"), None, "at rest");
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"]}}"#
+    ));
+    drain(&mut app);
+    let at = super::super::goal::transcript_end(tab(&mut app).pane.as_ref().unwrap());
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("second");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.entered_at(generation, at + 500, "second"), Some(at), "entered while the turn ran");
+    assert_eq!(chat.entered_at(generation, at + 500, "other"), None);
+}
+
+#[test]
 fn stop_pauses_a_goal_in_a_json_tab_too_and_only_when_a_turn_was_stopped() {
     use claude_switch_core::goal::{Goal, Paused, Status};
     let (mut app, fake) = stream_app();

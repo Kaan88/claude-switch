@@ -2166,24 +2166,37 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   when I write something"; until then it did, as Stop does). A message is a prompt of the user's
   own on record after the goal was set (typed in Chat or in the terminal, also one handed into a
   running turn, and a second copy of the reminder's words after one Enter). A slash command is no
-  message (the `/rename` Switch sends after a handover, a chip's `/model`), nor is a reminder of
-  Switch's for an earlier wording of the goal. Each message counts once (`Goal::heard`):
+  message (the `/rename` Switch sends after a handover, a chip's `/model`), nor is a shell line
+  (`!`, recorded as Claude Code's own shell rows; a prompt starting with `!` is kept out too), nor
+  a reminder of Switch's for an earlier wording of the goal. Each message counts once
+  (`Goal::heard`; a rewritten transcript, a new reading, forgets what was heard):
   - A running or waiting goal goes on. Its count in a row starts again from nought (the limit is
     for reminders nobody answered; the limit in all still counts). Nothing goes into the
     message's turn; when that turn has ended the next reminder goes, through the same gate.
-    A message at or after the reminder's own prompt (typed into its turn) takes that turn's
-    status away: it is no longer the reminder's turn alone, so a MET, BLOCKED or WAITING at its
-    end is not read and one more reminder goes instead.
-  - A blocked goal takes the message as its answer when it is recorded after the BLOCKED turn
-    ended (one typed into that turn is not): the goal runs again as after Resume (counts at
+    A message inside the reminder's own turn (at or after its prompt and before its end: typed
+    into it, or a second copy of its words) takes that turn's status away: it is no longer the
+    reminder's turn alone, so a MET, BLOCKED or WAITING at its end is not read and one more
+    reminder goes instead. A message recorded after that end (also one Claude Code released from
+    its queue then) leaves the status as it is.
+  - A blocked goal takes the message as its answer when it was entered after the BLOCKED turn
+    ended. One typed into that turn is not, nor is one Chat queued into it that Claude Code
+    released as the next prompt once the turn was over (it was written before BLOCKED could be
+    read): Chat remembers where the last messages it entered into a running turn went in
+    (`queued::Entered`, terminal and JSON tabs; the goal's `user_entered`), and such a message is
+    heard without answering. The answer makes the goal run again as after Resume (counts at
     nought, from where the transcript ends), and the first reminder goes after the message's
-    turn. The window keeps reading a blocked goal's transcript for that, in the tab that shows
+    turn; the look that takes the goal up sends nothing itself (its facts were read for a goal
+    that sends nothing), the next look decides with all of them (review of `round3`). The window keeps reading a blocked goal's transcript for that, in the tab that shows
     it; a hidden tab is not polled for it, since the user writes in the tab shown. A goal carried
     through a handover while blocked still needs Resume (the new session's records are not
     judged until its first turn ends, which a paused goal does not wait for).
   - Any other pause (Pause, Stop, the limit, background work, a restart) is not answered by a
     message: Resume takes it up.
   Typing alone only holds the reminder, as above.
+- **The send asks everything again.** Right before a reminder is typed, `goal_send` asks the same
+  hold as the look that allowed it (`goal_hold`: the window minimized or a dialog over it, the
+  drawer's terminal focused in the tab shown, a handover or compact job of the session, the
+  rollover's ask, the full context, and the gate), not the gate alone.
 - **Stop** on a running turn, in a terminal tab or a JSON tab, is the user taking over: the goal
   pauses until Resume ("you paused it or stopped a turn"). A Stop that stopped nothing changes
   nothing.

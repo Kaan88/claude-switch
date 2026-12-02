@@ -50,6 +50,21 @@ impl Queued {
     }
 }
 
+/// A message entered into a running turn (a terminal tab's queue, or a JSON tab's message sent
+/// while a turn ran): its transcript's generation, its text, and the transcript's length when its
+/// Enter went. Claude Code may record it as a prompt only once that turn is over; a goal asks when
+/// it was entered (`Chat::entered_at`), so a message queued into a BLOCKED turn is not taken for
+/// the answer to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Entered {
+    generation: u64,
+    text: String,
+    at: u64,
+}
+
+/// How many entered messages are remembered.
+const ENTERED_KEPT: usize = 8;
+
 /// What the conversation shows for the queue: each message, and whether Send now's keys went.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::view) struct Shown {
@@ -123,7 +138,33 @@ impl Chat {
         if text.trim().is_empty() && !picture {
             return;
         }
+        self.note_entered(&text, generation, floor);
         self.queued.push(Queued::new(text, picture, generation, floor));
+    }
+
+    /// A message of the user's was entered while a turn ran, where the transcript of `generation`
+    /// ended at `at`.
+    pub(super) fn note_entered(&mut self, text: &str, generation: u64, at: u64) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.entered.len() >= ENTERED_KEPT {
+            self.entered.remove(0);
+        }
+        self.entered.push(Entered { generation, text: text.to_owned(), at });
+    }
+
+    /// Where the transcript ended when the message recorded at `offset` as `prompt` was entered,
+    /// when Chat entered it into a running turn (the newest such message that reads the same and
+    /// went before that record); `None` otherwise.
+    pub(super) fn entered_at(&self, generation: u64, offset: u64, prompt: &str) -> Option<u64> {
+        let probe = |e: &Entered| Queued::new(e.text.clone(), false, e.generation, e.at);
+        self.entered
+            .iter()
+            .rev()
+            .filter(|e| e.generation == generation && e.at <= offset)
+            .find(|e| same(prompt, 0, &probe(e)))
+            .map(|e| e.at)
     }
 
     /// Takes off the bubbles of messages the transcript now shows (handed to the turn, or sent as
