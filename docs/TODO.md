@@ -736,6 +736,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   (restored at 22:56 with `--resume`) counts as one with Claude Code's compaction on, which DESIGN
   says is not watched, or whether the watcher skipped it for another reason.
 
+- **Ctrl+Shift+V should paste plain text** (owner, 2026-12-02: "ctrl+shift+v occupied for plain
+  text paste"). In Chat's composer Ctrl+Shift+V is picture only today (DESIGN, "Paste as plain
+  text" is only in the context menu). Wanted: Ctrl+Shift+V pastes the clipboard's plain text,
+  unconverted, as most apps do; a picture stays reachable by Ctrl+V when the clipboard holds only a
+  picture and by Attach… → Paste picture. The terminal view already pastes text on Ctrl+Shift+V.
+
 ## Later (the owner's list)
 
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
