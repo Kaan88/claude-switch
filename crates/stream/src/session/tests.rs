@@ -627,6 +627,7 @@ fn get_settings_says_whether_ultracode_is_on_and_can_be() {
     }
     assert_eq!(seen, [(Some(false), Some(true)), (Some(true), Some(true)), (Some(false), Some(true))]);
     let (s, events) = replay("ultracode-effort", None);
+    assert_eq!(s.effort.as_deref(), Some("high"), "the applied level");
     assert!(events.iter().filter(|e| matches!(e, Event::Replied { what: SETTINGS, ok: true, .. })).count() == 3);
     assert!(events.iter().filter(|e| matches!(e, Event::TurnEnded { error: false, .. })).count() >= 2);
     assert!(s.at_rest());

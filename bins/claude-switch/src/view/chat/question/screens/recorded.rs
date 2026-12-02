@@ -228,6 +228,12 @@ pub(in crate::view::chat) const EFFORT_ULTRACODE_NAMED: &str = include_str!("../
 pub(in crate::view::chat) const EFFORT_ULTRACODE_NAMED_SHOWN: &str =
     include_str!("../fixtures/effort_ultracode_named_shown.ansi");
 pub(in crate::view::chat) const EFFORT_ULTRACODE_PANEL: &str = include_str!("../fixtures/effort_ultracode_panel.ansi");
+/// The `/effort` panel (2.1.333, recorded 2026-12-02 with `effort-session`'s steps): opened at the
+/// model's default (medium), one Right (high), two (xhigh); and the reply to `s` at high.
+pub(in crate::view::chat) const EFFORT_PANEL_MEDIUM: &str = include_str!("../fixtures/effort_panel_medium.ansi");
+pub(in crate::view::chat) const EFFORT_PANEL_HIGH: &str = include_str!("../fixtures/effort_panel_high.ansi");
+pub(in crate::view::chat) const EFFORT_PANEL_XHIGH: &str = include_str!("../fixtures/effort_panel_xhigh.ansi");
+pub(in crate::view::chat) const EFFORT_SESSION_SET: &str = include_str!("../fixtures/effort_session_set.ansi");
 /// After `/clear` with Ultracode on (2.1.333, recorded 2026-12-02): still on, the word on the rule.
 pub(in crate::view::chat) const EFFORT_ULTRACODE_CLEARED: &str =
     include_str!("../fixtures/effort_ultracode_cleared.ansi");

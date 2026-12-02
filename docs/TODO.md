@@ -199,6 +199,31 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Chat's effort choices apply to this session only** (owner, 2026-12-02; done 2026-12-02 on
+  `ultracode`). Claude Code 2.1.333 saves a typed `/effort <level>` as the account's default
+  ("saved as your default for new sessions", `effortLevel` in its `settings.json`); its `/effort`
+  panel's `s` sets the level for the session ("Set effort level to high (this session only)",
+  nothing written; recorded with session-only keys only, settings files compared before and
+  after). Terminal tabs: the effort menu, and `/effort <level>` sent from Chat's box (its inline
+  choices fill that), open the panel through the gate (`/effort`), move its marker one Left or
+  Right at a time while reading it (`screens::effort_panel`), press `s` at the level, and wait for
+  that reply; a panel that does not follow, offers no `s` (Ultracode toggled in it) or gets no
+  reply is closed with Esc and says why (`submission/effort_step.rs`, tests over recorded panels).
+  Typing in the terminal itself stays Claude Code's own. JSON tabs: print mode already answers a
+  typed `/effort low` "(this session only)" (fixture `commands`; Claude Code builds that wording
+  from the same flag that decides whether to save), so the text stays, and the chip reads the
+  applied level back from `get_settings` (`applied.effort`); `apply_flag_settings` with
+  `effortLevel` also works for the session (recorded) but turns Ultracode off unless sent with it,
+  so it is not used. Compat: the new `effort-session` script (panel, one Right, `s`) passed 3 of 3
+  against 2.1.333 with no settings change; `commands` needs no change, its `/effort low` being
+  session-only in print mode (the note here that it saved "low" was wrong). Not seen in the
+  running app.
+- The `kweb` Haiku effort the first round's probe saved was carried by Switch's settings sync to
+  the other three accounts at 10:10:21 on 2026-12-02; the owner's restore of `kweb` was carried to
+  `idiot` and `kaankasim` at 11:29:30. At 11:32:30 the first account's `settings.json` also got
+  `modelSettings/claude-opus-5-5/effortLevel` medium → high, not from these probes (which used
+  `kweb` and Haiku only): likely a typed `/effort high` or a Chat effort choice before this fix.
+
 - **Chat's Ultracode drives Claude Code's own Ultracode** (owner, 2026-12-02; done 2026-12-02 on
   `ultracode`). Recorded first with 2.1.333 and Haiku in a scratch folder (`tools/screen-recorder`,
   the `kweb` account): in the `/effort` panel Tab toggles "Ultracode  on/off" (the panel then adds
@@ -915,15 +940,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   `DISABLE_AUTOUPDATER` to each account through the settings sync), and check after a rollback
   that the settings sync does not carry `autoUpdatesChannel` back.
 
-- **Chat's effort level choices save the level as the account's default** (found 2026-12-02 while
-  recording Ultracode). Claude Code 2.1.333 answers `/effort high` typed at the prompt with "Set
-  effort level to high (saved as your default for new sessions)" and writes `effortLevel` for the
-  model into the account's `settings.json` (its per-model table); Chat's effort
-  menu sends exactly that text. Whether Chat should ask for the session only (the `/effort` panel's
-  `s`) is for the owner. The recording itself changed the `kweb` account's Haiku entry from medium
-  to high (line 61 of its `settings.json`); restoring it by hand is left to the owner. The stream
-  compat script `commands` sends `/effort low` the same way, so each run of it saves "low" for
-  Haiku in the recording account.
 
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›

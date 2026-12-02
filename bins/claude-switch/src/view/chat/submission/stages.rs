@@ -318,6 +318,8 @@ impl Chat {
         } else if self.mode_step.is_some() {
             // Part of the chat's work, so it also ends in a hidden tab.
             Some("Waiting for Claude Code to change the permission mode…")
+        } else if self.effort_step.is_some() {
+            Some("Setting the effort for this session in Claude Code's panel…")
         } else {
             self.question_notice()
         }

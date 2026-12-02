@@ -575,6 +575,45 @@ pub(in crate::view::chat) fn ultracode(screen: &Screen) -> Option<bool> {
     rule_ultracode(screen.row_text(top).trim())
 }
 
+/// Claude Code's `/effort` panel as the screen shows it (2.1.333, recorded 2026-12-02): the five
+/// levels on one row, the marker `▲` on the slider row above them under the level it is at, and
+/// whether its footer offers `s` for this session only (it does unless Ultracode was toggled in
+/// the panel). One Left or Right moves the marker one level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::view::chat) struct EffortPanel {
+    /// The level the marker is at (an index into `commands::EFFORT`).
+    pub at: usize,
+    pub session_key: bool,
+}
+
+pub(in crate::view::chat) fn effort_panel(screen: &Screen) -> Option<EffortPanel> {
+    use crate::view::chat::commands::EFFORT;
+    let rows: Vec<String> = (0..screen.rows()).map(|r| screen.row_text(r)).collect();
+    let (levels_row, centres) = rows.iter().enumerate().rev().find_map(|(r, text)| {
+        let chars: Vec<char> = text.chars().collect();
+        let mut words = Vec::new();
+        let mut col = 0;
+        while col < chars.len() {
+            if chars[col].is_whitespace() {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < chars.len() && !chars[col].is_whitespace() {
+                col += 1;
+            }
+            words.push((chars[start..col].iter().collect::<String>(), start, col));
+        }
+        let levels: Vec<&str> = words.iter().take(EFFORT.len()).map(|(w, _, _)| w.as_str()).collect();
+        (levels == EFFORT)
+            .then(|| (r, words.iter().take(EFFORT.len()).map(|(_, a, b)| (a + b) as f32 / 2.0).collect::<Vec<_>>()))
+    })?;
+    let marker = rows[levels_row.checked_sub(1)?].chars().position(|c| c == '▲')? as f32;
+    let at = (0..centres.len()).min_by(|&a, &b| (centres[a] - marker).abs().total_cmp(&(centres[b] - marker).abs()))?;
+    let footer = rows[levels_row..].iter().find(|row| row.contains("to adjust"))?;
+    Some(EffortPanel { at, session_key: footer.contains("s to use this session only") })
+}
+
 /// The effort indicator at the end of a row under the input: whether it names Ultracode.
 pub(in crate::view::chat) fn effort_indicator(row: &str) -> Option<bool> {
     let rest = row.trim_end().strip_suffix("/effort")?.trim_end().strip_suffix('·')?;

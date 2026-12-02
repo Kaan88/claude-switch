@@ -148,10 +148,20 @@ impl AppState {
                 let command = super::submission::ultracode_command(!chat.ultracode_on());
                 self.chat_run_slash(cx, command.into(), false);
             }
-            MenuMode::Model | MenuMode::Effort => {
-                let name = if mode == MenuMode::Model { "model" } else { "effort" };
-                if let Some(value) = commands::choices(name).get(index as usize) {
-                    self.chat_run_slash(cx, format!("/{name} {value}"), false);
+            MenuMode::Effort => {
+                // For this session only, never the account's default (owner, 2026-12-02).
+                if let Some(&level) = commands::EFFORT.get(index as usize) {
+                    self.end_chat_recall();
+                    self.term_woke(cx);
+                    if let Some(tab) = self.tabs.shown_mut() {
+                        Self::chat_effort(tab, cx.now(), level, false);
+                    }
+                    self.arm_chat_tick(cx);
+                }
+            }
+            MenuMode::Model => {
+                if let Some(value) = commands::choices("model").get(index as usize) {
+                    self.chat_run_slash(cx, format!("/model {value}"), false);
                 }
             }
         }
@@ -305,6 +315,12 @@ impl AppState {
         // Refused before a confirmation is asked for a command that could not run anyway.
         if from_editor && let Some(why) = super::submission::attachment_refusal(&chat.chips, line) {
             chat.refused(why, None);
+            return None;
+        }
+        // A level from Chat's box goes for this session only, as the effort menu's (owner,
+        // 2026-12-02): Claude Code would save a typed one as the account's default.
+        if let Some(level) = super::submission::effort_step::level_line(line) {
+            Self::chat_effort(tab, now, level, from_editor);
             return None;
         }
         if let Some(action) = commands::confirm_name(line) {

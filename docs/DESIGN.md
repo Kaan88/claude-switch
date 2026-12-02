@@ -4471,6 +4471,23 @@ indentation, incrementing a numbered marker (`1. `) up to three digits or repeat
 `* ` bullet. On a marker-only line outside a fence it removes the marker without adding a line.
 Elsewhere it inserts a normal newline. Enter still sends
 a multiline numbered draft through the ordinary send gate.
+**Effort for this session only** (owner, 2026-12-02). Claude Code 2.1.333 saves a typed
+`/effort <level>` as the account's default for new sessions (`effortLevel` in the account's
+`settings.json`), and Switch's settings sync then carries it to every account. Chat's effort choices
+change the session only: the effort menu and `/effort <level>` sent from Chat's box open Claude
+Code's `/effort` panel through the gate (`/effort`, echoed, then Enter), read where its marker is
+(`screens::effort_panel`: the five levels on one row, `▲` on the slider above), move it one Left or
+Right at a time, each once the screen shows the last, press `s` ("s to use this session only") at
+the level, and wait for "Set effort level to <level> (this session only)" (or "Kept effort level
+as …"), which the chip then shows. The box waits meanwhile ("Setting the effort for this session in
+Claude Code's panel…"). A panel that does not open (8 s), a marker that does not move (3 s a
+press, at most 8), a footer without `s` (Ultracode toggled in the panel: Enter would then apply,
+never pressed) or no reply (3 s) ends it: the panel is closed with Esc, nothing is applied, and the
+box says why. Enter in the panel is never pressed: it saves the default. `effort-session` records
+the steps for each new Claude Code version. A JSON tab sends `/effort <level>` as text: print mode
+answers it "(this session only)" (recorded), and the chip reads the applied level from
+`get_settings`.
+
 The composer toolbar separates session values, actions and panels by their surfaces. Fixed-width
 value controls keep their neighbours still as values change; effort is a five-dot scale and
 context remains a token count, not a filled bar, because the transcript supplies no verified limit.

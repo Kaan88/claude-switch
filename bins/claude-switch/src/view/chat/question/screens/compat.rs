@@ -22,6 +22,9 @@
 //! - `ultracode`: Claude Code's own Ultracode as the effort chip reads it from the screen, `on`,
 //!   `off` or `-` (the screen does not say); `replied`: the same from the newest `/effort` reply
 //!   near the input ("Ultracode on (this session only): …", "Ultracode off. …").
+//! - `effort-at`: the level the `/effort` panel's marker is at (`-` without the panel);
+//!   `this-session`: `yes` when its footer offers `s` (this session only); `effort-reply`: the
+//!   newest "Set effort level to …" reply, `<level> this session` or `<level> saved`.
 //! - `title`: the question asked (a question, a permission prompt, the plan approval), a panel's
 //!   title, the prompt a rewind quotes. `choices`: the rows joined with ` | `, `count`: how many,
 //!   `highlight`: the highlighted row's text, `body`: a permission prompt's rows above its
@@ -204,6 +207,21 @@ fn fact(s: &Screen, key: &str, want: &str) -> String {
         // Claude Code's own Ultracode as the chip reads it, and as the newest reply near the input
         // says it (`/effort ultracode`'s "Ultracode on (this session only): …").
         "ultracode" => ultracode(s).map_or(NONE, |on| if on { "on" } else { "off" }).to_owned(),
+        // The `/effort` panel as Chat drives it for this session only, and the reply to `s`.
+        "effort-at" => effort_panel(s).map_or(NONE, |p| crate::view::chat::commands::EFFORT[p.at]).to_owned(),
+        "this-session" => yes(effort_panel(s).is_some_and(|p| p.session_key)),
+        "effort-reply" => crate::view::chat::submission::local_reports(s)
+            .iter()
+            .rev()
+            .find_map(|(_, line)| {
+                let level = line.strip_prefix("Set effort level to ")?.split([' ', ':']).next()?;
+                Some(if line.contains("(this session only)") {
+                    format!("{level} this session")
+                } else {
+                    format!("{level} saved")
+                })
+            })
+            .unwrap_or_else(|| NONE.to_owned()),
         "replied" => crate::view::chat::submission::local_reports(s)
             .iter()
             .rev()

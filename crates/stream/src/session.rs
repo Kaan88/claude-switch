@@ -211,6 +211,8 @@ pub struct Session {
     /// reply said it.
     pub ultracode: Option<bool>,
     pub ultracode_available: Option<bool>,
+    /// The effort level the same reply says is applied (`applied.effort`).
+    pub effort: Option<String>,
     asks: VecDeque<Ask>,
     sent: Vec<Sent>,
     /// Messages written while starting: they go out once the host accepted the version
@@ -260,6 +262,7 @@ impl Session {
             title: None,
             ultracode: None,
             ultracode_available: None,
+            effort: None,
             asks: VecDeque::new(),
             sent: Vec::new(),
             held: Vec::new(),
@@ -963,6 +966,7 @@ impl Session {
             let applied = &v["applied"];
             self.ultracode = applied["ultracode"].as_bool();
             self.ultracode_available = applied["ultracodeAvailable"].as_bool();
+            self.effort = applied["effort"].as_str().map(str::to_owned);
         }
         if p.what == "initialize" {
             if let Ok(v) = &reply.result {

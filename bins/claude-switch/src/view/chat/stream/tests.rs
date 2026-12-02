@@ -1467,5 +1467,7 @@ fn ultracode_is_read_from_get_settings_and_switched_with_claude_codes_effort_com
     fake.push(&reply(&asked[0], true));
     drain(&mut app);
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.ultracode_on());
+    // The chip's level is what Claude Code says it applies.
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.cli_report.effort, Some("high"));
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.error.is_none());
 }

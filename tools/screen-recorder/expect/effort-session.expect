@@ -1,0 +1,17 @@
+# Where the panel starts depends on the account's own level for the model; what is checked is
+# that it reads, offers `s`, and that `s` sets the level for this session only.
+[panel]
+kind = panel
+effort-at = low || medium || high || xhigh || max
+this-session = yes
+send = no
+
+[moved]
+kind = panel
+effort-at = medium || high || xhigh || max
+this-session = yes
+
+[set]
+kind = idle
+send = yes
+effort-reply = * this session

@@ -1,0 +1,19 @@
+# Chat's effort level for this session only (DESIGN.md, "Effort for this session only"): the
+# /effort panel opened from the input, one Right, then `s`, as Chat drives it; the reply must say
+# "(this session only)". Never Enter in the panel and never `/effort <level>`: both save the level
+# as the account's default in its settings.json. No model request.
+#: args --permission-mode default
+#: seconds 25
+start
+send /effort
+sleep 800
+send \r
+need to adjust 6000
+sleep 1000
+snap panel
+send \e[C
+sleep 1200
+snap moved
+send s
+sleep 3000
+snap set

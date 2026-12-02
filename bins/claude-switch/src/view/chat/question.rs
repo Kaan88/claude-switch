@@ -1158,6 +1158,12 @@ fn write(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
     write_key(tab, bytes)
 }
 
+/// A key into a panel Chat drives itself (the `/effort` panel's arrows, `s` and Esc), with the
+/// same checks as a card's keys.
+pub(in crate::view::chat) fn panel_key(tab: &mut Tab, bytes: &[u8]) -> Result<(), &'static str> {
+    write(tab, bytes)
+}
+
 fn write_for(tab: &mut Tab, subject: &Subject, bytes: &[u8]) -> Result<(), &'static str> {
     if matches!(subject, Subject::Blocked { .. }) { write_key(tab, bytes) } else { write(tab, bytes) }
 }

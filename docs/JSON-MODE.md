@@ -1039,7 +1039,11 @@ Not built yet: what Stages 4 to 7 list.
   accept edits, plan, default) by `set_permission_mode`; the chip shows the mode the stream reports
   (`system/status`, `init`). Nothing is typed.
 - **Model and effort chips:** a choice is sent as `/model <name>` or `/effort <level>` text (both
-  seen to work as text). "Open the CLI's own /model menu…" and Ultracode are greyed out in a JSON
+  seen to work as text). Print mode applies `/effort <level>` for the session only ("Set effort
+  level to low (this session only)", fixture `commands`), where the terminal saves it as the
+  account's default; the chip shows the level `get_settings` says is applied (`applied.effort`).
+  `apply_flag_settings` with `effortLevel` sets it too, without a transcript record, but turns
+  Ultracode off unless `"ultracode": true` goes with it (recorded 2026-12-02); not used. "Open the CLI's own /model menu…" and Ultracode are greyed out in a JSON
   tab ("not in JSON mode"): there is no CLI menu. Ultracode is offered (below, "Ultracode").
 - **Rename:** Rename tab (and every rename Switch sends a session) is a `rename_session` request;
   the stream's own `session_title_changed` follows. No typed `/rename`.

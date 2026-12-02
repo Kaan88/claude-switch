@@ -188,6 +188,8 @@ Claude Code's own Ultracode switched on and off through the `/effort` panel and 
 `/effort ultracode` (`effort-ultracode`: where the screen says it afterwards, as the effort chip
 reads it; it never sends a level and never presses Enter in the panel, both of which save the
 level in the account's `settings.json`);
+an effort level set for this session only in the `/effort` panel, one Right and `s`, as Chat
+drives it (`effort-session`);
 where the terminal card's rows start (a running call in `working`, its bullet lit or not, and an
 answer's `●`/`⏺` bullet at column 0 in `context`).
 

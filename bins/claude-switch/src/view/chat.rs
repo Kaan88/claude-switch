@@ -331,6 +331,8 @@ pub struct Chat {
     terminal_card: terminal_card::Card,
     screen_context: screen_context::Context,
     mode_step: Option<submission::mode::ModeStep>,
+    /// An effort level being set for this session in Claude Code's `/effort` panel.
+    effort_step: Option<submission::effort_step::EffortStep>,
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
     /// The first mode the screen showed for this process: what a resumed one starts in too.

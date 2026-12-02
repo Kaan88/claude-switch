@@ -1,4 +1,5 @@
 //! The only composer PTY writes. Pictures are staged one at a time, with a screen check between keys.
+pub(super) mod effort_step;
 pub(super) mod mode;
 mod report;
 pub(in crate::view) mod screen;
@@ -902,6 +903,7 @@ impl AppState {
         let dropped = drop_rename && tab.pane.as_mut().unwrap().chat.clear_managed_rename();
         let changed = super::question::advance(tab, now, may_write)
             | mode::advance(tab, now)
+            | effort_step::advance(tab, now, may_write)
             | clear_recovery(tab, now)
             | dropped;
         if advance_image(tab, now, may_write) {
@@ -2557,6 +2559,7 @@ pub(super) fn stage_deadline(chat: &Chat, now: Instant) -> Option<Instant> {
         chat.staging.owned.as_ref().map(|owned| owned.due.max(now + Duration::from_millis(250)).min(owned.last)),
         chat.question.deadline(),
         chat.mode_deadline(),
+        chat.effort_step.as_ref().map(effort_step::EffortStep::due),
     ]
     .into_iter()
     .flatten()

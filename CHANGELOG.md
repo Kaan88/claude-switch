@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Chat's effort choices change only this session.** Claude Code saves a typed `/effort <level>`
+  as the account's default for every new session; Chat now sets the level in Claude Code's own
+  effort panel with its "this session only" key and waits for Claude Code to confirm it.
 - **Ultracode is Claude Code's own switch.** The effort menu's Ultracode turns on Claude Code's
   session Ultracode with `/effort ultracode` (and off with `/effort ultracode off`), as typing it in
   the terminal does; messages are no longer sent with an extra line `ultracode`. The menu's check
