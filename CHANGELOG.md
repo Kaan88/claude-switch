@@ -7,6 +7,8 @@
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks
   before the frame; the draft is now saved 1.5 s after typing, on a thread of its own, and the
   checks run right after the frame, at most ten times a second while you type.
+- **An agent sent a new message after it finished shows as running again.** The Agents page and
+  Chat's Details kept showing Finished for an agent revived by SendMessage until its next end.
 
 ## 0.1.11 (2026-12-01)
 

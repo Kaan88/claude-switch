@@ -845,6 +845,12 @@ is recorded on its own, wherever it is read, and ends a wait only when it is new
 unless a SendMessage to its id lies between the two, the only way a stopped agent resumes. The notice counts only while the
 agent's own newest record is still its final answer: if its file shows it working again (a call, a
 new write) it is Running by the usual evidence, and a notification older than the notice is ignored.
+A SendMessage to the agent (by its id or the name it was launched with) after its newest
+notification revives it the same way (owner, 2026-12-02: an agent that finished and was sent rounds
+of fixes still read Finished): that notification no longer ends it, and once its own file has
+taken the message up its sidecar's `finished` (never cleared) and its old final answer do not
+either, so it is Running until its next notification. Before its file grows it still reads
+Finished, from those (a message that never reached it changes nothing).
 A wait takes the
 place of the result, sidecar and own-transcript ends and shows no end (`Subagent::waiting`). Without
 a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch rules (a shell's

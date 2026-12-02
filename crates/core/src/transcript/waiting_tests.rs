@@ -405,3 +405,46 @@ fn a_sidecar_stop_mark_ends_a_wait_the_notice_alone_claims() {
     assert!(!a.waiting);
     assert_eq!(a.end, Some((AgentEnd::Stopped, EndSource::Sidecar)));
 }
+
+#[test]
+fn a_message_after_the_finished_notice_revives_the_agent_until_its_next_notice() {
+    // The "sprawl" case (owner, 2026-12-02): the agent finished, was sent another round of fixes
+    // by SendMessage, and worked on while the Agents page still showed its old "finished".
+    let folder = Folder::new("revived-after-finish");
+    fs::write(folder.agent_file().with_extension("meta.json"), r#"{"finished":true}"#).unwrap();
+    let mut reader = open(&folder, &lines(0..5), AGENT);
+    assert_eq!(agent(&reader).end, Some((AgentEnd::Finished, EndSource::Notification)));
+    let send = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"SendMessage",
+        "input":{"to":ID,"summary":"next round","message":"Fix the review bugs."}}]}});
+    append(&folder.session(), &format!("{send}\n"));
+    reader.poll().unwrap();
+    // The notice no longer ends it; until its own file takes the message up, its old answer and
+    // sidecar still say finished.
+    let a = agent(&reader);
+    assert_eq!(a.end.map(|(end, _)| end), Some(AgentEnd::Finished));
+    assert_ne!(a.end.map(|(_, source)| source), Some(EndSource::Notification));
+    // Its own file grows after the message: running, although the sidecar still says finished.
+    let taken = json!({"isSidechain":true,"type":"user","message":{"role":"user","content":"Fix the review bugs."},
+        "timestamp":"2026-11-21T03:00:00.000Z"});
+    let working = json!({"isSidechain":true,"type":"assistant","timestamp":"2026-11-21T03:00:05.000Z",
+        "message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Read",
+        "input":{"file_path":"a.rs"}}],"stop_reason":"tool_use"}});
+    append(&folder.agent_file(), &format!("{taken}\n{working}\n"));
+    assert!(reader.poll().unwrap().subagents_changed);
+    let a = agent(&reader);
+    assert_eq!(a.end, None, "revived by the message");
+    assert!(!a.waiting);
+    // Its next notification ends it again.
+    append(&folder.session(), &lines(4..5));
+    reader.poll().unwrap();
+    assert_eq!(agent(&reader).end, Some((AgentEnd::Finished, EndSource::Notification)));
+}
+
+#[test]
+fn a_message_before_the_finished_notice_does_not_revive_it() {
+    let send = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"SendMessage",
+        "input":{"to":ID,"message":"One more thing."}}]}});
+    let folder = Folder::new("sent-before-finish");
+    let reader = open(&folder, &format!("{}{send}\n{}", lines(0..2), lines(4..5)), AGENT);
+    assert_eq!(agent(&reader).end, Some((AgentEnd::Finished, EndSource::Notification)));
+}

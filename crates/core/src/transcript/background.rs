@@ -376,10 +376,16 @@ impl Background {
 
     /// The agent's end from the session: the newest notification, or a TaskStop that came after
     /// its newest waiting notice (a stop is then the only end there is). A notification older
-    /// than the newest notice was overtaken: the agent went on working after it.
+    /// than the newest notice was overtaken: the agent went on working after it. So was one with
+    /// a SendMessage to the agent after it: the message revived it (owner, 2026-12-02, the
+    /// "sprawl" agent finished and was sent rounds of fixes), until its next notification.
     pub(super) fn agent_end(&self, id: &str) -> Option<(AgentEnd, EndSource)> {
         let wait = self.agent_waits.get(id);
-        let note = self.agent_ends.get(id).filter(|(at, _)| wait.is_none_or(|wait| wait < at));
+        let note = self
+            .agent_ends
+            .get(id)
+            .filter(|(at, _)| wait.is_none_or(|wait| wait < at))
+            .filter(|(at, _)| !self.sent_since(id, at));
         let stop = self.agent_stops.get(id).filter(|_| wait.is_some_and(|wait| self.stop_ends(id, wait)));
         match (note, stop) {
             (Some((at, end)), Some(stop)) if at > stop => Some((*end, EndSource::Notification)),
@@ -410,6 +416,23 @@ impl Background {
             from < to && self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(from..to).next().is_some())
         };
         sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name))
+    }
+
+    /// A SendMessage to the agent, by its id or by the name it was launched with, after `from`.
+    fn sent_since(&self, id: &str, from: &ItemId) -> bool {
+        let sent = |to_whom: &str| {
+            self.agent_sends.get(to_whom).is_some_and(|sends| {
+                sends.range((std::ops::Bound::Excluded(from), std::ops::Bound::Unbounded)).next().is_some()
+            })
+        };
+        sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name))
+    }
+
+    /// The agent's newest notification said it ended and a SendMessage to it came after: it was
+    /// revived, and what its own files say from before the message (its sidecar's `finished`,
+    /// which Claude Code does not clear) is no end.
+    pub(super) fn agent_revived(&self, id: &str) -> bool {
+        self.agent_ends.get(id).is_some_and(|(at, _)| self.sent_since(id, at)) && !self.agent_stopped(id)
     }
 
     /// A successful TaskStop of the agent that no SendMessage has undone since.

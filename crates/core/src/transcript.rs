@@ -702,7 +702,9 @@ impl AgentFollow {
         let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
         // Claude Code marks the sidecar finished when the agent starts to wait, so once the notice
         // is known and the agent's file shows it working again, that mark is no end.
-        let resumed = view.background.agent_waiting(&self.info.id) && !stopped;
+        // So is a SendMessage after its end notice, once its own file shows the message taken up.
+        let resumed =
+            (view.background.agent_waiting(&self.info.id) || view.background.agent_revived(&self.info.id)) && !stopped;
         let end = self.end(view, resumed);
         // The notice says it may resume on its own: it counts only while the agent's own newest
         // record is still its final answer. Once its file shows it working again it falls through
