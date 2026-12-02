@@ -992,7 +992,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   plain terminals. It is the hardest part of the app to keep working across Claude Code versions.
   **Not before JSON mode supports the CLI's MCP tasks as well as the terminal does** (owner,
   2026-12-02): that support is why the app was started, so Chat over the terminal stays until JSON
-  tabs can do the same.
+  tabs can do the same. JSON Chat warns once for tools with recorded MCP tasks and offers a
+  terminal switch. A live MCP launch in JSON mode retires that warning for the observed version.
 
 - **Left from the publishing review (2026-12-02, nits):** delete our own pending asset whatever its
   state after a failed upload (`publish-claude-code-ok.ps1:148`); compare reservation ages with the

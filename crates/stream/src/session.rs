@@ -149,6 +149,13 @@ pub enum Event {
     Suggestion(String),
     /// The transcript has new lines: read it now.
     Read,
+    /// A tool the model called. `sub` means a subagent made the call.
+    ToolCall {
+        name: String,
+        sub: bool,
+    },
+    /// This process launched an MCP task, as opposed to replaying an old transcript.
+    McpStarted,
     /// Background tasks changed: read the side files now.
     Tasks,
     Compacting(bool),
@@ -847,9 +854,16 @@ impl Session {
             Incoming::Assistant(note) => {
                 self.open_turn(&note.user_message_uuids, now, &mut events);
                 self.retry = None;
+                let sub = note.parent_tool_use_id.is_some();
+                events.extend(note.tool_uses.into_iter().map(|(_, name)| Event::ToolCall { name, sub }));
                 events.push(Event::Read);
             }
-            Incoming::User(_) => events.push(Event::Read),
+            Incoming::User(note) => {
+                if note.mcp_start && !note.is_replay {
+                    events.push(Event::McpStarted);
+                }
+                events.push(Event::Read);
+            }
             Incoming::Result(result) => {
                 for uuid in &result.user_message_uuids {
                     self.sent.retain(|s| !s.uuid.eq_ignore_ascii_case(uuid));
@@ -890,6 +904,9 @@ impl Session {
             }
             Incoming::TasksChanged => events.push(Event::Tasks),
             Incoming::Task(note) => {
+                if note.subtype == "task_started" && note.task_type.as_deref() == Some("mcp_task") {
+                    events.push(Event::McpStarted);
+                }
                 if let Some(id) = note.task_id {
                     if note.subtype == "task_notification"
                         && matches!(

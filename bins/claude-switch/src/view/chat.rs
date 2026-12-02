@@ -9,6 +9,7 @@ pub(crate) mod goal;
 mod in_place;
 mod input;
 mod layout;
+pub(crate) mod mcp_warning;
 mod paint;
 #[cfg(test)]
 mod perf_tests;
@@ -463,6 +464,7 @@ pub struct Chat {
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
     pub(crate) layout_notice: Option<(&'static str, Instant)>,
+    pub(crate) mcp_warning: Option<&'static str>,
     /// A stream tab's gate, from its session (`stream::drain`); `decision` answers with it and
     /// reads no screen. `None` for every other tab.
     pub(crate) stream_gate: Option<(Gate, Option<Reason>)>,

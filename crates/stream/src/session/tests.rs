@@ -107,6 +107,17 @@ fn init(id: &str, uuids: &[&str]) -> String {
     )
 }
 
+#[test]
+fn assistant_tool_calls_name_the_tool_and_who_called_it() {
+    let mut session = ready("s1");
+    for (sub, parent) in [(false, "null"), (true, "\"parent\"")] {
+        let line = format!(
+            r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"content":[{{"type":"tool_use","id":"t1","name":"mcp__mcp-1__run"}}]}}}}"#
+        );
+        assert!(session.feed(parse(&line), t0()).contains(&Event::ToolCall { name: "mcp__mcp-1__run".into(), sub }));
+    }
+}
+
 fn result(id: &str, uuids: &[&str]) -> String {
     format!(
         r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{id}","user_message_uuids":{}}}"#,

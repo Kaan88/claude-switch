@@ -754,6 +754,13 @@ fn mcp_start(text: &str) -> Option<(&str, &str, &str)> {
     (plain(name) && plain(job) && !job.contains(' ') && valid_id(id)).then_some((name, job, id))
 }
 
+/// Whether a tool-result block contains Claude Code's server-side task launch record.
+pub fn is_mcp_start_result(block: &Value) -> bool {
+    block["type"] == "tool_result"
+        && block["is_error"] != true
+        && chat::result_text(&block["content"]).any(|text| mcp_start(text).is_some())
+}
+
 /// A `<task-notification>` of an MCP task: by its origin (`taskKind: mcp-task`) or its summary
 /// ("MCP task JOB (server/tool) completed.").
 fn mcp_notification(at: ItemId, raw: &str, origin: &Value, time: Option<&str>) -> Option<(String, McpEnd)> {

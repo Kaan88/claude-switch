@@ -285,8 +285,10 @@ impl Pane {
             model::Probe::Rejected => return false,
         };
         let wake = self.wake.clone();
+        let knowledge = self.model.mcp_knowledge.clone();
         self.model =
             model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, handover, move || wake());
+        self.model.mcp_knowledge = knowledge;
         self.transcript_source = source;
         self.verified_path = None;
         self.attached_at = self.attach_point(id, attached);
@@ -569,10 +571,11 @@ impl AppState {
                 proxy.send(Msg::SessionView);
             }
         });
-        let model = model::Model::new(source.clone(), cwd.clone(), {
+        let mut model = model::Model::new(source.clone(), cwd.clone(), {
             let wake = wake.clone();
             move || wake()
         });
+        model.mcp_knowledge = self.streams.mcp.clone();
         let mut chat = chat::Chat::default();
         let proxy = self.proxy.clone();
         chat.set_clipboard_wake(std::sync::Arc::new(move || {
@@ -691,6 +694,9 @@ impl AppState {
             return;
         };
         let collected = pane.model.collect();
+        if collected && let Some(st) = &tab.stream {
+            chat::mcp_warning::on_model(pane, st, &mut tab.mcp_warned);
+        }
         use agent_status::Parent;
         let running = tab.term.running();
         let parent = if tab.term.ended.is_some() || (tab.term.pty.is_some() && !running) {

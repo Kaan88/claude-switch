@@ -25,7 +25,7 @@ mod background;
 mod chat;
 pub use background::{
     BackgroundCarry, BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, LaunchKind, Launched,
-    McpStatus, McpTask, ResultDetails, ShellStatus,
+    McpStatus, McpTask, ResultDetails, ShellStatus, is_mcp_start_result,
 };
 mod decode;
 mod denial;

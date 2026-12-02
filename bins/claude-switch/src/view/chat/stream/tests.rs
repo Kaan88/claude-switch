@@ -66,6 +66,104 @@ fn says(fake: &Fake) -> Vec<(String, String)> {
         .collect()
 }
 
+const MCP_RESULT: &str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"MCP tool \"mcp-1/run.job\" started server-side task job. It was moved to the background as task task-1."}]}]}}"#;
+
+fn mcp_call(name: &str) -> String {
+    serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":name,"input":{}}]}})
+        .to_string()
+}
+
+/// Read the task through the real transcript worker, including its contribution to the
+/// cross-tab set. Dropping the pane afterwards must not forget the tool.
+fn mcp_pane(app: &AppState, root: &std::path::Path) -> crate::view::Pane {
+    let file = root.join("session.jsonl");
+    std::fs::write(&file, format!("{}\n{MCP_RESULT}\n", mcp_call("mcp__mcp-1__run_job"))).unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(file), root.into());
+    pane.model.poll();
+    let limit = Instant::now() + std::time::Duration::from_secs(5);
+    while !pane.model.collect() {
+        assert!(Instant::now() < limit, "fixture transcript did not load");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(pane.model.mcp_tasks.len(), 1);
+    pane
+}
+
+#[test]
+fn json_warns_from_task_history_at_start_and_a_dismissed_tab_stays_quiet_after_wake() {
+    use super::super::mcp_warning::SESSION;
+    let (mut app, fake) = stream_app();
+    let scratch = crate::testing::Scratch::created("cs-task-start");
+    let mut pane = mcp_pane(&app, &scratch);
+    pane.chat.enabled = true;
+    tab(&mut app).pane = Some(pane);
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    assert_eq!(t.pane.as_ref().unwrap().chat.mcp_warning, Some(SESSION));
+    t.pane.as_mut().unwrap().chat.mcp_warning = None;
+    // A wake replaces the process and pane, but reuses the tab.
+    tab(&mut app).stream = Some(StreamTab::new(fake.clone(), Some(SID.into()), None));
+    let mut pane = mcp_pane(&app, &scratch);
+    pane.chat.enabled = true;
+    tab(&mut app).pane = Some(pane);
+    answer_initialize(&mut app, &fake);
+    fake.push(&mcp_call("mcp__mcp-1__run_job"));
+    drain(&mut app);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.mcp_warning.is_none());
+}
+
+#[test]
+fn only_the_recorded_server_and_tool_warn_and_live_json_evidence_retires_the_version() {
+    use super::super::mcp_warning::CALL;
+    for proof in [MCP_RESULT, r#"{"type":"system","subtype":"task_started","task_type":"mcp_task","task_id":"task-1"}"#]
+    {
+        let (mut app, fake) = stream_app();
+        let scratch = crate::testing::Scratch::created("cs-task-call");
+        drop(mcp_pane(&app, &scratch));
+        answer_initialize(&mut app, &fake);
+        let warning = |app: &mut AppState| tab(app).pane.as_ref().unwrap().chat.mcp_warning;
+        fake.push(r#"{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"agent-1"}"#);
+        fake.push(&MCP_RESULT.replace("\"type\":\"user\"", "\"type\":\"user\",\"isReplay\":true"));
+        for name in ["mcp__mcp-1__quick", "mcp__mcp-2__run_job", "Read"] {
+            fake.push(&mcp_call(name));
+            drain(&mut app);
+            assert_eq!(warning(&mut app), None);
+        }
+        fake.push(&mcp_call("mcp__mcp-1__run_job"));
+        drain(&mut app);
+        assert_eq!(warning(&mut app), Some(CALL));
+
+        // Another JSON process proves support while this tab is displaying the warning.
+        let original = app.tabs.active;
+        let peer = Arc::new(Fake::new());
+        let id = app.tabs.open(
+            crate::tabs::NewTab { label: "Peer".into(), color: app.pal().accent, session: None, account: None },
+            crate::term::Term::empty((80, 24)),
+        );
+        let peer_pane = mcp_pane(&app, &scratch);
+        let t = app.tabs.get_mut(id).unwrap();
+        t.pane = Some(peer_pane);
+        t.pane.as_mut().unwrap().chat.enabled = true;
+        t.stream = Some(StreamTab::new(peer.clone(), Some(SID.into()), None));
+        t.stream.as_mut().unwrap().session.version = Some("2.1.333".into());
+        peer.push(proof);
+        app.drain_stream_tabs(Instant::now());
+        app.tabs.active = original;
+        assert_eq!(warning(&mut app), None);
+
+        // The peer hasn't warned before; only the version evidence keeps it quiet.
+        app.tabs.active = Some(id);
+        assert!(!tab(&mut app).mcp_warned);
+        peer.push(&mcp_call("mcp__mcp-1__run_job"));
+        drain(&mut app);
+        assert_eq!(warning(&mut app), None);
+        tab(&mut app).stream.as_mut().unwrap().session.version = Some("2.1.334".into());
+        peer.push(&mcp_call("mcp__mcp-1__run_job"));
+        drain(&mut app);
+        assert_eq!(warning(&mut app), Some(CALL));
+    }
+}
+
 #[test]
 fn a_send_while_starting_waits_then_goes_once_and_the_gate_follows_the_turn() {
     let (mut app, fake) = stream_app();

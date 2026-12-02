@@ -126,6 +126,7 @@ pub(super) const NOTICE_ESTIMATE: f32 = 30.0;
 pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<Control>)> {
     let note = chat.notice(info)?;
     let restore_failed = note == super::clipboard::RESTORE_FAILED;
+    let mcp_warning = chat.mcp_warning == Some(note);
     // In the order the strip added them: the first is rightmost.
     let mut add: Vec<(&str, Control)> = Vec::new();
     let consent = note == super::clipboard::UNSAVED && chat.clipboard_offer.is_some() && !chat.locked();
@@ -140,6 +141,8 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
         add.push(("Dismiss", Control::DismissClipboardNotice));
     } else if consent {
         add.push((SEND_WITHOUT_BACKUP, Control::SendWithoutClipboardBackup));
+    } else if mcp_warning {
+        add.push(("Switch to the terminal", Control::SwitchMcpToTerminal));
     } else if chat.enter_only() {
         add.push(("Cancel", Control::CancelSend));
         if chat.reason.is_none() {
@@ -168,8 +171,9 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
     } else if note == UNWATCHED {
         add.push(("Dismiss", Control::DismissUnwatched));
     }
-    let severity = if chat.error == Some(note) || restore_failed { Severity::Warning } else { Severity::Info };
-    let mut bar = InfoBar::new(severity, "", note).closable(false).inline_actions(true);
+    let severity =
+        if chat.error == Some(note) || restore_failed || mcp_warning { Severity::Warning } else { Severity::Info };
+    let mut bar = InfoBar::new(severity, "", note).closable(mcp_warning).inline_actions(true);
     let mut controls = Vec::new();
     for (label, control) in add.into_iter().rev() {
         let kind = match control {
@@ -284,6 +288,7 @@ impl Chat {
             .or_else(|| self.wake_note.map(super::WakeNote::text))
             .or_else(|| self.effort_step.as_ref().map(|step| step.notice()))
             .or(error)
+            .or(self.mcp_warning)
             .or_else(|| self.layout_notice.map(|(text, _)| text))
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
@@ -619,9 +624,17 @@ impl Draw<'_> {
     fn notice(&mut self, p: &mut Painter, chat: &Chat, info: &ChatInfo) {
         let Some((bar, controls)) = notice_bar(chat, info) else { return };
         let r = chat.layout.notice.inset(2.0);
-        let hover = controls.iter().position(|c| self.hover == Some(Target::Chat(*c))).map(|i| Hit::Action(i as u32));
+        let hover = if self.hover == Some(Target::Chat(Control::DismissMcpWarning)) {
+            Some(Hit::Close)
+        } else {
+            controls.iter().position(|c| self.hover == Some(Target::Chat(*c))).map(|i| Hit::Action(i as u32))
+        };
         draw_infobar_with(p, self.pal, r, &bar, Look { hover, ..Look::default() });
-        for (id, rect) in bar.parts(p, r).actions {
+        let parts = bar.parts(p, r);
+        if let Some(close) = parts.close {
+            self.hits.push((close, Target::Chat(Control::DismissMcpWarning)));
+        }
+        for (id, rect) in parts.actions {
             if let Some(&control) = controls.get(id as usize) {
                 self.hits.push((rect, Target::Chat(control)));
             }

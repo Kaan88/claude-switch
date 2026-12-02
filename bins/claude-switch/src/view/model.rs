@@ -267,6 +267,7 @@ pub struct Model {
     pub(super) output_list: Vec<Output>,
     pub(super) shells: Vec<BackgroundShell>,
     pub(super) mcp_tasks: Vec<McpTask>,
+    pub(super) mcp_knowledge: super::chat::mcp_warning::Knowledge,
     /// The agents and workflows moved to the background, as the transcript records them.
     pub(super) launched: Vec<Launched>,
     /// The workflow runs, one row each: their agents are listed in the row and nowhere else.
@@ -386,6 +387,7 @@ impl Model {
             output_list: Vec::new(),
             shells: Vec::new(),
             mcp_tasks: Vec::new(),
+            mcp_knowledge: Default::default(),
             launched: Vec::new(),
             workflows: Vec::new(),
             watched: BTreeSet::new(),
@@ -437,6 +439,7 @@ impl Model {
                         self.output_list = outputs::latest(&self.outputs);
                     }
                     if let Some(tasks) = u.mcp_tasks {
+                        self.mcp_knowledge.learn(&tasks);
                         self.mcp_tasks = tasks;
                     }
                     if let Some(launched) = u.launched {

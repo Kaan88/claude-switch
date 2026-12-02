@@ -81,6 +81,7 @@ pub struct Restoring {
 /// The window's stream-tab state that is not a tab's.
 #[derive(Default)]
 pub struct Streams {
+    pub(crate) mcp: crate::view::chat::mcp_warning::Knowledge,
     /// Set by the tab restore around its launch: the next stream tab opens asleep, to start when
     /// first shown, and follows the saved row's engine.
     pub restoring: Option<Restoring>,
@@ -124,6 +125,8 @@ pub struct Derived {
 }
 
 pub struct StreamTab {
+    /// A live launch seen before the process has named its version.
+    pub(crate) mcp_support_pending: bool,
     pub(crate) switch_when_idle: bool,
     pub link: Arc<dyn Link + Sync>,
     pub session: Session,
@@ -181,6 +184,7 @@ impl StreamTab {
     /// A tab whose process runs over `link` already (tests, and the demo's `--demo-stream`).
     pub fn new(link: Arc<dyn Link + Sync>, id: Option<String>, first: Option<String>) -> StreamTab {
         StreamTab {
+            mcp_support_pending: false,
             switch_when_idle: false,
             link,
             session: Session::new(id),
@@ -201,6 +205,7 @@ impl StreamTab {
     /// A tab whose process starts later ([`AppState::start_stream_tab`]).
     pub fn waiting(spawn: Spawn, folder: PathBuf, id: Option<String>, first: Option<String>) -> StreamTab {
         StreamTab {
+            mcp_support_pending: false,
             switch_when_idle: false,
             link: Arc::new(NotStarted),
             session: Session::waiting(id),
@@ -569,6 +574,7 @@ impl AppState {
             && tab.stream.as_ref().is_some_and(|st| st.link.has_news())
         {
             crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused);
+            self.streams.mcp.clear_supported(&mut self.tabs.list);
         }
     }
 
@@ -860,6 +866,9 @@ impl AppState {
             let shown = Some(tab.id) == active;
             redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown);
             drained.push(tab.id);
+        }
+        if !drained.is_empty() {
+            redraw |= self.streams.mcp.clear_supported(&mut self.tabs.list);
         }
         redraw |= self.stream_identity(now, &drained);
         for id in drained {

@@ -178,6 +178,7 @@ pub struct UserNote {
     pub session_id: Option<String>,
     pub parent_tool_use_id: Option<String>,
     pub is_replay: bool,
+    pub mcp_start: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -505,6 +506,9 @@ pub fn parse(line: &str) -> Incoming {
             session_id: text(&v, "session_id"),
             parent_tool_use_id: text(&v, "parent_tool_use_id"),
             is_replay: v.get("isReplay").and_then(Value::as_bool).unwrap_or(false),
+            mcp_start: v["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(claude_switch_core::transcript::is_mcp_start_result)),
         }),
         "result" => turn_result(&v),
         "conversation_reset" => Incoming::Reset(Reset {

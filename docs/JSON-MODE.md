@@ -46,6 +46,16 @@ Words used here:
 - **Move**: ending one engine's process and resuming the session in the other. Not a Handover.
 - **Fallback**: today's Chat, which types into the terminal and reads its screen.
 
+### MCP tasks in JSON tabs
+
+Claude Code 2.1.333 enables server-side MCP tasks in the interactive CLI (`cli`). A JSON tab
+(`sdk-cli`) holds the turn until a long call ends. Chat offers **Switch to the terminal** once
+per tab if its loaded transcript has an MCP task, or when the model calls a server/tool pair
+previously seen in a task record in any tab. Other tools on that server do not trigger it.
+Dismiss the notice with ×; sending a message or waking the tab does not bring it back.
+If a live JSON stream reports an MCP task launch (the tool result or an MCP `task_started`),
+Switch withdraws the notice for every tab on that Claude Code version. The evidence is in memory only.
+
 ## 1. Is JSON mode more resistant to updates?
 
 Yes, with limits. It does not remove the compatibility check. It changes what the check covers

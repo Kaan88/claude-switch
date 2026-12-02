@@ -149,6 +149,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                     pane.chat.refused(UNRECORDED, None);
                     st.leave(now);
                 } else {
+                    super::mcp_warning::on_model(pane, st, &mut tab.mcp_warned);
                     // The version is taken: what was said while starting goes now, after it.
                     st.session.accept(now);
                     // Claude Code's own Ultracode, for the effort menu and chip (asked again after
@@ -173,6 +174,11 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 st.session.request(Request::GetSettings, now);
             }
             Event::Read | Event::Tasks | Event::Compacting(_) => pane.model.poll(),
+            Event::ToolCall { name, .. } => super::mcp_warning::on_call(pane, st, &mut tab.mcp_warned, &name),
+            Event::McpStarted => {
+                st.mcp_support_pending = true;
+                pane.chat.mcp_warning = None;
+            }
             Event::Reset { old, new } => {
                 strip |= !program_title.is_empty();
                 program_title.clear();
@@ -235,6 +241,10 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
             }
             Event::Suggestion(_) | Event::AskGone { .. } | Event::TurnByItself | Event::Replied { .. } => {}
         }
+    }
+    if st.mcp_support_pending && pane.model.mcp_knowledge.record_support(st) {
+        st.mcp_support_pending = false;
+        pane.chat.mcp_warning = None;
     }
     // A suggestion is about the turn before: gone once anything runs or is on its way.
     if !st.session.at_rest() && pane.chat.popups.next_prompt.take().is_some() {

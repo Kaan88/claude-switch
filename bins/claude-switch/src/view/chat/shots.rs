@@ -1054,6 +1054,38 @@ fn sessions_details_shots() {
     }
 }
 
+/// The JSON composer's notice for a session with a recorded server-side task.
+#[test]
+#[ignore = "writes pictures of the MCP task warning; run by hand"]
+fn mcp_warning_shots() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scratch = crate::testing::Scratch::created("cs-mcp-warning-shots");
+    let dir = std::env::var_os("CS_CHAT_SHOTS").map(|d| workspace.join(d)).unwrap_or_else(|| scratch.to_path_buf());
+    std::fs::create_dir_all(&dir).unwrap();
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let demo = Transcript::new_showcase(None).unwrap();
+        let (mut app, id) = shots::chat_window(dark, &demo);
+        let tab = shots::tab(&mut app, id);
+        let link = std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        tab.stream = Some(crate::stream_tab::StreamTab::new(link, None, None));
+        let stream = tab.stream.as_mut().unwrap();
+        stream.session.version = Some("2.1.333".into());
+        let pane = tab.pane.as_mut().unwrap();
+        pane.model.mcp_tasks.push(super::side::tests::mcp_task(
+            42,
+            "build",
+            claude_switch_core::transcript::McpStatus::Completed,
+            None,
+        ));
+        super::mcp_warning::on_model(pane, stream, &mut tab.mcp_warned);
+        let image = shots::settled_at(&mut app, Instant::now(), NARROW);
+        for control in [super::Control::SwitchMcpToTerminal, super::Control::DismissMcpWarning] {
+            assert!(app.hits.iter().any(|(_, hit)| *hit == crate::state::Target::Chat(control)));
+        }
+        image.write_png(&dir.join(format!("13-json-mcp-warning-{theme}.png"))).unwrap();
+    }
+}
+
 /// Workflow runs in Chat's Background section (wide and narrow, collapsed and with the running run
 /// open) and on the Session view's Agents page, dark and light: into `CS_CHAT_SHOTS`.
 #[test]

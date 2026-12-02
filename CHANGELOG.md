@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **JSON Chat offers to switch to the terminal for MCP tasks.** It warns once when the
+  session has used server-side tasks or calls a tool known to use them. Ordinary MCP calls
+  do not trigger the warning.
+
 - **Agents, MCP tasks and Ultracode workflow runs share one list of cards** in Session view
   and Chat. Running and waiting work comes first, then the newest start. Expand an MCP task
   or workflow for details; an OpenCode task's **Output** opens the job in Workers.

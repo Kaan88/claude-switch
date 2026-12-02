@@ -770,6 +770,9 @@ pub(crate) fn refresh_for_memory(tab: &mut Tab, now: Instant) -> bool {
         return false;
     }
     let collected = pane.model.collect();
+    if collected && let Some(st) = &tab.stream {
+        super::mcp_warning::on_model(pane, st, &mut tab.mcp_warned);
+    }
     if pane.model.error.is_some() {
         pane.chat.invalidate(&pane.model.chat);
     } else if pane.model.session_id().is_some() {

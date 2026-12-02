@@ -37,6 +37,8 @@ pub enum Control {
     DismissClipboardNotice,
     /// Dismisses the notice that the tab still has Claude Code's own compaction.
     DismissUnwatched,
+    DismissMcpWarning,
+    SwitchMcpToTerminal,
     /// A sleeping tab whose wake keeps failing: wake it now, or close it (asking as any close).
     WakeAgain,
     CloseAsleep,
@@ -253,6 +255,7 @@ impl AppState {
         tab.focused_term_mut().stop_pointer();
         if let Some(pane) = &mut tab.pane {
             pane.chat.layout_notice = None;
+            pane.chat.mcp_warning = None;
             pane.chat.enabled = enabled;
             pane.chat.details.hide_scrollbar();
             // Chat's drawer starts on Claude's terminal each time.
@@ -1054,6 +1057,8 @@ impl AppState {
             Control::SendWithoutClipboardBackup => Self::send_without_clipboard_backup(tab, cx.now()),
             Control::DismissClipboardNotice => chat.clipboard_restore.set_failed(false),
             Control::DismissUnwatched => chat.unwatched = false,
+            Control::DismissMcpWarning => chat.mcp_warning = None,
+            Control::SwitchMcpToTerminal if chat.mcp_warning.is_some() => self.set_chat_layout(false),
             Control::Send | Control::Override | Control::SendNow
                 if control == Control::Send
                     || (control == Control::SendNow && chat.queue.is_some())

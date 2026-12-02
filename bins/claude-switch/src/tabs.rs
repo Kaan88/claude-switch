@@ -99,6 +99,8 @@ pub struct Tab {
     /// A stream tab: Claude Code in JSON mode over pipes, and `term` is empty
     /// (docs/JSON-MODE.md, `stream_tab`). `None` for every other tab.
     pub stream: Option<crate::stream_tab::StreamTab>,
+    /// The tab outlives its stream process across sleep, wake and layout switches.
+    pub(crate) mcp_warned: bool,
 }
 
 impl Tab {
@@ -327,6 +329,7 @@ impl Tabs {
             end_checked: false,
             identity_logged: false,
             stream: None,
+            mcp_warned: false,
         });
         self.active = Some(id);
         self.workers = false;
