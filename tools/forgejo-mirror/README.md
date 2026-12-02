@@ -45,9 +45,10 @@ for Switch is:
 
 ## Withdrawing a version
 
-Nothing to do here: a version taken back is written into `claude-code-ok.txt` on GitHub as a
-`withdrawn:` line (claude-switch's docs/DESIGN.md, "Withdrawing a version"), and the mirror takes
-the new file at its next run, within 15 minutes.
+Nothing to do here. A version is withdrawn in the claude-switch repository, by adding it to
+`tools/claude-code-withdrawn.txt` and pushing to main (claude-switch's docs/DESIGN.md,
+"Withdrawing a version"); GitHub then publishes `claude-code-ok.txt` again with it as a
+`withdrawn:` line, and the mirror takes the new file at its next run, within 15 minutes.
 
 ## The token
 

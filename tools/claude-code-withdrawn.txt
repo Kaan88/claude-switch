@@ -1,0 +1,9 @@
+# Claude Code versions withdrawn after they passed the compatibility check: Switch never installs
+# or offers them. One version per line; `#` starts a comment, blank lines are skipped.
+#
+# This file is the source of truth: every publish of claude-code-ok.txt (the check's job
+# `publish`, the release workflow's carry, and .github/workflows/claude-code-withdrawn.yml on a
+# push of this file) reads it from the checkout, writes its versions as `withdrawn:` lines and
+# drops them from `ok:`. To withdraw a version, add it here (or run
+# `pwsh tools/write-claude-code-ok.ps1 -Withdraw <version>`) and push to main
+# (docs/DESIGN.md, "Withdrawing a version").

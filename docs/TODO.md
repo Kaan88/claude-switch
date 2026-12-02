@@ -414,8 +414,12 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   passed, never a withdrawn one) and the reinstall command; a program that does not answer is only
   said once, nothing changed; `~/.local/bin` off the PATH is read directly; the lookup's 5 s cover
   only the lookup, and a given-up lookup writes nothing; the running check is off the window's
-  thread; a version can be withdrawn (`withdrawn:` lines, `write-claude-code-ok.ps1 -Withdraw`,
-  honoured by the publish merge and never installed or offered); a New session asked for during the check waits for the
+  thread; a version can be withdrawn. Third review (2026-12-02, coordinator: withdrawal must not
+  depend on downloads): the withdrawals live in `tools/claude-code-withdrawn.txt` (a commit to it
+  withdraws; `claude-code-withdrawn.yml` publishes again on its push), every publish reads it from
+  the checkout through `tools/publish-claude-code-ok.ps1` and fails on a listed list it cannot
+  download; a list in which nothing counts is valid; one grammar for Switch, the writer and the
+  mirror, with shared vectors (`tools/claude-code-ok-grammar.txt`); a New session asked for during the check waits for the
   tabs and anything over the window; the update's notices queue instead of replacing one another;
   publishing joins the lists of the five releases before the newest (a release made meanwhile has
   none yet). Each with a test (the job kill with a stand-in that leaves a process of its own).

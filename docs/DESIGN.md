@@ -2672,35 +2672,41 @@ is a version as `mdshared_app::update::Version` reads one (three numbers without
 at most 9 digits each, an optional pre-release of at most 32 characters whose numeric identifiers
 follow the same rule; no build metadata), else the whole list is refused.
 
-**Withdrawing a version** (a passed version that turns out bad). On a computer with `gh` signed in
-to the repository:
+**Withdrawing a version** (a passed version that turns out bad; decided 2026-12-02: withdrawal
+must not depend on a download). The source of truth is a tracked file,
+`tools/claude-code-withdrawn.txt`: one version per line, `#` comments. To withdraw:
 
-    $tag = gh release view --json tagName --jq .tagName
-    gh release download $tag --pattern claude-code-ok.txt --output old.txt --clobber
-    pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335 -Existing old.txt -Out claude-code-ok.txt
-    gh release upload $tag claude-code-ok.txt --clobber
+    pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335     # adds the line (or edit the file)
+    git commit -m "Withdraw Claude Code 2.1.335" tools/claude-code-withdrawn.txt
+    git push                                                   # to main
 
-The version then goes from the `ok:` lines and stays as a `withdrawn:` line: every later publish
-and the release workflow's carry keep it, and a list of an older release that still names it as
-`ok:` does not bring it back (the publish merge drops every withdrawn version, also one that
-passes the check again). Switch stops installing it at once (an install always asks the address
-first) and stops counting it within three hours (a remembered answer); the Forgejo mirror takes
-the new file within 15 minutes. It is a file of its own, not a key of `hub.txt`: Hub's parser (the family's
+The push starts `.github/workflows/claude-code-withdrawn.yml`, which publishes the newest
+release's list again with the file applied (it can also be started by hand: Actions › Claude Code
+withdrawals › Run workflow). Every publish (the check's, the release's carry, this one) runs
+`tools/publish-claude-code-ok.ps1`, which reads the file from its checkout, writes each of its
+versions as a `withdrawn:` line and drops it from `ok:`, also when a downloaded list still names
+it as passed or the check passes it again: no failed or older download can bring it back. A line
+of the file that is not a version fails the publish. Switch stops installing the version at once
+(an install always asks the address first), never offers it to put back, and stops counting it
+within three hours (a remembered answer); the Forgejo mirror takes the new file within 15
+minutes. It is a file of its own, not a key of `hub.txt`: Hub's parser (the family's
 grammar `mdshared_app::update`) refuses unknown keys, and `hub.txt` is fixed per release while the
 passed versions change on their own schedule.
 
 Where (decided 2026-12-02): an asset of the newest release, so it sits beside `hub.txt` under one
 base address, `https://github.com/<owner>/claude-switch/releases/latest/download/`, readable
 without credentials (the repository is public). The workflow's job `publish` runs only after the
-marker was written (`remember`) with the overall result `ok`, never for a partial run (`only`); it
-downloads the file from the newest release (`gh release view`) and from the five releases before
-it, joins their versions with the installed one (newest 20) and uploads it to the newest release
-(`--clobber`). The release workflow's last step carries the file from the release before to the
-new one (and keeps one the check already put there; it never fails the release). The two can run
-at the same moment: a release made while the check publishes has no list yet, and the check's
-join with the releases before keeps every version passed (no shared concurrency group, which would
-hold a release behind a check). A file that does not read as the grammar is left out of the join,
-with a warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
+marker was written (`remember`) with the overall result `ok`, never for a partial run (`only`). It,
+the release workflow's last step (the carry, onto the new release) and the withdrawals workflow all
+run `tools/publish-claude-code-ok.ps1`: it lists the assets of the target release and of the five
+releases before it (`gh release view --json assets`), downloads the file from each that has it,
+joins their versions with the passed one (newest 20), applies the withdrawals file and uploads the
+result to the target (`--clobber`). A release that lists the file but whose download fails stops
+the publish with nothing uploaded (the job, or the release's carry step, fails visibly): a list is
+never taken for a missing one. The check and a release can run at the same moment: a release made
+while the check publishes has no list yet, and either's join with the releases before keeps every
+version passed (no shared concurrency group, which would hold a release behind a check). A
+downloaded file that does not read as the grammar is left out of the join, with a warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
 file committed to a branch (the check would need write access to the code), a fixed release of
 its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the two files
 (`tools/forgejo-mirror/`); this repository does not push there.

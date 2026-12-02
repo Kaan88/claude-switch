@@ -84,29 +84,15 @@ jobs:
             dist/notes.md
       # Claude Switch reads claude-code-ok.txt beside hub.txt, from the newest release
       # (cli-compat.yml, job `publish`): the versions the check has passed so far go on with this
-      # release. Never fails the release; a file the check already put here is kept.
+      # release, joined from the releases before it, with the withdrawals of
+      # tools/claude-code-withdrawn.txt (this checkout) applied. A list a release has that cannot
+      # be downloaded fails the step (the release itself is out already): it is never taken for a
+      # missing one.
       - name: Carry on the passed Claude Code versions
-        continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $here = gh release view $tag --json assets --jq '.assets[].name'
-          if ($here -contains 'claude-code-ok.txt') { "$tag already has claude-code-ok.txt."; exit 0 }
-          $dir = Join-Path $env:RUNNER_TEMP 'claude-code-ok'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          $file = Join-Path $dir 'claude-code-ok.txt'
-          $tags = gh release list --exclude-drafts --exclude-pre-releases --limit 10 --json tagName --jq '.[].tagName'
-          foreach ($from in @($tags | Where-Object { $_ -and $_ -ne $tag })) {
-            gh release download $from --pattern claude-code-ok.txt --output $file --clobber 2>$null
-            if ($LASTEXITCODE -eq 0) {
-              gh release upload $tag $file
-              if ($LASTEXITCODE -ne 0) { throw "claude-code-ok.txt could not be uploaded to $tag." }
-              "Carried claude-code-ok.txt from $from to $tag."
-              exit 0
-            }
-          }
-          '::notice::No earlier release has claude-code-ok.txt: the next passed check publishes it.'
-          exit 0
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Tag $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not carried on to this release.' }

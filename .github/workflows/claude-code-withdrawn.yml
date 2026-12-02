@@ -1,0 +1,41 @@
+name: Claude Code withdrawals
+
+# A version taken back after it passed the compatibility check is added to
+# tools/claude-code-withdrawn.txt (docs/DESIGN.md, "Withdrawing a version"). When that file
+# changes on main, the newest release's claude-code-ok.txt is published again with it applied, so
+# Switch stops counting the version at once (and its Forgejo mirror within 15 minutes). It can be
+# started by hand too (Actions > Claude Code withdrawals > Run workflow).
+
+'on':
+  push:
+    branches: [main]
+    paths:
+      - tools/claude-code-withdrawn.txt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-code-ok
+  cancel-in-progress: false
+
+jobs:
+  republish:
+    name: Publish the list again with the withdrawals
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish claude-code-ok.txt on the newest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published again.' }

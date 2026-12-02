@@ -506,30 +506,9 @@ jobs:
           RESULT: ${{ needs.check.outputs.overall }}
         run: |
           if ($env:RESULT -ne 'ok') { "::notice::Claude Code $env:VERSION did not pass whole ($env:RESULT): nothing is published."; exit 0 }
-          $dir = Join-Path $env:RUNNER_TEMP 'claude-code-ok'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          # The newest release (not a draft or pre-release): where releases/latest/download points.
-          $tag = "$(gh release view --json tagName --jq .tagName)".Trim()
-          if ($LASTEXITCODE -ne 0 -or $tag -eq '') { throw 'The newest release could not be found: nothing was published.' }
-          # The newest release's list, and those of the releases before it, merged: a release made
-          # meanwhile may not have received the list yet (release.yml carries it on), and
-          # publishing over it must not drop the versions passed before.
-          $tags = @(gh release list --exclude-drafts --exclude-pre-releases --limit 6 --json tagName --jq '.[].tagName')
-          $old = @()
-          $n = 0
-          foreach ($from in @($tag) + @($tags | Where-Object { $_ -and $_ -ne $tag })) {
-            $file = Join-Path $dir "published-$n.txt"
-            $n++
-            gh release download $from --pattern claude-code-ok.txt --output $file --clobber 2>$null
-            if ($LASTEXITCODE -eq 0) { $old += $file }
-          }
-          if ($old.Count -eq 0) { "No release has claude-code-ok.txt yet: it starts with this version." }
-          $new = Join-Path $dir 'claude-code-ok.txt'
-          # Its own process: an exit code it gives is the one checked (a script called in this shell
-          # leaves the last program's, here the download's).
-          pwsh -NoProfile -File tools/write-claude-code-ok.ps1 -Version $env:VERSION -Existing ($old -join ';') -Out $new
-          if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt could not be written.' }
-          Get-Content -LiteralPath $new
-          gh release upload $tag $new --clobber
-          if ($LASTEXITCODE -ne 0) { throw "claude-code-ok.txt could not be uploaded to $tag." }
-          "Published Claude Code $env:VERSION as passed, on release $tag."
+          # The newest release's list joined with those of the five releases before it (a release
+          # made meanwhile may not have received it yet), this version added, and the withdrawals
+          # of tools/claude-code-withdrawn.txt (this checkout) applied. A list a release has that
+          # cannot be downloaded fails the job: it is never taken for a missing one.
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published.' }

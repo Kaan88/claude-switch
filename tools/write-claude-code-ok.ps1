@@ -15,9 +15,10 @@
       withdrawn: 2.1.334
 
   `claude-code-ok: 1` comes first; `ok:` lines name the passed versions, oldest first, at most
-  -Keep of them (the newest kept); `withdrawn:` lines name versions taken back after they passed
-  (-Withdraw): they are never listed as `ok:` again, by this run or any later one that merges this
-  file, and Switch never installs or offers them. Switch takes the newest; it ignores keys it does not know,
+  -Keep of them (the newest kept); `withdrawn:` lines name versions taken back after they passed:
+  every version of -WithdrawnFile (tools/claude-code-withdrawn.txt, the source of truth) and every
+  `withdrawn:` of the merged lists. They are never listed as `ok:`, and Switch never installs or
+  offers them. Switch takes the newest; it ignores keys it does not know,
   so later keys can be added without breaking older Switches. A separate file and not a key of
   hub.txt: Hub's parser refuses unknown keys, and hub.txt is fixed per release.
 
@@ -33,8 +34,13 @@
   pwsh tools/write-claude-code-ok.ps1 -Version 2.1.335 -Existing old.txt -Out claude-code-ok.txt
 
 .EXAMPLE
-  Taking 2.1.335 back (docs/DESIGN.md, "Withdrawing a version"):
-  pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335 -Existing old.txt -Out claude-code-ok.txt
+  Taking 2.1.335 back: adds it to tools/claude-code-withdrawn.txt (then commit and push it;
+  docs/DESIGN.md, "Withdrawing a version"):
+  pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335
+
+.EXAMPLE
+  The lists joined and the withdrawals applied, no version added (the release carry, a re-publish):
+  pwsh tools/write-claude-code-ok.ps1 -Existing a.txt;b.txt -Out claude-code-ok.txt
 #>
 [CmdletBinding()]
 param(
@@ -44,10 +50,14 @@ param(
     [string]$Out = '',
     [ValidateRange(1, 200)][int]$Keep = 20,
     [string]$Date = '',
+    [string]$WithdrawnFile = '',
     # The grammar's self-check against tools/claude-code-ok-grammar.txt (used by the tests).
     [string]$CheckGrammar = ''
 )
 $ErrorActionPreference = 'Stop'
+# By default the repository's withdrawals file (Windows PowerShell 5.1 has no $PSScriptRoot in
+# a parameter's default).
+if ($WithdrawnFile -eq '') { $WithdrawnFile = Join-Path $PSScriptRoot 'claude-code-withdrawn.txt' }
 
 function Fail([string]$m) { [Console]::Error.WriteLine("write-claude-code-ok: $m"); exit 1 }
 
@@ -108,11 +118,35 @@ if ($CheckGrammar -ne '') {
     exit 0
 }
 
-if ($Out -eq '') { Fail 'give -Out' }
 $Withdraw = @($Withdraw | ForEach-Object { $_ -split '[;,]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
-if ($Version -eq '' -and $Withdraw.Count -eq 0) { Fail 'give -Version, -Withdraw or both' }
 if ($Version -ne '' -and -not (Test-Version $Version)) { Fail "version '$Version' is not a version" }
 foreach ($w in $Withdraw) { if (-not (Test-Version $w)) { Fail "withdrawn version '$w' is not a version" } }
+
+# The withdrawals file: one version per line, `#` comments. A line that is not a version stops
+# the run (a withdrawal must never be lost to a typing slip).
+$fromFile = New-Object System.Collections.Generic.List[string]
+if (Test-Path -LiteralPath $WithdrawnFile -PathType Leaf) {
+    foreach ($raw in [IO.File]::ReadAllLines([IO.Path]::GetFullPath($WithdrawnFile))) {
+        $t = $raw.Trim()
+        if ($t -eq '' -or $t.StartsWith('#', [StringComparison]::Ordinal)) { continue }
+        if (-not (Test-Version $t)) { Fail "'$t' in $WithdrawnFile is not a version" }
+        if (-not $fromFile.Contains($t)) { $fromFile.Add($t) }
+    }
+}
+
+# -Withdraw: the versions added to the withdrawals file (the helper for withdrawing).
+if ($Withdraw.Count -gt 0) {
+    $add = @($Withdraw | Where-Object { -not $fromFile.Contains($_) })
+    if ($add.Count -gt 0) {
+        $text = if (Test-Path -LiteralPath $WithdrawnFile -PathType Leaf) { [IO.File]::ReadAllText([IO.Path]::GetFullPath($WithdrawnFile)) } else { '' }
+        if ($text -ne '' -and -not $text.EndsWith("`n")) { $text += "`n" }
+        foreach ($w in $add) { $text += "$w`n"; $fromFile.Add($w) }
+        [IO.File]::WriteAllText([IO.Path]::GetFullPath($WithdrawnFile), $text, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    Write-Host "write-claude-code-ok: $WithdrawnFile withdraws $($Withdraw -join ', '); commit and push it to publish."
+    if ($Out -eq '') { exit 0 }
+}
+if ($Out -eq '') { Fail 'give -Out' }
 if ($Date -eq '') { $Date = [DateTime]::UtcNow.ToString('yyyy-MM-dd') }
 if ($Date -notmatch '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$') { Fail "date '$Date' is not YYYY-MM-DD" }
 
@@ -146,7 +180,7 @@ function Compare-Version([string]$a, [string]$b) {
 
 $versions = New-Object System.Collections.Generic.List[string]
 $withdrawn = New-Object System.Collections.Generic.List[string]
-foreach ($w in $Withdraw) { if (-not $withdrawn.Contains($w)) { $withdrawn.Add($w) } }
+foreach ($w in $fromFile) { if (-not $withdrawn.Contains($w)) { $withdrawn.Add($w) } }
 $paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
 foreach ($path in $paths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }

@@ -1943,11 +1943,11 @@ mod tests {
         assert!(remember.contains("needs.check.outputs.recorded == 'true' && inputs.only == ''"));
         assert!(publish.contains("VERSION: ${{ needs.check.outputs.installed }}"));
         assert!(publish.contains("contents: write") && !publish.contains("secrets."), "no secret but its own token");
-        // The release workflow carries the list on to each new release, never failing it.
+        // The release workflow carries the list on to each new release, with the same publish.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
         let release = std::fs::read_to_string(&path).unwrap();
         let carry = &release[release.find("Carry on the passed Claude Code versions").expect("a carry step")..];
-        assert!(carry.contains("continue-on-error: true") && carry.contains("--pattern claude-code-ok.txt"));
+        assert!(carry.contains("tools/publish-claude-code-ok.ps1 -Tag $env:GITHUB_REF_NAME"));
     }
 
     /// What the publish step does, run in PowerShell as the runner does (`$ErrorActionPreference`
@@ -1957,6 +1957,20 @@ mod tests {
         let text = workflow();
         let job = &text[text.find("\n  publish:").expect("the publish job")..];
         let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
+        on_releases(&script(step), &[("RESULT", result), ("VERSION", version)], tag, published, "")
+    }
+
+    /// Runs `body` in PowerShell as the runner does (`$ErrorActionPreference` set first, the last
+    /// exit code returned), from the repository's root, with a stand-in `gh` serving `published`
+    /// (the newest release `tag` first); a release named `broken` lists the file but its download
+    /// fails. What was uploaded (to `tag` only), and the log.
+    fn on_releases(
+        body: &str,
+        env: &[(&str, &str)],
+        tag: &str,
+        published: &[(&str, &str)],
+        broken: &str,
+    ) -> (bool, Option<String>, String) {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("rec-publish-{}-{nonce}", std::process::id()));
         let bin = dir.join("bin");
@@ -1966,11 +1980,19 @@ mod tests {
         let gh = r#"
 "$args" | Add-Content -LiteralPath $env:FAKE_LOG
 switch ($args[1]) {
-  'view' { if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 } }
+  'view' {
+    if ($args -contains 'assets') {
+      'hub.txt'
+      if ((Test-Path -LiteralPath (Join-Path $env:FAKE_DIR "$($args[2]).txt")) -or $args[2] -eq $env:FAKE_BROKEN) { 'claude-code-ok.txt' }
+      exit 0
+    }
+    if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 }
+  }
   'list' { $env:FAKE_TAGS -split ',' | Where-Object { $_ }; exit 0 }
   'download' {
     $out = $args[$args.IndexOf('--output') + 1]
     $file = Join-Path $env:FAKE_DIR "$($args[2]).txt"
+    if ($args[2] -eq $env:FAKE_BROKEN) { [Console]::Error.WriteLine('connection reset'); exit 1 }
     if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file $out; exit 0 }
     [Console]::Error.WriteLine('no asset'); exit 1
   }
@@ -1994,10 +2016,12 @@ exit 2
         if !tag.is_empty() && !tags.contains(&tag) {
             tags.insert(0, tag);
         }
+        if !broken.is_empty() && !tags.contains(&broken) {
+            tags.push(broken);
+        }
         let file = dir.join("step.ps1");
         let body = format!(
-            "$ErrorActionPreference = 'stop'\n{}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n",
-            script(step)
+            "$ErrorActionPreference = 'stop'\n{body}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n"
         );
         std::fs::write(&file, body).unwrap();
         let uploaded = dir.join("uploaded.txt");
@@ -2005,14 +2029,18 @@ exit 2
             std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
         )
         .unwrap();
-        let out = Command::new("pwsh")
+        let mut command = Command::new("pwsh");
+        command
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&file)
             .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .env("PATH", path)
-            .env("RESULT", result)
-            .env("VERSION", version)
-            .env("RUNNER_TEMP", &dir)
+            .env("FAKE_BROKEN", broken)
+            .env("RUNNER_TEMP", &dir);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let out = command
             .env("FAKE_TAG", tag)
             .env("FAKE_LOG", dir.join("gh.log"))
             .env("FAKE_DIR", &served)
@@ -2234,6 +2262,80 @@ exit 2
         let _ = std::fs::remove_file(&file);
         let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && said.trim() == "grammar: 44 vectors", "the mirror: {said}");
+    }
+
+    /// The withdrawals live in the repository (tools/claude-code-withdrawn.txt), not in a download:
+    /// a version listed there goes from `ok:` though every list downloaded still names it as
+    /// passed, and stays when it passes again.
+    #[test]
+    fn the_withdrawals_file_decides_whatever_the_downloaded_lists_say() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let withdrawn = std::env::temp_dir().join(format!("rec-withdrawn-{}-{nonce}.txt", std::process::id()));
+        std::fs::write(&withdrawn, "# taken back\n2.1.334\n").unwrap();
+        let body = format!(
+            "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.334 -WithdrawnFile '{}'\n\
+             if ($LASTEXITCODE -ne 0) {{ throw 'not published' }}",
+            withdrawn.display()
+        );
+        let lists = [
+            ("v0.1.12", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n"),
+            ("v0.1.11", "claude-code-ok: 1\nok: 2.1.334\n"),
+        ];
+        let (ok, up, log) = on_releases(&body, &[], "v0.1.12", &lists, "");
+        let _ = std::fs::remove_file(&withdrawn);
+        assert!(ok, "{log}");
+        let up = up.unwrap();
+        assert!(!up.contains("ok: 2.1.334") && up.contains("withdrawn: 2.1.334") && up.contains("ok: 2.1.333"), "{up}");
+        // The repository's own file is what every workflow reads.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(root.join("tools").join("claude-code-withdrawn.txt").is_file());
+    }
+
+    /// A release that lists the file whose download fails stops the publish: nothing is uploaded,
+    /// so a list (and its withdrawals) is never taken for a missing one.
+    #[test]
+    fn a_list_that_cannot_be_downloaded_stops_the_publish() {
+        let lists = [("v0.1.12", "claude-code-ok: 1\nok: 2.1.333\n")];
+        let (ok, up, log) = publish_broken("v0.1.11", &lists);
+        assert!(!ok && up.is_none(), "{log}");
+        assert!(log.contains("lists claude-code-ok.txt but it could not be downloaded"), "{log}");
+        // The newest release's own list, broken: the same.
+        let (ok, up, _) = publish_broken("v0.1.12", &[]);
+        assert!(!ok && up.is_none());
+    }
+
+    fn publish_broken(broken: &str, lists: &[(&str, &str)]) -> (bool, Option<String>, String) {
+        let text = workflow();
+        let job = &text[text.find("\n  publish:").expect("the publish job")..];
+        let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
+        let (ok, up, mut log) =
+            on_releases(&script(step), &[("RESULT", "ok"), ("VERSION", "2.1.335")], "v0.1.12", lists, broken);
+        if !ok {
+            log.push_str("(failed)");
+        }
+        (ok, up, log)
+    }
+
+    /// The release's carry and the re-publish on a withdrawal run the same publish, from the
+    /// checkout: the carry onto the new release, joined with the releases before it.
+    #[test]
+    fn the_release_carry_and_a_withdrawal_publish_the_list_with_the_withdrawals() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        let carry = steps(&release).into_iter().find(|s| s.contains("Carry on the passed")).unwrap().to_owned();
+        assert!(!carry.contains("continue-on-error"), "a carry that fails is seen");
+        let lists = [("v0.1.11", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n")];
+        let (ok, up, log) = on_releases(&script(&carry), &[("GITHUB_REF_NAME", "v0.1.12")], "v0.1.12", &lists, "");
+        assert!(ok, "{log}");
+        assert!(up.unwrap().contains("ok: 2.1.334"), "carried on");
+        assert!(log.contains("release upload v0.1.12"), "{log}");
+        let republish = std::fs::read_to_string(root.join(".github/workflows/claude-code-withdrawn.yml")).unwrap();
+        assert!(republish.contains("- tools/claude-code-withdrawn.txt") && republish.contains("workflow_dispatch"));
+        let step = steps(&republish).into_iter().find(|s| s.contains("run: |")).unwrap().to_owned();
+        assert!(script(&step).contains("tools/publish-claude-code-ok.ps1"));
+        let (ok, up, log) =
+            on_releases(&script(&step), &[], "v0.1.12", &[("v0.1.12", "claude-code-ok: 1\nok: 2.1.333\n")], "");
+        assert!(ok && up.is_some(), "{log}");
     }
 
     #[test]
