@@ -3,13 +3,13 @@
 //! tabs branch off here, before any terminal code; the terminal-driven path is not touched.
 
 use super::{Gate, Reason};
+use crate::cc_update::CcUpdate;
 use crate::tabs::Tab;
-use claude_switch_stream::caps::Version;
 use claude_switch_stream::session::{AUTO_MODE, Event, Hold, PERMISSION_MODE, SETTINGS, Session};
 use claude_switch_stream::wire::{Content, Part, Request};
 use std::time::Instant;
 
-pub(crate) const UNRECORDED: &str = "This Claude Code version has no JSON-mode recordings: switch Chat to the terminal in Settings › Chat and open the session again.";
+pub(super) const UNRECORDED: &str = "JSON mode requires a checked Claude Code version.";
 pub(crate) const IDENTITY: &str = "Claude Code named another session: Chat stopped sending to this tab.";
 const NO_REPLY: &str = "Claude Code did not answer a request from Chat.";
 const AUTO_REFUSED: &str = "Claude Code refused Auto mode. The mode chip will skip Auto for this session.";
@@ -109,7 +109,7 @@ fn new_uuid() -> String {
 
 /// What a stream tab's process wrote since the last call, and what it means for Chat. Whether
 /// the shown pane or the tab strip needs repainting.
-pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) -> bool {
+pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, updates: &CcUpdate) -> bool {
     let Tab { stream, pane, attention, term, session, resume_id, program_title, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
     if st.waiting.is_some() {
@@ -140,7 +140,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
         changed = true;
         match event {
             Event::Ready { version } => {
-                if !version.as_deref().and_then(Version::parse).is_some_and(Version::recorded) {
+                pane.chat.json_refusal = updates.json_refusal(version.as_deref());
+                if pane.chat.json_refusal.is_some() {
                     // Nothing typed while starting goes to an unrecorded version: back in the box.
                     let held = st.session.take_held();
                     if !held.is_empty() {
@@ -234,7 +235,11 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 pane.chat.drop_entered_texts(&texts);
                 put_back(&mut pane.chat, texts.join("\n\n"))
             }
-            Event::Ended { .. } => pane.chat.refused(ENDED, None),
+            Event::Ended { .. } => {
+                if pane.chat.json_refusal.is_none() {
+                    pane.chat.refused(ENDED, None);
+                }
+            }
             // Shown under the empty box (the terminal path's next-prompt chip); Tab or a click
             // puts it into the box, and nothing sends it but the user.
             Event::Suggestion(text) if st.suggestions => pane.chat.popups.next_prompt = Some(text),

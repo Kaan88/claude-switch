@@ -80,7 +80,7 @@ pub struct Answer {
     pub stamp: Option<Stamp>,
     /// The passed versions known at all, also from an answer too old to act on (for the tabs'
     /// version warning when the lookup failed).
-    pub known: Vec<Version>,
+    pub known: List,
     pub checked_ms: Option<u64>,
     /// The `claude.exe` first on the PATH, when it is not the native install's: Switch does not
     /// update it.
@@ -205,10 +205,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         {
             let _ = next.write(file);
         }
-        let known = match &passed {
-            Ok(p) => p.clone(),
-            Err(_) => next.passed.clone(),
-        };
+        let known = next.known_for(&ask.base);
         let checked_ms = (!next.base.is_empty()).then_some(next.checked_ms);
         Answer {
             base: ask.base.clone(),
@@ -270,14 +267,22 @@ pub fn read_list(base: &str, fetch: &Fetch, limit: Duration) -> Result<List, Fai
 
 /// An install or put-back always reads the address again. Remember withdrawals seen on
 /// this read too, in case an older list is served at a later start.
-pub fn counting(base: String, fetch: Fetch, remembered: Option<PathBuf>) -> super::install::Counting {
+pub fn counting(
+    base: String,
+    fetch: Fetch,
+    remembered: Option<PathBuf>,
+    withdrawn: Vec<Version>,
+    checked: std::sync::mpsc::Sender<List>,
+) -> super::install::Counting {
     Arc::new(move || {
-        let list = read_list(&base, &fetch, super::LOOKUP_LIMIT).map_err(|why| why.to_string())?;
+        let mut list = read_list(&base, &fetch, super::LOOKUP_LIMIT).map_err(|why| why.to_string())?;
+        list.withdrawn.extend_from_slice(&withdrawn);
         let mut seen = remembered.as_deref().and_then(Remembered::read).unwrap_or_default();
         seen.took(&base, claude_switch_core::usage::now_ms(), &list);
         if let Some(file) = &remembered {
             let _ = seen.write(file);
         }
+        let _ = checked.send(List { passed: seen.passed.clone(), withdrawn: seen.withdrawn });
         Ok(seen.passed)
     })
 }

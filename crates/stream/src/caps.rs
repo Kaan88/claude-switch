@@ -5,9 +5,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-/// Claude Code versions whose stream recordings (`tools/screen-recorder/stream`) passed. A
-/// stream tab on any other version starts through the terminal with one notice (owner, Q1: a
-/// version is taken only when every check passes).
+/// Versions covered by the bundled stream recordings. Switch also accepts published
+/// compatibility passes and honors withdrawals from either set.
 pub const RECORDED: &[&str] = &["2.1.333"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

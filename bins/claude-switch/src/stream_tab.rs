@@ -573,7 +573,7 @@ impl AppState {
             && tab.memory.asleep().is_none()
             && tab.stream.as_ref().is_some_and(|st| st.link.has_news())
         {
-            crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused);
+            crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused, &self.cc_update);
             self.streams.mcp.clear_supported(&mut self.tabs.list);
         }
     }
@@ -864,7 +864,7 @@ impl AppState {
             }
             st.next_check = Some(now + Duration::from_secs(1));
             let shown = Some(tab.id) == active;
-            redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown);
+            redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown, &self.cc_update);
             drained.push(tab.id);
         }
         if !drained.is_empty() {

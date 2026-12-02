@@ -135,7 +135,7 @@ fn the_lookup_reads_the_list_and_the_version_and_remembers_both_for_the_next_sta
     // was known is kept for the tabs' warning.
     let stale = lookup::run(&ask(&dir, base, Some(program), no_fetch(), 10_000 + 4 * 3_600_000), || {});
     assert!(stale.passed.unwrap_err().contains("could not be read"));
-    assert_eq!(stale.known, [v("2.1.333"), v("2.1.335")]);
+    assert_eq!(stale.known.passed, [v("2.1.333"), v("2.1.335")]);
 }
 
 #[test]
@@ -331,6 +331,7 @@ fn the_install_after_a_dialog_refuses_a_withdrawn_version_or_an_unreadable_list(
         if label == "withdrawn" {
             let remembered = list::Remembered::read(&dir.join("claude-code-ok.json")).unwrap();
             assert_eq!(remembered.withdrawn, [v("2.1.335")]);
+            assert!(app.cc_update.json_refusal(Some("2.1.335")).unwrap().contains("withdrawn"));
         }
     }
 }
@@ -534,7 +535,7 @@ fn a_tabs_version_is_read_from_its_running_record_and_a_newer_unchecked_one_is_s
     assert_eq!(versions::session_version(&cli, 8), None);
 
     let mut app = window(seams(&dir, None, Vec::new()));
-    app.cc_update.passed = vec![v("2.1.333"), v("2.1.335")];
+    app.cc_update.checked.passed = vec![v("2.1.333"), v("2.1.335")];
     assert!(app.restore_tabs_if_always(Instant::now()));
     let tabs: Vec<(u64, String)> =
         app.tabs.list.iter().filter_map(|t| Some((t.id, t.resume_id.clone()?))).take(2).collect();
@@ -906,7 +907,7 @@ fn a_notice_of_the_update_waits_for_the_one_shown_and_none_is_lost() {
     let mut app = window(seams(&dir, Some(program), Vec::new()));
     app.config.updates.base = dir.join("no-such-mirror").display().to_string();
     app.note("Something else", "Shown first.".into());
-    app.cc_update.passed = vec![v("2.1.333")];
+    app.cc_update.checked.passed = vec![v("2.1.333")];
     app.start_cc_update(Instant::now());
     until_released(&mut app);
     assert!(format!("{:?}", app.info).contains("Shown first."), "not overwritten");
@@ -928,6 +929,35 @@ fn served_text(dir: &Path, text: &str) -> String {
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join(list::FILE), text).unwrap();
     base.display().to_string()
+}
+
+#[test]
+fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off() {
+    let dir = Scratch::created("cs-json-checked");
+    let base = served_text(&dir, "claude-code-ok: 1\nok: 2.1.334\nok: 2.1.335-beta.1\nwithdrawn: 2.1.333\n");
+    let program = stand_in(&dir, "2.1.334");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base.clone_from(&base);
+    app.config.updates.claude_code = true;
+    // Use a non-native program so the check reads the list without installing anything.
+    app.cc_update.seams.as_mut().unwrap().native = Some(dir.join("native.exe"));
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    let check = |updates: &CcUpdate| {
+        assert!(updates.json_refusal(Some("2.1.334")).is_none());
+        assert!(updates.json_refusal(Some("2.1.335-beta.1")).is_none());
+        assert!(updates.json_refusal(Some("2.1.333")).unwrap().contains("withdrawn"));
+        assert!(updates.json_refusal(Some("2.1.335")).unwrap().contains("not been checked"));
+        assert!(updates.json_refusal(None).is_some());
+    };
+    check(&app.cc_update);
+
+    let mut offline = window(seams(&dir, None, Vec::new()));
+    offline.config.updates.base = base;
+    offline.config.updates.claude_code = false;
+    offline.start_cc_update(Instant::now());
+    check(&offline.cc_update);
+    assert!(!offline.cc_update.holds());
 }
 
 #[test]

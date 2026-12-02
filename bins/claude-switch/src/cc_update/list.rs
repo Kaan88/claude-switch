@@ -196,6 +196,17 @@ impl Remembered {
         if self.base == base { &self.withdrawn } else { &[] }
     }
 
+    /// The checked versions from this source, including withdrawals from earlier lookups.
+    pub fn known_for(&self, base: &str) -> List {
+        if self.base != base {
+            return List::default();
+        }
+        List {
+            passed: self.passed.iter().filter(|v| !self.withdrawn.contains(v)).cloned().collect(),
+            withdrawn: self.withdrawn.clone(),
+        }
+    }
+
     /// A list read now from `base` taken in: its versions, and every withdrawn one seen from that
     /// base so far (a new base starts afresh).
     pub fn took(&mut self, base: &str, now_ms: u64, list: &List) {

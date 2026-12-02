@@ -173,7 +173,8 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
     }
     let severity =
         if chat.error == Some(note) || restore_failed || mcp_warning { Severity::Warning } else { Severity::Info };
-    let mut bar = InfoBar::new(severity, "", note).closable(mcp_warning).inline_actions(true);
+    let text = if note == super::stream::UNRECORDED { chat.json_refusal.as_deref().unwrap_or(note) } else { note };
+    let mut bar = InfoBar::new(severity, "", text).closable(mcp_warning).inline_actions(true);
     let mut controls = Vec::new();
     for (label, control) in add.into_iter().rev() {
         let kind = match control {

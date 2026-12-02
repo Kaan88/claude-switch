@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- JSON Chat now accepts Claude Code versions that passed the published compatibility check,
+  including 2.1.334. Withdrawn versions are refused even if their recordings shipped with Switch.
+
 - **The worker bridge's new names.** The bridge (now `claude-workers`, version 4.0.0) moved its worker
   list to `.config\claude-workers\workers.json` and its job folder to `%TEMP%\claude-workers`. The Workers
   tab and the account setting for Claude Code workers read and write the new places. Use this

@@ -27,8 +27,11 @@ fn tab(app: &mut AppState) -> &mut Tab {
 }
 
 fn drain(app: &mut AppState) {
-    let t = tab(app);
-    super::drain(t, Instant::now(), true, true);
+    drain_at(app, Instant::now());
+}
+
+fn drain_at(app: &mut AppState, now: Instant) {
+    super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
 }
 
 /// The id of the initialize request the session wrote.
@@ -421,6 +424,11 @@ fn an_unrecorded_version_ends_the_stream_with_a_notice() {
     drain(&mut app);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(UNRECORDED));
     assert!(fake.was_left(), "nothing is sent to it; it is asked to leave");
+    fake.end(Some(0));
+    drain(&mut app);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, Some(UNRECORDED));
+    assert!(chat.json_refusal.as_deref().unwrap().contains("Claude Code 9.9.9"));
 }
 
 #[test]
@@ -447,7 +455,7 @@ fn a_start_with_no_answer_says_so_gives_the_text_back_and_a_late_answer_still_st
     tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("hello");
     AppState::chat_send(tab(&mut app), Instant::now(), false);
     let late = Instant::now() + claude_switch_stream::session::REPLY_TIME * 7;
-    super::drain(tab(&mut app), late, true, true);
+    drain_at(&mut app, late);
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert_eq!(chat.error, Some(NOT_STARTED_IN_TIME));
     assert_eq!(chat.editor.text, "hello");
@@ -456,7 +464,7 @@ fn a_start_with_no_answer_says_so_gives_the_text_back_and_a_late_answer_still_st
     fake.push(&format!(
         r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"claude_code_version":"2.1.333"}}}}}}"#
     ));
-    super::drain(tab(&mut app), late, true, true);
+    drain_at(&mut app, late);
     assert!(says(&fake).is_empty());
     let gate = tab(&mut app).pane.as_ref().unwrap().chat.stream_gate;
     assert_eq!(gate, Some((Gate::Ready, None)));
@@ -1503,7 +1511,7 @@ fn a_rewind_waits_for_rest_and_background_work_and_says_why_claude_code_refused(
     app.rewind_from_menu(id, item, Instant::now());
     rewinds(&fake);
     let later = Instant::now() + std::time::Duration::from_secs(30);
-    super::drain(tab(&mut app), later, true, true);
+    drain_at(&mut app, later);
     let (_, error, _, _) = rewind_card(&mut app).unwrap();
     assert!(error.is_some_and(|e| e.contains("did not answer")), "{error:?}");
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.stream_gate, Some((Gate::Ready, None)));
@@ -1514,7 +1522,7 @@ fn a_rewind_waits_for_rest_and_background_work_and_says_why_claude_code_refused(
     reply(&mut app, &fake, &preview, r#"{"canRewind":true,"filesChanged":[],"insertions":0,"deletions":0}"#);
     super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0));
     let conversation = rewinds(&fake).remove(0).0;
-    super::drain(tab(&mut app), Instant::now() + std::time::Duration::from_secs(30), true, true);
+    drain_at(&mut app, Instant::now() + std::time::Duration::from_secs(30));
     assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("did not answer")));
     reply(&mut app, &fake, &conversation, r#"{"rewound":true,"targetMessageUuid":"u1","prefillText":"one"}"#);
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
@@ -1675,7 +1683,7 @@ fn a_timed_out_rewind_holds_the_tab_until_its_late_answer_whose_text_never_repla
     let id = tab(&mut app).id;
     let conversation = rewind_conversation_only(&mut app, &fake, "two");
     let later = Instant::now() + std::time::Duration::from_secs(30);
-    super::drain(tab(&mut app), later, true, true);
+    drain_at(&mut app, later);
     assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("Nothing is sent until it answers")
         && e.contains("If it never answers, close the tab to free it.")));
     // Claude Code may still cut the conversation: nothing goes, no other rewind starts.
@@ -1705,7 +1713,7 @@ fn a_timed_out_rewind_holds_the_tab_until_its_late_answer_whose_text_never_repla
     // Into an empty box, a late answer's text goes as it is, even with the card closed.
     chat.editor.set(String::new());
     let conversation = rewind_conversation_only(&mut app, &fake, "one");
-    super::drain(tab(&mut app), Instant::now() + std::time::Duration::from_secs(30), true, true);
+    drain_at(&mut app, Instant::now() + std::time::Duration::from_secs(30));
     super::super::question::press(tab(&mut app), Instant::now(), Hit::Close);
     reply(&mut app, &fake, &conversation, r#"{"rewound":true,"targetMessageUuid":"u1","prefillText":"one"}"#);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "one");

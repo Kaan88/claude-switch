@@ -631,7 +631,7 @@ mod tests {
 
     fn feed(app: &mut AppState, tab: u64, fake: &Fake, line: &str) {
         fake.push(line);
-        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true, &app.cc_update);
         fake.take_sent();
     }
 
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(chat.stream_gate.map(|g| g.0), Some(crate::view::chat::Gate::Ready), "the composer is free");
         assert!(press_on(&mut app, tab, Hit::Option(0)));
         assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("a1"));
-        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true, &app.cc_update);
         assert!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question.prompt.is_none(), "the card goes");
     }
 
@@ -784,7 +784,7 @@ mod tests {
         feed(&mut app, tab, &fake, READY);
         let ask = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?"}]},"tool_use_id":"toolu_7"}}"#;
         fake.push(ask);
-        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true, &app.cc_update);
         fake.take_sent();
         assert!(card(&app, tab).answerable.is_none(), "its call is not read yet");
         assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
@@ -794,7 +794,7 @@ mod tests {
         if let ItemKind::Tool { id, .. } = &mut item.kind {
             *id = "toolu_7".into();
         }
-        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true, &app.cc_update);
         assert!(card(&app, tab).answerable.is_some() && card(&app, tab).prompt.is_none());
         paint(&mut app, tab);
         assert!(press_on(&mut app, tab, Hit::Option(1)));
@@ -980,7 +980,7 @@ mod tests {
         bash_call(&mut app, tab, "toolu_b");
         fake.push(r#"{"type":"control_cancel_request","request_id":"r1"}"#);
         fake.push(&bash_ask("r2", "toolu_b"));
-        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true, &app.cc_update);
         fake.take_sent();
         assert!(card(&app, tab).answerable.is_some(), "the same card, for r2");
         assert!(press_on(&mut app, tab, Hit::Option(0)));

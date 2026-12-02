@@ -134,8 +134,10 @@ pub struct CcUpdate {
     phase: Phase,
     queued: Vec<Queued>,
     seams: Option<Seams>,
-    /// The passed versions known (also from an answer too old to act on), oldest first.
-    pub passed: Vec<Version>,
+    /// The compatibility results known from the configured source, including earlier withdrawals.
+    checked: list::List,
+    /// The list an installer or put-back job actually used for its final check.
+    rechecked: Option<(String, std::sync::mpsc::Receiver<list::List>)>,
     /// The installed version as read at the start, or after an install.
     pub installed: Option<Version>,
     /// The program the version was read from, and an install goes to, with its file's stamp then.
@@ -171,7 +173,25 @@ impl CcUpdate {
 
     /// The newest version the check passed, as far as known.
     pub fn newest(&self) -> Option<&Version> {
-        self.passed.iter().max()
+        self.checked.passed.iter().max()
+    }
+
+    /// The initialize reply names the process this tab actually started.
+    pub(crate) fn json_refusal(&self, reported: Option<&str>) -> Option<String> {
+        let reopen = "Choose “Through the terminal” in Settings › Chat and reopen the session.";
+        let Some((word, version)) = reported
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|word| Version::parse(word).ok().map(|v| (word, v)))
+        else {
+            return Some(format!("Claude Code did not report a valid version for JSON mode. {reopen}"));
+        };
+        if self.checked.withdrawn.contains(&version) {
+            Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"))
+        } else if self.checked.passed.contains(&version) || claude_switch_stream::caps::RECORDED.contains(&word) {
+            None
+        } else {
+            Some(format!("JSON mode has not been checked with Claude Code {version} yet. {reopen}"))
+        }
     }
 
     /// For tests: the program, list and running check to use instead of the real ones.
@@ -199,9 +219,24 @@ impl AppState {
         }
     }
 
+    /// Read local compatibility results even in windows that skip the updater.
+    fn cc_read_checked(&mut self) {
+        let path = match (&self.cc_update.seams, &self.source) {
+            (Some(seams), _) => seams.remembered.clone(),
+            (None, crate::source::Source::Real(roots)) => {
+                Some(roots.config_file().with_file_name("claude-code-ok.json"))
+            }
+            _ => None,
+        };
+        if let Some(cache) = path.as_deref().and_then(list::Remembered::read) {
+            self.cc_update.checked = cache.known_for(&self.config.updates.base);
+        }
+    }
+
     /// Starts the lookup, at the window's start. Not in the demo, a second window, or with the
     /// setting off.
     pub fn start_cc_update(&mut self, now: Instant) {
+        self.cc_read_checked();
         if !self.config.updates.claude_code || self.restore.second_window || self.switch_update_first() {
             return;
         }
@@ -351,7 +386,9 @@ impl AppState {
         if answer.cancelled {
             return self.cc_release(now);
         }
-        self.cc_update.passed = answer.known;
+        if self.config.updates.base == answer.base {
+            self.cc_update.checked = answer.known;
+        }
         self.cc_update.checked_ms = answer.checked_ms;
         self.cc_update.looked_up = answer.looked_up;
         self.cc_update.installed = answer.installed.as_ref().ok().cloned();
@@ -445,6 +482,22 @@ impl AppState {
         }
     }
 
+    /// Use the installer's final check for JSON tabs too, even if saving the cache failed.
+    fn cc_counting(&mut self, base: String, fetch: lookup::Fetch, remembered: Option<PathBuf>) -> install::Counting {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.cc_update.rechecked = Some((base.clone(), receiver));
+        lookup::counting(base, fetch, remembered, self.cc_update.checked.withdrawn.clone(), sender)
+    }
+
+    fn cc_take_recheck(&mut self) {
+        if let Some((base, receiver)) = self.cc_update.rechecked.take()
+            && base == self.config.updates.base
+            && let Ok(list) = receiver.try_recv()
+        {
+            self.cc_update.checked = list;
+        }
+    }
+
     /// "Put back Claude Code <v>" in the notice: on a job, after checking nothing runs.
     pub fn cc_put_back(&mut self) {
         self.info = None;
@@ -452,7 +505,7 @@ impl AppState {
         let (Some(version), Some(seams)) = (missing.offer.clone(), self.cc_seams()) else { return };
         let running = seams.running;
         // At the click, the list is read again: a version withdrawn since is not put back.
-        let counting = lookup::counting(self.config.updates.base.clone(), seams.fetch, seams.remembered);
+        let counting = self.cc_counting(self.config.updates.base.clone(), seams.fetch, seams.remembered);
         let job = Job::start(self.wake_fn(), move |_, _| {
             install::put_back(&missing.native, &missing.versions, &version, &running, &counting)
         });
@@ -465,6 +518,7 @@ impl AppState {
     }
 
     fn cc_put_back_done(&mut self, result: Result<Version, String>) {
+        self.cc_take_recheck();
         match result {
             Ok(v) => {
                 self.cc_update.missing = None;
@@ -516,7 +570,7 @@ impl AppState {
             program,
             version: version.clone(),
             running: seams.running,
-            counting: lookup::counting(base, seams.fetch, seams.remembered),
+            counting: self.cc_counting(base, seams.fetch, seams.remembered),
             stamp: self.cc_update.stamp.clone(),
         };
         let theirs = shared.clone();
@@ -535,6 +589,7 @@ impl AppState {
         if matches!(self.dialog, Some(Dialog::CcUpdate)) {
             self.dialog = None;
         }
+        self.cc_take_recheck();
         match outcome {
             Outcome::Installed(v) => {
                 self.cc_update.installed = Some(v.clone());
