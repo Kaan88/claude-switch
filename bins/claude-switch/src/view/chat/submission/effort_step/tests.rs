@@ -614,8 +614,7 @@ fn interruption_restores_menu_commands_and_all_drafts_with_the_current_box_last(
     assert!(f.writes().is_empty());
 }
 
-#[test]
-fn a_cancelled_draft_waiting_for_the_box_is_not_a_pending_send() {
+fn idle_with_cancelled_draft() -> crate::view::chat::submission::ready_tests::Live {
     use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
     use crate::view::chat::submission::ready_tests::Live;
     let mut f = Live::new();
@@ -629,11 +628,30 @@ fn a_cancelled_draft_waiting_for_the_box_is_not_a_pending_send() {
         f.chat().outbox.cancel(id);
     }
     assert!(!f.chat().outbox.is_empty() && !f.chat().submission_pending());
+    f
+}
+
+#[test]
+fn a_cancelled_draft_waiting_for_the_box_is_not_a_pending_send() {
+    let mut f = idle_with_cancelled_draft();
     f.send("send this instead");
     assert_eq!(f.writes(), [b"\x1b[200~send this instead\x1b[201~".to_vec(), b"\r".to_vec()]);
-    f.chat().interrupt_layout();
+    f.pass(Duration::from_secs(1));
     assert_eq!(f.chat().editor.text, "keep me");
+    assert_eq!(f.chat().editor.caret, "keep me".len());
     assert!(f.chat().outbox.is_empty());
+}
+
+#[test]
+fn a_cancelled_draft_does_not_delay_a_user_command_or_session_effort() {
+    for (line, expected) in [("/model sonnet", "/model sonnet"), ("/effort high", "/effort")] {
+        let mut f = idle_with_cancelled_draft();
+        let now = f.now;
+        AppState::prepare_slash(f.tab(), now, line, false);
+        assert_eq!(f.writes(), [expected.as_bytes()], "{line}");
+        f.chat().interrupt_layout();
+        assert_eq!(f.chat().editor.text, "keep me");
+    }
 }
 
 #[test]

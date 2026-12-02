@@ -148,8 +148,7 @@ impl AppState {
             // The user's own submitted line takes its refusal off the box with it.
             chat.submitted();
         }
-        let first = chat.outbox.is_empty();
-        chat.outbox.effort(index, (!chat.awaiting_transcript).then_some(pane.model.chat.generation));
+        let first = chat.outbox.effort(index, (!chat.awaiting_transcript).then_some(pane.model.chat.generation));
         if first {
             let may_write = !chat.drawer_focus;
             super::order::advance(tab, now, may_write);

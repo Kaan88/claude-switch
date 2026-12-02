@@ -146,6 +146,12 @@ impl Recall {
 }
 
 impl Chat {
+    /// An interrupted send belongs with the user's draft, even while history is previewing a prompt.
+    pub(super) fn cancel_recall(&mut self) {
+        self.recall.cancel_load();
+        self.recall.restore(&mut self.editor);
+    }
+
     pub(super) fn recall_key(&mut self, model: &Model, key: &KeyName) -> bool {
         !self.commands.open && !self.locked() && self.recall.key(&mut self.editor, model, key)
     }

@@ -4498,8 +4498,9 @@ A refusal that belongs to another send keeps its retry; submitting the user's ow
 clears its earlier refusal. Commands and further effort choices submitted from the list or box
 while the panel is open join the queue. If the effort fails or the queue is interrupted (including
 a switch to terminal layout), drafts and menu commands return to the box immediately, unsent.
-Their text is in queue order, then any text still being edited, separated by blank lines; all
-attachment chips are kept in that order too. A lone shell draft keeps shell mode; in a combined
+Their text is in queue order, then any text still being edited, separated by blank lines. When
+history is open, this uses the draft from before Up; the previewed prompt stays in history. All
+attachment chips are kept in queue order too. A lone shell draft keeps shell mode; in a combined
 draft each shell command has its `!` prefix instead. Restored text does not keep the tab awake.
 Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on

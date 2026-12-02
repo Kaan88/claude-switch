@@ -122,24 +122,30 @@ fn editing_a_recalled_prompt_makes_it_the_new_draft_for_future_navigation() {
 
 #[test]
 fn an_interrupted_draft_survives_escape_after_browsing_history() {
-    let mut f = switch_to_terminal_while_browsing();
+    let mut f = switch_to_terminal_while_browsing("before recall");
     assert!(f.app.set_shown_tab_chat(true));
     let pane = f.tab().pane.as_mut().unwrap();
     assert!(!pane.chat.recall_key(&pane.model, &KeyName::Escape));
-    assert_eq!(pane.chat.editor.text, "queued draft\n\nrecalled café");
+    assert_eq!(pane.chat.editor.text, "queued draft\n\nbefore recall");
     assert_eq!(pane.chat.editor.caret, pane.chat.editor.text.len());
 }
 
 #[test]
 fn an_interrupted_draft_survives_a_session_change_while_the_terminal_is_shown() {
-    let mut f = switch_to_terminal_while_browsing();
+    let mut f = switch_to_terminal_while_browsing("before recall");
     f.tab().pane.as_mut().unwrap().model.generation += 1;
     assert!(f.app.set_shown_tab_chat(true));
     f.pass(Duration::from_secs(1));
-    assert_eq!(f.chat().editor.text, "queued draft\n\nrecalled café");
+    assert_eq!(f.chat().editor.text, "queued draft\n\nbefore recall");
 }
 
-fn switch_to_terminal_while_browsing() -> Live {
+#[test]
+fn browsing_from_an_empty_box_adds_nothing_to_the_interrupted_draft() {
+    let mut f = switch_to_terminal_while_browsing("");
+    assert_eq!(f.chat().editor.text, "queued draft");
+}
+
+fn switch_to_terminal_while_browsing(before_recall: &str) -> Live {
     let mut f = Live::new();
     let now = f.now;
     f.chat().editor.set("queued draft".into());
@@ -147,7 +153,7 @@ fn switch_to_terminal_while_browsing() -> Live {
     AppState::chat_send(f.tab(), now, false);
     let pane = f.tab().pane.as_mut().unwrap();
     prompt(&mut pane.model, 70, "recalled café", false);
-    pane.chat.editor.set("before recall".into());
+    pane.chat.editor.set(before_recall.into());
     assert!(pane.chat.recall_key(&pane.model, &KeyName::Up));
     assert_eq!(pane.chat.editor.text, "recalled café");
     assert!(f.app.set_shown_tab_chat(false));

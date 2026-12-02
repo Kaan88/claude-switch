@@ -29,8 +29,12 @@ pub(in crate::view::chat) struct Outbox {
 
 impl Outbox {
     fn push(&mut self, request: Request) {
+        self.insert(self.items.len(), request);
+    }
+
+    fn insert(&mut self, at: usize, request: Request) {
         self.next_id += 1;
-        self.items.push_back((self.next_id, request));
+        self.items.insert(at, (self.next_id, request));
     }
 
     pub(in crate::view::chat) fn is_empty(&self) -> bool {
@@ -73,11 +77,15 @@ impl Outbox {
             .collect()
     }
 
-    pub(super) fn effort(&mut self, level: usize, generation: Option<u64>) {
-        if self.is_empty() {
-            self.generation = generation;
+    /// True if this is the first send. Cancelled drafts can return to the box after it.
+    pub(super) fn effort(&mut self, level: usize, generation: Option<u64>) -> bool {
+        if self.has_pending_send() {
+            self.push(Request::Effort(level));
+            return false;
         }
-        self.push(Request::Effort(level));
+        self.generation = generation;
+        self.insert(0, Request::Effort(level));
+        true
     }
 }
 
@@ -102,6 +110,7 @@ impl Chat {
         if parts.is_empty() {
             return;
         }
+        self.cancel_recall();
         if self.has_draft() {
             parts.push((self.editor.text.clone(), self.shell_mode));
         }
@@ -119,8 +128,6 @@ impl Chat {
             }
             restored.push_str(&text);
         }
-        // The visible history prompt is now part of the draft, not a preview Escape can undo.
-        self.recall.end();
         let end = restored.len();
         self.editor.set(restored);
         self.editor.move_to(end, false);
@@ -149,7 +156,7 @@ impl AppState {
     pub(in crate::view::chat) fn submit_user_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         if tab.stream.is_none()
-            && (!chat.outbox.is_empty() || chat.effort_step.is_some())
+            && (chat.outbox.has_pending_send() || chat.effort_step.is_some())
             && (!from_editor || !chat.editor_locked())
         {
             if from_editor {
@@ -224,7 +231,10 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                     let line = chat.editor.text.clone();
                     AppState::submit_slash(tab, now, &line, true);
                 }
-                Action::Restore => {}
+                Action::Restore => {
+                    let end = chat.editor.text.len();
+                    chat.editor.move_to(end, false);
+                }
             }
         }
         Request::Shortcut(line) => AppState::submit_slash(tab, now, &line, false),
