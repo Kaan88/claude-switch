@@ -10,6 +10,7 @@ const LINKED: &str = "See [Forgejo: Beyond coding. We forge.](https://forge.exam
 const CODED: &str = "Run `cargo test` first\nthen *read* the log\n\n```rust\nfn main() {}\n```";
 const PLAIN: &str = "Check the caption files.";
 const TAGGED: &str = "Swap <T> for `U` here";
+const PATH: &str = r"Open `notes` in C:\Users\x\.claude\my_file.json, \\server\share and 2*3*4";
 
 fn sent(sec: u8, text: &str) -> Value {
     json!({
@@ -37,7 +38,7 @@ fn near(a: [u8; 3], b: [u8; 3], by: u8) -> bool {
 fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept() {
     let scratch = crate::testing::Scratch::new("cs-sent-markdown");
     let dir = scratch.to_path_buf();
-    let extra = [sent(0, LINKED), sent(1, CODED), sent(2, TAGGED)];
+    let extra = [sent(0, LINKED), sent(1, CODED), sent(2, TAGGED), sent(3, PATH)];
     let path = fixture(&dir, &extra);
     for (name, pal) in [("sent-dark", mdshared_ui::theme::DARK), ("sent-light", mdshared_ui::theme::LIGHT)] {
         let mut model = model(&path, &dir);
@@ -64,8 +65,9 @@ fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept(
         assert_eq!(text.code_blocks().map(|b| b.code.trim_end().to_owned()).collect::<Vec<_>>(), ["fn main() {}"]);
         assert_eq!(ui.message_source(&coded.id), Some(CODED));
 
-        // Plain text, and text with what Markdown would take for a tag, are shown as typed.
-        for raw in [PLAIN, TAGGED] {
+        // Plain text, and text that rendering would change (a tag hidden, a backslash taken by an
+        // escape, stars inside a word dropped), are shown as typed: a selection copies what was sent.
+        for raw in [PLAIN, TAGGED, PATH] {
             let (_, text) = body(raw);
             assert_eq!(text.text(), raw, "{name}");
         }

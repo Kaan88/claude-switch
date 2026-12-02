@@ -28,7 +28,8 @@
 - **Your own messages in Chat show links, emphasis and code as the answers do.** A message you
   sent with a Markdown link, `**bold**`, `*italic*`, `` `code` `` or a fenced block is drawn
   rendered in its bubble, with its lines as you typed them; Copy and Branch still give the text you
-  sent. A plain message looks as before.
+  sent. A plain message looks as before, and so does one that rendering would change (a Windows
+  path's backslashes, `&amp;`, a list).
 - **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
   now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
   instead of always.

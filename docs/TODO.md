@@ -342,6 +342,17 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   the running app. Left: a path to a non-Markdown file (a `.png`, a `.pdf`) in a rendered message
   is not a link as it is in a plain bubble (the answers' renderer links only Markdown files and web
   addresses); headings, lists and quotes alone are left as typed on purpose.
+  Review fixes (2026-12-02): rendering could lose or change what was typed (a link definition
+  line vanished, an escape ate the backslash of `\.claude` or `\\server`, `&lt;` balanced a hidden
+  `<T>`, `&amp;`, `&copy;` and `:smile:` were decoded, `2*3*4` showed `234`), and a selection
+  copies what is shown. Now the shown text is compared, in order, with the typed text with only
+  the renderer's marks taken out (`preview::faithful`); any other difference, a link to anything
+  but a web address, or a picture draws the message as typed (lists, headings and quotes too, as
+  their marks are not among those taken out). Line breaks are no longer added inside indented
+  code or quotes; a last table, rule or picture is kept whole in the bubble. Tests: every case
+  above drawn as typed, ordinary messages still rendered with only their marks gone, an indented
+  block's code exact, the bubble's height with a last table, rule or picture, the pixel test with
+  a Windows path drawn as typed.
 
 - **The test `a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_process_ends`
   failed about one run in four** (done 2026-12-02 on `round4`). Not a race in the app: the test's

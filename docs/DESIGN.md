@@ -894,22 +894,32 @@ pictures; a group can be expanded independently of its rows.
 
 **The user's own messages, rendered** (owner, 2026-12-02: a pasted `[title](url)` showed raw). In
 Chat, a sent message with a link (a bare address counts), emphasis, strikethrough, a code span or a
-fenced block is drawn by the same renderer as the answers (`Preview::sent`, from `Rows::shape`), on
+code block is drawn by the same renderer as the answers (`Preview::sent`, from `Rows::shape`), on
 the bubble's colour: the link is the accent's and opens on a click, code has its box, and a fenced
-block has a Copy button in its box beside its language (no header above it, as an answer's has). Its typed line
-ends stay line ends (two spaces are put before each one between two lines of text, outside fenced
-code, before rendering), and the bubble is as wide as its widest line (measured with the renderer's
+block has a Copy button in its box beside its language (no header above it, as an answer's has).
+Its typed line ends stay line ends (two spaces are put before each line end inside a paragraph
+before rendering; never in a fenced or indented code block or a quote, so a code box copies its
+code exactly), and the bubble is as wide as its widest line (measured with the renderer's
 selection rectangles, plus 4 px for a code span's background) and ends at its last line (the
-renderer's 16 px under a block is left out), so it sits as a plain bubble does; a fenced block, a
-table or a rule makes it the widest a bubble is. Only the look changes: the message's text is what
-was sent (`Body::raw`), so Copy, Copy message, Branch, Rewind, recall, the queue's matching, the
-send's echo checks and a goal's reminders all see the sent text; a selection copies what is shown,
-as in an answer. Plain text, Session view, a message over 64 KB, and one with what Markdown would
-take for an HTML tag (`<T>`, which the renderer would hide; counted as a `<` missing from the
-rendered text) are drawn as typed, as before. Not rendered on purpose: headings, lists and quotes
-alone (a message is rendered only when it has one of the marks above). Left: a non-Markdown file
-path in a rendered message (a `.png`, a `.pdf`) is not a link as it is in a plain bubble; the
-answers' renderer links only Markdown files and web addresses.
+renderer's 16 px under a paragraph or code box is left out; a last table, rule or picture is kept
+whole), so it sits as a plain bubble does; a code block, a table or a rule makes it the widest a
+bubble is.
+
+**What is drawn never loses or changes a character the user typed** (review of 2026-12-02), other
+than the marks the renderer is meant to take out. This is checked, not listed: after parsing, the
+text the renderer will show is compared, in order, with the typed text (`preview::faithful`), and
+the only typed characters it may lack are emphasis and strikethrough marks at a word's edge (`*`,
+`_`, `~`), a link's brackets and its `(target)`, a code span's backticks, a fence line, and spaces
+and line ends. Anything else (a backslash an escape takes, as in `C:\Users\x\.claude` or
+`\\server`; an entity or emoji code decoded, `&lt;`, `&amp;`, `:smile:`; a tag hidden, `<T>`; a link
+definition line dropped; stars inside a word, `2*3*4`; a list's bullet, a heading's `#`, a quote's
+`>`) and the message is drawn as typed. A link to anything but an `http`/`https` address, a picture,
+and a message over 64 KB are drawn as typed too, as are plain text and the Session view. Only the
+look changes: the message's text is what was sent (`Body::raw`), so Copy, Copy message, Branch,
+Rewind, recall, the queue's matching, the send's echo checks and a goal's reminders all see the
+sent text; a selection copies what is shown, which the check keeps equal to what was typed but for
+the marks. Left: a non-Markdown file path in a rendered message (a `.png`, a `.pdf`) is not a link
+as it is in a plain bubble; the answers' renderer links only Markdown files and web addresses.
 
 **Selecting and copying.** A selection runs from an anchor to a focus, each a row (by its stable
 identity, so it survives an appended message) and a byte in that row's shown text, so a drag or
