@@ -742,6 +742,15 @@ as the second account, Windows Terminal, the desktop hand-over.
   unconverted, as most apps do; a picture stays reachable by Ctrl+V when the clipboard holds only a
   picture and by Attach… → Paste picture. The terminal view already pastes text on Ctrl+Shift+V.
 
+- **A goal set while a turn runs never reaches the agent** (owner, 2026-12-02, screenshot: chip
+  "Goal · 0 of 5", "waiting for background tasks to report"). The goal waits for background work
+  before its first message, so the agent is never told the goal. Wanted: the goal's first message
+  goes once at the first turn end after it was set, even while background work runs (it tells the
+  agent the goal and the status-line rule); only the reminders after it wait for background work.
+- **A message from the user no longer pauses the goal** (owner, 2026-12-02: "don't pause goal when I
+  write something"). Today a sent message pauses it (`Paused::User`). Wanted: the goal stays active;
+  a message to a blocked goal counts as the answer and resumes it; Stop and Pause still pause.
+
 ## Later (the owner's list)
 
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
