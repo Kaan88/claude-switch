@@ -955,13 +955,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   Markdown files and web addresses (`preview::markdown_paths`). Maybe: let `Preview::sent` link
   every existing file of the row's `Files`, outside links and code.
 
-- **Chat's effort choices apply to this session only** (owner, 2026-12-02: agreed). Claude Code
-  2.1.333 saves a typed `/effort <level>` as the account's default (seen: a probe's `/effort high`
-  changed an account's `effortLevel`), so each chip choice rewrote every new session's effort.
-  Wanted: the choice changes only this session, as the `/effort` panel's "this session" key (`s`)
-  does; never the account default. Same for JSON tabs, and the compat scripts must not change a
-  real account's default when run by hand.
-
 ## Later (the owner's list)
 
 - **Left from the round 3 review (2026-12-02, nits):** the model chip's banner is keyed by
