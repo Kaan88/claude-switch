@@ -307,8 +307,18 @@ fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now
     st.hits.push((r, Target::Entry(i)));
 }
 
+/// The launch history's last accounts as last read, with what they were read against.
+#[derive(Default)]
+pub struct LastAccounts {
+    stamp: Option<crate::auto_handover::Stamp>,
+    /// The accounts known then: the history names only those (`launch::last_accounts`).
+    known: Vec<String>,
+    by_id: std::collections::BTreeMap<String, String>,
+}
+
 /// The account a session's dot shows: its tab's, its running record's, else the one it last ran
-/// as (the launch history, read again only when the file changed, then the Desktop index).
+/// as (the launch history, read again only when the file or the accounts changed, then the
+/// Desktop index), never an account that is no longer there (as `launch::last_account`).
 pub(crate) fn row_account(st: &AppState, s: &claude_switch_core::Session) -> Option<String> {
     if let Some(account) = st.tab_account(&s.id).or_else(|| st.running_of(&s.id).map(|r| r.account.clone())) {
         return Some(account);
@@ -316,18 +326,27 @@ pub(crate) fn row_account(st: &AppState, s: &claude_switch_core::Session) -> Opt
     if st.source.is_demo() {
         return Some(crate::demo::last_account(s));
     }
-    st.last_accounts.1.get(&s.id.to_ascii_lowercase()).cloned().or_else(|| s.desktop_account.clone())
+    let known = |slug: &String| st.config.accounts.iter().any(|a| &a.slug == slug);
+    st.last_accounts
+        .by_id
+        .get(&s.id.to_ascii_lowercase())
+        .filter(|slug| known(slug))
+        .cloned()
+        .or_else(|| s.desktop_account.clone().filter(known))
 }
 
-/// Reads the launch history again when it changed since the last frame (one stamp per frame).
+/// Reads the launch history again when it or the accounts changed since the last frame (one
+/// stamp per frame).
 pub(crate) fn refresh_last_accounts(st: &mut AppState) {
     let crate::source::Source::Real(roots) = &st.source else { return };
     let file = claude_switch_core::launch::history_file(roots);
     let stamp = crate::auto_handover::stamp(&file);
-    if stamp.is_some() && stamp == st.last_accounts.0 {
+    let known: Vec<String> = st.config.accounts.iter().map(|a| a.slug.clone()).collect();
+    if stamp.is_some() && stamp == st.last_accounts.stamp && known == st.last_accounts.known {
         return;
     }
-    st.last_accounts = (stamp, claude_switch_core::launch::last_accounts(roots, &st.config));
+    let by_id = claude_switch_core::launch::last_accounts(roots, &st.config);
+    st.last_accounts = LastAccounts { stamp, known, by_id };
 }
 
 fn row(
@@ -599,6 +618,19 @@ mod tests {
         .unwrap();
         refresh_last_accounts(&mut st);
         assert_eq!(row_account(&st, &session).as_deref(), Some(slug.as_str()), "the verified launch first");
+        // An account removed: neither the history nor the Desktop index may name it (review of
+        // 5182f36), and the history is read again for the accounts there are now.
+        let removed = st.config.accounts.remove(1);
+        assert_eq!(removed.slug, slug);
+        refresh_last_accounts(&mut st);
+        assert!(st.last_accounts.by_id.is_empty(), "read again against the accounts left");
+        assert_eq!(row_account(&st, &session), session.desktop_account, "the Desktop index, a known account");
+        session.desktop_account = Some(slug.clone());
+        assert_eq!(row_account(&st, &session), None, "a removed account is no dot");
+        // Added back: the history names it again without the file changing.
+        st.config.accounts.push(removed);
+        refresh_last_accounts(&mut st);
+        assert_eq!(row_account(&st, &session).as_deref(), Some(slug.as_str()));
     }
 
     #[test]

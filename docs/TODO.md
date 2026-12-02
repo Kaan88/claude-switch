@@ -246,6 +246,9 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   (`the_percentage_counts_from_the_models_whole_context`, the owner's 40 % due at 400K and not
   at 160K); the quiet check and the re-read; the one-time notice keeping 40 and `fixed`; the log
   line. Not seen in the running app; the page was not looked at (no demo flag opens it).
+  Review fix (2026-12-02): the scale notice was shown to anyone with a percentage; a percentage
+  chosen in Settings now marks it told, so only one an older version saved is explained (tested
+  with a real config file).
   Review fix (2026-12-02): the whole window ignored a configured compaction window, so a `[1m]`
   session whose transcript omits the opt-in (Sonnet 4.6 with a 400K `autoCompactWindow`) counted
   from 200K (80K at 40 %). A configured window above 200K now counts as a long context, the same
@@ -259,7 +262,9 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   Decided: running is a ring in the dot's colour around it (the state line still says Running or
   Waiting for you); "the marks" named in the report hold no account, so they are not a source.
   Tests: `every_sessions_last_account_is_read_at_once_as_one_by_one` (core) and
-  `a_stopped_sessions_dot_is_the_account_it_last_ran_as`. Looked at in the demo's list
+  `a_stopped_sessions_dot_is_the_account_it_last_ran_as`. Review fix (2026-12-02): the history is
+  read again when the accounts change too, and neither it nor the Desktop index names an account
+  that is gone (tested). Looked at in the demo's list
   (release build: every row has its dot, the running and the waiting session a ring); not with the
   owner's sessions.
 
@@ -324,7 +329,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   agent's file growing after it (Running, sidecar still `finished`), the next notice (Finished);
   and a message sent before the notice changes nothing. Evidence and the replay are as reported
   (session `0967bd6a`, agent `ae99c9e29c1b3e4f1`); the fix was not replayed over those files (not
-  in this worktree) nor seen in the running app.
+  in this worktree) nor seen in the running app. Review fix (2026-12-02): a message by name
+  reached every agent ever launched with that name, so a failed agent whose name a later one took
+  over was revived by the later one's messages; it now reaches the newest agent launched with the
+  name before it (revivals and undone stops alike). Tested both ways.
 
 - **Typing latency** (reported after 0.1.11, owner's top priority, done 2026-12-02 on
   `fixes-0112`). Measured first with a trace added for it (`CLAUDE_SWITCH_KEYTRACE=<file>`,

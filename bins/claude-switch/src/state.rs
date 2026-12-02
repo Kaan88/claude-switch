@@ -237,9 +237,9 @@ pub struct AppState {
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
-    /// Each session's last verified account from the launch history, by lowercase id, and the
-    /// history file's stamp when it was read (`list::row_account`).
-    pub last_accounts: (Option<crate::auto_handover::Stamp>, std::collections::BTreeMap<String, String>),
+    /// Each session's last verified account from the launch history, by lowercase id, with the
+    /// history file's stamp and the accounts known when it was read (`list::row_account`).
+    pub last_accounts: crate::list::LastAccounts,
     pub scanned: bool,
     pub last_scan: Option<Instant>,
     pub next_poll: Option<Instant>,
