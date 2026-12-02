@@ -977,16 +977,86 @@ fn removed_of(names: impl Iterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-/// Replaces every copy of each secret (an API key, a subscription token; empty ones and ones
-/// shorter than 12 characters are left alone) in the files under `dir` with `[secret]`, so that
-/// nothing uploaded holds one even if Claude Code or a tool printed it; how many files were
-/// changed. Never says which secret or where.
+/// The shortest run of a secret's characters that is taken for the secret (see [`scrub`]).
+pub const SECRET_RUN: usize = 12;
+
+/// The variables that may carry a sign-in secret in the recorder's own environment: Claude
+/// Code's two and `REC_ENV`, and the names given with `--api-key-env` and `--oauth-token-env`
+/// ([`forbid_vars`]).
+static FORBIDDEN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Names more variables no helper process may get (the `--…-env` names of a `compat` run).
+pub fn forbid_vars(names: Vec<String>) {
+    let _ = FORBIDDEN.set(names);
+}
+
+/// The variables [`without_secrets`] takes away.
+pub fn secret_var_names() -> Vec<String> {
+    let mut names: Vec<String> = [crate::compat::KEY_VAR, crate::compat::TOKEN_VAR, "REC_ENV"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(FORBIDDEN.get().into_iter().flatten().cloned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// A helper process (a shell, PowerShell, `claude --version`) gets no sign-in secret: only
+/// `claude` itself does, by name, where the recorder starts it.
+pub fn without_secrets(command: &mut std::process::Command) -> &mut std::process::Command {
+    for name in secret_var_names() {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// `bytes` with every run of [`SECRET_RUN`] or more characters of a secret (an API key, a
+/// subscription token; empty ones and ones shorter than that are left alone) replaced with
+/// `[secret]`; `None` when there is none. Runs, not only whole copies: a secret a snapshot wrapped
+/// over two rows, or a raw log cut with an escape sequence, is caught in each piece of twelve or
+/// more characters, so at most eleven characters of it stay on either side of a cut (decided
+/// 2026-12-02: nothing can be learnt from them, while a shorter run would start to match ordinary
+/// text). The secret's public prefix (`sk-ant-oat01-`, 13 characters) is replaced too wherever it
+/// stands, which costs nothing.
+pub fn scrub_bytes(bytes: &[u8], secrets: &[&str]) -> Option<Vec<u8>> {
+    let mut covered = vec![false; bytes.len()];
+    let mut found = false;
+    for secret in secrets.iter().map(|s| s.trim().as_bytes()).filter(|s| s.len() >= SECRET_RUN) {
+        let runs: std::collections::HashSet<&[u8]> = secret.windows(SECRET_RUN).collect();
+        for (at, window) in bytes.windows(SECRET_RUN).enumerate() {
+            if runs.contains(window) {
+                covered[at..at + SECRET_RUN].iter_mut().for_each(|c| *c = true);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if covered[i] {
+            out.extend_from_slice(b"[secret]");
+            while i < bytes.len() && covered[i] {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Applies [`scrub_bytes`] to every file under `dir`; how many files were changed. Never says
+/// which secret or where.
 pub fn scrub(dir: &Path, secrets: &[&str]) -> usize {
-    let secrets: Vec<&[u8]> = secrets.iter().map(|s| s.trim().as_bytes()).filter(|s| s.len() >= 12).collect();
-    if secrets.is_empty() {
+    if secrets.iter().all(|s| s.trim().len() < SECRET_RUN) {
         return 0;
     }
-    fn walk(dir: &Path, secrets: &[&[u8]]) -> usize {
+    fn walk(dir: &Path, secrets: &[&str]) -> usize {
         let mut changed = 0;
         for entry in std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok) {
             let path = entry.path();
@@ -998,21 +1068,42 @@ pub fn scrub(dir: &Path, secrets: &[&str]) -> usize {
             if !meta.is_file() {
                 continue;
             }
-            let Ok(mut bytes) = std::fs::read(&path) else { continue };
-            let mut found = false;
-            for secret in secrets {
-                while let Some(at) = bytes.windows(secret.len()).position(|w| w == *secret) {
-                    bytes.splice(at..at + secret.len(), b"[secret]".iter().copied());
-                    found = true;
-                }
-            }
-            if found && std::fs::write(&path, &bytes).is_ok() {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            if let Some(clean) = scrub_bytes(&bytes, secrets)
+                && std::fs::write(&path, clean).is_ok()
+            {
                 changed += 1;
             }
         }
         changed
     }
-    walk(dir, &secrets)
+    walk(dir, secrets)
+}
+
+/// `recorder scrub <dir>...`: [`scrub`] with the secrets of the recorder's own environment
+/// (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and those `REC_ENV` carries), for the workflow's
+/// last step before the upload, however the recording ended. Prints only how many files changed.
+pub fn scrub_main(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("recorder scrub <dir>...");
+        return 2;
+    }
+    let mut secrets: Vec<String> =
+        [crate::compat::KEY_VAR, crate::compat::TOKEN_VAR].iter().filter_map(|name| std::env::var(name).ok()).collect();
+    let rec = std::env::var("REC_ENV").unwrap_or_default();
+    secrets.extend(rec.split(';').filter_map(|pair| pair.split_once('=')).map(|(_, value)| value.to_owned()));
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mut changed = 0;
+    for dir in args {
+        let dir = Path::new(dir);
+        if !dir.is_dir() {
+            eprintln!("{}: not a folder", dir.display());
+            return 2;
+        }
+        changed += scrub(dir, &secrets);
+    }
+    println!("scrubbed: a sign-in secret was replaced in {changed} file(s)");
+    0
 }
 
 /// Windows PowerShell (it has the clipboard's picture calls) with a script, in a single-threaded
@@ -1020,6 +1111,7 @@ pub fn scrub(dir: &Path, secrets: &[&str]) -> usize {
 fn powershell(script: &str, env: &[(&str, &Path)], input: Option<&str>) -> Result<String, Abort> {
     use std::io::Write as _;
     let mut command = std::process::Command::new("powershell.exe");
+    without_secrets(&mut command);
     command.args(["-NoProfile", "-NonInteractive", "-STA", "-Command"]);
     command.arg(format!("[Console]::InputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}"));
     command.envs(env.iter().copied());
@@ -1317,6 +1409,42 @@ mod tests {
         assert_eq!(scrub(&dir, &[token]), 0);
         assert_eq!(scrub(&dir, &["", "tiny"]), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_secret_cut_by_a_wrap_or_an_escape_sequence_is_caught_in_each_long_piece() {
+        let token = "sk-ant-oat01-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH";
+        let (head, tail) = token.split_at(40);
+        // A snapshot's rows: the token wrapped at the row's end.
+        let rows = format!("cursor 1 1\n  token: {head}\n{tail}  \n");
+        let clean = String::from_utf8(scrub_bytes(rows.as_bytes(), &[token]).unwrap()).unwrap();
+        assert_eq!(clean, "cursor 1 1\n  token: [secret]\n[secret]  \n");
+        // A raw screen: an escape sequence inside it.
+        let raw = format!("\x1b[1m{head}\x1b[0m\x1b[2;1H{tail}");
+        let clean = String::from_utf8(scrub_bytes(raw.as_bytes(), &[token]).unwrap()).unwrap();
+        assert_eq!(clean, "\x1b[1m[secret]\x1b[0m\x1b[2;1H[secret]");
+        // A piece shorter than twelve characters stays (at most eleven of the secret's).
+        let (head, tail) = token.split_at(token.len() - 5);
+        let clean = String::from_utf8(scrub_bytes(format!("{head}\n{tail}").as_bytes(), &[token]).unwrap()).unwrap();
+        assert_eq!(clean, format!("[secret]\n{tail}"));
+        // Ordinary text is left alone; the secret's public prefix, 13 characters, is not.
+        assert_eq!(scrub_bytes(b"cursor 1 1\nsk-ant-oat is a prefix", &[token]), None);
+        assert_eq!(scrub_bytes(b"sk-ant-oat01-", &[token]).as_deref(), Some(b"[secret]".as_slice()));
+    }
+
+    #[test]
+    fn helper_processes_get_no_secret() {
+        forbid_vars(vec!["MY_TOKEN_NAME".into()]);
+        let mut command = std::process::Command::new("powershell.exe");
+        without_secrets(&mut command);
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "REC_ENV", "MY_TOKEN_NAME"] {
+            assert!(removed.iter().any(|r| r.eq_ignore_ascii_case(name)), "{name}: {removed:?}");
+        }
     }
 
     #[test]

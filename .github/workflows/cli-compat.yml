@@ -316,8 +316,22 @@ jobs:
           if ($result -ne 'ok') { $lines | Add-Content -LiteralPath (Join-Path $env:OUT 'report.md') }
           if ($result -eq 'error') { "::warning::The JSON-mode recordings could not be checked whole; see the uploaded recordings." }
           exit 0
-      - name: Upload the recordings
+      # A recording step ended by its time limit, a cancel or a crash never ran the recorder's own
+      # scrub: this one does it for every recording, terminal and JSON, however the run ended
+      # (`recorder scrub`, every run of 12 or more characters of either secret), and the upload
+      # goes only when it worked. The secrets are in this step's environment alone, for that.
+      - name: Take the secrets out of the recordings
+        id: scrub
         if: always() && steps.run.outputs.out != ''
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OUT: ${{ steps.run.outputs.out }}
+        run: |
+          & tools\screen-recorder\target\debug\recorder.exe scrub $env:OUT
+          if ($LASTEXITCODE -ne 0) { throw 'The recordings could not be scrubbed: they are not uploaded.' }
+      - name: Upload the recordings
+        if: always() && steps.run.outputs.out != '' && steps.scrub.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-compat-${{ steps.installed.outputs.version }}

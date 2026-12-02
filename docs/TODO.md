@@ -273,6 +273,14 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   with a dummy token on 2.1.333: Claude Code starts to the input box with no sign-in screen, and
   `claude auth status` says `oauth_token` with the token alone but `api_key` when a key is beside
   it. Never run in Actions with the real token (that needs a push to main and a run).
+  Review fixes (2026-12-02): a workflow step "Take the secrets out of the recordings" runs
+  `recorder scrub <out>` however the run ended (a time limit, a cancel, a crash), before the
+  upload, which goes only when it worked; the scrub replaces every run of 12 or more characters
+  of a secret, so a token wrapped over two rows or cut by an escape sequence is caught (at most
+  11 characters stay per piece); no helper process (the `mklink` shell, `claude --version`,
+  PowerShell) gets a secret variable or `REC_ENV`. Tests: the step's place and condition, runs
+  across a wrap and an escape, the helpers' environment; `recorder scrub` run by hand on a
+  scratch folder.
 
 - **A new tab whose terminal is taken as ended while its process lives** (reported after 0.1.11,
   session `af386738`; done in part 2026-12-02 on `fixes-0112`). Not reproduced, and the cause was

@@ -6,6 +6,7 @@
 //! recorder stream <script> <workdir> <outdir> [claude args...]
 //! recorder names <claude.exe> [sdk.d.ts]
 //! recorder stream-check <dir> [report.md]
+//! recorder scrub <dir>...
 mod compat;
 mod json_check;
 mod record;
@@ -22,6 +23,9 @@ fn main() {
     }
     if args.get(1).is_some_and(|a| a == "names") {
         std::process::exit(json_check::names(&args[2..]));
+    }
+    if args.get(1).is_some_and(|a| a == "scrub") {
+        std::process::exit(record::scrub_main(&args[2..]));
     }
     if args.get(1).is_some_and(|a| a == "stream-check") {
         std::process::exit(json_check::stream_check(&args[2..]));

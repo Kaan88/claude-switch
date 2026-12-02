@@ -342,7 +342,7 @@ fn write_junction(work: &Path) -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     }
     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    let output = Command::new("cmd.exe")
+    let output = crate::record::without_secrets(&mut Command::new("cmd.exe"))
         .current_dir(work)
         .args(["/D", "/C", "mklink", "/J", "linked", r"..\linked-target"])
         .output()
@@ -418,9 +418,9 @@ fn stamp() -> String {
 
 fn claude_version() -> Result<String, String> {
     let output = if cfg!(windows) {
-        Command::new("cmd").args(["/c", "claude", "--version"]).output()
+        crate::record::without_secrets(&mut Command::new("cmd")).args(["/c", "claude", "--version"]).output()
     } else {
-        Command::new("claude").arg("--version").output()
+        crate::record::without_secrets(&mut Command::new("claude")).arg("--version").output()
     };
     let output = output.map_err(|e| format!("claude --version: {e}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -545,10 +545,11 @@ fn scratch_config(var: &str, secret: &str) -> serde_json::Value {
     }
 }
 
-/// The variables that may hold a secret: Claude Code's own two and the names given.
+/// The variables that may hold a secret: Claude Code's own two, `REC_ENV` and the names given.
 fn secret_vars(options: &Options) -> Vec<String> {
     let given = options.api_key_env.iter().chain(&options.oauth_token_env).cloned();
-    let mut all: Vec<String> = [KEY_VAR.to_owned(), TOKEN_VAR.to_owned()].into_iter().chain(given).collect();
+    let mut all: Vec<String> =
+        [KEY_VAR.to_owned(), TOKEN_VAR.to_owned(), "REC_ENV".to_owned()].into_iter().chain(given).collect();
     all.sort();
     all.dedup();
     all
@@ -1155,6 +1156,8 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("{why}");
         2
     };
+    // No helper it starts (a shell, PowerShell, `claude --version`) gets the variables named.
+    crate::record::forbid_vars(options.api_key_env.iter().chain(&options.oauth_token_env).cloned().collect());
     let version = match claude_version() {
         Ok(version) => version,
         Err(why) => return fail(why),
@@ -1465,7 +1468,7 @@ mod tests {
             let envs = command.get_envs().filter(|(_, value)| value.is_none());
             envs.map(|(key, _)| key.to_string_lossy().to_ascii_uppercase()).collect()
         };
-        let wanted = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "KEY_NAME", "TOKEN_NAME"];
+        let wanted = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "KEY_NAME", "REC_ENV", "TOKEN_NAME"];
         assert_eq!(secret_vars(&setup.options), wanted);
         let build = removed(&build_command(&setup));
         let mut check = Command::new("check");
@@ -1492,8 +1495,8 @@ mod tests {
         }
         let mut check = Command::new("check");
         without_key(&mut check, &setup);
-        // The given name and Claude Code's two.
-        assert_eq!(removed(&check).len(), 3);
+        // The given name, Claude Code's two and REC_ENV.
+        assert_eq!(removed(&check).len(), 4);
     }
 
     fn workflow() -> String {
@@ -1510,9 +1513,12 @@ mod tests {
         let with: Vec<&str> =
             steps(&text).into_iter().filter(|s| s.contains("${{ secrets.") && s.contains("run: |")).collect();
         // The screens' recording, and JSON mode's (whose secret goes to `claude` alone, by REC_ENV);
-        // the first job only asks whether either secret is set.
-        let secret_steps: Vec<&&str> = with.iter().filter(|s| !s.contains("HAS_KEY")).collect();
-        assert_eq!(secret_steps.len(), 2, "two steps have a secret");
+        // the first job only asks whether either secret is set, and the scrub before the upload
+        // gets both to take them out of the recordings.
+        let scrub = with.iter().find(|s| s.contains("id: scrub")).expect("the scrub step");
+        let secret_steps: Vec<&&str> =
+            with.iter().filter(|s| !s.contains("HAS_KEY") && !s.contains("id: scrub")).collect();
+        assert_eq!(secret_steps.len(), 2, "two recording steps have a secret");
         for step in &secret_steps {
             assert!(step.contains(token) && step.contains(key), "{step}");
             assert!(!step.contains("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"), "{step}");
@@ -1540,6 +1546,15 @@ mod tests {
                 );
             }
         }
+        // The scrub runs however the run ended, over everything uploaded, and only a scrub that
+        // worked lets the upload go.
+        assert!(scrub.contains("if: always() && steps.run.outputs.out != ''"));
+        assert!(scrub.contains("recorder.exe scrub $env:OUT") && scrub.contains("throw"));
+        let steps = steps(&text);
+        let upload = steps.iter().find(|s| s.contains("name: Upload the recordings")).expect("the upload");
+        assert!(upload.contains("steps.scrub.outcome == 'success'") && upload.contains("${{ steps.run.outputs.out }}"));
+        assert!(text.find("id: scrub").unwrap() < text.find("name: Upload the recordings").unwrap());
+        assert!(text.find("id: json").unwrap() < text.find("id: scrub").unwrap(), "after the JSON recordings too");
         let decide = with.iter().find(|s| s.contains("HAS_KEY")).expect("the first job's decision");
         assert!(decide.contains("secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != ''"));
     }

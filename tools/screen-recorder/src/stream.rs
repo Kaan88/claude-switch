@@ -714,7 +714,7 @@ impl Run {
                $w = (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).MainWindowHandle; \
                '{{0}} {{1}} {{2}} ws={{3}}MB private={{4}}MB window={{5}}' -f $p.ProcessId,$p.ParentProcessId,$p.Name,[math]::Round($p.WorkingSetSize/1MB),[math]::Round($p.PrivatePageCount/1MB),$w }} }}"
         );
-        let output = Command::new("powershell.exe")
+        let output = crate::record::without_secrets(&mut Command::new("powershell.exe"))
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .output();
@@ -725,7 +725,7 @@ impl Run {
 
     fn find(&mut self, name: &str, text: &str) {
         let script = "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:CS_FIND) } |              ForEach-Object { '{0} {1} {2}' -f $_.ProcessId,$_.ParentProcessId,$_.Name }";
-        let output = Command::new("powershell.exe")
+        let output = crate::record::without_secrets(&mut Command::new("powershell.exe"))
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("CS_FIND", text)
             .stdin(Stdio::null())

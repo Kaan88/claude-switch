@@ -363,15 +363,26 @@ folder trust dialog. The token goes to `claude` as `CLAUDE_CODE_OAUTH_TOKEN`, an
 `ANTHROPIC_*` variable goes with it (Claude Code would use an API key before the token; checked
 with `claude auth status` on 2.1.333: `oauth_token` with the token alone, `api_key` with both).
 The workflow gives its steps the key only when there is no token. A snapshot never holds a key:
-what the CLI shows of one is starred out. Only the two recording steps have a secret in their
-environment: the check is built in a step before them, and the recorder removes both
-(`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and the names given) from what cargo and the
+what the CLI shows of one is starred out. Only the two recording steps, and the scrub before the
+upload (below), have a secret in their environment: the check is built in a step before them, and
+the recorder removes both (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `REC_ENV` and the names
+given) from what cargo and the
 check's test program see, so no build script or proc macro can read them. For JSON mode the
 secret reaches `recorder stream` through `REC_ENV`, which `claude` itself never gets. Nothing
-prints either: the command lines name the variables, never their values, and after each script
-and at the end the recorder replaces any copy of the secret in what it wrote (the logs, the
-recordings, the transcripts it copied, the report) with `[secret]`, saying only how many files it
-changed, so the uploaded artifact holds none even if Claude Code or a tool printed it.
+prints either: the command lines name the variables, never their values. No helper the recorder
+starts (a shell for `mklink`, `claude --version`, PowerShell for the clipboard and the process
+list) gets either variable, `REC_ENV` or a name given with `--…-env`; only `claude` gets the
+secret, by name. After each script and at the end the recorder replaces every run of 12 or more
+characters of the secret in what it wrote (the logs, the recordings, the transcripts it copied,
+the report) with `[secret]`, saying only how many files it changed: a secret a snapshot wrapped
+over two rows, or a raw log cut with an escape sequence, is caught in each piece of 12 or more
+characters, so at most 11 of its characters stay on either side of a cut (and the public prefix
+`sk-ant-oat01-` is replaced wherever it stands). A recording step ended by its time limit, a
+cancel or a crash never gets that far, so the workflow's step "Take the secrets out of the
+recordings" runs `recorder scrub <out>` (the same replacement, with both secrets in that step's
+environment only) however the run ended, over the terminal and the JSON recordings, and the upload
+goes only when it worked. So the uploaded artifact holds no secret even if Claude Code or a tool
+printed it.
 
 ### What a run costs
 
