@@ -1151,7 +1151,7 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
         tool: ItemId { offset, block: 0 },
         id: id.into(),
         job: "fixture".into(),
-        name: "opencode/opencode_run".into(),
+        name: "workers/run".into(),
         status: McpStatus::Running,
         start_ms: None,
         end_ms: None,

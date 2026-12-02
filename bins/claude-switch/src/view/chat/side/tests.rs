@@ -361,7 +361,7 @@ pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result
 #[test]
 fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
     let mut opencode = mcp_task(4, "kjob", McpStatus::Running, None);
-    opencode.name = "opencode/opencode_run".into();
+    opencode.name = "workers/run".into();
     let other = mcp_task(5, "kother", McpStatus::Running, None);
     let mut details = Details::default();
     for task in [&opencode, &other] {

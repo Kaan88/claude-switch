@@ -1,6 +1,6 @@
-//! The OpenCode bridge's jobs (`claude-flash-bridge`, installed at
-//! `~/.claude/mcp-servers/opencode-agent`), read from the state folder its server instances share:
-//! `%TEMP%\opencode-agent`. Each job has `<id>.json`, its state, which the bridge replaces whole
+//! The OpenCode bridge's jobs (`claude-workers`, installed at
+//! `~/.claude/mcp-servers/workers`), read from the state folder its server instances share:
+//! `%TEMP%\claude-workers`. Each job has `<id>.json`, its state, which the bridge replaces whole
 //! (a temporary file renamed over it), and `<id>.jsonl`, the worker's raw event stream, which only
 //! grows. Switch only reads them: it never writes, renames or deletes a file of the bridge's.
 //!
@@ -26,14 +26,14 @@ use crate::util::str_field;
 /// The largest job file read: the bridge caps a job's reply at 20 000 characters.
 pub const MAX_JOB_FILE: usize = 1 << 20;
 
-/// The bridge's state folder: `opencode-agent` in Node's temporary folder (`TEMP`, then `TMP`).
+/// The bridge's state folder: `claude-workers` in Node's temporary folder (`TEMP`, then `TMP`).
 pub fn folder() -> PathBuf {
     let temp = ["TEMP", "TMP"]
         .into_iter()
         .filter_map(std::env::var_os)
         .find(|v| !v.is_empty())
         .map_or_else(std::env::temp_dir, PathBuf::from);
-    temp.join("opencode-agent")
+    temp.join("claude-workers")
 }
 
 /// The job id of a state file's name (`job_<base36>_<n>[-label].json`), as the bridge checks it.
@@ -280,7 +280,7 @@ impl std::fmt::Display for Refused {
         match self {
             Self::NotRunning(state) => write!(f, "The job is no longer running ({}).", state.to_lowercase()),
             Self::Queued => f.write_str(
-                "The job is still queued and has no process to end. Cancel it from Claude (opencode_cancel), which can take it out of the bridge's queue.",
+                "The job is still queued and has no process to end. Cancel it from Claude (the bridge's cancel tool), which can take it out of the bridge's queue.",
             ),
             Self::NoProcess => f.write_str("The job's file names no worker process, so there is nothing to end."),
             Self::Ended(pid) => write!(f, "Its process ({pid}) has already ended."),

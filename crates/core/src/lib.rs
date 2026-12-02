@@ -80,9 +80,9 @@ impl Roots {
     pub fn config_file(&self) -> PathBuf {
         crate::util::resolve_profile(&self.appdata).join("claude-switch").join("config.json")
     }
-    /// The bridge's worker list: `<home>/.config/opencode-bridge/workers.json`.
+    /// The bridge's worker list: `<home>/.config/claude-workers/workers.json`.
     pub fn workers_file(&self) -> PathBuf {
-        crate::util::resolve_profile(&self.home).join(".config").join("opencode-bridge").join("workers.json")
+        crate::util::resolve_profile(&self.home).join(".config").join("claude-workers").join("workers.json")
     }
 }
 

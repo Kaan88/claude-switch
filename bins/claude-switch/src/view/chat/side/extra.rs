@@ -162,9 +162,10 @@ impl Details {
     }
 }
 
-/// A job of the OpenCode bridge: the Workers tab reads its output as it runs.
+/// A job of the worker bridge (its MCP server is registered as `workers`): the Workers tab reads
+/// its output as it runs.
 fn opencode(task: &McpTask) -> bool {
-    task.name.starts_with("opencode/") && !task.job.is_empty()
+    task.name.starts_with("workers/") && !task.job.is_empty()
 }
 
 /// Shows an MCP task's result, as the transcript holds it, in the viewer.

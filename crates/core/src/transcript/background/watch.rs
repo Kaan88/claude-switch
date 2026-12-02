@@ -514,11 +514,11 @@ mod tests {
         let mut file = File::create(&path).unwrap();
         let mut append = |value: Value| writeln!(file, "{value}").unwrap();
         append(notify("mcp-id", "completed")); // Before the launch doesn't close it.
-        append(call("mcp", "mcp__opencode__opencode_run", json!({})));
+        append(call("mcp", "mcp__workers__run", json!({})));
         append(result(
             "mcp",
             json!([{"type":"text","text":
-                "MCP tool \"opencode/opencode_run\" started server-side task job_fixture. It was moved to the background as task mcp-id and keeps running on the server."
+                "MCP tool \"workers/run\" started server-side task job_fixture. It was moved to the background as task mcp-id and keeps running on the server."
             }]),
             Value::Null,
         ));

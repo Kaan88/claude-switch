@@ -163,7 +163,7 @@ For a heap breakdown: `/heapdump` in an old and a fresh tab (it contains the con
 credentials; keep it local).
 
 **The bridge** (separate project): nine jobs show "running" for 1 to 2.5 days with no output and no
-process, eight of them with their owner session gone (`opencode_list`, 2026-11-29); the bridge
+process, eight of them with their owner session gone (`list`, 2026-11-29); the bridge
 detects "owner GONE" but does not close the job by itself.
 
 ## Left from the 0.1.9 reviews (for later)
@@ -1405,7 +1405,7 @@ as the second account, Windows Terminal, the desktop hand-over.
 - 16: `View::cursor_preference` and `Screen::cursor_style_is_explicit` support a host default
   without overriding DECSCUSR, cursor visibility, or wide-character coverage.
 
-## The bridge (`claude-flash-bridge`)
+## The bridge (`claude-workers`)
 
 The worker-account setting (`claudeAccounts`, `claudeWorkersUse` in `workers.json`) is committed
 (3.2.0, `5cc9ca9`) and installed (the installed clone runs 3.6.0). The app's Settings dialog writes
@@ -1730,13 +1730,13 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
     the full path in the panel's title and, when the answer's recent tool calls name a file with that
     name elsewhere, preferring that one or offering both.
 35. **Details panel: MCP tasks are missing, and every item should show its work** (owner,
-    2026-11-26). The CLI's Background view lists MCP tasks (e.g. `opencode/opencode_run`, working,
+    2026-11-26). The CLI's Background view lists MCP tasks (e.g. `workers/run`, working,
     job id, running time, last tool); the Details panel shows none. Add them (a tab of their own or
     under Tasks/Agents), live, with status, running time and the last step. For every item in the
     panel (tasks, agents, shells, MCP tasks, outputs) the owner wants to open its work: an agent's
     conversation and tool calls (its sidechain transcript), a shell's output, an MCP task's progress
     and final result. First find where the CLI records MCP tasks (transcript records, the task
-    output files, or only in memory; for the OpenCode bridge `opencode_result` could be read only
+    output files, or only in memory; for the OpenCode bridge `result` could be read only
     through the CLI) and read what is on disk; never call a tool to get it.
 36. **"Session changed in the terminal. Reopen the session to attach its transcript"** leaves the Chat
     view refusing to send ("could not be verified") until the session is reopened (owner's

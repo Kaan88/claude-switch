@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The worker bridge's new names.** The bridge (now `claude-workers`, version 4.0.0) moved its worker
+  list to `.config\claude-workers\workers.json` and its job folder to `%TEMP%\claude-workers`. The Workers
+  tab and the account setting for Claude Code workers read and write the new places. Use this
+  version only with bridge 4.0.0 or later: an older bridge is no longer seen.
+
 - **JSON Chat offers to switch to the terminal for MCP tasks.** It warns once when the
   session has used server-side tasks or calls a tool known to use them. Ordinary MCP calls
   do not trigger the warning.
