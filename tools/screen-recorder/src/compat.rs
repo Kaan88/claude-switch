@@ -2160,12 +2160,12 @@ exit 2
         assert_eq!(commits(), 3);
         assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
 
-        // Only what Switch reads is mirrored: a list with no version that counts, one naming
-        // something that is not a version, one larger than Switch reads, a manifest of another app.
+        // Only what Switch reads is mirrored: a list naming no version at all, one naming something
+        // that is not a version, one larger than Switch reads, a manifest of another app.
         std::fs::write(source.join("hub.txt"), "hub: 1\napp: other\nversion: 1.0.0\n").unwrap();
         for (list, why) in [
             ("claude-code-ok: 1\n".to_owned(), "no version"),
-            ("claude-code-ok: 1\nok: 2.1.336\nwithdrawn: 2.1.336\n".to_owned(), "all withdrawn"),
+            ("claude-code-ok: 1\nOK: 2.1.336\n".to_owned(), "a key of another case"),
             ("claude-code-ok: 1\nok: 2.1.336\nok: soon\n".to_owned(), "not a version"),
             (format!("claude-code-ok: 1\nok: 2.1.336\n# {}\n", "x".repeat(16_400)), "too large"),
         ] {
@@ -2174,12 +2174,18 @@ exit 2
             assert!(ok && said.contains("Nothing changed."), "{why}: {said}");
             assert_eq!(commits(), 3, "{why}");
         }
-        // A withdrawn line beside a version that counts is mirrored.
+        // A withdrawn line beside a version that counts is mirrored, and so is a list in which
+        // every version is withdrawn (Switch reads it: there is nothing to install).
         let with = "claude-code-ok: 1\nok: 2.1.335\nok: 2.1.336\nwithdrawn: 2.1.336\n";
         std::fs::write(source.join("claude-code-ok.txt"), with).unwrap();
         let (ok, said) = mirror(&work, &source);
         assert!(ok, "{said}");
         assert_eq!(commits(), 4, "{said}");
+        let all = "claude-code-ok: 1\nok: 2.1.336\nwithdrawn: 2.1.335\nwithdrawn: 2.1.336\n";
+        std::fs::write(source.join("claude-code-ok.txt"), all).unwrap();
+        let (ok, said) = mirror(&work, &source);
+        assert!(ok, "{said}");
+        assert_eq!(commits(), 5, "all withdrawn is mirrored: {said}");
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-mirror/mirror.yml"));
         assert!(text.unwrap().contains("runs-on: ubuntu-latest"), "the owner's runner's label");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2199,6 +2205,35 @@ exit 2
         assert_eq!(key("withdrawn: "), ["2.1.334"], "kept, so later merges honour it too");
         let (_, up, _) = publish("ok", "2.1.334", "v0.1.12", &[("v0.1.12", newest), ("v0.1.11", before)]);
         assert!(!up.unwrap().contains("ok: 2.1.334"), "it passed again, and stays withdrawn");
+    }
+
+    /// The writer and the Forgejo mirror read claude-code-ok.txt by the same grammar as Switch:
+    /// each is run over the shared vectors (Switch's own test is in cc_update/list.rs).
+    #[test]
+    fn the_writer_and_the_mirror_follow_the_shared_grammar_vectors() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let vectors = root.join("tools").join("claude-code-ok-grammar.txt");
+        for shell in ["pwsh", "powershell.exe"] {
+            let out = Command::new(shell)
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(root.join("tools").join("write-claude-code-ok.ps1"))
+                .arg("-CheckGrammar")
+                .arg(&vectors)
+                .output()
+                .expect("PowerShell runs the writer");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("vectors read as they should"), "{shell}: {said}");
+        }
+        let text = std::fs::read_to_string(root.join("tools").join("forgejo-mirror").join("mirror.yml")).unwrap();
+        let step = steps(&text).into_iter().find(|s| s.contains("run: |")).expect("the mirror's step").to_owned();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let file = std::env::temp_dir().join(format!("rec-grammar-{}-{nonce}.sh", std::process::id()));
+        std::fs::write(&file, script(&step) + "\n").unwrap();
+        let unix = vectors.display().to_string().replace('\\', "/");
+        let out = Command::new(git_bash()).arg(&file).env("CHECK_GRAMMAR", unix).output().expect("bash runs");
+        let _ = std::fs::remove_file(&file);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.trim() == "grammar: 44 vectors", "the mirror: {said}");
     }
 
     #[test]

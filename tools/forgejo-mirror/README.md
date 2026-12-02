@@ -8,9 +8,10 @@ waits, and needs no token on GitHub and no opening of Forgejo to the internet.
 
 `mirror.yml` is a Forgejo Actions workflow for a small repository of its own. Every 15 minutes, and
 when started by hand, it downloads both files from GitHub, checks that each reads as Switch reads
-it (at most 16 KiB; `claude-code-ok.txt`: its header `claude-code-ok: 1`, every `ok:` and
-`withdrawn:` a version, at least one passed version that is not withdrawn; `hub.txt`: its header
-`hub: 1`, `app: claude-switch` and a `version:` line), and commits only what changed. A file
+it (at most 16 KiB; `claude-code-ok.txt`: the grammar of claude-switch's
+`tools/claude-code-ok-grammar.txt`, with at least one `ok:` or `withdrawn:` line, so a list in
+which every version is withdrawn is mirrored too; `hub.txt`: its header `hub: 1`,
+`app: claude-switch` and a `version:` line), and commits only what changed. A file
 that cannot be downloaded or does not read is left as it was, with a warning, so Switch keeps
 reading the last good copy. Away from home the mirror cannot be reached; Switch then opens the tabs
 on the installed Claude Code and says why, as with any failed lookup.

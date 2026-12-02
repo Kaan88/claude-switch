@@ -41,19 +41,78 @@ param(
     [string]$Version = '',
     [string[]]$Withdraw = @(),
     [string[]]$Existing = @(),
-    [Parameter(Mandatory)][string]$Out,
+    [string]$Out = '',
     [ValidateRange(1, 200)][int]$Keep = 20,
-    [string]$Date = ''
+    [string]$Date = '',
+    # The grammar's self-check against tools/claude-code-ok-grammar.txt (used by the tests).
+    [string]$CheckGrammar = ''
 )
 $ErrorActionPreference = 'Stop'
 
 function Fail([string]$m) { [Console]::Error.WriteLine("write-claude-code-ok: $m"); exit 1 }
 
-$pattern = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+# The grammar (tools/claude-code-ok-grammar.txt), as Switch reads it: a version as
+# mdshared_app::update::Version reads one, case-sensitive keys, trimmed lines and values.
+function Test-Version([string]$v) {
+    $n = '(0|[1-9][0-9]{0,8})'
+    if ($v -cnotmatch "\A$n\.$n\.$n(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z") { return $false }
+    $dash = $v.IndexOf('-')
+    if ($dash -lt 0) { return $true }
+    $pre = $v.Substring($dash + 1)
+    if ($pre.Length -gt 32) { return $false }
+    foreach ($id in $pre.Split('.')) {
+        if ($id -cmatch '\A[0-9]+\z' -and $id -cnotmatch "\A$n\z") { return $false }
+    }
+    return $true
+}
+
+# One line: 'skip', or 'ok'/'withdrawn' and the version, or 'bad'.
+function Read-Line([string]$line) {
+    $t = $line.Trim()
+    if ($t -eq '' -or $t.StartsWith('#', [StringComparison]::Ordinal)) { return , @('skip') }
+    foreach ($key in 'ok', 'withdrawn') {
+        if ($t.StartsWith("${key}:", [StringComparison]::Ordinal)) {
+            $value = $t.Substring($key.Length + 1).Trim()
+            if (Test-Version $value) { return , @($key, $value) }
+            return , @('bad')
+        }
+    }
+    return , @('skip')
+}
+
+if ($CheckGrammar -ne '') {
+    $wrong = @()
+    $count = 0
+    foreach ($vector in [IO.File]::ReadAllLines([IO.Path]::GetFullPath($CheckGrammar))) {
+        if ($vector.Trim() -eq '' -or $vector.StartsWith('#')) { continue }
+        $count++
+        if ($vector.StartsWith('version ')) {
+            $rest = $vector.Substring(8)
+            $expect = $rest.Substring(0, $rest.IndexOf(' '))
+            $value = $rest.Substring($rest.IndexOf(' ') + 1)
+            if ((Test-Version $value) -ne ($expect -eq 'ok')) { $wrong += $vector }
+        } elseif ($vector.StartsWith('line ')) {
+            $bar = $vector.IndexOf('|')
+            $expect = $vector.Substring(5, $bar - 5).Trim()
+            $written = $vector.Substring($bar + 1)
+            if ($written.StartsWith(' ')) { $written = $written.Substring(1) }
+            $got = Read-Line $written
+            $said = if ($got.Count -eq 2) { "$($got[0])=$($got[1])" } else { $got[0] }
+            if ($said -cne $expect) { $wrong += "$vector (read: $said)" }
+        } else {
+            $wrong += "not a vector: $vector"
+        }
+    }
+    if ($wrong.Count -gt 0) { $wrong | ForEach-Object { [Console]::Error.WriteLine("grammar: $_") }; exit 1 }
+    "grammar: $count vectors read as they should"
+    exit 0
+}
+
+if ($Out -eq '') { Fail 'give -Out' }
 $Withdraw = @($Withdraw | ForEach-Object { $_ -split '[;,]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
 if ($Version -eq '' -and $Withdraw.Count -eq 0) { Fail 'give -Version, -Withdraw or both' }
-if ($Version -ne '' -and $Version -notmatch $pattern) { Fail "version '$Version' is not X.Y.Z[-pre]" }
-foreach ($w in $Withdraw) { if ($w -notmatch $pattern) { Fail "withdrawn version '$w' is not X.Y.Z[-pre]" } }
+if ($Version -ne '' -and -not (Test-Version $Version)) { Fail "version '$Version' is not a version" }
+foreach ($w in $Withdraw) { if (-not (Test-Version $w)) { Fail "withdrawn version '$w' is not a version" } }
 if ($Date -eq '') { $Date = [DateTime]::UtcNow.ToString('yyyy-MM-dd') }
 if ($Date -notmatch '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$') { Fail "date '$Date' is not YYYY-MM-DD" }
 
@@ -92,18 +151,17 @@ $paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Tr
 foreach ($path in $paths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
     $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path))
-    $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
+    $lines = @($text -split "`n" | ForEach-Object { $_.TrimEnd("`r").Trim() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
     $found = New-Object System.Collections.Generic.List[string]
     $taken = New-Object System.Collections.Generic.List[string]
-    $good = $lines.Count -gt 0 -and $lines[0] -eq 'claude-code-ok: 1'
+    $good = $lines.Count -gt 0 -and $lines[0] -ceq 'claude-code-ok: 1'
     if ($good) {
         foreach ($line in ($lines | Select-Object -Skip 1)) {
-            if ($line -match '^ok:\s*(\S+)$') {
-                $v = $Matches[1]
-                if ($v -match $pattern) { $found.Add($v) } else { $good = $false }
-            } elseif ($line -match '^withdrawn:\s*(\S+)$') {
-                $v = $Matches[1]
-                if ($v -match $pattern) { $taken.Add($v) } else { $good = $false }
+            $read = Read-Line $line
+            switch -CaseSensitive ($read[0]) {
+                'ok' { $found.Add($read[1]) }
+                'withdrawn' { $taken.Add($read[1]) }
+                'bad' { $good = $false }
             }
         }
     }

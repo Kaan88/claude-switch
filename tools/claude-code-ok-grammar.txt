@@ -1,0 +1,63 @@
+# The grammar of claude-code-ok.txt, as test vectors that all three of its readers are tested
+# against: Switch (bins/claude-switch/src/cc_update/list.rs), the writer
+# (tools/write-claude-code-ok.ps1 -CheckGrammar) and the Forgejo mirror
+# (tools/forgejo-mirror/mirror.yml, CHECK_GRAMMAR). docs/DESIGN.md, "What the check publishes".
+#
+# The grammar: UTF-8, an optional byte-order mark; lines end in LF (a CR before it is dropped);
+# each line is trimmed of spaces and tabs; blank lines and lines starting with `#` are skipped. The
+# first remaining line is exactly `claude-code-ok: 1`. A line `ok:` or `withdrawn:` (the key exactly
+# so, lower case, the colon right after it) names a version: the rest of the line, trimmed, must
+# be one, or the whole list is refused. Any other line is skipped. A version is SemVer without
+# build metadata, as mdshared_app::update::Version reads it: three numbers, each 0 or 1 to 9
+# digits without a leading zero; optionally `-` and pre-release identifiers of letters, digits
+# and `-`, separated by dots, none empty, a numeric one following the number rule, at most 32
+# characters in all.
+#
+# Vectors: `version <ok|bad> <text>` (the text exactly, as a whole value), and
+# `line <expected> | <line as written>` with expected `ok=<v>`, `withdrawn=<v>`, `skip` or `bad`.
+
+version ok 2.1.333
+version ok 0.0.0
+version ok 999999999.0.1
+version ok 10.20.30
+version ok 1.2.3-rc.1
+version ok 1.2.3-a-b.0
+version ok 1.2.3-0
+version ok 1.2.3-x.7.z.92
+version ok 1.2.3-abcdefghijklmnopqrstuvwxyz012345
+version bad 1.2.3-abcdefghijklmnopqrstuvwxyz0123456
+version bad 1.2
+version bad 1.2.3.4
+version bad 01.2.3
+version bad 1.02.3
+version bad 1.2.03
+version bad 1000000000.0.0
+version bad 1.2.3-
+version bad 1.2.3-01
+version bad 1.2.3-a..b
+version bad 1.2.3-a.
+version bad 1.2.3-a_b
+version bad 1.2.3+build
+version bad v1.2.3
+version bad 1.2.x
+version bad -1.2.3
+
+line ok=2.1.333 | ok: 2.1.333
+line ok=2.1.333 | ok:2.1.333
+line ok=2.1.333 |    ok:    2.1.333
+line withdrawn=2.1.334 | withdrawn: 2.1.334
+line ok=1.2.3-rc.1 | ok: 1.2.3-rc.1
+line skip | OK: 2.1.333
+line skip | Ok: 2.1.333
+line skip | ok : 2.1.333
+line skip | okay: 2.1.333
+line skip | updated: 2026-12-02
+line skip | # ok: 2.1.333
+line skip |    # withdrawn: 2.1.333
+line skip |
+line skip | claude-code-ok: 1
+line bad | ok: 2.1
+line bad | ok: 2.1.333 extra
+line bad | ok:
+line bad | withdrawn: 02.1.333
+line bad | ok: v2.1.333

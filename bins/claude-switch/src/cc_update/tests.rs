@@ -784,3 +784,69 @@ fn a_notice_of_the_update_waits_for_the_one_shown_and_none_is_lost() {
     app.cc_update_tick(Instant::now());
     assert!(app.info.is_none());
 }
+
+/// A list text in the mirror folder of `dir`.
+fn served_text(dir: &Path, text: &str) -> String {
+    let base = dir.join("mirror");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join(list::FILE), text).unwrap();
+    base.display().to_string()
+}
+
+#[test]
+fn a_list_in_which_nothing_counts_is_read_and_installs_nothing_without_a_failure() {
+    let dir = Scratch::created("cs-cc-all-withdrawn");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served_text(&dir, "claude-code-ok: 1\nok: 2.1.335\nwithdrawn: 2.1.335\n");
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert_eq!(calls(&dir), ["--version"], "nothing installed");
+    assert!(app.info.is_none(), "no failure said: {:?}", app.info);
+    assert_eq!(app.cc_update.outcome.as_deref(), Some("No checked version counts now."));
+    let remembered = list::Remembered::read(&dir.join("claude-code-ok.json")).unwrap();
+    assert_eq!((remembered.passed.len(), remembered.withdrawn.clone()), (0, vec![v("2.1.335")]));
+}
+
+#[test]
+fn a_version_withdrawn_in_any_list_read_from_the_address_is_never_offered_or_installed() {
+    let dir = Scratch::created("cs-cc-seen-withdrawn");
+    kept(&dir, "2.1.333", Some("2.1.333"));
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    let base = served_text(&dir, "claude-code-ok: 1\nok: 2.1.333\nwithdrawn: 2.1.335\n");
+    // A start with the program there reads the withdrawal.
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let native = dir.join("bin").join("claude.cmd");
+    std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    let mut app = window(native_seams(&dir, Some(native.clone())));
+    app.config.updates.base = base.clone();
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    // Later the list names it as passed again (an older list came back): it does not count.
+    served_text(&dir, "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.335\n");
+    std::fs::remove_file(&native).unwrap();
+    let app = missing_window(&dir, base.clone());
+    let info = shown(&app);
+    assert!(info.contains("Put back Claude Code 2.1.333") && !info.contains("2.1.335"), "{info}");
+    // With the program there, it is not installed either.
+    std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    let mut app = window(native_seams(&dir, Some(native.clone())));
+    app.config.updates.base = base;
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert_eq!(app.cc_update.newest(), Some(&v("2.1.333")));
+    assert!(app.info.is_none(), "{:?}", app.info);
+}
+
+#[test]
+fn a_list_that_does_not_read_is_not_stood_in_for_by_the_remembered_one() {
+    let dir = Scratch::created("cs-cc-refused");
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    let base = served_text(&dir, "<html>Not Found</html>");
+    list::Remembered { base: base.clone(), checked_ms: 1, passed: vec![v("2.1.335")], ..Default::default() }
+        .write(&dir.join("claude-code-ok.json"))
+        .unwrap();
+    let app = missing_window(&dir, base);
+    let info = shown(&app);
+    assert!(!info.contains("Put back") && info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
+}

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use mdshared_app::update::Version;
 
 use super::install::Running;
-use super::list::{self, Remembered, Stamp};
+use super::list::{self, List, Remembered, Stamp};
 
 /// One GET of an address within a time, the body or a short reason. Injected for tests.
 pub type Fetch = Arc<dyn Fn(&str, Duration) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -116,10 +116,10 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             _ => None,
         };
         let remembered_list = remembered.fresh(&ask.base, ask.now_ms).map(<[Version]>::to_vec);
-        let (mut passed, mut looked_up) = match &remembered_list {
-            Some(passed) => (Ok(passed.clone()), false),
-            None => (look_up(ask), true),
-        };
+        // The list read now, or why it could not be: asked unless an answer of the last three
+        // hours says there is nothing to do.
+        let mut read: Option<Result<List, Failed>> = remembered_list.is_none().then(|| look_up(ask));
+        // Known now, read or remembered: the lookup's limit ends here.
         listed();
         let installed = match (known_version, reading) {
             (Some(v), _) => Ok(v),
@@ -127,51 +127,65 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             (None, None) => Err("no claude.exe was found".into()),
         };
         // Missing: none on the PATH, none in ~/.local/bin, but the native install's versions
-        // folder is there. Nothing is put back by itself; what can be is offered.
-        let missing = match (&ask.program, &ask.native, &ask.versions) {
+        // folder is there. The offer must come from a list read now: a version may have been
+        // withdrawn.
+        let missing_here = match (&ask.program, &ask.native, &ask.versions) {
             (None, Some(native), Some(versions)) if !native_there && versions.is_dir() => {
-                // The offer must come from a list read now: a version may have been withdrawn.
-                if !looked_up
-                    && !cancelled()
-                    && let ok @ Ok(_) = look_up(ask)
-                {
-                    passed = ok;
-                    looked_up = true;
-                }
-                let from = match (&passed, looked_up) {
-                    (Ok(now), true) => now.clone(),
-                    _ if remembered.base == ask.base => remembered.passed.clone(),
-                    _ => Vec::new(),
-                };
-                let offer = from.into_iter().filter(|v| versions.join(v.to_string()).is_file()).max();
-                Some(Missing { native: native.clone(), versions: versions.clone(), offer })
+                Some((native.clone(), versions.clone()))
             }
             _ => None,
         };
+        if missing_here.is_some() && read.is_none() && !cancelled() {
+            read = Some(look_up(ask));
+        }
+        // A remembered list is enough to know there is nothing to do, never to install: before an
+        // install the address is asked again, and only what it lists now counts.
+        let mut confirming = false;
+        if let (None, Some(cached), Ok(v), None) = (&read, &remembered_list, &installed, &not_native)
+            && list::to_install(cached, v).is_some()
+            && !cancelled()
+        {
+            read = Some(look_up(ask));
+            confirming = true;
+        }
+        // Withdrawn anywhere Switch has read from this address: never counted again.
+        let mut gone: Vec<Version> = remembered.withdrawn_from(&ask.base).to_vec();
+        if let Some(Ok(list)) = &read {
+            gone.extend(list.withdrawn.iter().cloned());
+        }
+        let counting =
+            |versions: &[Version]| versions.iter().filter(|v| !gone.contains(v)).cloned().collect::<Vec<_>>();
+        let passed: Result<Vec<Version>, String> = match &read {
+            Some(Ok(list)) => Ok(counting(&list.passed)),
+            Some(Err(why)) if confirming => Err(format!("the remembered list could not be confirmed: {why}")),
+            Some(Err(why)) => Err(why.to_string()),
+            None => Ok(counting(remembered_list.as_deref().unwrap_or_default())),
+        };
+        let looked_up = matches!(read, Some(Ok(_)));
+        let missing = missing_here.map(|(native, versions)| {
+            // The remembered list only when the address could not be reached, and only its own.
+            let from = match &read {
+                Some(Ok(list)) => list.passed.clone(),
+                Some(Err(Failed::Transport(_))) if remembered.base == ask.base => remembered.passed.clone(),
+                _ => Vec::new(),
+            };
+            let offer = counting(&from).into_iter().filter(|v| versions.join(v.to_string()).is_file()).max();
+            Missing { native, versions, offer }
+        });
         let unreadable_why = match (&installed, &program) {
             (Err(why), Some(_)) => Some(why.clone()),
             _ => None,
         };
         let stamp_text = stamp.as_ref().map(Stamp::key);
         let unreadable = unreadable_why.map(|why| (why, stamp_text.is_some() && remembered.unreadable != stamp_text));
-        // A remembered list is enough to know there is nothing to do, never to install: a version
-        // may have been withdrawn since. Before an install the address is asked again, and only
-        // what it lists now counts; when it cannot be asked, nothing is installed.
-        if let (Some(cached), Ok(v), None, false) = (&remembered_list, &installed, &not_native, looked_up)
-            && list::to_install(cached, v).is_some()
-            && !cancelled()
-        {
-            passed = look_up(ask).map_err(|why| format!("the remembered list could not be confirmed: {why}"));
-            looked_up = true;
-        }
         let due = match (&passed, &installed, &not_native) {
             (Ok(passed), Ok(v), None) => list::to_install(passed, v).is_some(),
             _ => false,
         };
         let busy = if due && !cancelled() { (ask.running)() } else { Vec::new() };
         let mut next = remembered.clone();
-        if let (true, Ok(passed)) = (looked_up, &passed) {
-            (next.base, next.checked_ms, next.passed) = (ask.base.clone(), ask.now_ms, passed.clone());
+        if let Some(Ok(list)) = &read {
+            next.took(&ask.base, ask.now_ms, list);
         }
         if let (Ok(v), Some(stamp)) = (&installed, &stamp) {
             next.installed = Some((v.clone(), stamp.clone()));
@@ -191,7 +205,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             Ok(p) => p.clone(),
             Err(_) => next.passed.clone(),
         };
-        let checked_ms = (!next.passed.is_empty()).then_some(next.checked_ms);
+        let checked_ms = (!next.base.is_empty()).then_some(next.checked_ms);
         Answer {
             passed,
             looked_up,
@@ -209,22 +223,43 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
     })
 }
 
+/// Why the list could not be read: the address could not be reached (then a remembered list of
+/// the same address may stand in for an offer), or it gave something that is not a list.
+#[derive(Debug)]
+pub enum Failed {
+    Transport(String),
+    Refused(String),
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failed::Transport(why) | Failed::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The list from the base address: GET for an https address, a read for a folder.
-fn look_up(ask: &Ask) -> Result<Vec<Version>, String> {
-    let at = claude_switch_core::config::file_at(&ask.base, list::FILE);
-    let bytes = if claude_switch_core::config::is_address(&ask.base) {
-        (ask.fetch)(&at, ask.limit).map_err(|why| {
-            if why.contains("Timeout") || why.contains("timed out") {
+fn look_up(ask: &Ask) -> Result<List, Failed> {
+    read_list(&ask.base, &ask.fetch, ask.limit)
+}
+
+/// The list at `base`, read now.
+pub fn read_list(base: &str, fetch: &Fetch, limit: Duration) -> Result<List, Failed> {
+    let at = claude_switch_core::config::file_at(base, list::FILE);
+    let bytes = if claude_switch_core::config::is_address(base) {
+        fetch(&at, limit).map_err(|why| {
+            Failed::Transport(if why.contains("Timeout") || why.contains("timed out") {
                 "the update address did not answer in time".to_owned()
             } else {
                 format!("the update address could not be read ({why})")
-            }
+            })
         })?
     } else {
         claude_switch_core::read_bounded(Path::new(&at), list::MAX_BYTES)
-            .map_err(|e| format!("{} could not be read ({e})", list::FILE))?
+            .map_err(|e| Failed::Transport(format!("{} could not be read ({e})", list::FILE)))?
     };
-    list::parse(&bytes)
+    list::parse(&bytes).map_err(Failed::Refused)
 }
 
 /// `program --version`, ended after `limit`.

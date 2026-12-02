@@ -379,7 +379,9 @@ impl AppState {
         };
         let Some(version) = list::to_install(&passed, &installed) else {
             let newest = passed.iter().max().map_or_else(String::new, ToString::to_string);
-            self.cc_update.outcome = Some(if installed > *passed.iter().max().unwrap_or(&installed) {
+            self.cc_update.outcome = Some(if passed.is_empty() {
+                "No checked version counts now.".to_owned()
+            } else if installed > *passed.iter().max().unwrap_or(&installed) {
                 format!("Newer than the newest checked, {newest}.")
             } else {
                 "The installed one is the newest checked.".to_owned()

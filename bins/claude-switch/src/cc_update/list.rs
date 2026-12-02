@@ -13,35 +13,72 @@ pub const MAX_BYTES: usize = 16 * 1024;
 /// How long a looked-up answer is used without asking again.
 pub const FRESH_MS: u64 = 3 * 60 * 60 * 1000;
 
-/// The passed versions, oldest first, each once. The first line that says something must be
-/// `claude-code-ok: 1`; `ok:` lines name versions; `withdrawn:` lines name versions taken back
-/// after they passed, which never count, wherever else they are named; other keys and `#` lines
-/// are skipped (a later writer may add keys). A list naming no version that counts, or an `ok:`
-/// or `withdrawn:` that is not a version, is refused.
-pub fn parse(bytes: &[u8]) -> Result<Vec<Version>, String> {
+/// A list as read: the versions that count, and the ones withdrawn, each oldest first and once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct List {
+    pub passed: Vec<Version>,
+    pub withdrawn: Vec<Version>,
+}
+
+/// One line of the list, as the grammar reads it (tools/claude-code-ok-grammar.txt).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// Blank, a comment, or a key the grammar does not know.
+    Skip,
+    Ok(Version),
+    Withdrawn(Version),
+    /// `ok:` or `withdrawn:` with something that is not a version: the whole list is refused.
+    Bad,
+}
+
+/// One line: trimmed; `ok:` and `withdrawn:` exactly so (lower case, the colon right after the
+/// key), their value trimmed and a whole version; anything else skipped.
+pub fn line(text: &str) -> Line {
+    let text = text.trim();
+    if text.is_empty() || text.starts_with('#') {
+        return Line::Skip;
+    }
+    let (value, withdrawn) = match (text.strip_prefix("ok:"), text.strip_prefix("withdrawn:")) {
+        (Some(value), _) => (value, false),
+        (_, Some(value)) => (value, true),
+        _ => return Line::Skip,
+    };
+    match Version::parse(value.trim()) {
+        Ok(v) if withdrawn => Line::Withdrawn(v),
+        Ok(v) => Line::Ok(v),
+        Err(_) => Line::Bad,
+    }
+}
+
+/// The list (the grammar: tools/claude-code-ok-grammar.txt). Refused only when it is not text,
+/// does not start with `claude-code-ok: 1`, or names something that is not a version; a list in
+/// which nothing counts (all withdrawn, or none) is a list with nothing to install.
+pub fn parse(bytes: &[u8]) -> Result<List, String> {
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
         .map_err(|_| "the list is not text".to_owned())?;
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let mut lines = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
     if lines.next() != Some("claude-code-ok: 1") {
         return Err("the address did not give a list of checked versions".into());
     }
-    let (mut versions, mut withdrawn) = (Vec::new(), Vec::new());
-    for line in lines {
-        let Some((key, value)) = line.split_once(':') else { continue };
-        let into = match key.trim() {
-            "ok" => &mut versions,
-            "withdrawn" => &mut withdrawn,
-            _ => continue,
-        };
-        into.push(Version::parse(value.trim()).map_err(|_| "the list names something that is not a version")?);
+    let mut list = List::default();
+    for text in lines {
+        match line(text) {
+            Line::Skip => {}
+            Line::Ok(v) => list.passed.push(v),
+            Line::Withdrawn(v) => list.withdrawn.push(v),
+            Line::Bad => return Err("the list names something that is not a version".into()),
+        }
     }
-    versions.retain(|v| !withdrawn.contains(v));
-    versions.sort();
-    versions.dedup();
-    if versions.is_empty() {
-        return Err("the list names no version that counts".into());
-    }
-    Ok(versions)
+    list.withdrawn.sort();
+    list.withdrawn.dedup();
+    let withdrawn = list.withdrawn.clone();
+    list.passed.retain(|v| !withdrawn.contains(v));
+    list.passed.sort();
+    list.passed.dedup();
+    Ok(list)
 }
 
 /// The version to install: the newest passed one, when it is newer than the installed one.
@@ -84,6 +121,9 @@ pub struct Remembered {
     pub base: String,
     pub checked_ms: u64,
     pub passed: Vec<Version>,
+    /// Every version a list from `base` has named as withdrawn, kept as long as the base stays:
+    /// never offered or installed again, even from an older list.
+    pub withdrawn: Vec<Version>,
     /// The installed version as last read, with the program it was read from.
     pub installed: Option<(Version, Stamp)>,
     /// The `claude.exe` first on the PATH that is not the native install, once it was said.
@@ -98,6 +138,10 @@ impl Remembered {
         let v: Value = serde_json::from_slice(&bytes).ok()?;
         let passed =
             v["passed"].as_array()?.iter().filter_map(|s| Version::parse(s.as_str()?).ok()).collect::<Vec<_>>();
+        let withdrawn = v["withdrawn"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|s| Version::parse(s.as_str()?).ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
         let installed = (|| {
             let i = &v["installed"];
             let version = Version::parse(i["version"].as_str()?).ok()?;
@@ -112,6 +156,7 @@ impl Remembered {
             base: v["base"].as_str()?.to_owned(),
             checked_ms: v["checkedMs"].as_u64()?,
             passed,
+            withdrawn,
             installed,
             not_native: v["notNative"].as_str().map(str::to_owned),
             unreadable: v["unreadable"].as_str().map(str::to_owned),
@@ -127,6 +172,7 @@ impl Remembered {
             "base": self.base,
             "checkedMs": self.checked_ms,
             "passed": self.passed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "withdrawn": self.withdrawn.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "installed": installed,
             "notNative": self.not_native,
             "unreadable": self.unreadable,
@@ -138,13 +184,33 @@ impl Remembered {
         claude_switch_core::write_app_file(path, &bytes).map_err(|e| e.to_string())
     }
 
-    /// The passed versions, when they were read from `base` less than [`FRESH_MS`] ago.
+    /// The passed versions, when they were read from `base` less than [`FRESH_MS`] ago (an
+    /// empty list counts: it was read, and nothing in it counted).
     pub fn fresh(&self, base: &str, now_ms: u64) -> Option<&[Version]> {
-        (self.base == base
-            && self.checked_ms <= now_ms
-            && now_ms - self.checked_ms < FRESH_MS
-            && !self.passed.is_empty())
-        .then_some(self.passed.as_slice())
+        (!base.is_empty() && self.base == base && self.checked_ms <= now_ms && now_ms - self.checked_ms < FRESH_MS)
+            .then_some(self.passed.as_slice())
+    }
+
+    /// The withdrawn versions seen from `base` (none from another base).
+    pub fn withdrawn_from(&self, base: &str) -> &[Version] {
+        if self.base == base { &self.withdrawn } else { &[] }
+    }
+
+    /// A list read now from `base` taken in: its versions, and every withdrawn one seen from that
+    /// base so far (a new base starts afresh).
+    pub fn took(&mut self, base: &str, now_ms: u64, list: &List) {
+        if self.base != base {
+            self.withdrawn.clear();
+        }
+        for v in &list.withdrawn {
+            if !self.withdrawn.contains(v) {
+                self.withdrawn.push(v.clone());
+            }
+        }
+        self.withdrawn.sort();
+        let gone = self.withdrawn.clone();
+        self.passed = list.passed.iter().filter(|v| !gone.contains(v)).cloned().collect();
+        (self.base, self.checked_ms) = (base.to_owned(), now_ms);
     }
 
     /// The installed version read before, when the program is still the same file.
@@ -164,24 +230,59 @@ mod tests {
     #[test]
     fn the_list_reads_its_versions_in_order_and_refuses_anything_else() {
         let text = "\u{feff}claude-code-ok: 1\nupdated: 2026-12-02\n# a note\nok: 2.1.340\nok: 2.1.333\nok: 2.1.333\nlater: x\n";
-        assert_eq!(parse(text.as_bytes()).unwrap(), [v("2.1.333"), v("2.1.340")]);
-        assert_eq!(parse(b"claude-code-ok: 1\r\nok: 2.1.335-beta.1\r\n").unwrap(), [v("2.1.335-beta.1")]);
+        assert_eq!(parse(text.as_bytes()).unwrap().passed, [v("2.1.333"), v("2.1.340")]);
+        assert_eq!(parse(b"claude-code-ok: 1\r\nok: 2.1.335-beta.1\r\n").unwrap().passed, [v("2.1.335-beta.1")]);
         // A withdrawn version never counts, before or after its `ok:` line.
         let withdrawn = "claude-code-ok: 1\nwithdrawn: 2.1.335\nok: 2.1.333\nok: 2.1.335\n";
-        assert_eq!(parse(withdrawn.as_bytes()).unwrap(), [v("2.1.333")]);
-        assert!(parse(b"claude-code-ok: 1\nok: 2.1.335\nwithdrawn: 2.1.335\n").is_err(), "nothing left");
+        let list = parse(withdrawn.as_bytes()).unwrap();
+        assert_eq!((list.passed, list.withdrawn), (vec![v("2.1.333")], vec![v("2.1.335")]));
+        // Nothing that counts is a list with nothing to install, not a refused one.
+        let none = parse(b"claude-code-ok: 1\nok: 2.1.335\nwithdrawn: 2.1.335\n").unwrap();
+        assert_eq!((none.passed.len(), none.withdrawn.len()), (0, 1));
+        assert_eq!(parse(b"claude-code-ok: 1\n").unwrap(), List::default());
         assert!(parse(b"claude-code-ok: 1\nok: 2.1.333\nwithdrawn: soon\n").is_err());
         for bad in [
             "",
             "<html>Not Found</html>",
             "claude-code-ok: 2\nok: 2.1.333\n",
             "ok: 2.1.333\n",
-            "claude-code-ok: 1\n",
             "claude-code-ok: 1\nok: 2.1\n",
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad:?}");
         }
         assert!(parse(&[0xff, 0xfe]).is_err());
+    }
+
+    /// The grammar's shared vectors (tools/claude-code-ok-grammar.txt), which the writer and the
+    /// Forgejo mirror are tested against too.
+    #[test]
+    fn the_list_follows_the_shared_grammar_vectors() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/claude-code-ok-grammar.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut seen = 0;
+        for vector in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            if let Some(rest) = vector.strip_prefix("version ") {
+                let (expect, value) = rest.split_once(' ').unwrap();
+                assert_eq!(Version::parse(value).is_ok(), expect == "ok", "{vector}");
+            } else if let Some(rest) = vector.strip_prefix("line ") {
+                let (expect, written) = rest.split_once('|').unwrap();
+                let written = written.strip_prefix(' ').unwrap_or(written);
+                let want = match expect.trim() {
+                    "skip" => Line::Skip,
+                    "bad" => Line::Bad,
+                    e => match e.split_once('=').unwrap() {
+                        ("ok", x) => Line::Ok(v(x)),
+                        ("withdrawn", x) => Line::Withdrawn(v(x)),
+                        _ => panic!("{vector}"),
+                    },
+                };
+                assert_eq!(line(written), want, "{vector}");
+            } else {
+                panic!("not a vector: {vector}");
+            }
+            seen += 1;
+        }
+        assert!(seen > 40, "{seen}");
     }
 
     #[test]
@@ -216,6 +317,7 @@ mod tests {
             passed: vec![v("2.1.333"), v("2.1.335")],
             installed: Some((v("2.1.333"), stamp.clone())),
             not_native: Some("C:/elsewhere/claude.exe".into()),
+            withdrawn: vec![v("2.1.334")],
             unreadable: Some(stamp.key()),
         };
         r.write(&path).unwrap();
