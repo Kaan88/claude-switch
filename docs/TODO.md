@@ -2426,3 +2426,21 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - The `get_settings` reply already shows `disableAutoMode`; use it to skip Auto without the first refusal.
 - No test covers the skip flag being cleared by `/clear` (Init in the Resetting phase).
 - The new Auto fixtures keep a temp `user_output_styles_dir`; `redact.py` could normalise it like the others.
+
+## Left from the JSON terminal switch review
+
+- A move waits for the JSON process to exit without a word (`tab_memory.rs:388`); after `LEAVE_WAIT`, say on the tab
+  that it waits for background work and that closing the tab ends it.
+- A foreground subagent of the running turn counts as background work (`stream_tab.rs:548`), so the dialog drops
+  "Stop the turn and switch" during any turn that uses Task; count only backgrounded agents.
+- While a switch waits, the app wakes every second and refreshes the transcript (`stream_tab.rs:826, 902`); back off
+  once the turn is over.
+- A hidden tab can lose its waiting switch with a 4-second notice nobody sees (`stream_tab.rs:614`); keep that notice
+  until the tab is shown.
+- Background entries clear only on `task_notification` (`crates/stream/src/session.rs:872`); also clear on
+  `task_updated` with a final status, and test with a recorded fixture.
+- A switch fires at turn end even while the user is typing in the composer; hold it while there are recent keystrokes.
+- The dialog keeps "a turn runs" and Stop after the turn ended while it is open (`stream_tab.rs:816`).
+- An asleep JSON tab's composer chip shows "Terminal ▴" and opens a drawer it does not have (`composer.rs:752`).
+- Not covered by tests: a permission or question card pending at turn end with a switch waiting, sleep blocked while
+  a switch waits, Escape in the dialog.
