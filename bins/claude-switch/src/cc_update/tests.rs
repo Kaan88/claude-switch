@@ -346,6 +346,12 @@ fn changing_the_update_setting_or_address_discards_the_install_waiting_for_a_dia
         } else {
             app.config.updates.claude_code = false;
         }
+        assert_eq!(app.cc_update_bar_text(Instant::now()).as_deref(), Some("Your tabs open after this dialog closes."));
+        app.ask_new_session();
+        assert_eq!(
+            app.cc_update_bar_text(Instant::now()).as_deref(),
+            Some("Your tabs and New session open after this dialog closes.")
+        );
         app.dialog = None;
         until_released(&mut app);
         assert_eq!(calls(&dir), ["--version"]);

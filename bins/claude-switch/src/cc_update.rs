@@ -664,36 +664,45 @@ impl AppState {
 
     /// The bar where the tabs appear while the check holds them; the top below it.
     pub fn draw_cc_update_bar(&mut self, p: &mut Painter, top: f32, w: f32, now: Instant) -> f32 {
-        let text = match &self.cc_update.phase {
-            Phase::Looking { started, .. } => {
-                let left = LOOKUP_LIMIT.as_secs().saturating_sub(now.saturating_duration_since(*started).as_secs());
-                format!(
-                    "Checking for a checked Claude Code update… {}",
-                    if left > 0 { format!("{left} s") } else { "…".into() }
-                )
-            }
-            Phase::Ready { version, base, .. }
-                if self.config.updates.claude_code && self.config.updates.base == *base =>
-            {
-                format!("Claude Code {version} passed the check and is installed once this dialog closes.")
-            }
-            _ => return top,
-        };
-        let after = match (
-            self.cc_update.queued.contains(&Queued::Restore) || self.restore_waits_for_check(),
-            self.cc_update.queued.contains(&Queued::NewSession),
-        ) {
-            (true, true) => " Your tabs and New session open after it.",
-            (true, false) => " Your tabs open after it.",
-            (false, true) => " New session opens after it.",
-            (false, false) => "",
-        };
+        let Some(text) = self.cc_update_bar_text(now) else { return top };
         let pal = *self.pal();
         let r = Rect::new(0.0, top, w, 32.0);
         p.fill(r, pal.bar);
         p.fill(Rect::new(r.x, r.bottom() - p.px(), r.w, p.px()), pal.line);
-        p.text(Face::Ui, 12.5, 14.0, r.cy(), &format!("{text}{after}"), pal.muted, (w - 28.0).max(0.0));
+        p.text(Face::Ui, 12.5, 14.0, r.cy(), &text, pal.muted, (w - 28.0).max(0.0));
         r.bottom()
+    }
+
+    fn cc_update_bar_text(&self, now: Instant) -> Option<String> {
+        let update = match &self.cc_update.phase {
+            Phase::Looking { started, .. } => {
+                let left = LOOKUP_LIMIT.as_secs().saturating_sub(now.saturating_duration_since(*started).as_secs());
+                Some(format!(
+                    "Checking for a checked Claude Code update… {}",
+                    if left > 0 { format!("{left} s") } else { "…".into() }
+                ))
+            }
+            Phase::Ready { version, base, .. }
+                if self.config.updates.claude_code && self.config.updates.base == *base =>
+            {
+                Some(format!("Claude Code {version} passed the check and is installed once this dialog closes."))
+            }
+            Phase::Ready { .. } => None,
+            _ => return None,
+        };
+        let waiting = match (
+            self.cc_update.queued.contains(&Queued::Restore) || self.restore_waits_for_check(),
+            self.cc_update.queued.contains(&Queued::NewSession),
+        ) {
+            (true, true) => "Your tabs and New session open",
+            (true, false) => "Your tabs open",
+            (false, true) => "New session opens",
+            (false, false) => return update,
+        };
+        Some(match update {
+            Some(update) => format!("{update} {waiting} after it."),
+            None => format!("{waiting} after this dialog closes."),
+        })
     }
 
     /// Tabs reopen by themselves (Always) once the check ends.
