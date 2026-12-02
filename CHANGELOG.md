@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **JSON mode: Chat can talk to Claude Code directly.** Settings › Chat › "Directly (JSON)" runs a
+  Chat tab's Claude Code over its stream protocol instead of reading its terminal. Off by default; it
+  becomes the default only when fully built. It has a queue with Cancel and Send now, Stop that ends
+  only the turn and gives queued text back, permission and question cards, pictures, rewind, the
+  model and effort chips, goals and handovers. It does not have MCP tasks: Claude Code turns them off
+  outside its terminal, so a long MCP tool holds the turn (see the warning below).
+- **JSON tabs run on every Claude Code version the compatibility check passed**, the same list the
+  start-up update uses, not only on the version they were built with. A withdrawn version is refused,
+  and a refused tab names the version and says how to reopen it in the terminal.
+- **Auto mode in JSON tabs.** The permission chip cycles Default, Accept edits, Plan, Auto, as the
+  terminal's Shift+Tab does. If Claude Code refuses Auto (turned off in its settings), Chat says so
+  and skips Auto for that session.
+- **Switching a JSON tab to the terminal during a turn asks.** "Switch when the turn ends" (the
+  default), "Stop the turn and switch", or Cancel; background work is never stopped, and while it
+  runs only waiting is offered. The composer's Terminal chip does the same as the layout button, and
+  the "Not moved" notice goes after a few seconds.
+- **MCP task cards name their worker.** A `workers/run` job's card shows the worker, effort and job
+  label (never the prompt), and expands to its folder, status, times and the first lines of the
+  result.
+- **Chat's panel tabs look like Session view's**, pills with a count badge, and the panel has a real
+  scrollbar: wider on hover, draggable, a click on the track moves a page.
+- **JSON tab fixes.** A folder typed or picked with a trailing backslash no longer leaves a new tab
+  on "Reading the conversation…" with "os error 3"; that line no longer overlaps "Working…"; a JSON
+  tab takes Claude Code's session title; a permission request declined because its tab was closed is
+  explained when the tab opens again.
+- **Usage warnings come once.** A reset time that moves by a second no longer counts as a new window.
+
 - Worker task cards in Session view and Chat show the worker, effort and job label. Click the
   detail line to see the directory, timing, status, result preview and available actions.
 
