@@ -42,7 +42,8 @@
 - Development: the daily Claude Code compatibility check signs in with a subscription token
   (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) when the repository has one, and with the
   API key otherwise (`recorder compat --oauth-token-env`); neither ever reaches the build, and the
-  recorder replaces any copy of it in what it uploads.
+  recorder replaces any copy of it in what it uploads. JSON-mode recordings that run past their
+  time limit are said in the version's issue as "did not finish", once per version.
 
 ## 0.1.11 (2026-12-01)
 

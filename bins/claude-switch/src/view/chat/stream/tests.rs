@@ -1266,7 +1266,8 @@ fn a_timed_out_rewind_holds_the_tab_until_its_late_answer_whose_text_never_repla
     let conversation = rewind_conversation_only(&mut app, &fake, "two");
     let later = Instant::now() + std::time::Duration::from_secs(30);
     super::drain(tab(&mut app), later, true, true);
-    assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("Nothing is sent until it answers")));
+    assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("Nothing is sent until it answers")
+        && e.contains("If it never answers, close the tab to free it.")));
     // Claude Code may still cut the conversation: nothing goes, no other rewind starts.
     assert_eq!(
         tab(&mut app).pane.as_ref().unwrap().chat.stream_gate,

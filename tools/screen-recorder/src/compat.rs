@@ -1578,8 +1578,21 @@ mod tests {
     }
 
     /// The outputs the overall step writes for these three results (empty: the step wrote none),
-    /// by running its script in PowerShell as the runner does.
+    /// by running its script in PowerShell as the runner does. The JSON step ended as GitHub says
+    /// a step that wrote no result did: skipped (the default here) or failed (its time limit).
     fn overall_outputs(screens: &str, names: &str, json: &str) -> std::collections::BTreeMap<String, String> {
+        overall_run(screens, names, json, if json.is_empty() { "skipped" } else { "success" }, None).0
+    }
+
+    /// As `overall_outputs`, with the JSON step's outcome and the script it was recording when it
+    /// was ended (`json-running.txt`); also the report the step leaves.
+    fn overall_run(
+        screens: &str,
+        names: &str,
+        json: &str,
+        outcome: &str,
+        running: Option<&str>,
+    ) -> (std::collections::BTreeMap<String, String>, String) {
         let text = workflow();
         let steps = steps(&text);
         let overall = steps.iter().find(|s| s.contains("id: overall")).expect("an overall result");
@@ -1587,6 +1600,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rec-overall-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(dir.join("cli-compat")).unwrap();
         std::fs::write(dir.join("cli-compat").join("report.md"), "").unwrap();
+        if let Some(script) = running {
+            std::fs::write(dir.join("cli-compat").join("json-running.txt"), script).unwrap();
+        }
         let file = dir.join("overall.ps1");
         std::fs::write(&file, script(overall)).unwrap();
         let out = dir.join("output.txt");
@@ -1596,6 +1612,7 @@ mod tests {
             .env("SCREENS", screens)
             .env("NAMES", names)
             .env("JSON", json)
+            .env("JSON_OUTCOME", outcome)
             .env("GITHUB_OUTPUT", &out)
             .env("RUNNER_TEMP", &dir)
             .stdout(std::process::Stdio::null())
@@ -1603,11 +1620,99 @@ mod tests {
             .expect("pwsh, which the workflow's Windows runner has, runs the step's script");
         assert!(status.success(), "the step's script fails for {screens:?} {names:?} {json:?}");
         let text = std::fs::read_to_string(&out).unwrap_or_default();
+        let report = std::fs::read_to_string(dir.join("cli-compat").join("report.md")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        text.lines()
+        let outputs = text
+            .lines()
             .filter_map(|l| l.split_once('='))
             .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-            .collect()
+            .collect();
+        (outputs, report)
+    }
+
+    #[test]
+    fn a_json_step_that_hung_is_reported_in_the_issue_but_writes_no_marker() {
+        // Ended at its limit while recording `rewind`, after the screens and the names finished.
+        let (out, report) = overall_run("ok", "ok", "", "failure", Some("rewind\n"));
+        assert_eq!(
+            (out["issue"].as_str(), out["hang"].as_str(), out["unfinished"].as_str(), out["result"].as_str()),
+            ("true", "true", "true", "error"),
+            "an issue, and still no marker (the job fails)"
+        );
+        assert!(report.contains("## JSON mode: did not finish"), "{report}");
+        assert!(report.contains("while recording `rewind`"), "{report}");
+        // With a finding of the screens beside it, the same.
+        assert_eq!(overall_run("mismatch", "ok", "", "failure", None).0["issue"], "true");
+        // Skipped or cancelled is no hang; nor is a hang of the screens' step (nothing after it ran).
+        for (screens, names, outcome) in [("ok", "ok", "skipped"), ("ok", "ok", "cancelled"), ("", "", "skipped")] {
+            let (out, report) = overall_run(screens, names, "", outcome, None);
+            assert_eq!((out["issue"].as_str(), out["hang"].as_str()), ("false", "false"), "{screens} {outcome}");
+            assert!(!report.contains("did not finish"));
+        }
+        // A name that is not a script's is not put into the issue.
+        let (_, report) = overall_run("ok", "ok", "", "failure", Some("`@someone`"));
+        assert!(report.contains("were ended.") && !report.contains("someone"), "{report}");
+        // The step records which script runs, and forgets it when the loop is done.
+        let text = workflow();
+        let json = steps(&text).into_iter().find(|s| s.contains("id: json")).expect("the JSON step");
+        assert!(json.contains("Set-Content -LiteralPath $running -Value $script"));
+        assert!(json.contains("Remove-Item -LiteralPath $running -ErrorAction Ignore"));
+        let overall = steps(&text).into_iter().find(|s| s.contains("id: overall")).unwrap();
+        assert!(overall.contains("JSON_OUTCOME: ${{ steps.json.outcome }}"));
+    }
+
+    /// The issue step's script run with `gh` stood in for: `issues` is what `gh issue list` gives,
+    /// `seen` what `gh issue view` gives. The `gh` calls it made, without their options.
+    fn issue_calls(hang: bool, issues: &str, seen: &str) -> Vec<String> {
+        let text = workflow();
+        let steps = steps(&text);
+        let step = steps.iter().find(|s| s.contains("Open or update the issue")).expect("the issue step");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-issue-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.md"), "## JSON mode: did not finish\n").unwrap();
+        let stub = "function gh { $a = $args -join ' '; Add-Content -LiteralPath $env:GH_LOG -Value $a; \
+                    $global:LASTEXITCODE = 0; if ($a -like 'issue list*') { $env:GH_LIST } \
+                    elseif ($a -like 'issue view*') { $env:GH_VIEW } }\n";
+        let file = dir.join("issue.ps1");
+        std::fs::write(&file, format!("{stub}{}", script(step))).unwrap();
+        let log = dir.join("gh.log");
+        let status = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&file)
+            .env("GH_LOG", &log)
+            .env("GH_LIST", issues)
+            .env("GH_VIEW", seen)
+            .env("HANG", if hang { "true" } else { "false" })
+            .env("VERSION", "9.9.9")
+            .env("OUT", &dir)
+            .env("RUN_URL", "https://example.invalid/run")
+            .env("RUNNER_TEMP", &dir)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("pwsh runs the step's script");
+        assert!(status.success(), "the issue step fails");
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        calls.lines().map(|l| l.split(" --").next().unwrap_or(l).trim().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_hang_is_said_once_per_version_and_other_reports_as_before() {
+        let title = "Chat: screens changed in Claude Code 9.9.9";
+        let closed = format!(r#"[{{"number":7,"title":"{title}","state":"CLOSED"}}]"#);
+        let open = format!(r#"[{{"number":7,"title":"{title}","state":"OPEN"}}]"#);
+        let said = r###"{"body":"x","comments":[{"body":"## JSON mode: did not finish, at rewind"}]}"###;
+        let unsaid = r#"{"body":"x","comments":[{"body":"looked at it"}]}"#;
+        // No issue yet: it is opened.
+        assert_eq!(issue_calls(true, "[]", "")[1..], ["issue create"]);
+        // Open: its body is rewritten, which notifies nobody.
+        assert_eq!(issue_calls(true, &open, "")[1..], ["issue edit 7"]);
+        // Closed: the hang is commented once; when it was said already, nothing more.
+        assert_eq!(issue_calls(true, &closed, unsaid)[1..], ["issue view 7", "issue comment 7"]);
+        assert_eq!(issue_calls(true, &closed, said)[1..], ["issue view 7"]);
+        // Another report on a closed issue is commented, as before.
+        assert_eq!(issue_calls(false, &closed, said)[1..], ["issue comment 7"]);
     }
 
     #[test]
@@ -1618,7 +1723,8 @@ mod tests {
         };
         // The screens' recording timed out: the names and the JSON recordings were skipped.
         assert_eq!(issue("", "", ""), ("false".into(), "true".into(), "error".into()));
-        // The JSON recordings timed out after the rest passed, or found a change.
+        // The JSON recordings were skipped after the rest passed, or found a change (a hang of
+        // that step, which opens the issue, is `a_json_step_that_hung_...`).
         assert_eq!(issue("ok", "ok", ""), ("false".into(), "true".into(), "error".into()));
         assert_eq!(issue("mismatch", "ok", ""), ("false".into(), "true".into(), "error".into()));
         // Every step finished: a finding, or a JSON check that ran but could not check whole,

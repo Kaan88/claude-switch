@@ -1215,6 +1215,8 @@ Built:
   request without its answer still counts as on its way (second review, 2026-12-02): Claude Code
   may still be restoring or cutting, so nothing is sent and no other rewind starts until its
   late answer or the process's end (`Session::rewinding`; a preview, a dry run, does not hold).
+  The notice says so, and that closing the tab frees it if no answer ever comes (review,
+  2026-12-02).
 - **File checkpointing:** a JSON tab starts with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`
   (what the Agent SDK's `enableFileCheckpointing` sets): under `-p` Claude Code backs files up
   only with it; the terminal does by default. The recorder sets it too.
@@ -1410,12 +1412,11 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   and what it and its descendants started, so a process of the job whose parent is gone (its pid
   not listed, or reused outside the job) is ended under the same rule (a console program, on
   Claude Code's console or a hidden one, nothing with a window at or below it); a parent still
-  there that is spared spares what it started. Tested from process lists (`spare`) and with a
-  real `cmd /c start /b` orphan (`tests/child.rs`, fails on the old rule).
-  Tested: the rule from process lists (`spare`), the windowless grandchild against real processes
-  (`tests/child.rs`), and a console window with the shell that started it spared (ignored, as it
-  opens a window; run by hand on 2026-12-02: passes, and fails on the old rule, which ended the
-  shell).
+  there that is spared spares what it started. Tested: the rule from process lists (`spare`);
+  against real processes (`tests/child.rs`), the windowless grandchild and a `cmd /c start /b`
+  orphan (which fails on the old rule); and a console window with the shell that started it
+  spared (ignored, as it opens a window; run by hand on 2026-12-02: passes, and fails on the old
+  rule, which ended the shell).
 - **"The tab's program" is the terminal's `Term::program`, not `Tab::program()` at 38 sites.**
   A stream tab's empty `Term` holds the stream process, so `Term::running()` and `Term::pid()`
   answer for it everywhere at once. This keeps the change to files another branch edits at the
@@ -1503,6 +1504,15 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   empty value as false); the job still failed on the timed-out step, so no marker was written.
   Tested by running the step's own script in PowerShell for each case (`recorder`'s
   `a_check_that_did_not_finish_opens_no_issue_and_fails_the_job_so_no_marker_is_written`).
+  One exception since the third review (2026-12-02): the JSON recordings running past their
+  step's limit after the screens and the names finished (the step's outcome `failure` with no
+  result: `hang`) is said in the version's issue as "## JSON mode: did not finish", naming the
+  script that was being recorded (`json-running.txt`, written before each script), once per
+  version: an open issue's body is rewritten (no notification), a closed one gets the comment
+  only when neither its body nor a comment says it yet. It still writes no marker and fails the
+  job, so the version is checked again. Tested the same way, with `gh` stood in for
+  (`a_json_step_that_hung_is_reported_in_the_issue_but_writes_no_marker`,
+  `a_hang_is_said_once_per_version_and_other_reports_as_before`).
 - **The stream expectations are a table in Rust** (`compat::expected`), not files under
   `tools/screen-recorder/stream/expect/`: they are a few facts per script, and the same code reads
   the fixtures in the crate's tests and the new recordings in CI.

@@ -447,6 +447,11 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Defects noticed
 
+- **A flaky test:** `resume_tabs::autosave::tests::a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_process_ends`
+  (`resume_tabs_autosave_tests.rs:1514`, a real `cmd.exe` pty) fails about one run in four, alone
+  or in the whole suite (`resume_id` still `None` once the record came), on code `round3` did not
+  touch (seen 2026-12-02). Not looked into.
+
 - **Auto Handover (switch compact) in daily use (owner, 2026-12-01), three faults:**
   - It starts well before the 40% threshold and breaks ongoing work. Find what it measures
     against (the window size it assumes, the `[1m]` and configured-window cases below, the

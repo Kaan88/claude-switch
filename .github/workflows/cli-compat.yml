@@ -284,7 +284,11 @@ jobs:
           $env:CLAUDE_CONFIG_DIR = $config
           $rec = 'tools\screen-recorder\target\debug\recorder.exe'
           $unfinished = @()
+          # The script being recorded, for the issue when this step passes its limit and is ended
+          # (it then writes nothing more; "Overall result" reads it).
+          $running = Join-Path $env:OUT 'json-running.txt'
           foreach ($script in 'plain', 'sends', 'permission-allow', 'permission-deny', 'question', 'clear', 'stop', 'picture', 'rewind') {
+            Set-Content -LiteralPath $running -Value $script
             $work = Join-Path $scratch "work-$script"
             New-Item -ItemType Directory -Force $work | Out-Null
             $files = "tools\screen-recorder\stream\files\$script"
@@ -296,6 +300,7 @@ jobs:
             }
           }
           Remove-Item Env:REC_ENV
+          Remove-Item -LiteralPath $running -ErrorAction Ignore
           $report = Join-Path $out 'report.md'
           & $rec stream-check $out $report
           $code = $LASTEXITCODE
@@ -326,7 +331,10 @@ jobs:
       # A step that did not finish (it timed out, was cancelled, or was skipped after one that
       # did) wrote no result: nothing was found either way, so no issue is opened for it (a hang
       # of the runner is not a changed screen); the job fails, no marker is written, and the
-      # version is checked again on the next run.
+      # version is checked again on the next run. One exception: the JSON recordings ran past
+      # their step's limit after the screens and the names finished (`hang`). That is said in the
+      # version's issue as "did not finish", once per version (the issue step does not comment it
+      # again), and still writes no marker.
       - name: Overall result
         id: overall
         if: always() && steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
@@ -334,11 +342,15 @@ jobs:
           SCREENS: ${{ steps.run.outputs.result }}
           NAMES: ${{ steps.names.outputs.result }}
           JSON: ${{ steps.json.outputs.result }}
+          JSON_OUTCOME: ${{ steps.json.outcome }}
         run: |
           # An empty result is a step that did not finish: counted explicitly (PowerShell reads
           # an array holding one empty value as false, so one alone used to read as `ok`).
           $results = @([string]$env:SCREENS, [string]$env:NAMES, [string]$env:JSON)
           $unfinished = @($results | Where-Object { $_ -eq '' }).Count -gt 0
+          # The JSON recordings were ended at their step's limit (a failed step with no result;
+          # a skipped or cancelled one is no hang) after the screens and the names finished.
+          $hang = ([string]$env:SCREENS -ne '') -and ([string]$env:NAMES -ne '') -and ([string]$env:JSON -eq '') -and ($env:JSON_OUTCOME -eq 'failure')
           $bad = @($results | Where-Object { $_ -ne 'ok' -and $_ -ne 'mismatch' }).Count -gt 0
           $result = if ($bad) { 'error' } elseif ($results -contains 'mismatch') { 'mismatch' } else { 'ok' }
           "Screens: $env:SCREENS; names: $env:NAMES; JSON recordings: $env:JSON; overall: $result"
@@ -346,9 +358,20 @@ jobs:
           $json = @(@([string]$env:NAMES, [string]$env:JSON) | Where-Object { $_ -ne 'ok' -and $_ -ne 'mismatch' }).Count -gt 0
           "json-error=$(if ($json) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
           "unfinished=$(if ($unfinished) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
-          $issue = (-not $unfinished) -and (($results -contains 'mismatch') -or $json)
+          $issue = ((-not $unfinished) -and (($results -contains 'mismatch') -or $json)) -or $hang
           "issue=$(if ($issue) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
-          if ($unfinished) { "::warning::A check did not finish (timed out, cancelled or skipped): no issue is opened, and the version is checked again." }
+          "hang=$(if ($hang) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+          if ($hang) {
+            $file = Join-Path $env:RUNNER_TEMP 'cli-compat\json-running.txt'
+            $at = if (Test-Path -LiteralPath $file) { "$(Get-Content -LiteralPath $file -TotalCount 1)".Trim() } else { '' }
+            $where = if ($at -match '^[a-z-]+$') { " while recording ``$at`` (the scripts after it were not recorded)" } else { '' }
+            @('', '## JSON mode: did not finish', '',
+              "The JSON-mode recordings ran past their step's limit and were ended$where. Nothing of JSON mode was checked whole, so this version is not marked as checked and is checked again on each run; this is said here once per version.") |
+              Add-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'cli-compat\report.md')
+            "::warning::The JSON-mode recordings did not finish$where; the version's issue says so (once), and the version is checked again."
+          } elseif ($unfinished) {
+            "::warning::A check did not finish (timed out, cancelled or skipped): no issue is opened, and the version is checked again."
+          }
           if ($json -and -not $unfinished) {
             @('', '## JSON mode: not checked whole', '', "Names: $env:NAMES; recordings: $env:JSON.") |
               Add-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'cli-compat\report.md')
@@ -361,6 +384,7 @@ jobs:
           VERSION: ${{ steps.installed.outputs.version }}
           OUT: ${{ steps.run.outputs.out }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HANG: ${{ steps.overall.outputs.hang }}
         run: |
           $title = "Chat: screens changed in Claude Code $env:VERSION"
           $body = Join-Path $env:RUNNER_TEMP 'cli-compat-issue.md'
@@ -375,8 +399,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'gh issue list failed.' }
           $same = @($found | Where-Object { $_.title -eq $title })
           $issue = @($same | Where-Object { $_.state -eq 'OPEN' }) + $same | Select-Object -First 1
+          # A hang of the JSON recordings comes back every day (no marker is written): it is said
+          # once per version. An open issue's body is rewritten (no notification); a closed one
+          # gets the comment only when neither its body nor a comment says it yet.
+          $hung = '## JSON mode: did not finish'
           if ($issue -and $issue.state -eq 'OPEN') {
             gh issue edit $issue.number --body-file $body
+          } elseif ($issue -and $env:HANG -eq 'true' -and (& {
+              $seen = gh issue view $issue.number --json body,comments | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0) { throw 'gh issue view failed.' }
+              ("$($seen.body)".Contains($hung)) -or @($seen.comments | Where-Object { "$($_.body)".Contains($hung) }).Count -gt 0
+            })) {
+            "The issue already says that the JSON-mode recordings of Claude Code $env:VERSION did not finish: not said again."
+            $global:LASTEXITCODE = 0
           } elseif ($issue) {
             # Closed by someone who dealt with it: the new report goes there as a comment, and
             # the issue stays closed.

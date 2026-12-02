@@ -37,7 +37,7 @@ const NO_ID: &str = "Chat could not read this message's id from the transcript, 
 const NO_PREVIEW: &str = "Claude Code did not answer in time, so nothing was rewound.";
 /// The files or the conversation got no answer: Claude Code may still be doing it, so nothing
 /// is sent until it answers or ends (`Session::rewinding`).
-const NO_ANSWER: &str = "Claude Code did not answer the rewind in time. Nothing is sent until it answers; then check the conversation and the files.";
+const NO_ANSWER: &str = "Claude Code did not answer the rewind in time. Nothing is sent until it answers; then check the conversation and the files. If it never answers, close the tab to free it.";
 const PENDING: &str = "Claude Code has not answered the last rewind yet, so nothing was rewound.";
 const UNSEEN: &str =
     "Claude Code holds a later message than Chat shows, so nothing was rewound. Try again once it shows here.";

@@ -337,7 +337,11 @@ installed version is not recorded again each day. When states do not match, it o
 "Chat: screens changed in Claude Code <version>" with the report, or updates it when it is
 already open; when it was
 closed (the version was checked again after the cache let go of its marker), the report goes
-there as a comment and the issue stays closed. The run stays green with a warning. A run
+there as a comment and the issue stays closed. The run stays green with a warning. When the
+JSON-mode recordings run past their step's limit (after the screens and the names finished), the
+issue says "did not finish" with the script that was being recorded, once per version: a closed
+issue that already says it gets no comment again, and no marker is written, so the version is
+checked again on each run (and the job is red). A run
 that could not check anything (the key is refused, the check does not build, Claude Code does not
 start) is red and is tried again the next day.
 
