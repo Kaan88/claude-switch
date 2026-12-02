@@ -44,6 +44,12 @@ fn set(f: &mut Live) {
     f.app.set_goal(now, id, GOAL);
 }
 
+/// The goal as one whose first message went (the session knows it): for tests of what holds the
+/// reminders after it.
+fn first_went(f: &mut Live) {
+    f.tab().goal.as_mut().expect("a goal").assume_told();
+}
+
 fn goal(f: &mut Live) -> Goal {
     f.tab().goal.clone().expect("a goal")
 }
@@ -550,6 +556,7 @@ fn a_running_agent_holds_the_reminder_and_pauses_the_goal_when_the_wait_is_over(
     use claude_switch_core::transcript::Subagent;
     let mut f = live();
     set(&mut f);
+    first_went(&mut f);
     // The terminal's agent list, as the tick before read it, shows one running.
     let look = |f: &mut Live, after: Duration| {
         f.now += after;
@@ -705,10 +712,34 @@ fn a_shell_first_seen_between_goal_paste_and_echo_prevents_enter() {
 }
 
 #[test]
+fn the_first_message_is_typed_and_entered_while_a_shell_runs_and_only_the_next_waits() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        tool: ItemId { offset: 10, block: 0 },
+        id: "server".into(),
+        command: "server".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    set(&mut f);
+    // Pasted, entered on its echo: the running shell interrupts neither.
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
+    turn(&mut f, 100, "The server runs; the tests next.");
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).hold, Some("waiting for background work to report"));
+}
+
+#[test]
 fn a_shell_that_outlasts_the_goal_wait_pauses_the_goal_and_sends_nothing() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut f = live();
     set(&mut f);
+    first_went(&mut f);
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
         tool: ItemId { offset: 10, block: 0 },
         id: "server".into(),
@@ -952,6 +983,7 @@ fn a_waiting_signal_respects_the_floor_and_the_last_text_and_yields_to_user_inpu
 fn every_open_mcp_task_holds_the_goal_until_it_reports() {
     let mut f = live();
     set(&mut f);
+    first_went(&mut f);
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-one"), mcp_task(7, "k-two")];
     tick(&mut f, SECOND);
     assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
@@ -988,6 +1020,7 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
 fn resuming_an_mcp_pause_still_waits_for_the_job_to_report() {
     let mut f = live();
     set(&mut f);
+    first_went(&mut f);
     let model = &mut f.tab().pane.as_mut().unwrap().model;
     model.mcp_tasks = vec![mcp_task(5, "k-stale")];
     tick(&mut f, SECOND);
@@ -1165,7 +1198,9 @@ fn only_mcp_tasks_started_since_the_goal_was_set_hold_it_and_one_resume_is_enoug
 
 #[test]
 fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder() {
-    // Set while a turn runs that started an MCP task: the task holds the reminder.
+    // Set while a turn runs that started an MCP task (the owner's screenshot, 2026-12-02: "Goal ·
+    // 0 of 5", "waiting for background tasks to report" for good): the first message goes at the
+    // turn's end all the same, once; the task holds the reminders after it.
     let mut f = live();
     prompt(&mut f, 100, "Run the benchmarks in the background");
     f.show(WORKING_TOOL);
@@ -1177,8 +1212,15 @@ fn an_mcp_task_of_the_running_turn_or_of_the_users_own_turn_holds_the_reminder()
     );
     set(&mut f);
     assert!(!goal(&mut f).holds_mcp("k", 99) && goal(&mut f).holds_mcp("k", 100), "from the running turn's start");
+    assert!(goal(&mut f).first_due());
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "never into the running turn");
     answer(&mut f, 150, "Started the benchmarks.");
     idle(&mut f);
+    reminded(&mut f);
+    assert!(!goal(&mut f).first_due() && goal(&mut f).nudges == 1);
+    assert!(!tick(&mut f, SECOND * 5) && f.writes().is_empty(), "never twice");
+    turn(&mut f, 200, "The benchmarks still run.");
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
@@ -1209,6 +1251,7 @@ fn a_goal_waits_for_mcp_tasks_since_its_process_attached_not_for_older_ones() {
     answer(&mut f, 50, "Started a job.");
     f.tab().pane.as_mut().unwrap().attached_at = Some(30);
     set(&mut f);
+    first_went(&mut f);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
@@ -1326,6 +1369,7 @@ fn a_status_line_before_a_tool_call_or_a_thinking_only_end_is_not_the_turns_word
 fn an_edit_still_waits_for_the_original_task_after_another_job_reports() {
     let mut f = live();
     set(&mut f);
+    first_went(&mut f);
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-stuck")];
     tick(&mut f, SECOND);
     tick(&mut f, goal::BACKGROUND_WAIT);
@@ -1642,6 +1686,7 @@ fn review_launch_outside_chat_tail_still_holds_then_releases() {
     assert_eq!(reader.background_shells().len(), 1);
     assert!(reader.items().all(|(id, _)| id.offset > 0), "the launch made no item");
     set(&mut f);
+    first_went(&mut f);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty(), "the chat tail missed the launch");
     writeln!(file, "{}", json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}))

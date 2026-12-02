@@ -199,6 +199,21 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A goal set while a turn runs never reached the agent** (owner, 2026-12-02, screenshot: chip
+  "Goal · 0 of 5", "waiting for background tasks to report"; done on `round3`). The goal's first
+  message (`Goal::first_due`, ended by `Goal::sent`) now goes once at the first turn end after it
+  was set, even while shells, agents, MCP tasks, workflows or the watcher's process check hold:
+  in the goal's rules, in `goal_send` and in the echo stage (`GoalPaste::first`; a shell that
+  starts between paste and echo still interrupts it). Everything else still holds it (a turn on
+  the screen, a card, a draft, a send on its way, terminal keys, a subagent's view, the first
+  reading of a long transcript). Decided: a goal read back after a restart, or carried by a
+  handover whose document named it, counts as told; an edit keeps what the goal before it had;
+  Resume does not make a first message due again. Tests: core (the first message through
+  shells, agents and tasks, the gate still holding it, once only, the next one waiting and
+  pausing; who has been told), the window over recorded screens (paste, echo and Enter with a
+  shell running; the owner's case of a goal set during a turn with an MCP task), and a JSON tab
+  (one message at the turn's end, never into the turn, never twice). Not seen in the running app.
+
 - **A message from the user no longer pauses the goal** (owner, 2026-12-02: "don't pause goal when I
   write something"; done on `round3`). `Paused::User` is now Stop and Pause only. A message of the
   user's (`Goal::heard`, each counted once) leaves a running or waiting goal running with its
@@ -772,11 +787,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   unconverted, as most apps do; a picture stays reachable by Ctrl+V when the clipboard holds only a
   picture and by Attach… → Paste picture. The terminal view already pastes text on Ctrl+Shift+V.
 
-- **A goal set while a turn runs never reaches the agent** (owner, 2026-12-02, screenshot: chip
-  "Goal · 0 of 5", "waiting for background tasks to report"). The goal waits for background work
-  before its first message, so the agent is never told the goal. Wanted: the goal's first message
-  goes once at the first turn end after it was set, even while background work runs (it tells the
-  agent the goal and the status-line rule); only the reminders after it wait for background work.
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›
   Updates can point at it. Forgejo answers at `https://git.kweb.ovh/` (https; resolves to the LAN

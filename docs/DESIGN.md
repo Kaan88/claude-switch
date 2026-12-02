@@ -1924,6 +1924,22 @@ the terminal within the last three seconds; a subagent's conversation open in th
 then sends to that agent and the model holds its records: nothing is read or sent until ‹ Back);
 and anything else that keeps the input from reading idle.
 
+**The first message goes at the first turn end** (owner, 2026-12-02: a goal set while a turn ran
+showed "waiting for background tasks to report" for good, and the agent was never told the goal).
+The goal's first reminder, which tells the session the goal and the status line, goes once at the
+first turn end after the goal was set (or edited before it went), even while background work runs:
+shells, subagents, MCP tasks, workflows and background agents, and the handover watcher's process
+check, hold it neither in the goal's rules (`Goal::first_due`) nor in the send (`goal_send`) nor
+while its echo is awaited (the staged paste's `first`). Everything else still holds it: a turn on
+the screen (it is never typed into a turn), a card, a draft, a send of Chat's on its way, keys in
+the terminal, a subagent's conversation open, the window's first reading of a long transcript, and
+a shell or agent view that appears between the paste and its echo (a new turn's work). It is
+counted when Enter went on its echo, or in a JSON tab when the message was written, and never goes
+twice: `Goal::sent` ends it, a withdrawn paste (a delivery won the input) leaves it due, a failed
+one pauses the goal. Only the reminders after it wait for background work as below. A goal read
+back after a restart, or carried by a handover whose document named it, has been told already; an
+edit keeps what the goal before it had (an edited goal whose first message went waits for the work).
+
 **Background work.** After a turn ends, a running background shell holds the reminder: one the
 tab's own process launched (from where it first attached to the session on: its launch, a first
 verified read, or a `/clear` or `/resume` that found it; a `/resume` away and back keeps the first). A shell a process that is

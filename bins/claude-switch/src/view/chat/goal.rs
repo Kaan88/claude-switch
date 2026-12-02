@@ -1396,14 +1396,18 @@ impl AppState {
             return false; // Not verified as the goal's session right now: looked at again next tick.
         }
         let Some(tab) = self.tabs.get_mut(id) else { return false };
+        // The goal's first message goes while background work runs (owner, 2026-12-02); only the
+        // reminders after it wait for that work.
+        let first = tab.goal.as_ref().is_some_and(Goal::first_due);
         if !matches_session(tab, &session)
             || held(tab, now, true, false).is_some()
-            || work_hold(tab).is_some()
+            || !first && work_hold(tab).is_some()
             || tab.pane.as_ref().is_none_or(|p| {
                 p.model.agent.is_some()
-                    || agents_running(p)
-                    || live_shells(p).next().is_some()
-                    || tab.goal.as_ref().is_some_and(|g| mcp_holds(p, g))
+                    || !first
+                        && (agents_running(p)
+                            || live_shells(p).next().is_some()
+                            || tab.goal.as_ref().is_some_and(|g| mcp_holds(p, g)))
             })
         {
             return false;

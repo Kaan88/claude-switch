@@ -1057,8 +1057,10 @@ Not built yet: what Stages 4 to 7 list.
 
 Tested: a picture as an image block after the text; the mode chip's request and the label the
 stream's status gives; a tab rename as a request; the picker's list after `init`; the working
-line's words and timer; base64. **Not tested:** a goal's reminder in a JSON tab (the goal tests
-drive a terminal screen). **Never tried in the running app.**
+line's words and timer; base64; a goal's first message in a JSON tab, set while a turn with an
+MCP task runs: one message at the turn's end, never into the turn, never twice
+(`view/chat/stream/tests.rs`, 2026-12-02); Stop pausing a goal there. **Never tried in the
+running app.**
 
 - **Forks and handovers into a new tab** open as JSON tabs too (with the setting on, in the Chat
   layout): a launch that names its session (`--session-id`, a handover's new session, a fork's

@@ -942,16 +942,23 @@ impl AppState {
                     || pane.model.chat.delivery != wait.stamp.delivery
                     || !super::goal::matches_session(tab, &paste.session)
                     || paste.for_goal
-                        && tab.goal.as_ref().is_none_or(|g| !g.active() || super::goal::mcp_holds(pane, g))
+                        && tab
+                            .goal
+                            .as_ref()
+                            .is_none_or(|g| !g.active() || !paste.first && super::goal::mcp_holds(pane, g))
                     || tab.in_place.is_some()
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
                     || super::goal::live_shells(pane).any(|s| !paste.shells.contains(&s.tool))
-                    || super::goal::agents_running(pane)
-                    || super::goal::live_shells(pane).next().is_some()
-                    // Records not read yet are no interruption: the Enter waits for them (within
-                    // the echo's deadline) and the fresh records decide (review F33, 2026-12-01).
-                    || super::goal::current_sample(pane) && super::goal::work_hold(tab).is_some()
+                    // The goal's first message goes while background work runs (it was there when
+                    // the paste went); a shell new since the paste still interrupts it, above.
+                    || !paste.first
+                        && (super::goal::agents_running(pane)
+                            || super::goal::live_shells(pane).next().is_some()
+                            // Records not read yet are no interruption: the Enter waits for them
+                            // (within the echo's deadline) and the fresh records decide (review
+                            // F33, 2026-12-01).
+                            || super::goal::current_sample(pane) && super::goal::work_hold(tab).is_some())
                     || super::question::screens::list_has_keys(&tab.term.screen)
                     || super::question::screens::agent_shown(&tab.term.screen)
                     || chat.question.cli_agent.is_some()
@@ -2316,9 +2323,11 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         Some(session) => Some((session, false)),
         None => tab.goal.as_ref().filter(|_| echo_first).map(|goal| (goal.session.clone(), true)),
     };
+    let first = tab.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::first_due);
     let goal = session.map(|(session, for_goal)| GoalPaste {
         session,
         for_goal,
+        first: for_goal && first,
         shells: super::goal::live_shells(tab.pane.as_ref().unwrap()).map(|s| s.tool).collect(),
         marker: None,
         retry_on_clean: false,

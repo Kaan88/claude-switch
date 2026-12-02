@@ -304,6 +304,10 @@ pub struct Goal {
     /// once, and while the goal is blocked only one recorded after the BLOCKED turn's end is the
     /// answer.
     heard: Option<u64>,
+    /// The goal's first message (the reminder that tells the session the goal and the status
+    /// line) has gone. Until it has, it is due at the first turn end after the goal was set, even
+    /// while background work runs; only the reminders after it wait for that work.
+    told: bool,
     /// Where the transcript ended when the last reminder went: the next one needs that reminder
     /// recorded at or past it, and a turn end after it.
     sent: Option<u64>,
@@ -443,6 +447,7 @@ impl Goal {
             floor: Some(end),
             handover: None,
             heard: None,
+            told: false,
             sent: None,
             reply: None,
             background: None,
@@ -459,6 +464,8 @@ impl Goal {
     pub fn restored(text: &str, session: &str) -> Option<Self> {
         let mut goal = Self::new(text, session, 0, 0)?;
         goal.status = Status::Paused(Paused::Restored);
+        // The session heard it in an earlier run: after Resume it waits for background work.
+        goal.told = true;
         Some(goal)
     }
 
@@ -477,6 +484,8 @@ impl Goal {
             hold: None,
             floor: None,
             heard: None,
+            // A handover that named the goal told the new session; else its first reminder does.
+            told: told.is_some(),
             handover: told,
             sent: None,
             reply: None,
@@ -579,6 +588,9 @@ impl Goal {
         if old.session.eq_ignore_ascii_case(&self.session) {
             self.exposed = old.exposed;
             self.heard = old.heard;
+            // A goal whose first message went waits for background work with the edited text
+            // too; one whose first message is still due keeps it due.
+            self.told = old.told;
             self.mcp_wait.clone_from(&old.mcp_wait);
         }
         self
@@ -599,6 +611,7 @@ impl Goal {
         self.nudges = self.nudges.saturating_add(1);
         self.total = self.total.saturating_add(1);
         self.exposed = true;
+        self.told = true;
         self.sent = Some(end);
         self.reply = None;
         self.hold = None;
@@ -612,6 +625,20 @@ impl Goal {
     pub fn failed(&mut self) {
         self.status = Status::Paused(Paused::Failed);
         self.hold = None;
+    }
+
+    /// The goal's first message is still to go: it is due at the first turn end even while
+    /// background work runs (owner, 2026-12-02: a goal set during a turn waited for that work and
+    /// never reached the agent). Sent once: [`Goal::sent`] ends it.
+    pub fn first_due(&self) -> bool {
+        !self.told && self.sent.is_none() && self.status == Status::Active
+    }
+
+    /// For a window's tests that begin after the goal's first message: marks it gone without
+    /// sending it. Nothing in the app calls it.
+    #[doc(hidden)]
+    pub fn assume_told(&mut self) {
+        self.told = true;
     }
 
     /// "Goal · 2 of 5", "Goal paused · 2 of 5", "Goal blocked", "Goal met".
@@ -855,6 +882,22 @@ impl Goal {
             self.status = Status::Paused(Paused::Total);
             return Step::Wait;
         }
+        // The first message tells the session the goal: it goes at this turn end whatever runs in
+        // the background (a turn's work, a task notification's turn, shells, agents, MCP tasks and
+        // workflows). The gate below still holds it for a card, a draft or a turn on the screen.
+        // A first reading of a long transcript is no work: it still holds.
+        if self.first_due() {
+            self.background = None;
+            if f.scanning && f.work_hold.is_some() {
+                self.hold = f.work_hold;
+                return Step::Wait;
+            }
+            if let Some(hold) = f.hold {
+                self.hold = Some(hold);
+                return Step::Wait;
+            }
+            return Step::Send;
+        }
         if !mcp.is_empty() {
             for (id, at) in mcp {
                 self.mcp_wait.entry((id.to_owned(), at)).or_insert(now);
@@ -974,8 +1017,82 @@ mod tests {
         }
     }
 
+    /// A goal set where the transcript ends at 100, as one whose first message has gone (the
+    /// session knows it): what holds its reminders is what holds every reminder after the first.
     fn goal() -> Goal {
+        let mut goal = fresh();
+        goal.told = true;
+        goal
+    }
+
+    /// A goal just set: its first message is still due.
+    fn fresh() -> Goal {
         Goal::new("Make the tile cache tests pass", S, 100, 100).unwrap()
+    }
+
+    #[test]
+    fn the_first_message_goes_at_the_first_turn_end_whatever_runs_in_the_background_and_only_once() {
+        let now = Instant::now();
+        // Set while a turn runs that started a shell, an agent and an MCP task.
+        let (mut g, mut f) = (fresh(), facts());
+        assert!(g.first_due());
+        f.background = true;
+        f.agents = true;
+        f.mcp = &[("job", 120)];
+        f.work_hold = Some("a background shell runs");
+        assert_eq!(g.step(&f, now), Step::Wait, "not while the turn runs");
+        // The turn ends: the first message goes, but never past the gate.
+        f.ended = Some(150);
+        f.hold = Some("waiting for your answer");
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some("waiting for your answer"));
+        f.hold = None;
+        assert_eq!(g.step(&f, now), Step::Send);
+        g.sent(151, 0);
+        assert!(!g.first_due(), "sent once");
+        f.nudge_prompt = Some(151);
+        f.ended = None;
+        assert_eq!(g.step(&f, now), Step::Wait);
+        // Its turn ends: the next reminder waits for the background work, and then pauses.
+        f.ended = Some(300);
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some("waiting for background tasks to report"));
+        g.step(&f, now + BACKGROUND_WAIT);
+        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        // Resume does not make it a first message again.
+        g.resume(400, None);
+        f.ended = Some(500);
+        f.nudge_prompt = None;
+        assert_ne!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+        // The window's first reading of a long transcript is no work, and it still holds.
+        let (mut g, mut f) = (fresh(), facts());
+        f.ended = Some(150);
+        f.work_hold = Some("reading the transcript");
+        f.scanning = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.hold, Some("reading the transcript"));
+    }
+
+    #[test]
+    fn who_has_been_told_a_restored_goal_an_edit_and_a_handover() {
+        // Read back after a restart: the session heard it before.
+        let mut restored = Goal::restored("Ship it", S).unwrap();
+        restored.resume(10, None);
+        assert!(!restored.first_due());
+        // An edit keeps what the goal before it had.
+        let mut old = fresh();
+        assert!(Goal::new("Ship it", S, 120, 100).unwrap().replacing(&old).first_due());
+        old.sent(130, 0);
+        assert!(!Goal::new("Ship it", S, 140, 100).unwrap().replacing(&old).first_due());
+        // A handover that named it told the new session; one that did not leaves it due.
+        let section = handover_section("Make the tile cache tests pass");
+        let named = Handover::new(&section, "the handover".into());
+        assert!(!fresh().carried(T, Some(&named)).unwrap().first_due());
+        assert!(fresh().carried(T, None).unwrap().first_due());
+        // A paused or met goal has nothing due.
+        let mut paused = fresh();
+        paused.pause();
+        assert!(!paused.first_due());
     }
 
     /// A turn ends at `end`, the gate is free: the reminder goes and is recorded at `end + 1`.
@@ -1576,7 +1693,9 @@ mod tests {
         let now = Instant::now();
         // Set at 100 while the process attached at 60: a task the running turn started at 80
         // holds it; one from before the process attached (before a `/resume`) does not.
+        // (After its first message, which goes whatever runs.)
         let mut g = Goal::new("Make the tile cache tests pass", S, 100, 60).unwrap();
+        g.told = true;
         let mut f = facts();
         f.ended = Some(150);
         f.mcp = &[("old", 40), ("running-turn", 80)];
@@ -1619,14 +1738,17 @@ mod tests {
         let mut g = Goal::restored("Make the tile cache tests pass", S).unwrap();
         g.resume(500, None);
         assert!(!g.holds_mcp("k", 470) && g.holds_mcp("k", 500), "attach point unknown: the end");
-        // A handover's new session: every task in it is the goal's.
-        let mut carried = goal().carried(T, None).unwrap();
+        // A handover's new session: every task in it is the goal's (once the handover told it the
+        // goal; told nothing, the new session gets the first message whatever runs).
+        let named = Handover::new(&handover_section("Make the tile cache tests pass"), "the handover".into());
+        let mut carried = goal().carried(T, Some(&named)).unwrap();
         let mut f = facts();
         f.session = Some(T);
         f.ended = Some(60);
         f.mcp = &[("new", 0)];
         assert_eq!(carried.step(&f, now), Step::Changed);
         assert_eq!(carried.hold, Some(WAIT_MCP));
+        assert_eq!(goal().carried(T, None).unwrap().step(&f, now), Step::Send);
         // A wake from WAITING moves the floor for answers, not the MCP start point.
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);

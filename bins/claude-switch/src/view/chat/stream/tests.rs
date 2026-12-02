@@ -144,6 +144,77 @@ fn stop_pauses_a_goal_in_a_json_tab_too_and_only_when_a_turn_was_stopped() {
 }
 
 #[test]
+fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_despite_background_work() {
+    use claude_switch_core::goal::{self, Goal};
+    use claude_switch_core::transcript::{ChatPhase, Item, ItemId, ItemKind};
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    t.session = Some(SID.into());
+    t.resume_id = Some(SID.into());
+    let pane = t.pane.as_mut().unwrap();
+    pane.model.loaded = true;
+    // The records read are the file's newest (the transcript's length and time as last read).
+    if let Some(path) = pane.verified_transcript() {
+        let meta = std::fs::metadata(path).unwrap();
+        pane.model.chat.sample = Some((meta.len(), meta.modified().unwrap()));
+    }
+    // A turn runs that started an MCP task.
+    t.pane.as_mut().unwrap().chat.editor.insert("Run the benchmarks in the background");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let first = says(&fake).remove(0).0;
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"]}}"#
+    ));
+    drain(&mut app);
+    let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
+    let prompt = ItemKind::Prompt {
+        text: "Run the benchmarks in the background".into(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
+    model.items.insert(ItemId { offset: 100, block: 0 }, Item { timestamp: None, kind: prompt });
+    model.chat.prompt = Some(100);
+    model.chat.latest = Some((101, ChatPhase::Active));
+    model.mcp_tasks = vec![claude_switch_core::transcript::McpTask {
+        tool: ItemId { offset: 120, block: 0 },
+        id: "k-bench".into(),
+        job: "fixture".into(),
+        name: "opencode/opencode_run".into(),
+        status: claude_switch_core::transcript::McpStatus::Running,
+        start_ms: None,
+        end_ms: None,
+        summary: None,
+        result: None,
+    }];
+    let id = tab(&mut app).id;
+    app.set_goal(Instant::now(), id, "Make the benchmarks pass");
+    assert!(tab(&mut app).goal.as_ref().is_some_and(Goal::first_due));
+    app.goal_tick(Instant::now(), true);
+    assert!(says(&fake).is_empty(), "never into the running turn");
+    // The turn ends: the first message goes as one message, once.
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","user_message_uuids":["{first}"]}}"#
+    ));
+    drain(&mut app);
+    let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
+    let answer = ItemKind::Assistant { thought: false, markdown: "Started the benchmarks.".into() };
+    model.items.insert(ItemId { offset: 150, block: 0 }, Item { timestamp: None, kind: answer });
+    model.chat.latest = Some((150, ChatPhase::EndTurn));
+    app.goal_tick(Instant::now(), true);
+    let sent = says(&fake);
+    assert_eq!(
+        sent.iter().map(|(_, text)| text.clone()).collect::<Vec<_>>(),
+        [goal::nudge("Make the benchmarks pass")]
+    );
+    let goal = tab(&mut app).goal.clone().unwrap();
+    assert_eq!((goal.nudges, goal.first_due()), (1, false));
+    app.goal_tick(Instant::now(), true);
+    assert!(says(&fake).is_empty(), "never twice");
+}
+
+#[test]
 fn a_request_is_answered_by_its_id_and_a_plain_no_is_the_terminals() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
