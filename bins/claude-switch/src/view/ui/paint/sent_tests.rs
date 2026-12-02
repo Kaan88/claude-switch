@@ -36,6 +36,43 @@ fn near(a: [u8; 3], b: [u8; 3], by: u8) -> bool {
 }
 
 #[test]
+fn a_sent_fences_copy_button_stays_above_the_wrapped_first_line() {
+    let scratch = crate::testing::Scratch::new("cs-sent-code-header");
+    let command = "cargo test --workspace --all-targets -- --nocapture --test-threads=2 sending::a_message_that_was_held_back_leaves_on_time";
+    for lang in ["sh", ""] {
+        let raw = format!("run this:\n```{lang}\n{command}\n```");
+        let path = fixture(&scratch, &[sent(0, &raw)]);
+        for (name, pal) in [("dark", mdshared_ui::theme::DARK), ("light", mdshared_ui::theme::LIGHT)] {
+            let mut model = model(&path, &scratch);
+            let mut ui = Ui::default();
+            paint(&mut ui, &mut model, &pal, &format!("sent-fence-{lang}-{name}"));
+            let row = ui.rows.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == raw)).unwrap();
+            let body = row.body.as_ref().unwrap();
+            let preview = body.preview().unwrap();
+            let button = ui
+                .hits
+                .iter()
+                .find_map(|(r, action)| match action {
+                    Action::CopyCode(code) if code.trim_end_matches('\n') == command => Some(*r),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}/{lang}: missing Copy button"));
+            let x = ui.body.x + row.geo.tx;
+            let y = ui.body.y + row.top - ui.offset + row.geo.ty;
+            let start = body.text().find(command).unwrap();
+            let lines = preview.text_rects(start..start + command.len());
+            assert!(lines.len() >= 2, "{name}/{lang}: the command should wrap");
+            let first = lines[0];
+            let first = Rect::new(x + first.x, y + first.y, first.w, first.h);
+            assert!(intersection(button, first).is_none(), "{name}/{lang}: {button:?} over {first:?}");
+            assert!(button.y >= y && button.bottom() <= y + body.code_blocks().next().unwrap().top);
+            assert!(lines.iter().all(|line| line.bottom() <= body.height()), "bubble clipped the command");
+            assert_eq!(body.copy_range(0..body.text().len()).trim_end(), format!("run this:\n{command}"));
+        }
+    }
+}
+
+#[test]
 fn sent_links_and_code_render_as_in_answers_and_copy_keeps_the_sent_text() {
     let scratch = crate::testing::Scratch::new("cs-sent-markdown");
     let dir = scratch.to_path_buf();

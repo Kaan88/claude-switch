@@ -232,6 +232,10 @@ impl Ui {
                         p.text(Face::Ui, 11.5, r.x + 24.0, cy, word, ink, w);
                         continue;
                     }
+                    // Sent code keeps Copy in its header even if the header is too small to draw.
+                    if row.style == Style::Prompt {
+                        continue;
+                    }
                     // No room for a header: Copy beside the renderer's own language label, not over it.
                     let label = if block.lang.is_empty() { 0.0 } else { p.measure(Face::Ui, 12.0, block.lang) + 14.0 };
                     let r = Rect::new(tx + geo.tw - 60.0 - label, box_top + 5.0, 54.0, 20.0);

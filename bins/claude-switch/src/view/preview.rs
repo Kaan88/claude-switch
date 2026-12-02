@@ -1,6 +1,7 @@
 //! The same headless renderer as mdview-preview, embedded without its editor scroll protocol.
 //! Only pixels and coordinates cross the two toolkit revisions.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -32,7 +33,10 @@ pub struct CodeBlock<'a> {
 /// `raw` with room for a header before every fenced code block that starts a line: a paragraph
 /// of its own that holds a zero-width space (a no-break space would take no line). The renderer draws a code block as one box with no
 /// header and has no setting for one, so the header is drawn in this room, joined to the box.
-fn with_header_room(raw: &str) -> (String, Vec<u32>) {
+fn with_header_room(raw: &str) -> (Cow<'_, str>, Vec<u32>) {
+    if !raw.contains("```") && !raw.contains("~~~") {
+        return (Cow::Borrowed(raw), Vec::new());
+    }
     let mut out = String::with_capacity(raw.len() + 16);
     let doc = mdview_core::parse(raw);
     let mut blocks = doc
@@ -56,7 +60,7 @@ fn with_header_room(raw: &str) -> (String, Vec<u32>) {
         }
         out.push_str(line);
     }
-    (out, inserted)
+    (Cow::Owned(out), inserted)
 }
 
 pub struct Preview {
@@ -439,13 +443,14 @@ impl Preview {
             return None;
         }
         let raw = renderable(raw)?;
+        let (spaced, inserted) = with_header_room(&raw);
         let theme = Theme { bg: ground, ..theme(pal, size) };
-        let wide = Self::build(&raw, theme, scale, width, files, &[], true);
+        let wide = Self::build(&spaced, theme, scale, width, files, &inserted, true);
         let used = wide.widest.min(width);
         if used >= width {
             return Some(wide);
         }
-        Some(Self::build(&raw, theme, scale, used, files, &[], true))
+        Some(Self::build(&spaced, theme, scale, used, files, &inserted, true))
     }
 
     /// The width the preview was laid out at.
@@ -463,9 +468,6 @@ impl Preview {
         size: f32,
         files: Option<&links::Files>,
     ) -> Self {
-        if !raw.contains("```") && !raw.contains("~~~") {
-            return Self::new(raw, pal, scale, width, size, files);
-        }
         let (spaced, inserted) = with_header_room(raw);
         Self::build(&spaced, theme(pal, size), scale, width, files, &inserted, false)
     }
@@ -577,6 +579,19 @@ impl Preview {
 
     pub fn text(&self) -> &str {
         &self.doc.text
+    }
+
+    /// Renderer selection rectangles in the same logical coordinates as `code_blocks`.
+    #[cfg(test)]
+    pub(super) fn text_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let scale = self.options.scale;
+        self.active(|a| {
+            a.renderer
+                .selection_rects(&self.doc, &self.options, range.start as u32, range.end as u32)
+                .into_iter()
+                .map(|r| Rect::new(r.x / scale, (r.y - self.top) / scale, r.w / scale, r.h / scale))
+                .collect()
+        })
     }
 
     /// Copy the selected bytes except the renderer paragraphs we inserted ourselves.

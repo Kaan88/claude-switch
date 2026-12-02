@@ -898,8 +898,8 @@ text, no title and a destination accepted by `links::url`, the same check used t
 link shows its label in the accent colour; hovering shows the destination (`Ui::sent_link_at`,
 `Target::SentLink`). A bare web address can be linked too. Inline code and fenced code blocks
 use the answers' renderer on the bubble's colour. A fence may have at most one info word, such
-as `rust`; a block has its language and Copy button inside the box. Paragraphs keep their typed
-line ends and fit their widest line, with 4 px for a code span's background. A fenced block uses
+as `rust`; the bubble reserves a header above the code for its language and Copy button. Paragraphs
+keep their typed line ends and fit their widest line, with 4 px for a code span's background. A fenced block uses
 the available width. The bubble ends at the last line or code box, without the gap below it.
 
 **When the whole message stays as typed.** The parsed blocks must all be paragraphs or fenced

@@ -544,13 +544,16 @@ impl Body {
         }
     }
 
-    /// An answer's code blocks, relative to the text's top.
-    pub fn code_blocks(&self) -> impl Iterator<Item = crate::view::preview::CodeBlock<'_>> {
-        let preview = match &self.layout {
+    pub(super) fn preview(&self) -> Option<&Preview> {
+        match &self.layout {
             Layout::Markdown(t) => Some(t.as_ref()),
             _ => None,
-        };
-        preview.into_iter().flat_map(Preview::code_blocks)
+        }
+    }
+
+    /// A message's code blocks, relative to the text's top.
+    pub fn code_blocks(&self) -> impl Iterator<Item = crate::view::preview::CodeBlock<'_>> {
+        self.preview().into_iter().flat_map(Preview::code_blocks)
     }
 
     pub fn height(&self) -> f32 {
