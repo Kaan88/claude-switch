@@ -6,8 +6,8 @@ folder itself; Q4 keep the one screen read; Q5 acceptable: Chat loses only its o
 straight into a running subagent (as the desktop app has none), and the user asks the main agent to
 message it instead; the agent's own SendMessage is a tool and is unaffected. Stage 0 must also record
 whether a stream session receives messages from other sessions. Measured the same day: no memory
-gain per session (TODO, memory); the gain is update resistance. Design only, reviewed once the same day. Nothing here is built. The review's
-points are worked in; "Review answers" at the end lists what was not taken.
+gain per session (TODO, memory); the gain is update resistance.
+Design only, reviewed once the same day. Nothing here is built. The review's points are worked in; "Review answers" at the end lists what was not taken.
 
 How sure each fact is:
 
