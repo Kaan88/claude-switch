@@ -767,6 +767,13 @@ as the second account, Windows Terminal, the desktop hand-over.
   (and simple emphasis and code) in the user's sent messages as the answers are rendered, keeping
   the exact sent text for Copy and Branch. Do it if it is small; otherwise it stays here.
 
+- **Chat's effort choices apply to this session only** (owner, 2026-12-02: agreed). Claude Code
+  2.1.333 saves a typed `/effort <level>` as the account's default (seen: a probe's `/effort high`
+  changed an account's `effortLevel`), so each chip choice rewrote every new session's effort.
+  Wanted: the choice changes only this session, as the `/effort` panel's "this session" key (`s`)
+  does; never the account default. Same for JSON tabs, and the compat scripts must not change a
+  real account's default when run by hand.
+
 ## Later (the owner's list)
 
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
