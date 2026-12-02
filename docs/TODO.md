@@ -721,6 +721,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),
   so neither should be blank. Ask the owner for a screenshot of the empty chip and the way the
   session was started (New session, the account menu, a handover).
+  **Seen (owner's screenshot, 2026-12-02):** a fresh Chat in a new session shows the model chip as
+  the bare fallback "Model ▾" while the header above already reads "Opus 5.5 with medium effort";
+  the effort chip is filled ("medium") and Context shows "—". So the chip is the model chip, and it
+  takes its name only from the session's transcript, which a new session does not have yet. Wanted:
+  the chip names the model the header names (the launch's model, then the account's default) until
+  the transcript says otherwise.
 - **The toolkit session was compacted by Claude Code, not handed over by Switch.** Owner's
   question, 2026-12-01. Session `eb8eeca8` (mds-wt/anim, kweb): `compact_boundary` at 23:34 local,
   `trigger: auto`, `precomputed: true`, 367,490 tokens before and 44,735 after, out of a 400,000
