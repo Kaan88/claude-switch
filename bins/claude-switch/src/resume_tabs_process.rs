@@ -19,6 +19,19 @@ impl Processes {
             })
     }
 
+    /// The process is still there and is a Claude Code (or the npm shim's cmd that wraps one).
+    pub fn claude_alive(&self, pid: u32) -> bool {
+        self.0.iter().any(|p| {
+            p.pid == pid
+                && ["claude.exe", "node.exe", "cmd.exe"].iter().any(|image| p.image.eq_ignore_ascii_case(image))
+        })
+    }
+
+    /// The process's parent id and image name, for the identity log.
+    pub fn describe(&self, pid: u32) -> Option<(u32, &str)> {
+        self.0.iter().find(|p| p.pid == pid).map(|p| (p.parent, p.image.as_str()))
+    }
+
     /// `root` and every process started under it, parents before children (`tab_memory`). A
     /// parent id Windows has given to a newer process can make an older, unrelated process look
     /// like a child: `started` (a process's creation time, when it can be read) leaves out a
@@ -96,6 +109,16 @@ mod tests {
         assert!(!all.wraps(10, 12));
         assert!(!all.wraps(10, 13));
         assert!(!all.wraps(11, 12));
+    }
+
+    #[test]
+    fn a_lost_terminals_process_counts_only_while_it_is_a_claude_code() {
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let all = Processes(vec![p(10, 1, "claude.exe"), p(11, 1, "CMD.EXE"), p(12, 1, "notepad.exe")]);
+        assert!(all.claude_alive(10) && all.claude_alive(11));
+        assert!(!all.claude_alive(12), "its id given to another program");
+        assert!(!all.claude_alive(13), "gone");
+        assert_eq!(all.describe(10), Some((1, "claude.exe")));
     }
 
     #[test]

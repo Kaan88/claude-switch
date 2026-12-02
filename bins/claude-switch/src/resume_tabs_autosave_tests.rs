@@ -1446,6 +1446,30 @@ fn an_ended_tab_leaves_the_running_save_after_a_minute() {
     assert_eq!(rows(&tabs, true).iter().map(|r| r.opencode).collect::<Vec<_>>(), [false]);
     tabs.get_mut(tab).unwrap().term.ended_at = Some(long_ago);
     assert!(rows(&tabs, true).is_empty());
+    // A terminal that ended while its Claude Code still runs keeps its tab saved (reported after
+    // 0.1.11: a new session's tab was lost from the saved tabs).
+    tabs.get_mut(tab).unwrap().lost = Some(31908);
+    assert_eq!(rows(&tabs, true).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+}
+
+#[test]
+fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
+    let mut tabs = crate::tabs::Tabs::default();
+    let new = NewTab { label: "Sfera".into(), color: [0; 3], session: None, account: Some("kweb".into()) };
+    let tab = tabs.open(new, Term::empty((8, 4)));
+    let t = tabs.get_mut(tab).unwrap();
+    t.cwd = Some(std::path::PathBuf::from(r"C:\work\Sfera"));
+    let running = [claude_switch_core::Running {
+        session_id: A.into(),
+        pid: 31908,
+        app: claude_switch_core::App::Cli,
+        account: "kweb".into(),
+        cwd: std::path::PathBuf::from(r"C:\work\Sfera"),
+    }];
+    let line = super::super::identity_line(t, 31908, &running, &crate::resume_tabs::process::Processes::default());
+    for part in ["tab=Sfera", "pid=31908 (gone)", "running=false", "account=kweb", "[pid=31908 account=kweb", A] {
+        assert!(line.contains(part), "{part} in {line}");
+    }
 }
 
 #[test]

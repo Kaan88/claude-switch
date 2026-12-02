@@ -198,6 +198,22 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A new tab whose terminal is taken as ended while its process lives** (reported after 0.1.11,
+  session `af386738`; done in part 2026-12-02 on `fixes-0112`). Not reproduced, and the cause was
+  not found: the toolkit's pty reports an end only from its wait on the process handle, so a
+  terminal "ended" with its process alive was not seen to happen here; another cause (no live
+  record matched: account, folder or process differing) fits the evidence as well. Done:
+  `identify_tabs` no longer skips a Claude tab whose terminal ended while its process is still a
+  running Claude Code in the process list. Such a tab is identified from its live record
+  (`Tab::lost`), so Chat shows its conversation and the saved tabs keep it. The window says once
+  that the process still runs and what to do (close the tab and reopen the session; the old console
+  cannot be attached again). A Claude tab with no session a minute after it started writes one line
+  to `tab-identity.log` beside config.json with what was compared (the process's parent and image,
+  account, folder, and each running record), so the next report shows why. Tests: the lost tab
+  stays in the saves past the minute an ended tab is kept; the process check (a reused id of
+  another program does not count); the log line's content. Not seen in the running app. Left: the
+  cause, from the log once it happens again.
+
 - **Handover thresholds: "make it simple", soft and hard points, a quiet spell** (reported after
   0.1.11, session `e3b10474`; done 2026-12-02 on `fixes-0112`). The percentage now counts from the
   model's whole context (`model_window`: 1M for Opus 5.5, 200K for older models), not from Claude
@@ -655,23 +671,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   as Claude Code's CLI shows it (today it turns the accent colour, `composer.rs:722`); a purple
   token in the palette for light and dark, checked for contrast.
 
-- **A new session's tab lost its terminal and never recovered; Chat shows it empty.** Session
-  "Turkish subtitle translation Nine to Six Episode 10", started fresh in `Documents\Sfera` as
-  kweb. Evidence collected at 23:35: transcript
-  `~/.claude/projects/C--Users-kaank-Documents-Sfera/af386738-c2e4-4ba6-be0e-01f5c4f60c34.jsonl` is
-  not empty (414 lines, 87 replies, 23:25 to 23:35 local, still growing while read); Claude Code
-  2.1.333 pid 31908 is alive, a child of Switch (pid 19064), started 23:24 with no arguments (a new
-  session, so Switch had no id at launch); its `kweb/cli/sessions/31908.json` is in order (`sessionId`
-  af386738, cwd Sfera, `status` busy), shaped exactly like the seven other tabs' records. Yet
-  `terminal-tabs.json` holds those seven and not this one, so the tab never got its id
-  (`saved_id` in `resume_tabs.rs` needs `resume_id`, `session` or `last_verified`). The likely
-  cause: `identify_tabs` skips a tab whose `term.running()` is false, so if Switch took the pty
-  as ended ("lost connection") the live process was never matched (`live_id`) and Chat had no
-  transcript. To find: why the pty read stopped while the process lives (no Switch log exists for
-  this; there is no "lost connection" text in Switch, so it was the owner's words for a dead or
-  blank tab), and make a tab whose process still runs recover (re-attach or say so), and save
-  such a tab once its id is known. Also: Switch had restarted at 22:56 (all other tabs resumed
-  then).
 - **Starting a new session leaves the agent selection chip empty until one is picked.** Not yet
   pinned to a place: Chat's model chip falls back to "Model ▾" (`composer.rs:572`), and the
   handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),

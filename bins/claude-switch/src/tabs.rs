@@ -85,6 +85,11 @@ pub struct Tab {
     pub folder: Option<PathBuf>,
     /// Further panes the tab is split into (`panes`); `term` is pane 0.
     pub panes: crate::panes::Panes,
+    /// Its terminal ended while the Claude Code it started still runs, with that process id
+    /// (`identify_tabs`): the tab is identified and kept in the saved tabs all the same.
+    pub lost: Option<u32>,
+    /// A line about a missing identity was written for this tab (`identify_tabs`).
+    pub identity_logged: bool,
 }
 
 impl Tab {
@@ -299,6 +304,8 @@ impl Tabs {
             attention: Default::default(),
             folder: None,
             panes: Default::default(),
+            lost: None,
+            identity_logged: false,
         });
         self.active = Some(id);
         self.workers = false;

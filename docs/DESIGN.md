@@ -2720,7 +2720,18 @@ ended stays in these saves as it was while it ran, an OpenCode tab too, for a mi
 (`Term::ended_at`, set when the end is noticed): when Windows shuts down or restarts it ends the
 programs in the tabs first, and a save in the moments before Switch itself is ended must not take
 those tabs for closed ones. After that minute the tab leaves the saves made while the window runs
-(the slow check sees it), unless its box still holds a draft. A tab that ended hours ago does not stay in the file for the whole
+(the slow check sees it), unless its box still holds a draft or its terminal ended while the
+Claude Code it started still runs. That last case (reported after 0.1.11: a new session's tab
+never got its id, so Chat showed nothing and the saved tabs left it out) is found by the running
+poll: a Claude tab whose terminal has ended but whose process is still a running `claude.exe`
+(or the npm shim's `cmd.exe` or `node.exe`) in the process list is identified from its live
+record like a running one (`Tab::lost`), kept in the saves, and the window says once that the
+process still runs, that the session is kept and its conversation shows in Chat, and that closing
+the tab and reopening the session gives it a terminal again (the old console cannot be attached
+again). A Claude tab still without a session a minute after it started writes one line to
+`tab-identity.log` beside config.json (its process's parent and image, account and folder, and
+each running record with its process, account, folder, app and id; no conversation text), so
+the next such report has evidence. A tab that ended hours ago does not stay in the file for the whole
 run (the exit's own save, after its scan, still keeps only verified sessions and running OpenCode
 tabs). A resize
 sends no move event, so a check that is due first reads the window's place again (not while the

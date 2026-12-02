@@ -310,6 +310,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
     let kept = |t: &crate::tabs::Tab| {
         !launched
             || t.term.ended.is_none()
+            || t.lost.is_some()
             || t.term.ended_at.is_none_or(|at| at.elapsed() <= ENDED_KEPT)
             || draft_of_tab(t).is_some()
     };
@@ -417,6 +418,45 @@ fn saved_id(t: &crate::tabs::Tab, launched: bool) -> Option<&String> {
     t.resume_id.as_ref().or(kept).filter(|id| valid_id(id))
 }
 
+/// How long a Claude tab may run without a known session before a line about it is written to
+/// `tab-identity.log` (once per tab).
+const IDENTITY_LOG_AFTER_MS: i64 = 60_000;
+
+/// What `identify_tabs` compared for a tab it could not identify: the tab's process (its parent
+/// and image), account and folder, and each running Claude Code record with its process,
+/// account, folder and app. No conversation text.
+fn identity_line(tab: &crate::tabs::Tab, pid: u32, running: &[Running], processes: &process::Processes) -> String {
+    let process =
+        processes.describe(pid).map_or_else(|| "gone".to_owned(), |(parent, image)| format!("{image} parent={parent}"));
+    let records: Vec<String> = running
+        .iter()
+        .map(|r| {
+            format!("[pid={} account={} cwd={} app={:?} id={}]", r.pid, r.account, r.cwd.display(), r.app, r.session_id)
+        })
+        .collect();
+    format!(
+        "tab={} pid={pid} ({process}) running={} account={} cwd={} records={}",
+        tab.label,
+        tab.term.running(),
+        tab.account.as_deref().unwrap_or("-"),
+        tab.cwd.as_deref().map_or_else(|| "-".to_owned(), |c| c.display().to_string()),
+        records.join(" ")
+    )
+}
+
+/// One line in `tab-identity.log` beside config.json, started again past 64 KiB.
+fn write_identity_log(roots: &claude_switch_core::Roots, line: &str) {
+    use std::io::Write;
+    let Some(dir) = roots.config_file().parent().map(Path::to_owned) else { return };
+    let path = dir.join("tab-identity.log");
+    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024);
+    let file = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut file) = file {
+        let _ = writeln!(file, "{secs} {line}");
+    }
+}
+
 /// Never use the session pane's heuristic guess to restore a transcript.
 fn live_id<'a>(
     running: &'a [Running],
@@ -483,13 +523,32 @@ impl AppState {
         let mut processes = None;
         let mut changed = self.verify_external_owners();
         let mut continued = Vec::new();
+        let mut lost = Vec::new();
+        let mut unidentified = Vec::new();
         for tab in &mut self.tabs.list {
-            if !tab.term.running() {
-                continue;
-            }
             let (Some(pty), Some(account), Some(cwd)) = (&tab.term.pty, &tab.account, &tab.cwd) else { continue };
+            if !tab.term.running() {
+                // A terminal that ended while the Claude Code it started still runs (reported
+                // after 0.1.11: a new session's tab never got its id, so it was neither shown in
+                // Chat nor saved): identified all the same, kept in the saved tabs, and said once.
+                let processes = processes.get_or_insert_with(process::Processes::current);
+                if tab.pane.is_none() || tab.lost.is_some() || !processes.claude_alive(pty.pid()) {
+                    continue;
+                }
+                tab.lost = Some(pty.pid());
+                lost.push((tab.label.clone(), pty.pid()));
+            }
             let processes = processes.get_or_insert_with(process::Processes::current);
             let found = live_id(&self.running, account, cwd, |pid| pid == pty.pid() || processes.wraps(pty.pid(), pid));
+            if found.is_none()
+                && tab.pane.is_some()
+                && saved_id(tab, true).is_none()
+                && !tab.identity_logged
+                && claude_switch_core::usage::now_ms() as i64 - tab.term.started_ms > IDENTITY_LOG_AFTER_MS
+            {
+                tab.identity_logged = true;
+                unidentified.push(identity_line(tab, pty.pid(), &self.running, processes));
+            }
             changed |= apply_live_identity(tab, found);
             continued.extend(tab.pane.as_mut().and_then(|pane| pane.continued.take()));
             if let Source::Real(roots) = &self.source
@@ -509,6 +568,20 @@ impl AppState {
             }
         }
         self.restore.verified_owners.retain(|(id, _)| self.tabs.get(*id).is_some());
+        for (label, pid) in lost {
+            self.warn(
+                "A tab's terminal ended while Claude Code still runs",
+                format!(
+                    "\"{label}\": Claude Code (process {pid}) still runs, but its terminal in Switch has ended. Its session is kept in the saved tabs and its conversation still shows in Chat; close the tab and reopen the session to type into it again."
+                ),
+            );
+            changed = true;
+        }
+        if let Source::Real(roots) = &self.source {
+            for line in unidentified {
+                write_identity_log(roots, &line);
+            }
+        }
         // The CLI moved a tab to a new session (`/clear`, compaction): Threads shows it as the
         // continuation, as for a handover.
         if !self.marks_read_only

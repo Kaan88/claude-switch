@@ -7,6 +7,9 @@
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks
   before the frame; the draft is now saved 1.5 s after typing, on a thread of its own, and the
   checks run right after the frame, at most ten times a second while you type.
+- **A tab whose terminal ended while Claude Code still runs keeps its session.** Switch learns its
+  session anyway, keeps it in the saved tabs and in Chat, and says what happened; a Claude tab that
+  never learns its session writes what was compared to `tab-identity.log`.
 - **Handover points count from the model's whole context, with an earlier point for quiet
   moments.** Settings › Handovers › Roll over at now means a share of the model's context (40% of
   Opus 5.5's 1M is 400K), no longer of Claude Code's compaction window (40% of a 400K window was
