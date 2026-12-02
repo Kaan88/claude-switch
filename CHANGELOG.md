@@ -25,6 +25,10 @@
 - **An address copied from the browser's address bar pastes as the address.** Chrome copies its
   address bar as a link titled with the page, and Chat's message box pasted
   `[Page title](https://…)`; when the copied text is one address alone, it now goes in as copied.
+- **Your own messages in Chat show links, emphasis and code as the answers do.** A message you
+  sent with a Markdown link, `**bold**`, `*italic*`, `` `code` `` or a fenced block is drawn
+  rendered in its bubble, with its lines as you typed them; Copy and Branch still give the text you
+  sent. A plain message looks as before.
 - **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
   now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
   instead of always.

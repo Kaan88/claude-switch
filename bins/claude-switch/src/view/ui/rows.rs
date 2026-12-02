@@ -564,7 +564,8 @@ impl Body {
     fn used_width(&self) -> f32 {
         match &self.layout {
             Layout::Plain(t) => t.width(),
-            Layout::Markdown(_) => self.width,
+            // An answer's is the width it was given; a sent message's is narrowed to its lines.
+            Layout::Markdown(t) => t.width(),
             Layout::Grid(g) => g.width(),
         }
     }
@@ -665,6 +666,23 @@ impl Rows<'_> {
         if kind == BodyKind::Grid {
             let layout = Layout::Grid(Box::new(Grid::new(raw, self.cells, width)));
             return Body { raw: raw.to_owned(), kind, width, layout, files: Files::new() };
+        }
+        // A message the user sent with a link, emphasis or code in it, rendered as answers are;
+        // `raw` stays what was sent, for Copy, Branch and every comparison.
+        if kind == BodyKind::Prompt
+            && self.chat
+            && let Some(sent) = Preview::sent(
+                raw,
+                self.pal,
+                crate::view::look::bubble(self.pal),
+                self.scale,
+                width,
+                size,
+                Some(files.unwrap_or(&empty)),
+            )
+        {
+            let layout = Layout::Markdown(Box::new(sent));
+            return Body { raw: raw.to_owned(), kind, width, layout, files: files.cloned().unwrap_or_default() };
         }
         let layout = if kind == BodyKind::Markdown {
             // In the conversation a fenced block has a header: the language and Copy.

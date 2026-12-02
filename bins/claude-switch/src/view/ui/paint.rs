@@ -586,6 +586,9 @@ fn draw_edit(
 mod quiet_tests;
 
 #[cfg(test)]
+mod sent_tests;
+
+#[cfg(test)]
 mod thumb_tests {
     use super::super::rows::THUMB_H;
     use super::*;

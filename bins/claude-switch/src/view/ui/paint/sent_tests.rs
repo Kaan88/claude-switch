@@ -1,0 +1,94 @@
+//! The user's own messages in Chat are rendered as the answers are when they carry a link,
+//! emphasis or code (owner, 2026-12-02: a pasted `[title](url)` showed raw), in a bubble as wide
+//! as their lines, while what was sent stays the message's text.
+use serde_json::{Value, json};
+
+use super::quiet_tests::{fixture, model, paint};
+use super::*;
+
+const LINKED: &str = "See [Forgejo: Beyond coding. We forge.](https://forge.example.test/) and **this**";
+const CODED: &str = "Run `cargo test` first\nthen *read* the log\n\n```rust\nfn main() {}\n```";
+const PLAIN: &str = "Check the caption files.";
+const TAGGED: &str = "Swap <T> for `U` here";
+
+fn sent(sec: u8, text: &str) -> Value {
+    json!({
+        "timestamp": format!("2026-11-27T10:01:{sec:02}Z"), "type": "user",
+        "message": {"role": "user", "content": text}
+    })
+}
+
+fn pixels(bmp: &mdshared_text::Bitmap, r: Rect) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    for y in r.y.max(0.0) as u32..(r.bottom() as u32).min(bmp.height) {
+        for x in r.x.max(0.0) as u32..(r.right() as u32).min(bmp.width) {
+            let i = (y * bmp.width + x) as usize * 4;
+            out.push([bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]);
+        }
+    }
+    out
+}
+
+fn near(a: [u8; 3], b: [u8; 3], by: u8) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= by)
+}
+
+#[test]
+fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept() {
+    let scratch = crate::testing::Scratch::new("cs-sent-markdown");
+    let dir = scratch.to_path_buf();
+    let extra = [sent(0, LINKED), sent(1, CODED), sent(2, TAGGED)];
+    let path = fixture(&dir, &extra);
+    for (name, pal) in [("sent-dark", mdshared_ui::theme::DARK), ("sent-light", mdshared_ui::theme::LIGHT)] {
+        let mut model = model(&path, &dir);
+        let mut ui = Ui::default();
+        let bmp = paint(&mut ui, &mut model, &pal, name);
+        let prompts: Vec<&Row> = ui.rows.iter().filter(|r| r.style == Style::Prompt).collect();
+        let body = |text: &str| {
+            let row = prompts.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == text)).expect(text);
+            (*row, row.body.as_ref().unwrap())
+        };
+
+        // The link reads as its title, the emphasis without its stars; the sent text is the source.
+        let (linked, text) = body(LINKED);
+        assert_eq!(text.text().trim_end(), "See Forgejo: Beyond coding. We forge. and this", "{name}");
+        assert_eq!(ui.message_source(&linked.id), Some(LINKED), "{name}: Copy gives what was sent");
+        // Its bubble fits its line instead of the widest a bubble may be.
+        let max = ui.body.w * 0.8;
+        assert!(linked.geo.w < max - 40.0, "{name}: {} of {max}", linked.geo.w);
+        assert!(text.height() < 30.0, "{name}: one line, {}", text.height());
+
+        // Code and lines as typed: the line end inside the paragraph stays a line end.
+        let (coded, text) = body(CODED);
+        assert!(text.text().starts_with("Run cargo test first\nthen read the log"), "{name}: {:?}", text.text());
+        assert_eq!(text.code_blocks().map(|b| b.code.trim_end().to_owned()).collect::<Vec<_>>(), ["fn main() {}"]);
+        assert_eq!(ui.message_source(&coded.id), Some(CODED));
+
+        // Plain text, and text with what Markdown would take for a tag, are shown as typed.
+        for raw in [PLAIN, TAGGED] {
+            let (_, text) = body(raw);
+            assert_eq!(text.text(), raw, "{name}");
+        }
+
+        // On screen: the bubble's own colour behind the rendered text, to its edges (no page-coloured
+        // band from the renderer's picture), the link in the accent colour. As tall as a plain
+        // bubble of one line: no room the renderer keeps under a paragraph.
+        let bubble = crate::view::look::bubble(&pal);
+        let (plain, _) = body(PLAIN);
+        assert!((linked.h - plain.h).abs() <= 3.0, "{name}: {} beside {}", linked.h, plain.h);
+        for row in [linked, coded] {
+            let top = ui.body.y + row.top - ui.offset;
+            let frame = Rect::new(ui.body.x + row.geo.x, top, row.geo.w, row.h);
+            assert!(frame.y >= 0.0 && frame.bottom() <= 900.0, "{name}: drawn on screen ({frame:?})");
+            let inside = pixels(&bmp, Rect::new(frame.x + 10.0, frame.y + 6.0, frame.w - 20.0, frame.h - 12.0));
+            assert!(inside.iter().filter(|&&c| c == bubble).count() > inside.len() / 3, "{name}: the bubble's colour");
+            if row.id == linked.id {
+                // Text only (a code box is darker, and its glyphs' edges can touch the page's colour).
+                assert!(!inside.contains(&pal.page), "{name}: no page colour inside the bubble");
+            }
+        }
+        let top = ui.body.y + linked.top - ui.offset;
+        let px = pixels(&bmp, Rect::new(ui.body.x + linked.geo.tx, top, linked.geo.tw, linked.h));
+        assert!(px.iter().any(|&c| near(c, pal.accent, 40)), "{name}: the link in the accent colour");
+    }
+}

@@ -69,6 +69,9 @@ pub struct Preview {
     underlines: Vec<Range<usize>>,
     spacers: Vec<Range<usize>>,
     code: Vec<CodePosition>,
+    /// How wide its content is, in logical px: the widest line, or the whole width when a block
+    /// fills it (a code box, a table). Measured only for a sent message ([`Preview::sent`]).
+    widest: f32,
 }
 
 struct CodePosition {
@@ -181,6 +184,99 @@ pub fn code_ground(pal: &Palette) -> mdshared_ui::gfx::Rgb {
     pal.field
 }
 
+/// A sent message longer than this is shown as typed: a paste of a whole file is read, not
+/// rendered.
+const MAX_SENT: usize = 64 * 1024;
+
+/// Room past the widest line for a code span's background, which reaches 3 px past its text.
+const SENT_SLACK: f32 = 4.0;
+
+/// Whether a sent message says more rendered than as typed: a link (an address alone counts),
+/// emphasis, a code span or a fenced block, and nothing of it is taken for HTML (whose tags the
+/// renderer does not show: a `<T>` the user wrote would vanish).
+fn marked_up(raw: &str) -> bool {
+    let doc = mdview_core::parse(raw);
+    let marked = doc.spans.iter().any(|s| {
+        matches!(s.kind, SpanKind::Emphasis | SpanKind::Strong | SpanKind::Strike | SpanKind::Code | SpanKind::Link(_))
+    }) || doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::CodeBlock { .. }));
+    marked && doc.text.matches('<').count() >= raw.matches('<').count()
+}
+
+/// `raw` with every line end between two lines of text made a line break (two spaces before it),
+/// outside fenced code: Markdown joins the lines of a paragraph, and a message keeps the lines it
+/// was typed in.
+fn typed_lines(raw: &str) -> String {
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let mut out = String::with_capacity(raw.len() + 2 * lines.len());
+    let mut fence: Option<(char, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let (text, cr) = line.strip_suffix('\r').map_or((*line, ""), |text| (text, "\r"));
+        let start = text.trim_start_matches(' ');
+        let marker = (text.len() - start.len() <= 3)
+            .then(|| ['`', '~'].into_iter().map(|c| (c, start.chars().take_while(|&x| x == c).count())))
+            .and_then(|mut markers| markers.find(|&(_, n)| n >= 3));
+        let was_open = fence.is_some();
+        fence = match (fence, marker) {
+            (None, Some(opened)) => Some(opened),
+            (Some((c, n)), Some((closing, m))) if c == closing && m >= n && start[m..].trim().is_empty() => None,
+            (open, _) => open,
+        };
+        out.push_str(text);
+        let next = lines.get(i + 1).map(|next| next.trim());
+        let code = was_open || fence.is_some() || marker.is_some();
+        if !code && !text.trim().is_empty() && next.is_some_and(|next| !next.is_empty()) && !text.ends_with("  ") {
+            out.push_str("  ");
+        }
+        out.push_str(cr);
+        if next.is_some() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The space the renderer keeps under a paragraph, a list or a code box (device px at scale 1).
+const BLOCK_GAP: f32 = 16.0;
+
+/// What a laid out message takes: the width it needs, in logical px (its widest line, with room
+/// for a code span's background, or the whole width when it has a block that fills it), and where
+/// its last line or code box ends on the page (device px), without the gap the renderer keeps
+/// under it.
+fn extent(r: &mut DocumentRenderer, doc: &Document, options: &Options) -> (f32, Option<f32>) {
+    let len = u32::try_from(doc.text.len()).unwrap_or(u32::MAX);
+    let lines = r.selection_rects(doc, options, 0, len);
+    let last = r.page_layout().and_then(|page| page.blocks().last().copied());
+    let bottom = match last {
+        Some(b) if matches!(doc.blocks.get(b.block as usize).map(|d| d.kind), Some(BlockKind::CodeBlock { .. })) => {
+            Some(b.y + b.height - (BLOCK_GAP * options.scale).round())
+        }
+        _ => lines.iter().map(|line| line.y + line.h).reduce(f32::max),
+    };
+    (widest(doc, options, &lines), bottom)
+}
+
+fn widest(doc: &Document, options: &Options, lines: &[mdview_render::Rect]) -> f32 {
+    let text_only = doc.blocks.iter().all(|b| {
+        matches!(
+            b.kind,
+            BlockKind::Paragraph { .. }
+                | BlockKind::Plain
+                | BlockKind::Heading { .. }
+                | BlockKind::List { .. }
+                | BlockKind::ListItem { .. }
+                | BlockKind::BlockQuote
+        )
+    });
+    if !text_only {
+        return options.width;
+    }
+    let right = lines.iter().fold(0.0_f32, |right, line| right.max(line.x + line.w));
+    if right <= 0.0 {
+        return options.width;
+    }
+    (right / options.scale + SENT_SLACK).ceil().min(options.width)
+}
+
 fn theme(pal: &Palette, size: f32) -> Theme {
     Theme {
         bg: pal.page,
@@ -206,7 +302,40 @@ impl Preview {
     /// `files` is present for transcript prose, absent for file previews (which cannot open
     /// additional destinations). The renderer still supplies layout, selection, syntax and pixels.
     pub fn new(raw: &str, pal: &Palette, scale: f32, width: f32, size: f32, files: Option<&links::Files>) -> Self {
-        Self::build(raw, pal, scale, width, size, files, &[])
+        Self::build(raw, theme(pal, size), scale, width, files, &[], false)
+    }
+
+    /// A message the user sent, rendered as the answers are when it has a link, emphasis or code
+    /// in it (owner, 2026-12-02: a pasted `[title](url)` showed raw); `None` when it is plain text
+    /// or Markdown would hide some of it (an HTML tag), and it is shown as typed. On the bubble's
+    /// colour (`ground`), with its lines kept as typed, and as wide as its widest line so the
+    /// bubble fits it. What it renders is only the look: copying the message gives what was sent.
+    #[allow(clippy::too_many_arguments)] // `new`'s, with the bubble's colour
+    pub fn sent(
+        raw: &str,
+        pal: &Palette,
+        ground: mdshared_ui::gfx::Rgb,
+        scale: f32,
+        width: f32,
+        size: f32,
+        files: Option<&links::Files>,
+    ) -> Option<Self> {
+        if raw.len() > MAX_SENT || !marked_up(raw) {
+            return None;
+        }
+        let raw = typed_lines(raw);
+        let theme = Theme { bg: ground, ..theme(pal, size) };
+        let wide = Self::build(&raw, theme, scale, width, files, &[], true);
+        let used = wide.widest.min(width);
+        if used >= width {
+            return Some(wide);
+        }
+        Some(Self::build(&raw, theme, scale, used, files, &[], true))
+    }
+
+    /// The width the preview was laid out at.
+    pub fn width(&self) -> f32 {
+        self.options.width
     }
 
     /// As [`Preview::new`], for an answer in the conversation: with room above each fenced code
@@ -223,17 +352,19 @@ impl Preview {
             return Self::new(raw, pal, scale, width, size, files);
         }
         let (spaced, inserted) = with_header_room(raw);
-        Self::build(&spaced, pal, scale, width, size, files, &inserted)
+        Self::build(&spaced, theme(pal, size), scale, width, files, &inserted, false)
     }
 
+    /// `sent`: a message in its bubble: its `widest` is measured, and it ends at its last line or
+    /// code box, without the space the renderer keeps under a block ([`extent`]).
     fn build(
         raw: &str,
-        pal: &Palette,
+        theme: Theme,
         scale: f32,
         width: f32,
-        size: f32,
         files: Option<&links::Files>,
         inserted: &[u32],
+        sent: bool,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut doc = safe_document(raw);
@@ -281,12 +412,12 @@ impl Preview {
             }
         }
         local.sort_unstable_by_key(|(range, _)| range.start);
-        let options = Options { width, scale, theme: theme(pal, size), max_height: None, base_dir: None };
-        let (top, end, code) = MEASURE.with_borrow_mut(|r| {
+        let options = Options { width, scale, theme, max_height: None, base_dir: None };
+        let (top, end, code, widest) = MEASURE.with_borrow_mut(|r| {
             let page = r.layout_exact(&doc, &options);
             // Crop the standalone viewer's outer page padding; this surface supplies its own.
             let top = page.blocks().first().map_or(0.0, |s| s.y);
-            let end = (page.total_height() - (24.0 * scale).round()).ceil().max(top);
+            let end_of_page = page.total_height() - (24.0 * scale).round();
             let blocks = page.blocks();
             let code = blocks
                 .iter()
@@ -303,9 +434,11 @@ impl Preview {
                     Some(CodePosition { block: b.block, top: (b.y - top) / scale, height: b.height / scale, room })
                 })
                 .collect();
-            (top, end, code)
+            let (widest, end) = if sent { extent(r, &doc, &options) } else { (width, None) };
+            (top, end.unwrap_or(end_of_page).ceil().max(top), code, widest)
         });
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), doc, options, top, end, local, underlines, spacers, code }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self { id, doc, options, top, end, local, underlines, spacers, code, widest }
     }
 
     fn active<R>(&self, f: impl FnOnce(&mut Active) -> R) -> R {
@@ -446,6 +579,43 @@ impl Preview {
 mod tests {
     use super::*;
     use mdshared_ui::theme::LIGHT;
+
+    #[test]
+    fn a_sent_messages_line_ends_become_line_breaks_outside_fenced_code_only() {
+        assert_eq!(typed_lines("one\ntwo\n\nthree"), "one  \ntwo\n\nthree");
+        assert_eq!(typed_lines("a\r\nb"), "a  \r\nb");
+        assert_eq!(typed_lines("a\n```\nx\ny\n```\nb"), "a  \n```\nx\ny\n```\nb");
+        assert_eq!(typed_lines("~~~~\nx\n```\ny\n~~~~\nz\nw"), "~~~~\nx\n```\ny\n~~~~\nz  \nw");
+        assert_eq!(typed_lines("kept  \nas is"), "kept  \nas is");
+        // Only what Markdown would show differently is rendered; a tag would vanish.
+        assert!(marked_up("a [link](https://example.test)") && marked_up("see https://example.test"));
+        assert!(marked_up("`x`") && marked_up("**b**") && marked_up("_i_") && marked_up("~~s~~"));
+        assert!(marked_up("```\ncode\n```"));
+        assert!(!marked_up("plain words, snake_case_name and a * b"));
+        assert!(!marked_up("- a list\n# a heading"), "structure alone stays as typed");
+        assert!(!marked_up("Swap <T> for `U`") && marked_up("Swap `<T>` for `U`"));
+    }
+
+    #[test]
+    fn a_sent_message_is_as_wide_and_tall_as_its_lines_at_every_scale() {
+        let sent = |raw: &str, scale| Preview::sent(raw, &LIGHT, [235, 235, 235], scale, 600.0, 15.0, None);
+        let line = "See [the page](https://example.test) and `code` now";
+        let (one, more) = (sent(line, 1.0).unwrap(), sent(line, 1.5).unwrap());
+        assert!(one.width() > 100.0 && one.width() < 400.0, "{}", one.width());
+        assert!((one.width() - more.width()).abs() <= 6.0, "{} {}", one.width(), more.width());
+        assert!(
+            one.height() < 26.0 && (one.height() - more.height()).abs() <= 2.0,
+            "{} {}",
+            one.height(),
+            more.height()
+        );
+        assert_eq!(one.text().trim_end(), "See the page and code now");
+        // Two typed lines are two lines; a code box fills the bubble; plain text is not rendered.
+        let two = sent("first `line`\nsecond", 1.0).unwrap();
+        assert!(two.height() > 1.8 * one.height() && two.height() < 2.4 * one.height(), "{}", two.height());
+        assert_eq!(sent("```\nx\n```", 1.0).unwrap().width(), 600.0);
+        assert!(sent("just words", 1.0).is_none());
+    }
 
     #[test]
     fn only_existing_markdown_and_web_links_are_actionable_at_renderer_hit_positions() {

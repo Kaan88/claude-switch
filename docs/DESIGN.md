@@ -892,6 +892,25 @@ and result timestamps when both are valid and ordered. Runs of four or more cons
 collapsed into one quiet "N tool calls" line. Expand a row for the bounded details and any output
 pictures; a group can be expanded independently of its rows.
 
+**The user's own messages, rendered** (owner, 2026-12-02: a pasted `[title](url)` showed raw). In
+Chat, a sent message with a link (a bare address counts), emphasis, strikethrough, a code span or a
+fenced block is drawn by the same renderer as the answers (`Preview::sent`, from `Rows::shape`), on
+the bubble's colour: the link is the accent's and opens on a click, code has its box, and a fenced
+block has a Copy button in its box beside its language (no header above it, as an answer's has). Its typed line
+ends stay line ends (two spaces are put before each one between two lines of text, outside fenced
+code, before rendering), and the bubble is as wide as its widest line (measured with the renderer's
+selection rectangles, plus 4 px for a code span's background) and ends at its last line (the
+renderer's 16 px under a block is left out), so it sits as a plain bubble does; a fenced block, a
+table or a rule makes it the widest a bubble is. Only the look changes: the message's text is what
+was sent (`Body::raw`), so Copy, Copy message, Branch, Rewind, recall, the queue's matching, the
+send's echo checks and a goal's reminders all see the sent text; a selection copies what is shown,
+as in an answer. Plain text, Session view, a message over 64 KB, and one with what Markdown would
+take for an HTML tag (`<T>`, which the renderer would hide; counted as a `<` missing from the
+rendered text) are drawn as typed, as before. Not rendered on purpose: headings, lists and quotes
+alone (a message is rendered only when it has one of the marks above). Left: a non-Markdown file
+path in a rendered message (a `.png`, a `.pdf`) is not a link as it is in a plain bubble; the
+answers' renderer links only Markdown files and web addresses.
+
 **Selecting and copying.** A selection runs from an anchor to a focus, each a row (by its stable
 identity, so it survives an appended message) and a byte in that row's shown text, so a drag or
 Shift+click can cross messages; dragging past the top or bottom scrolls. A double click takes a

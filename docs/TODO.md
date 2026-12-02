@@ -326,6 +326,23 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   and a long query; a link inside more text is still converted; what counts as one address. Not
   seen in the running app (no paste from a real Chrome).
 
+- **The user's own messages were not rendered as Markdown** (owner, 2026-12-02, "the look", with
+  the item above; done 2026-12-02 on `round4`, all of it: links, emphasis, strikethrough, inline
+  and fenced code). A sent message with one of those is drawn in Chat by the answers' renderer
+  (`Preview::sent`) on the bubble's colour, its typed line ends kept, the bubble as wide as its
+  widest line and ending at its last line. Only the drawing changed: the row's `raw` and every
+  transcript item keep the sent text, so Copy, Branch, Rewind, recall, the queue's matching, the
+  send's echo checks and goal reminders are untouched; nothing runs on a keystroke (rows are shaped
+  when the conversation is laid out, and kept while their text and width do not change). Plain
+  text, a message with an HTML-like `<T>`, Session view and messages over 64 KB are drawn as
+  before. Tests: a pixel test in dark and light (the bubble's colour to its edges, the link in the
+  accent colour, as tall as a plain one-line bubble, Copy gives the sent text, a fenced block's
+  Copy has the code); width and height at scale 1 and 1.5; line ends kept outside fences only;
+  which messages are rendered. Looked at by eye in the test's pictures (`CS_SHOT_DIR`). Not seen in
+  the running app. Left: a path to a non-Markdown file (a `.png`, a `.pdf`) in a rendered message
+  is not a link as it is in a plain bubble (the answers' renderer links only Markdown files and web
+  addresses); headings, lists and quotes alone are left as typed on purpose.
+
 - **Handover thresholds: "make it simple", soft and hard points, a quiet spell** (reported after
   0.1.11, session `e3b10474`; done 2026-12-02 on `fixes-0112`). The percentage now counts from the
   model's whole context (`model_window`: 1M for Opus 5.5, 200K for older models), not from Claude
@@ -843,11 +860,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   change; Switch reads the raw files from it. A pull from the LAN needs no token on GitHub and no
   exposure of Forgejo. Ship the workflow file and setup steps in the repository (the owner creates
   the Forgejo repository). Away from home the lookup may fail; it then opens the tabs as usual.
-- **The user's own messages are not rendered as Markdown** (owner, 2026-12-02, "the look", said
-  with the copied address above, which is done). A Markdown link the user sends shows as raw
-  `[title](url)` in Chat. Maybe: render links (and simple emphasis and code) in the user's sent
-  messages as the answers are rendered, keeping the exact sent text for Copy and Branch. Do it if
-  it is small; otherwise it stays here.
+- **A file path in a rendered message of the user's is not a link** (left from the rendered
+  messages, 2026-12-02). A plain bubble underlines any existing file it names (a `.png`, a `.pdf`);
+  once the message has a link or code in it, it is drawn by the answers' renderer, which links only
+  Markdown files and web addresses (`preview::markdown_paths`). Maybe: let `Preview::sent` link
+  every existing file of the row's `Files`, outside links and code.
 
 - **Chat's effort choices apply to this session only** (owner, 2026-12-02: agreed). Claude Code
   2.1.333 saves a typed `/effort <level>` as the account's default (seen: a probe's `/effort high`
