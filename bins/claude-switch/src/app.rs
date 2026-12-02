@@ -523,6 +523,9 @@ impl AppState {
         if matches!(hover, Some(Target::PaneDivider(_))) && self.press_divider(x, y) {
             return;
         }
+        if self.detail_scroll_press(hover, x, y) {
+            return;
+        }
         if self.chat_press(cx, hover, x, y, clicks) {
             self.clear_session_text_focus();
             return;

@@ -13,6 +13,8 @@ mod outputs;
 mod pictures;
 mod preview;
 pub mod reader;
+mod scroll;
+mod segment;
 mod shells;
 mod text;
 mod ui;
@@ -415,11 +417,12 @@ impl Pane {
 
 impl AppState {
     pub(crate) fn scroll_wake_due(&self, now: Instant) -> bool {
-        self.tabs
-            .shown()
-            .and_then(|tab| tab.pane.as_ref())
-            .and_then(|pane| pane.ui.scroll_deadline())
-            .is_some_and(|deadline| deadline <= now)
+        if !self.session_visible(self.session_view.area.w) {
+            return false;
+        }
+        self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| {
+            [pane.ui.scroll_deadline(), pane.chat.details.visibility.deadline()].into_iter().flatten().any(|d| d <= now)
+        })
     }
     pub fn session_visible(&self, width: f32) -> bool {
         self.tabs.shown().is_some_and(|tab| tab.pane.is_some())
@@ -734,13 +737,22 @@ impl AppState {
                         area,
                         side,
                         sections: false,
+                        now: cx.now(),
+                        motion,
                         diff,
                         model: &pane.model,
                         cwd: &pane.cwd,
                         hover: hover.filter(|_| details_active),
                     },
                 );
+                if let Some(deadline) = pane.chat.details.visibility.deadline() {
+                    cx.wake_at(deadline);
+                    if motion {
+                        cx.animating(area);
+                    }
+                }
             } else {
+                pane.chat.details.hide_scrollbar();
                 pane.chat.details.visible_shells.clear();
                 pane.chat.details.visible_workflows.clear();
             }

@@ -25,6 +25,7 @@ pub enum Control {
     Grip,
     Panel,
     Detail(super::side::Hit),
+    DetailScroll,
     /// A tab of Chat's panel: Tasks, Agents, Shells, Files or Outputs.
     SideTab(super::Side),
     Shells,
@@ -253,6 +254,7 @@ impl AppState {
         if let Some(pane) = &mut tab.pane {
             pane.chat.layout_notice = None;
             pane.chat.enabled = enabled;
+            pane.chat.details.hide_scrollbar();
             // Chat's drawer starts on Claude's terminal each time.
             pane.chat.drawer_back_to_claude();
         }
@@ -722,6 +724,16 @@ impl AppState {
         }
     }
 
+    pub(crate) fn detail_scroll_press(&mut self, target: Option<Target>, x: f32, y: f32) -> bool {
+        target == Some(Target::Chat(Control::DetailScroll))
+            && !self.picture_overlay()
+            && self
+                .tabs
+                .shown_mut()
+                .and_then(|tab| tab.pane.as_mut())
+                .is_some_and(|pane| pane.chat.details.scroll_press(x, y))
+    }
+
     pub fn chat_press(&mut self, cx: &Cx<'_, Msg>, target: Option<Target>, x: f32, y: f32, clicks: u32) -> bool {
         if !self.chat_active() || self.picture_overlay() {
             return false;
@@ -797,10 +809,16 @@ impl AppState {
     }
 
     pub fn chat_move(&mut self, x: f32, y: f32) -> Option<bool> {
-        if !self.chat_active() || self.picture_overlay() || !self.nothing_over() {
+        if self.picture_overlay() || !self.nothing_over() {
             return None;
         }
         let chat = &mut self.tabs.shown_mut()?.pane.as_mut()?.chat;
+        if let Some(changed) = chat.details.drag_to(y) {
+            return Some(changed);
+        }
+        if !chat.enabled {
+            return None;
+        }
         if chat.resize_drawer(y) {
             return Some(true);
         }
@@ -1196,7 +1214,10 @@ impl Chat {
         true
     }
 
-    pub(super) fn end_drag(&mut self, point: Option<(f32, f32)>) -> bool {
+    pub(crate) fn end_drag(&mut self, point: Option<(f32, f32)>) -> bool {
+        if self.details.end_drag(point) {
+            return true;
+        }
         if let Some((x, y)) = point {
             self.resize_drawer(y);
             if self.editor_drag {

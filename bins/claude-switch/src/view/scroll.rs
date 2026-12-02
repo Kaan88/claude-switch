@@ -93,11 +93,10 @@ impl Scrollbar {
         ((y - self.track.y - fraction * h) / travel).clamp(0.0, 1.0) * self.max
     }
 
-    pub fn draw(self, p: &mut Painter, pal: &Palette, offset: f32, mouse: (f32, f32), dragging: bool, alpha: f32) {
+    pub fn draw(self, p: &mut Painter, pal: &Palette, offset: f32, hot: bool, dragging: bool, alpha: f32) {
         if alpha <= 0.0 {
             return;
         }
-        let hot = dragging || self.track.contains(mouse.0, mouse.1);
         let t = self.track;
         p.rbox(
             Rect::new(t.cx() - 2.5, t.y, 5.0, t.h),

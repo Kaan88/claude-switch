@@ -2,7 +2,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::Cx;
 use mdshared_ui::theme::Palette;
 
-use super::{Control, Drawer, Layout, Reason, Side, composer};
+use super::{Control, Drawer, Layout, Reason, composer};
 use crate::state::{AppState, Msg, Target};
 
 pub const STRIP_RESERVE: f32 = 143.0;
@@ -328,66 +328,35 @@ impl AppState {
             chat.question.offer_inline = inline;
             frame.1 = Some(area);
         }
-        let mut hit = |p: &mut Painter, r, label: &str, control, selected| {
-            let target = Target::Chat(control);
-            button(p, pal, r, label, hover == Some(target), selected);
-            self.hits.push((r, target));
-        };
         let mut detail_hits = Vec::new();
         if l.side.w > 0.0 {
             let clip = p.clip(l.side);
             p.fill(l.side, pal.pane);
             p.fill(Rect::new(l.side.x, l.side.y, p.px(), l.side.h), pal.line);
-            // The Session view's tabs, with their counts, over the page they choose (owner,
-            // 2026-12-01: one design for both, instead of Chat's stacked sections).
-            let m = &pane.model;
-            // Read the changed files for the Files tab's count, as the sections did on every draw
-            // (cheap when the transcript has not changed).
-            chat.details.refresh_all(m, &pane.cwd);
-            let files = chat.details.file_count(m);
-            let tabs = [
-                (Side::Tasks, "Tasks", Some(m.tasks.len())),
-                (Side::Agents, "Agents", Some(m.agents.len() + m.mcp_tasks.len() + m.workflows.len())),
-                (Side::Shells, "Shells", Some(m.shells.len())),
-                (Side::Files, "Files", files),
-                (Side::Outputs, "Outputs", Some(m.output_list.len())),
-            ];
-            let row = Rect::new(l.side.x + 8.0, l.side.y + 8.0, (l.side.w - 16.0).max(0.0), 29.0);
-            let label = |(_, name, count): &(Side, &str, Option<usize>), with: bool| match count {
-                Some(n) if with && *n > 0 => format!("{name} {n}"),
-                _ => (*name).to_owned(),
+            chat.details.refresh_all(&pane.model, &pane.cwd);
+            let mut panel = super::side::Frame {
+                tab: tab_id,
+                area: l.side,
+                side: chat.side,
+                sections: false,
+                now,
+                motion,
+                diff,
+                model: &pane.model,
+                cwd: &pane.cwd,
+                hover: hover.filter(|_| details_active),
             };
-            let mut widths: Vec<f32> =
-                tabs.iter().map(|t| p.measure(Face::Semibold, 11.5, &label(t, true)) + 14.0).collect();
-            // Too narrow for the counts: the names alone.
-            let with = widths.iter().sum::<f32>() <= row.w;
-            if !with {
-                widths = tabs.iter().map(|t| p.measure(Face::Semibold, 11.5, &label(t, false)) + 14.0).collect();
+            chat.details.draw_tabs(p, pal, &mut panel, self.pressed, &mut self.hits);
+            detail_hits = chat.details.draw(p, pal, panel);
+            if let Some(deadline) = chat.details.visibility.deadline() {
+                frame.0 = Some(frame.0.map_or(deadline, |d| d.min(deadline)));
+                if motion {
+                    frame.1 = Some(if frame.1.is_some() { area } else { l.side });
+                }
             }
-            let total = widths.iter().sum::<f32>().max(1.0);
-            let mut x = row.x;
-            for (t, w) in tabs.iter().zip(widths) {
-                let w = row.w * w / total;
-                let r = Rect::new(x, row.y, (w - 2.0).max(1.0), row.h);
-                hit(p, r, &label(t, with), Control::SideTab(t.0), chat.side == t.0);
-                x += w;
-            }
-            detail_hits = chat.details.draw(
-                p,
-                pal,
-                super::side::Frame {
-                    tab: tab_id,
-                    area: l.side,
-                    side: chat.side,
-                    sections: false,
-                    diff,
-                    model: &pane.model,
-                    cwd: &pane.cwd,
-                    hover: hover.filter(|_| details_active),
-                },
-            );
             p.restore(clip);
         } else {
+            chat.details.hide_scrollbar();
             chat.details.visible_shells.clear();
             chat.details.visible_workflows.clear();
         }
@@ -438,7 +407,10 @@ impl AppState {
             );
             p.fill(row, pal.page);
             p.text(Face::Ui, 11.5, row.x, row.cy(), Reason::Tool.label(), pal.muted, (row.w - 122.0).max(0.0));
-            hit(p, Rect::new(row.right() - 120.0, row.y, 120.0, 22.0), "Open terminal", Control::Open, false);
+            let r = Rect::new(row.right() - 120.0, row.y, 120.0, 22.0);
+            let target = Target::Chat(Control::Open);
+            button(p, pal, r, "Open terminal", hover == Some(target), false);
+            self.hits.push((r, target));
         }
         chat.question.colours = Some(diff);
         super::screen_context::draw(&chat.screen_context, p, pal);

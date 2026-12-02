@@ -4,7 +4,6 @@ mod input;
 mod markdown;
 mod paint;
 mod rows;
-mod scroll;
 mod select;
 mod viewer;
 
@@ -20,6 +19,8 @@ use mdshared_ui::theme::Palette;
 use super::links::NamedFile;
 use super::model::{Follow, Group, Model};
 use super::outputs::{Destination, Output};
+use super::scroll;
+use super::segment::{Segment, State};
 use super::working::{Footer, Turn};
 pub use markdown::{Panel, Reading};
 use rows::{HEAD, Id, Row, Rows, Style, Tone};
@@ -463,8 +464,10 @@ impl Ui {
             let need = needs.iter().sum::<f32>();
             for ((page, label, count), want) in tabs.into_iter().zip(needs) {
                 let w = width * want / need;
-                let label = (label, count.filter(|_| width >= need - 5.0));
-                self.segment(p, pal, Rect::new(bx, tabs_y, (w - 2.0).max(1.0), 29.0), label, page);
+                let r = Rect::new(bx, tabs_y, (w - 2.0).max(1.0), 29.0);
+                let segment = Segment::new(p, label, count.filter(|_| width >= need - 5.0));
+                let state = self.button_state(r, Action::Page(page), page == self.page);
+                segment.draw(p, pal, r, state);
                 bx += w;
             }
         }
@@ -571,7 +574,7 @@ impl Ui {
                 let dragging = self.scroll_drag.is_some_and(|d| d.surface == Surface::Conversation);
                 let hot = dragging || bar.track.contains(mouse.0, mouse.1);
                 let alpha = self.conversation_visibility.observe(self.offset, hot, now, motion);
-                bar.draw(p, pal, self.offset, mouse, dragging, alpha);
+                bar.draw(p, pal, self.offset, hot, dragging, alpha);
             } else {
                 self.conversation_visibility = Visibility::default();
             }
@@ -586,7 +589,7 @@ impl Ui {
                 let dragging = self.scroll_drag.is_some_and(|d| d.surface == Surface::Markdown);
                 let hot = dragging || bar.track.contains(mouse.0, mouse.1);
                 let alpha = self.markdown_visibility.observe(pane.offset(), hot, now, motion);
-                bar.draw(p, pal, pane.offset(), mouse, dragging, alpha);
+                bar.draw(p, pal, pane.offset(), hot, dragging, alpha);
             } else {
                 self.markdown_visibility = Visibility::default();
             }
@@ -910,46 +913,15 @@ impl Ui {
     }
 
     fn button(&mut self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, act: Action, selected: bool) {
-        self.button_base(p, pal, r, act, selected);
+        self.button_state(r, act, selected).background(p, pal, r);
         p.text_center(Face::Semibold, 12.0, r, label, if selected { pal.accent } else { pal.text });
     }
 
-    fn segment(&mut self, p: &mut Painter, pal: &Palette, r: Rect, label: (&str, Option<usize>), page: Page) {
-        let (name, count) = label;
-        let selected = page == self.page;
-        self.button_base(p, pal, r, Action::Page(page), selected);
-        let color = if selected { pal.accent } else { pal.text };
-        let Some(count) = count else {
-            p.text_center(Face::Semibold, 12.0, r, name, color);
-            return;
-        };
-        let count = if count > 99 { "99+".to_owned() } else { count.to_string() };
-        let name_width = p.measure(Face::Semibold, 12.0, name);
-        let badge_width = (p.measure(Face::Ui, 11.0, &count) + 10.0).max(17.0);
-        let x = r.cx() - (name_width + 6.0 + badge_width) * 0.5;
-        p.text(Face::Semibold, 12.0, x, r.cy(), name, color, name_width + 1.0);
-        let badge = Rect::new(x + name_width + 6.0, r.cy() - 8.0, badge_width, 16.0);
-        p.rbox(badge, 8.0, if selected { pal.pane } else { pal.on });
-        p.text_center(Face::Ui, 11.0, badge, &count, color);
-    }
-
-    fn button_base(&mut self, p: &mut Painter, pal: &Palette, r: Rect, act: Action, selected: bool) {
-        let mouse = self.mouse;
-        let hot = r.contains(mouse.0, mouse.1);
-        let bg = if self.pressed.as_ref() == Some(&act) && hot {
-            pal.press
-        } else if hot {
-            pal.hover
-        } else if selected {
-            pal.on
-        } else {
-            pal.bar
-        };
-        p.rbox(r, 5.0, bg);
-        if selected {
-            p.rbox(Rect::new(r.x + r.w * 0.32, r.bottom() - 3.0, r.w * 0.36, 2.0), 1.0, pal.accent);
-        }
+    fn button_state(&mut self, r: Rect, act: Action, selected: bool) -> State {
+        let hot = r.contains(self.mouse.0, self.mouse.1);
+        let pressed = self.pressed.as_ref() == Some(&act);
         self.hits.push((r, act));
+        State { selected, hot, pressed }
     }
 
     pub fn draw_overlay(

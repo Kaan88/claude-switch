@@ -1,8 +1,10 @@
 use std::path::Path;
+use std::time::Instant;
 
 use claude_switch_core::transcript::TaskStatus;
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap, mix};
 use mdshared_ui::glyph;
+use mdshared_ui::layout::{Flex, Item};
 use mdshared_ui::theme::Palette;
 
 use super::{Details, Hit, Key, Model, Part, Side, plan_update, task_key, task_status};
@@ -10,6 +12,8 @@ use crate::state::Target;
 use crate::view::agent_card::{self, Card};
 use crate::view::chat::Control;
 use crate::view::look;
+use crate::view::scroll::{GUTTER, Scrollbar};
+use crate::view::segment::{Segment, State};
 use crate::view::text::TextLayout;
 
 pub(super) const ROW: f32 = 26.0;
@@ -30,6 +34,8 @@ pub(in crate::view) struct Frame<'a> {
     pub model: &'a Model,
     pub cwd: &'a Path,
     pub hover: Option<Target>,
+    pub now: Instant,
+    pub motion: bool,
     /// The colours of added and removed lines.
     pub diff: look::Diff,
 }
@@ -46,7 +52,7 @@ impl<'a> Frame<'a> {
         hover: Option<Target>,
     ) -> Self {
         let diff = look::Diff::fallback(&mdshared_ui::theme::DARK);
-        Self { tab, area, side, sections: false, model, cwd, hover, diff }
+        Self { tab, area, side, sections: false, model, cwd, hover, diff, now: Instant::now(), motion: false }
     }
 }
 
@@ -146,6 +152,47 @@ pub(super) struct AgentCards {
 }
 
 impl Details {
+    pub(in crate::view) fn draw_tabs(
+        &self,
+        p: &mut Painter,
+        pal: &Palette,
+        f: &mut Frame<'_>,
+        pressed: Option<Target>,
+        hits: &mut Vec<(Rect, Target)>,
+    ) {
+        let m = f.model;
+        let tabs = [
+            (Side::Tasks, "Tasks", Some(m.tasks.len())),
+            (Side::Agents, "Agents", Some(m.agents.len() + m.mcp_tasks.len() + m.workflows.len())),
+            (Side::Shells, "Shells", Some(m.shells.len())),
+            (Side::Files, "Files", self.file_count(m)),
+            (Side::Outputs, "Outputs", Some(m.output_list.len())),
+        ]
+        .map(|(side, label, count)| (side, Segment::new(p, label, count)));
+        let row = f.area.inset(8.0);
+        let wants = tabs.each_ref().map(|(_, tab)| tab.width() + 6.0);
+        // Wrap five tabs as three and two when there is room.
+        let fits = wants.iter().sum::<f32>() + 2.0 * (tabs.len() - 1) as f32 <= row.w;
+        let items = wants.map(|want| {
+            let width = if fits { want } else { want.max(row.w / 4.0) };
+            Item::fixed(width).grow(width).shrink(1.0).cross(29.0)
+        });
+        let rects = Flex::row().gap(2.0).line_gap(2.0).wrap(true).snap(p.px()).layout(row, &items);
+        let extra = rects.last().map_or(0.0, |r| r.y - row.y);
+        for ((side, tab), r) in tabs.into_iter().zip(rects) {
+            let target = Target::Chat(Control::SideTab(side));
+            let state =
+                State { selected: side == f.side, hot: f.hover == Some(target), pressed: pressed == Some(target) };
+            tab.draw(p, pal, r, state);
+            let visible = Rect::new(r.x, r.y, r.w, r.h.min(f.area.bottom() - r.y));
+            if visible.h > 0.0 {
+                hits.push((visible, target));
+            }
+        }
+        f.area.y += extra;
+        f.area.h = (f.area.h - extra).max(0.0);
+    }
+
     fn layout_agents(&mut self, model: &Model, pal: &Palette, scale: f32, width: f32) {
         let key = (model.revision, width, scale, *pal);
         if self.agent_cards.as_ref().is_some_and(|cards| cards.key == key) {
@@ -187,13 +234,14 @@ impl Details {
         let body = Rect::new(
             area.x + 8.0,
             area.y + top,
-            (area.w - 18.0).max(0.0),
+            (area.w - 8.0 - GUTTER).max(0.0),
             (area.h - top - if self.message.is_some() { 37.0 } else { 6.0 }).max(0.0),
         );
         if let Some(message) = self.message {
             p.text(Face::Ui, BODY_SIZE, body.x + 4.0, body.bottom() + 15.0, message, pal.warn, body.w - 8.0);
         }
         if body.w <= INDENT || body.h <= 0.0 {
+            self.hide_scrollbar();
             return Vec::new();
         }
         let show_agents = if f.sections { !self.folded.contains(&Side::Shells) } else { f.side == Side::Agents };
@@ -480,10 +528,17 @@ impl Details {
             }
         }
         p.restore(c);
-        if self.max > 0.0 {
-            let h = (body.h * (body.h / rows.height)).clamp(body.h.min(12.0), body.h);
-            let top = body.y + (body.h - h) * (self.offset / self.max);
-            p.rbox(Rect::new(body.right() + 3.0, top, 3.0, h), 1.5, pal.thumb);
+        let track = Rect::new(body.right() + 1.0, body.y, GUTTER - 1.0, body.h);
+        self.scrollbar = Scrollbar::new(track, self.max);
+        if let Some(bar) = self.scrollbar {
+            let target = Target::Chat(Control::DetailScroll);
+            let dragging = self.grab.is_some();
+            let hot = dragging || f.hover == Some(target);
+            let alpha = self.visibility.observe(self.offset, hot, f.now, f.motion);
+            bar.draw(p, pal, self.offset, hot, dragging, alpha);
+            hits.push((track, target));
+        } else {
+            self.hide_scrollbar();
         }
         hits
     }

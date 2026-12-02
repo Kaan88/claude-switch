@@ -10,6 +10,91 @@ use mdshared_ui::theme::DARK;
 const TAB: u64 = 7;
 
 #[test]
+fn panel_tabs_draw_count_badges_and_mark_the_selection() {
+    use mdshared_ui::gfx::Face;
+
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let mut model = Model::new(Source::Demo(demo.path().into()), demo.cwd().into(), || {});
+    model.agents = vec![Subagent::default(); 5];
+    let mut details = Details::default();
+    details.refresh_all(&model, demo.cwd());
+    let area = Rect::new(0.0, 0.0, 252.0, 300.0);
+    let mut frame = Frame::page(TAB, area, Side::Agents, &model, demo.cwd(), None);
+    let mut bmp = Bitmap::new(252, 300);
+    let mut gfx = Gfx::new();
+    let mut hits = Vec::new();
+    details.draw_tabs(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, &mut frame, None, &mut hits);
+    assert_eq!(hits.len(), 5);
+    assert!(hits[4].0.y > hits[0].0.y, "wrap before dropping counts");
+    assert!(hits[4].0.bottom() <= frame.area.y + 64.0, "the page starts below both rows");
+
+    let mut expected = Bitmap::new(bmp.width, bmp.height);
+    for ((r, target), (side, name, count)) in hits.into_iter().zip([
+        (Side::Tasks, "Tasks", "0"),
+        (Side::Agents, "Agents", "5"),
+        (Side::Shells, "Shells", "0"),
+        (Side::Files, "Files", "0"),
+        (Side::Outputs, "Outputs", "0"),
+    ]) {
+        assert_eq!(target, Target::Chat(Control::SideTab(side)));
+        let selected = side == Side::Agents;
+        let mut p = Painter::new(&mut expected, &mut gfx, 1.0);
+        let bg = if selected { DARK.on } else { DARK.bar };
+        let badge_w = (p.measure(Face::Ui, 11.0, count) + 10.0).max(17.0);
+        let badge_x = r.cx() + (p.measure(Face::Semibold, 12.0, name) + 6.0 - badge_w) / 2.0;
+        let badge = Rect::new(badge_x, r.cy() - 8.0, badge_w, 16.0);
+        p.fill(r, bg);
+        p.rbox(badge, 8.0, if selected { DARK.pane } else { DARK.on });
+        p.text_center(Face::Ui, 11.0, badge, count, if selected { DARK.accent } else { DARK.text });
+        for y in badge.y.ceil() as usize..badge.bottom() as usize {
+            let row = y * bmp.width as usize;
+            let range = 4 * (row + badge.x.ceil() as usize)..4 * (row + badge.right() as usize);
+            assert_eq!(bmp.pixels[range.clone()], expected.pixels[range], "{name} badge");
+        }
+        let pixel = 4 * ((r.bottom() - 2.0) as usize * bmp.width as usize + r.cx() as usize);
+        let [red, green, blue] = if selected { DARK.accent } else { bg };
+        assert_eq!(bmp.pixels[pixel..pixel + 3], [blue, green, red], "{name} selection mark");
+    }
+}
+
+#[test]
+fn panel_scrollbar_pages_and_drags_without_taking_composer_focus() {
+    use crate::view::chat::readme_shots::{Size, chat_window, frame_at};
+    use mdshared_ui::anim::Animator;
+    use std::time::Instant;
+
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let (mut app, _) = chat_window(true, &demo);
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    pane.model.tasks =
+        (0..100).map(|i| Task { content: format!("Task {i}"), status: TaskStatus::Pending, rewound: false }).collect();
+    pane.chat.side = Side::Tasks;
+    pane.chat.side_picked = true;
+    frame_at(&mut app, &mut Animator::new(), Instant::now(), Size { w: 1000.0, h: 620.0, scale: 1.0 });
+    let target = Target::Chat(Control::DetailScroll);
+    let track = app.hits.iter().find(|(_, t)| *t == target).unwrap().0;
+    let x = track.cx();
+    let offset = |app: &AppState| app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.details.offset;
+    assert!(app.chat_takes_input());
+    assert!(app.detail_scroll_press(Some(target), x, track.bottom() - 1.0));
+    assert_eq!(offset(&app), track.h);
+    assert!(!app.chat_end_drag(None), "a track click does not grab the thumb");
+    assert!(app.chat_wheel(x, track.cy(), track.h));
+    assert_eq!(offset(&app), 0.0);
+    assert!(app.detail_scroll_press(Some(target), x, track.y + 1.0));
+    assert_eq!(app.chat_move(track.x - 80.0, track.bottom()), Some(true));
+    let max = app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.details.max;
+    assert_eq!(offset(&app), max);
+    assert!(app.chat_end_drag(Some((x, track.y))));
+    assert_eq!(offset(&app), 0.0, "use the last position at release");
+    assert!(app.detail_scroll_press(Some(target), x, track.y + 1.0));
+    app.pointer_lost();
+    assert_eq!(app.chat_move(x, track.bottom()), None);
+    assert_eq!(offset(&app), 0.0);
+    assert!(app.chat_takes_input());
+}
+
+#[test]
 fn shell_actions_are_bound_to_the_expanded_row_and_refuse_stale_or_finished_stop_hits() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let demo = crate::demo::Transcript::new_chat().unwrap();
@@ -398,8 +483,7 @@ fn chats_panel_lists_the_sections_that_have_something_and_each_folds() {
     let mut bmp = Bitmap::new(280, 600);
     let mut gfx = Gfx::new();
     let mut draw = |details: &mut Details, model: &Model| {
-        let diff = crate::view::look::Diff::fallback(&DARK);
-        let frame = Frame { tab: TAB, area, side: Side::Tasks, sections: true, model, cwd, hover: None, diff };
+        let frame = Frame { sections: true, ..Frame::page(TAB, area, Side::Tasks, model, cwd, None) };
         let hits = details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame);
         hits.into_iter()
             .map(|(_, target)| match target {

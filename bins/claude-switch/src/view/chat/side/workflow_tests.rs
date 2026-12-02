@@ -227,12 +227,7 @@ fn draw(details: &mut Details, model: &Model, side: Side, sections: bool, h: u32
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let area = Rect::new(0.0, 0.0, w as f32, h as f32);
     let cwd = std::path::Path::new(".");
-    let frame = if sections {
-        let diff = crate::view::look::Diff::fallback(&DARK);
-        Frame { tab: TAB, area, side, sections, model, cwd, hover: None, diff }
-    } else {
-        Frame::page(TAB, area, side, model, cwd, None)
-    };
+    let frame = Frame { sections, ..Frame::page(TAB, area, side, model, cwd, None) };
     details.draw(&mut p, &DARK, frame)
 }
 

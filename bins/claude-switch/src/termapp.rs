@@ -256,6 +256,9 @@ impl AppState {
         self.clear_session_text_focus();
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
             tab.focused_term_mut().stop_pointer();
+            if let Some(pane) = &mut tab.pane {
+                pane.chat.end_drag(None);
+            }
         }
         if !self.window_focused {
             return;

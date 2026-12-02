@@ -11,6 +11,7 @@ use claude_switch_core::transcript::{Item, ItemId, ItemKind, TaskStatus, ToolCar
 use super::super::Pane;
 use super::super::links::{self, Files, NamedFile};
 use super::super::model::Model;
+use super::super::scroll::{Press, Scrollbar, Visibility};
 use super::Side;
 
 pub(in crate::view) use paint::Frame;
@@ -144,6 +145,9 @@ pub(in crate::view) struct Details {
     folded: BTreeSet<Side>,
     offset: f32,
     max: f32,
+    scrollbar: Option<Scrollbar>,
+    grab: Option<f32>,
+    pub(in crate::view) visibility: Visibility,
     reveal: Option<Key>,
     message: Option<&'static str>,
     frozen: BTreeMap<ItemId, Option<Vec<String>>>,
@@ -163,6 +167,7 @@ impl Details {
     }
 
     pub fn reset_scroll(&mut self) {
+        self.hide_scrollbar();
         self.offset = 0.0;
         self.reveal = None;
         self.message = None;
@@ -173,6 +178,33 @@ impl Details {
 
     pub fn wheel(&mut self, dy: f32) {
         self.offset = (self.offset - dy).clamp(0.0, self.max);
+    }
+
+    pub(in crate::view) fn hide_scrollbar(&mut self) {
+        self.scrollbar = None;
+        self.grab = None;
+        self.visibility = Visibility::default();
+    }
+
+    pub(in crate::view) fn scroll_press(&mut self, x: f32, y: f32) -> bool {
+        let Some(bar) = self.scrollbar.filter(|bar| bar.track.contains(x, y)) else { return false };
+        match bar.press(y, self.offset) {
+            Press::Thumb(fraction) => self.grab = Some(fraction),
+            Press::Page(offset) => self.offset = offset,
+        }
+        true
+    }
+
+    pub(super) fn drag_to(&mut self, y: f32) -> Option<bool> {
+        let offset = self.scrollbar?.drag(y, self.grab?);
+        Some(std::mem::replace(&mut self.offset, offset) != offset)
+    }
+
+    pub(super) fn end_drag(&mut self, point: Option<(f32, f32)>) -> bool {
+        if let Some((_, y)) = point {
+            self.drag_to(y);
+        }
+        self.grab.take().is_some()
     }
 
     fn refresh(&mut self, model: &Model, cwd: &Path, side: Side) {
