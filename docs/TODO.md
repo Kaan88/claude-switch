@@ -776,6 +776,12 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Jump lines for the user's own messages in Chat** (owner, 2026-12-02: "chatgpt like lines to
+  quickly go back to my replies"). As in ChatGPT: a column of short horizontal marks at Chat's right
+  edge, one per prompt the user sent, placed by position in the conversation; the one in view is
+  highlighted, hovering shows the prompt's first line, a click scrolls to it. Works with history paged
+  in later (marks for unloaded prompts load on click), hides when the conversation fits the view.
+
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
   toolkit at f70174e has a Unix pty (`mdshared-pty/src/unix.rs`), winit with Wayland and X11,
   fontconfig and an AppImage updater (its README: Linux on `feat/linux`, "to become `main`", so
