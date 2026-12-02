@@ -4,7 +4,7 @@ members = ["crates/core", "crates/opencode", "crates/stream", "bins/claude-switc
 
 [workspace.package]
 edition = "2024"
-version = "0.1.11"
+version = "0.1.12"
 license = "MIT"
 
 [profile.release]

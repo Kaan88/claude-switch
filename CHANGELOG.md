@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.12 (2026-12-03)
 
 - **Chat shows a handover as it happens.** A card at the end of the old conversation follows
   the summary, saved file, fresh session and first message. If a step stops, its reason stays
