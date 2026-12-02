@@ -852,6 +852,14 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Left from the round 3 review (2026-12-02, nits):** the model chip's banner is keyed by
+  transcript generation, so after `/clear` the old banner is not read again (DESIGN says it is);
+  a message queued into a reminder's turn that ends BLOCKED may be released before the screen settles,
+  so one extra reminder can follow (settle with a compat recording); 33 or more never-recorded
+  queued entries leave the dropped-entry window open until a later one pairs; `observe_cli` parses
+  the banner every frame while no model is known; end the recording steps' process tree before the
+  scrub so no writer appends after it.
+
 - **Jump lines for the user's own messages in Chat** (owner, 2026-12-02: "chatgpt like lines to
   quickly go back to my replies"). As in ChatGPT: a column of short horizontal marks at Chat's right
   edge, one per prompt the user sent, placed by position in the conversation; the one in view is
