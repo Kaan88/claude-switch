@@ -1,7 +1,7 @@
 //! The protocol log of a tab: the last 200 lines, each with its direction, name, request id and
 //! size. Never content (docs/JSON-MODE.md, "The protocol log"). "Copy protocol log" copies it.
 
-use crate::wire::{Incoming, Outgoing, Request};
+use crate::wire::{Answer, Incoming, Outgoing, Request};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -53,7 +53,16 @@ impl Log {
             Outgoing::Request { request_id, body } => {
                 (format!("control_request/{}", request_name(body)), Some(request_id.clone()))
             }
-            Outgoing::Answer { request_id, .. } => ("control_response/answer".to_owned(), Some(request_id.clone())),
+            Outgoing::Answer { request_id, answer } => {
+                let name = match answer {
+                    Answer::Allow { grant, .. } if !grant.is_empty() => "allow_with_grant",
+                    Answer::Allow { .. } => "allow",
+                    Answer::Deny { interrupt: true, .. } => "no",
+                    Answer::Deny { interrupt: false, .. } => "deny_with_reason",
+                    Answer::TabClosed => "deny_tab_closed",
+                };
+                (format!("control_response/{name}"), Some(request_id.clone()))
+            }
             Outgoing::Refuse { request_id, .. } => ("control_response/refuse".to_owned(), Some(request_id.clone())),
         };
         let millis = self.start.elapsed().as_millis();
@@ -81,7 +90,8 @@ impl Log {
 fn request_name(body: &Request) -> &'static str {
     match body {
         Request::Initialize => "initialize",
-        Request::Interrupt { .. } | Request::SendNow { .. } => "interrupt",
+        Request::Interrupt { .. } => "interrupt/stop",
+        Request::SendNow { .. } => "interrupt/send_now",
         Request::CancelMessage { .. } => "cancel_async_message",
         Request::StopTask { .. } => "stop_task",
         Request::BackgroundTasks { .. } => "background_tasks",
@@ -99,6 +109,30 @@ fn request_name(body: &Request) -> &'static str {
 mod tests {
     use super::*;
     use crate::wire::{Content, parse};
+
+    #[test]
+    fn actions_have_distinct_names_without_their_contents() {
+        let mut log = Log::default();
+        for answer in [Answer::Deny { message: "secret".into(), interrupt: true }, Answer::TabClosed] {
+            log.outgoing(&Outgoing::Answer { request_id: "r".into(), answer }, 40);
+        }
+        for body in [
+            Request::Interrupt { turn: vec!["secret".into()], spare_background: true, cancel_queued: true },
+            Request::SendNow { message_uuid: "secret".into() },
+        ] {
+            log.outgoing(&Outgoing::Request { request_id: "r".into(), body }, 40);
+        }
+        assert_eq!(
+            log.entries().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            [
+                "control_response/no",
+                "control_response/deny_tab_closed",
+                "control_request/interrupt/stop",
+                "control_request/interrupt/send_now"
+            ]
+        );
+        assert!(!log.text().contains("secret"));
+    }
 
     #[test]
     fn the_log_keeps_names_never_content_and_only_the_last_lines() {

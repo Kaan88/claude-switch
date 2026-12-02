@@ -436,6 +436,32 @@ fn started(fake: &Fake) -> bool {
 }
 
 #[test]
+fn closing_with_a_pending_request_explains_the_denial_on_the_next_open() {
+    let scratch = crate::testing::Scratch::created("cs-closed-request");
+    let roots = claude_switch_core::Roots { home: scratch.to_owned(), appdata: scratch.to_owned() };
+    let open = || {
+        let (mut app, id, fake) = waiting_app(&scratch);
+        app.source = crate::source::Source::Real(roots.clone());
+        tab(&mut app).resume_id = Some(SID.into());
+        app.config.chat.trust(&scratch);
+        assert!(app.start_stream_tab(id, Instant::now()));
+        (app, fake)
+    };
+    let (mut app, fake) = open();
+    fake.push(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}"#);
+    drain(&mut app);
+    drop(app);
+    assert!(fake.take_sent().iter().any(|out| matches!(out, Outgoing::Answer { answer: Answer::TabClosed, .. })));
+    let (mut next, _) = open();
+    assert_eq!(
+        tab(&mut next).pane.as_ref().unwrap().chat.error,
+        Some("The pending request was declined because the tab was closed.")
+    );
+    let (mut later, _) = open();
+    assert_ne!(tab(&mut later).pane.as_ref().unwrap().chat.error, tab(&mut next).pane.as_ref().unwrap().chat.error);
+}
+
+#[test]
 fn a_folder_claude_code_does_not_trust_waits_for_switchs_own_question() {
     let folder = std::env::temp_dir().join("cs-untrusted-folder");
     let (mut app, id, fake) = waiting_app(&folder);

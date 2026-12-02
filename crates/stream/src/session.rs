@@ -707,6 +707,14 @@ impl Session {
         true
     }
 
+    pub fn decline_on_close(&mut self) -> bool {
+        let declined = !self.asks.is_empty();
+        self.outbox.extend(
+            self.asks.drain(..).map(|ask| Outgoing::Answer { request_id: ask.request_id, answer: Answer::TabClosed }),
+        );
+        declined
+    }
+
     fn after_answer(&mut self) {
         if self.phase == Phase::Asking && self.asks.is_empty() {
             self.phase = if self.turn.is_some() { Phase::Turn } else { Phase::Idle };

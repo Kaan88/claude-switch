@@ -194,6 +194,7 @@ impl AppState {
         tab.resume_id = Some(session.to_owned());
         tab.attention.clear_transcript();
         tab.pane = Some(pane);
+        self.show_closed_request(id);
         Ok(())
     }
 
@@ -225,6 +226,7 @@ impl AppState {
             tab.pane = pane;
             tab.signing_in = signing_in;
         }
+        self.show_closed_request(id);
         self.see_shown();
         Ok(id)
     }

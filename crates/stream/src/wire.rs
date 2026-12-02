@@ -421,6 +421,8 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
+    /// Declined during tab teardown. Claude Code gets the same answer as a plain No.
+    TabClosed,
     /// `input` unchanged (or a question's input with its answers); `grant`: the suggestions picked.
     Allow {
         input: Raw,
@@ -755,6 +757,7 @@ pub fn encode(out: &Outgoing) -> String {
                     }
                     Value::Object(m)
                 }
+                Answer::TabClosed => json!({"behavior":"deny","message":TERMINAL_NO,"interrupt":true}),
             };
             json!({"type": "control_response", "response": {"subtype": "success", "request_id": request_id, "response": body}})
         }

@@ -128,6 +128,7 @@ pub struct StreamTab {
     pub link: Arc<dyn Link + Sync>,
     pub session: Session,
     pub log: Log,
+    closed_requests: Option<PathBuf>,
     /// A launch's first message (a handover's), written once the process answered `initialize`.
     pub first: Option<String>,
     /// The process's end was seen and handled.
@@ -184,6 +185,7 @@ impl StreamTab {
             link,
             session: Session::new(id),
             log: Log::default(),
+            closed_requests: None,
             first,
             ended: false,
             leaving: None,
@@ -203,6 +205,7 @@ impl StreamTab {
             link: Arc::new(NotStarted),
             session: Session::waiting(id),
             log: Log::default(),
+            closed_requests: None,
             first,
             ended: false,
             leaving: None,
@@ -244,11 +247,17 @@ impl StreamTab {
                 self.flush();
             }
             // A request left unanswered keeps Claude Code from leaving (Stage 0): deny them.
-            let asked: Vec<String> = self.session.asks().map(|a| a.request_id.clone()).collect();
-            for id in asked {
-                self.session.deny(&id, None);
-            }
+            let declined = self.session.decline_on_close();
             self.flush();
+            if declined && let Some(path) = closed_request(self.closed_requests.as_deref(), self.session.session()) {
+                let saved = std::fs::create_dir_all(path.parent().expect("marker directory"))
+                    .and_then(|_| std::fs::File::create_new(path));
+                if let Err(e) = saved
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    eprintln!("Could not save the closed request notice: {e}");
+                }
+            }
             self.session.leave();
             self.link.leave();
             self.leaving = Some(now);
@@ -329,7 +338,32 @@ fn has_lines(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
+fn closed_request(dir: Option<&Path>, session: Option<&str>) -> Option<PathBuf> {
+    let id = session?;
+    claude_switch_core::launch::validate_session_id(id).ok()?;
+    Some(dir?.join(id))
+}
+
 impl AppState {
+    fn closed_requests(&self) -> Option<PathBuf> {
+        let crate::source::Source::Real(roots) = &self.source else { return None };
+        Some(roots.config_file().with_file_name("closed-requests"))
+    }
+
+    pub(crate) fn show_closed_request(&mut self, id: u64) {
+        let dir = self.closed_requests();
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if let Some(pane) = tab.pane.as_mut()
+            && let Some(path) = closed_request(dir.as_deref(), tab.resume_id.as_deref())
+            && std::fs::remove_file(path).is_ok()
+        {
+            let notice = "The pending request was declined because the tab was closed.";
+            pane.chat.stream_notice(notice);
+            if !pane.chat.enabled {
+                self.toast(notice.into(), Instant::now());
+            }
+        }
+    }
     /// Whether `l` opens as a stream tab: the setting chose JSON, it is a Claude Code session in a
     /// tab that opens in the Chat layout, a restored row did not run in the terminal, and the marks
     /// file can be written (the mark keeps a JSON-born session in the list).
@@ -709,6 +743,7 @@ impl AppState {
         }
         let suggestions = self.config.chat.prompt_suggestions;
         let spawned = self.spawn_stream(id, suggestions);
+        let closed_requests = self.closed_requests();
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         match spawned {
             Ok(link) => {
@@ -716,8 +751,10 @@ impl AppState {
                 tab.term.started_ms = claude_switch_core::usage::now_ms() as i64;
                 if let Some(st) = tab.stream.as_mut() {
                     st.suggestions = suggestions;
+                    st.closed_requests = closed_requests;
                     st.begin(link, now);
                 }
+                self.show_closed_request(id);
                 true
             }
             Err(_) => {
