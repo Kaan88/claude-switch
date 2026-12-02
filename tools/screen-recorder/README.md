@@ -75,14 +75,14 @@ does not read (an unknown op, a number that is not one) ends the script before a
 Lines that start with `#:` are for `recorder compat` (comments to a plain run): `#: args …` (more
 arguments for `claude`; `{scripts}` is this folder's `scripts`), `#: size COLS ROWS` (100 x 40
 without it), `#: seconds N` (about how long the script takes, for the time left), `#: env
-NAME=value` (a variable for `claude`, one per line; a name in capitals, never `CLAUDE_CONFIG_DIR` or
-an `ANTHROPIC_*` one), `#: memory-root` and `#: write-junction`.
+NAME=value` (a variable for `claude`, one per line; a name in capitals, never `CLAUDE_CONFIG_DIR`,
+`CLAUDE_CODE_OAUTH_TOKEN` or an `ANTHROPIC_*` one), `#: memory-root` and `#: write-junction`.
 
 `#: memory-root` starts `claude` with `CLAUDE_CODE_REMOTE_MEMORY_DIR`, the variable Claude Switch
 sets for a session of a further account whose `projects` folder is a link to the first account's.
 Claude Code then keeps the work folder's memory in `<its value>/projects/<project>/memory`. With
 such an account the value is the one Claude Switch gives (its own rule, through the check's test
-program `cli_memory_root`). With any other account, and with an API key, it is a `.claude` folder
+program `cli_memory_root`). With any other account, and with an API key or a subscription token, it is a `.claude` folder
 in the scratch folder, which is the same to Claude Code: a memory folder outside the work folder,
 under a `.claude` folder, not in its config folder. The run says which one it used. The work
 folder's memory folder there is emptied before the script.
@@ -325,7 +325,8 @@ screen: `ok        idle/start`, `MISMATCH  two/second  kind: expected "permissio
 job asks `downloads.claude.ai` (what the native installer installs; the npm registry as a second
 source) for the newest version and looks for that version's marker in the Actions cache; only for
 a new version, or when started by hand, a Windows job installs Claude Code with the installer,
-builds the recorder, runs `recorder compat --ci --api-key-env ANTHROPIC_API_KEY`, uploads the
+builds the recorder, runs `recorder compat --ci --oauth-token-env CLAUDE_CODE_OAUTH_TOKEN
+--api-key-env ANTHROPIC_API_KEY`, uploads the
 recordings as the artifact `cli-compat-<version>` and writes the report into the run's summary.
 The version is the one installed (`claude --version`): when the installer installs another one
 than the newest found, the run says so in a warning and the artifact, the issue and the marker
@@ -340,15 +341,33 @@ there as a comment and the issue stays closed. The run stays green with a warnin
 that could not check anything (the key is refused, the check does not build, Claude Code does not
 start) is red and is tried again the next day.
 
-It needs the repository secret `ANTHROPIC_API_KEY`: on GitHub, Settings > Secrets and variables >
-Actions > New repository secret. Until it is there every run ends green with the notice "The
-secret ANTHROPIC_API_KEY is not set". With a key there is no sign-in: the runner writes a config
-folder of its own that marks the first-run screens as done and the key as accepted (`.claude.json`:
-`hasCompletedOnboarding`, `customApiKeyResponses.approved` with the key's last 20 characters), and
-`start` answers the folder trust dialog. A snapshot never holds a key: what the CLI shows of one is
-starred out. Only the recording step has the key in its environment: the check is built in a step
-before it, and the recorder removes the key (`ANTHROPIC_API_KEY` and the `--api-key-env` name)
-from what cargo and the check's test program see, so no build script or proc macro can read it.
+It needs the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (a token made with `claude setup-token`)
+or, as the fallback, `ANTHROPIC_API_KEY`: on GitHub, Settings > Secrets and variables > Actions >
+New repository secret. The token is used whenever it is set. It is tied to the owner's Claude
+subscription, and the runs count against that plan's usage; Anthropic's docs allow it for running
+the unmodified Claude Code in CI, which is what the workflow does. The API key's account has only
+promotional credit, which Claude Code cannot spend, so the key is kept only for when there is no
+token. Until one of them is there every run ends green with the notice "Neither the secret
+CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set".
+
+`--oauth-token-env NAME` takes the token from that variable; when the variable is empty or unset
+the run falls back to `--api-key-env`'s key (without `--api-key-env` it stops: "NAME is not set").
+Either way there is no sign-in: the recorder writes a config folder of its own that marks the
+first-run screens as done (`.claude.json`: `hasCompletedOnboarding`), and for a key also the key as
+accepted (`customApiKeyResponses.approved` with the key's last 20 characters); `start` answers the
+folder trust dialog. The token goes to `claude` as `CLAUDE_CODE_OAUTH_TOKEN`, and no
+`ANTHROPIC_*` variable goes with it (Claude Code would use an API key before the token; checked
+with `claude auth status` on 2.1.333: `oauth_token` with the token alone, `api_key` with both).
+The workflow gives its steps the key only when there is no token. A snapshot never holds a key:
+what the CLI shows of one is starred out. Only the two recording steps have a secret in their
+environment: the check is built in a step before them, and the recorder removes both
+(`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and the names given) from what cargo and the
+check's test program see, so no build script or proc macro can read them. For JSON mode the
+secret reaches `recorder stream` through `REC_ENV`, which `claude` itself never gets. Nothing
+prints either: the command lines name the variables, never their values, and after each script
+and at the end the recorder replaces any copy of the secret in what it wrote (the logs, the
+recordings, the transcripts it copied, the report) with `[secret]`, saying only how many files it
+changed, so the uploaded artifact holds none even if Claude Code or a tool printed it.
 
 ### What a run costs
 

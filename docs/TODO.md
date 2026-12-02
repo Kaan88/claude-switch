@@ -28,7 +28,8 @@ Written 2026-11-26, when work was stopped for the night. Read `DESIGN.md` first.
   loops, never in the running app: the first things to try there are a plain send in a resumed
   tab, a send while a turn runs, Stop right after a send, a question from Claude, and a pasted
   picture (its marker was not recorded). A new Claude Code version is checked with
-  `tools/cli-compat.ps1` (by hand) or the `cli-compat` workflow (needs an `ANTHROPIC_API_KEY` secret).
+  `tools/cli-compat.ps1` (by hand) or the `cli-compat` workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the
+  fallback).
 
 ## Fresh compatibility recordings needed
 
@@ -197,6 +198,21 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   opened in the running app.
 
 ## Completed follow-ups
+
+- **The compatibility check on the owner's subscription** (owner, 2026-12-02, done on `round3`).
+  The `ANTHROPIC_API_KEY` secret's account had only promotional credit, which Claude Code cannot
+  spend; the repository now also has `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`). Done:
+  `recorder compat --oauth-token-env NAME` uses the token when that variable holds one and falls
+  back to `--api-key-env` otherwise; the token goes to `claude` as `CLAUDE_CODE_OAUTH_TOKEN` in a
+  scratch config folder with `hasCompletedOnboarding` (no login or first-run screen) and without
+  any `ANTHROPIC_*` variable; the workflow gives both recording steps (screens and JSON mode) the
+  token, and the key only when there is no token; cargo and the check never see either; `REC_ENV`
+  no longer reaches `claude`; the recorder scrubs any copy of the secret from what it writes
+  (`[secret]`). The workflow says the token is tied to the owner's subscription. Tests: the choice
+  and fallback, the scratch config, the removals, the scrub, the workflow's steps. Checked by hand
+  with a dummy token on 2.1.333: Claude Code starts to the input box with no sign-in screen, and
+  `claude auth status` says `oauth_token` with the token alone but `api_key` when a key is beside
+  it. Never run in Actions with the real token (that needs a push to main and a run).
 
 - **A new tab whose terminal is taken as ended while its process lives** (reported after 0.1.11,
   session `af386738`; done in part 2026-12-02 on `fixes-0112`). Not reproduced, and the cause was

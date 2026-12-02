@@ -16,6 +16,9 @@ const USAGE: &str = "\
 recorder compat [options]     (see README.md)
   --config-dir DIR        the account to record with (its CLAUDE_CONFIG_DIR); without it the
                           signed-in account that was used least recently
+  --oauth-token-env NAME  record with the subscription token (`claude setup-token`) in this
+                          variable and a scratch config folder; when it is empty or unset, the
+                          API key of --api-key-env is used instead
   --api-key-env NAME      record with the API key in this variable and a scratch config folder
   --model NAME            default haiku
   --only a,b              only these scripts
@@ -30,6 +33,11 @@ recorder compat [options]     (see README.md)
 /// what the transcripts hold.
 const PRICES: [(&str, f64, f64); 5] =
     [("haiku-5", 0.10, 0.50), ("haiku-4", 1.0, 5.0), ("sonnet", 2.0, 10.0), ("opus", 4.0, 20.0), ("", 0.10, 0.50)];
+/// The variable Claude Code reads a subscription token from (`claude setup-token`).
+pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The variable Claude Code reads an API key from.
+pub const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+
 /// How many run folders are kept under the default place.
 const KEPT_RUNS: usize = 5;
 
@@ -37,6 +45,7 @@ pub struct Options {
     pub repo: PathBuf,
     pub config_dir: Option<PathBuf>,
     pub api_key_env: Option<String>,
+    pub oauth_token_env: Option<String>,
     pub model: String,
     pub only: Vec<String>,
     pub out: Option<PathBuf>,
@@ -50,6 +59,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         repo: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         config_dir: None,
         api_key_env: None,
+        oauth_token_env: None,
         model: "haiku".to_owned(),
         only: Vec::new(),
         out: None,
@@ -63,6 +73,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--config-dir" => o.config_dir = Some(value()?.into()),
             "--api-key-env" => o.api_key_env = Some(value()?),
+            "--oauth-token-env" => o.oauth_token_env = Some(value()?),
             "--model" => o.model = value()?,
             "--only" => o.only = value()?.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
             "--out" => o.out = Some(value()?.into()),
@@ -150,7 +161,7 @@ fn scripts(dir: &Path) -> Result<Vec<Script>, String> {
 fn script_variable(pair: &str) -> Option<(String, String)> {
     let (name, value) = pair.split_once('=')?;
     let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    let refused = name == "CLAUDE_CONFIG_DIR" || name.starts_with("ANTHROPIC_");
+    let refused = name == "CLAUDE_CONFIG_DIR" || name == TOKEN_VAR || name.starts_with("ANTHROPIC_");
     (plain && !refused).then(|| (name.to_owned(), value.to_owned()))
 }
 
@@ -462,20 +473,16 @@ fn setup(options: Options) -> Result<(Setup, String), String> {
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     // Claude Code runs in, and names its project folder after, the long path.
     let work = long_path(&work);
-    let (config, account, mut env) = if let Some(name) = &options.api_key_env {
-        let key = std::env::var(name).ok().filter(|k| !k.trim().is_empty()).ok_or(format!("{name} is not set"))?;
-        let key = key.trim().to_owned();
-        // A config folder of its own that says: the first-run screens are done, and this key
-        // (Claude Code keeps its last 20 characters) may be used. Without it the CLI asks.
+    let (config, account, mut env) = if let Some((var, secret, account)) = credential(&options)? {
+        // A config folder of its own that says: the first-run screens are done, and (for an API
+        // key) this key may be used, Claude Code keeping its last 20 characters. Without it the
+        // CLI asks. A subscription token needs no approval: the variable alone signs in, and
+        // since the child gets no ANTHROPIC_* variable (`record::removed_vars`) the token is used.
         let config = scratch.join("config");
         std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
-        let tail: String = key.chars().skip(key.chars().count().saturating_sub(20)).collect();
-        let json = serde_json::json!({
-            "hasCompletedOnboarding": true,
-            "customApiKeyResponses": { "approved": [tail], "rejected": [] },
-        });
-        std::fs::write(config.join(".claude.json"), json.to_string()).map_err(|e| e.to_string())?;
-        (config, "API key".to_owned(), vec![("ANTHROPIC_API_KEY".to_owned(), key)])
+        std::fs::write(config.join(".claude.json"), scratch_config(var, &secret).to_string())
+            .map_err(|e| e.to_string())?;
+        (config, account.to_owned(), vec![(var.to_owned(), secret)])
     } else {
         let config = match &options.config_dir {
             Some(dir) => dir.clone(),
@@ -495,6 +502,56 @@ fn setup(options: Options) -> Result<(Setup, String), String> {
     let project = config.join("projects").join(project_name(&work));
     let base = local_data();
     Ok((Setup { options, scratch, work, project, env, base }, account))
+}
+
+/// What the run signs in with, when not with an account's folder: the subscription token of
+/// `--oauth-token-env` when that variable holds one, else the API key of `--api-key-env` (the
+/// variable Claude Code reads, the value trimmed, and how the account is named on screen).
+/// `None` without either option.
+fn credential(options: &Options) -> Result<Option<(&'static str, String, &'static str)>, String> {
+    credential_from(options, |name| std::env::var(name).ok())
+}
+
+fn credential_from(
+    options: &Options,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Option<(&'static str, String, &'static str)>, String> {
+    let read = |name: &str| var(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if let Some(name) = &options.oauth_token_env {
+        if let Some(token) = read(name) {
+            return Ok(Some((TOKEN_VAR, token, "subscription token")));
+        }
+        if options.api_key_env.is_none() {
+            return Err(format!("{name} is not set"));
+        }
+    }
+    match &options.api_key_env {
+        Some(name) => Ok(Some((KEY_VAR, read(name).ok_or(format!("{name} is not set"))?, "API key"))),
+        None => Ok(None),
+    }
+}
+
+/// The scratch config folder's `.claude.json`: the first-run screens done (the theme, the
+/// sign-in), and an API key approved by its last 20 characters.
+fn scratch_config(var: &str, secret: &str) -> serde_json::Value {
+    if var == KEY_VAR {
+        let tail: String = secret.chars().skip(secret.chars().count().saturating_sub(20)).collect();
+        serde_json::json!({
+            "hasCompletedOnboarding": true,
+            "customApiKeyResponses": { "approved": [tail], "rejected": [] },
+        })
+    } else {
+        serde_json::json!({ "hasCompletedOnboarding": true })
+    }
+}
+
+/// The variables that may hold a secret: Claude Code's own two and the names given.
+fn secret_vars(options: &Options) -> Vec<String> {
+    let given = options.api_key_env.iter().chain(&options.oauth_token_env).cloned();
+    let mut all: Vec<String> = [KEY_VAR.to_owned(), TOKEN_VAR.to_owned()].into_iter().chain(given).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 
 /// Folders of an account in which Claude Code keeps files named after a session.
@@ -592,11 +649,10 @@ fn run_logged(mut command: Command, log: &Path, out: Option<&Path>, stop: &Atomi
     }
 }
 
-/// The API key goes to `claude` alone: never to cargo, the build scripts and proc macros it
-/// runs, or the check's test program.
+/// The API key or the subscription token goes to `claude` alone: never to cargo, the build
+/// scripts and proc macros it runs, or the check's test program.
 fn without_key(command: &mut Command, setup: &Setup) {
-    command.env_remove("ANTHROPIC_API_KEY");
-    if let Some(name) = &setup.options.api_key_env {
+    for name in secret_vars(&setup.options) {
         command.env_remove(name);
     }
 }
@@ -673,8 +729,31 @@ fn say(run: &Run, line: String) {
     lock(&run.shared).lines.push(line);
 }
 
-/// Records one script and checks it; the row holds the result.
+/// The secret values the run signs in with (none with an account's folder).
+fn secrets(setup: &Setup) -> Vec<&str> {
+    setup.env.iter().filter(|(name, _)| name == KEY_VAR || name == TOKEN_VAR).map(|(_, value)| value.as_str()).collect()
+}
+
+/// Takes any copy of the run's secret out of what is under `dir` (`record::scrub`), saying so.
+fn scrub(setup: &Setup, run: &Run, dir: &Path) {
+    let changed = crate::record::scrub(dir, &secrets(setup));
+    if changed > 0 {
+        say(run, format!("          the sign-in secret was found in {changed} file(s) and replaced with [secret]"));
+    }
+}
+
+/// Records one script and checks it; the row holds the result. Whatever it wrote is scrubbed of
+/// the run's secret however it ended.
 fn run_script(setup: &Setup, run: &Run, i: usize) {
+    record_and_check(setup, run, i);
+    let (out, name) = {
+        let shared = lock(&run.shared);
+        (shared.out.clone(), shared.rows[i].script.name.clone())
+    };
+    scrub(setup, run, &out.join(name));
+}
+
+fn record_and_check(setup: &Setup, run: &Run, i: usize) {
     let (script, out, n, total) = {
         let mut shared = lock(&run.shared);
         shared.phase = "Recording".to_owned();
@@ -718,7 +797,7 @@ fn run_script(setup: &Setup, run: &Run, i: usize) {
     args.extend(script.args.iter().cloned());
     let mut env: Vec<(String, String)> = setup.env.iter().chain(&script.env).cloned().collect();
     // The app's own code for a branch: its test program, which never sees the key.
-    let remove = std::iter::once("ANTHROPIC_API_KEY".to_owned()).chain(setup.options.api_key_env.clone()).collect();
+    let remove = secret_vars(&setup.options);
     let helper = lock(&run.shared).check.clone().map(|program| Helper { program, remove });
     let memory = if script.memory_root {
         match memory_root(setup, helper.as_ref(), &dir, &run.stop) {
@@ -984,6 +1063,11 @@ fn wrap_up(setup: &Setup, run: &Run) {
     let _ = std::fs::write(&path, report(&shared));
     let _ = std::fs::write(shared.out.join("summary.json"), serde_json::to_string_pretty(&summary(&shared)).unwrap());
     shared.report = Some(path);
+    let out = shared.out.clone();
+    let changed = crate::record::scrub(&out, &secrets(setup));
+    if changed > 0 {
+        shared.lines.push(format!("the sign-in secret was found in {changed} file(s) and replaced with [secret]"));
+    }
     let (_, fail, skipped) = shared.counts();
     if shared.fatal.is_none() && skipped == 0 && !run.stop.load(Ordering::Relaxed) {
         let _ = std::fs::create_dir_all(&setup.base);
@@ -1327,6 +1411,72 @@ mod tests {
         Setup { options, scratch: none.clone(), work: none.clone(), project: none.clone(), env: Vec::new(), base: none }
     }
 
+    fn parsed(args: &[&str]) -> Options {
+        options(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn a_subscription_token_is_used_when_set_and_the_api_key_otherwise() {
+        let both = parsed(&["--oauth-token-env", "TOKEN", "--api-key-env", "KEY"]);
+        let vars = |token: Option<&str>, key: Option<&str>| {
+            let (token, key) = (token.map(str::to_owned), key.map(str::to_owned));
+            move |name: &str| match name {
+                "TOKEN" => token.clone(),
+                "KEY" => key.clone(),
+                _ => None,
+            }
+        };
+        let got = |options: &Options, token, key| credential_from(options, vars(token, key));
+        let token = "sk-ant-oat01-token-value-for-the-test";
+        let key = "sk-ant-api03-key-value-for-the-test";
+        // The token wins, trimmed, and goes to `claude` as CLAUDE_CODE_OAUTH_TOKEN.
+        let padded = format!(" {token}\n");
+        assert_eq!(got(&both, Some(&padded), Some(key)), Ok(Some((TOKEN_VAR, token.to_owned(), "subscription token"))));
+        // Empty or unset: the API key, as before.
+        for empty in [None, Some(""), Some("  ")] {
+            assert_eq!(got(&both, empty, Some(key)), Ok(Some((KEY_VAR, key.to_owned(), "API key"))));
+        }
+        assert_eq!(got(&both, None, None), Err("KEY is not set".to_owned()));
+        // The token alone, unset: an error that names the variable, never a value.
+        let alone = parsed(&["--oauth-token-env", "TOKEN"]);
+        assert_eq!(got(&alone, None, Some(key)), Err("TOKEN is not set".to_owned()));
+        assert_eq!(got(&alone, Some(token), None), Ok(Some((TOKEN_VAR, token.to_owned(), "subscription token"))));
+        // Neither option: an account's folder.
+        assert_eq!(got(&parsed(&[]), Some(token), Some(key)), Ok(None));
+    }
+
+    #[test]
+    fn the_scratch_config_skips_the_first_run_screens_and_never_holds_the_token() {
+        let token = "sk-ant-oat01-token-value-for-the-test";
+        let config = scratch_config(TOKEN_VAR, token);
+        assert_eq!(config, serde_json::json!({ "hasCompletedOnboarding": true }));
+        assert!(!config.to_string().contains("token-value"));
+        let key = "sk-ant-api03-0123456789abcdefghijklmnop";
+        let config = scratch_config(KEY_VAR, key);
+        assert_eq!(config["hasCompletedOnboarding"], true);
+        assert_eq!(config["customApiKeyResponses"]["approved"], serde_json::json!([&key[key.len() - 20..]]));
+    }
+
+    #[test]
+    fn neither_secret_reaches_cargo_or_the_check_and_a_script_cannot_set_one() {
+        let mut setup = api_setup("KEY_NAME");
+        setup.options.oauth_token_env = Some("TOKEN_NAME".to_owned());
+        let removed = |command: &Command| -> Vec<String> {
+            let envs = command.get_envs().filter(|(_, value)| value.is_none());
+            envs.map(|(key, _)| key.to_string_lossy().to_ascii_uppercase()).collect()
+        };
+        let wanted = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "KEY_NAME", "TOKEN_NAME"];
+        assert_eq!(secret_vars(&setup.options), wanted);
+        let build = removed(&build_command(&setup));
+        let mut check = Command::new("check");
+        without_key(&mut check, &setup);
+        for name in wanted {
+            assert!(build.contains(&name.to_owned()), "cargo keeps {name}");
+            assert!(removed(&check).contains(&name.to_owned()), "the check keeps {name}");
+        }
+        assert_eq!(script_variable("CLAUDE_CODE_OAUTH_TOKEN=x"), None);
+    }
+
     #[test]
     fn the_api_key_never_reaches_cargo_or_the_check() {
         let setup = api_setup("CS_RECORDER_TEST_KEY");
@@ -1342,7 +1492,8 @@ mod tests {
         }
         let mut check = Command::new("check");
         without_key(&mut check, &setup);
-        assert_eq!(removed(&check).len(), 2);
+        // The given name and Claude Code's two.
+        assert_eq!(removed(&check).len(), 3);
     }
 
     fn workflow() -> String {
@@ -1351,20 +1502,46 @@ mod tests {
     }
 
     #[test]
-    fn in_the_workflow_only_the_recording_steps_have_the_key_and_the_check_is_built_before_them() {
+    fn in_the_workflow_only_the_recording_steps_have_a_secret_and_the_check_is_built_before_them() {
         let text = workflow();
-        let given: Vec<usize> =
-            text.match_indices("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}").map(|m| m.0).collect();
-        // The screens' recording, and JSON mode's (whose key goes to `claude` alone, by REC_ENV).
-        assert_eq!(given.len(), 2, "two steps have the key");
+        let token = "CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}";
+        // The API key only when there is no token: `claude` never gets both.
+        let key = "ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}";
+        let with: Vec<&str> =
+            steps(&text).into_iter().filter(|s| s.contains("${{ secrets.") && s.contains("run: |")).collect();
+        // The screens' recording, and JSON mode's (whose secret goes to `claude` alone, by REC_ENV);
+        // the first job only asks whether either secret is set.
+        let secret_steps: Vec<&&str> = with.iter().filter(|s| !s.contains("HAS_KEY")).collect();
+        assert_eq!(secret_steps.len(), 2, "two steps have a secret");
+        for step in &secret_steps {
+            assert!(step.contains(token) && step.contains(key), "{step}");
+            assert!(!step.contains("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"), "{step}");
+        }
         let built = text.find("cargo test --locked -p claude-switch --no-run").expect("a step that builds the check");
-        assert!(built < given[0], "the check is built before the key is there");
-        let with_key: Vec<&str> = steps(&text)
-            .into_iter()
-            .filter(|s| s.contains("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"))
-            .collect();
-        assert!(with_key[0].contains("recorder.exe compat"), "the key goes to the recording step");
-        assert!(with_key[1].contains("& $rec stream ") && with_key[1].contains("Remove-Item Env:ANTHROPIC_API_KEY"));
+        assert!(built < text.find(token).unwrap(), "the check is built before a secret is there");
+        assert!(
+            secret_steps[0].contains(
+                "recorder.exe compat --ci --oauth-token-env CLAUDE_CODE_OAUTH_TOKEN --api-key-env ANTHROPIC_API_KEY"
+            ),
+            "the screens' recording takes the token, else the key"
+        );
+        let json = secret_steps[1];
+        assert!(json.contains("& $rec stream "));
+        assert!(json.contains("Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN, Env:ANTHROPIC_API_KEY"));
+        assert!(json.contains("$env:REC_ENV = \"CLAUDE_CODE_OAUTH_TOKEN=$token\""));
+        assert!(json.contains("Remove-Item Env:REC_ENV"));
+        // Nothing prints either one: no echo of the variables or of REC_ENV.
+        for step in &secret_steps {
+            for line in step.lines().map(str::trim) {
+                let printed = line.starts_with('"') || line.starts_with("Write-") || line.starts_with("echo");
+                assert!(
+                    !(printed && (line.contains("$token") || line.contains("$key") || line.contains("REC_ENV"))),
+                    "{line}"
+                );
+            }
+        }
+        let decide = with.iter().find(|s| s.contains("HAS_KEY")).expect("the first job's decision");
+        assert!(decide.contains("secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != ''"));
     }
 
     #[test]

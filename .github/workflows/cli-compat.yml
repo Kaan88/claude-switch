@@ -5,8 +5,18 @@ name: Claude Code compatibility
 # and runs Chat's readers over them (tools/screen-recorder, "After a Claude Code update"). Screens
 # that no longer read as expected go into one issue per Claude Code version.
 #
-# Needs the repository secret ANTHROPIC_API_KEY (a run is a few cents of Haiku). Without it every
-# run ends green with a notice.
+# Signs in with the repository secret CLAUDE_CODE_OAUTH_TOKEN when it is set, else with the
+# secret ANTHROPIC_API_KEY (a run is a few cents of Haiku). Without either every run ends green
+# with a notice.
+#
+# CLAUDE_CODE_OAUTH_TOKEN is a token made with `claude setup-token` and is tied to the owner's
+# Claude subscription: the runs count against that subscription's usage. Anthropic's docs allow
+# such a token for running Claude Code itself, unmodified, in CI, which is all this does (the
+# installed `claude.exe`, started as a user starts it). The API key's account is kept as the
+# fallback; its promotional credit cannot be spent on Claude Code, so today the token is the one
+# that works. The token reaches `claude` alone (as CLAUDE_CODE_OAUTH_TOKEN in a scratch config
+# folder, with no ANTHROPIC_API_KEY beside it), never cargo or the check, and the recorder
+# replaces any copy of it in what it writes before the upload (`record::scrub`).
 
 'on':
   schedule:
@@ -62,12 +72,12 @@ jobs:
         id: decide
         env:
           VERSION: ${{ steps.find.outputs.version }}
-          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
           SEEN: ${{ steps.seen.outputs.cache-hit }}
         run: |
           run=true
           if [ "$HAS_KEY" != "true" ]; then
-            echo "::notice::The secret ANTHROPIC_API_KEY is not set: Claude Code $VERSION was not checked. Add it under Settings > Secrets and variables > Actions."
+            echo "::notice::Neither the secret CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set: Claude Code $VERSION was not checked. Add one under Settings > Secrets and variables > Actions."
             run=false
           elif [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ] && [ "$SEEN" = "true" ]; then
             echo "::notice::Claude Code $VERSION was already checked."
@@ -167,13 +177,14 @@ jobs:
       - name: Build the recorder
         if: steps.decide.outputs.record == 'true'
         run: cargo build --locked --manifest-path tools/screen-recorder/Cargo.toml
-      # Built here, before the API key is in any step's environment: the recorder's own build of
-      # the check then finds it done, and runs no build script or proc macro (it also removes
-      # the key from cargo's and the check's environment).
+      # Built here, before the token or the API key is in any step's environment: the recorder's
+      # own build of the check then finds it done, and runs no build script or proc macro (it
+      # also removes both from cargo's and the check's environment).
       - name: Build the check
         if: steps.decide.outputs.record == 'true'
         run: cargo test --locked -p claude-switch --no-run
-      # The only step with the key.
+      # One of the two steps with the token (or, without one, the API key: the expression gives
+      # the key only when there is no token, so `claude` never has both).
       # Its own limit, below the job's, and `out` written first: a run that hangs still uploads
       # what it recorded (on 2026-12-02 every script that needs a model answer timed out, the job
       # hit its limit and nothing was uploaded).
@@ -182,14 +193,15 @@ jobs:
         if: steps.decide.outputs.record == 'true'
         timeout-minutes: 60
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
           ONLY: ${{ inputs.only }}
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'cli-compat'
           "out=$out" >> $env:GITHUB_OUTPUT
           $only = @()
           if ($env:ONLY) { $only = @('--only', $env:ONLY) }
-          & tools\screen-recorder\target\debug\recorder.exe compat --ci --api-key-env ANTHROPIC_API_KEY --out $out @only
+          & tools\screen-recorder\target\debug\recorder.exe compat --ci --oauth-token-env CLAUDE_CODE_OAUTH_TOKEN --api-key-env ANTHROPIC_API_KEY --out $out @only
           $code = $LASTEXITCODE
           $result = switch ($code) { 0 { 'ok' } 1 { 'mismatch' } default { 'error' } }
           "result=$result" >> $env:GITHUB_OUTPUT
@@ -239,28 +251,37 @@ jobs:
           exit 0
       # Then the stream scripts (tools/screen-recorder/stream), each a real Haiku session in a
       # scratch folder, read by the app's own parser and state machine (`recorder stream-check`).
-      # The key goes to `claude` alone, through the recorder's REC_ENV.
+      # The token (or, without one, the API key) goes to `claude` alone, through the recorder's
+      # REC_ENV, which the recorder takes out of `claude`'s own environment.
       - name: Record the JSON-mode scripts and check them
         id: json
         if: steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
         timeout-minutes: 20
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
           OUT: ${{ steps.run.outputs.out }}
         run: |
           $out = Join-Path $env:OUT 'stream'
           $scratch = Join-Path $env:RUNNER_TEMP 'cs-stream'
           $config = Join-Path $scratch 'config'
           New-Item -ItemType Directory -Force $out, $config | Out-Null
-          $key = $env:ANTHROPIC_API_KEY.Trim()
-          Remove-Item Env:ANTHROPIC_API_KEY
-          # As `recorder compat --ci`: a config folder of its own, the first-run screens done and
-          # this key (Claude Code keeps its last 20 characters) approved.
-          $tail = $key.Substring([Math]::Max(0, $key.Length - 20))
-          @{ hasCompletedOnboarding = $true; customApiKeyResponses = @{ approved = @($tail); rejected = @() } } |
-            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $config '.claude.json') -Encoding utf8
+          $token = "$env:CLAUDE_CODE_OAUTH_TOKEN".Trim()
+          $key = "$env:ANTHROPIC_API_KEY".Trim()
+          Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN, Env:ANTHROPIC_API_KEY -ErrorAction Ignore
+          # As `recorder compat --ci`: a config folder of its own with the first-run screens done;
+          # with the token nothing else (the variable signs in), with the API key that key
+          # (Claude Code keeps its last 20 characters) approved.
+          if ($token) {
+            $settings = @{ hasCompletedOnboarding = $true }
+            $env:REC_ENV = "CLAUDE_CODE_OAUTH_TOKEN=$token"
+          } else {
+            $tail = $key.Substring([Math]::Max(0, $key.Length - 20))
+            $settings = @{ hasCompletedOnboarding = $true; customApiKeyResponses = @{ approved = @($tail); rejected = @() } }
+            $env:REC_ENV = "ANTHROPIC_API_KEY=$key"
+          }
+          $settings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $config '.claude.json') -Encoding utf8
           $env:CLAUDE_CONFIG_DIR = $config
-          $env:REC_ENV = "ANTHROPIC_API_KEY=$key"
           $rec = 'tools\screen-recorder\target\debug\recorder.exe'
           $unfinished = @()
           foreach ($script in 'plain', 'sends', 'permission-allow', 'permission-deny', 'question', 'clear', 'stop', 'picture', 'rewind') {

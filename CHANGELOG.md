@@ -33,6 +33,10 @@
   background work when a tab's transcript is opened.
 - **An agent sent a new message after it finished shows as running again.** The Agents page and
   Chat's Details kept showing Finished for an agent revived by SendMessage until its next end.
+- Development: the daily Claude Code compatibility check signs in with a subscription token
+  (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) when the repository has one, and with the
+  API key otherwise (`recorder compat --oauth-token-env`); neither ever reaches the build, and the
+  recorder replaces any copy of it in what it uploads.
 
 ## 0.1.11 (2026-12-01)
 

@@ -961,14 +961,58 @@ enum Step {
 /// What no `claude` started from here may see: a session's or a login's variables, except the
 /// account's config folder (as `core::launch::child_removals`).
 fn removed_vars() -> Vec<String> {
-    std::env::vars()
-        .map(|(name, _)| name)
+    removed_of(std::env::vars().map(|(name, _)| name))
+}
+
+/// Of these variable names, those `removed_vars` takes away: every CLAUDE_* but the config folder
+/// (a subscription token among them), every ANTHROPIC_* (an API key), and `REC_ENV`, which may
+/// carry either for the recorder itself.
+fn removed_of(names: impl Iterator<Item = String>) -> Vec<String> {
+    names
         .filter(|name| {
             let upper = name.to_ascii_uppercase();
             let claude = upper.starts_with("CLAUDE_") && upper != "CLAUDE_CONFIG_DIR";
-            claude || upper.starts_with("ANTHROPIC_") || upper == "CLAUDECODE"
+            claude || upper.starts_with("ANTHROPIC_") || upper == "CLAUDECODE" || upper == "REC_ENV"
         })
         .collect()
+}
+
+/// Replaces every copy of each secret (an API key, a subscription token; empty ones and ones
+/// shorter than 12 characters are left alone) in the files under `dir` with `[secret]`, so that
+/// nothing uploaded holds one even if Claude Code or a tool printed it; how many files were
+/// changed. Never says which secret or where.
+pub fn scrub(dir: &Path, secrets: &[&str]) -> usize {
+    let secrets: Vec<&[u8]> = secrets.iter().map(|s| s.trim().as_bytes()).filter(|s| s.len() >= 12).collect();
+    if secrets.is_empty() {
+        return 0;
+    }
+    fn walk(dir: &Path, secrets: &[&[u8]]) -> usize {
+        let mut changed = 0;
+        for entry in std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                changed += walk(&path, secrets);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(mut bytes) = std::fs::read(&path) else { continue };
+            let mut found = false;
+            for secret in secrets {
+                while let Some(at) = bytes.windows(secret.len()).position(|w| w == *secret) {
+                    bytes.splice(at..at + secret.len(), b"[secret]".iter().copied());
+                    found = true;
+                }
+            }
+            if found && std::fs::write(&path, &bytes).is_ok() {
+                changed += 1;
+            }
+        }
+        changed
+    }
+    walk(dir, &secrets)
 }
 
 /// Windows PowerShell (it has the clipboard's picture calls) with a script, in a single-threaded
@@ -1203,9 +1247,17 @@ pub fn main(args: &[String]) {
         env: &env,
         plain: std::env::var("REC_PLAIN").is_ok_and(|v| v == "1"),
     };
-    let mut recorder = Recorder::spawn(&launch, out).expect("start claude");
+    let mut recorder = Recorder::spawn(&launch, out.clone()).expect("start claude");
     recorder.echo = true;
-    if let Err(why) = recorder.run(&script) {
+    let result = recorder.run(&script);
+    drop(recorder);
+    let secrets: Vec<&str> = env
+        .iter()
+        .filter(|(name, _)| [crate::compat::KEY_VAR, crate::compat::TOKEN_VAR].contains(&name.as_str()))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    scrub(&out, &secrets);
+    if let Err(why) = result {
         eprintln!("{why}");
         std::process::exit(1);
     }
@@ -1236,6 +1288,36 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_gets_no_secret_but_the_one_it_is_given_and_never_rec_env() {
+        let names = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "REC_ENV", "CLAUDE_CONFIG_DIR", "PATH", "rec_env"];
+        let removed = removed_of(names.iter().map(|n| (*n).to_owned()));
+        assert_eq!(removed, ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "REC_ENV", "rec_env"]);
+    }
+
+    #[test]
+    fn a_secret_in_a_recording_is_replaced_wherever_it_stands() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-scrub-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let token = "sk-ant-oat01-abcdefghijklmnop";
+        std::fs::write(dir.join("log.txt"), format!("env: CLAUDE_CODE_OAUTH_TOKEN={token}\n{token}")).unwrap();
+        std::fs::write(dir.join("inner").join("screen.bin"), [b"\x1b[2J".as_slice(), token.as_bytes()].concat())
+            .unwrap();
+        std::fs::write(dir.join("clean.txt"), "nothing here").unwrap();
+        // Two files changed; an empty or short secret changes nothing.
+        assert_eq!(scrub(&dir, &["", "short", token]), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("log.txt")).unwrap(),
+            "env: CLAUDE_CODE_OAUTH_TOKEN=[secret]\n[secret]"
+        );
+        assert_eq!(std::fs::read(dir.join("inner").join("screen.bin")).unwrap(), b"\x1b[2J[secret]");
+        assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "nothing here");
+        assert_eq!(scrub(&dir, &[token]), 0);
+        assert_eq!(scrub(&dir, &["", "tiny"]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_key_shown_on_the_screen_is_starred_out_and_nothing_else_changes() {

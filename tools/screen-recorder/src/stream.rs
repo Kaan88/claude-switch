@@ -67,7 +67,25 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     run.finish();
+    // What the recording wrote holds no secret given through REC_ENV, even if something printed it.
+    let secrets: Vec<String> = rec_env().into_iter().filter(|(k, _)| secret_var(k)).map(|(_, v)| v).collect();
+    let changed = crate::record::scrub(&out, &secrets.iter().map(String::as_str).collect::<Vec<_>>());
+    if changed > 0 {
+        eprintln!("the sign-in secret was found in {changed} file(s) and replaced with [secret]");
+    }
     code
+}
+
+/// `REC_ENV`'s `NAME=value` pairs, separated by `;`.
+fn rec_env() -> Vec<(String, String)> {
+    let all = std::env::var("REC_ENV").unwrap_or_default();
+    all.split(';').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+}
+
+/// A variable that holds a sign-in secret: an API key or a subscription token.
+fn secret_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == crate::compat::KEY_VAR || upper == crate::compat::TOKEN_VAR
 }
 
 /// `#: args ...` lines: more arguments for `claude`; `{scripts}` is the script's folder, `{work}`
@@ -297,10 +315,8 @@ impl Run {
         // As `core::launch::stream`: file checkpointing on, for the rewind's `rewind_files`.
         let (key, value) = claude_switch_core::launch::FILE_CHECKPOINTING;
         env.insert(key.to_owned(), value.to_owned());
-        for pair in std::env::var("REC_ENV").unwrap_or_default().split(';').filter(|p| !p.is_empty()) {
-            if let Some((k, v)) = pair.split_once('=') {
-                env.insert(k.to_owned(), v.to_owned());
-            }
+        for (k, v) in rec_env() {
+            env.insert(k, v);
         }
         let file = |ext: &str| std::fs::File::create(out.join(format!("{name}{ext}")));
         let proc = spawn(&workdir, &args, &env)?;
@@ -800,6 +816,9 @@ fn spawn(workdir: &Path, args: &[String], env: &BTreeMap<String, String>) -> std
     for name in claude_switch_core::launch::child_removals(&launch) {
         command.env_remove(name);
     }
+    // The recorder's own variable may carry an API key or a subscription token: `claude` gets
+    // the one it needs by name below, and nothing it runs sees REC_ENV.
+    command.env_remove("REC_ENV");
     for (k, v) in env {
         command.env(k, v);
     }
