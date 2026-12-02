@@ -596,7 +596,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   direct box into a running subagent (the user asks the main agent instead). Not a memory fix
   (measured); restored tabs that start only when shown are.
 
-## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
+## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
 - **Update Claude Code only to versions the compatibility check passed, at Switch's start**
   (owner, 2026-12-02). Claude Code's own updater is off (`DISABLE_AUTOUPDATER` in every account,
@@ -638,6 +638,8 @@ as the second account, Windows Terminal, the desktop hand-over.
     Forgejo; one setting, two tiny reads. (`#` comment lines in `hub.txt` would pass Hub's
     parser but hide data in comments and need old releases edited: rejected.)
   - Order when both have an update: Switch first, then Claude Code, then the tabs.
+  Not started on `fixes-0112` (2026-12-02): the nine reported items came first, and the install
+  path could not be tried there (that work was not to install or update Claude Code).
 
 - **Claude Code updated itself although the owner had switched updates off.** 2026-12-02 01:24:
   the native install replaced `~/.local/bin/claude.exe` with 2.1.334 and tabs showed "Update
