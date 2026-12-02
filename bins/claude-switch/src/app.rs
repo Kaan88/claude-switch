@@ -204,7 +204,12 @@ impl AppState {
             Target::UndoHide => self.undo_hidden(now),
             Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::SearchField(field) => self.pick_field(field),
-            Target::InfoClose => self.info = None,
+            Target::InfoClose => {
+                self.info = None;
+                // The next notice of Claude Code's update, if one waits (`cc_update`).
+                self.cc_info_closed(now);
+            }
+            Target::Info(crate::cc_update::PUT_BACK) => self.cc_put_back(),
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
             Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
             Target::Info(crate::resume_tabs::REREAD) => self.autosave_reread(now, true),

@@ -2690,10 +2690,17 @@ base address and holds the start there.
    the sessions are scanned, on a job: `<base>/claude-code-ok.txt`, one GET through the toolkit's
    updater download (`mdshared_fetch::fetch_file`: https only, user agent `claude-switch`, no
    cookies, credentials or referrer, redirects followed by hand and never down to http, 16 KiB at
-   most), limited to 5 s, which covers only the lookup. A base that is a folder (a mirror, the
-   tests) is read as a file. Beside it, `claude --version` of the `claude.exe` the tabs start (the
-   first on the PATH), no window, ended after 15 s; its output is read on a thread and not to its
-   end (another process started at the same moment can inherit the pipe and hold it open).
+   most), limited to 5 s, which covers only the lookup: the limit ends the moment the list is
+   known, read now or remembered, and "did not answer within 5 seconds" is said only of the
+   address. A base that is a folder (a mirror, the tests) is read as a file. Beside it,
+   `claude --version` of the `claude.exe` the tabs start (the first on the PATH; when
+   `~/.local/bin` is not on the PATH, the native `claude.exe` read directly), no window, ended
+   after 15 s; its output is read on a thread and not to its end (another process started at the
+   same moment can inherit the pipe and hold it open). When the window gives up (the limit, or the
+   version and a second ask past theirs), it sets the lookup's cancel flag: from then on the lookup
+   asks nothing more, looks at no process and writes nothing. The lookup only reads: it never
+   changes Claude Code's files. Whether a native Claude Code runs is looked at on that thread too,
+   only when an install is due.
 2. The answer is remembered in `claude-code-ok.json` beside Switch's settings: the base, the time
    and the versions, and the installed version with the program's path, size and time. A start
    within three hours of a lookup from the same base asks nothing when the remembered list has
@@ -2728,17 +2735,27 @@ base address and holds the start there.
    install finishes. Its output is read on threads that are not waited for longer than 2 s after
    it ends (a process it left may hold the pipes). After the installer, `claude --version` must
    say the version, or it counts as failed.
-   **Repair.** When the native install is there (its versions folder) but its program is missing
-   or does not answer `--version` (an install cut off while it replaced it), the newest passed
-   version kept in the versions folder whose file answers with its version (tried as a copy beside
-   the program first) is moved into the program's place, a broken program kept beside it as
-   `claude.exe.broken.<time>`, and a notice says so. With none, the notice says plainly that Claude
-   Code needs reinstalling, with the command (`irm https://claude.ai/install.ps1 | iex`).
+   **A missing or broken program** (decided 2026-12-02: no automatic repair; replacing
+   `claude.exe` without the owner's say is too risky). Switch never renames, moves or replaces
+   `~/.local/bin/claude.exe` by itself. Only when it is **missing** (none on the PATH, none in
+   `~/.local/bin`, the versions folder there) does the start show a notice with the button "Put
+   back Claude Code <v>" and the reinstall command as text (`irm https://claude.ai/install.ps1 |
+   iex`). <v> is the newest version kept in the versions folder that the list read from the
+   address now names as passed (for this the address is asked even with a remembered answer);
+   only when it cannot be asked, the remembered list from the same address; never one the list no
+   longer names or names as withdrawn. The button, on a job: nothing of the native install may
+   run, the program must still be missing, the kept copy is copied beside it and must answer
+   `--version` with <v>, then it is moved into place; anything failing leaves the folder as it was
+   (the trial copy removed) and the notice says why with the reinstall command. A program that is
+   there but whose `--version` fails or does not answer in time is only said, once for that file
+   (its path, size and time remembered), with the reinstall command; nothing is changed. These
+   notices are shown whatever the lookup of the list came to.
 5. Then the tabs open. A notice names the version taken ("Claude Code 2.1.335 is installed (was
    2.1.333): the compatibility check passed it."). No network, a timeout, a list that does not
    read, a failed install or an unreadable version: the tabs open on the installed version and one
    notice says why. The update's notices never replace one another or another notice unread: one
-   shown while another is open waits until it is closed. Settings › Claude Code › Updates shows the installed and newest checked
+   shown while another is open waits until it is closed, and is shown when the bar is closed (no
+   timer runs for it meanwhile). Settings › Claude Code › Updates shows the installed and newest checked
    version and what this start's check came to.
 
 Not in the demo, not in a second window (the first one checks; its tabs would hold the file

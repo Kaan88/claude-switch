@@ -89,6 +89,7 @@ fn seams(dir: &Path, program: Option<PathBuf>, running: Vec<String>) -> Seams {
         remembered: Some(dir.join("claude-code-ok.json")),
         native: None,
         versions: None,
+        version_limit: lookup::VERSION_LIMIT,
     }
 }
 
@@ -100,8 +101,11 @@ fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch,
         native: None,
         versions: None,
         fetch,
+        running: Arc::new(Vec::new),
         now_ms,
         limit: LOOKUP_LIMIT,
+        version_limit: lookup::VERSION_LIMIT,
+        cancel: Default::default(),
     }
 }
 
@@ -175,7 +179,7 @@ fn an_address_that_times_out_or_gives_no_list_is_a_reason_and_only_the_file_is_a
     let base = "https://updates.example/cs".to_owned();
     let answer = lookup::run(&ask(&dir, base.clone(), None, timeout, 1), || {});
     assert_eq!(answer.passed.unwrap_err(), "the update address did not answer in time");
-    assert_eq!(answer.installed.unwrap_err(), "no claude.exe was found on the PATH");
+    assert_eq!(answer.installed.unwrap_err(), "no claude.exe was found");
     assert_eq!(*asked.lock().unwrap(), [("https://updates.example/cs/claude-code-ok.txt".to_owned(), LOOKUP_LIMIT)]);
     let page: lookup::Fetch = Arc::new(|_, _| Ok(b"<html>404</html>".to_vec()));
     let answer = lookup::run(&ask(&dir, base, None, page, 1), || {});
@@ -531,57 +535,199 @@ fn a_claude_first_on_the_path_that_is_not_the_native_install_is_not_updated_and_
     }
 }
 
+/// The names, times and sizes of the files in a folder: what "nothing touched" compares.
+fn listing(dir: &Path) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<(String, u64, u64)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let meta = e.metadata().ok()?;
+                    let ms = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+                    Some((e.file_name().to_string_lossy().into_owned(), ms, meta.len()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 #[test]
-fn a_missing_or_broken_native_program_is_put_back_from_a_kept_checked_version() {
-    // Missing: there is no claude on the PATH, the versions folder keeps two.
-    let dir = Scratch::created("cs-cc-repair");
+fn a_working_native_program_not_on_the_path_is_read_directly_and_nothing_is_touched() {
+    let dir = Scratch::created("cs-cc-off-path");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let native = stand_in(&bin, "2.1.335");
     kept(&dir, "2.1.333", Some("2.1.333"));
-    kept(&dir, "2.1.335", None);
-    let base = served(&dir, &["2.1.333", "2.1.335"]);
-    let mut app = window(native_seams(&dir, None));
-    app.config.updates.base = base.clone();
+    let before = (listing(&bin), listing(&dir.join("versions")));
+    // `~/.local/bin` is not on the PATH: no program; the native one is there and answers.
+    let mut s = native_seams(&dir, None);
+    s.native = Some(native.clone());
+    let mut app = window(s);
+    app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
     app.start_cc_update(Instant::now());
     until_released(&mut app);
-    let native = dir.join("bin").join("claude.cmd");
-    // 2.1.335's kept file does not answer: 2.1.333 is put back, and then 2.1.335 is installed
-    // through it (the stand-in kept file installs nothing, so the install says it failed).
-    assert_eq!(lookup::read_version(&native, lookup::VERSION_LIMIT).unwrap(), v("2.1.333"));
-    // Both are said, one after the other: the repair, then why 2.1.335 was not installed.
-    assert!(format!("{:?}", app.info).contains("Switch put back 2.1.333"), "{:?}", app.info);
-    app.info = None;
-    app.cc_update_tick(Instant::now());
-    assert!(format!("{:?}", app.info).contains("2.1.335 could not be installed"), "{:?}", app.info);
-    assert!(!app.tabs.list.is_empty());
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")), "read from the native program");
+    assert!(app.info.is_none(), "nothing to say: {:?}", app.info);
+    assert_eq!(calls(&bin), ["--version"]);
+    std::fs::remove_file(bin.join("calls.txt")).unwrap();
+    assert_eq!((listing(&bin), listing(&dir.join("versions"))), before, "nothing touched");
+}
 
-    // Broken: the program is there but does not start; it is kept aside.
-    let dir = Scratch::created("cs-cc-repair-broken");
-    kept(&dir, "2.1.335", Some("2.1.335"));
+#[test]
+fn a_program_whose_version_is_slow_or_fails_is_only_said_once_and_nothing_is_touched() {
+    for (tag, body) in
+        [("slow", "@ping -n 6 127.0.0.1 >nul\r\n@echo 2.1.335 (Claude Code)\r\n"), ("fails", "@exit /b 3\r\n")]
+    {
+        let dir = Scratch::created(&format!("cs-cc-unreadable-{tag}"));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let native = bin.join("claude.cmd");
+        std::fs::write(&native, body).unwrap();
+        // A kept version that would answer: it is not put in place by itself.
+        kept(&dir, "2.1.335", Some("2.1.335"));
+        let before = (listing(&bin), listing(&dir.join("versions")));
+        let base = served(&dir, &["2.1.335"]);
+        for start in 0..2 {
+            let mut s = native_seams(&dir, Some(native.clone()));
+            s.version_limit = Duration::from_secs(1);
+            let mut app = window(s);
+            app.config.updates.base = base.clone();
+            app.start_cc_update(Instant::now());
+            until_released(&mut app);
+            let info = format!("{:?}", app.info);
+            if start == 0 {
+                assert!(info.contains("could not be read") && info.contains("nothing was changed"), "{tag}: {info}");
+                assert!(info.contains("irm https://claude.ai/install.ps1 | iex"), "{tag}: {info}");
+            } else {
+                assert!(app.info.is_none(), "{tag}: said once: {info}");
+            }
+            assert!(!app.tabs.list.is_empty(), "{tag}: the tabs open");
+        }
+        assert_eq!((listing(&bin), listing(&dir.join("versions"))), before, "{tag}: nothing touched");
+    }
+}
+
+/// A missing native program: `dir/bin` without `claude.cmd`, nothing on the PATH.
+fn missing_window(dir: &Path, base: String) -> AppState {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let native = dir.join("bin").join("claude.cmd");
-    std::fs::write(&native, "@exit /b 5\r\n").unwrap();
-    let mut app = window(native_seams(&dir, Some(native.clone())));
-    app.config.updates.base = served(&dir, &["2.1.335"]);
+    let mut app = window(native_seams(dir, None));
+    app.config.updates.base = base;
     app.start_cc_update(Instant::now());
     until_released(&mut app);
-    assert_eq!(lookup::read_version(&native, lookup::VERSION_LIMIT).unwrap(), v("2.1.335"));
-    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
-    assert!(format!("{:?}", app.info).contains("Switch put back 2.1.335"), "{:?}", app.info);
-    let aside = std::fs::read_dir(dir.join("bin"))
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("claude.cmd.broken."));
-    assert_eq!(aside.count(), 1, "the broken program is kept aside");
+    app
+}
 
-    // Nothing to put back: the notice says plainly how to reinstall.
-    let dir = Scratch::created("cs-cc-repair-none");
-    kept(&dir, "2.1.335", None);
-    let mut app = window(native_seams(&dir, None));
-    app.config.updates.base = served(&dir, &["2.1.335"]);
-    app.start_cc_update(Instant::now());
-    until_released(&mut app);
-    let info = format!("{:?}", app.info);
+/// The info bar's text, and its button if it has one.
+fn shown(app: &AppState) -> String {
+    format!("{:?}", app.info)
+}
+
+#[test]
+fn a_missing_program_is_offered_back_only_from_a_list_read_now_and_only_put_back_when_asked() {
+    let dir = Scratch::created("cs-cc-missing");
+    kept(&dir, "2.1.333", Some("2.1.333"));
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    // An earlier start remembered 2.1.335 as passed, within the three hours.
+    let remembered = list::Remembered {
+        base: served(&dir, &["2.1.333", "2.1.335"]),
+        checked_ms: claude_switch_core::usage::now_ms(),
+        passed: vec![v("2.1.333"), v("2.1.335")],
+        ..Default::default()
+    };
+    remembered.write(&dir.join("claude-code-ok.json")).unwrap();
+    // Since then 2.1.335 left the list: the address is asked now, and only 2.1.333 is offered.
+    let base = served(&dir, &["2.1.333"]);
+    let mut app = missing_window(&dir, base.clone());
+    let info = shown(&app);
+    assert!(info.contains("Put back Claude Code 2.1.333") && !info.contains("2.1.335"), "{info}");
     assert!(info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
-    assert!(!dir.join("bin").join("claude.cmd").exists());
+    let native = dir.join("bin").join("claude.cmd");
+    assert!(!native.exists(), "nothing is put back by itself");
+    assert!(!app.tabs.list.is_empty(), "the tabs open (as they can)");
+    // Asked: it is put back, checked, and said; no trial copy is left.
+    app.cc_put_back();
+    wait(|| {
+        app.cc_update_tick(Instant::now());
+        app.cc_update.putting_back.is_none().then_some(())
+    });
+    assert_eq!(lookup::read_version(&native, lookup::VERSION_LIMIT).unwrap(), v("2.1.333"));
+    assert!(shown(&app).contains("Claude Code 2.1.333 is in place again"), "{}", shown(&app));
+    assert_eq!(listing(&dir.join("bin")).len(), 1, "{:?}", listing(&dir.join("bin")));
+
+    // The address cannot be asked: the remembered list of the same address counts.
+    let dir = Scratch::created("cs-cc-missing-offline");
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    let base = served(&dir, &["2.1.335"]);
+    let remembered =
+        list::Remembered { base: base.clone(), checked_ms: 1, passed: vec![v("2.1.335")], ..Default::default() };
+    remembered.write(&dir.join("claude-code-ok.json")).unwrap();
+    std::fs::remove_dir_all(dir.join("mirror")).unwrap();
+    let app = missing_window(&dir, base.clone());
+    assert!(shown(&app).contains("Put back Claude Code 2.1.335"), "{}", shown(&app));
+    // ...but not one remembered from another address: only reinstalling is offered.
+    let app = missing_window(&dir, dir.join("elsewhere").display().to_string());
+    let info = shown(&app);
+    assert!(!info.contains("Put back") && info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
+}
+
+#[test]
+fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_leaves_no_copy() {
+    let dir = Scratch::created("cs-cc-put-back");
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let native = bin.join("claude.cmd");
+    let versions = dir.join("versions");
+    let busy: install::Running = Arc::new(|| vec!["process 7".into()]);
+    let idle: install::Running = Arc::new(Vec::new);
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &busy).unwrap_err();
+    assert!(why.contains("Claude Code runs (process 7)"), "{why}");
+    std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle).unwrap_err();
+    assert!(why.contains("is there again"), "{why}");
+    assert_eq!(std::fs::read_to_string(&native).unwrap(), "@echo 2.1.333 (Claude Code)\r\n", "never replaced");
+    // A kept copy that does not answer as its version: nothing is moved, the trial copy goes.
+    std::fs::remove_file(&native).unwrap();
+    kept(&dir, "2.1.336", Some("2.1.330"));
+    let why = install::put_back(&native, &versions, &v("2.1.336"), &idle).unwrap_err();
+    assert!(why.contains("says it is 2.1.330"), "{why}");
+    assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
+}
+
+#[test]
+fn the_lookups_limit_covers_the_lookup_only_and_a_given_up_lookup_writes_nothing() {
+    // A remembered list is known at once, though the version takes two seconds.
+    let dir = Scratch::created("cs-cc-listed");
+    let slow = dir.join("claude.cmd");
+    std::fs::write(&slow, "@ping -n 3 127.0.0.1 >nul\r\n@echo 2.1.335 (Claude Code)\r\n").unwrap();
+    let base = served(&dir, &["2.1.335"]);
+    let now_ms = claude_switch_core::usage::now_ms();
+    list::Remembered { base: base.clone(), checked_ms: now_ms, passed: vec![v("2.1.335")], ..Default::default() }
+        .write(&dir.join("claude-code-ok.json"))
+        .unwrap();
+    let started = Instant::now();
+    let mut listed_at = None;
+    let answer = lookup::run(&ask(&dir, base, Some(slow), no_fetch(), now_ms), || listed_at = Some(started.elapsed()));
+    assert!(listed_at.unwrap() < Duration::from_millis(500), "{listed_at:?}");
+    assert!(started.elapsed() >= Duration::from_millis(1_500), "the version was still read");
+    assert_eq!(answer.installed.unwrap(), v("2.1.335"));
+
+    // Given up while it ran: nothing is written.
+    let dir = Scratch::created("cs-cc-cancel");
+    let program = stand_in(&dir, "2.1.333");
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let theirs = cancel.clone();
+    let late: lookup::Fetch = Arc::new(move |_, _| {
+        theirs.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(b"claude-code-ok: 1\nok: 2.1.335\n".to_vec())
+    });
+    let mut a = ask(&dir, "https://updates.example/cs".into(), Some(program), late, now_ms);
+    a.cancel = cancel;
+    a.running = Arc::new(|| panic!("not looked at once given up"));
+    let answer = lookup::run(&a, || {});
+    assert!(answer.cancelled);
+    assert!(!dir.join("claude-code-ok.json").exists(), "nothing written");
 }
 
 #[test]

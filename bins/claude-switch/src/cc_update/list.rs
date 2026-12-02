@@ -60,6 +60,11 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    /// The stamp as one line: path, time and size.
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.path.display(), self.modified_ms, self.len)
+    }
+
     pub fn of(path: &Path) -> Option<Stamp> {
         let meta = std::fs::metadata(path).ok()?;
         let modified_ms = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
@@ -78,6 +83,8 @@ pub struct Remembered {
     pub installed: Option<(Version, Stamp)>,
     /// The `claude.exe` first on the PATH that is not the native install, once it was said.
     pub not_native: Option<String>,
+    /// The program whose version could not be read ([`Stamp::key`]), once it was said.
+    pub unreadable: Option<String>,
 }
 
 impl Remembered {
@@ -102,6 +109,7 @@ impl Remembered {
             passed,
             installed,
             not_native: v["notNative"].as_str().map(str::to_owned),
+            unreadable: v["unreadable"].as_str().map(str::to_owned),
         })
     }
 
@@ -116,6 +124,7 @@ impl Remembered {
             "passed": self.passed.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "installed": installed,
             "notNative": self.not_native,
+            "unreadable": self.unreadable,
         });
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {
@@ -197,6 +206,7 @@ mod tests {
             passed: vec![v("2.1.333"), v("2.1.335")],
             installed: Some((v("2.1.333"), stamp.clone())),
             not_native: Some("C:/elsewhere/claude.exe".into()),
+            unreadable: Some(stamp.key()),
         };
         r.write(&path).unwrap();
         let back = Remembered::read(&path).unwrap();

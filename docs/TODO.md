@@ -408,9 +408,13 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   the running check is made again right before the installer starts; output pipes are no longer
   waited for (a process left behind, or one started at the same moment, could hold them); the
   native install is told by file identity and canonical path, a `claude.exe` first on the PATH that
-  is not it is never updated (said once); a missing or broken native program is put back from a
-  passed version the installer kept (the broken file kept aside), else the notice gives
-  `irm https://claude.ai/install.ps1 | iex`; a New session asked for during the check waits for the
+  is not it is never updated (said once). Second review (2026-12-02, coordinator's decision: no
+  automatic repair): Switch never replaces `~/.local/bin/claude.exe` by itself; only a missing
+  program gets a notice with "Put back Claude Code <v>" (a kept version the list read now names as
+  passed, never a withdrawn one) and the reinstall command; a program that does not answer is only
+  said once, nothing changed; `~/.local/bin` off the PATH is read directly; the lookup's 5 s cover
+  only the lookup, and a given-up lookup writes nothing; the running check is off the window's
+  thread; a New session asked for during the check waits for the
   tabs and anything over the window; the update's notices queue instead of replacing one another;
   publishing joins the lists of the five releases before the newest (a release made meanwhile has
   none yet). Each with a test (the job kill with a stand-in that leaves a process of its own).

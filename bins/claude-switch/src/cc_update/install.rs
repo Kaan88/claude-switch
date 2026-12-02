@@ -227,49 +227,48 @@ mod tree {
     }
 }
 
-/// What to do when no repair works: the official installer, run by the owner.
-pub const REINSTALL: &str =
-    "Claude Code needs reinstalling: in PowerShell, run irm https://claude.ai/install.ps1 | iex";
+/// What to do when Claude Code's program is missing or broken and nothing can be put back: the
+/// official installer, run by the owner.
+pub const REINSTALL: &str = "irm https://claude.ai/install.ps1 | iex";
 
-/// Puts back a working native Claude Code from the versions the native installer keeps, when the
-/// program is missing or does not answer `--version` (an install cut off while it replaced it).
-/// `candidates` are versions the check passed, newest first; the first whose kept file answers
-/// with its version is copied beside the program, checked, and moved into its place. A program
-/// file that was there is kept beside it as `<name>.broken.<time>`.
-pub fn repair(native: &Path, versions: &Path, candidates: &[Version]) -> Result<Version, String> {
-    let ms = claude_switch_core::usage::now_ms();
-    let name = native.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+/// Puts back a missing native program, when the owner asks (the notice's button), from the
+/// version the native installer kept: only while no native Claude Code runs, only while the
+/// program is still missing, and only a copy that answers `--version` with `version`. The copy is
+/// made beside the program and moved into its place last; anything that fails on the way leaves
+/// the folder as it was (the trial copy removed). Never replaces a program that is there.
+pub fn put_back(native: &Path, versions: &Path, version: &Version, running: &Running) -> Result<Version, String> {
+    let busy = running();
+    if !busy.is_empty() {
+        return Err(format!("Claude Code runs ({})", busy.join(", ")));
+    }
+    if native.exists() {
+        return Err(format!("{} is there again; nothing was changed", native.display()));
+    }
+    let kept = versions.join(version.to_string());
+    if !kept.is_file() {
+        return Err(format!("the installer no longer keeps {version}"));
+    }
+    let dir = native.parent().ok_or("the program's folder is unknown")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be made ({e})", dir.display()))?;
     let stem = native.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = native.extension().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let dir = native.parent().ok_or_else(|| REINSTALL.to_owned())?;
-    std::fs::create_dir_all(dir).map_err(|_| REINSTALL.to_owned())?;
-    for version in candidates {
-        let kept = versions.join(version.to_string());
-        if !kept.is_file() {
-            continue;
-        }
-        let trial = dir.join(format!("{stem}-repair-{ms}.{ext}"));
-        if std::fs::copy(&kept, &trial).is_err() {
-            let _ = std::fs::remove_file(&trial);
-            continue;
-        }
+    let trial = dir.join(format!("{stem}-put-back-{}.{ext}", claude_switch_core::usage::now_ms()));
+    let result = (|| {
+        std::fs::copy(&kept, &trial).map_err(|e| format!("the kept copy could not be copied ({e})"))?;
         match lookup::read_version(&trial, lookup::VERSION_LIMIT) {
-            Ok(got) if got == *version => {
-                if native.exists() && std::fs::rename(native, dir.join(format!("{name}.broken.{ms}"))).is_err() {
-                    let _ = std::fs::remove_file(&trial);
-                    return Err(REINSTALL.to_owned());
-                }
-                return match std::fs::rename(&trial, native) {
-                    Ok(()) => Ok(version.clone()),
-                    Err(_) => Err(REINSTALL.to_owned()),
-                };
-            }
-            _ => {
-                let _ = std::fs::remove_file(&trial);
-            }
+            Ok(got) if got == *version => {}
+            Ok(got) => return Err(format!("the kept copy says it is {got}, not {version}")),
+            Err(why) => return Err(format!("the kept copy does not start ({why})")),
         }
-    }
-    Err(REINSTALL.to_owned())
+        if native.exists() {
+            return Err(format!("{} is there again; nothing was changed", native.display()));
+        }
+        std::fs::rename(&trial, native).map_err(|e| format!("it could not be moved into place ({e})"))?;
+        Ok(version.clone())
+    })();
+    // Whatever failed, the trial copy goes; a program that was put in place is not it any more.
+    let _ = std::fs::remove_file(&trial);
+    result
 }
 
 /// A line of output as shown: escape sequences and control characters taken out, at most 160
