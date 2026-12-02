@@ -794,10 +794,15 @@ pub fn window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
 /// context is past 200K. Claude Code's compaction window (`autoCompactWindow`) plays no part:
 /// the owner's percentage counts from this (owner, 2026-12-01, "make it simple": 40 % of the
 /// 400K compaction window, 160K, was too early and said nowhere).
+///
+/// A configured compaction window above 200K is the same evidence [`window`] takes: Claude Code
+/// can compact there only with a long context, so a transcript whose model omits `[1m]` (Sonnet
+/// 4.6 with a 400K `autoCompactWindow`, say) counts from 1M, not 200K (review of 48f632d).
 pub fn model_window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
     let long = model.is_some_and(|m| m.to_ascii_lowercase().contains("[1m]") || long_by_default(m));
+    let configured_long = limits.window.is_some_and(|w| w > WINDOW);
     let cap = if limits.no_long && context <= WINDOW { WINDOW } else { LONG_WINDOW };
-    if long || context > WINDOW { cap } else { WINDOW }
+    if long || configured_long || context > WINDOW { cap } else { WINDOW }
 }
 
 /// The scale the owner's percentages count from and the hard point on it: a set percentage of
@@ -2553,7 +2558,17 @@ ROLLOVER: READY",
         let configured = Limits { window: Some(400_000), percent: None, no_long: false };
         let opus = Some("claude-opus-5-5");
         assert_eq!(point(opus, 10_000, &configured, Some(40)), (1_000_000, 400_000));
-        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &configured, Some(40)), (200_000, 80_000));
+        // A 400K compaction window proves a long context where the transcript omits `[1m]`.
+        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &configured, Some(40)), (1_000_000, 400_000));
+        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &Limits::default(), Some(40)), (200_000, 80_000));
+        let small = Limits { window: Some(150_000), ..Limits::default() };
+        assert_eq!(
+            point(Some("claude-sonnet-4-6"), 10_000, &small, Some(40)).0,
+            200_000,
+            "a smaller window proves nothing"
+        );
+        let off = Limits { window: Some(400_000), no_long: true, ..Limits::default() };
+        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &off, Some(40)).0, 200_000, "1M context turned off");
         assert_eq!(point(opus, 10_000, &configured, None), (400_000, 380_000), "Claude Code's own point");
         let short = Limits { no_long: true, ..Limits::default() };
         assert_eq!(point(opus, 10_000, &short, Some(40)).1, 80_000, "1M context turned off");

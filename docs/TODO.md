@@ -245,7 +245,11 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   preferences round trip with an old file (no soft point, 3 minutes, not told); the scale
   (`the_percentage_counts_from_the_models_whole_context`, the owner's 40 % due at 400K and not
   at 160K); the quiet check and the re-read; the one-time notice keeping 40 and `fixed`; the log
-  line. Not seen in the running app; the page was not looked at (no demo flag opens it). The
+  line. Not seen in the running app; the page was not looked at (no demo flag opens it).
+  Review fix (2026-12-02): the whole window ignored a configured compaction window, so a `[1m]`
+  session whose transcript omits the opt-in (Sonnet 4.6 with a 400K `autoCompactWindow`) counted
+  from 200K (80K at 40 %). A configured window above 200K now counts as a long context, the same
+  evidence `window()` takes (1M, 400K at 40 %); not with 1M context turned off. Tested. The
   toolkit-compaction question (session `eb8eeca8`) did not fall out of this and stays open.
 
 - **The session list's account dot always shows** (reported after 0.1.11; done 2026-12-02 on
