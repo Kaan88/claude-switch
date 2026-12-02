@@ -2501,3 +2501,16 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - The expanded MCP card text uses `pal.text` where it used `pal.muted` (`side/paint.rs:696`); check it is intended.
 - `mcp__workers__result`/`cancel`/`list` also get a `WorkerCall` (`transcript/background.rs:254`); match `run` only.
 - `json_refusal` lasts until the next Ready (`view/chat/stream.rs:239`); clear it when a new stream starts.
+
+## Left from the handover progress card review
+
+- With two tabs on one session, the in-place target can differ from the tab that prepared the handover
+  (`auto_handover.rs:2213`, `handover_in_place.rs:405`): the target starts a fresh card without the earlier checks
+  or the percent, and a hidden card stays in the source tab. Pass the source tab along and move its card.
+- A harmless "sample again" (`auto_handover.rs:2128, 2136`) shows a "Handover stopped" card that can stay if the
+  retry never fires; show no card for it, or drop it when the handover is no longer due.
+- `details_scroll.conversation` is cleared only when details draw (`details.rs:169`, `handover_progress.rs:101`);
+  clear it in `open_handover_source` when details are not shown.
+- An older Switch finishing the pin leaves `launchPercent` in the mark (`marks.rs:351`); note it in DESIGN.md.
+- Tests missing: the Note and Background checks and their times, the RetryAuto card, the card from
+  `drop_unwritten_launch`, a Dismiss click, two tabs handing over at once, Open when the source is gone.
