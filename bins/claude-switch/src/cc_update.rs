@@ -138,8 +138,9 @@ pub struct CcUpdate {
     pub passed: Vec<Version>,
     /// The installed version as read at the start, or after an install.
     pub installed: Option<Version>,
-    /// The program the version was read from, and an install goes to.
+    /// The program the version was read from, and an install goes to, with its file's stamp then.
     program: Option<PathBuf>,
+    stamp: Option<list::Stamp>,
     /// When the passed versions were read (ms since 1970).
     pub checked_ms: Option<u64>,
     /// The passed versions were looked up at this start (false: remembered from an earlier one).
@@ -347,6 +348,7 @@ impl AppState {
         self.cc_update.looked_up = answer.looked_up;
         self.cc_update.installed = answer.installed.as_ref().ok().cloned();
         self.cc_update.program = answer.program.clone();
+        self.cc_update.stamp = answer.stamp.clone();
         // What concerns the program itself is said whatever the list came to.
         let mut said = false;
         if let Some(missing) = answer.missing {
@@ -445,8 +447,16 @@ impl AppState {
         let (Some(missing), None) = (self.cc_update.missing.clone(), &self.cc_update.putting_back) else { return };
         let (Some(version), Some(seams)) = (missing.offer.clone(), self.cc_seams()) else { return };
         let running = seams.running;
+        // At the click, the list is read again: a version withdrawn since is not put back.
+        let (base, fetch, remembered) = (self.config.updates.base.clone(), seams.fetch, seams.remembered);
+        let counting: install::Counting = Arc::new(move || {
+            let list = lookup::read_list(&base, &fetch, LOOKUP_LIMIT).map_err(|why| why.to_string())?;
+            let seen = remembered.as_deref().and_then(list::Remembered::read).unwrap_or_default();
+            let gone = seen.withdrawn_from(&base);
+            Ok(list.passed.into_iter().filter(|v| !list.withdrawn.contains(v) && !gone.contains(v)).collect())
+        });
         let job = Job::start(self.wake_fn(), move |_, _| {
-            install::put_back(&missing.native, &missing.versions, &version, &running)
+            install::put_back(&missing.native, &missing.versions, &version, &running, &counting)
         });
         match job {
             Ok(job) => self.cc_update.putting_back = Some(job),
@@ -496,7 +506,12 @@ impl AppState {
         };
         let shared = Arc::new(install::Shared::default());
         // The installer looks at the running processes itself, right before it starts.
-        let plan = install::Plan { program, version: version.clone(), running: seams.running };
+        let plan = install::Plan {
+            program,
+            version: version.clone(),
+            running: seams.running,
+            stamp: self.cc_update.stamp.clone(),
+        };
         let theirs = shared.clone();
         let job = Job::start(self.wake_fn(), move |cancel, progress| install::run(&plan, cancel, progress, &theirs));
         match job {

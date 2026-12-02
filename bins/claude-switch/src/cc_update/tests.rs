@@ -207,8 +207,12 @@ fn the_installer_installs_exactly_the_version_and_checks_it_after() {
 
 /// The installer on a job, with these processes said to run when it is to start.
 fn installing(program: &Path, version: &str, running: Vec<String>) -> (Job<Outcome>, Arc<install::Shared>) {
-    let plan =
-        install::Plan { program: program.to_owned(), version: v(version), running: Arc::new(move || running.clone()) };
+    let plan = install::Plan {
+        program: program.to_owned(),
+        version: v(version),
+        running: Arc::new(move || running.clone()),
+        stamp: list::Stamp::of(program),
+    };
     let shared = Arc::new(install::Shared::default());
     let theirs = shared.clone();
     (Job::start(|| {}, move |cancel, progress| install::run(&plan, cancel, progress, &theirs)).unwrap(), shared)
@@ -691,18 +695,61 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
     let versions = dir.join("versions");
     let busy: install::Running = Arc::new(|| vec!["process 7".into()]);
     let idle: install::Running = Arc::new(Vec::new);
-    let why = install::put_back(&native, &versions, &v("2.1.335"), &busy).unwrap_err();
+    let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.335"), v("2.1.336")]));
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &busy, &counts).unwrap_err();
     assert!(why.contains("Claude Code runs (process 7)"), "{why}");
     std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
-    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts).unwrap_err();
     assert!(why.contains("is there again"), "{why}");
     assert_eq!(std::fs::read_to_string(&native).unwrap(), "@echo 2.1.333 (Claude Code)\r\n", "never replaced");
     // A kept copy that does not answer as its version: nothing is moved, the trial copy goes.
     std::fs::remove_file(&native).unwrap();
     kept(&dir, "2.1.336", Some("2.1.330"));
-    let why = install::put_back(&native, &versions, &v("2.1.336"), &idle).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.336"), &idle, &counts).unwrap_err();
     assert!(why.contains("says it is 2.1.330"), "{why}");
     assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
+    // At the click the list is read again: a version that no longer counts, or a list that cannot
+    // be read, puts nothing back.
+    let gone: install::Counting = Arc::new(|| Ok(vec![v("2.1.333")]));
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &gone).unwrap_err();
+    assert!(why.contains("2.1.335 is no longer a version the compatibility check passes"), "{why}");
+    let offline: install::Counting = Arc::new(|| Err("the update address did not answer in time".into()));
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &offline).unwrap_err();
+    assert!(why.contains("could not be read now"), "{why}");
+    assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
+    // A program that comes while the copy is checked is never replaced: the kept copy, run from
+    // beside the program, puts one there itself.
+    std::fs::write(
+        versions.join("2.1.337"),
+        "@echo came meanwhile>\"%~dp0claude.cmd\"\r\n@echo 2.1.337 (Claude Code)\r\n",
+    )
+    .unwrap();
+    let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.337")]));
+    let why = install::put_back(&native, &versions, &v("2.1.337"), &idle, &counts).unwrap_err();
+    assert!(why.contains("is there again"), "{why}");
+    assert_eq!(std::fs::read_to_string(&native).unwrap().trim(), "came meanwhile", "not replaced");
+    assert_eq!(listing(&bin).len(), 1, "no trial copy left: {:?}", listing(&bin));
+}
+
+#[test]
+fn an_install_is_refused_when_the_program_changed_since_the_starts_check() {
+    let dir = Scratch::created("cs-cc-changed");
+    let program = stand_in(&dir, "2.1.333");
+    let plan = install::Plan {
+        program: program.clone(),
+        version: v("2.1.335"),
+        running: Arc::new(Vec::new),
+        stamp: list::Stamp::of(&program),
+    };
+    // Claude Code replaced itself meanwhile (a newer one, say): installing 2.1.335 could downgrade.
+    std::thread::sleep(Duration::from_millis(50));
+    let text = std::fs::read_to_string(&program).unwrap();
+    std::fs::write(&program, text + "\r\n").unwrap();
+    let job =
+        Job::start(|| {}, move |cancel, progress| install::run(&plan, cancel, progress, &Default::default())).unwrap();
+    let Outcome::Failed(why) = wait(|| job.take()) else { panic!("refused") };
+    assert!(why.contains("changed since this start's check"), "{why}");
+    assert!(calls(&dir).is_empty(), "the installer never ran");
 }
 
 #[test]

@@ -2765,8 +2765,11 @@ base address and holds the start there.
    installer none of whose threads could be let go is ended at once and counts as failed.
    Skip is offered only until the program's file changes (the installer renames it aside and puts
    the new one in its place): from then on the window says the step cannot be skipped and the
-   install finishes. Skip and the change are one decision: the file is looked at again right before
-   the installer is ended, and a change found then refuses the Skip. Its output is read on threads that are not waited for longer than 2 s after
+   install finishes. Skip and the change are one decision: the job's processes are held still
+   (their threads suspended), then the file is looked at; unchanged, the job is ended, else they go
+   on and the Skip is refused. A program whose file changed between the start's check and the
+   installer's start (Claude Code updated itself meanwhile) is not installed over: that could be a
+   downgrade; the next start checks again. A failure to follow the installer ends its job too. Its output is read on threads that are not waited for longer than 2 s after
    it ends (a process it left may hold the pipes). After the installer, `claude --version` must
    say the version, or it counts as failed.
    **A missing or broken program** (decided 2026-12-02: no automatic repair; replacing
@@ -2778,8 +2781,10 @@ base address and holds the start there.
    address now names as passed (for this the address is asked even with a remembered answer);
    only when it cannot be asked, the remembered list from the same address; never one the list no
    longer names or names as withdrawn. The button, on a job: nothing of the native install may
-   run, the program must still be missing, the kept copy is copied beside it and must answer
-   `--version` with <v>, then it is moved into place; anything failing leaves the folder as it was
+   run, the program must still be missing, the list is read again from the address and must
+   still count <v> (a read that fails puts nothing back), the kept copy is copied beside the
+   program and must answer `--version` with <v>, then it is hard-linked into place, which fails
+   rather than replace a program that came meanwhile; anything failing leaves the folder as it was
    (the trial copy removed) and the notice says why with the reinstall command. A program that is
    there but whose `--version` fails or does not answer in time is only said, once for that file
    (its path, size and time remembered), with the reinstall command; nothing is changed. These

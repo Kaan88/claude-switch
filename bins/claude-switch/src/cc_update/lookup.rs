@@ -74,6 +74,8 @@ pub struct Answer {
     /// The program the version was read from, and the one an install goes to: the one first on
     /// the PATH, or the native one when none is on the PATH.
     pub program: Option<PathBuf>,
+    /// The program's file as its version was read (an install refuses a changed one).
+    pub stamp: Option<Stamp>,
     /// The passed versions known at all, also from an answer too old to act on (for the tabs'
     /// version warning when the lookup failed).
     pub known: Vec<Version>,
@@ -211,6 +213,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             looked_up,
             installed,
             program,
+            stamp,
             known,
             checked_ms,
             not_native,

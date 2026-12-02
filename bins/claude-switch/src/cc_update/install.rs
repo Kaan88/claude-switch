@@ -48,6 +48,9 @@ pub struct Plan {
     pub program: PathBuf,
     pub version: Version,
     pub running: Running,
+    /// The program as the start's check read its version: a program changed since (Claude Code
+    /// updated itself meanwhile, say) is not installed over, as that could be a downgrade.
+    pub stamp: Option<Stamp>,
 }
 
 /// Runs the install: nothing when Claude Code runs; else the installer in a job of its own (so
@@ -62,6 +65,9 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
         return Outcome::Busy(busy);
     }
     let original = Stamp::of(program);
+    if original.is_none() || original != plan.stamp {
+        return Outcome::Failed("Claude Code changed since this start's check; nothing was installed".into());
+    }
     let mut command = Command::new(program);
     command.arg("install").arg(version.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, job) = match tree::spawn(&mut command) {
@@ -114,18 +120,27 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
         }
         // Skip and the replacement are one decision: the program's file is looked at again
         // right before the installer is ended, and once it changed Skip is refused.
+        // Skip and the replacement are one decision: the installer's processes are held still,
+        // then the program's file is looked at; unchanged, they are ended, else they go on and
+        // Skip is refused.
         if cancel.cancelled() && !shared.writing.load(Ordering::Relaxed) {
+            let frozen = tree::freeze(job.as_ref(), child.id());
             if Stamp::of(program) == original {
                 tree::end(&mut child, job.as_ref());
+                frozen.release(false);
                 return Outcome::Skipped;
             }
+            frozen.release(true);
             shared.writing.store(true, Ordering::Relaxed);
             show(n);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Outcome::Failed(format!("the installer could not be followed ({e})")),
+            Err(e) => {
+                tree::end(&mut child, job.as_ref());
+                return Outcome::Failed(format!("the installer could not be followed ({e})"));
+            }
         }
     };
     let until = Instant::now() + READERS;
@@ -228,6 +243,92 @@ mod tree {
         }
     }
 
+    /// The threads of the job's processes (or the installer's alone, without a job), held still.
+    pub struct Frozen(#[cfg(windows)] Vec<windows_sys::Win32::Foundation::HANDLE>);
+
+    impl Frozen {
+        /// Lets the threads go on (`resume`), or only lets go of them (their processes ended).
+        pub fn release(self, resume: bool) {
+            #[cfg(windows)]
+            for h in self.0 {
+                // SAFETY: each handle is a thread handle this holds, closed once.
+                unsafe {
+                    if resume {
+                        windows_sys::Win32::System::Threading::ResumeThread(h);
+                    }
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = resume;
+        }
+    }
+
+    /// Holds every thread of the job's processes still.
+    #[cfg(windows)]
+    pub fn freeze(job: Option<&Job>, child: u32) -> Frozen {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
+        let mut pids = vec![child];
+        if let Some(job) = job {
+            // Room for 512 processes, aligned as the list is.
+            let mut buf = vec![0usize; 2 + 512];
+            let list = buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            let size = (buf.len() * std::mem::size_of::<usize>()) as u32;
+            // SAFETY: `list` points at `size` writable bytes, aligned for the list.
+            let ok = unsafe {
+                QueryInformationJobObject(job.0, JobObjectBasicProcessIdList, list.cast(), size, std::ptr::null_mut())
+            };
+            if ok != 0 {
+                // SAFETY: the call filled the list's header and that many ids after it.
+                unsafe {
+                    let count = (*list).NumberOfProcessIdsInList as usize;
+                    let ids = std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>();
+                    for i in 0..count.min(512) {
+                        pids.push(*ids.add(i) as u32);
+                    }
+                }
+            }
+        }
+        let mut held = Vec::new();
+        // SAFETY: a snapshot of the threads, checked and closed; the handles kept are closed by
+        // `release`.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+                return Frozen(held);
+            }
+            let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut ok = Thread32First(snapshot, &mut t);
+            while ok != 0 {
+                if pids.contains(&t.th32OwnerProcessID) {
+                    let h = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                    if !h.is_null() {
+                        if SuspendThread(h) != u32::MAX {
+                            held.push(h);
+                        } else {
+                            CloseHandle(h);
+                        }
+                    }
+                }
+                ok = Thread32Next(snapshot, &mut t);
+            }
+            CloseHandle(snapshot);
+        }
+        Frozen(held)
+    }
+
+    #[cfg(not(windows))]
+    pub fn freeze(_job: Option<&Job>, _child: u32) -> Frozen {
+        Frozen()
+    }
+
     /// Ends the installer and every process of its job.
     pub fn end(child: &mut Child, job: Option<&Job>) {
         #[cfg(windows)]
@@ -246,18 +347,37 @@ mod tree {
 /// official installer, run by the owner.
 pub const REINSTALL: &str = "irm https://claude.ai/install.ps1 | iex";
 
+/// The versions that count now, read from the address at the moment of asking (`Err`: it could
+/// not be read). Injected for tests.
+pub type Counting = Arc<dyn Fn() -> Result<Vec<Version>, String> + Send + Sync>;
+
 /// Puts back a missing native program, when the owner asks (the notice's button), from the
 /// version the native installer kept: only while no native Claude Code runs, only while the
-/// program is still missing, and only a copy that answers `--version` with `version`. The copy is
-/// made beside the program and moved into its place last; anything that fails on the way leaves
-/// the folder as it was (the trial copy removed). Never replaces a program that is there.
-pub fn put_back(native: &Path, versions: &Path, version: &Version, running: &Running) -> Result<Version, String> {
+/// list read now still counts `version`, and only a copy that answers `--version` with it. The
+/// copy is made beside the program and linked into its place last, which never replaces a file
+/// that is there; anything that fails on the way leaves the folder as it was (the trial copy
+/// removed).
+pub fn put_back(
+    native: &Path,
+    versions: &Path,
+    version: &Version,
+    running: &Running,
+    counting: &Counting,
+) -> Result<Version, String> {
     let busy = running();
     if !busy.is_empty() {
         return Err(format!("Claude Code runs ({})", busy.join(", ")));
     }
-    if native.exists() {
-        return Err(format!("{} is there again; nothing was changed", native.display()));
+    let there_again = || format!("{} is there again; nothing was changed", native.display());
+    match native.try_exists() {
+        Ok(false) => {}
+        Ok(true) => return Err(there_again()),
+        Err(e) => return Err(format!("whether {} is there could not be told ({e})", native.display())),
+    }
+    match counting() {
+        Ok(now) if now.contains(version) => {}
+        Ok(_) => return Err(format!("{version} is no longer a version the compatibility check passes")),
+        Err(why) => return Err(format!("the list of checked versions could not be read now ({why})")),
     }
     let kept = versions.join(version.to_string());
     if !kept.is_file() {
@@ -275,13 +395,14 @@ pub fn put_back(native: &Path, versions: &Path, version: &Version, running: &Run
             Ok(got) => return Err(format!("the kept copy says it is {got}, not {version}")),
             Err(why) => return Err(format!("the kept copy does not start ({why})")),
         }
-        if native.exists() {
-            return Err(format!("{} is there again; nothing was changed", native.display()));
+        // A link, not a rename: it fails when a program has come meanwhile, and never replaces it.
+        match std::fs::hard_link(&trial, native) {
+            Ok(()) => Ok(version.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(there_again()),
+            Err(e) => Err(format!("it could not be put in place ({e})")),
         }
-        std::fs::rename(&trial, native).map_err(|e| format!("it could not be moved into place ({e})"))?;
-        Ok(version.clone())
     })();
-    // Whatever failed, the trial copy goes; a program that was put in place is not it any more.
+    // Whatever happened, the trial copy goes (a program put in place is its other name).
     let _ = std::fs::remove_file(&trial);
     result
 }
