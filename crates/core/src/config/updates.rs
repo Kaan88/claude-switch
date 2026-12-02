@@ -116,6 +116,21 @@ mod tests {
         assert_eq!(file_at("https://e.org/d", "claude-code-ok.txt"), "https://e.org/d/claude-code-ok.txt");
     }
 
+    /// The owner's Forgejo mirror (tools/forgejo-mirror): its raw branch address, as copied with
+    /// its trailing slash, reads the file beside it.
+    #[test]
+    fn a_forgejo_raw_branch_address_is_a_base() {
+        let typed = "https://git.kweb.ovh/owner/claude-switch-updates/raw/branch/main/";
+        let base = check_base(typed).unwrap();
+        assert_eq!(base, "https://git.kweb.ovh/owner/claude-switch-updates/raw/branch/main");
+        assert_eq!(
+            file_at(&base, "claude-code-ok.txt"),
+            "https://git.kweb.ovh/owner/claude-switch-updates/raw/branch/main/claude-code-ok.txt"
+        );
+        assert_eq!(check_base(&base).as_deref(), Ok(base.as_str()), "saved and read again unchanged");
+        assert_eq!(UpdatePrefs::read(&json!({"base": typed})).base, base);
+    }
+
     #[test]
     fn the_settings_read_their_defaults_and_refuse_a_bad_base() {
         assert_eq!(UpdatePrefs::read(&Value::Null), UpdatePrefs::default());

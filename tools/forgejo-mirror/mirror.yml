@@ -1,0 +1,72 @@
+# Mirrors Claude Switch's update files from GitHub into this Forgejo repository, so that Switch
+# (Settings > Claude Code > Updates > Address) can read them from the local network:
+#
+#   hub.txt             Switch's own release manifest (for Hub)
+#   claude-code-ok.txt  the Claude Code versions the compatibility check passed
+#
+# Put this file at .forgejo/workflows/mirror.yml of the mirror repository (see README.md beside it
+# in the claude-switch repository, tools/forgejo-mirror/). Every 15 minutes, and when started by
+# hand, it downloads both from GitHub's newest release, checks that each starts with its header
+# line, and commits only what changed. A file that cannot be downloaded or does not read is left
+# as it was (with a warning), so Switch keeps reading the last good copy.
+
+name: Mirror the update files
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    # The label of your runner; `docker` is the Forgejo runner's default.
+    runs-on: docker
+    timeout-minutes: 5
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+        with:
+          # The workflow's own token pushes the commit: it needs write access to this repository's
+          # code. MIRROR_TOKEN, when set, is used instead (README.md, "If the push is refused").
+          token: ${{ secrets.MIRROR_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Download, check and commit the update files
+        env:
+          SOURCE: https://github.com/Kaan88/claude-switch/releases/latest/download
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          changed=""
+          # mirror <file> <its first line>
+          mirror() {
+            name="$1"
+            header="$2"
+            if ! curl -fsSL --max-time 60 --retry 2 -o "$tmp/$name" "$SOURCE/$name"; then
+              echo "::warning::$name could not be downloaded; the mirror keeps its copy."
+              return 0
+            fi
+            first="$(head -n 1 "$tmp/$name" | tr -d '\r' | sed 's/^\xEF\xBB\xBF//')"
+            if [ "$first" != "$header" ]; then
+              echo "::warning::$name does not start with '$header'; the mirror keeps its copy."
+              return 0
+            fi
+            if [ "$(wc -c < "$tmp/$name")" -gt 65536 ]; then
+              echo "::warning::$name is larger than 64 KiB; the mirror keeps its copy."
+              return 0
+            fi
+            if [ -f "$name" ] && cmp -s "$tmp/$name" "$name"; then
+              return 0
+            fi
+            cp "$tmp/$name" "$name"
+            changed="$changed $name"
+          }
+          mirror hub.txt 'hub: 1'
+          mirror claude-code-ok.txt 'claude-code-ok: 1'
+          if [ -z "$changed" ]; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git config user.name 'Update mirror'
+          git config user.email 'update-mirror@localhost'
+          git add -- $changed
+          git commit -q -m "Mirror$changed from GitHub"
+          git push -q
+          echo "Mirrored:$changed"

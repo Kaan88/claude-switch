@@ -2747,7 +2747,10 @@ checked version" (on by default) and the address, one base for both files (defau
 `https://github.com/Kaan88/claude-switch/releases/latest/download`; an `https` address without
 user, query or fragment, or a full folder path); the address is kept as typed and saved only by
 Save, so typing does no work, and it is read at the next start. Plain `http` is refused (the
-toolkit's download is https only): a Forgejo without TLS can be mirrored to a folder instead.
+toolkit's download is https only): a Forgejo without TLS can be mirrored to a folder instead. The
+owner's Forgejo mirror (`tools/forgejo-mirror/`) is entered as its raw branch address,
+`https://git.kweb.ovh/<owner>/claude-switch-updates/raw/branch/main/`; a trailing slash is dropped
+and the file is read beside it.
 
 ### The version each tab runs, and Claude Code's own updater
 

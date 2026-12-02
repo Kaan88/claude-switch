@@ -2078,6 +2078,90 @@ exit 2
         assert_eq!(listed(&up.unwrap()), ["2.1.333", "2.1.334", "2.1.336", "2.1.337"]);
     }
 
+    /// Git's bash: on Windows the one beside git, not `System32\bash.exe` (WSL), which may come
+    /// first on the PATH.
+    fn git_bash() -> PathBuf {
+        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+        let beside_git = program_files.join("Git").join("bin").join("bash.exe");
+        if beside_git.is_file() { beside_git } else { PathBuf::from("bash") }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).output().expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The Forgejo mirror's step (tools/forgejo-mirror/mirror.yml), run in bash as the runner
+    /// does, in a clone of a local bare repository, against a local folder for GitHub; the
+    /// remote's commits after it.
+    fn mirror(work: &Path, source: &Path) -> (bool, String) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-mirror/mirror.yml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let step = steps(&text).into_iter().find(|s| s.contains("run: |")).expect("the mirror's step").to_owned();
+        let file = work.parent().unwrap().join("mirror.sh");
+        std::fs::write(&file, script(&step) + "\n").unwrap();
+        let url = format!("file:///{}", source.display().to_string().replace('\\', "/"));
+        let out = Command::new(git_bash()).arg(&file).current_dir(work).env("SOURCE", url).output().expect("bash runs");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), said)
+    }
+
+    #[test]
+    fn the_forgejo_mirror_commits_the_update_files_only_when_they_change_and_read() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-mirror-{}-{nonce}", std::process::id()));
+        let (source, remote, work) = (dir.join("github"), dir.join("remote.git"), dir.join("work"));
+        for d in [&source, &remote, &work] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(
+            &work,
+            &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", "start"],
+        );
+        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&work, &["push", "-q", "-u", "origin", "main"]);
+        let commits = || git(&remote, &["rev-list", "--count", "main"]).trim().parse::<u32>().unwrap();
+        let hub = "hub: 1\napp: claude-switch\nversion: 0.1.12\n";
+        std::fs::write(source.join("hub.txt"), hub).unwrap();
+        std::fs::write(source.join("claude-code-ok.txt"), "claude-code-ok: 1\nok: 2.1.335\n").unwrap();
+
+        let (ok, said) = mirror(&work, &source);
+        assert!(ok, "{said}");
+        assert_eq!(commits(), 2, "{said}");
+        assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+        let message = git(&remote, &["log", "-1", "--format=%s %an <%ae>"]);
+        assert_eq!(
+            message.trim(),
+            "Mirror hub.txt claude-code-ok.txt from GitHub Update mirror <update-mirror@localhost>"
+        );
+
+        // Nothing changed: no commit.
+        let (ok, said) = mirror(&work, &source);
+        assert!(ok && said.contains("Nothing changed."), "{said}");
+        assert_eq!(commits(), 2);
+
+        // One changed: one commit, of it alone.
+        std::fs::write(source.join("claude-code-ok.txt"), "claude-code-ok: 1\nok: 2.1.335\nok: 2.1.336\n").unwrap();
+        let (ok, said) = mirror(&work, &source);
+        assert!(ok, "{said}");
+        assert_eq!(commits(), 3);
+        assert_eq!(git(&remote, &["log", "-1", "--format=%s"]).trim(), "Mirror claude-code-ok.txt from GitHub");
+
+        // A page instead of the file, or no file: the mirror keeps its copy and commits nothing.
+        std::fs::write(source.join("hub.txt"), "<html>Not Found</html>").unwrap();
+        std::fs::remove_file(source.join("claude-code-ok.txt")).unwrap();
+        let (ok, said) = mirror(&work, &source);
+        assert!(ok, "{said}");
+        assert!(said.contains("hub.txt does not start with 'hub: 1'"), "{said}");
+        assert!(said.contains("claude-code-ok.txt could not be downloaded"), "{said}");
+        assert_eq!(commits(), 3);
+        assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_stamp_is_a_date_and_a_time() {
         let stamp = stamp();

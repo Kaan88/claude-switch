@@ -400,9 +400,20 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   downgrade, against a stand-in `claude.cmd` and a list in a folder or a stand-in transport. Not
   seen: a real run of the workflow (the API account has no credit; nothing is published until a run
   passes), the start-up in the running app against GitHub, a real `claude install` (never run while
-  building, by the owner's rule), the progress window and the bar on screen. Left: the mirror to
-  the owner's Forgejo (by hand or a job there); whether `claude install` prints progress worth
-  showing (the window shows its last line).
+  building, by the owner's rule), the progress window and the bar on screen. Left: whether
+  `claude install` prints progress worth showing (the window shows its last line).
+  After review (2026-12-02, same branch): a remembered list never installs by itself (the address
+  is asked again first; failing that, nothing is installed); the installer runs in a job object
+  (started suspended) and Skip ends the whole job, offered only until the program's file changes;
+  the running check is made again right before the installer starts; output pipes are no longer
+  waited for (a process left behind, or one started at the same moment, could hold them); the
+  native install is told by file identity and canonical path, a `claude.exe` first on the PATH that
+  is not it is never updated (said once); a missing or broken native program is put back from a
+  passed version the installer kept (the broken file kept aside), else the notice gives
+  `irm https://claude.ai/install.ps1 | iex`; a New session asked for during the check waits for the
+  tabs and anything over the window; the update's notices queue instead of replacing one another;
+  publishing joins the lists of the five releases before the newest (a release made meanwhile has
+  none yet). Each with a test (the job kill with a stand-in that leaves a process of its own).
 - **Claude Code updated itself although the owner had switched updates off** (2026-12-02; done
   2026-12-02 on `startup-update`). Each tab's tip names the Claude Code version its process runs
   (read once per process from `sessions/<pid>.json`'s `version`), Settings › Claude Code › Updates
@@ -946,13 +957,17 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 
 
-- **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›
-  Updates can point at it. Forgejo answers at `https://git.kweb.ovh/` (https; resolves to the LAN
-  here). Plan: a small Forgejo repository with a scheduled workflow on the owner's runner that pulls
-  `hub.txt` and `claude-code-ok.txt` from GitHub's newest release and commits them when they
-  change; Switch reads the raw files from it. A pull from the LAN needs no token on GitHub and no
-  exposure of Forgejo. Ship the workflow file and setup steps in the repository (the owner creates
-  the Forgejo repository). Away from home the lookup may fail; it then opens the tabs as usual.
+- **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on
+  `startup-update`, not set up: `tools/forgejo-mirror/mirror.yml` (a Forgejo Actions workflow for a
+  public repository, e.g. `claude-switch-updates`: every 15 minutes and by hand, both files from
+  GitHub's newest release, each checked for its header line and 64 KiB, committed only when changed
+  with the workflow's own token, which needs write access to the code, or a `MIRROR_TOKEN` with
+  `write:repository`) and its README with the steps. The owner creates the repository, adds the file
+  as `.forgejo/workflows/mirror.yml`, runs it once, and enters
+  `https://git.kweb.ovh/<owner>/claude-switch-updates/raw/branch/main/` in Settings › Claude Code ›
+  Updates (tested: that form, trailing slash and all, is accepted and reads the file beside it).
+  The step's script is run in the recorder's tests against a local source and a local bare remote.
+  Not tried on Forgejo itself (runner label, the automatic token's write access).
 - **A file path in a rendered message of the user's is not a link** (left from the rendered
   messages, 2026-12-02). A plain bubble underlines any existing file it names (a `.png`, a `.pdf`);
   once the message has a link or code in it, it is drawn by the answers' renderer, which links only
