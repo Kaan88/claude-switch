@@ -219,6 +219,9 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   shows (an alias such as `opus` would otherwise read "Opus" without its version); "Model ▾" only
   when none of them says anything. Composer change is one line (`Chat::chip_model`). Tests: the
   order of the four, the starting model's sources. Not seen in the running app.
+  Review fix (2026-12-02): the banner's model is kept with the transcript generation it was read
+  in and read again in a new one, and the launch's model is not used once a model was reported
+  or named (after `/model`, a turn and `/clear` the chip showed the old banner's model). Test.
 
 - **A goal set while a turn runs never reached the agent** (owner, 2026-12-02, screenshot: chip
   "Goal · 0 of 5", "waiting for background tasks to report"; done on `round3`). The goal's first

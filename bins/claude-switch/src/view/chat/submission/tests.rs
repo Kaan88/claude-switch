@@ -277,6 +277,18 @@ fn a_new_sessions_model_chip_names_the_headers_model_until_the_transcript_names_
     info.model_report = Some((600, "Set model to Haiku 5.5".into()));
     chat.observe_cli(&info, &Screen::new(80, 6, 0), now);
     assert_eq!(chat.chip_model(&info), Some("Haiku 5.5"));
+    // `/clear`: another reading with no model yet. Neither the old banner nor the launch's model
+    // names it any more: the chip says only "Model" until the new chat's banner or transcript does.
+    let blank = Screen::new(80, 6, 0);
+    let mut cleared = ChatInfo::default();
+    cleared.generation = info.generation + 1;
+    // (The `/model` reply was taken back once the transcript named the model.)
+    chat.cli_report.model = None;
+    chat.observe_cli(&cleared, &blank, now);
+    assert_eq!(chat.chip_model(&cleared), None);
+    // The banner drawn again for the new chat is read again.
+    assert!(chat.observe_cli(&cleared, &banner, now));
+    assert_eq!(chat.chip_model(&cleared), Some("Opus 5.5 · Claude Max"));
 }
 
 #[test]

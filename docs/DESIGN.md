@@ -3510,7 +3510,10 @@ the model Claude Code's banner names (the header over the chat, read once from t
 frame while nothing else names a model), else the model the tab was launched with (`--model`, the
 account's `ANTHROPIC_MODEL`, `model` in the project's and the account's settings, read once when
 the tab opens: a JSON tab has no banner), else "Model" (owner, 2026-12-02: a new session's chip read
-"Model ▾" under a header that named Opus 5.5). After a `compact_boundary` or
+"Model ▾" under a header that named Opus 5.5). The banner's model speaks only for the reading of the
+transcript it was read in (after `/clear` the new chat's banner is read again), and the launch's
+model only until a model was reported or named in the tab: after `/model` and `/clear` neither
+names a model that may have changed (review of `round3`). After a `compact_boundary` or
 compact summary record, Context reads "<postTokens> after compact" from the boundary's
 `compactMetadata` ("— after compact" without it) until the next answer reports a size; the Session
 view's "Context now" does the same. Direct slash commands need a
