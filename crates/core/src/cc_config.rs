@@ -384,6 +384,8 @@ pub const ENTRIES: &[Entry] = &[
 pub const WHEN: &[(&str, &str)] = &[
     // tengu_terminal_sidebar
     ("showStatusInTerminalTab", "If Claude Code enables it."),
+    // tengu_sepia_moth
+    ("precomputeCompactionEnabled", "If Claude Code enables it."),
     // tengu_silk_hinge
     ("showMessageTimestamps", "If Claude Code enables it."),
     // the fullscreen renderer (`tui`)

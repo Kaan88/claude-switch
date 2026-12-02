@@ -54,7 +54,8 @@ shows-any = Show status in terminal tab | No settings match
 shows = Show turn duration
 
 [cfg-precomputecompactionenabled]
-shows = Precompute compaction
+# Listed only in some contexts (If Claude Code enables it): missing is fine.
+shows-any = Precompute compaction | No settings match
 
 [cfg-showmessagetimestamps]
 # Listed only in some contexts (If Claude Code enables it): missing is fine.

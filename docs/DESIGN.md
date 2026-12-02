@@ -2456,7 +2456,7 @@ is in bold, or named.
 | 23 | Terminal progress bar | `terminalProgressBarEnabled` | G | **true**, false | always | Adv |
 | 24 | Show status in terminal tab | `showStatusInTerminalTab` | G | **false**, true | feature flag (`tengu_terminal_sidebar`) | Adv* |
 | 25 | Show turn duration | `showTurnDuration` | G | **true**, false | always | Adv |
-| 26 | Precompute compaction | `precomputeCompactionEnabled` | S | **true**, false | feature flag | Adv |
+| 26 | Precompute compaction | `precomputeCompactionEnabled` | S | **true**, false | feature flag (`tengu_sepia_moth`) | Adv* |
 | 27 | Show message timestamps | `showMessageTimestamps` | G | **false**, true | feature flag (`tengu_silk_hinge`) | Adv* |
 | 28 | Time format | `timeFormat` | S | **auto**, 12-hour, 24-hour, 24-hour-utc | always | Adv |
 | 29 | Default permission mode | `permissions.defaultMode` | S | **absent**, default, plan, acceptEdits, auto, … | always | CC |
@@ -2503,8 +2503,9 @@ entries its flags hide.
 
 **Adv\*** marks an entry `/config` lists only in some contexts. A recording of `/config` on
 2026-11-28 (a signed-in account, an ordinary terminal, the recorder's tab) found 34 of the 43
-labels; the nine missing were exactly the eight Adv\* rows and Auto-install IDE extension, each hidden by its
-condition, none renamed (the keys check finds every label in the bundle). They stay on the page
+labels; the nine missing were eight Adv\* rows and Auto-install IDE extension, each hidden by its
+condition, none renamed (the keys check finds every label in the bundle). Precompute compaction
+was visible then but hidden in the 2.1.334 CI recording. The conditional entries stay on the page
 because a Switch tab can be in that context (fullscreen mode, an IDE connected through Auto-connect
 to IDE, agent teams on) or Claude Code turns them on per account. Their help line ends with when
 they apply ("In fullscreen mode.", "With an IDE connected.", "With agent teams.", "If Claude
