@@ -2140,14 +2140,25 @@ fn a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input() {
     assert!(f.app.set_shown_tab_chat(false));
     f.app.tabs.active = None;
     // Up to a few seconds, as `settle_with`: on a slow runner (the 0.1.11 release build) the Enter
-    // came a poll later than one second; it must still come exactly once.
+    // came a poll later than one second; it must still come exactly once. A hidden tab's
+    // transcript is read on a real thread, so each step also waits in real time for that read
+    // (the 0.1.12 release build missed it with fake time alone).
     let mut writes = Vec::new();
-    for _ in 0..4 {
+    'steps: for _ in 0..4 {
         input_holds(&mut f, "/clear");
         f.pass(SECOND);
-        writes.extend(f.writes());
-        if !writes.is_empty() {
-            break;
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            writes.extend(f.writes());
+            if !writes.is_empty() {
+                break 'steps;
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            input_holds(&mut f, "/clear");
+            f.pass(Duration::ZERO);
         }
     }
     assert_eq!(writes, [b"\r".to_vec()]);
