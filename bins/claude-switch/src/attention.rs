@@ -398,12 +398,23 @@ impl AppState {
         }
         let due = self.notifications.next.is_none_or(|at| at <= now);
         let bell = self.tabs.list.iter().any(|tab| tab.attention.bell.is_some());
-        if mode != Attention::Off && self.notifications.job.is_none() && !self.source.is_demo() && (due || bell) {
+        // A new JSON session may not be in the list yet. Read its title even with notices off.
+        let watch_tab = |tab: &Tab| {
+            tab.term.running()
+                && tab.pane.is_some()
+                && (mode != Attention::Off
+                    || tab.stream.is_some()
+                        && tab.program_title.is_empty()
+                        && tab.attention.transcript.is_none()
+                        && tab.session.as_ref().is_some_and(|id| !self.by_id.contains_key(id)))
+        };
+        let watching = self.tabs.list.iter().any(watch_tab);
+        if watching && self.notifications.job.is_none() && !self.source.is_demo() && (due || bell) {
             let watch = self
                 .tabs
                 .list
                 .iter()
-                .filter(|tab| tab.term.running())
+                .filter(|tab| watch_tab(tab))
                 .filter_map(|tab| {
                     Some(Watch {
                         id: tab.id,
@@ -466,8 +477,7 @@ impl AppState {
                 self.toast(text, now);
             }
         }
-        if mode != Attention::Off
-            && self.tabs.list.iter().any(|t| t.term.running() && t.pane.is_some())
+        if watching
             && let Some(at) = self.notifications.next
             && at > now
         {

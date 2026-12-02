@@ -108,14 +108,15 @@ fn new_uuid() -> String {
 }
 
 /// What a stream tab's process wrote since the last call, and what it means for Chat. Whether
-/// anything changed.
+/// the shown pane or the tab strip needs repainting.
 pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) -> bool {
-    let Tab { stream, pane, attention, term, session, resume_id, .. } = tab;
+    let Tab { stream, pane, attention, term, session, resume_id, program_title, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
     if st.waiting.is_some() {
         return false;
     }
     let mut changed = false;
+    let mut strip = false;
     st.flush();
     let mut events = Vec::new();
     for line in st.link.drain() {
@@ -173,6 +174,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
             }
             Event::Read | Event::Tasks | Event::Compacting(_) => pane.model.poll(),
             Event::Reset { old, new } => {
+                strip |= !program_title.is_empty();
+                program_title.clear();
                 // The new transcript's `derived-from` must name the old session (`stream_tab`).
                 if let Some(old) = old {
                     st.derived = Some(crate::stream_tab::Derived { old, new: new.clone(), since: now });
@@ -226,11 +229,11 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
             // Shown under the empty box (the terminal path's next-prompt chip); Tab or a click
             // puts it into the box, and nothing sends it but the user.
             Event::Suggestion(text) if st.suggestions => pane.chat.popups.next_prompt = Some(text),
-            Event::Suggestion(_)
-            | Event::AskGone { .. }
-            | Event::TurnByItself
-            | Event::Title(_)
-            | Event::Replied { .. } => {}
+            Event::Title(title) => {
+                strip |= *program_title != title;
+                *program_title = title;
+            }
+            Event::Suggestion(_) | Event::AskGone { .. } | Event::TurnByItself | Event::Replied { .. } => {}
         }
     }
     // A suggestion is about the turn before: gone once anything runs or is on its way.
@@ -260,8 +263,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
     chat.last_gate = Some(gate);
     changed |= super::question::stream_card::sync(chat, &pane.model, &st.session);
     changed |= sync_queued(chat, &st.session);
-    let _ = shown;
-    changed
+    strip || shown && changed
 }
 
 /// Text Claude Code gave back (cancelled messages, a rewound prompt) goes into the box before

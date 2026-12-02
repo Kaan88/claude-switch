@@ -803,12 +803,25 @@ impl AppState {
             // Only when the process wrote something, or once a second for the session's timers:
             // a key that runs this tick finds no news and touches nothing here.
             let st = tab.stream.as_mut().expect("filtered");
+            if st.session.title.as_deref().is_none_or(|t| t.trim().is_empty())
+                && let Some(id) = st.session.session()
+                && let Some(session) = self
+                    .by_id
+                    .get(id)
+                    .map(|&i| &self.sessions[i])
+                    .or_else(|| tab.attention.transcript().filter(|s| s.id == id))
+                && !session.title.is_empty()
+                && tab.program_title != session.title
+            {
+                tab.program_title.clone_from(&session.title);
+                redraw = true;
+            }
             if !st.link.has_news() && st.next_check.is_some_and(|at| now < at) {
                 continue;
             }
             st.next_check = Some(now + Duration::from_secs(1));
             let shown = Some(tab.id) == active;
-            redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown) && shown;
+            redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown);
             drained.push(tab.id);
         }
         redraw |= self.stream_identity(now, &drained);

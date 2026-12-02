@@ -795,6 +795,7 @@ impl Session {
                     self.reset_since = None;
                     if old.as_deref() != Some(init.session_id.as_str()) {
                         self.auto_mode_refused = false;
+                        self.title = None;
                         events.push(Event::Reset { old, new: init.session_id.clone() });
                     }
                     self.session = Some(init.session_id.clone());

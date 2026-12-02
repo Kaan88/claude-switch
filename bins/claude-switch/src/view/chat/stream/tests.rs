@@ -368,12 +368,36 @@ fn a_start_with_no_answer_says_so_gives_the_text_back_and_a_late_answer_still_st
 fn a_reset_follows_the_new_session() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
+    fake.push(r#"{"type":"session_title_changed","title":"Before clear"}"#);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).program_title, "Before clear");
     fake.push(&format!(r#"{{"type":"conversation_reset","trigger":"clear","session_id":"{SID}"}}"#));
     let new = "00000000-0000-4000-8000-0000000000bb";
     fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{new}"}}"#));
     drain(&mut app);
     let t = tab(&mut app);
     assert_eq!(t.stream.as_ref().unwrap().session.session(), Some(new));
+    assert!(t.program_title.is_empty());
+    assert!(t.stream.as_ref().unwrap().session.title.is_none());
+}
+
+#[test]
+fn a_hidden_stream_tab_redraws_for_the_list_title_then_the_live_title() {
+    let (mut app, fake) = stream_app();
+    let id = tab(&mut app).id;
+    let mut listed = crate::demo::scan(&app.config).sessions.remove(0);
+    listed.id = SID.into();
+    listed.title = "First prompt".into();
+    app.by_id.insert(SID.into(), app.sessions.len());
+    app.sessions.push(listed);
+    app.tabs.active = None;
+    let now = Instant::now();
+    assert!(app.drain_stream_tabs(now));
+    assert_eq!(app.tabs.get(id).unwrap().title(), "First prompt");
+    fake.push(r#"{"type":"session_title_changed","title":"Live title"}"#);
+    assert!(app.drain_stream_tabs(now));
+    app.drain_stream_tabs(now);
+    assert_eq!(app.tabs.get(id).unwrap().title(), "Live title");
 }
 
 #[test]
