@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use claude_switch_core::Launch;
 
 const ENV: &str = "CLAUDE_CODE_EFFORT_LEVEL";
+const MODEL_ENV: &str = "ANTHROPIC_MODEL";
 const CONFIG: &str = "CLAUDE_CONFIG_DIR";
 const MAX_SETTINGS: u64 = 1 << 20;
 
@@ -63,6 +64,62 @@ pub(crate) fn starting(launch: &Launch, home: &Path) -> Start {
         .flat_map(|p| [p.join("settings.local.json"), p.join("settings.json")])
         .chain([config.join("settings.json")]);
     files.filter_map(|f| setting(&f)).next().map_or(Start::Default, Start::Set)
+}
+
+fn model_flag(args: &[String]) -> Option<String> {
+    let mut found = None;
+    for (i, arg) in args.iter().enumerate() {
+        if let Some(value) = arg.strip_prefix("--model=") {
+            found = Some(value.to_owned());
+        } else if arg == "--model" {
+            found = args.get(i + 1).cloned();
+        }
+    }
+    found
+}
+
+fn model_setting(file: &Path) -> Option<String> {
+    std::fs::metadata(file).ok().filter(|m| m.is_file() && m.len() <= MAX_SETTINGS)?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value["model"].as_str().map(str::to_owned)
+}
+
+/// A model as the chip may name it: an id as it is, an alias (`opus`, `sonnet[1m]`) by its
+/// family's name ("Opus"); `None` for nothing or something too long to be a model.
+fn model_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 80 || value.chars().any(char::is_control) {
+        return None;
+    }
+    let alias = value.split('[').next().unwrap_or(value).to_ascii_lowercase();
+    let family = ["opus", "sonnet", "haiku", "fable"].into_iter().find(|f| alias == *f);
+    Some(family.map_or_else(|| value.to_owned(), |f| format!("{}{}", f[..1].to_ascii_uppercase(), &f[1..])))
+}
+
+/// The model `launch` starts with, read as Claude Code reads it: the `--model` flag, the
+/// account's `ANTHROPIC_MODEL`, then `model` in the local, project and user (the account's)
+/// settings. `None` when none names one: Claude Code then runs the plan's default, which only its
+/// banner says. Read once when the tab opens; nothing is written.
+pub(crate) fn starting_model(launch: &Launch, home: &Path) -> Option<String> {
+    if let Some(model) = model_flag(&launch.args).as_deref().and_then(model_name) {
+        return Some(model);
+    }
+    // Switch removes every inherited ANTHROPIC_* variable: only the account's own reaches Claude Code.
+    if let Some(model) = launch.env.get(MODEL_ENV).and_then(|m| model_name(m)) {
+        return Some(model);
+    }
+    let inherited = |name: &str| {
+        let removed = launch.env_remove.iter().any(|r| r == name);
+        launch.env.get(name).cloned().or_else(|| (!removed).then(|| std::env::var(name).ok()).flatten())
+    };
+    let config = inherited(CONFIG).map_or_else(|| home.join(".claude"), PathBuf::from);
+    let project = launch.cwd.as_ref().map(|cwd| cwd.join(".claude"));
+    let files = project
+        .iter()
+        .flat_map(|p| [p.join("settings.local.json"), p.join("settings.json")])
+        .chain([config.join("settings.json")]);
+    files.filter_map(|f| model_setting(&f)).find_map(|m| model_name(&m))
 }
 
 /// Claude Code's default level for `model` (its docs, 2026-11), or `None` for a model it does not
@@ -130,6 +187,29 @@ mod tests {
         let mut l = launch(&[], None);
         l.env.insert(CONFIG.into(), other.to_string_lossy().into_owned());
         assert_eq!(starting(&l, &home), Start::Set("medium"), "a further account's own settings");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_starting_model_follows_claude_codes_order() {
+        let scratch = crate::testing::Scratch::new("cs-start-model");
+        let root = scratch.to_path_buf();
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        assert_eq!(starting_model(&launch(&[], Some(&project)), &home), None, "the plan's default: the banner's");
+        std::fs::write(home.join(".claude/settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        assert_eq!(starting_model(&launch(&[], Some(&project)), &home).as_deref(), Some("Sonnet"));
+        std::fs::write(project.join(".claude/settings.json"), r#"{"model":"opus[1m]"}"#).unwrap();
+        assert_eq!(starting_model(&launch(&[], Some(&project)), &home).as_deref(), Some("Opus"));
+        let mut l = launch(&[], Some(&project));
+        l.env.insert(MODEL_ENV.into(), "claude-haiku-5-5".into());
+        assert_eq!(starting_model(&l, &home).as_deref(), Some("claude-haiku-5-5"), "the account's variable");
+        let flag = launch(&["--resume", "x", "--model", "claude-fable-5-2"], Some(&project));
+        assert_eq!(starting_model(&flag, &home).as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(starting_model(&launch(&["--model=haiku"], None), &home).as_deref(), Some("Haiku"));
+        assert_eq!(starting_model(&launch(&["--model", " "], None), &home).as_deref(), Some("Sonnet"), "blank: next");
         let _ = std::fs::remove_dir_all(&root);
     }
 

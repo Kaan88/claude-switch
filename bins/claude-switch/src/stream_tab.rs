@@ -485,6 +485,7 @@ impl AppState {
         let offset = if resumed.is_some() { pane.launch_transcript_offset() } else { 0 };
         pane.launched_at(&id, offset);
         pane.chat.set_starting_effort(crate::view::chat::effort::starting(&stream, &self.source.home()));
+        pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&stream, &self.source.home()));
         let program = crate::run::native_program(&stream.program)?;
         let spawn = Spawn {
             program,

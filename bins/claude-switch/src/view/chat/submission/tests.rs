@@ -255,6 +255,31 @@ fn the_effort_chip_reads_the_transcripts_replies_whoever_typed_the_command() {
 }
 
 #[test]
+fn a_new_sessions_model_chip_names_the_headers_model_until_the_transcript_names_one() {
+    use crate::view::chat::question::screens::recorded::recorded;
+    let now = Instant::now();
+    let mut chat = Chat::default();
+    let mut info = ChatInfo::default();
+    // Nothing known: the chip's own fallback ("Model").
+    assert_eq!(chat.chip_model(&info), None);
+    // The launch's model (`--model`, the account's settings), as a JSON tab or a terminal before
+    // its banner is drawn knows it.
+    chat.set_starting_model(Some("claude-opus-5-5".into()));
+    assert_eq!(chat.chip_model(&info), Some("claude-opus-5-5"));
+    // The banner over a new chat (the owner's screenshot: "Opus 5.5 with medium effort").
+    let banner = recorded(crate::view::chat::readme_shots::IDLE);
+    assert!(chat.observe_cli(&info, &banner, now), "read once");
+    assert_eq!(chat.chip_model(&info), Some("Opus 5.5 · Claude Max"));
+    assert!(!chat.observe_cli(&info, &banner, now), "not read again");
+    // The transcript says otherwise, then a `/model` reply: each wins in turn.
+    info.model = Some("claude-sonnet-5-5".into());
+    assert_eq!(chat.chip_model(&info), Some("claude-sonnet-5-5"));
+    info.model_report = Some((600, "Set model to Haiku 5.5".into()));
+    chat.observe_cli(&info, &Screen::new(80, 6, 0), now);
+    assert_eq!(chat.chip_model(&info), Some("Haiku 5.5"));
+}
+
+#[test]
 fn several_lines_show_as_typed_or_as_the_paste_marker() {
     let mut screen = Screen::new(60, 10, 0);
     screen.feed("────────\r\n❯ first line\r\n  second line\r\n────────\x1b[3;14H".as_bytes());

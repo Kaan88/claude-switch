@@ -21,6 +21,12 @@ pub(in crate::view::chat) struct CliReport {
     pub(super) touched_terminal: bool,
     /// The level the tab started with.
     pub(in crate::view::chat) start: Start,
+    /// The model the tab's launch names (`--model`, the account's settings), for the model chip
+    /// until the transcript names one.
+    start_model: Option<String>,
+    /// The model Claude Code's banner names (the header over a new chat: the launch's model or the
+    /// plan's default), read from the screen while the transcript names none.
+    banner_model: Option<String>,
     /// The transcript's reports last applied: generation and the effort and model offsets.
     local: Option<(u64, Option<u64>, Option<u64>)>,
 }
@@ -87,6 +93,24 @@ impl Chat {
         self.cli_report.start = start;
     }
 
+    /// The model the tab's launch names, for the model chip of a new session.
+    pub(crate) fn set_starting_model(&mut self, model: Option<String>) {
+        self.cli_report.start_model = model;
+    }
+
+    /// The model chip's model: a `/model` reported since, else the transcript's, else the one the
+    /// banner over a new chat names, else the launch's (owner, 2026-12-02: a new session's chip
+    /// read "Model" while the header named the model).
+    pub(in crate::view::chat) fn chip_model<'a>(&'a self, info: &'a ChatInfo) -> Option<&'a str> {
+        let report = &self.cli_report;
+        report
+            .model
+            .as_deref()
+            .or(info.model.as_deref())
+            .or(report.banner_model.as_deref())
+            .or(report.start_model.as_deref())
+    }
+
     /// The Effort chip's level: the environment's, else the newest report, else the starting one,
     /// else the model's default.
     pub(in crate::view::chat) fn effort_label(&self, info: &ChatInfo) -> String {
@@ -138,6 +162,16 @@ impl Chat {
     pub(in crate::view::chat) fn observe_cli(&mut self, info: &ChatInfo, screen: &Screen, now: Instant) -> bool {
         let mut changed = self.observe_local(info) | self.observe_mode(screen);
         let report = &mut self.cli_report;
+        // A new chat: the banner's model is the chip's until the transcript names one. Read only
+        // while nothing else names a model, after the frame (not on a key).
+        if info.model.is_none()
+            && report.model.is_none()
+            && report.banner_model.is_none()
+            && let Some(banner) = crate::view::chat::welcome::banner(screen)
+        {
+            report.banner_model = Some(banner.model);
+            changed = true;
+        }
         let usage = info.usage_offset().map(|at| (info.generation, at));
         if let Some((_, offset)) = usage.filter(|u| Some(*u) != report.transcript) {
             report.transcript = usage;

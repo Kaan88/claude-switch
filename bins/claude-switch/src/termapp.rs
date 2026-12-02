@@ -140,6 +140,7 @@ impl AppState {
             pane.chat.classic_renderer = l.env.contains_key(CLASSIC_RENDERER);
             if !self.source.is_demo() {
                 pane.chat.set_starting_effort(crate::view::chat::effort::starting(&l, &self.source.home()));
+                pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&l, &self.source.home()));
             }
         }
         #[cfg(all(test, windows))]

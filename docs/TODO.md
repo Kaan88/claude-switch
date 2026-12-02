@@ -199,6 +199,17 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A new session's model chip read "Model ▾"** (owner's screenshot, 2026-12-02: the header over
+  the new chat read "Opus 5.5 with medium effort"; done on `round3`). The chip now names, in this
+  order: a `/model` reported since, the transcript's model, the model Claude Code's banner names
+  (the header itself; read once from the screen after the frame while nothing else names one, never
+  on a key), then the launch's model (`effort::starting_model`: `--model`, the account's
+  `ANTHROPIC_MODEL`, `model` in the local, project and account settings; for a JSON tab, which has
+  no banner). Decided: the banner before the launch's model, since it is exactly what the header
+  shows (an alias such as `opus` would otherwise read "Opus" without its version); "Model ▾" only
+  when none of them says anything. Composer change is one line (`Chat::chip_model`). Tests: the
+  order of the four, the starting model's sources. Not seen in the running app.
+
 - **A goal set while a turn runs never reached the agent** (owner, 2026-12-02, screenshot: chip
   "Goal · 0 of 5", "waiting for background tasks to report"; done on `round3`). The goal's first
   message (`Goal::first_due`, ended by `Goal::sent`) now goes once at the first turn end after it
@@ -766,17 +777,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   as Claude Code's CLI shows it (today it turns the accent colour, `composer.rs:722`); a purple
   token in the palette for light and dark, checked for contrast.
 
-- **Starting a new session leaves the agent selection chip empty until one is picked.** Not yet
-  pinned to a place: Chat's model chip falls back to "Model ▾" (`composer.rs:572`), and the
-  handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),
-  so neither should be blank. Ask the owner for a screenshot of the empty chip and the way the
-  session was started (New session, the account menu, a handover).
-  **Seen (owner's screenshot, 2026-12-02):** a fresh Chat in a new session shows the model chip as
-  the bare fallback "Model ▾" while the header above already reads "Opus 5.5 with medium effort";
-  the effort chip is filled ("medium") and Context shows "—". So the chip is the model chip, and it
-  takes its name only from the session's transcript, which a new session does not have yet. Wanted:
-  the chip names the model the header names (the launch's model, then the account's default) until
-  the transcript says otherwise.
 - **The toolkit session was compacted by Claude Code, not handed over by Switch.** Owner's
   question, 2026-12-01. Session `eb8eeca8` (mds-wt/anim, kweb): `compact_boundary` at 23:34 local,
   `trigger: auto`, `precomputed: true`, 367,490 tokens before and 44,735 after, out of a 400,000

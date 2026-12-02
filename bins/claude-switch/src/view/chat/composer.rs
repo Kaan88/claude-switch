@@ -569,7 +569,7 @@ impl Draw<'_> {
         let mut x = r.x + 1.0;
         // A line of the toolbar is as high as Send; the chips sit in its middle.
         let top = r.y + (SEND - 24.0) / 2.0;
-        let model = chat.cli_report.model.as_deref().or(info.model.as_deref()).unwrap_or("Model");
+        let model = chat.chip_model(info).unwrap_or("Model");
         let model = model_label(p, model);
         let effort = chat.effort_label(info);
         let compacted = info.compacted;
@@ -1295,6 +1295,8 @@ mod tests {
             let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
             assert_eq!(model_label(&mut p, info.model.as_deref().unwrap()), "Sonnet 5.5 ▾");
             assert_eq!(model_label(&mut p, "claude-sonnet-5-5"), "Sonnet 5.5 ▾");
+            // The banner's row over a new chat names the model with its effort and plan.
+            assert_eq!(model_label(&mut p, "Opus 5.5 with medium effort · Claude Max"), "Opus 5.5 ▾");
             p.fill(area, pal.page);
             Draw {
                 pal,

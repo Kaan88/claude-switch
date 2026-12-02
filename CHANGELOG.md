@@ -39,6 +39,9 @@
 - **A goal set while Claude works reaches Claude.** Its first message, which tells Claude the goal,
   now goes when that turn ends even while background work (shells, agents, tasks) still runs; only
   the reminders after it wait for that work. Before, such a goal could wait for good.
+- **A new session's model chip names its model.** Before the first answer it read just "Model"; it
+  now names the model Claude Code's header names (or the one the tab was started with) until the
+  conversation says otherwise.
 - Development: the daily Claude Code compatibility check signs in with a subscription token
   (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) when the repository has one, and with the
   API key otherwise (`recorder compat --oauth-token-env`); neither ever reaches the build, and the
