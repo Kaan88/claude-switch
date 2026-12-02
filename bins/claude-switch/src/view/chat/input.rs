@@ -998,10 +998,8 @@ impl AppState {
                         && chat.queue.is_none()
                         && chat.error == Some(submission::CHECK)) =>
             {
-                // A message of the user's own: a goal stops reminding until it is resumed.
-                if chat.has_draft() {
-                    Self::goal_user_took_over(tab);
-                }
+                // A message of the user's own leaves a goal running (owner, 2026-12-02); to a blocked
+                // goal it is the answer, read from the transcript (`goal::Goal::step`).
                 Self::chat_send(tab, cx.now(), control != Control::Send);
             }
             Control::PressEnter => Self::retry_enter(tab, cx.now()),

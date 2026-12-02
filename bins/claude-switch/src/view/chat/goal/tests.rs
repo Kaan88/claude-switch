@@ -177,25 +177,28 @@ fn the_limit_of_reminders_in_a_row_pauses_it_and_resume_starts_the_count_again()
 }
 
 #[test]
-fn a_message_or_a_stop_of_the_users_own_pauses_it_until_resume() {
+fn a_message_of_the_users_own_leaves_it_running_and_a_stop_pauses_it_until_resume() {
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
     turn(&mut f, 100, "Step one.");
-    // Typed in the terminal or in Chat: it is in the transcript as a prompt that is no reminder.
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 2);
+    prompt(&mut f, 200, &goal::nudge(GOAL));
+    // Typed in the terminal or in Chat while the reminder's turn runs: it is in the transcript
+    // as a prompt that is no reminder.
     prompt(&mut f, 300, "Leave the cache alone, look at the loader first.");
+    f.show(WORKING_TOOL);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "nothing goes into the user's turn");
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 0), "the count in a row starts again");
     answer(&mut f, 350, "Looking at the loader.");
     idle(&mut f);
-    assert!(tick(&mut f, SECOND));
-    assert!(f.writes().is_empty());
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
-    assert_eq!(line(&goal(&mut f), 5).toggle, Some("Resume"));
-    // One click, and the message that paused it does not pause it again.
-    let id = f.tab().id;
-    f.app.toggle_goal(id);
+    // After the user's turn the next reminder goes, once.
     reminded(&mut f);
-    assert_eq!(goal(&mut f).nudges, 1);
-    // Stop on a running turn.
+    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (1, 3));
+    assert!(!tick(&mut f, SECOND * 5) && f.writes().is_empty());
+    // Stop on a running turn pauses it.
     prompt(&mut f, 400, &goal::nudge(GOAL));
     f.chat().fresh = true;
     f.show(WORKING_TOOL);
@@ -204,13 +207,43 @@ fn a_message_or_a_stop_of_the_users_own_pauses_it_until_resume() {
     AppState::chat_stop(f.tab(), now);
     assert_eq!(f.writes(), [b"\x1b".to_vec()]);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
-    // A slash command is no message: Switch's own /rename after a handover, a chip's /model.
+    assert_eq!(line(&goal(&mut f), 5).toggle, Some("Resume"));
+    // A message does not take a paused goal up again; Resume does.
+    prompt(&mut f, 450, "Now the loader.");
+    answer(&mut f, 470, "Done.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    let id = f.tab().id;
     f.app.toggle_goal(id);
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
+    // A slash command is no message: Switch's own /rename after a handover, a chip's /model.
     prompt(&mut f, 500, "/rename Tile cache");
     answer(&mut f, 520, "");
     idle(&mut f);
     tick(&mut f, SECOND);
-    assert!(goal(&mut f).active());
+    assert_eq!(goal(&mut f).nudges, 1);
+}
+
+#[test]
+fn a_message_to_a_blocked_goal_is_its_answer_and_the_reminders_go_on_after_its_turn() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    turn(&mut f, 100, "GOAL STATUS: BLOCKED - which fixture password?");
+    assert!(tick(&mut f, SECOND));
+    assert!(matches!(goal(&mut f).status, Status::Paused(Paused::Blocked(_))));
+    // The tab is shown: the user answers in Chat. Nothing goes into that answer's turn.
+    prompt(&mut f, 200, "It is in the vault under fixtures.");
+    f.show(WORKING_TOOL);
+    assert!(tick(&mut f, SECOND));
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 0));
+    assert!(f.writes().is_empty());
+    answer(&mut f, 250, "Found it, the fixture server starts.");
+    idle(&mut f);
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 1);
 }
 
 #[test]
@@ -905,8 +938,14 @@ fn a_waiting_signal_respects_the_floor_and_the_last_text_and_yields_to_user_inpu
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (1, 2));
     prompt(&mut f, 300, "Please check something else");
     tick(&mut f, SECOND);
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    // The user's message: still waiting, the count in a row from nought, nothing typed.
+    assert!(matches!(goal(&mut f).status, Status::Waiting(_)));
+    assert_eq!(goal(&mut f).nudges, 0);
     assert!(f.writes().is_empty());
+    // Its answer wakes the goal; after that turn the reminder goes.
+    answer(&mut f, 350, "Checked it.");
+    idle(&mut f);
+    reminded(&mut f);
 }
 
 #[test]
@@ -1235,12 +1274,13 @@ fn a_goal_set_edited_or_resumed_during_a_turn_is_not_met_by_that_turns_status_li
     set(&mut f);
     reminded(&mut f);
     turn(&mut f, 100, "One test left.");
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
     prompt(&mut f, 200, "Try the other fixture");
     f.show(WORKING_TOOL);
     tick(&mut f, SECOND);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
     record(&mut f, 220, ItemKind::Assistant { thought: false, markdown: "Trying it.".into() });
-    let id = f.tab().id;
     f.app.toggle_goal(id);
     answer(&mut f, 250, "It works.\n\nGOAL STATUS: MET");
     idle(&mut f);
@@ -1660,8 +1700,8 @@ fn review_a_second_copy_of_an_entered_reminder_cannot_supply_its_status() {
     );
     idle(&mut f);
     tick(&mut f, SECOND);
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
-    assert!(f.writes().is_empty());
+    // The second copy is somebody else's message: no status from its turn, and the goal goes on.
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 0));
 }
 
 #[test]

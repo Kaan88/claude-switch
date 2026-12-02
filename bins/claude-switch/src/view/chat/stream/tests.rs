@@ -123,6 +123,27 @@ fn a_message_during_a_turn_is_written_at_once_and_stop_names_the_turn() {
 }
 
 #[test]
+fn stop_pauses_a_goal_in_a_json_tab_too_and_only_when_a_turn_was_stopped() {
+    use claude_switch_core::goal::{Goal, Paused, Status};
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).goal = Goal::new("Make the tile cache tests pass", SID, 0, 0);
+    // Nothing runs: Stop sends nothing and leaves the goal running.
+    AppState::chat_stop(tab(&mut app), Instant::now());
+    assert_eq!(tab(&mut app).goal.as_ref().unwrap().status, Status::Active);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("first");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    assert_eq!(tab(&mut app).goal.as_ref().unwrap().status, Status::Active, "a message does not pause it");
+    let first = says(&fake).remove(0).0;
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"]}}"#
+    ));
+    drain(&mut app);
+    AppState::chat_stop(tab(&mut app), Instant::now());
+    assert_eq!(tab(&mut app).goal.as_ref().unwrap().status, Status::Paused(Paused::User));
+}
+
+#[test]
 fn a_request_is_answered_by_its_id_and_a_plain_no_is_the_terminals() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);

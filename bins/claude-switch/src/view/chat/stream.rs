@@ -443,12 +443,15 @@ pub(crate) fn say_text(tab: &mut Tab, now: Instant, text: String) -> bool {
 }
 
 /// Stop: ends only the turn, names it, spares background work, and puts queued messages back.
-pub(super) fn stop(tab: &mut Tab, now: Instant) {
+/// Whether a stop went (a turn or a sent message was there to stop).
+pub(super) fn stop(tab: &mut Tab, now: Instant) -> bool {
     if let Some(st) = tab.stream.as_mut()
         && st.session.stop(now).is_some()
     {
         st.flush();
+        return true;
     }
+    false
 }
 
 /// A slash command, sent as message text (Claude Code runs it). One the running version keeps

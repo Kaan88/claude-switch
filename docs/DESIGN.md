@@ -1908,7 +1908,7 @@ the origins that are not the user's; most of these records are Claude Code's own
 show nothing in the conversation. Each is a turn boundary like a delivery, so the turn it starts
 is never read as the answer to the reminder before it, it wakes a waiting goal, and its end lets
 the next reminder go. One that is recorded as a plain message (seen from the desktop app only)
-still reads as a message of the user's and pauses the goal. A goal remembers
+still reads as a message of the user's (see "A message of the user's" below). A goal remembers
 its verified reminder end while a draft or another gate holds it. If the end fell out of recent
 history before it could be verified, the goal pauses with that explanation rather than assuming
 the reminder was interrupted. A goal set at an idle prompt reminds at once; set while a turn
@@ -2130,25 +2130,47 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   WAITING line pauses or waits even if the lines above restate the protocol; that is the cheap
   mistake (one click on Resume).
   The status line is read before the limit and even before the first reminder after a handover
-  (which tells the new chat the protocol). Nothing overrules BLOCKED: only the user's Resume
-  starts the reminders again. A wrong match costs one click.
+  (which tells the new chat the protocol). Nothing overrules BLOCKED but the user: Resume, or a
+  message of the user's own recorded after the BLOCKED turn ended, which is the answer and takes
+  the reminders up again (below). A wrong match costs one click.
 - **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
   reminder, such as a task notification or message from another session. WAITING is read from
   the reminder's turn; the wake is any turn Switch did not start, and what that turn says is not
   read. The new turn must end before another reminder can go. A reminder answered with WAITING doesn't count toward the
-  streak, but it still counts toward the total cap. The user can still take over, pause, or edit
-  the goal; a handover starts a new conversation.
+  streak, but it still counts toward the total cap. A message of the user's starts the count in a
+  row again and its turn wakes the goal like any turn Switch did not start; the user can still
+  stop a turn, pause, or edit the goal; a handover starts a new conversation.
 - **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
   `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
 - **The limit in all**: a handover starts the count in a row again, so a goal that is never met
   would otherwise be handed on for ever. After three times the limit in all (15 by default)
   since the goal was set or last resumed, handovers included, it pauses ("Goal paused · 15 in
   all"). Resume starts both counts again.
-- **The user takes over**: a prompt of the user's own on record after the goal was set (typed in
-  Chat or in the terminal, also one handed into a running turn), Send in Chat with a draft, or
-  Stop. A slash command is no message (the `/rename` Switch sends after a handover, a chip's
-  `/model`), nor is a reminder of Switch's for an earlier wording of the goal. Typing alone only
-  holds the reminder, as above; sending pauses.
+- **A message of the user's** no longer pauses the goal (owner, 2026-12-02: "don't pause goal
+  when I write something"; until then it did, as Stop does). A message is a prompt of the user's
+  own on record after the goal was set (typed in Chat or in the terminal, also one handed into a
+  running turn, and a second copy of the reminder's words after one Enter). A slash command is no
+  message (the `/rename` Switch sends after a handover, a chip's `/model`), nor is a reminder of
+  Switch's for an earlier wording of the goal. Each message counts once (`Goal::heard`):
+  - A running or waiting goal goes on. Its count in a row starts again from nought (the limit is
+    for reminders nobody answered; the limit in all still counts). Nothing goes into the
+    message's turn; when that turn has ended the next reminder goes, through the same gate.
+    A message at or after the reminder's own prompt (typed into its turn) takes that turn's
+    status away: it is no longer the reminder's turn alone, so a MET, BLOCKED or WAITING at its
+    end is not read and one more reminder goes instead.
+  - A blocked goal takes the message as its answer when it is recorded after the BLOCKED turn
+    ended (one typed into that turn is not): the goal runs again as after Resume (counts at
+    nought, from where the transcript ends), and the first reminder goes after the message's
+    turn. The window keeps reading a blocked goal's transcript for that, in the tab that shows
+    it; a hidden tab is not polled for it, since the user writes in the tab shown. A goal carried
+    through a handover while blocked still needs Resume (the new session's records are not
+    judged until its first turn ends, which a paused goal does not wait for).
+  - Any other pause (Pause, Stop, the limit, background work, a restart) is not answered by a
+    message: Resume takes it up.
+  Typing alone only holds the reminder, as above.
+- **Stop** on a running turn, in a terminal tab or a JSON tab, is the user taking over: the goal
+  pauses until Resume ("you paused it or stopped a turn"). A Stop that stopped nothing changes
+  nothing.
 - **Resume** (one click on the chip's row, or the menus) starts again from where the transcript
   ends now, with the counter at nought; it also takes a met goal up again. **Pause** is the same
   pause by hand.
@@ -2183,7 +2205,7 @@ running stays running, paused stays paused, a met goal is not carried; with no t
 (a handover from the list or the command line) it arrives paused; a goal set in the tab for
 its new session while the handover ran is left alone. While a handover in place has
 the tab the goal is frozen, and the tab moving to the new session does not count as another
-session underneath. The new session's first prompt is the handover, not the user taking over:
+session underneath. The new session's first prompt is the handover, not a message of the user's:
 the user's messages count from its first ended turn, after which the `/rename` goes, then the
 first reminder. A handover in place that fails after `/clear` leaves the tab without the goal
 (the old session keeps it).

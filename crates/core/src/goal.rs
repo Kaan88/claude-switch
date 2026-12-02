@@ -220,7 +220,8 @@ pub fn same_prompt(recorded: &str, sent: &str) -> bool {
 /// Why a goal is not sending reminders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Paused {
-    /// The user sent a message, stopped a turn or chose Pause.
+    /// The user stopped a turn or chose Pause. (A message of the user's no longer pauses a goal:
+    /// owner, 2026-12-02.)
     User,
     /// The limit of reminders in a row was reached.
     Limit,
@@ -290,8 +291,8 @@ pub struct Goal {
     pub exposed: bool,
     /// Why no reminder goes right now, for the goal's line; `None` when a turn is simply running.
     pub hold: Option<&'static str>,
-    /// Prompts recorded at or past this transcript offset are judged (the user's own pause the
-    /// goal). `None` after a handover: the new session's first prompt is the handover itself, so
+    /// Prompts recorded at or past this transcript offset are judged (the user's own count as the
+    /// user's messages). `None` after a handover: the new session's first prompt is the handover itself, so
     /// judging starts with its first ended turn.
     floor: Option<u64>,
     /// While `floor` is `None`: the handover's first message, when its document named this
@@ -299,6 +300,10 @@ pub struct Goal {
     /// give a status before the goal's own reminder; a goal edited after the handover was
     /// written, or one it never named, has no such turn.
     handover: Option<String>,
+    /// The newest message of the user's already taken into account (its offset): a message counts
+    /// once, and while the goal is blocked only one recorded after the BLOCKED turn's end is the
+    /// answer.
+    heard: Option<u64>,
     /// Where the transcript ended when the last reminder went: the next one needs that reminder
     /// recorded at or past it, and a turn end after it.
     sent: Option<u64>,
@@ -437,6 +442,7 @@ impl Goal {
             hold: None,
             floor: Some(end),
             handover: None,
+            heard: None,
             sent: None,
             reply: None,
             background: None,
@@ -470,6 +476,7 @@ impl Goal {
             exposed: told.is_some(),
             hold: None,
             floor: None,
+            heard: None,
             handover: told,
             sent: None,
             reply: None,
@@ -488,9 +495,17 @@ impl Goal {
         matches!(self.status, Status::Active | Status::Waiting(_))
     }
 
-    /// The offset from which the window looks for prompts; `None` when it need not look.
+    /// Blocked: a message of the user's is the answer that takes it up again, so the window keeps
+    /// reading the transcript for one (it sends nothing).
+    pub fn answerable(&self) -> bool {
+        matches!(self.status, Status::Paused(Paused::Blocked(_)))
+    }
+
+    /// The offset from which the window looks for prompts; `None` when it need not look. A
+    /// message of the user's already heard is not looked for again.
     pub fn judged_from(&self) -> Option<u64> {
-        match (self.floor, self.sent) {
+        let floor = self.floor.map(|floor| self.heard.map_or(floor, |heard| floor.max(heard.saturating_add(1))));
+        match (floor, self.sent) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -516,7 +531,7 @@ impl Goal {
         }
     }
 
-    /// The user's Pause, a turn the user stopped, or a message the user sent.
+    /// The user's Pause, or a turn the user stopped.
     pub fn pause(&mut self) -> bool {
         let active = self.active();
         if active {
@@ -558,10 +573,12 @@ impl Goal {
         start >= self.mcp_from
     }
 
-    /// Edits keep the protocol already delivered in this session and the current wait.
+    /// Edits keep the protocol already delivered in this session, the current wait and the
+    /// user's messages already heard.
     pub fn replacing(mut self, old: &Goal) -> Self {
         if old.session.eq_ignore_ascii_case(&self.session) {
             self.exposed = old.exposed;
+            self.heard = old.heard;
             self.mcp_wait.clone_from(&old.mcp_wait);
         }
         self
@@ -617,7 +634,7 @@ impl Goal {
             Status::Active => self.hold.map(str::to_owned),
             Status::Waiting(_) => Some("Claude is waiting; reminders resume after a new turn".into()),
             Status::Met => Some("Claude said the goal is met".into()),
-            Status::Paused(Paused::User) => Some("you took over".into()),
+            Status::Paused(Paused::User) => Some("you paused it or stopped a turn".into()),
             Status::Paused(Paused::Limit) => Some("the limit of reminders in a row was reached".into()),
             Status::Paused(Paused::Blocked(why)) if why.is_empty() => Some("Claude said it is blocked".into()),
             Status::Paused(Paused::Blocked(why)) => Some(format!("Claude: {why}")),
@@ -641,8 +658,9 @@ impl Goal {
         }
     }
 
-    /// One look at the tab. Order: the session, the user's own message, the turn's end, what
-    /// Claude said, the limit, then what holds a send back.
+    /// One look at the tab. Order: the session, the user's own message (it answers a blocked
+    /// goal and starts the count in a row again), the turn's end, what Claude said, the limit,
+    /// then what holds a send back.
     pub fn step(&mut self, facts: &Facts<'_>, now: Instant) -> Step {
         let before = (self.status.clone(), self.hold, self.nudges);
         let step = self.decide(facts, now);
@@ -677,13 +695,24 @@ impl Goal {
             Some(_) => {}
             None => self.generation = Some(f.generation),
         }
+        // A message of the user's own, not heard before (owner, 2026-12-02: it no longer pauses the
+        // goal). It answers a blocked goal, which takes the reminders up again as Resume does,
+        // from where the transcript ends now; the first reminder goes after that message's turn.
+        // A running goal goes on, its count in a row starting again (the limit is for reminders
+        // nobody answered). Stop and Pause still pause.
+        let message = f
+            .user_prompt
+            .filter(|at| self.floor.is_some_and(|floor| *at >= floor) && self.heard.is_none_or(|heard| *at > heard));
+        if let Some(at) = message {
+            if matches!(self.status, Status::Paused(Paused::Blocked(_))) {
+                self.resume(f.transcript_end.max(at), None);
+            } else if self.active() {
+                self.nudges = 0;
+            }
+            self.heard = Some(at);
+        }
         if !self.active() {
             self.hold = None;
-            return Step::Wait;
-        }
-        // The user's own message always wins, whatever else is true.
-        if self.floor.is_some_and(|floor| f.user_prompt.is_some_and(|at| at >= floor)) {
-            self.pause();
             return Step::Wait;
         }
         self.hold = None;
@@ -788,7 +817,11 @@ impl Goal {
         // Only a reminder Switch entered for this text (at or past the floor: `sent` is reset on
         // set, edit and Resume) starts a turn that speaks for the goal; a copy of the reminder's
         // words typed by hand before Switch entered one does not.
-        let own = f.reminder_answer && self.sent.is_some();
+        // A message of the user's at or after the reminder (typed into its turn, or a second copy
+        // of its words) makes the turn that ended not the reminder's alone: no status. (Until
+        // 2026-12-02 that message paused the goal before anything was read.)
+        let interrupted = f.user_prompt.zip(f.nudge_prompt).is_some_and(|(user, nudge)| user >= nudge);
+        let own = f.reminder_answer && self.sent.is_some() && !interrupted;
         if f.signal.is_some() && (own || handover_turn) && !f.settled {
             // A status from a turn that just ended: taken only once the screen has rested, so a
             // Stop hook still running (before it wrote anything) can go on first. The records
@@ -863,6 +896,7 @@ impl Goal {
         self.generation = Some(generation);
         self.floor = Some(end);
         self.handover = None;
+        self.heard = None;
         self.sent = None;
         self.reply = None;
         self.background = None;
@@ -880,7 +914,11 @@ impl Goal {
     fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool) {
         self.status = match signal {
             Signal::Met => Status::Met,
-            Signal::Blocked(why) => Status::Paused(Paused::Blocked(why.clone())),
+            Signal::Blocked(why) => {
+                // Only a message after this turn answers it.
+                self.heard = self.heard.max(Some(end));
+                Status::Paused(Paused::Blocked(why.clone()))
+            }
             Signal::Waiting => {
                 if self.sent.take().is_some() && reminder_answer {
                     self.nudges = self.nudges.saturating_sub(1);
@@ -1295,25 +1333,107 @@ mod tests {
     }
 
     #[test]
-    fn the_users_own_message_pauses_it_and_resume_is_one_call() {
+    fn the_users_own_message_never_pauses_it_and_starts_the_count_in_a_row_again() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        assert_eq!(round(&mut g, &mut f, 160, now), Step::Send);
+        assert_eq!(g.nudges, 2);
         // Recorded before the goal was set: not judged.
         f.user_prompt = Some(99);
         assert_eq!(g.step(&f, now), Step::Wait);
+        assert_eq!(g.nudges, 2);
+        // A message of the user's (typed while the reminder's turn ran, or at rest): the goal
+        // goes on, and the reminders in a row count again from nought.
         f.user_prompt = Some(180);
-        f.ended = Some(400);
+        f.ended = None;
         assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 0, 2));
+        assert_eq!(g.judged_from(), Some(161), "the last reminder is still looked for");
+        // Its turn ends: the next reminder goes, once.
+        f.ended = Some(400);
+        assert_eq!(g.step(&f, now), Step::Send);
+        g.sent(401, 0);
+        f.nudge_prompt = Some(401);
+        f.ended = None;
+        assert_eq!(g.step(&f, now), Step::Wait, "the same message is heard once");
+        assert_eq!(g.nudges, 1);
+        // Stop or Pause still pauses; it does nothing to a goal that is not running, and a
+        // message does not take a paused goal up again.
+        assert!(g.pause() && !g.pause());
+        assert_eq!(g.state_note().as_deref(), Some("you paused it or stopped a turn"));
+        f.user_prompt = Some(500);
+        f.ended = Some(600);
+        assert_eq!(g.step(&f, now), Step::Wait);
         assert_eq!(g.status, Status::Paused(Paused::User));
-        assert_eq!(g.step(&f, now), Step::Wait, "paused: a turn end sends nothing");
-        // Resume judges from here on: the message that paused it does not pause it again.
-        g.resume(401, None);
-        assert_eq!(g.judged_from(), Some(401));
+        // Resume is one call.
+        g.resume(601, None);
+        assert_eq!(g.judged_from(), Some(601));
         f.user_prompt = None;
         assert_eq!((g.nudges, g.step(&f, now)), (0, Step::Send));
-        // Stop or Pause is the same pause; it does nothing to a goal that is not running.
-        assert!(g.pause() && !g.pause());
+    }
+
+    #[test]
+    fn a_message_typed_into_the_reminders_turn_takes_its_status_away_but_not_the_goal() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        // The reminder at 151; the user wrote into its turn at 170; the turn ends MET.
+        f.user_prompt = Some(170);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.reminder_answer = true;
+        assert_eq!(g.step(&f, now), Step::Send, "no status: one more reminder instead");
+        assert_eq!((g.status.clone(), g.nudges), (Status::Active, 0));
+        // A message before the reminder takes nothing away.
+        let (mut g, mut f) = (goal(), facts());
+        f.user_prompt = Some(120);
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.reminder_answer = true;
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Met);
+    }
+
+    #[test]
+    fn a_message_to_a_blocked_goal_is_the_answer_and_takes_the_reminders_up_again() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        // A message heard before the reminder's turn ended BLOCKED is no answer.
+        f.user_prompt = Some(120);
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(300);
+        f.signal = Some(Signal::Blocked("which database?".into()));
+        f.reminder_answer = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Blocked("which database?".into())));
+        f.signal = None;
+        f.reminder_answer = false;
+        assert_eq!(g.step(&f, now), Step::Wait);
+        assert!(!g.active(), "blocked until the user answers");
+        // The answer, recorded after the BLOCKED turn: running again, counted from nought, and
+        // nothing goes while its turn runs.
+        f.user_prompt = Some(320);
+        f.ended = None;
+        f.transcript_end = 330;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 0, 0));
+        assert_eq!(g.step(&f, now), Step::Wait);
+        // Its turn ends: the first reminder goes; what that turn says is not the goal's status.
+        f.ended = Some(500);
+        f.signal = Some(Signal::Met);
+        assert_eq!(g.step(&f, now), Step::Send);
+        assert_eq!(g.status, Status::Active);
+        // Other pauses are not answered by a message: Pause, the limit, a background wait.
+        for paused in [Paused::User, Paused::Limit, Paused::Mcp] {
+            let (mut g, mut f) = (goal(), facts());
+            g.status = Status::Paused(paused.clone());
+            f.user_prompt = Some(320);
+            f.ended = Some(500);
+            assert_eq!(g.step(&f, now), Step::Wait);
+            assert_eq!(g.status, Status::Paused(paused));
+        }
     }
 
     #[test]
@@ -1736,13 +1856,13 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::HookStopped("Out of budget".into())));
         assert_eq!(g.state_note().as_deref(), Some("a Stop hook stopped Claude: Out of budget"));
-        // The user's own message still wins.
+        // A message of the user's no longer pauses it: the hook's stop still does.
         let (mut g, mut f) = (goal(), facts());
         f.user_prompt = Some(200);
         f.hook_stop = Some("x".into());
         f.ended = Some(300);
         g.step(&f, now);
-        assert_eq!(g.status, Status::Paused(Paused::User));
+        assert_eq!(g.status, Status::Paused(Paused::HookStopped("x".into())));
     }
 
     #[test]
@@ -1779,10 +1899,10 @@ mod tests {
         f.user_prompt = Some(400);
         assert_eq!(g.step(&f, now), Step::Send);
         assert_eq!((g.status.clone(), g.answers_from()), (Status::Active, Some(500)));
-        // A user's prompt after the new start still pauses it.
+        // A user's prompt after the new start is heard: the goal goes on, counting from nought.
         f.user_prompt = Some(510);
         g.step(&f, now);
-        assert_eq!(g.status, Status::Paused(Paused::User));
+        assert_eq!((g.status.clone(), g.nudges), (Status::Active, 0));
         // A reminder entered in another generation than the goal's start moves the start there.
         let mut g = goal();
         g.measured_in(0);
@@ -1941,8 +2061,9 @@ mod tests {
         f.nudge_prompt = Some(61);
         f.user_prompt = Some(70);
         assert_eq!(carried.step(&f, now), Step::Changed);
-        assert_eq!(carried.status, Status::Paused(Paused::User), "a message after that turn does");
+        assert_eq!((carried.status.clone(), carried.nudges), (Status::Active, 0), "a message after that turn counts");
         // A paused goal is carried paused; a met one is not carried.
+        carried.pause();
         assert_eq!(carried.carried(S, None).unwrap().status, Status::Paused(Paused::User));
         g.status = Status::Met;
         assert!(g.carried(T, None).is_none());

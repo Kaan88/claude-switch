@@ -33,6 +33,9 @@
   background work when a tab's transcript is opened.
 - **An agent sent a new message after it finished shows as running again.** The Agents page and
   Chat's Details kept showing Finished for an agent revived by SendMessage until its next end.
+- **Writing to Claude no longer pauses the goal.** A message of yours leaves the goal running (its
+  count of reminders in a row starts again), and a message to a blocked goal is the answer that
+  takes it up again. Stop and Pause still pause it, now also in JSON-mode tabs.
 - Development: the daily Claude Code compatibility check signs in with a subscription token
   (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) when the repository has one, and with the
   API key otherwise (`recorder compat --oauth-token-env`); neither ever reaches the build, and the

@@ -199,6 +199,20 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A message from the user no longer pauses the goal** (owner, 2026-12-02: "don't pause goal when I
+  write something"; done on `round3`). `Paused::User` is now Stop and Pause only. A message of the
+  user's (`Goal::heard`, each counted once) leaves a running or waiting goal running with its
+  count in a row at nought; a message recorded after a BLOCKED turn ended is the answer and takes
+  the goal up again as Resume does; any other pause still needs Resume. Found while building it:
+  without the pause, a message typed into the reminder's turn (or a second copy of its words)
+  would have let that turn's MET count; a user's prompt at or after the reminder now takes the
+  turn's status away. Send in Chat no longer pauses; Stop in a JSON tab now pauses too (it did
+  not). Decided: a blocked goal is read only while its tab is polled for other reasons (the tab
+  shown), not kept awake for an answer; a goal carried through a handover while blocked still
+  needs Resume. Tests: core (running, waiting, blocked, other pauses, the status taken away), the
+  window over recorded screens (a message, Stop, Resume, a blocked goal answered), Stop in a JSON
+  tab. Not seen in the running app.
+
 - **The compatibility check on the owner's subscription** (owner, 2026-12-02, done on `round3`).
   The `ANTHROPIC_API_KEY` secret's account had only promotional credit, which Claude Code cannot
   spend; the repository now also has `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`). Done:
@@ -763,9 +777,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   before its first message, so the agent is never told the goal. Wanted: the goal's first message
   goes once at the first turn end after it was set, even while background work runs (it tells the
   agent the goal and the status-line rule); only the reminders after it wait for background work.
-- **A message from the user no longer pauses the goal** (owner, 2026-12-02: "don't pause goal when I
-  write something"). Today a sent message pauses it (`Paused::User`). Wanted: the goal stays active;
-  a message to a blocked goal counts as the answer and resumes it; Stop and Pause still pause.
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›
   Updates can point at it. Forgejo answers at `https://git.kweb.ovh/` (https; resolves to the LAN

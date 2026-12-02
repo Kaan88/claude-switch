@@ -833,7 +833,11 @@ impl AppState {
 
     pub(super) fn chat_stop(tab: &mut Tab, now: Instant) {
         if tab.stream.is_some() {
-            return super::stream::stop(tab, now);
+            // Stopping a turn is the user taking over, in a JSON tab too: a goal waits for Resume.
+            if super::stream::stop(tab, now) {
+                Self::goal_user_took_over(tab);
+            }
+            return;
         }
         // Stop is about Claude Code: a drawer showing a shell shows Claude's terminal again.
         tab.pane.as_mut().unwrap().chat.drawer_back_to_claude();

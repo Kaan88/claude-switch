@@ -1057,7 +1057,8 @@ impl AppState {
         // A subagent's conversation is open: the model holds that agent's records, not the
         // session's, and the box sends to the agent. Nothing is read or sent meanwhile.
         let agent_view = pane.model.agent.is_some();
-        if !agent_view && !carrying && tab.term.ended.is_none() && goal.active() {
+        // A blocked goal is read too: a message of the user's is its answer (it sends nothing).
+        if !agent_view && !carrying && tab.term.ended.is_none() && (goal.active() || goal.answerable()) {
             facts.unread = !current_sample(pane)
                 || pane.model.error.is_some()
                 || (!pane.model.loaded && !pane.chat.awaiting_transcript);
@@ -1542,7 +1543,8 @@ impl AppState {
         }
     }
 
-    /// Stop on a turn, or a message of the user's own, is the user taking over.
+    /// Stop on a turn is the user taking over: the goal pauses until Resume. (A message of the
+    /// user's own does not pause it: owner, 2026-12-02.)
     pub(super) fn goal_user_took_over(tab: &mut Tab) {
         if let Some(goal) = &mut tab.goal {
             goal.pause();
