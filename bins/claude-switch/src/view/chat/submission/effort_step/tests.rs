@@ -616,8 +616,11 @@ fn interruption_restores_menu_commands_and_all_drafts_with_the_current_box_last(
 
 #[test]
 fn a_cancelled_draft_waiting_for_the_box_is_not_a_pending_send() {
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
     use crate::view::chat::submission::ready_tests::Live;
     let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(Duration::from_secs(1));
     let now = f.now;
     f.chat().editor.set("keep me".into());
     AppState::chat_effort(f.tab(), now, "high", false);
@@ -626,6 +629,8 @@ fn a_cancelled_draft_waiting_for_the_box_is_not_a_pending_send() {
         f.chat().outbox.cancel(id);
     }
     assert!(!f.chat().outbox.is_empty() && !f.chat().submission_pending());
+    f.send("send this instead");
+    assert_eq!(f.writes(), [b"\x1b[200~send this instead\x1b[201~".to_vec(), b"\r".to_vec()]);
     f.chat().interrupt_layout();
     assert_eq!(f.chat().editor.text, "keep me");
     assert!(f.chat().outbox.is_empty());

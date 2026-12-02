@@ -4,6 +4,8 @@ use std::time::Duration;
 use mdshared_ui::keys::Mods;
 
 use super::*;
+use crate::state::AppState;
+use crate::view::chat::submission::ready_tests::Live;
 use crate::view::model;
 
 fn fixture() -> Model {
@@ -119,8 +121,41 @@ fn editing_a_recalled_prompt_makes_it_the_new_draft_for_future_navigation() {
 }
 
 #[test]
+fn an_interrupted_draft_survives_escape_after_browsing_history() {
+    let mut f = switch_to_terminal_while_browsing();
+    assert!(f.app.set_shown_tab_chat(true));
+    let pane = f.tab().pane.as_mut().unwrap();
+    assert!(!pane.chat.recall_key(&pane.model, &KeyName::Escape));
+    assert_eq!(pane.chat.editor.text, "queued draft\n\nrecalled café");
+    assert_eq!(pane.chat.editor.caret, pane.chat.editor.text.len());
+}
+
+#[test]
+fn an_interrupted_draft_survives_a_session_change_while_the_terminal_is_shown() {
+    let mut f = switch_to_terminal_while_browsing();
+    f.tab().pane.as_mut().unwrap().model.generation += 1;
+    assert!(f.app.set_shown_tab_chat(true));
+    f.pass(Duration::from_secs(1));
+    assert_eq!(f.chat().editor.text, "queued draft\n\nrecalled café");
+}
+
+fn switch_to_terminal_while_browsing() -> Live {
+    let mut f = Live::new();
+    let now = f.now;
+    f.chat().editor.set("queued draft".into());
+    AppState::chat_effort(f.tab(), now, "high", false);
+    AppState::chat_send(f.tab(), now, false);
+    let pane = f.tab().pane.as_mut().unwrap();
+    prompt(&mut pane.model, 70, "recalled café", false);
+    pane.chat.editor.set("before recall".into());
+    assert!(pane.chat.recall_key(&pane.model, &KeyName::Up));
+    assert_eq!(pane.chat.editor.text, "recalled café");
+    assert!(f.app.set_shown_tab_chat(false));
+    f
+}
+
+#[test]
 fn a_send_ends_recall_and_down_cannot_replace_the_next_draft() {
-    use crate::state::AppState;
     use std::time::Instant;
 
     // Include the queued/cancelled path, which doesn't go through successful-send cleanup.

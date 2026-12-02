@@ -37,6 +37,10 @@ impl Outbox {
         self.items.is_empty()
     }
 
+    pub(super) fn has_pending_send(&self) -> bool {
+        self.items.iter().any(|(_, request)| !matches!(request, Request::Draft { action: Action::Restore, .. }))
+    }
+
     pub(in crate::view::chat) fn cancel(&mut self, id: u64) {
         let Some(index) = self.items.iter().position(|(key, _)| *key == id) else { return };
         if let Request::Draft { action, .. } = &mut self.items[index].1 {
@@ -115,7 +119,11 @@ impl Chat {
             }
             restored.push_str(&text);
         }
+        // The visible history prompt is now part of the draft, not a preview Escape can undo.
+        self.recall.end();
+        let end = restored.len();
         self.editor.set(restored);
+        self.editor.move_to(end, false);
         attachments.append(&mut self.chips);
         self.chips = attachments;
     }
@@ -132,9 +140,7 @@ impl Chat {
     }
 
     pub(in crate::view::chat) fn submission_pending(&self) -> bool {
-        self.locked()
-            || self.command_in_flight()
-            || self.outbox.items.iter().any(|(_, r)| !matches!(r, Request::Draft { action: Action::Restore, .. }))
+        self.locked() || self.command_in_flight() || self.outbox.has_pending_send()
     }
 }
 
