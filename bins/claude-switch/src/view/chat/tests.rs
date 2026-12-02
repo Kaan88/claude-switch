@@ -1343,6 +1343,30 @@ fn no_shipped_string_has_a_run_of_spaces_inside_a_sentence() {
     assert!(hits.is_empty(), "a run of spaces inside a string: {hits:?}");
 }
 
+fn composer_notice(tab: &crate::tabs::Tab) -> (Option<&'static str>, Vec<Control>) {
+    let pane = tab.pane.as_ref().unwrap();
+    let controls = composer::notice_bar(&pane.chat, &pane.model.chat).map(|(_, controls)| controls);
+    (pane.chat.notice(&pane.model.chat), controls.unwrap_or_default())
+}
+
+#[test]
+fn a_queued_send_temporarily_replaces_the_mcp_warning_and_its_buttons() {
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    running(tab, now);
+    tab.pane.as_mut().unwrap().chat.mcp_warning = Some(mcp_warning::CALL);
+    let warning = composer_notice(tab);
+    assert_eq!(warning, (Some(mcp_warning::CALL), vec![Control::SwitchMcpToTerminal]));
+    send_held(tab, now);
+    let (text, controls) = composer_notice(tab);
+    assert_eq!(text, Some("A turn is running. This will be sent when it ends."));
+    assert!(controls.contains(&Control::CancelSend) && controls.contains(&Control::SendNow));
+    assert!(!controls.contains(&Control::SwitchMcpToTerminal));
+    tab.pane.as_mut().unwrap().chat.stop_waiting();
+    assert_eq!(composer_notice(tab), warning);
+}
+
 #[test]
 fn the_compaction_notice_waits_behind_a_queued_message_and_its_buttons() {
     // Review of 2026-12-02: in a tab started before automatic handover, the notice hid a queued
@@ -1351,23 +1375,18 @@ fn the_compaction_notice_waits_behind_a_queued_message_and_its_buttons() {
     let tab = app.tabs.shown_mut().unwrap();
     let now = Instant::now();
     tab.pane.as_mut().unwrap().chat.unwatched = true;
-    let notice = |tab: &crate::tabs::Tab| {
-        let pane = tab.pane.as_ref().unwrap();
-        let bar = super::composer::notice_bar(&pane.chat, &pane.model.chat).map(|(_, controls)| controls);
-        (pane.chat.notice(&pane.model.chat), bar.unwrap_or_default())
-    };
-    let (text, controls) = notice(tab);
+    let (text, controls) = composer_notice(tab);
     assert_eq!(text, Some(super::composer::UNWATCHED), "at rest it shows");
     assert_eq!(controls, [Control::DismissUnwatched]);
     running(tab, now);
-    let (text, _) = notice(tab);
+    let (text, _) = composer_notice(tab);
     assert_ne!(text, Some(super::composer::UNWATCHED), "not while a turn runs");
     send_held(tab, now);
-    let (text, controls) = notice(tab);
+    let (text, controls) = composer_notice(tab);
     assert_eq!(text, Some("A turn is running. This will be sent when it ends."));
     assert!(controls.contains(&Control::CancelSend) && controls.contains(&Control::SendNow), "{controls:?}");
     // Sent and at rest again: it comes back until dismissed.
     tab.pane.as_mut().unwrap().chat.stop_waiting();
     tab.pane.as_mut().unwrap().chat.last_gate = Some(Gate::Ready);
-    assert_eq!(notice(tab).0, Some(super::composer::UNWATCHED));
+    assert_eq!(composer_notice(tab).0, Some(super::composer::UNWATCHED));
 }

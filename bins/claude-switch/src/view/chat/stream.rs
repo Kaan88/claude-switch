@@ -180,6 +180,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 pane.chat.mcp_warning = None;
             }
             Event::Reset { old, new } => {
+                if pane.chat.mcp_warning == Some(super::mcp_warning::SESSION) {
+                    pane.chat.mcp_warning = None;
+                }
                 strip |= !program_title.is_empty();
                 program_title.clear();
                 // The new transcript's `derived-from` must name the old session (`stream_tab`).

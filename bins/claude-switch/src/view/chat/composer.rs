@@ -141,8 +141,6 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
         add.push(("Dismiss", Control::DismissClipboardNotice));
     } else if consent {
         add.push((SEND_WITHOUT_BACKUP, Control::SendWithoutClipboardBackup));
-    } else if mcp_warning {
-        add.push(("Switch to the terminal", Control::SwitchMcpToTerminal));
     } else if chat.enter_only() {
         add.push(("Cancel", Control::CancelSend));
         if chat.reason.is_none() {
@@ -161,6 +159,8 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
                 add.push(("Stop", Control::Stop(turn.0, turn.1)));
             }
         }
+    } else if mcp_warning {
+        add.push(("Switch to the terminal", Control::SwitchMcpToTerminal));
     } else if chat.error == Some(submission::CHECK) && chat.last_gate == Some(Gate::Check) && chat.reason.is_none() {
         add.push(("Send anyway", Control::Override));
     } else if chat.last_gate == Some(Gate::Running)
@@ -288,7 +288,9 @@ impl Chat {
             .or_else(|| self.wake_note.map(super::WakeNote::text))
             .or_else(|| self.effort_step.as_ref().map(|step| step.notice()))
             .or(error)
-            .or(self.mcp_warning)
+            .or_else(|| {
+                self.mcp_warning.filter(|_| !self.locked() && self.held_notice().is_none() && self.outbox.is_empty())
+            })
             .or_else(|| self.layout_notice.map(|(text, _)| text))
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))

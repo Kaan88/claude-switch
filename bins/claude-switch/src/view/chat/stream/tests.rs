@@ -469,6 +469,8 @@ fn a_reset_follows_the_new_session() {
     fake.push(r#"{"type":"session_title_changed","title":"Before clear"}"#);
     drain(&mut app);
     assert_eq!(tab(&mut app).program_title, "Before clear");
+    tab(&mut app).pane.as_mut().unwrap().chat.mcp_warning = Some(super::super::mcp_warning::SESSION);
+    tab(&mut app).mcp_warned = true;
     fake.push(&format!(r#"{{"type":"conversation_reset","trigger":"clear","session_id":"{SID}"}}"#));
     let new = "00000000-0000-4000-8000-0000000000bb";
     fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{new}"}}"#));
@@ -476,6 +478,8 @@ fn a_reset_follows_the_new_session() {
     let t = tab(&mut app);
     assert_eq!(t.stream.as_ref().unwrap().session.session(), Some(new));
     assert!(t.program_title.is_empty());
+    assert!(t.pane.as_ref().unwrap().chat.mcp_warning.is_none());
+    assert!(t.mcp_warned, "the reset does not re-arm the tab's warning");
     assert!(t.stream.as_ref().unwrap().session.title.is_none());
 }
 
