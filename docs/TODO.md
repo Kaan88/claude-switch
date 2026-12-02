@@ -762,6 +762,10 @@ as the second account, Windows Terminal, the desktop hand-over.
   2026-12-02: "[Forgejo: Beyond coding. We forge.](https://git.kweb.ovh/)"). Chrome puts an `<a>`
   with the title in the HTML and the bare URL in the plain text; the rich paste converts the HTML.
   Wanted: when the plain text is a single URL, paste the plain text.
+  **Also (owner, same day): the look.** A Markdown link the user sends shows as raw
+  `[title](url)` in Chat; the user's own messages are not rendered as Markdown. Maybe: render links
+  (and simple emphasis and code) in the user's sent messages as the answers are rendered, keeping
+  the exact sent text for Copy and Branch. Do it if it is small; otherwise it stays here.
 
 ## Later (the owner's list)
 
