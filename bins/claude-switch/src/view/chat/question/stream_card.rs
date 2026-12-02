@@ -1,0 +1,999 @@
+//! The card for a stream tab's request (`can_use_tool`): the same permission and question cards
+//! the terminal path draws, filled from the request instead of the screen, and answered by the
+//! request's id (docs/JSON-MODE.md, "Permission cards", "Questions"). A click on a request that
+//! is no longer asked, or on a card painted before another request took its place, sends nothing.
+//!
+//! A request the conversation cannot show as its own card (a subagent's, whose call is in the
+//! agent's file; one Chat could not read; one whose call the transcript does not show yet, the
+//! card being paired with its call by `tool_use_id`) is drawn as the prompt card (`prompt.rs`),
+//! built from the request alone. Each card answers the one request it was filled for. Only a
+//! plain permission request is drawn so with its Yes: a question or a plan (`AskUserQuestion`,
+//! `ExitPlanMode`) is answered on its own card, the form or the plan, so until that card shows
+//! the prompt card offers only No (a Yes from the request alone would allow it with no answers).
+
+use super::prompt::Prompt;
+use super::{
+    Card, Hit, Kind, Shown, answer_line, form, form_answers, is_plan, pending, press_form, running_call, tool_title,
+};
+use crate::tabs::Tab;
+use crate::view::chat::Chat;
+use crate::view::model::Model;
+use claude_switch_core::transcript::{ItemKind, LaunchKind, ToolCard, ToolState};
+use claude_switch_stream::session::Session;
+use claude_switch_stream::wire::{Ask, Raw, Request, Suggestion};
+use std::time::Instant;
+
+const QUESTION_TOOL: &str = "AskUserQuestion";
+/// The tools whose request is answered on a card of their own (a question's form, a plan),
+/// never by a Yes from the request alone.
+const FORM_TOOLS: [&str; 2] = [QUESTION_TOOL, "ExitPlanMode"];
+const FORM_WAITS: &str = "Chat answers it on its own card, which shows once the transcript has the call; until then only No is offered (it declines).";
+pub(crate) const OPEN_TERMINAL: &str = "There is no terminal behind a JSON tab: answer here, or Stop.";
+const UNREADABLE: &str = "Claude Code asked something Chat could not read";
+/// The longest an input summary on a request's card gets.
+const SUMMARY: usize = 600;
+
+/// The request the card answers: the oldest one of the main conversation that could be read.
+fn main_ask(session: &Session) -> Option<&Ask> {
+    session.asks().find(|a| a.agent_id.is_none() && a.unreadable.is_none())
+}
+
+/// A request the transcript cannot show as a card of its own: a subagent's, or one Chat could not
+/// read. The oldest first.
+fn other_ask(session: &Session) -> Option<&Ask> {
+    session.asks().find(|a| a.agent_id.is_some() || a.unreadable.is_some())
+}
+
+/// What a request's input is about, in one line: the command, the file, the address, else the
+/// input itself, cut.
+fn summary(ask: &Ask) -> Option<String> {
+    let input = ask.input_value();
+    let field = ["command", "file_path", "notebook_path", "path", "url", "pattern", "query"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()).map(|v| (*k, v.to_owned())));
+    let text = match field {
+        Some(("command", c)) => format!("$ {c}"),
+        Some((_, v)) => v,
+        None if input.as_object().is_some_and(|o| o.is_empty()) || input.is_null() => return None,
+        None => input.to_string(),
+    };
+    let mut text: String = text.chars().take(SUMMARY).collect();
+    if text.chars().count() == SUMMARY {
+        text.push('…');
+    }
+    Some(text)
+}
+
+/// A question or a plan: answered only on its own card.
+fn form_tool(ask: &Ask) -> bool {
+    FORM_TOOLS.contains(&ask.tool.as_str())
+}
+
+/// The card for [`other_ask`], drawn as the prompt card: who asks, for what, and the same choices
+/// as a permission card. An unreadable request, a question and a plan offer only No.
+fn prompt_of(ask: &Ask) -> Prompt {
+    if let Some(why) = ask.unreadable {
+        return Prompt {
+            rows: vec![format!("{UNREADABLE} ({why})."), "It is never allowed from here; No declines it.".to_owned()],
+            question: "Decline this request?".to_owned(),
+            choices: vec!["No".to_owned()],
+            whole: true,
+        };
+    }
+    let mut rows = Vec::new();
+    if let Some(agent) = &ask.agent_id {
+        rows.push(format!("A subagent asks ({agent}):"));
+    }
+    if form_tool(ask) {
+        let what = if ask.tool == QUESTION_TOOL { "Claude asks a question." } else { "Claude asks to approve a plan." };
+        rows.push(what.to_owned());
+        rows.push(FORM_WAITS.to_owned());
+        return Prompt { rows, question: "Decline it?".to_owned(), choices: vec!["No".to_owned()], whole: true };
+    }
+    rows.push(ask.title.clone().or_else(|| ask.display.clone()).unwrap_or_else(|| ask.tool.clone()));
+    rows.extend(ask.description.clone().filter(|d| !d.is_empty()));
+    rows.extend(summary(ask));
+    rows.extend(ask.blocked_path.as_ref().map(|p| format!("Outside the allowed folders: {p}")));
+    rows.extend(ask.reason.clone().filter(|r| !r.is_empty()));
+    Prompt {
+        rows,
+        question: "Do you want to proceed?".to_owned(),
+        choices: picks(ask).into_iter().map(|(words, _)| words).collect(),
+        whole: true,
+    }
+}
+
+/// The choices of a permission card, in order, and what each one does: allow (with the
+/// suggestion at that index granted), or deny.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Allow,
+    Grant(usize),
+    Deny,
+}
+
+fn destination(d: &str) -> &'static str {
+    match d {
+        "session" => "for this session",
+        "localSettings" => "in this project, for you",
+        "projectSettings" => "in this project",
+        "userSettings" => "everywhere, for you",
+        _ => "",
+    }
+}
+
+/// Each suggestion Chat understands as its own choice, its scope in words; one it does not
+/// understand is not offered.
+fn picks(ask: &Ask) -> Vec<(String, Pick)> {
+    let mut out = vec![("Yes".to_owned(), Pick::Allow)];
+    for (i, s) in ask.suggestions.iter().enumerate() {
+        let words = match s {
+            Suggestion::SetMode { mode, destination: d, .. } if mode == "acceptEdits" => {
+                format!("Yes, and allow edits {}", destination(d))
+            }
+            Suggestion::AddRules { rules, behavior, destination: d, .. } if behavior == "allow" => {
+                let what: Vec<String> = rules
+                    .iter()
+                    .map(|(tool, content)| match content {
+                        Some(c) => format!("{tool}({c})"),
+                        None => tool.clone(),
+                    })
+                    .collect();
+                format!("Yes, and don't ask again for {} {}", what.join(", "), destination(d))
+            }
+            Suggestion::AddDirectories { directories, destination: d, .. } => {
+                format!("Yes, and allow access to {} {}", directories.join(", "), destination(d))
+            }
+            _ => continue,
+        };
+        out.push((words.trim_end().to_owned(), Pick::Grant(i)));
+    }
+    out.push(("No".to_owned(), Pick::Deny));
+    out
+}
+
+/// The transcript's running call a request is for: its own call by `tool_use_id` (a second
+/// identical call is another card), else, for a request without one, the pending call.
+fn paired<'a>(model: &'a Model, ask: &Ask) -> Option<super::Pending<'a>> {
+    match &ask.tool_use_id {
+        Some(id) => running_call(model, id),
+        None => pending(model),
+    }
+}
+
+/// Fills the card from the session's requests. Whether the card changed.
+pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Session) -> bool {
+    let card = &mut chat.question;
+    let main = main_ask(session);
+    let wanted = main.and_then(|ask| {
+        let p = paired(model, ask)?;
+        match p.kind {
+            Kind::Question(_) if ask.tool == QUESTION_TOOL => Some((p.item.offset, None)),
+            Kind::Tool(kind) if ask.tool != QUESTION_TOOL => {
+                let question = if is_plan(kind) { "Approve this plan?" } else { "Do you want to proceed?" };
+                let title = ask.description.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| tool_title(kind));
+                let choices: Vec<String> = picks(ask).into_iter().map(|(words, _)| words).collect();
+                let deny = Some(choices.len() - 1);
+                let shown = Shown {
+                    question: question.to_owned(),
+                    body: vec![title],
+                    choices,
+                    deny,
+                    amend: false,
+                    matched: true,
+                };
+                Some((p.item.offset, Some(shown)))
+            }
+            _ => None,
+        }
+    });
+    let (answerable, approval, shown) = match wanted {
+        Some((offset, shown)) => (Some(offset), shown.is_some(), shown),
+        None => (None, false, None),
+    };
+    // A request the conversation's card cannot show waits behind that card, as the prompt card:
+    // the conversation's own request whose call the transcript does not show (yet), else a
+    // subagent's or an unreadable one.
+    let other = if answerable.is_none() { main.or_else(|| other_ask(session)) } else { None };
+    let prompt = other.map(prompt_of);
+    // The request a click on the card answers: a card that looks the same for another request
+    // is another card (its revision changes, so a click painted for the first sends nothing).
+    let request = match (answerable, other) {
+        (Some(_), _) => main.map(|a| a.request_id.clone()),
+        (None, Some(a)) => Some(a.request_id.clone()),
+        (None, None) => None,
+    };
+    let background_changed = sync_background(card, model, session);
+    if card.answerable == answerable
+        && card.approval == approval
+        && card.shown == shown
+        && card.prompt == prompt
+        && card.stream_request == request
+    {
+        return background_changed;
+    }
+    card.stream_request = request;
+    card.answerable = answerable;
+    card.approval = approval;
+    card.shown = shown;
+    card.prompt = prompt;
+    changed(card);
+    true
+}
+
+/// The background controls of a JSON tab: "Run in background" on the running shell call (the
+/// only pending call of the turn, nothing asked), and a stop for each background shell and agent
+/// the transcript shows running, by Claude Code's task id. Whether they changed.
+fn sync_background(card: &mut Card, model: &Model, session: &Session) -> bool {
+    let shell = (session.turn().is_some() && main_ask(session).is_none())
+        .then(|| pending(model))
+        .flatten()
+        .filter(|p| p.alone)
+        .and_then(|p| match p.kind {
+            Kind::Tool(ItemKind::Tool { name, card: Some(ToolCard::Shell { command, .. }), .. }) => {
+                Some(super::background::Shell {
+                    item: p.item,
+                    tool: name.clone(),
+                    command: super::screens::collapse(command.lines().next().unwrap_or_default()),
+                })
+            }
+            _ => None,
+        });
+    if card.background_step.as_ref().is_some_and(|(s, _, _)| shell.as_ref().is_none_or(|now| now.item != s.item)) {
+        // The call ended or moved to the background: nothing is on its way any more.
+        card.background_step = None;
+    }
+    let mut offers: Vec<super::background::AgentOffer> = Vec::new();
+    for s in model.shells.iter().filter(|s| model.shell_running(s)) {
+        offers.push(task_offer("Shell", super::screens::collapse(s.command.lines().next().unwrap_or_default()), &s.id));
+    }
+    for l in model.launched.iter().filter(|l| l.open && l.end.is_none() && l.kind == LaunchKind::Agent) {
+        let agent = model.agents.iter().find(|a| a.id == l.id && a.end.is_none());
+        let Some(agent) = agent else { continue };
+        let name = agent.agent_type.clone().unwrap_or_else(|| "Agent".into());
+        offers.push(task_offer(&name, agent.description.clone().unwrap_or_default(), &l.id));
+    }
+    card.stopping_tasks.retain(|id| offers.iter().any(|o| o.task.as_deref() == Some(id.as_str())));
+    for o in &mut offers {
+        o.stopping = o.task.as_ref().is_some_and(|id| card.stopping_tasks.contains(id));
+    }
+    if card.background == shell && card.agents == offers {
+        return false;
+    }
+    card.background = shell;
+    card.agents = offers;
+    card.revision += 1;
+    card.laid = None;
+    card.relayout = true;
+    true
+}
+
+fn task_offer(name: &str, description: String, task: &str) -> super::background::AgentOffer {
+    super::background::AgentOffer {
+        name: name.to_owned(),
+        description,
+        row: 0,
+        task: Some(task.to_owned()),
+        stopping: false,
+    }
+}
+
+/// "Run in background" (`background_tasks` with the call's id: Claude Code's Ctrl+B by request)
+/// and Stop on one background shell or agent (`stop_task` by its id). Whether something went.
+fn press_background(
+    st: &mut crate::stream_tab::StreamTab,
+    card: &mut Card,
+    model: &Model,
+    hit: Hit,
+    now: Instant,
+) -> bool {
+    if st.session.hold().is_some_and(|h| h != claude_switch_stream::session::Hold::Asked) {
+        return false;
+    }
+    match hit {
+        Hit::Background => {
+            let Some(shell) = card.background.clone().filter(|_| card.background_step.is_none()) else { return false };
+            let Some(item) = model.items.get(&shell.item) else { return false };
+            let ItemKind::Tool { id, state: ToolState::Running, .. } = &item.kind else { return false };
+            st.session.request(Request::BackgroundTasks { tool_use_id: Some(id.clone()) }, now);
+            card.background_step = Some((shell, now + REQUEST_WAIT, 0));
+            true
+        }
+        Hit::StopAgent(i) => {
+            // The task the row was painted for, if it is still offered and not being stopped.
+            let Some(task) = card.painted_tasks.get(i).cloned().flatten() else { return false };
+            let Some(offer) = card.agents.iter_mut().find(|a| a.task.as_deref() == Some(task.as_str())) else {
+                return false;
+            };
+            if offer.stopping {
+                return false;
+            }
+            offer.stopping = true;
+            st.session.request(Request::StopTask { task_id: task.clone() }, now);
+            card.stopping_tasks.push(task);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A background request Claude Code refused or never answered: its control is offered again, and
+/// the card says what did not happen.
+pub(in crate::view::chat) fn background_failed(chat: &mut Chat, what: &str) {
+    let card = &mut chat.question;
+    let error = match what {
+        "run in background" => {
+            card.background_step = None;
+            NOT_BACKGROUND
+        }
+        "stop a task" => {
+            card.stopping_tasks.clear();
+            NOT_STOPPED
+        }
+        _ => return,
+    };
+    for a in &mut card.agents {
+        a.stopping = false;
+    }
+    card.error = Some(error);
+    card.revision += 1;
+    card.laid = None;
+    card.relayout = true;
+}
+
+const NOT_BACKGROUND: &str = "Claude Code did not move the command to the background.";
+const NOT_STOPPED: &str = "Claude Code did not stop the task.";
+
+/// How long "Run in background" stays on its way without the call moving.
+const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn changed(card: &mut Card) {
+    card.revision += 1;
+    card.laid = None;
+    card.relayout = true;
+    card.error = None;
+}
+
+/// The input a question's answer sends: the request's own input plus `answers`, keyed by the
+/// question's text (seen: 2.1.333).
+fn answered(ask: &Ask, question: &str, answer: &str) -> Option<Raw> {
+    answered_all(ask, [(question.to_owned(), answer.to_owned())])
+}
+
+/// The same for several questions; several choices of one question are its labels joined by
+/// ", " (seen: 2.1.333, "Apple, Plum").
+fn answered_all(ask: &Ask, answers: impl IntoIterator<Item = (String, String)>) -> Option<Raw> {
+    let mut input = ask.input_value();
+    let answers: serde_json::Map<String, serde_json::Value> =
+        answers.into_iter().map(|(q, a)| (q, serde_json::Value::String(a))).collect();
+    input.as_object_mut()?.insert("answers".into(), serde_json::Value::Object(answers));
+    Raw::from_text(&input.to_string())
+}
+
+/// A click or key on a stream tab's card.
+pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
+    let Tab { stream, pane, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
+    let card = &mut pane.chat.question;
+    match hit {
+        Hit::Field => {
+            card.focus = true;
+            return true;
+        }
+        Hit::Open => {
+            card.error = Some(OPEN_TERMINAL);
+            return true;
+        }
+        Hit::Preview | Hit::CopyPreview => return false,
+        _ => {}
+    }
+    // A click (or Esc, or Close) on what was painted before the card changed (another request,
+    // task or call took its place) answers nothing.
+    let stale = card.painted_revision.is_some_and(|(revision, _)| revision != card.revision);
+    if let Hit::Background | Hit::StopAgent(_) = hit {
+        if !stale && press_background(st, card, &pane.model, hit, now) {
+            st.flush();
+        }
+        return true;
+    }
+    // The request the card was filled for; gone (answered, withdrawn) means nothing to answer.
+    let Some(ask) = card.stream_request.as_deref().and_then(|id| st.session.ask(id)).cloned() else { return false };
+    let sent = if card.answerable.is_none() {
+        match press_other(st, &ask, hit, stale) {
+            Some(sent) => sent,
+            None => return false,
+        }
+    } else {
+        match press_main(st, card, &pane.model, &ask, hit, stale) {
+            Some(sent) => sent,
+            None => return true,
+        }
+    };
+    if sent {
+        st.flush();
+        card.field = Default::default();
+        card.focus = false;
+        let _ = now;
+        changed(card);
+    }
+    true
+}
+
+/// A click on the prompt card, for `ask` (one of [`other_ask`]'s). `None` when nothing is taken.
+fn press_other(st: &mut crate::stream_tab::StreamTab, ask: &Ask, hit: Hit, stale: bool) -> Option<bool> {
+    let id = ask.request_id.clone();
+    Some(match hit {
+        Hit::Option(_) | Hit::Escape | Hit::Close if stale => false,
+        // Only No is offered: never allowed from here.
+        Hit::Option(_) if ask.unreadable.is_some() || form_tool(ask) => st.session.deny(&id, None),
+        Hit::Option(i) => match picks(ask).get(i).map(|(_, pick)| *pick) {
+            Some(Pick::Allow) => st.session.allow(&id, &[]),
+            Some(Pick::Grant(s)) => st.session.allow(&id, &[s]),
+            Some(Pick::Deny) => st.session.deny(&id, None),
+            None => false,
+        },
+        Hit::Escape | Hit::Close => st.session.deny(&id, None),
+        _ => false,
+    })
+}
+
+/// A click or key on the conversation's own card for `ask`. `None`: taken, nothing sent (a
+/// form's page turned, an answer missing, a stale click).
+fn press_main(
+    st: &mut crate::stream_tab::StreamTab,
+    card: &mut Card,
+    model: &Model,
+    ask: &Ask,
+    hit: Hit,
+    stale: bool,
+) -> Option<bool> {
+    let id = ask.request_id.clone();
+    let typed = card.field.text().trim().to_owned();
+    if stale && matches!(hit, Hit::Option(_) | Hit::Deny | Hit::Answer | Hit::Submit | Hit::Escape | Hit::Close) {
+        return None;
+    }
+    let sent = if ask.tool == QUESTION_TOOL {
+        let Some(Kind::Question(Some(questions))) = pending(model).map(|p| p.kind) else { return Some(false) };
+        let questions = questions.to_vec();
+        let first = questions.first()?.clone();
+        if form(&questions) {
+            // Several questions, or several choices: the picks stay in the card until Submit,
+            // then go as one answer per question.
+            return match hit {
+                Hit::Option(_) | Hit::Back | Hit::Next | Hit::Answer | Hit::Submit | Hit::Page(_) => {
+                    card.form.fit(&questions, &card.field);
+                    let review = card.form.page >= questions.len();
+                    if hit != Hit::Submit && !(hit == Hit::Answer && review) {
+                        press_form(card, hit, &questions);
+                        return None;
+                    }
+                    match form_answers(&questions, &card.form, &card.field) {
+                        Ok(answers) => {
+                            let lines =
+                                questions.iter().zip(&answers).map(|(q, a)| (q.question.clone(), answer_line(q, a)));
+                            Some(answered_all(ask, lines).is_some_and(|input| st.session.allow_with(&id, input)))
+                        }
+                        Err((page, error)) => {
+                            if page != card.form.page {
+                                card.turn(page);
+                            }
+                            card.error = Some(error);
+                            None
+                        }
+                    }
+                }
+                Hit::Escape | Hit::Close => Some(st.session.deny(&id, None)),
+                _ => Some(false),
+            };
+        }
+        match hit {
+            Hit::Option(i) => {
+                let option = first.options.get(i)?;
+                answered(ask, &first.question, &option.label).is_some_and(|input| st.session.allow_with(&id, input))
+            }
+            Hit::Answer if !typed.is_empty() => {
+                answered(ask, &first.question, &typed).is_some_and(|input| st.session.allow_with(&id, input))
+            }
+            Hit::Escape | Hit::Close => st.session.deny(&id, None),
+            _ => return Some(false),
+        }
+    } else {
+        let picks = picks(ask);
+        match hit {
+            Hit::Option(i) => match picks.get(i).map(|(_, pick)| *pick) {
+                Some(Pick::Allow) => st.session.allow(&id, &[]),
+                Some(Pick::Grant(s)) => st.session.allow(&id, &[s]),
+                Some(Pick::Deny) => st.session.deny(&id, None),
+                None => return Some(false),
+            },
+            // "No, and tell Claude what to do instead": the user's words, as typed; empty is a
+            // plain No.
+            Hit::Deny => st.session.deny(&id, Some(&typed)),
+            Hit::Escape | Hit::Close => st.session.deny(&id, None),
+            _ => return Some(false),
+        }
+    };
+    Some(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claude_switch_stream::wire::{Incoming, parse};
+
+    fn ask(line: &str) -> Ask {
+        match parse(line) {
+            Incoming::Ask(a) => *a,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_understood_suggestion_is_its_own_choice_with_its_scope() {
+        let a = ask(
+            r#"{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"mkdir x"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"mkdir x"}],"behavior":"allow","destination":"localSettings"},{"type":"addDirectories","directories":["C:\\w"],"destination":"session"},{"type":"setMode","mode":"acceptEdits","destination":"session"},{"type":"setMode","mode":"bypassPermissions","destination":"session"},{"type":"new"}]}}"#,
+        );
+        let p = picks(&a);
+        let words: Vec<&str> = p.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(
+            words,
+            [
+                "Yes",
+                "Yes, and don't ask again for Bash(mkdir x) in this project, for you",
+                "Yes, and allow access to C:\\w for this session",
+                "Yes, and allow edits for this session",
+                "No"
+            ]
+        );
+        assert_eq!(p[3].1, Pick::Grant(2), "the grant is the request's own suggestion");
+        assert_eq!(p.last().unwrap().1, Pick::Deny);
+    }
+
+    #[test]
+    fn a_question_is_answered_with_the_request_input_and_its_answers() {
+        let a = ask(
+            r#"{"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Pick a colour","options":[{"label":"Red"}]}]},"requires_user_interaction":true}}"#,
+        );
+        let input = answered(&a, "Pick a colour", "Red").unwrap();
+        assert_eq!(
+            input.get(),
+            r#"{"questions":[{"question":"Pick a colour","options":[{"label":"Red"}]}],"answers":{"Pick a colour":"Red"}}"#
+        );
+    }
+
+    #[test]
+    fn a_subagent_request_shows_who_asks_and_what_with_the_same_choices() {
+        let a = ask(
+            r#"{"type":"control_request","request_id":"s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"agent_id":"a1b2","description":"List files"}}"#,
+        );
+        let p = prompt_of(&a);
+        assert_eq!(p.rows, ["A subagent asks (a1b2):", "Bash", "List files", "$ ls"]);
+        assert_eq!(p.choices, ["Yes", "No"]);
+        assert!(p.whole);
+        let unreadable = prompt_of(&Ask::unreadable("u".into(), "no tool name"));
+        assert_eq!(unreadable.choices, ["No"], "never allowed");
+    }
+
+    use crate::state::AppState;
+    use crate::stream_tab::StreamTab;
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind, Question, QuestionOption, ToolCard, ToolState};
+    use claude_switch_stream::child::Link;
+    use claude_switch_stream::fake::Fake;
+    use claude_switch_stream::wire::{Answer, Outgoing};
+    use std::sync::Arc;
+
+    const AT: u64 = 100;
+
+    fn q(text: &str, multi_select: bool) -> Question {
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        Question {
+            header: text.into(),
+            question: text.into(),
+            options: vec![option("Apple"), option("Plum"), option("Pear")],
+            multi_select,
+        }
+    }
+
+    /// A stream tab over a fake process whose conversation waits on `questions`.
+    fn app(questions: Vec<Question>) -> (AppState, u64, Arc<Fake>) {
+        let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        let root = std::env::temp_dir();
+        let mut pane = app.new_session_pane(crate::view::model::Source::File(root.join("question.jsonl")), root);
+        pane.chat.enabled = true;
+        let kind = ItemKind::Tool {
+            id: "toolu_1".into(),
+            name: QUESTION_TOOL.into(),
+            summary: QUESTION_TOOL.into(),
+            file_path: None,
+            state: ToolState::Running,
+            duration_ms: None,
+            pictures: vec![],
+            subagent: None,
+            denial: None,
+            card: Some(ToolCard::Questions(questions)),
+        };
+        pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+        pane.model.chat.prompt = Some(10);
+        pane.model.chat.latest = Some((AT, claude_switch_core::transcript::ChatPhase::Active));
+        pane.model.chat.pending = Some(AT);
+        let fake = Arc::new(Fake::new());
+        let link: Arc<dyn Link + Sync> = fake.clone();
+        let mut term = crate::term::Term::empty((70, 24));
+        term.program = Some(link.clone());
+        let new = crate::tabs::NewTab { label: "Q".into(), color: [0; 3], session: None, account: None };
+        let tab = app.tabs.open(new, term);
+        let t = app.tabs.get_mut(tab).unwrap();
+        t.pane = Some(pane);
+        t.stream = Some(StreamTab::new(link, Some("s".into()), None));
+        (app, tab, fake)
+    }
+
+    fn feed(app: &mut AppState, tab: u64, fake: &Fake, line: &str) {
+        fake.push(line);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        fake.take_sent();
+    }
+
+    fn press_on(app: &mut AppState, tab: u64, hit: Hit) -> bool {
+        press(app.tabs.get_mut(tab).unwrap(), Instant::now(), hit)
+    }
+
+    fn allowed(fake: &Fake) -> Option<(String, serde_json::Value)> {
+        fake.take_sent().into_iter().find_map(|o| match o {
+            Outgoing::Answer { request_id, answer: Answer::Allow { input, .. } } => Some((request_id, input.value())),
+            _ => None,
+        })
+    }
+
+    const READY: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"cs-1","response":{"claude_code_version":"2.1.333"}}}"#;
+
+    #[test]
+    fn a_form_with_several_choices_and_questions_goes_as_one_answer_per_question() {
+        let (mut app, tab, fake) = app(vec![q("Fruits?", true), q("One more?", false)]);
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","multiSelect":true},{"question":"One more?"}]}}}"#;
+        feed(&mut app, tab, &fake, ask);
+        assert!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question.answerable.is_some());
+        for hit in [Hit::Option(0), Hit::Option(1), Hit::Next, Hit::Option(2), Hit::Next] {
+            assert!(press_on(&mut app, tab, hit));
+            assert!(allowed(&fake).is_none(), "nothing is sent before Submit");
+        }
+        assert!(press_on(&mut app, tab, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("the answers");
+        assert_eq!(id, "f1");
+        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Apple, Plum", "One more?": "Pear"}));
+        assert_eq!(input["questions"][0]["question"], "Fruits?", "the request's own input, kept");
+    }
+
+    #[test]
+    fn a_form_submitted_with_a_question_unanswered_sends_nothing_and_turns_to_it() {
+        let (mut app, tab, fake) = app(vec![q("Fruits?", true), q("One more?", false)]);
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}"#;
+        feed(&mut app, tab, &fake, ask);
+        press_on(&mut app, tab, Hit::Option(0));
+        press_on(&mut app, tab, Hit::Submit);
+        assert!(allowed(&fake).is_none());
+        let card = &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question;
+        assert_eq!(card.form.page, 1, "the unanswered question is shown");
+        assert!(card.error.is_some());
+    }
+
+    #[test]
+    fn a_subagent_request_is_a_card_of_its_own_answered_by_its_id() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"agent_id":"t1"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        let chat = &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat;
+        assert!(chat.question.prompt.as_ref().is_some_and(|p| p.rows[0].contains("subagent")));
+        assert_eq!(chat.stream_gate.map(|g| g.0), Some(crate::view::chat::Gate::Ready), "the composer is free");
+        assert!(press_on(&mut app, tab, Hit::Option(0)));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("a1"));
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        assert!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question.prompt.is_none(), "the card goes");
+    }
+
+    #[test]
+    fn an_unreadable_request_offers_only_no_and_a_stale_click_sends_nothing() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        feed(
+            &mut app,
+            tab,
+            &fake,
+            r#"{"type":"control_request","request_id":"u1","request":{"subtype":"can_use_tool"}}"#,
+        );
+        let card = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
+        assert_eq!(card.prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
+        card.painted_revision = Some((card.revision.wrapping_sub(1), 0));
+        press_on(&mut app, tab, Hit::Option(0));
+        assert!(fake.take_sent().is_empty(), "painted for another card: nothing");
+        press_on(&mut app, tab, Hit::Escape);
+        press_on(&mut app, tab, Hit::Close);
+        assert!(fake.take_sent().is_empty(), "nor Esc or Close: they would deny a request not seen");
+        let card = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
+        card.painted_revision = Some((card.revision, 0));
+        press_on(&mut app, tab, Hit::Option(0));
+        let denied = fake.take_sent().into_iter().any(
+            |o| matches!(o, Outgoing::Answer { ref request_id, answer: Answer::Deny { .. } } if request_id == "u1"),
+        );
+        assert!(denied);
+    }
+
+    fn denied(fake: &Fake, id: &str) -> bool {
+        fake.take_sent()
+            .into_iter()
+            .any(|o| matches!(o, Outgoing::Answer { ref request_id, answer: Answer::Deny { .. } } if request_id == id))
+    }
+
+    #[test]
+    fn a_question_or_plan_whose_call_is_not_read_yet_waits_for_its_card_and_is_never_allowed_bare() {
+        let (mut app, tab, fake) = app(vec![q("Fruits?", false)]);
+        feed(&mut app, tab, &fake, READY);
+        // The conversation's question, its call (`toolu_2`) not in the transcript yet.
+        let ask = r#"{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Later?"}]},"tool_use_id":"toolu_2"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        let prompt = card(&app, tab).prompt.clone().expect("drawn from the request meanwhile");
+        assert_eq!(prompt.choices, ["No"], "no Yes: it would allow the question with no answers");
+        assert!(card(&app, tab).answerable.is_none());
+        for hit in [Hit::Option(0), Hit::Option(1)] {
+            press_on(&mut app, tab, hit);
+            assert!(allowed(&fake).is_none(), "{hit:?} allows nothing");
+        }
+        // A plan the same; its No declines it.
+        let (mut app, tab, fake) = self::app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let plan = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. delete everything"},"tool_use_id":"toolu_9"}}"#;
+        feed(&mut app, tab, &fake, plan);
+        assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Option(0)));
+        let sent = fake.take_sent();
+        assert!(!sent.iter().any(|o| matches!(o, Outgoing::Answer { answer: Answer::Allow { .. }, .. })), "{sent:?}");
+        assert!(
+            sent.iter().any(
+                |o| matches!(o, Outgoing::Answer { request_id, answer: Answer::Deny { .. } } if request_id == "p1")
+            ),
+            "{sent:?}"
+        );
+        // A subagent's question is never paired with a call of the conversation: only No too.
+        let (mut app, tab, fake) = self::app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let agent = r#"{"type":"control_request","request_id":"a9","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]},"agent_id":"t1"}}"#;
+        feed(&mut app, tab, &fake, agent);
+        assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
+        paint(&mut app, tab);
+        press_on(&mut app, tab, Hit::Option(0));
+        assert!(denied(&fake, "a9"));
+        // A plain permission request is still drawn with its Yes from the request alone.
+        let (mut app, tab, fake) = self::app(vec![]);
+        feed(&mut app, tab, &fake, READY);
+        feed(&mut app, tab, &fake, &bash_ask("r0", "toolu_other"));
+        assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices[0].clone()).as_deref(), Some("Yes"));
+    }
+
+    #[test]
+    fn a_question_drawn_from_its_request_becomes_its_form_once_the_call_is_read() {
+        let (mut app, tab, fake) = app(vec![q("Fruits?", false)]);
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?"}]},"tool_use_id":"toolu_7"}}"#;
+        fake.push(ask);
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        fake.take_sent();
+        assert!(card(&app, tab).answerable.is_none(), "its call is not read yet");
+        assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
+        // The transcript shows the call: the form, answered with what was picked.
+        let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+        let item = pane.model.items.get_mut(&ItemId { offset: AT, block: 0 }).unwrap();
+        if let ItemKind::Tool { id, .. } = &mut item.kind {
+            *id = "toolu_7".into();
+        }
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        assert!(card(&app, tab).answerable.is_some() && card(&app, tab).prompt.is_none());
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Option(1)));
+        let (id, input) = allowed(&fake).expect("the answer");
+        assert_eq!((id.as_str(), &input["answers"]), ("q1", &serde_json::json!({"Fruits?": "Plum"})));
+    }
+
+    /// A stream tab whose turn runs `sleep 30` in the foreground, with a background shell and a
+    /// background agent running.
+    fn background_app() -> (AppState, u64, Arc<Fake>) {
+        let (mut app, tab, fake) = app(vec![]);
+        let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+        let kind = ItemKind::Tool {
+            id: "toolu_sleep".into(),
+            name: "Bash".into(),
+            summary: "sleep 30".into(),
+            file_path: None,
+            state: ToolState::Running,
+            duration_ms: None,
+            pictures: vec![],
+            subagent: None,
+            denial: None,
+            card: Some(ToolCard::Shell { command: "sleep 30".into(), result: vec![] }),
+        };
+        pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+        pane.model.shells.push(claude_switch_core::transcript::BackgroundShell {
+            tool: ItemId { offset: 50, block: 0 },
+            id: "bqjycrd4q".into(),
+            command: "npm run dev".into(),
+            output: String::new(),
+            status: claude_switch_core::transcript::ShellStatus::Running,
+            start_ms: None,
+            end_ms: None,
+        });
+        pane.model.launched.push(claude_switch_core::transcript::Launched {
+            at: ItemId { offset: 60, block: 0 },
+            id: "a4ed762e8b56f6e61".into(),
+            kind: LaunchKind::Agent,
+            open: true,
+            workflow: None,
+            start_ms: None,
+            end: None,
+        });
+        pane.model.agents.push(claude_switch_core::transcript::Subagent {
+            id: "a4ed762e8b56f6e61".into(),
+            agent_type: Some("Explore".into()),
+            description: Some("map the crate".into()),
+            ..Default::default()
+        });
+        feed(&mut app, tab, &fake, READY);
+        feed(&mut app, tab, &fake, r#"{"type":"system","subtype":"init","session_id":"s","user_message_uuids":[]}"#);
+        (app, tab, fake)
+    }
+
+    fn requests(fake: &Fake) -> Vec<claude_switch_stream::wire::Request> {
+        fake.take_sent()
+            .into_iter()
+            .filter_map(|o| match o {
+                Outgoing::Request { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn card(app: &AppState, tab: u64) -> &Card {
+        &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question
+    }
+
+    #[test]
+    fn run_in_background_names_the_running_shell_call_once() {
+        let (mut app, tab, fake) = background_app();
+        assert_eq!(card(&app, tab).background.as_ref().map(|s| s.command.as_str()), Some("sleep 30"));
+        assert!(press_on(&mut app, tab, Hit::Background));
+        assert_eq!(
+            requests(&fake),
+            [claude_switch_stream::wire::Request::BackgroundTasks { tool_use_id: Some("toolu_sleep".into()) }]
+        );
+        assert!(press_on(&mut app, tab, Hit::Background));
+        assert!(requests(&fake).is_empty(), "once while it is on its way");
+        // The call moved: its result came, nothing pending any more.
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, r#"{"type":"system","subtype":"status","status":null}"#);
+        assert!(card(&app, tab).background.is_none() && card(&app, tab).background_step.is_none());
+    }
+
+    #[test]
+    fn each_background_shell_and_agent_has_its_own_stop_by_task_id() {
+        let (mut app, tab, fake) = background_app();
+        let offers: Vec<_> = card(&app, tab).agents.iter().map(|a| (a.name.clone(), a.task.clone())).collect();
+        assert_eq!(
+            offers,
+            [
+                ("Shell".to_owned(), Some("bqjycrd4q".to_owned())),
+                ("Explore".to_owned(), Some("a4ed762e8b56f6e61".to_owned()))
+            ]
+        );
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::StopAgent(1)));
+        assert_eq!(
+            requests(&fake),
+            [claude_switch_stream::wire::Request::StopTask { task_id: "a4ed762e8b56f6e61".into() }],
+            "only that task"
+        );
+        assert!(card(&app, tab).agents[1].stopping && !card(&app, tab).agents[0].stopping);
+        assert!(press_on(&mut app, tab, Hit::StopAgent(1)));
+        assert!(requests(&fake).is_empty(), "not asked twice");
+        // Claude Code refuses: the stop is offered again, with the reason.
+        feed(
+            &mut app,
+            tab,
+            &fake,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"cs-2","error":"no such task"}}"#,
+        );
+        assert!(!card(&app, tab).agents[1].stopping);
+        assert_eq!(card(&app, tab).error, Some(NOT_STOPPED));
+    }
+
+    /// What the painter notes of the card as it draws it.
+    fn paint(app: &mut AppState, tab: u64) {
+        let card = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
+        card.painted_revision = Some((card.revision, card.form.page));
+        card.painted_tasks = card.agents.iter().map(|a| a.task.clone()).collect();
+    }
+
+    #[test]
+    fn a_stop_names_the_task_its_row_was_painted_for_never_the_one_that_moved_up() {
+        let (mut app, tab, fake) = background_app();
+        paint(&mut app, tab);
+        // The shell ends before the click lands: the agent moves up into its row.
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.shells.clear();
+        feed(&mut app, tab, &fake, r#"{"type":"system","subtype":"status","status":null}"#);
+        assert_eq!(card(&app, tab).agents.len(), 1);
+        assert!(press_on(&mut app, tab, Hit::StopAgent(0)));
+        assert!(requests(&fake).is_empty(), "the row was painted for the shell, which is gone");
+        // Painted again: the row is the agent's.
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::StopAgent(0)));
+        assert_eq!(
+            requests(&fake),
+            [claude_switch_stream::wire::Request::StopTask { task_id: "a4ed762e8b56f6e61".into() }]
+        );
+    }
+
+    /// The conversation's pending call: a Bash `mkdir x` with this tool use id.
+    fn bash_call(app: &mut AppState, tab: u64, tool_use_id: &str) {
+        let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+        let kind = ItemKind::Tool {
+            id: tool_use_id.into(),
+            name: "Bash".into(),
+            summary: "mkdir x".into(),
+            file_path: None,
+            state: ToolState::Running,
+            duration_ms: None,
+            pictures: vec![],
+            subagent: None,
+            denial: None,
+            card: Some(ToolCard::Shell { command: "mkdir x".into(), result: vec![] }),
+        };
+        pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+    }
+
+    fn bash_ask(request_id: &str, tool_use_id: &str) -> String {
+        format!(
+            r#"{{"type":"control_request","request_id":"{request_id}","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"mkdir x"}},"tool_use_id":"{tool_use_id}"}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_permission_card_is_its_own_calls_and_a_click_for_one_request_never_allows_the_next() {
+        let (mut app, tab, fake) = app(vec![]);
+        bash_call(&mut app, tab, "toolu_a");
+        feed(&mut app, tab, &fake, READY);
+        // A request for another call than the one the transcript shows is not drawn on it.
+        feed(&mut app, tab, &fake, &bash_ask("r0", "toolu_other"));
+        assert!(card(&app, tab).answerable.is_none(), "not paired with a call that is not its own");
+        assert!(card(&app, tab).prompt.is_some(), "drawn from the request alone meanwhile");
+        feed(&mut app, tab, &fake, r#"{"type":"control_cancel_request","request_id":"r0"}"#);
+        feed(&mut app, tab, &fake, &bash_ask("r1", "toolu_a"));
+        assert!(card(&app, tab).answerable.is_some());
+        paint(&mut app, tab);
+        // Before the next frame, r1 is withdrawn and an identical call's request takes its place.
+        bash_call(&mut app, tab, "toolu_b");
+        fake.push(r#"{"type":"control_cancel_request","request_id":"r1"}"#);
+        fake.push(&bash_ask("r2", "toolu_b"));
+        crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), Instant::now(), true, true);
+        fake.take_sent();
+        assert!(card(&app, tab).answerable.is_some(), "the same card, for r2");
+        assert!(press_on(&mut app, tab, Hit::Option(0)));
+        assert!(allowed(&fake).is_none(), "the click was painted for r1: r2 is not allowed by it");
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Option(0)));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn nothing_goes_to_the_background_while_claude_code_asks() {
+        let (mut app, tab, fake) = background_app();
+        let ask = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"x"}}}"#;
+        feed(&mut app, tab, &fake, ask);
+        assert!(card(&app, tab).background.is_none(), "the call waits for the answer, it does not run");
+    }
+}

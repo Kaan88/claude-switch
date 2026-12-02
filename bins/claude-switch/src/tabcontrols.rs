@@ -23,6 +23,8 @@ const CLOSE_PANE: u32 = 100_004;
 /// The goal's entries (`view::chat::goal`): set or edit, pause or resume, clear.
 const GOAL: u32 = 100_010;
 const GOAL_END: u32 = GOAL + 3;
+/// A JSON-mode tab's protocol log (`stream_tab`).
+const COPY_PROTOCOL: u32 = 100_020;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -112,6 +114,9 @@ impl AppState {
             Item::new(CLOSE_PANE, "Close pane").enabled(tab.shows_panes()).sep(),
         ]);
         items.extend(goal);
+        if tab.stream.is_some() {
+            items.push(Item::new(COPY_PROTOCOL, "Copy protocol log").sep());
+        }
         items.extend([
             Item::new(RENAME, "Rename tab…").sep(),
             Item::new(CLOSE, "Close"),
@@ -160,6 +165,11 @@ impl AppState {
                 self.ask_tab_compact(id, None);
             }
             GOAL..GOAL_END => self.goal_chosen(id, item - GOAL),
+            COPY_PROTOCOL => {
+                if self.copy_protocol_log(id) {
+                    self.toast("Protocol log copied (types, ids and sizes; no content).".into(), now);
+                }
+            }
             CLOSE_OTHERS => {
                 if self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running()) {
                     self.dialog = Some(Dialog::Confirm {

@@ -618,6 +618,31 @@ mod tests {
     }
 
     #[test]
+    fn a_json_tabs_queued_bubbles_each_draw_their_own_controls_and_no_send_all() {
+        use crate::view::chat::QueuedEach;
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let mut m = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.queued.messages = vec![("one".into(), false), ("two".into(), false), ("three".into(), false)];
+        ui.queued.each = vec![
+            QueuedEach { send_now: true, asked: false },
+            QueuedEach { send_now: false, asked: false },
+            QueuedEach { send_now: true, asked: true },
+        ];
+        let (mut gfx, mut bitmap) = (Gfx::new(), Bitmap::new(600, 600));
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 600.0, 600.0);
+        ui.draw(&mut p, &mdshared_ui::theme::DARK, area, &mut m, (-1.0, -1.0), Instant::now(), false);
+        assert!(ui.queued_rect().is_none(), "no Send all now in JSON mode");
+        let each = ui.queued_each();
+        assert_eq!(each.len(), 3);
+        assert!(each[0].0.is_some() && each[0].1.is_some(), "Send now and Cancel");
+        assert!(each[1].0.is_none() && each[1].1.is_some(), "Cancel only: the version has no Send now");
+        assert_eq!(each[2], (None, None), "on its way: nothing offered");
+    }
+
+    #[test]
     fn redesign_review_a_queued_bubble_fits_a_sliver_of_conversation() {
         let demo = crate::demo::Transcript::new_chat().unwrap();
         let mut m = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});

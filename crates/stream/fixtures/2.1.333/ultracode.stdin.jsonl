@@ -1,0 +1,3 @@
+{"type":"control_request","request_id":"req_1_67bf714a","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word ok.\n\nultracode"},"parent_tool_use_id":null,"session_id":"","uuid":"f0eda07e-21b2-4d50-ab9a-6bcb185401ea"}
+{"type":"control_request","request_id":"req_2_5363265d","request":{"for_user_message_uuids":["f0eda07e-21b2-4d50-ab9a-6bcb185401ea"],"spare_background_tasks":false,"subtype":"interrupt"}}

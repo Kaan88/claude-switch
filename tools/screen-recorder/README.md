@@ -92,6 +92,70 @@ Type a prompt and its Enter as separate sends with a pause between them (`send â
 what a prompt asks: look at the snapshot (`cat out/x/NAME.txt`) before trusting it. `log.txt` has
 the timeline, with every bell and title.
 
+## JSON mode's check (`recorder names`, `recorder stream-check`)
+
+    $REC names CLAUDE_EXE [SDK_D_TS]
+    $REC stream-check OUTDIR [report.md]
+
+`names` looks for every name Chat depends on in JSON mode (`crates/stream/used.txt`) in the given
+`claude.exe`, and for the public ones also in `sdk.d.ts` of the `@anthropic-ai/claude-agent-sdk`
+package whose `claudeCodeVersion` is that version. Free, no model call; exit 1 when one is missing.
+`stream-check` reads every `recorder stream` recording in a folder with the app's own parser and
+state machine (`claude_switch_stream::compat`) and checks each script's expectations
+(`compat::expected`); exit 1 when one fails. `.github/workflows/cli-compat.yml` runs both for a
+new Claude Code version, after the screen check, and the version's issue lists what failed.
+
+## Stream recordings (`recorder stream`)
+
+Claude Code's JSON mode (docs/JSON-MODE.md): `claude -p --input-format stream-json
+--output-format stream-json --verbose --permission-prompt-tool stdio`, held over pipes, no ConPTY.
+The environment is the app's own (`core::launch::child_removals`: every `CLAUDE_*`, `ANTHROPIC_*`
+and `CLAUDECODE` variable removed; `CLAUDE_CONFIG_DIR` passed on for a further account), so it can
+be run from inside another Claude Code session. A new session gets its id from the recorder
+(`--session-id`), as the app gives one.
+
+    $REC stream stream/plain.txt WORKDIR OUTDIR
+
+It writes `<name>.jsonl` (every line from the CLI), `<name>.stdin.jsonl` (every line to it),
+`<name>.exchange.jsonl` (both, timed, with the notes), `<name>.log` and `<name>.stderr.txt`.
+`REC_ENV` works as for screens; `REC_NO_PROMPT_TOOL=1` leaves out `--permission-prompt-tool stdio`.
+File checkpointing is on (`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`), as in the app's JSON
+tabs, so `rewind_files` can restore what a script wrote.
+Each run is a real, paid session: pass `--model haiku` (the scripts do) and use a scratch folder.
+Files a script needs in its work folder are in `stream/files/<script>/`; copy them in first.
+
+| Op | What it does |
+| --- | --- |
+| `say LABEL TEXT` | A user message with a fresh uuid, kept as `$LABEL` (`-`: no label). `\n` is a new line. |
+| `sayx LABEL JSON TEXT` | The same with more fields on the message (`{"priority":"now"}`). |
+| `picture LABEL FILE TEXT` | A message with an image block (a PNG or JPEG in the work folder) and text. |
+| `request SUBTYPE {fields}` | A control request; its id is kept as `$req`. `$LABEL` is replaced in the fields. |
+| `raw JSON` | A line as given, with `$LABEL` replaced. |
+| `expect PATTERN MS` | Until a line from the CLI matches: `type`, `type/subtype`, `*`, each optionally `~text` (`control_request/can_use_tool`, `assistant~"tool_use"`). It moves past every line it reads, matched or not. `need`: the same, and the script ends when it does not come. |
+| `answer HOW [TEXT]` | Answers the oldest unanswered `can_use_tool`: `allow` (the input back unchanged), `allow-merge JSON` (fields added to the input: a question's `answers`), `allow-input JSON`, `allow-grant N` (with suggestion N granted), `deny TEXT`, `deny! TEXT` (with `interrupt`), `raw JSON`, `error TEXT`. |
+| `quiet MS MAX`, `sleep MS` | |
+| `close MS` | Closes stdin and waits for the exit; notes how long it took and the code. |
+| `kill` | |
+| `resume [ARGS]` | Ends the process and starts it again with `--resume` and the current session. |
+| `tscopy NAME` | The current session's transcript (and its `subagents`) as it is now, and the work folder's transcripts by size. |
+| `live NAME` | The live record `sessions/<pid>.json`. |
+| `procs NAME` | The process tree under Claude Code: names, memory, windows. |
+| `find NAME TEXT` | Every process on the computer whose command line holds TEXT (what an end left running). |
+| `grab LABEL PATTERN /pointer` | A value from the latest matching line, kept as `$LABEL` (a task id for `stop_task`). |
+| `write NAME TEXT`, `note TEXT` | |
+
+`#: args ...` lines add arguments; `{work}` is the work folder, `{scripts}` the scripts' folder.
+
+A recording becomes a fixture of `crates/stream` with `stream/redact.py` (it takes out the
+account's e-mail, the home folder, the person's own skills and the MCP servers' names):
+
+    python -I stream/redact.py OUTDIR ../../crates/stream/fixtures/<version> plain sends ...
+
+The crate's tests read every fixture with the app's parser and replay them through its state
+machine. `resume-back.txt` and `host-dies.txt` were run by hand (a session id written in;
+the recorder ended from outside), and `messages-in.txt` needs a message sent to it from another
+session while it waits.
+
 ## From a recording to a fixture
 
 1. Replace personal text in the `.ansi` file: the user name, the work folder's path, the account's

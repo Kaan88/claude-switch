@@ -54,6 +54,14 @@ pub struct Asleep {
     reported: bool,
     /// Its Claude Code was asked to leave and its program is not yet dropped (review F46).
     leaving: Option<Leaving>,
+    /// Not idle: the layout moved the session to the other engine (docs/JSON-MODE.md, "Terminal
+    /// view and Chat together"). The tab is shown, so it wakes as soon as the old process is gone,
+    /// in the engine its layout now asks for, and the 20-second launch guard is skipped: Switch
+    /// ended that process itself and saw it gone.
+    pub moving: bool,
+    /// Flags the wake adds to the resume: what the ended JSON-mode process had set
+    /// (`--permission-mode`).
+    pub carry: Vec<String>,
 }
 
 /// A gentle end: `/exit` typed at the idle, empty prompt, Enter a moment later (as one write it
@@ -87,6 +95,8 @@ impl Asleep {
             failing_since: Some(failing_since),
             reported: false,
             leaving: None,
+            moving: false,
+            carry: Vec::new(),
         }
     }
 
@@ -129,6 +139,21 @@ impl Rest {
     /// The tab sleeps: its Claude Code was ended, and the session is resumed when it is wanted.
     pub fn asleep(&self) -> Option<&Asleep> {
         self.asleep.as_ref()
+    }
+
+    /// A JSON-mode tab whose process never started moves to the terminal: nothing to end, it
+    /// wakes in the engine its layout asks for at the next look (`stream_tab`).
+    pub(crate) fn put_asleep_for_move(&mut self, session: String, account: String) {
+        self.asleep = Some(Asleep {
+            session,
+            account,
+            failed: None,
+            failing_since: None,
+            reported: false,
+            leaving: None,
+            moving: true,
+            carry: Vec::new(),
+        });
     }
 
     /// The tab's memory is to be given back now (once per idle time).
@@ -182,8 +207,7 @@ impl AppState {
             return;
         }
         let due = self.memory_due(now, minimized);
-        let roots: Vec<u32> =
-            due.trim.iter().filter_map(|id| self.tabs.get(*id)?.term.pty.as_ref().map(|pty| pty.pid())).collect();
+        let roots: Vec<u32> = due.trim.iter().filter_map(|id| self.tabs.get(*id)?.term.pid()).collect();
         if !roots.is_empty() {
             // A snapshot of every process and a call per process: off the window's thread.
             let _ = std::thread::Builder::new().name("trim-idle-tabs".into()).spawn(move || {
@@ -241,6 +265,9 @@ impl AppState {
         if tab.memory.asleep.is_some() {
             return Some("it sleeps");
         }
+        if tab.stream.as_ref().is_some_and(|st| st.waiting.is_some()) {
+            return Some("Claude Code has not started");
+        }
         if let Some(why) = crate::view::chat::goal::unrest_for_memory(tab, now, true) {
             return Some(why);
         }
@@ -275,21 +302,48 @@ impl AppState {
     /// draft until it is wanted again. Read again just before: what would be lost (`sleep_hold`)
     /// and the screen the `/exit` goes to; if either says no, the tab stays awake.
     pub(crate) fn sleep_tab(&mut self, id: u64, now: Instant) {
-        if self.sleep_hold(id, now).is_some() || self.tabs.active == Some(id) {
+        if self.tabs.active == Some(id) {
             return;
         }
-        let Some(tab) = self.tabs.get_mut(id) else { return };
-        let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return };
-        let mut asleep = Asleep { session, account, failed: None, failing_since: None, reported: false, leaving: None };
+        self.sleep_tab_as(id, now, false);
+    }
+
+    /// Sleeps the tab; `moving`: for a move to the other engine, the tab shown (`stream_tab`).
+    /// Whether it went to sleep (its Claude Code asked to leave, or gone).
+    pub(crate) fn sleep_tab_as(&mut self, id: u64, now: Instant, moving: bool) -> bool {
+        if self.sleep_hold(id, now).is_some() {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return false };
+        let mut asleep = Asleep {
+            session,
+            account,
+            failed: None,
+            failing_since: None,
+            reported: false,
+            leaving: None,
+            moving,
+            carry: Vec::new(),
+        };
+        if let Some(st) = tab.stream.as_mut() {
+            // JSON mode: stdin closed, the process followed until it has gone (`finish_leaving`).
+            asleep.carry = crate::stream_tab::carried(&st.session);
+            st.leave(now);
+            asleep.leaving = Some(Leaving { since: now, epoch: 0, entered: true });
+            tab.memory.asleep = Some(asleep);
+            return true;
+        }
         use crate::view::chat::goal::{Exit, exit_type};
         match exit_type(tab, now) {
             // Asked to leave first (review F46); the program is dropped when it has, or in time.
             Exit::Typed(epoch) => asleep.leaving = Some(Leaving { since: now, epoch, entered: false }),
             // Not Claude Code's idle, empty input now (review V3-N1): awake, tried at a later look.
-            Exit::Held => return,
+            Exit::Held => return false,
             Exit::NotRunning => drop(tab.term.pty.take()),
         }
         tab.memory.asleep = Some(asleep);
+        true
     }
 
     /// Follows the sleeping tabs that were asked to leave: Enter after the typed `/exit` once the
@@ -312,6 +366,23 @@ impl AppState {
                 continue;
             }
             let Some(mut leaving) = tab.memory.asleep.as_ref().and_then(|a| a.leaving) else { continue };
+            let moving = tab.memory.asleep.as_ref().is_some_and(|a| a.moving);
+            if let Some(st) = tab.stream.as_mut() {
+                // JSON mode: what is still running past the clean end's wait is ended, as closing
+                // the tab ends it; once gone, the tab holds no process until it wakes.
+                st.poll_leave(now);
+                if st.link.running() {
+                    any = true;
+                    continue;
+                }
+                st.ended = true;
+                tab.stream = None;
+                tab.term.program = None;
+                if let Some(asleep) = tab.memory.asleep.as_mut() {
+                    asleep.leaving = None;
+                }
+                continue;
+            }
             let waited = now.saturating_duration_since(leaving.since);
             if !exit_runs(tab) || leaving.entered && waited >= LEAVE_GRACE {
                 if let Some(asleep) = tab.memory.asleep.as_mut() {
@@ -321,7 +392,8 @@ impl AppState {
                 continue;
             }
             if !leaving.entered {
-                let shown = active == Some(tab.id);
+                // A move leaves the tab shown: being shown does not keep it awake.
+                let shown = active == Some(tab.id) && !moving;
                 if !shown && waited >= LEAVE_STEP && exit_enter(tab, now, leaving.epoch, leaving.since) {
                     leaving = Leaving { since: now, entered: true, ..leaving };
                     if let Some(asleep) = tab.memory.asleep.as_mut() {
@@ -417,18 +489,22 @@ impl AppState {
         let result = match session {
             None => Err(Some("its session is no longer listed".to_owned())),
             Some(session) => {
-                self.prepare_resume(&session, &asleep.account, claude_switch_core::App::Cli).map_err(refused).and_then(
-                    |launch| {
-                        // As every launch of a session: checked and noted under the launch lock.
-                        let reservation =
-                            self.source.reserve(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
-                        let started = self.relaunch_tab(id, &launch, &asleep.session, &asleep.account);
-                        if let Some(Err(error)) = reservation.map(|r| r.finish(started.is_ok())) {
-                            self.error("Could not finish the launch record", error.to_string());
-                        }
-                        started.map_err(|e| Some(e.to_string()))
-                    },
-                )
+                let prepared = if asleep.moving {
+                    self.prepare_resume_moved(&session, &asleep.account)
+                } else {
+                    self.prepare_resume(&session, &asleep.account, claude_switch_core::App::Cli)
+                };
+                prepared.map_err(refused).and_then(|mut launch| {
+                    launch.args.extend(asleep.carry.iter().cloned());
+                    // As every launch of a session: checked and noted under the launch lock.
+                    let reservation =
+                        self.source.reserve(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
+                    let started = self.relaunch_tab(id, &launch, &asleep.session, &asleep.account);
+                    if let Some(Err(error)) = reservation.map(|r| r.finish(started.is_ok())) {
+                        self.error("Could not finish the launch record", error.to_string());
+                    }
+                    started.map_err(|e| Some(e.to_string()))
+                })
             }
         };
         let Some(tab) = self.tabs.get_mut(id) else { return false };

@@ -1,0 +1,18 @@
+# Deny against the terminal's "No": with interrupt and the terminal's own text; without interrupt
+# and with a reason; with an empty message. The transcript's denial records. About four requests.
+#: args --model haiku --permission-mode default
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Run exactly this with the Bash tool and nothing else: mkdir probe_no
+need control_request/can_use_tool 120000
+answer deny! The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.
+expect result 60000
+quiet 1500 10000
+say m2 Run exactly this with the Bash tool and nothing else: mkdir probe_two
+need control_request/can_use_tool 120000
+answer deny Not that name: use the name probe_other instead.
+expect control_request/can_use_tool 60000
+answer deny
+expect result 120000
+quiet 2000 15000
+tscopy permission-deny

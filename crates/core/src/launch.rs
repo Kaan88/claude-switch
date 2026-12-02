@@ -149,11 +149,37 @@ pub fn resume(
     app: App,
     running: &[Running],
 ) -> Result<Launch, Refusal> {
+    resume_checked(roots, config, session, account, app, running, false)
+}
+
+/// [`resume`] for a tab moving its session between the terminal and JSON mode
+/// (docs/JSON-MODE.md, "Terminal view and Chat together"): the caller ended the session's process
+/// itself and saw it gone, so the 20-second guard against a launch not yet listed is skipped. The
+/// running check is not.
+pub fn resume_moved(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    running: &[Running],
+) -> Result<Launch, Refusal> {
+    resume_checked(roots, config, session, account, App::Cli, running, true)
+}
+
+fn resume_checked(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    app: App,
+    running: &[Running],
+    ended_by_caller: bool,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     if let Some(r) = crate::running::find(running, &session.id) {
         return Err(Refusal::AlreadyRunning(r.clone()));
     }
-    if launched_a_moment_ago(roots, &session.id) {
+    if !ended_by_caller && launched_a_moment_ago(roots, &session.id) {
         return Err(Refusal::Invalid("This session was opened a moment ago. Give it a few seconds to start.".into()));
     }
     let account = find_account(config, account)?;
@@ -302,6 +328,69 @@ pub fn new_session(roots: &Roots, config: &Config, account: &str, app: App, cwd:
     let label = format!("{} · {} · New", account.name, folder_name(cwd));
     Ok(session_launch(roots, account, &[], cwd.to_path_buf(), Place::Terminal, label))
 }
+
+/// The same session as `launch` (made by [`new_session`], [`resume`], [`fork`] or [`branch`]) in
+/// Claude Code's JSON mode for a stream tab: [`Place::Stream`], `flags` first (the stream crate's
+/// `caps::flags_for`), the rest of the arguments kept, and a new session given `new_id` with
+/// `--session-id` (Switch chooses the id before the launch). The default permission mode is left
+/// out (`--help` offers no `default`), and a trailing `-- <prompt>` is taken off and returned:
+/// a stream tab writes its first message to stdin. The environment is the launch's own, with file
+/// checkpointing on ([`FILE_CHECKPOINTING`]).
+pub fn stream(mut launch: Launch, flags: &[&str], new_id: &str) -> Result<(Launch, Option<String>), Refusal> {
+    if launch.place != Place::Terminal || launch.program != Path::new("claude") || is_login(&launch) {
+        return Err(Refusal::Invalid("Only a Claude Code session can start in JSON mode.".into()));
+    }
+    let mut prompt = None;
+    if let Some(at) = launch.args.iter().position(|a| a == "--") {
+        let rest: Vec<String> = launch.args.drain(at..).skip(1).collect();
+        prompt = Some(rest.join(" ")).filter(|p| !p.is_empty());
+    }
+    let mut args: Vec<String> = flags.iter().map(|f| (*f).to_owned()).collect();
+    let mut kept = launch.args.iter();
+    while let Some(arg) = kept.next() {
+        if arg == "--permission-mode" {
+            match kept.next() {
+                Some(mode) if mode != "default" => args.extend([arg.clone(), mode.clone()]),
+                _ => {}
+            }
+            continue;
+        }
+        args.push(arg.clone());
+    }
+    if !args.iter().any(|a| a == "--resume" || a == "--session-id") {
+        validate_session_id(new_id)?;
+        args.extend(["--session-id".to_owned(), new_id.to_owned()]);
+    }
+    launch.args = args;
+    launch.place = Place::Stream;
+    let (name, value) = FILE_CHECKPOINTING;
+    launch.env.insert(name.to_owned(), value.to_owned());
+    Ok((launch, prompt))
+}
+
+/// Next-prompt suggestions for a JSON-mode process (Settings › Chat, off by default): the flag,
+/// and the variable that wins over the account's own `promptSuggestionEnabled` (Claude Code's
+/// rule: the variable wins), so Switch's setting decides for its JSON tabs. Recorded with 2.1.333:
+/// a `prompt_suggestion` line after a turn's `result`, never on the first turn nor after a turn
+/// that wrote more than 10k tokens to the prompt cache. Nothing is written to the account.
+pub fn prompt_suggestions(launch: &mut Launch) {
+    if launch.place == Place::Stream && !launch.args.iter().any(|a| a == PROMPT_SUGGESTIONS_FLAG) {
+        launch.args.push(PROMPT_SUGGESTIONS_FLAG.to_owned());
+        let (name, value) = PROMPT_SUGGESTIONS_VAR;
+        launch.env.insert(name.to_owned(), value.to_owned());
+    }
+}
+
+/// The flag and the variable of [`prompt_suggestions`], for a launch already turned into a
+/// process's arguments (a JSON tab decides them when its process starts, from the setting then).
+pub const PROMPT_SUGGESTIONS_FLAG: &str = "--prompt-suggestions";
+pub const PROMPT_SUGGESTIONS_VAR: (&str, &str) = ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "true");
+
+/// File checkpointing for a JSON-mode process, as the Agent SDK's `enableFileCheckpointing` asks
+/// for it: Claude Code backs files up before it changes them, so Chat's rewind can restore them
+/// (`rewind_files`). The terminal does this by itself (`fileCheckpointingEnabled`, on by default);
+/// under `-p` it is off without this variable (recorded with 2.1.333, docs/JSON-MODE.md, "Rewind").
+pub const FILE_CHECKPOINTING: (&str, &str) = ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true");
 
 /// `claude auth login` for the account, in a terminal.
 pub fn login(roots: &Roots, config: &Config, account: &str) -> Result<Launch, Refusal> {

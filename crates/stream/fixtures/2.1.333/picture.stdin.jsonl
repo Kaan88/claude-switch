@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"req_1_75a8fcda","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC"}},{"type":"text","text":"What colour is this picture? Reply with one word."}]},"parent_tool_use_id":null,"session_id":"","uuid":"2057a0ed-1ed2-4178-a6ee-f96ab401241d"}

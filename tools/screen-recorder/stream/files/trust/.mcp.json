@@ -1,0 +1,12 @@
+{
+ "mcpServers": {
+  "probe": {
+   "command": "cmd",
+   "args": [
+    "/c",
+    "exit",
+    "0"
+   ]
+  }
+ }
+}

@@ -1,0 +1,1243 @@
+//! Chat in a stream tab, with a `Fake` link standing in for Claude Code's process: the demo's
+//! Chat pane, its terminal empty, its program the fake.
+use super::*;
+use crate::state::AppState;
+use crate::stream_tab::StreamTab;
+use claude_switch_stream::child::Link;
+use claude_switch_stream::fake::Fake;
+use claude_switch_stream::wire::{Answer, Outgoing, Part, Request, TERMINAL_NO};
+use std::sync::Arc;
+
+const SID: &str = "00000000-0000-4000-8000-0000000000aa";
+
+/// The demo's tab made a stream tab over a fake process; the fake, to push lines and read sends.
+fn stream_app() -> (AppState, Arc<Fake>) {
+    let mut app = super::super::tests::demo();
+    let fake = Arc::new(Fake::new());
+    let link: Arc<dyn Link + Sync> = fake.clone();
+    let tab = app.tabs.shown_mut().unwrap();
+    tab.term = crate::term::Term::empty((80, 24));
+    tab.term.program = Some(link.clone());
+    tab.stream = Some(StreamTab::new(link, Some(SID.into()), None));
+    (app, fake)
+}
+
+fn tab(app: &mut AppState) -> &mut Tab {
+    app.tabs.shown_mut().unwrap()
+}
+
+fn drain(app: &mut AppState) {
+    let t = tab(app);
+    super::drain(t, Instant::now(), true, true);
+}
+
+/// The id of the initialize request the session wrote.
+fn initialize_id(app: &mut AppState, fake: &Fake) -> String {
+    drain(app);
+    fake.take_sent()
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::Request { request_id, body: Request::Initialize } => Some(request_id),
+            _ => None,
+        })
+        .expect("initialize is the first line")
+}
+
+fn reply_initialize(app: &mut AppState, fake: &Fake, id: &str) {
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"claude_code_version":"2.1.333"}}}}}}"#
+    ));
+    drain(app);
+}
+
+/// The initialize request the session wrote, answered as 2.1.333 answers it.
+fn answer_initialize(app: &mut AppState, fake: &Fake) {
+    let id = initialize_id(app, fake);
+    reply_initialize(app, fake, &id);
+}
+
+fn says(fake: &Fake) -> Vec<(String, String)> {
+    fake.take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Say { uuid, content: Content::Text(t) } => Some((uuid, t)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_send_while_starting_waits_then_goes_once_and_the_gate_follows_the_turn() {
+    let (mut app, fake) = stream_app();
+    let init = initialize_id(&mut app, &fake);
+    let gate = |app: &mut AppState| tab(app).pane.as_ref().unwrap().chat.stream_gate;
+    assert_eq!(gate(&mut app), Some((Gate::Check, Some(Reason::Starting))));
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("hello\nthere");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text.is_empty(), "the box is free at once");
+    drain(&mut app);
+    assert!(says(&fake).is_empty(), "held until Claude Code answered initialize");
+    reply_initialize(&mut app, &fake, &init);
+    let sent = says(&fake);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, "hello\nthere", "text as typed");
+    assert_eq!(gate(&mut app), Some((Gate::Ready, None)));
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{}"]}}"#,
+        sent[0].0
+    ));
+    drain(&mut app);
+    assert_eq!(gate(&mut app), Some((Gate::Running, None)));
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","user_message_uuids":["{}"]}}"#,
+        sent[0].0
+    ));
+    drain(&mut app);
+    assert_eq!(gate(&mut app), Some((Gate::Ready, None)));
+    assert!(tab(&mut app).stream.as_ref().unwrap().session.at_rest());
+}
+
+#[test]
+fn a_message_during_a_turn_is_written_at_once_and_stop_names_the_turn() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("first");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let first = says(&fake).remove(0).0;
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"]}}"#
+    ));
+    drain(&mut app);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("second");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    assert_eq!(says(&fake).len(), 1, "Claude Code queues it; Chat does not hold it");
+    AppState::chat_stop(tab(&mut app), Instant::now());
+    drain(&mut app);
+    let stop = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Request { body: Request::Interrupt { turn, spare_background, cancel_queued }, .. } => {
+            Some((turn, spare_background, cancel_queued))
+        }
+        _ => None,
+    });
+    assert_eq!(stop, Some((vec![first], true, true)), "only the turn, background spared, queue back in the box");
+}
+
+#[test]
+fn a_request_is_answered_by_its_id_and_a_plain_no_is_the_terminals() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"mkdir x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}"#;
+    fake.push(ask);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.stream_gate, Some((Gate::Check, Some(Reason::Approval))));
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), super::super::question::Hit::Option(1)));
+    let answer = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Answer { request_id, answer: Answer::Allow { grant, .. } } => Some((request_id, grant.len())),
+        _ => None,
+    });
+    assert_eq!(answer, Some(("r1".into(), 1)), "the second choice grants the suggestion");
+    assert!(!super::super::question::press(tab(&mut app), Instant::now(), super::super::question::Hit::Option(0)));
+    assert!(fake.take_sent().is_empty(), "a click on a request no longer asked sends nothing");
+    fake.push(&ask.replace("r1", "r2"));
+    drain(&mut app);
+    super::super::question::press(tab(&mut app), Instant::now(), super::super::question::Hit::Escape);
+    let deny = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Answer { answer: Answer::Deny { message, interrupt }, .. } => Some((message, interrupt)),
+        _ => None,
+    });
+    assert_eq!(deny, Some((TERMINAL_NO.to_owned(), true)));
+}
+
+#[test]
+fn a_terminal_only_command_is_refused_and_others_go_as_text() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    AppState::submit_slash(tab(&mut app), Instant::now(), "/vim", false);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(TERMINAL_ONLY));
+    AppState::submit_slash(tab(&mut app), Instant::now(), "/rewind", false);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(REWIND_FROM_MESSAGE));
+    assert!(says(&fake).is_empty());
+    AppState::submit_slash(tab(&mut app), Instant::now(), "/context", false);
+    assert_eq!(says(&fake)[0].1, "/context");
+}
+
+#[test]
+fn the_process_ending_ends_the_tab_and_refuses_sends() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    assert!(tab(&mut app).term.running(), "the tab's program is the stream process");
+    fake.end(Some(1));
+    drain(&mut app);
+    let t = tab(&mut app);
+    assert!(!t.term.running() && t.term.ended.is_some());
+    assert_eq!(t.pane.as_ref().unwrap().chat.stream_gate, Some((Gate::Ended, Some(Reason::Ended))));
+    t.pane.as_mut().unwrap().chat.editor.insert("late");
+    AppState::chat_send(t, Instant::now(), false);
+    assert!(says(&fake).is_empty());
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "late", "the draft stays");
+}
+
+#[test]
+fn an_unrecorded_version_ends_the_stream_with_a_notice() {
+    let (mut app, fake) = stream_app();
+    drain(&mut app);
+    let id = fake
+        .take_sent()
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::Request { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"claude_code_version":"9.9.9"}}}}}}"#
+    ));
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(UNRECORDED));
+    assert!(fake.was_left(), "nothing is sent to it; it is asked to leave");
+}
+
+#[test]
+fn a_message_typed_while_starting_never_reaches_an_unrecorded_version_and_comes_back() {
+    let (mut app, fake) = stream_app();
+    let id = initialize_id(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("typed while starting");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"claude_code_version":"9.9.9"}}}}}}"#
+    ));
+    drain(&mut app);
+    assert!(says(&fake).is_empty(), "nothing is written to a version not checked");
+    assert!(fake.was_left());
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.editor.text, "typed while starting", "back in the box");
+    assert_eq!(chat.error, Some(UNRECORDED));
+}
+
+#[test]
+fn a_start_with_no_answer_says_so_gives_the_text_back_and_a_late_answer_still_starts_it() {
+    let (mut app, fake) = stream_app();
+    let id = initialize_id(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("hello");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let late = Instant::now() + claude_switch_stream::session::REPLY_TIME * 7;
+    super::drain(tab(&mut app), late, true, true);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, Some(NOT_STARTED_IN_TIME));
+    assert_eq!(chat.editor.text, "hello");
+    // The answer comes after all: the tab starts, and nothing is sent that the user did not
+    // send again.
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"claude_code_version":"2.1.333"}}}}}}"#
+    ));
+    super::drain(tab(&mut app), late, true, true);
+    assert!(says(&fake).is_empty());
+    let gate = tab(&mut app).pane.as_ref().unwrap().chat.stream_gate;
+    assert_eq!(gate, Some((Gate::Ready, None)));
+}
+
+#[test]
+fn a_reset_follows_the_new_session() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    fake.push(&format!(r#"{{"type":"conversation_reset","trigger":"clear","session_id":"{SID}"}}"#));
+    let new = "00000000-0000-4000-8000-0000000000bb";
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{new}"}}"#));
+    drain(&mut app);
+    let t = tab(&mut app);
+    assert_eq!(t.stream.as_ref().unwrap().session.session(), Some(new));
+}
+
+#[test]
+fn the_setting_off_or_the_demo_never_opens_a_stream_tab() {
+    let mut app = super::super::tests::demo();
+    let l = claude_switch_core::Launch {
+        program: "claude".into(),
+        args: Vec::new(),
+        cwd: Some(std::env::temp_dir()),
+        env: Default::default(),
+        env_remove: Vec::new(),
+        place: claude_switch_core::Place::Terminal,
+        label: String::new(),
+    };
+    assert!(!app.stream_wanted(&l, Some("main"), None), "off by default");
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    assert!(!app.stream_wanted(&l, Some("main"), None), "never in the demo");
+}
+
+/// The demo's tab made a stream tab that has not started, in `folder`; the fake its start uses.
+fn waiting_app(folder: &std::path::Path) -> (AppState, u64, Arc<Fake>) {
+    let mut app = super::super::tests::demo();
+    let fake = Arc::new(Fake::new());
+    app.streams.fake = Some(fake.clone());
+    let tab = app.tabs.shown_mut().unwrap();
+    tab.term = crate::term::Term::empty((80, 24));
+    tab.account = Some("main".into());
+    let spawn = claude_switch_stream::child::Spawn::default();
+    tab.stream = Some(StreamTab::waiting(spawn, folder.to_owned(), Some(SID.into()), None));
+    let id = tab.id;
+    (app, id, fake)
+}
+
+fn started(fake: &Fake) -> bool {
+    fake.take_sent().iter().any(|o| matches!(o, Outgoing::Request { body: Request::Initialize, .. }))
+}
+
+#[test]
+fn a_folder_claude_code_does_not_trust_waits_for_switchs_own_question() {
+    let folder = std::env::temp_dir().join("cs-untrusted-folder");
+    let (mut app, id, fake) = waiting_app(&folder);
+    assert!(!app.drain_stream_tabs(Instant::now()) || app.dialog.is_some());
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::TrustFolder(t), .. }) if *t == id),
+        "Switch asks before anything starts"
+    );
+    assert!(!started(&fake) && !tab(&mut app).term.running());
+    // Enter is not Start: Cancel is the default button.
+    let enter = mdshared_ui::keys::KeyName::Enter;
+    crate::dialogs::key(&mut app, Instant::now(), &enter, Default::default(), None);
+    assert!(app.dialog.is_none() && !started(&fake), "Enter cancelled; nothing started");
+    // No: nothing starts, and nothing asks again by itself.
+    app.dialog = None;
+    app.confirm_stream_trust(id, false);
+    app.drain_stream_tabs(Instant::now());
+    assert!(app.dialog.is_none() && !started(&fake));
+    // Send asks again and keeps the text.
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("hello");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "hello");
+    app.drain_stream_tabs(Instant::now());
+    assert!(app.dialog.is_some(), "asked again");
+    app.dialog = None;
+    app.confirm_stream_trust(id, true);
+    assert!(app.config.chat.trusts(&folder), "the answer is kept in Switch's settings");
+    assert!(started(&fake), "and Claude Code starts");
+    assert!(tab(&mut app).term.running());
+}
+
+#[test]
+fn a_waiting_tab_asks_for_suggestions_as_the_setting_is_when_it_starts_not_when_it_was_made() {
+    let folder = std::env::temp_dir().join("cs-trusted-folder-suggest");
+    let flag = |app: &AppState| {
+        let spawn = app.streams.spawned.as_ref().expect("started");
+        let var = spawn.env.iter().any(|(k, v)| k == "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION" && v == "true");
+        (spawn.args.iter().any(|a| a == "--prompt-suggestions"), var)
+    };
+    // A waiting tab's launch carries no flag (`build_stream` adds none); off at the start, nothing
+    // is asked for.
+    let (mut app, _id, _fake) = waiting_app(&folder);
+    app.config.chat.trust(&folder);
+    app.config.chat.prompt_suggestions = false;
+    app.drain_stream_tabs(Instant::now());
+    assert_eq!(flag(&app), (false, false));
+    assert!(!tab(&mut app).stream.as_ref().unwrap().suggestions);
+    // On at the start (turned on after the tab was made): asked for, and shown.
+    let (mut app, _id, _fake) = waiting_app(&folder);
+    app.config.chat.trust(&folder);
+    app.config.chat.prompt_suggestions = true;
+    app.drain_stream_tabs(Instant::now());
+    assert_eq!(flag(&app), (true, true));
+    assert!(tab(&mut app).stream.as_ref().unwrap().suggestions);
+}
+
+#[test]
+fn a_restored_tab_in_a_trusted_folder_starts_when_shown() {
+    let folder = std::env::temp_dir().join("cs-trusted-folder");
+    let (mut app, _id, fake) = waiting_app(&folder);
+    app.config.chat.trust(&folder);
+    assert!(!started(&fake), "nothing runs before it is shown");
+    app.drain_stream_tabs(Instant::now());
+    assert!(app.dialog.is_none(), "no question for a trusted folder");
+    assert!(started(&fake));
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.stream_gate, Some((Gate::Check, Some(Reason::Starting))));
+}
+
+/// A started stream tab at rest, with what sleeping and moving check: its session verified, its
+/// transcript read, nothing pending.
+fn resting_app() -> (AppState, Arc<Fake>, u64) {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    // A pane with an empty conversation: the demo's transcript has background work in it.
+    let root = std::env::temp_dir();
+    let mut fresh = app.new_session_pane(crate::view::model::Source::File(root.join("cs-rest.jsonl")), root);
+    fresh.chat.enabled = true;
+    let t = tab(&mut app);
+    t.pane = Some(fresh);
+    t.session = Some(SID.into());
+    t.resume_id = Some(SID.into());
+    t.account = Some("main".into());
+    t.cwd = Some(std::env::temp_dir());
+    let pane = t.pane.as_mut().unwrap();
+    pane.model.loaded = true;
+    pane.model.chat.pending = None;
+    pane.chat.demo = false;
+    pane.chat.identity_unverified = false;
+    pane.chat.awaiting_transcript = false;
+    // The transcript sample counts as current (as for the tests' scripted screens).
+    pane.chat.scripted = true;
+    if let Some(m) = pane.verified_transcript().and_then(|p| std::fs::symlink_metadata(p).ok()) {
+        pane.model.chat.sample = Some((m.len(), m.modified().unwrap()));
+    }
+    let id = t.id;
+    (app, fake, id)
+}
+
+#[test]
+fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mode() {
+    let (mut app, fake, id) = resting_app();
+    fake.push(r#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#);
+    drain(&mut app);
+    let now = Instant::now();
+    assert_eq!(app.sleep_hold(id, now), None, "at rest, nothing to lose");
+    app.tabs.active = None;
+    app.sleep_tab(id, now);
+    assert!(fake.was_left(), "the clean end: stdin closed");
+    let carry = app.tabs.get(id).unwrap().memory.asleep().map(|a| (a.carry.clone(), a.moving));
+    assert_eq!(carry, Some((vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()], false)));
+    app.drain_stream_tabs(now);
+    assert_eq!(app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.error, None, "sleeping is not an end");
+    app.finish_leaving(now);
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.stream.is_none() && t.term.program.is_none(), "gone: the tab holds no process");
+    assert!(!t.term.running());
+}
+
+#[test]
+fn a_json_tab_keeps_chat_while_a_turn_runs_and_says_why() {
+    let (mut app, fake, _id) = resting_app();
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}"}}"#));
+    drain(&mut app);
+    app.set_chat_layout(false);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert!(chat.enabled, "the layout stays");
+    assert_eq!(chat.error, Some(not_moved_text("a turn runs")));
+    assert!(!fake.was_left());
+}
+
+fn not_moved_text(why: &str) -> &'static str {
+    crate::stream_tab::not_moved_for_test(why, true)
+}
+
+#[test]
+fn the_terminal_layout_moves_a_resting_json_tab_once_its_process_is_gone() {
+    let (mut app, fake, id) = resting_app();
+    let now = Instant::now();
+    app.set_chat_layout(false);
+    let t = app.tabs.get(id).unwrap();
+    assert!(!t.pane.as_ref().unwrap().chat.enabled);
+    assert!(fake.was_left(), "the old process is asked to leave first");
+    assert_eq!(t.memory.asleep().map(|a| a.moving), Some(true), "a move: shown, and it wakes at once");
+    assert!(app.memory_look.is_some_and(|at| at <= now + std::time::Duration::from_secs(1)));
+    app.finish_leaving(now);
+    assert!(app.tabs.get(id).unwrap().stream.is_none(), "never two processes: the old one is gone first");
+}
+
+#[test]
+fn a_json_tab_that_never_started_moves_without_ending_anything() {
+    let folder = std::env::temp_dir().join("cs-never-started");
+    let (mut app, id, fake) = waiting_app(&folder);
+    tab(&mut app).resume_id = Some(SID.into());
+    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().chat.enabled = true;
+    app.set_chat_layout(false);
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.stream.is_none() && t.memory.asleep().is_some_and(|a| a.moving));
+    assert!(!started(&fake) && !fake.was_left());
+}
+
+#[test]
+fn a_hidden_waiting_tab_does_not_start() {
+    let folder = std::env::temp_dir().join("cs-trusted-folder-2");
+    let (mut app, id, fake) = waiting_app(&folder);
+    app.config.chat.trust(&folder);
+    let other = app.tabs.open(
+        crate::tabs::NewTab { label: "other".into(), color: [0; 3], session: None, account: None },
+        crate::term::Term::empty((80, 24)),
+    );
+    assert_eq!(app.tabs.active, Some(other));
+    app.drain_stream_tabs(Instant::now());
+    assert!(!started(&fake), "a hidden restored tab stays asleep (owner, Q8)");
+    app.tabs.activate(id);
+    app.drain_stream_tabs(Instant::now());
+    assert!(started(&fake));
+}
+
+#[test]
+fn a_tick_with_no_news_from_the_process_touches_nothing() {
+    // The Chat tick also runs after every key: a stream tab must cost it one atomic read.
+    let (mut app, fake) = stream_app();
+    let now = Instant::now();
+    app.drain_stream_tabs(now);
+    let logged = |app: &mut AppState| tab(app).stream.as_ref().unwrap().log.entries().count();
+    let before = logged(&mut app);
+    assert!(!app.drain_stream_tabs(now + std::time::Duration::from_millis(10)));
+    assert_eq!(logged(&mut app), before, "nothing read, nothing written");
+    fake.push(r#"{"type":"system","subtype":"status","status":null,"permissionMode":"default"}"#);
+    app.drain_stream_tabs(now + std::time::Duration::from_millis(20));
+    assert_eq!(logged(&mut app), before + 1, "news is read at once");
+}
+
+#[test]
+fn a_pasted_picture_goes_as_an_image_block_after_the_text() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.editor.insert("what colour?");
+    chat.chips.push(super::super::Chip::Clipboard(super::super::clipboard::Picture::sample_png(255)));
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let parts = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Say { content: Content::Parts(parts), .. } => Some(parts),
+        _ => None,
+    });
+    let parts = parts.expect("one message with its picture");
+    assert_eq!(parts[0], Part::Text("what colour?".into()));
+    assert!(
+        matches!(&parts[1], Part::Image { media_type, data } if media_type == "image/png" && data.starts_with("iVBOR"))
+    );
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.chips.is_empty(), "the box is free");
+}
+
+#[test]
+fn the_mode_chip_asks_for_the_next_mode_and_shows_what_the_stream_says() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    AppState::chat_mode(tab(&mut app), Instant::now());
+    let asked = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Request { body: Request::SetPermissionMode { mode }, .. } => Some(mode),
+        _ => None,
+    });
+    assert_eq!(asked.as_deref(), Some("acceptEdits"), "nothing typed: a request");
+    fake.push(r#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Accept edits");
+}
+
+#[test]
+fn a_tab_rename_is_a_request_not_a_typed_command() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    t.session = Some(SID.into());
+    t.cli_rename = Some(crate::tabs::CliRename::new(SID, "Parser work"));
+    let id = t.id;
+    let now = Instant::now();
+    assert!(app.cli_rename_tick(now, true));
+    let asked = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Request { body: Request::RenameSession { title }, .. } => Some(title),
+        _ => None,
+    });
+    assert_eq!(asked.as_deref(), Some("Parser work"));
+    assert!(app.tabs.get(id).unwrap().cli_rename.is_none(), "done: the stream's title change follows");
+}
+
+/// A turn running for `first`, then `texts` sent into it; their uuids.
+fn queued_app(texts: &[&str], init_caps: &str) -> (AppState, Arc<Fake>, Vec<String>) {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("first");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let first = says(&fake).remove(0).0;
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"],"capabilities":{init_caps}}}"#
+    ));
+    drain(&mut app);
+    let mut uuids = Vec::new();
+    for text in texts {
+        tab(&mut app).pane.as_mut().unwrap().chat.editor.insert(text);
+        AppState::chat_send(tab(&mut app), Instant::now(), false);
+        uuids.push(says(&fake).remove(0).0);
+    }
+    (app, fake, uuids)
+}
+
+fn shown(app: &mut AppState) -> crate::view::chat::QueuedShown {
+    let chat = &mut tab(app).pane.as_mut().unwrap().chat;
+    // What paint does: the bubbles drawn, and the uuids a click names.
+    chat.queued_painted = chat.stream_queued.iter().map(|q| q.uuid.clone()).collect();
+    chat.queued_shown()
+}
+
+#[test]
+fn messages_sent_into_a_turn_show_as_bubbles_until_their_turn_takes_them() {
+    let (mut app, fake, uuids) = queued_app(&["second", "third"], "[]");
+    let s = shown(&mut app);
+    let texts: Vec<_> = s.messages.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(texts, ["second", "third"]);
+    assert!(s.each.iter().all(|e| !e.send_now && !e.asked), "no Send now: the version did not list it");
+    fake.push(&format!(
+        r#"{{"type":"command_lifecycle","command_uuid":"{}","state":"started","uuid":"x","session_id":"{SID}"}}"#,
+        uuids[0]
+    ));
+    drain(&mut app);
+    assert_eq!(shown(&mut app).messages.len(), 1, "the transcript shows the one its turn took");
+}
+
+#[test]
+fn cancel_on_one_bubble_takes_back_only_that_message_and_its_text_comes_back() {
+    let (mut app, fake, uuids) = queued_app(&["second", "third"], "[]");
+    shown(&mut app);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("draft");
+    super::queued_action(tab(&mut app), Instant::now(), 0, false);
+    let (id, uuid) = fake
+        .take_sent()
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::Request { request_id, body: Request::CancelMessage { message_uuid } } => {
+                Some((request_id, message_uuid))
+            }
+            _ => None,
+        })
+        .expect("a cancel by uuid");
+    assert_eq!(uuid, uuids[0]);
+    assert!(shown(&mut app).each[0].asked, "not offered again while it is on its way");
+    super::queued_action(tab(&mut app), Instant::now(), 0, false);
+    assert!(fake.take_sent().is_empty(), "a second click sends nothing");
+    fake.push(&format!(
+        r#"{{"type":"command_lifecycle","command_uuid":"{uuid}","state":"cancelled","uuid":"x","session_id":"{SID}"}}"#
+    ));
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"cancelled":true,"message_uuid":"{uuid}"}}}}}}"#
+    ));
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "second\n\ndraft");
+    let s = shown(&mut app);
+    assert_eq!(s.messages.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["third"]);
+}
+
+#[test]
+fn send_now_on_one_bubble_names_that_message_only() {
+    let (mut app, fake, uuids) = queued_app(&["second", "third"], r#"["interrupt_send_now_v1"]"#);
+    let s = shown(&mut app);
+    assert!(s.each.iter().all(|e| e.send_now));
+    super::queued_action(tab(&mut app), Instant::now(), 1, true);
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 1, "one request, nothing else written");
+    assert!(
+        matches!(&sent[0], Outgoing::Request { body: Request::SendNow { message_uuid }, .. } if *message_uuid == uuids[1])
+    );
+    let s = shown(&mut app);
+    assert!(!s.each[0].asked && s.each[1].asked);
+}
+
+#[test]
+fn a_click_names_the_bubble_drawn_not_one_that_moved_into_its_place() {
+    let (mut app, fake, uuids) = queued_app(&["second", "third"], "[]");
+    shown(&mut app);
+    // The first was taken by its turn after the frame: the click on row 0 named it.
+    fake.push(&format!(
+        r#"{{"type":"command_lifecycle","command_uuid":"{}","state":"started","uuid":"x","session_id":"{SID}"}}"#,
+        uuids[0]
+    ));
+    drain(&mut app);
+    super::queued_action(tab(&mut app), Instant::now(), 0, false);
+    assert!(fake.take_sent().is_empty(), "\"third\" is not cancelled by a click on \"second\"");
+}
+
+/// An in-place handover of the tab's session, at its first step.
+fn handover_job(saved: &std::path::Path) -> crate::handover_in_place::InPlace {
+    crate::handover_in_place::InPlace {
+        from_session: SID.into(),
+        from_name: "Old".into(),
+        name: "Old · continued".into(),
+        prompt: "Read the handover file first.".into(),
+        saved: saved.to_owned(),
+        file_prompt: true,
+        cwd: std::env::temp_dir(),
+        basis: u64::MAX,
+        pending_auto: None,
+        auto_basis: None,
+        stage: crate::handover_in_place::Stage::Clear,
+        since: Instant::now(),
+        delete_original: false,
+        goal: None,
+        token: crate::handover_in_place::token(),
+        seen: Default::default(),
+        linked: None,
+    }
+}
+
+fn read_ask(id: &str, path: &str) -> String {
+    let path = serde_json::to_string(path).unwrap();
+    format!(
+        r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"can_use_tool","tool_name":"Read","input":{{"file_path":{path}}}}}}}"#
+    )
+}
+
+#[test]
+fn a_handover_in_place_waits_for_rest_then_clears_follows_and_sends_its_first_message_once() {
+    use crate::handover_in_place::Stage;
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    // A pane on a transcript in a project folder, so that the reset's new session can be followed.
+    let config = std::env::temp_dir().join(format!("jm-in-place-{}", std::process::id()));
+    let cwd = config.join("work");
+    let project = crate::view::model::project(&config, &cwd);
+    std::fs::create_dir_all(&project).unwrap();
+    let file = project.join(format!("{SID}.jsonl"));
+    std::fs::write(&file, "").unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(file), cwd);
+    pane.chat.enabled = true;
+    // What `stream_identity` sets once the tab's transcript exists.
+    pane.chat.identity_unverified = false;
+    tab(&mut app).pane = Some(pane);
+    let id = tab(&mut app).id;
+    tab(&mut app).resume_id = Some(SID.into());
+    let saved = std::env::temp_dir().join("jm-handover-in-place.md");
+    tab(&mut app).in_place = Some(handover_job(&saved));
+    // A turn runs: no /clear under it.
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("busy");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let busy = says(&fake).remove(0).0;
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{busy}"]}}"#));
+    drain(&mut app);
+    app.in_place_tick(Instant::now());
+    assert!(says(&fake).is_empty(), "never during a turn");
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","user_message_uuids":["{busy}"]}}"#
+    ));
+    drain(&mut app);
+    // At rest, and in a tab that is not the one shown: nothing brings it to the front.
+    app.in_place_tick(Instant::now());
+    let sent = says(&fake);
+    assert_eq!(sent.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["/clear"]);
+    assert_eq!(app.tabs.get(id).unwrap().in_place.as_ref().unwrap().stage, Stage::Follow);
+    // The reset, then the new session's init: the tab follows, and the first message goes once.
+    let new = "00000000-0000-4000-8000-0000000000cc";
+    // Claude Code writes the new session's transcript at once (Stage 0: `derived-from` first).
+    std::fs::write(
+        project.join(format!("{new}.jsonl")),
+        format!(
+            "{{\"type\":\"derived-from\",\"sessions\":[{{\"id\":\"{SID}\",\"via\":\"clear\"}}]}}
+"
+        ),
+    )
+    .unwrap();
+    fake.push(&format!(r#"{{"type":"conversation_reset","trigger":"clear","session_id":"{SID}"}}"#));
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{new}"}}"#));
+    fake.push(&format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{new}"}}"#));
+    drain(&mut app);
+    assert_eq!(tab(&mut app).resume_id.as_deref(), Some(new));
+    // The new session's transcript is read by the pane's worker before the first message goes.
+    let mut first: Vec<String> = Vec::new();
+    for _ in 0..300 {
+        if let Some(pane) = tab(&mut app).pane.as_mut() {
+            pane.model.collect();
+        }
+        app.in_place_tick(Instant::now());
+        first.extend(says(&fake).into_iter().map(|(_, t)| t));
+        if tab(&mut app).in_place.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(first, ["Read the handover file first."], "the handover, once, as the first message");
+    assert!(tab(&mut app).in_place.is_none(), "done");
+    let _ = std::fs::remove_dir_all(&config);
+}
+
+#[test]
+fn the_handovers_one_read_of_its_file_is_allowed_once_and_any_other_is_shown() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let saved = std::env::temp_dir().join("jm-handover-read.md");
+    let t = tab(&mut app);
+    t.resume_id = Some(SID.into());
+    let read = crate::view::chat::in_place::FirstRead::for_test(SID, &saved, "Read it.");
+    t.pane.as_mut().unwrap().chat.handover_read = Some(read);
+    // Another file: shown as a card, not answered.
+    fake.push(&read_ask("r0", "C:/elsewhere/secret.md"));
+    drain(&mut app);
+    assert!(fake.take_sent().iter().all(|o| !matches!(o, Outgoing::Answer { .. })));
+    assert!(tab(&mut app).stream.as_ref().unwrap().session.ask("r0").is_some());
+    tab(&mut app).stream.as_mut().unwrap().session.deny("r0", None);
+    fake.take_sent();
+    // The saved file, spelled with forward slashes: allowed by its id.
+    fake.push(&read_ask("r1", &saved.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")));
+    drain(&mut app);
+    let answered: Vec<_> = fake
+        .take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Answer { request_id, answer: Answer::Allow { .. } } => Some(request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, ["r1"]);
+    // Once: a second Read of the same file is the user's to answer.
+    fake.push(&read_ask("r2", &saved.to_string_lossy()));
+    drain(&mut app);
+    assert!(fake.take_sent().is_empty());
+    assert!(tab(&mut app).stream.as_ref().unwrap().session.ask("r2").is_some());
+}
+
+#[test]
+fn a_handover_in_place_never_clears_while_background_work_runs() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    t.resume_id = Some(SID.into());
+    t.in_place = Some(handover_job(&std::env::temp_dir().join("jm-handover-bg.md")));
+    t.pane.as_mut().unwrap().model.shells.push(claude_switch_core::transcript::BackgroundShell {
+        tool: claude_switch_core::transcript::ItemId { offset: 5, block: 0 },
+        id: "b1".into(),
+        command: "npm run dev".into(),
+        output: String::new(),
+        status: claude_switch_core::transcript::ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    // The card learns of the shell at the next drain, as it does from the transcript.
+    fake.push(r#"{"type":"system","subtype":"background_tasks_changed"}"#);
+    drain(&mut app);
+    for _ in 0..3 {
+        app.in_place_tick(Instant::now());
+    }
+    assert!(says(&fake).is_empty(), "no /clear while a background shell runs");
+    let stage = tab(&mut app).in_place.as_ref().map(|j| j.stage);
+    assert_eq!(stage, Some(crate::handover_in_place::Stage::Clear));
+}
+
+/// A JSON tab on a transcript of two turns whose prompts have uuids (`u1`, `u2`), read. The
+/// folder, to remove at the end.
+fn rewind_app() -> (AppState, Arc<Fake>, std::path::PathBuf) {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("jm-rewind-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{SID}.jsonl"));
+    let row = |v: serde_json::Value| format!("{v}\n");
+    let text = row(
+        serde_json::json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"one"}}),
+    ) + &row(
+        serde_json::json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"content":[{"type":"text","text":"first"}],"stop_reason":"end_turn"}}),
+    ) + &row(
+        serde_json::json!({"type":"user","uuid":"u2","parentUuid":"a1","message":{"role":"user","content":"two"}}),
+    ) + &row(
+        serde_json::json!({"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"content":[{"type":"text","text":"second"}],"stop_reason":"end_turn"}}),
+    );
+    std::fs::write(&file, text).unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(file), dir.clone());
+    pane.chat.enabled = true;
+    pane.chat.identity_unverified = false;
+    tab(&mut app).pane = Some(pane);
+    for _ in 0..300 {
+        let pane = tab(&mut app).pane.as_mut().unwrap();
+        pane.model.poll();
+        pane.model.collect();
+        if pane.model.items.len() >= 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (app, fake, dir)
+}
+
+/// The item of the prompt that reads `text`.
+fn prompt_item(app: &mut AppState, text: &str) -> claude_switch_core::transcript::ItemId {
+    let items = &tab(app).pane.as_ref().unwrap().model.items;
+    *items
+        .iter()
+        .find(|(_, i)| matches!(&i.kind, claude_switch_core::transcript::ItemKind::Prompt { text: t, .. } if t == text))
+        .expect("the prompt is read")
+        .0
+}
+
+/// The rewind requests written since the last look, with their ids.
+fn rewinds(fake: &Fake) -> Vec<(String, Request)> {
+    fake.take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Request {
+                request_id,
+                body: body @ (Request::RewindFiles { .. } | Request::RewindConversation { .. }),
+            } => Some((request_id, body)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reply(app: &mut AppState, fake: &Fake, id: &str, response: &str) {
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{response}}}}}"#
+    ));
+    drain(app);
+}
+
+/// The rewind card's error, choices and body rows.
+fn rewind_card(app: &mut AppState) -> Option<super::super::question::RewindProbe> {
+    tab(app).pane.as_ref().unwrap().chat.question.rewind_card()
+}
+
+#[test]
+fn a_rewind_previews_the_files_restores_them_then_the_conversation_and_puts_the_prompt_back() {
+    use super::super::question::Hit;
+    let (mut app, fake, dir) = rewind_app();
+    let id = tab(&mut app).id;
+    let item = prompt_item(&mut app, "two");
+    assert!(app.rewind_from_menu(id, item, Instant::now()));
+    // The dry run names the prompt by its transcript uuid.
+    let sent = rewinds(&fake);
+    let [(preview, Request::RewindFiles { user_message_id, dry_run: true })] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!(user_message_id, "u2");
+    drain(&mut app);
+    assert_eq!(
+        tab(&mut app).pane.as_ref().unwrap().chat.stream_gate,
+        Some((Gate::Check, Some(Reason::Rewinding))),
+        "nothing is sent while a rewind is on its way"
+    );
+    reply(
+        &mut app,
+        &fake,
+        preview,
+        r#"{"canRewind":true,"filesChanged":["C:\\w\\notes.txt"],"insertions":1,"deletions":2}"#,
+    );
+    let (_, _, choices, body) = rewind_card(&mut app).expect("the card offers the choices");
+    assert_eq!(choices, ["Restore code and conversation", "Restore conversation", "Restore code", "Never mind"]);
+    assert!(body.iter().any(|row| row.contains("+1 -2 in notes.txt")), "{body:?}");
+    assert!(rewinds(&fake).is_empty(), "nothing goes without a click");
+    // At the click, a new dry run first; it says what the shown one said. Then the files, then
+    // the conversation, naming the newest prompt Chat shows.
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("draft");
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
+    let sent = rewinds(&fake);
+    let [(check, Request::RewindFiles { dry_run: true, .. })] = &sent[..] else { panic!("{sent:?}") };
+    reply(
+        &mut app,
+        &fake,
+        check,
+        r#"{"canRewind":true,"filesChanged":["C:\\w\\notes.txt"],"insertions":1,"deletions":2}"#,
+    );
+    let sent = rewinds(&fake);
+    let [(files, Request::RewindFiles { user_message_id, dry_run: false })] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!(user_message_id, "u2");
+    reply(&mut app, &fake, files, r#"{"canRewind":true,"skippedLinks":0}"#);
+    let sent = rewinds(&fake);
+    let [(conversation, Request::RewindConversation { target, last_seen })] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!((target.as_str(), last_seen.as_str()), ("u2", "u2"));
+    reply(
+        &mut app,
+        &fake,
+        conversation,
+        r#"{"rewound":true,"targetMessageUuid":"u2","prefillText":"two","precedingAssistantUuid":"a1"}"#,
+    );
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert!(chat.question.rewind_card().is_none(), "done");
+    assert_eq!(chat.editor.text, "two\n\ndraft", "the prompt back in the box, before the draft");
+    assert!(chat.error.is_some_and(|e| e.contains("the files are back")), "{:?}", chat.error);
+    assert_eq!(chat.stream_gate, Some((Gate::Ready, None)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rewind_waits_for_rest_and_background_work_and_says_why_claude_code_refused() {
+    use super::super::question::Hit;
+    let (mut app, fake, dir) = rewind_app();
+    let id = tab(&mut app).id;
+    let item = prompt_item(&mut app, "one");
+    // A turn runs: refused, nothing written.
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("go");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let busy = says(&fake).remove(0).0;
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{busy}"]}}"#));
+    drain(&mut app);
+    app.rewind_from_menu(id, item, Instant::now());
+    assert!(rewinds(&fake).is_empty());
+    let (failed, error, _, _) = rewind_card(&mut app).unwrap();
+    assert!(failed && error.is_some_and(|e| e.contains("busy")), "{error:?}");
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","user_message_uuids":["{busy}"]}}"#
+    ));
+    drain(&mut app);
+    // A background shell runs: refused.
+    tab(&mut app).pane.as_mut().unwrap().model.shells.push(claude_switch_core::transcript::BackgroundShell {
+        tool: claude_switch_core::transcript::ItemId { offset: 5, block: 0 },
+        id: "b1".into(),
+        command: "npm run dev".into(),
+        output: String::new(),
+        status: claude_switch_core::transcript::ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    fake.push(r#"{"type":"system","subtype":"background_tasks_changed"}"#);
+    drain(&mut app);
+    app.rewind_from_menu(id, item, Instant::now());
+    assert!(rewinds(&fake).is_empty());
+    let (_, error, _, _) = rewind_card(&mut app).unwrap();
+    assert!(error.is_some_and(|e| e.contains("Background work")), "{error:?}");
+    tab(&mut app).pane.as_mut().unwrap().model.shells.clear();
+    fake.push(r#"{"type":"system","subtype":"background_tasks_changed"}"#);
+    drain(&mut app);
+    // No files to restore: only the conversation is offered; Never mind sends nothing.
+    app.rewind_from_menu(id, item, Instant::now());
+    let preview = rewinds(&fake).remove(0).0;
+    reply(&mut app, &fake, &preview, r#"{"canRewind":true,"filesChanged":[],"insertions":0,"deletions":0}"#);
+    let (_, _, choices, _) = rewind_card(&mut app).unwrap();
+    assert_eq!(choices, ["Restore conversation", "Never mind"]);
+    super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(1));
+    assert!(rewind_card(&mut app).is_none() && rewinds(&fake).is_empty());
+    // Files Claude Code cannot restore are said; then Claude Code holds a later message: its
+    // refusal is said and the box is untouched.
+    app.rewind_from_menu(id, item, Instant::now());
+    let preview = rewinds(&fake).remove(0).0;
+    reply(&mut app, &fake, &preview, r#"{"canRewind":false,"error":"No file checkpoint"}"#);
+    let (_, _, _, body) = rewind_card(&mut app).unwrap();
+    assert!(body.iter().any(|row| row.contains("No file checkpoint")), "{body:?}");
+    super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0));
+    let sent = rewinds(&fake);
+    let [(conversation, Request::RewindConversation { target, .. })] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!(target, "u1");
+    reply(
+        &mut app,
+        &fake,
+        conversation,
+        r#"{"rewound":false,"prefillText":null,"error":"unseen later turn","reason":"unseen_later_turn"}"#,
+    );
+    let (failed, error, _, _) = rewind_card(&mut app).unwrap();
+    assert!(failed && error.is_some_and(|e| e.contains("later message")), "{error:?}");
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text.is_empty());
+    // No answer in time: said once; sending is free again.
+    super::super::question::press(tab(&mut app), Instant::now(), Hit::Close);
+    app.rewind_from_menu(id, item, Instant::now());
+    rewinds(&fake);
+    let later = Instant::now() + std::time::Duration::from_secs(30);
+    super::drain(tab(&mut app), later, true, true);
+    let (_, error, _, _) = rewind_card(&mut app).unwrap();
+    assert!(error.is_some_and(|e| e.contains("did not answer")), "{error:?}");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.stream_gate, Some((Gate::Ready, None)));
+    // The answer comes after all: the conversation was rewound, so its text comes back and the
+    // card says so.
+    app.rewind_from_menu(id, item, Instant::now());
+    let preview = rewinds(&fake).remove(0).0;
+    reply(&mut app, &fake, &preview, r#"{"canRewind":true,"filesChanged":[],"insertions":0,"deletions":0}"#);
+    super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0));
+    let conversation = rewinds(&fake).remove(0).0;
+    super::drain(tab(&mut app), Instant::now() + std::time::Duration::from_secs(30), true, true);
+    assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("did not answer")));
+    reply(&mut app, &fake, &conversation, r#"{"rewound":true,"targetMessageUuid":"u1","prefillText":"one"}"#);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert!(chat.question.rewind_card().is_none(), "said as done");
+    assert_eq!(chat.editor.text, "one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Appends `rows` to the transcript at `dir` and waits until the conversation shows `items` items.
+fn append(app: &mut AppState, dir: &std::path::Path, rows: &[serde_json::Value], items: usize) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(dir.join(format!("{SID}.jsonl"))).unwrap();
+    for row in rows {
+        writeln!(file, "{row}").unwrap();
+    }
+    drop(file);
+    for _ in 0..300 {
+        let pane = tab(app).pane.as_mut().unwrap();
+        pane.model.poll();
+        pane.model.collect();
+        if pane.model.items.len() >= items {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the conversation shows {} items", tab(app).pane.as_ref().unwrap().model.items.len());
+}
+
+/// "Rewind to here…" on the prompt `text`, its preview answered with `files` changed; the card's
+/// choices.
+fn offered(app: &mut AppState, fake: &Fake, text: &str, files: &str) -> Vec<String> {
+    let id = tab(app).id;
+    let item = prompt_item(app, text);
+    assert!(app.rewind_from_menu(id, item, Instant::now()));
+    let preview = rewinds(fake).remove(0).0;
+    reply(
+        app,
+        fake,
+        &preview,
+        &format!(r#"{{"canRewind":true,"filesChanged":[{files}],"insertions":1,"deletions":1}}"#),
+    );
+    rewind_card(app).expect("the card").2
+}
+
+#[test]
+fn a_rewind_sends_nothing_when_the_conversation_moved_on_since_the_card_was_drawn() {
+    use super::super::question::Hit;
+    let (mut app, fake, dir) = rewind_app();
+    let choices = offered(&mut app, &fake, "one", r#""a.txt""#);
+    assert_eq!(choices[0], "Restore code and conversation");
+    // A newer prompt shows (a message from another session, a turn by itself) before the click.
+    append(
+        &mut app,
+        &dir,
+        &[
+            serde_json::json!({"type":"user","uuid":"u3","parentUuid":"a2","message":{"role":"user","content":"three"}}),
+            serde_json::json!({"type":"assistant","uuid":"a3","parentUuid":"u3","message":{"content":[{"type":"text","text":"third"}],"stop_reason":"end_turn"}}),
+        ],
+        6,
+    );
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
+    assert!(rewinds(&fake).is_empty(), "no file is restored for a conversation Claude Code would refuse");
+    let (failed, error, _, _) = rewind_card(&mut app).unwrap();
+    assert!(failed && error.is_some_and(|e| e.contains("changed since")), "{error:?}");
+    // Offered again, it names the newest prompt and goes.
+    super::super::question::press(tab(&mut app), Instant::now(), Hit::Close);
+    offered(&mut app, &fake, "one", "");
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
+    let sent = rewinds(&fake);
+    let [(_, Request::RewindConversation { last_seen, .. })] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!(last_seen, "u3");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn files_go_only_if_a_dry_run_at_the_click_says_what_the_card_showed() {
+    use super::super::question::Hit;
+    let (mut app, fake, dir) = rewind_app();
+    offered(&mut app, &fake, "two", r#""a.txt""#);
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
+    let sent = rewinds(&fake);
+    let [(check, Request::RewindFiles { dry_run: true, .. })] = &sent[..] else { panic!("{sent:?}") };
+    // Someone changed another file meanwhile: shown again, nothing restored.
+    reply(
+        &mut app,
+        &fake,
+        check,
+        r#"{"canRewind":true,"filesChanged":["a.txt","b.txt"],"insertions":3,"deletions":1}"#,
+    );
+    assert!(rewinds(&fake).is_empty(), "nothing restored");
+    let (failed, error, choices, body) = rewind_card(&mut app).unwrap();
+    assert!(!failed && error.is_some_and(|e| e.contains("not what the card showed")), "{error:?}");
+    assert_eq!(choices[0], "Restore code and conversation");
+    assert!(body.iter().any(|row| row.contains("b.txt")), "{body:?}");
+    // Chosen again, the dry run agrees: the files, then the conversation.
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(2)));
+    let check = rewinds(&fake).remove(0).0;
+    reply(
+        &mut app,
+        &fake,
+        &check,
+        r#"{"canRewind":true,"filesChanged":["b.txt","a.txt"],"insertions":3,"deletions":1}"#,
+    );
+    let sent = rewinds(&fake);
+    let [(files, Request::RewindFiles { dry_run: false, .. })] = &sent[..] else { panic!("{sent:?}") };
+    reply(&mut app, &fake, files, r#"{"canRewind":true}"#);
+    assert!(rewinds(&fake).is_empty(), "Restore code: the conversation is not asked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_message_before_a_compaction_is_not_rewound() {
+    let (mut app, fake, dir) = rewind_app();
+    append(
+        &mut app,
+        &dir,
+        &[
+            serde_json::json!({"type":"system","subtype":"compact_boundary","uuid":"b1","parentUuid":null,"logicalParentUuid":"a2","content":"Conversation compacted","level":"info","compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}}),
+            serde_json::json!({"type":"user","uuid":"s1","parentUuid":"b1","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"Summary"}}),
+        ],
+        5,
+    );
+    let items = &tab(&mut app).pane.as_ref().unwrap().model.items;
+    assert!(
+        items.values().any(
+            |i| matches!(i.kind, claude_switch_core::transcript::ItemKind::Prompt { ref text, .. } if text == "two")
+        ),
+        "the prompt before the compaction still shows: {items:?}"
+    );
+    let id = tab(&mut app).id;
+    let item = prompt_item(&mut app, "two");
+    app.rewind_from_menu(id, item, Instant::now());
+    assert!(rewinds(&fake).is_empty(), "nothing is asked");
+    let (failed, error, _, _) = rewind_card(&mut app).unwrap();
+    assert!(failed && error.is_some_and(|e| e.contains("before a compaction")), "{error:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Asks for a rewind of the conversation only (no files to restore) to the prompt `text`; the
+/// conversation request's id.
+fn rewind_conversation_only(app: &mut AppState, fake: &Fake, text: &str) -> String {
+    use super::super::question::Hit;
+    let id = tab(app).id;
+    let item = prompt_item(app, text);
+    assert!(app.rewind_from_menu(id, item, Instant::now()));
+    let preview = rewinds(fake).remove(0).0;
+    reply(app, fake, &preview, r#"{"canRewind":true,"filesChanged":[],"insertions":0,"deletions":0}"#);
+    assert!(super::super::question::press(tab(app), Instant::now(), Hit::Option(0)));
+    let sent = rewinds(fake);
+    let [(conversation, Request::RewindConversation { .. })] = &sent[..] else { panic!("{sent:?}") };
+    conversation.clone()
+}
+
+#[test]
+fn a_timed_out_rewind_holds_the_tab_until_its_late_answer_whose_text_never_replaces_a_draft() {
+    use super::super::question::Hit;
+    let (mut app, fake, dir) = rewind_app();
+    let id = tab(&mut app).id;
+    let conversation = rewind_conversation_only(&mut app, &fake, "two");
+    let later = Instant::now() + std::time::Duration::from_secs(30);
+    super::drain(tab(&mut app), later, true, true);
+    assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("Nothing is sent until it answers")));
+    // Claude Code may still cut the conversation: nothing goes, no other rewind starts.
+    assert_eq!(
+        tab(&mut app).pane.as_ref().unwrap().chat.stream_gate,
+        Some((Gate::Check, Some(Reason::Rewinding))),
+        "still rewinding"
+    );
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("go");
+    AppState::chat_send(tab(&mut app), later, false);
+    assert!(says(&fake).is_empty(), "nothing is sent while the rewind may still happen");
+    let item = prompt_item(&mut app, "one");
+    app.rewind_from_menu(id, item, later);
+    assert!(rewinds(&fake).is_empty());
+    assert!(rewind_card(&mut app).unwrap().1.is_some_and(|e| e.contains("not answered the last rewind")));
+    // The card is closed, a draft is typed; the late answer keeps the draft and offers the
+    // prompt's text one Ctrl+Z away.
+    super::super::question::press(tab(&mut app), later, Hit::Close);
+    assert!(rewind_card(&mut app).is_none());
+    reply(&mut app, &fake, &conversation, r#"{"rewound":true,"targetMessageUuid":"u2","prefillText":"two"}"#);
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    assert_eq!(chat.editor.text, "go", "the draft is untouched");
+    assert!(chat.error.is_some_and(|e| e.contains("Ctrl+Z")), "{:?}", chat.error);
+    assert!(chat.editor.undo());
+    assert_eq!(chat.editor.text, "two");
+    assert_eq!(chat.stream_gate, Some((Gate::Ready, None)), "free again");
+    // Into an empty box, a late answer's text goes as it is, even with the card closed.
+    chat.editor.set(String::new());
+    let conversation = rewind_conversation_only(&mut app, &fake, "one");
+    super::drain(tab(&mut app), Instant::now() + std::time::Duration::from_secs(30), true, true);
+    super::super::question::press(tab(&mut app), Instant::now(), Hit::Close);
+    reply(&mut app, &fake, &conversation, r#"{"rewound":true,"targetMessageUuid":"u1","prefillText":"one"}"#);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_suggestion_shows_under_the_empty_box_tab_only_fills_it_and_nothing_sends_it() {
+    use mdshared_ui::keys::{KeyName, Mods};
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let suggestion = r#"{"type":"prompt_suggestion","suggestion":"write the script","uuid":"x","session_id":"s"}"#;
+    // Off (the default): nothing is shown.
+    fake.push(suggestion);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.suggestion(), None);
+    tab(&mut app).stream.as_mut().unwrap().suggestions = true;
+    fake.push(suggestion);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.suggestion(), Some("write the script"));
+    assert!(fake.take_sent().is_empty(), "shown only");
+    // Tab puts it into the box; nothing is written to Claude Code.
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    assert!(pane.chat.popup_key(&pane.model, &KeyName::Tab, Mods::default(), None));
+    assert_eq!(pane.chat.editor.text, "write the script");
+    drain(&mut app);
+    assert!(says(&fake).is_empty(), "taking it sends nothing");
+    // Sent by the user: the suggestion is about the turn before and goes.
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let sent = says(&fake);
+    assert_eq!(sent.len(), 1);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.suggestion(), None);
+    // One that comes while that message is on its way is about the turn before: not shown.
+    fake.push(suggestion);
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.suggestion(), None);
+}

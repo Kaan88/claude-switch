@@ -57,6 +57,9 @@ impl Chat {
 impl AppState {
     /// A click on the mode chip.
     pub(in crate::view::chat) fn chat_mode(tab: &mut Tab, now: Instant) {
+        if tab.stream.is_some() {
+            return crate::view::chat::stream::cycle_mode(tab, now);
+        }
         let error = blocked(tab, now, Intent::Slash);
         let mode = read(&tab.term.screen);
         let chat = &mut tab.pane.as_mut().expect("Chat pane").chat;

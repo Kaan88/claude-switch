@@ -76,13 +76,14 @@ impl AppState {
         let choices = if control == Control::Model { &commands::MODELS[..] } else { &commands::EFFORT[..] };
         let mode = if control == Control::Model { MenuMode::Model } else { MenuMode::Effort };
         let mut items: Vec<_> = choices.iter().enumerate().map(|(i, label)| Item::new(i as u32, *label)).collect();
+        // JSON mode has no CLI menu to open, and the Ultracode keyword does nothing there (Stage 0).
+        let stream = tab.stream.is_some();
         if mode == MenuMode::Model {
-            items.push(Item::new(choices.len() as u32, "Open the CLI’s own /model menu…").sep());
+            items.push(Item::new(choices.len() as u32, "Open the CLI’s own /model menu…").enabled(!stream).sep());
         } else {
-            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode);
-            items.push(
-                Item::new(choices.len() as u32, "Ultracode").hint("each message runs as a workflow").checked(on).sep(),
-            );
+            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode) && !stream;
+            let hint = if stream { "not in JSON mode" } else { "each message runs as a workflow" };
+            items.push(Item::new(choices.len() as u32, "Ultracode").hint(hint).checked(on).enabled(!stream).sep());
         }
         let Some(anchor) = self.hits.iter().find_map(|(r, t)| (*t == Target::Chat(control)).then_some(*r)) else {
             return;

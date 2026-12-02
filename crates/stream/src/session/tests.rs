@@ -1,0 +1,610 @@
+use super::*;
+use crate::wire::{Raw, parse};
+
+fn t0() -> Instant {
+    Instant::now()
+}
+
+/// Feeds every line of a fixture as the compat check does (the recorder's requests and messages
+/// noted as the session's own); returns the session and every event.
+fn replay(name: &str, id: Option<&str>) -> (Session, Vec<Event>) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/2.1.333").join(format!("{name}.jsonl"));
+    let text = std::fs::read_to_string(&path).expect("fixture");
+    let stdin = std::fs::read_to_string(path.with_extension("").with_extension("stdin.jsonl")).unwrap_or_default();
+    let r = crate::compat::replay(&text, &stdin, id);
+    (r.session, r.events)
+}
+
+#[test]
+fn a_plain_turn_ends_at_rest() {
+    let (s, events) = replay("plain", None);
+    assert!(events.contains(&Event::Ready { version: Some("2.1.333".into()) }));
+    assert!(events.iter().any(|e| matches!(e, Event::TurnEnded { error: false, .. })));
+    assert!(s.at_rest(), "{:?} {:?} {:?}", s.phase(), s.turn(), s.sent());
+    assert_eq!(s.model.as_deref(), Some("claude-haiku-5-5"));
+    assert!(s.has_capability("interrupt_send_now_v1"));
+}
+
+#[test]
+fn a_message_from_another_session_opens_a_turn_by_itself() {
+    let (s, events) = replay("messages-in", None);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::TurnByItself)).count(), 1);
+    assert!(s.at_rest());
+}
+
+#[test]
+fn queued_messages_are_closed_by_name_by_one_result() {
+    // Three messages, the last two sent during the first one's Bash: one result names all three.
+    let (s, events) = replay("sends", None);
+    assert!(s.at_rest(), "{:?}", s.sent());
+    assert!(!events.iter().any(|e| matches!(e, Event::IdentityLost { .. })));
+}
+
+#[test]
+fn a_stop_with_cancel_queued_puts_the_queued_text_back() {
+    let (s, events) = replay("stop", None);
+    // The queued message's `cancelled` frame comes before the Stop's reply (lines 54-55).
+    assert!(events.contains(&Event::PutBack { texts: vec!["Reply with exactly the word five.".into()] }));
+    assert!(s.at_rest(), "{:?} {:?}", s.phase(), s.sent());
+    assert!(events.iter().any(|e| matches!(e, Event::AskGone { .. })));
+}
+
+#[test]
+fn clear_follows_the_new_session_and_keeps_identity() {
+    let (s, events) = replay("clear", Some("5d4f7aa5-460c-4dc0-88e9-996eaa679599"));
+    let reset = events.iter().find_map(|e| match e {
+        Event::Reset { old, new } => Some((old.clone(), new.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        reset,
+        Some((Some("5d4f7aa5-460c-4dc0-88e9-996eaa679599".into()), "d3978bf3-7142-4515-a33a-cd0a34b3667c".into()))
+    );
+    assert_eq!(s.session(), Some("d3978bf3-7142-4515-a33a-cd0a34b3667c"));
+    assert!(!events.iter().any(|e| matches!(e, Event::IdentityLost { .. })), "{events:?}");
+    assert!(s.at_rest());
+}
+
+#[test]
+fn every_fixture_ends_at_rest_with_its_own_session() {
+    for name in ["plain", "permission-deny", "permission-allow", "question", "plan", "sends", "stop", "stop-plain"] {
+        let (s, events) = replay(name, None);
+        assert!(s.at_rest(), "{name}: {:?} {:?} {:?}", s.phase(), s.turn(), s.sent());
+        assert!(!events.iter().any(|e| matches!(e, Event::IdentityLost { .. })), "{name}");
+    }
+}
+
+const ASK: &str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"mkdir x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"t1"}}"#;
+const ASK_AGENT: &str = r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"mkdir y"},"agent_id":"a1"}}"#;
+
+fn ready(id: &str) -> Session {
+    let mut s = Session::new(Some(id.into()));
+    let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+    s.feed(
+        parse(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{{"claude_code_version":"2.1.333","current_permission_mode":"default"}}}}}}"#
+        )),
+        t0(),
+    );
+    s.accept(t0());
+    s
+}
+
+fn init(id: &str, uuids: &[&str]) -> String {
+    format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{id}","user_message_uuids":{}}}"#,
+        serde_json::json!(uuids)
+    )
+}
+
+fn result(id: &str, uuids: &[&str]) -> String {
+    format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{id}","user_message_uuids":{}}}"#,
+        serde_json::json!(uuids)
+    )
+}
+
+#[test]
+fn a_message_sent_while_starting_waits_for_the_initialize_reply() {
+    let mut s = Session::new(Some("s1".into()));
+    let first = s.take_outbox();
+    assert_eq!(first.len(), 1, "only initialize");
+    assert_eq!(s.hold(), Some(Hold::Starting));
+    s.say("u1".into(), Content::Text("hi".into()), t0()).unwrap();
+    assert!(s.take_outbox().is_empty(), "held");
+    let Outgoing::Request { request_id, .. } = &first[0] else { panic!() };
+    let events = s.feed(
+        parse(&format!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{{}}}}}}"#)),
+        t0(),
+    );
+    assert!(matches!(events[0], Event::Ready { .. }));
+    assert!(s.take_outbox().is_empty(), "still held: the host has not checked the version");
+    assert_eq!(s.hold(), Some(Hold::Starting));
+    s.accept(t0());
+    assert!(matches!(&s.take_outbox()[..], [Outgoing::Say { uuid, .. }] if uuid == "u1"));
+    assert!(!s.at_rest(), "the message is not finished");
+}
+
+#[test]
+fn a_request_that_came_while_starting_still_holds_the_composer_once_the_version_is_taken() {
+    let mut s = Session::new(Some("s1".into()));
+    let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+    s.feed(parse(&reply(&request_id, r#"{"claude_code_version":"2.1.333"}"#)), t0());
+    s.feed(parse(ASK), t0());
+    s.accept(t0());
+    assert_eq!(s.phase(), Phase::Asking);
+    assert_eq!(s.hold(), Some(Hold::Asked), "the request is asked: nothing goes before its answer");
+    assert!(s.allow("r1", &[]));
+    assert_eq!((s.phase(), s.hold()), (Phase::Idle, None));
+}
+
+#[test]
+fn a_version_the_host_refuses_gets_nothing_and_the_texts_come_back() {
+    let mut s = Session::new(Some("s1".into()));
+    let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.say("u2".into(), Content::Text("second".into()), t0()).unwrap();
+    s.feed(parse(&reply(&request_id, r#"{"claude_code_version":"9.9.9"}"#)), t0());
+    assert_eq!(s.take_held(), ["first", "second"]);
+    s.leave();
+    assert!(s.take_outbox().is_empty(), "nothing written");
+    assert!(s.sent().is_empty());
+    s.accept(t0());
+    assert!(s.take_outbox().is_empty(), "never afterwards either");
+}
+
+#[test]
+fn replies_after_their_time_are_still_read_and_each_timeout_leaves_controls_usable() {
+    // The start: no answer in time, then a late one still starts the session.
+    let mut s = Session::new(Some("s1".into()));
+    let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+    let late = t0() + REPLY_TIME * 7;
+    assert_eq!(s.tick(late), [Event::NoReply { what: "initialize" }]);
+    s.start(late);
+    assert!(s.take_outbox().is_empty(), "initialize is not asked twice");
+    let events = s.feed(parse(&reply(&request_id, r#"{"claude_code_version":"2.1.333"}"#)), late);
+    assert!(matches!(events[0], Event::Ready { .. }), "{events:?}");
+    s.accept(late);
+    assert_eq!(s.hold(), None);
+    // Stop: Stop may be pressed again after the time, and a late reply still puts text back.
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("queued".into()), t0()).unwrap();
+    s.take_outbox();
+    let stop = s.stop(t0()).unwrap();
+    assert!(s.stopping());
+    assert_eq!(s.tick(t0() + STOP_REPLY_TIME), [Event::NoReply { what: "stop" }]);
+    assert!(!s.stopping(), "Stop is usable again");
+    s.feed(parse(&lifecycle("u2", "cancelled")), t0());
+    let events = s.feed(parse(&reply(&stop, r#"{"still_queued":[],"cancelled":["u2"]}"#)), t0());
+    assert!(events.contains(&Event::PutBack { texts: vec!["queued".into()] }), "{events:?}");
+    // Cancel: the bubble offers its controls again after the time; a late `cancelled` still
+    // puts the text back.
+    s.say("u3".into(), Content::Text("take back".into()), t0()).unwrap();
+    s.take_outbox();
+    assert!(s.cancel_message("u3", t0()));
+    let (cancel, _) = last_request(&mut s);
+    assert!(s.queued().any(|m| m.uuid == "u3" && m.asked));
+    assert_eq!(s.tick(t0() + REPLY_TIME), [Event::NoReply { what: "cancel a message" }]);
+    assert!(s.queued().any(|m| m.uuid == "u3" && !m.asked), "Cancel and Send now are back");
+    let events = s.feed(parse(&reply(&cancel, r#"{"cancelled":true,"message_uuid":"u3"}"#)), t0());
+    assert!(events.contains(&Event::PutBack { texts: vec!["take back".into()] }), "{events:?}");
+    assert!(!s.queued().any(|m| m.uuid == "u3"));
+}
+
+#[test]
+fn a_request_then_allow_sends_the_input_back_and_a_late_click_sends_nothing() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("go".into()), t0()).unwrap();
+    s.take_outbox();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    let events = s.feed(parse(ASK), t0());
+    assert_eq!(events, [Event::Asked { request_id: "r1".into() }]);
+    assert_eq!(s.phase(), Phase::Asking);
+    assert_eq!(s.hold(), Some(Hold::Asked));
+    assert!(s.allow("r1", &[0]));
+    let out = s.take_outbox();
+    let line = crate::wire::encode(&out[0]);
+    assert!(line.contains(r#""updatedInput":{"command":"mkdir x"}"#) && line.contains("updatedPermissions"), "{line}");
+    assert_eq!(s.phase(), Phase::Turn);
+    assert!(!s.allow("r1", &[]), "a second click names a request no longer asked");
+    assert!(!s.deny("r1", None));
+    assert!(s.take_outbox().is_empty());
+}
+
+#[test]
+fn a_plain_deny_is_the_terminals_no_and_a_reason_goes_as_typed() {
+    let mut s = ready("s1");
+    s.feed(parse(ASK), t0());
+    assert!(s.deny("r1", None));
+    let Outgoing::Answer { answer: Answer::Deny { message, interrupt }, .. } = &s.take_outbox()[0] else { panic!() };
+    assert_eq!((message.as_str(), *interrupt), (TERMINAL_NO, true));
+    s.feed(parse(ASK), t0());
+    assert!(s.deny("r1", Some("use y instead")));
+    let Outgoing::Answer { answer: Answer::Deny { message, interrupt }, .. } = &s.take_outbox()[0] else { panic!() };
+    assert_eq!((message.as_str(), *interrupt), ("use y instead", false));
+}
+
+#[test]
+fn a_result_drops_the_main_asks_but_not_an_agents() {
+    let mut s = ready("s1");
+    s.feed(parse(&init("s1", &[])), t0());
+    s.feed(parse(ASK), t0());
+    s.feed(parse(ASK_AGENT), t0());
+    let events = s.feed(parse(&result("s1", &[])), t0());
+    assert!(events.contains(&Event::AskGone { request_id: "r1".into() }));
+    assert!(s.ask("r2").is_some(), "a background agent's request outlives the turn");
+    assert_eq!(s.phase(), Phase::Asking);
+    assert_eq!(s.hold(), None, "an agent's request does not hold the composer");
+    assert!(!s.at_rest());
+    assert!(s.deny("r2", None));
+    assert!(s.at_rest());
+}
+
+#[test]
+fn the_cli_withdrawing_a_request_drops_it() {
+    let mut s = ready("s1");
+    s.feed(parse(&init("s1", &[])), t0());
+    s.feed(parse(ASK), t0());
+    let events = s.feed(parse(r#"{"type":"control_cancel_request","request_id":"r1"}"#), t0());
+    assert_eq!(events, [Event::AskGone { request_id: "r1".into() }]);
+    assert!(!s.allow("r1", &[]));
+    assert_eq!(s.phase(), Phase::Turn);
+}
+
+#[test]
+fn stop_names_its_turn_and_puts_cancelled_messages_back() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("second, queued".into()), t0()).unwrap();
+    s.take_outbox();
+    let id = s.stop(t0()).expect("a turn runs");
+    assert!(s.stop(t0()).is_none(), "one Stop at a time");
+    let Outgoing::Request { body: Request::Interrupt { turn, spare_background, cancel_queued }, .. } =
+        &s.take_outbox()[0]
+    else {
+        panic!()
+    };
+    assert_eq!((turn.as_slice(), *spare_background, *cancel_queued), (&["u1".to_owned()][..], true, true));
+    // Recorded order (`stop.jsonl` lines 54-55): the queued message's `cancelled` frame first, then
+    // the Stop's reply naming it.
+    assert!(s.feed(parse(&lifecycle("u2", "cancelled")), t0()).is_empty());
+    let events = s.feed(
+        parse(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"still_queued":[],"cancelled":["u2"]}}}}}}"#
+        )),
+        t0(),
+    );
+    assert!(events.contains(&Event::PutBack { texts: vec!["second, queued".into()] }));
+    assert!(s.stopping(), "until the result");
+    s.feed(parse(&result("s1", &["u1"])), t0());
+    assert!(!s.stopping());
+    assert!(s.at_rest());
+}
+
+#[test]
+fn a_line_naming_another_session_stops_sending() {
+    let mut s = ready("s1");
+    let events = s.feed(parse(&init("s9", &[])), t0());
+    assert_eq!(events[0], Event::IdentityLost { named: Some("s9".into()) });
+    assert_eq!(s.hold(), Some(Hold::Identity));
+    assert_eq!(s.say("u1".into(), Content::Text("x".into()), t0()), Err(Hold::Identity));
+}
+
+#[test]
+fn a_reset_without_its_init_loses_the_identity() {
+    let mut s = ready("s1");
+    let now = t0();
+    s.feed(parse(r#"{"type":"conversation_reset","trigger":"clear","session_id":"s1"}"#), now);
+    assert_eq!(s.hold(), Some(Hold::Resetting));
+    assert!(s.tick(now + Duration::from_secs(5)).is_empty());
+    let events = s.tick(now + RESET_TIME);
+    assert_eq!(events, [Event::IdentityLost { named: None }]);
+}
+
+#[test]
+fn requests_chat_cannot_answer_are_refused_at_once() {
+    let mut s = ready("s1");
+    let events = s.feed(
+        parse(r#"{"type":"control_request","request_id":"e1","request":{"subtype":"elicitation","mcp_server_name":"probe","message":"?"}}"#),
+        t0(),
+    );
+    assert_eq!(events, [Event::Refused { subtype: "elicitation".into(), server: Some("probe".into()) }]);
+    assert!(matches!(&s.take_outbox()[..], [Outgoing::Refuse { how: Refusal::Decline, .. }]));
+    s.feed(parse(r#"{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback"}}"#), t0());
+    assert!(matches!(&s.take_outbox()[..], [Outgoing::Refuse { how: Refusal::Unsupported, .. }]));
+}
+
+#[test]
+fn an_unreadable_request_offers_only_deny() {
+    let mut s = ready("s1");
+    s.feed(parse(r#"{"type":"control_request","request_id":"r5","request":{"subtype":"can_use_tool"}}"#), t0());
+    assert!(s.ask("r5").is_some_and(|a| a.unreadable.is_some()));
+    assert!(!s.allow("r5", &[]), "never allowed");
+    assert!(!s.allow_with("r5", Raw::from_text("{}").unwrap()));
+    assert!(s.deny("r5", None));
+}
+
+#[test]
+fn a_message_never_confirmed_is_reported_and_holds_rest_until_dismissed() {
+    let mut s = ready("s1");
+    let now = t0();
+    s.say("u1".into(), Content::Text("x".into()), now).unwrap();
+    s.feed(parse(r#"{"type":"command_lifecycle","command_uuid":"u1","state":"queued"}"#), now);
+    assert!(s.tick(now + Duration::from_secs(10)).is_empty());
+    let events = s.tick(now + UNCONFIRMED_TIME);
+    assert_eq!(events, [Event::Unconfirmed { uuid: "u1".into() }]);
+    assert!(s.tick(now + UNCONFIRMED_TIME * 2).is_empty(), "reported once");
+    assert!(!s.at_rest());
+    s.dismiss_unconfirmed("u1");
+    assert!(s.at_rest());
+}
+
+#[test]
+fn the_confirmation_wait_counts_from_the_send_and_keep_alives_are_life() {
+    let mut s = ready("s1");
+    let start = t0();
+    // The process was quiet for a minute before the message was sent: no report at once.
+    s.feed(parse(&result("s1", &[])), start);
+    let sent = start + Duration::from_secs(60);
+    s.say("u1".into(), Content::Text("x".into()), sent).unwrap();
+    assert!(s.tick(sent + Duration::from_secs(1)).is_empty(), "counted from the send, not the last line");
+    // Keep-alives after it count as life: dropped in the reader, told by the host.
+    s.heard(sent + Duration::from_secs(25));
+    s.feed(parse(r#"{"type":"keep_alive"}"#), sent + Duration::from_secs(40));
+    assert!(s.tick(sent + UNCONFIRMED_TIME + Duration::from_secs(5)).is_empty());
+    let events = s.tick(sent + Duration::from_secs(40) + UNCONFIRMED_TIME);
+    assert_eq!(events, [Event::Unconfirmed { uuid: "u1".into() }]);
+}
+
+#[test]
+fn a_request_without_a_reply_is_reported_once() {
+    let mut s = ready("s1");
+    let now = t0();
+    s.request(Request::McpStatus, now);
+    assert_eq!(s.tick(now + REPLY_TIME), [Event::NoReply { what: "MCP status" }]);
+    assert!(s.tick(now + REPLY_TIME * 3).is_empty());
+}
+
+#[test]
+fn the_process_ending_drops_everything_asked() {
+    let mut s = ready("s1");
+    s.feed(parse(&init("s1", &[])), t0());
+    s.feed(parse(ASK), t0());
+    s.feed(parse(ASK_AGENT), t0());
+    let events = s.ended(Some(1));
+    assert_eq!(events.len(), 3);
+    assert_eq!(s.hold(), Some(Hold::Ended));
+    assert!(!s.deny("r1", None));
+}
+
+#[test]
+fn lines_out_of_order_still_end_the_turn() {
+    // A Stop's reply comes before the turn's result; the lifecycle after the result.
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("x".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    let id = s.stop(t0()).unwrap();
+    s.feed(
+        parse(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"still_queued":[],"turn":"stopped"}}}}}}"#
+        )),
+        t0(),
+    );
+    s.feed(parse(&result("s1", &["u1"])), t0());
+    s.feed(parse(r#"{"type":"command_lifecycle","command_uuid":"u1","state":"cancelled"}"#), t0());
+    assert!(s.at_rest());
+}
+
+#[test]
+fn a_waiting_session_writes_nothing_until_started_and_holds_what_is_said() {
+    let mut s = Session::waiting(Some("aa".into()));
+    assert!(s.take_outbox().is_empty(), "no process yet: nothing to write");
+    assert_eq!(s.hold(), Some(Hold::Starting));
+    s.say("u1".into(), Content::Text("hi".into()), t0()).unwrap();
+    assert!(s.take_outbox().is_empty());
+    s.start(t0());
+    s.start(t0());
+    let out = s.take_outbox();
+    assert_eq!(out.len(), 1, "initialize once, the message after its reply");
+    assert!(matches!(&out[0], Outgoing::Request { body: Request::Initialize, .. }));
+    assert!(s.tick(t0() + REPLY_TIME * 2).is_empty(), "its reply time counts from the start");
+}
+
+#[test]
+fn an_init_naming_the_tabs_session_is_noted_and_another_is_not() {
+    let mut s = Session::new(Some("aa".into()));
+    s.feed(parse(r#"{"type":"system","subtype":"init","session_id":"AA"}"#), t0());
+    assert_eq!(s.named.as_deref(), Some("AA"));
+    let mut s = Session::new(Some("aa".into()));
+    s.feed(parse(r#"{"type":"system","subtype":"init","session_id":"bb"}"#), t0());
+    assert_eq!(s.named, None, "another session is an identity loss, never the tab's");
+    let mut s = Session::new(Some("aa".into()));
+    s.lose_identity();
+    assert_eq!(s.hold(), Some(Hold::Identity));
+}
+
+fn reply(request_id: &str, body: &str) -> String {
+    format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{body}}}}}"#
+    )
+}
+
+fn lifecycle(uuid: &str, state: &str) -> String {
+    format!(r#"{{"type":"command_lifecycle","command_uuid":"{uuid}","state":"{state}","uuid":"x","session_id":"s1"}}"#)
+}
+
+fn last_request(s: &mut Session) -> (String, Request) {
+    match s.take_outbox().pop() {
+        Some(Outgoing::Request { request_id, body }) => (request_id, body),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn messages_written_during_a_turn_are_queued_until_their_turn_takes_them() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    assert_eq!(s.queued().count(), 0, "no turn runs: it is not waiting behind one");
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("second".into()), t0()).unwrap();
+    s.say("u3".into(), Content::Text("third".into()), t0()).unwrap();
+    s.feed(parse(&lifecycle("u3", "queued")), t0());
+    let queued: Vec<_> = s.queued().map(|m| m.text.as_str()).collect();
+    assert_eq!(queued, ["second", "third"]);
+    // Both join the running turn at its next step.
+    s.feed(parse(&lifecycle("u2", "started")), t0());
+    assert_eq!(s.queued().map(|m| m.uuid.as_str()).collect::<Vec<_>>(), ["u3"]);
+    s.feed(parse(&result("s1", &["u1", "u2", "u3"])), t0());
+    assert_eq!(s.queued().count(), 0);
+}
+
+#[test]
+fn cancelling_one_queued_message_puts_its_text_back_even_after_its_cancelled_frame() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("take me back".into()), t0()).unwrap();
+    s.say("u3".into(), Content::Text("stay".into()), t0()).unwrap();
+    s.take_outbox();
+    assert!(!s.cancel_message("u1", t0()), "a started message cannot be taken back");
+    assert!(s.cancel_message("u2", t0()));
+    assert!(!s.cancel_message("u2", t0()), "once");
+    let (id, body) = last_request(&mut s);
+    assert_eq!(body, Request::CancelMessage { message_uuid: "u2".into() });
+    // Recorded order (Stage 0): the `cancelled` frame first, then the reply.
+    assert!(s.feed(parse(&lifecycle("u2", "cancelled")), t0()).is_empty());
+    let events = s.feed(parse(&reply(&id, r#"{"cancelled":true,"message_uuid":"u2"}"#)), t0());
+    assert!(events.contains(&Event::PutBack { texts: vec!["take me back".into()] }), "{events:?}");
+    assert_eq!(s.queued().map(|m| m.uuid.as_str()).collect::<Vec<_>>(), ["u3"], "the others stay queued");
+}
+
+#[test]
+fn a_cancel_that_came_too_late_puts_nothing_back_and_may_be_asked_again() {
+    let mut s = ready("s1");
+    s.feed(parse(&init("s1", &[])), t0());
+    s.say("u2".into(), Content::Text("late".into()), t0()).unwrap();
+    s.take_outbox();
+    assert!(s.cancel_message("u2", t0()));
+    let (id, _) = last_request(&mut s);
+    let events = s.feed(parse(&reply(&id, r#"{"cancelled":false,"message_uuid":"u2"}"#)), t0());
+    assert!(!events.iter().any(|e| matches!(e, Event::PutBack { .. })));
+    assert!(s.queued().next().is_some_and(|m| !m.asked));
+}
+
+#[test]
+fn send_now_names_one_message_and_only_where_the_version_offers_it() {
+    let mut s = ready("s1");
+    s.feed(parse(&init("s1", &[])), t0());
+    s.say("u2".into(), Content::Text("now".into()), t0()).unwrap();
+    s.say("u3".into(), Content::Text("later".into()), t0()).unwrap();
+    s.take_outbox();
+    assert!(!s.can_send_now(), "the init listed no capability");
+    assert!(!s.send_now("u2", t0()));
+    assert!(s.take_outbox().is_empty());
+    s.feed(
+        parse(r#"{"type":"system","subtype":"init","session_id":"s1","capabilities":["interrupt_send_now_v1"]}"#),
+        t0(),
+    );
+    assert!(s.send_now("u2", t0()));
+    assert!(!s.send_now("u2", t0()), "once");
+    let (id, body) = last_request(&mut s);
+    assert_eq!(body, Request::SendNow { message_uuid: "u2".into() });
+    // Recorded reply: the message still queued, the running step stopped; it runs next.
+    s.feed(parse(&reply(&id, r#"{"still_queued":["u2"],"send_now":"stopped"}"#)), t0());
+    assert!(s.queued().any(|m| m.uuid == "u2" && m.asked), "not offered twice while it waits");
+    assert!(s.queued().any(|m| m.uuid == "u3" && !m.asked), "the other message is untouched");
+}
+
+#[test]
+fn a_suggestion_after_a_turn_is_reported_and_one_behind_a_newer_message_is_not() {
+    let (_, events) = replay("suggest", None);
+    let suggested: Vec<&Event> = events.iter().filter(|e| matches!(e, Event::Suggestion(_))).collect();
+    // The replay notes every message of the recording as sent before its lines, so the first of
+    // the two suggestions reads as behind the fourth message; the last one is at rest.
+    assert_eq!(suggested, [&Event::Suggestion("write the script".into())]);
+    let mut s = ready("s1");
+    let line = r#"{"type":"prompt_suggestion","suggestion":"go on","uuid":"x","session_id":"s1"}"#;
+    assert_eq!(s.feed(parse(line), t0()), [Event::Suggestion("go on".into())]);
+    s.say("u1".into(), Content::Text("next".into()), t0()).unwrap();
+    assert!(s.feed(parse(line), t0()).is_empty(), "late: a newer message is on its way");
+}
+
+#[test]
+fn a_rewind_goes_only_at_rest_holds_sends_until_its_reply_and_reports_the_reply() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("go".into()), t0()).unwrap();
+    s.take_outbox();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    let files = |dry_run| Request::RewindFiles { user_message_id: "u1".into(), dry_run };
+    assert_eq!(s.rewind(files(true), t0()), None, "never while a turn runs");
+    s.feed(parse(&result("s1", &["u1"])), t0());
+    assert!(s.at_rest());
+    assert_eq!(s.rewind(Request::McpStatus, t0()), None, "only a rewind request");
+    let id = s.rewind(files(true), t0()).expect("at rest");
+    assert!(matches!(
+        &s.take_outbox()[..],
+        [Outgoing::Request { body: Request::RewindFiles { dry_run: true, .. }, .. }]
+    ));
+    assert!(s.rewinding() && !s.at_rest());
+    assert_eq!(s.hold(), Some(Hold::Rewinding));
+    assert_eq!(s.say("u2".into(), Content::Text("x".into()), t0()), Err(Hold::Rewinding));
+    assert_eq!(s.rewind(files(false), t0()), None, "one rewind at a time");
+    let events = s.feed(
+        parse(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"canRewind":true,"filesChanged":["a.txt"],"insertions":1,"deletions":2}}}}}}"#
+        )),
+        t0(),
+    );
+    let [Event::Rewound { request_id, what, result: Ok(v) }] = &events[..] else { panic!("{events:?}") };
+    assert_eq!((request_id.as_str(), *what), (id.as_str(), REWIND_PREVIEW));
+    assert_eq!(v["filesChanged"][0], "a.txt");
+    assert!(s.at_rest() && s.hold().is_none());
+    // A preview with no reply in time is reported once, and sending is free again: a dry run
+    // changes nothing.
+    s.rewind(files(true), t0()).expect("at rest");
+    let events = s.tick(t0() + REWIND_REPLY_TIME + Duration::from_secs(1));
+    assert_eq!(events, [Event::NoReply { what: REWIND_PREVIEW }]);
+    assert!(s.at_rest() && s.hold().is_none());
+    // A conversation rewind with no reply in time is reported once, but still counts as on its
+    // way: Claude Code may yet cut the conversation. Its late reply frees the tab.
+    let late = s.rewind(Request::RewindConversation { target: "u1".into(), last_seen: "u1".into() }, t0()).unwrap();
+    let after = t0() + REWIND_REPLY_TIME + Duration::from_secs(1);
+    assert_eq!(s.tick(after), [Event::NoReply { what: REWIND_CONVERSATION }]);
+    assert!(s.tick(after + Duration::from_secs(60)).is_empty(), "reported once");
+    assert!(s.rewinding() && !s.at_rest());
+    assert_eq!(s.hold(), Some(Hold::Rewinding));
+    assert_eq!(s.rewind(files(true), after), None, "no other rewind before its reply");
+    let events = s.feed(parse(&reply(&late, r#"{"rewound":true,"prefillText":"go"}"#)), after);
+    assert!(matches!(&events[..], [Event::Rewound { what: REWIND_CONVERSATION, result: Ok(_), .. }]), "{events:?}");
+    assert!(s.at_rest() && s.hold().is_none());
+    // Many other timeouts after it do not push it out; the process's end does free the tab.
+    s.rewind(files(false), after).unwrap();
+    assert_eq!(s.tick(after + REWIND_REPLY_TIME), [Event::NoReply { what: REWIND_FILES }]);
+    s.take_outbox();
+    for _ in 0..LATE_KEPT + 3 {
+        s.request(Request::McpStatus, after);
+    }
+    s.tick(after + REWIND_REPLY_TIME * 4);
+    assert!(s.rewinding(), "the rewind is kept among the late ones");
+    s.ended(Some(1));
+    assert!(!s.rewinding());
+}
+
+#[test]
+fn an_unreadable_request_during_a_reset_does_not_cut_the_reset_short() {
+    let mut s = ready("s1");
+    let now = t0();
+    s.feed(parse(r#"{"type":"conversation_reset","trigger":"clear","session_id":"s1"}"#), now);
+    s.feed(parse(r#"{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool"}}"#), now);
+    assert_eq!(s.hold(), Some(Hold::Resetting), "the reset's wait goes on");
+    // The next init is the reset's new session, not another session.
+    let events = s.feed(parse(&init("s2", &[])), now);
+    assert!(events.contains(&Event::Reset { old: Some("s1".into()), new: "s2".into() }), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, Event::IdentityLost { .. })));
+    // The request is asked now, offering only Deny.
+    assert_eq!(s.phase(), Phase::Asking);
+    assert!(s.deny("r9", None));
+    assert_eq!(s.hold(), None, "answered: free again");
+}

@@ -433,6 +433,7 @@ name = "claude-switch"
 version = "0.1.11"
 dependencies = [
  "claude-switch-core",
+ "claude-switch-stream",
  "getrandom 0.4.3",
  "htmd",
  "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=f70174ed8a0f55d460ef7d67a79c60f7546e3472)",
@@ -459,6 +460,15 @@ dependencies = [
  "pulldown-cmark",
  "same-file",
  "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "claude-switch-stream"
+version = "0.1.11"
+dependencies = [
+ "claude-switch-stream",
  "serde_json",
  "windows-sys 0.61.2",
 ]

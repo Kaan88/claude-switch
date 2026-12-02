@@ -59,6 +59,7 @@ fn row(id: &str) -> Entry {
         rename: None,
         offered: 0,
         unverified: false,
+        engine: None,
     }
 }
 

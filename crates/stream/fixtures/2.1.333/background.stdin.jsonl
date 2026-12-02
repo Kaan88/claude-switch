@@ -1,0 +1,4 @@
+{"type":"control_request","request_id":"req_1_15923ac0","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 8; echo finished\" with run_in_background set to true, then reply with exactly the word started and stop. Do not wait for it."},"parent_tool_use_id":null,"session_id":"","uuid":"a91e16df-ea17-49ac-97bc-4d576500a16f"}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 40\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"f82697c5-a867-465c-9d1c-ae9628ce1a16"}
+{"type":"control_request","request_id":"req_2_d12e90f9","request":{"subtype":"background_tasks"}}

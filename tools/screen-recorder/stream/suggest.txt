@@ -1,0 +1,22 @@
+# Next-prompt suggestions (--prompt-suggestions): the prompt_suggestion message after a turn's
+# result. None comes on the first turn, nor after a turn that wrote more than 10k tokens to the
+# prompt cache (the CLI's own rule), so four short turns. An account whose settings say
+# promptSuggestionEnabled false needs REC_ENV=CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true. Four
+# requests and the suggestions' own calls.
+#: args --model haiku --prompt-suggestions
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 I am planning a small Python script that renames my photos by the date they were taken. Reply with one short sentence.
+expect result 120000
+quiet 5000 30000
+say m2 Which library would read the date from a photo? Reply with one short sentence.
+expect result 120000
+quiet 8000 30000
+say m3 Would it also work for HEIC files from an iPhone? Reply with one short sentence.
+expect result 120000
+quiet 8000 30000
+say m4 And what should the new file names look like? Reply with one short sentence.
+expect result 120000
+expect prompt_suggestion 30000
+quiet 5000 30000
+tscopy suggest

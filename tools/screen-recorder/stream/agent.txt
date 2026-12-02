@@ -1,0 +1,19 @@
+# A background subagent: the task frames; Stop sparing it; stop_task on it. Three to five requests.
+#: args --model haiku --allowedTools Bash(sleep:*)
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Start one subagent with the Task tool, run_in_background true, subagent_type general-purpose, model haiku, whose prompt is: Run the Bash command "sleep 45" in the foreground, then reply done. Then reply with exactly the word started and stop.
+expect result 120000
+quiet 2000 10000
+say m2 Run the Bash command "sleep 20" in the foreground (not in the background), then reply with exactly the word done.
+need assistant~"tool_use" 120000
+sleep 2000
+request interrupt {"for_user_message_uuids":["$m2"],"spare_background_tasks":true}
+expect control_response 15000
+expect result 30000
+quiet 3000 10000
+grab task system/task_started~local_agent /task_id
+request stop_task {"task_id":"$task"}
+expect control_response 15000
+quiet 5000 30000
+tscopy agent

@@ -148,6 +148,14 @@ impl Source {
         }
     }
 
+    /// [`Source::resume`] for a move between engines (`launch::resume_moved`).
+    pub fn resume_moved(&self, c: &Config, s: &Session, account: &str, run: &[Running]) -> Result<Launch, Refusal> {
+        match self {
+            Source::Real(roots) => launch::resume_moved(roots, c, s, account, run),
+            Source::Demo => demo::resume(s, account, App::Cli, run),
+        }
+    }
+
     pub fn fork(&self, c: &Config, s: &Session, account: &str, new_id: &str) -> Result<Launch, Refusal> {
         match self {
             Source::Real(roots) => launch::fork(roots, c, s, account, new_id),

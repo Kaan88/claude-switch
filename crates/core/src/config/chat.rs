@@ -4,7 +4,8 @@
 //! ```json
 //! "chat": {"chips": ["model", "effort", "context", "mode", "compact", "clear", "commands"],
 //!          "commands": ["/review --strict", "", ""],
-//!          "compactChip": "handover", "answerMenus": true, "goalNudges": 5}
+//!          "compactChip": "handover", "answerMenus": true, "goalNudges": 5, "engine": "json",
+//!          "promptSuggestions": true}
 //! ```
 //!
 //! Every key is optional; a missing or wrong one gives its default. A chip key this version does
@@ -41,6 +42,42 @@ pub struct ChatPrefs {
     pub answer_menus: bool,
     /// How many reminders in a row a goal kept by Switch sends before it pauses (`goal`).
     pub goal_nudges: u8,
+    /// How Chat talks to Claude Code, when the user chose (`engine`); `None` is the build's
+    /// default, [`ChatEngine::Terminal`] until JSON mode is fully built (docs/JSON-MODE.md,
+    /// "Settings"). Written only when chosen.
+    pub engine: Option<ChatEngine>,
+    /// Folders the user let a JSON-mode Claude Code start in, answering Switch's own question
+    /// (`trustedFolders`; docs/JSON-MODE.md, "Trust"): `-p` skips Claude Code's trust question, so
+    /// Switch asks for a folder Claude Code does not trust yet. Kept as [`folder_key`]s. Switch
+    /// never writes Claude Code's own trust record.
+    pub trusted_folders: Vec<String>,
+    /// JSON mode: ask Claude Code for its guess at the next prompt after each turn
+    /// (`promptSuggestions`; owner, Q7: a setting, off by default). Shown under the empty box,
+    /// never sent by itself. Written only when on.
+    pub prompt_suggestions: bool,
+}
+
+/// How a folder is kept in [`ChatPrefs::trusted_folders`]: `/` separators, no trailing one,
+/// lower case (Windows paths do not differ by case).
+pub fn folder_key(folder: &std::path::Path) -> String {
+    folder.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// At most this many trusted folders are kept (the oldest go first).
+const MAX_TRUSTED: usize = 200;
+
+/// How Chat talks to Claude Code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatEngine {
+    /// Chat types into the terminal and reads its screen.
+    Terminal,
+    /// Chat speaks Claude Code's JSON mode over pipes (a stream tab).
+    Json,
+}
+
+impl ChatEngine {
+    /// The build's default while JSON mode is being built (owner: default only once fully built).
+    pub const DEFAULT: ChatEngine = ChatEngine::Terminal;
 }
 
 impl Default for ChatPrefs {
@@ -51,6 +88,9 @@ impl Default for ChatPrefs {
             compact_handover: true,
             answer_menus: true,
             goal_nudges: crate::goal::DEFAULT_NUDGES,
+            engine: None,
+            trusted_folders: Vec::new(),
+            prompt_suggestions: false,
         }
     }
 }
@@ -91,13 +131,65 @@ impl ChatPrefs {
                 .and_then(Value::as_u64)
                 .filter(|n| (1..=u64::from(crate::goal::MAX_NUDGES)).contains(n))
                 .map_or(d.goal_nudges, |n| n as u8),
+            engine: match v.get("engine").and_then(Value::as_str) {
+                Some("json") => Some(ChatEngine::Json),
+                Some("terminal") => Some(ChatEngine::Terminal),
+                _ => None,
+            },
+            trusted_folders: v
+                .get("trustedFolders")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|f| !f.is_empty() && f.len() <= 1024)
+                .map(|f| folder_key(std::path::Path::new(f)))
+                .take(MAX_TRUSTED)
+                .collect(),
+            prompt_suggestions: v.get("promptSuggestions").and_then(Value::as_bool).unwrap_or(d.prompt_suggestions),
         }
     }
 
     pub(super) fn json(&self) -> Value {
         let compact = if self.compact_handover { "handover" } else { "cli" };
-        json!({"chips": self.chips, "commands": self.commands, "compactChip": compact,
-            "answerMenus": self.answer_menus, "goalNudges": self.goal_nudges})
+        let mut v = json!({"chips": self.chips, "commands": self.commands, "compactChip": compact,
+            "answerMenus": self.answer_menus, "goalNudges": self.goal_nudges});
+        if let Some(engine) = self.engine {
+            v["engine"] = json!(match engine {
+                ChatEngine::Json => "json",
+                ChatEngine::Terminal => "terminal",
+            });
+        }
+        if !self.trusted_folders.is_empty() {
+            v["trustedFolders"] = json!(self.trusted_folders);
+        }
+        if self.prompt_suggestions {
+            v["promptSuggestions"] = json!(true);
+        }
+        v
+    }
+
+    /// Whether the user let JSON mode start in `folder` or a folder above it.
+    pub fn trusts(&self, folder: &std::path::Path) -> bool {
+        folder.ancestors().any(|p| self.trusted_folders.contains(&folder_key(p)))
+    }
+
+    /// Notes the user's answer for `folder`. Whether it was new.
+    pub fn trust(&mut self, folder: &std::path::Path) -> bool {
+        let key = folder_key(folder);
+        if key.is_empty() || self.trusted_folders.contains(&key) {
+            return false;
+        }
+        self.trusted_folders.push(key);
+        if self.trusted_folders.len() > MAX_TRUSTED {
+            self.trusted_folders.remove(0);
+        }
+        true
+    }
+
+    /// The engine new Claude tabs start in: the user's choice, else the build's default.
+    pub fn engine(&self) -> ChatEngine {
+        self.engine.unwrap_or(ChatEngine::DEFAULT)
     }
 
     /// The known chips that are shown, in order.
@@ -212,6 +304,46 @@ mod tests {
         assert_eq!(ChatPrefs::read(&p.json()), p);
         for wrong in [json!(0), json!(51), json!(-3), json!("8"), json!(2.5), json!(null)] {
             assert_eq!(ChatPrefs::read(&json!({"goalNudges": wrong})).goal_nudges, 5);
+        }
+    }
+
+    #[test]
+    fn prompt_suggestions_are_off_unless_turned_on_and_written_only_when_on() {
+        assert!(!ChatPrefs::default().prompt_suggestions);
+        assert!(ChatPrefs::default().json().get("promptSuggestions").is_none());
+        assert!(!ChatPrefs::read(&json!({"promptSuggestions": "yes"})).prompt_suggestions);
+        let on = ChatPrefs::read(&json!({"promptSuggestions": true}));
+        assert!(on.prompt_suggestions);
+        assert_eq!(on.json()["promptSuggestions"], true);
+        assert_eq!(ChatPrefs::read(&on.json()), on);
+    }
+
+    #[test]
+    fn trusted_folders_are_kept_by_key_and_cover_the_folders_below() {
+        let mut p = ChatPrefs::default();
+        assert!(p.json().get("trustedFolders").is_none(), "none: not written");
+        assert!(p.trust(std::path::Path::new(r"C:\Work\Repo\")));
+        assert!(!p.trust(std::path::Path::new("c:/work/repo")), "the same folder");
+        assert!(p.trusts(std::path::Path::new(r"C:\work\repo\sub")));
+        assert!(!p.trusts(std::path::Path::new(r"C:\work")));
+        assert_eq!(p.trusted_folders, ["c:/work/repo"]);
+        assert_eq!(ChatPrefs::read(&p.json()), p);
+        assert!(ChatPrefs::read(&json!({"trustedFolders": [3, ""]})).trusted_folders.is_empty());
+    }
+
+    #[test]
+    fn the_engine_is_written_only_when_chosen_and_defaults_to_the_terminal() {
+        let d = ChatPrefs::default();
+        assert_eq!(d.engine(), ChatEngine::Terminal, "JSON mode is off until it is fully built");
+        assert!(d.json().get("engine").is_none(), "not chosen: not written, so the default can move");
+        let json = ChatPrefs::read(&json!({"engine": "json"}));
+        assert_eq!(json.engine(), ChatEngine::Json);
+        assert_eq!(json.json()["engine"], "json");
+        assert_eq!(ChatPrefs::read(&json.json()), json);
+        let terminal = ChatPrefs::read(&json!({"engine": "terminal"}));
+        assert_eq!(terminal.engine, Some(ChatEngine::Terminal));
+        for wrong in [json!("JSON"), json!(true), json!(null)] {
+            assert_eq!(ChatPrefs::read(&json!({"engine": wrong})).engine, None);
         }
     }
 

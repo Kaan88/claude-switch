@@ -54,6 +54,7 @@ mod session_panel;
 mod session_size;
 mod source;
 mod state;
+mod stream_tab;
 mod tab_memory;
 mod tabcontrols;
 mod tabs;
@@ -121,6 +122,7 @@ fn main() {
         demo_jobs,
         shell,
         typed,
+        demo_stream,
         list_tab,
     } = options;
     let (handoff, handoff_ack) = handoff.map_or((None, None), |(request, ack)| (Some(request), Some(ack)));
@@ -194,6 +196,7 @@ fn main() {
         state.start_demo_workers();
     }
     state.debug_shell = shell;
+    state.debug_stream = demo_stream.filter(|_| demo);
     state.notifications.demo = demo && demo_notifications;
     state.debug_list = list_tab || state.compact.demo.is_some();
     let start = std::time::Instant::now();

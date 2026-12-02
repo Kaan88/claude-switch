@@ -136,6 +136,10 @@ pub(super) struct Picker {
     pub catalog: Vec<Command>,
     loading: Option<Receiver<Vec<Command>>>,
     requested: bool,
+    /// JSON mode: the commands the running Claude Code offers (`init.slash_commands`) less the
+    /// ones it keeps for the terminal; only these are listed. `None` before the first `init` and
+    /// in a terminal tab (docs/JSON-MODE.md, "Slash commands").
+    offered: Option<Vec<String>>,
 }
 
 impl Default for Picker {
@@ -145,7 +149,7 @@ impl Default for Picker {
             .filter_map(|line| line.split_once('|'))
             .map(|(name, description)| Command { name: name.into(), description: description.into() })
             .collect();
-        Self { open: false, selected: 0, moved: false, catalog, loading: None, requested: false }
+        Self { open: false, selected: 0, moved: false, catalog, loading: None, requested: false, offered: None }
     }
 }
 
@@ -194,10 +198,30 @@ impl Picker {
         self.loading.is_some()
     }
 
+    /// JSON mode: list what the running version offers (`names`), not `terminal`; a name the
+    /// catalog does not know is listed with no description.
+    pub fn offer(&mut self, names: &[String], terminal: &[String]) {
+        let names: Vec<String> = names.iter().filter(|n| !terminal.contains(n)).cloned().collect();
+        for name in &names {
+            if !self.catalog.iter().any(|c| &c.name == name) {
+                self.catalog.push(Command { name: name.clone(), description: String::new() });
+            }
+        }
+        if self.offered.as_ref() != Some(&names) {
+            self.offered = Some(names);
+            self.reset();
+        }
+    }
+
     pub fn matches(&self, draft: &str, pins: &[String]) -> Vec<usize> {
         let query = query(draft).to_ascii_lowercase();
-        let mut list: Vec<_> =
-            self.catalog.iter().enumerate().filter_map(|(i, cmd)| cmd.name.starts_with(&query).then_some(i)).collect();
+        let offered = |name: &String| self.offered.as_ref().is_none_or(|o| o.contains(name));
+        let mut list: Vec<_> = self
+            .catalog
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cmd)| (cmd.name.starts_with(&query) && offered(&cmd.name)).then_some(i))
+            .collect();
         list.sort_unstable_by(|&a, &b| {
             let a = &self.catalog[a].name;
             let b = &self.catalog[b].name;
@@ -554,6 +578,16 @@ fn discover(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> Vec<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_tab_lists_only_what_its_version_offers_less_the_terminal_ones() {
+        let mut p = Picker::default();
+        assert!(p.matches("/re", &[]).iter().any(|&i| p.catalog[i].name == "rewind"), "the table before init");
+        let names: Vec<String> = ["clear", "doctor", "my-skill"].map(String::from).to_vec();
+        p.offer(&names, &["doctor".to_owned()]);
+        let listed: Vec<&str> = p.matches("/", &[]).into_iter().map(|i| p.catalog[i].name.as_str()).collect();
+        assert_eq!(listed, ["clear", "my-skill"], "not /rewind (not offered), not /doctor (terminal only)");
+    }
 
     #[test]
     fn filtering_puts_pins_first_and_keeps_arguments_when_completing() {

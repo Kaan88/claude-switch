@@ -90,6 +90,13 @@ impl ComposerEditor {
         self.record(before, Kind::Other, "");
     }
 
+    /// Offers `text` without touching the draft: one Ctrl+Z brings it, Ctrl+Y the draft back.
+    pub fn keep_as_undo(&mut self, text: String) {
+        let draft = self.snapshot();
+        let end = text.len();
+        self.history.record(Snapshot { caret: end, anchor: end, text }, &draft, Kind::Other, "");
+    }
+
     /// The draft with its caret and selection, as undo keeps it.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot { text: self.inner.text.clone(), caret: self.inner.caret, anchor: self.inner.anchor() }
@@ -502,6 +509,18 @@ fn typed(text: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_kept_as_undo_leaves_the_draft_and_is_one_ctrl_z_away() {
+        let mut e = ComposerEditor::default();
+        e.insert("my draft");
+        e.keep_as_undo("the rewound prompt".into());
+        assert_eq!(e.text, "my draft", "the draft is untouched");
+        assert!(e.undo());
+        assert_eq!(e.text, "the rewound prompt");
+        assert!(e.redo());
+        assert_eq!(e.text, "my draft");
+    }
 
     #[test]
     fn shift_enter_continues_or_ends_lists_in_one_undo_step() {

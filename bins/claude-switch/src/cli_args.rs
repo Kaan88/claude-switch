@@ -28,6 +28,8 @@ pub struct Options {
     pub demo_jobs: bool,
     pub shell: Option<String>,
     pub typed: Vec<String>,
+    /// `--demo-stream ARGS`: the demo tab is a JSON tab over `fake-claude ARGS` (with `--demo`).
+    pub demo_stream: Option<String>,
     pub list_tab: bool,
 }
 
@@ -79,6 +81,8 @@ Hidden, for testing (meant to be combined with --demo):
   --demo-workers             Open Settings -> OpenCode
   --demo-jobs                Show the Workers tab with made-up bridge jobs
   --demo-offscreen           Start with the window placed off screen
+  --demo-stream ARGS         Make the demo tab a JSON tab over fake-claude ARGS, e.g.
+                             \"flood 1000 40 5000000\" (fake-claude.exe beside this program)
   --shell PROGRAM            Open a terminal tab running PROGRAM (debug builds only)
   --type TEXT                Type TEXT into that tab, one per two seconds (debug builds only)
   --sessions-tab             Show the Sessions list after that tab or a demo tab opens
@@ -129,6 +133,7 @@ pub fn parse(args: impl IntoIterator<Item = String>, debug_build: bool) -> Resul
             "--demo-workers" => o.demo_workers = true,
             "--demo-jobs" => o.demo_jobs = true,
             "--demo-offscreen" => o.demo_offscreen = true,
+            "--demo-stream" => o.demo_stream = Some(value("fake-claude's arguments")?),
             // Takes every remaining argument and checks their number itself.
             "--compact-open-window" => {
                 o.handoff = Some(compact_cli::window_args(&mut args).map_err(Stop::Handoff)?);
@@ -277,6 +282,7 @@ mod tests {
             "--demo-compact-long",
             "--demo-workers",
             "--demo-offscreen",
+            "--demo-stream",
             "--shell",
             "--type",
             "--usage-shape",

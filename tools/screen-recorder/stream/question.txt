@@ -1,0 +1,18 @@
+# AskUserQuestion: one choice; several choices; free text. Three to five requests.
+#: args --model haiku --permission-mode default
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Use the AskUserQuestion tool to ask me exactly one question: question "Pick a colour", header "Colour", options Red and Blue, multiSelect false. Then reply with only the colour I picked.
+need control_request/can_use_tool~AskUserQuestion 120000
+answer allow-merge {"answers":{"Pick a colour":"Blue"}}
+expect result 60000
+say m2 Use the AskUserQuestion tool to ask me exactly one question: question "Pick fruits", header "Fruits", options Apple, Pear and Plum, multiSelect true. Then reply with only the fruits I picked.
+need control_request/can_use_tool~AskUserQuestion 120000
+answer allow-merge {"answers":{"Pick fruits":"Apple, Plum"}}
+expect result 60000
+say m3 Use the AskUserQuestion tool to ask me exactly one question: question "Pick a size", header "Size", options Small and Large, multiSelect false. Then reply with only what I answered.
+need control_request/can_use_tool~AskUserQuestion 120000
+answer allow-merge {"answers":{"Pick a size":"medium, please"}}
+expect result 60000
+quiet 1500 10000
+tscopy question

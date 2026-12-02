@@ -1,0 +1,11 @@
+# An untrusted folder with project settings (a UserPromptSubmit hook) and a project MCP server:
+# does -p run them, and does it mark the folder trusted? One request.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word trusted.
+expect result 120000
+quiet 3000 15000
+request mcp_status {}
+expect control_response 10000
+tscopy trust

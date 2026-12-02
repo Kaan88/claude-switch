@@ -1,0 +1,25 @@
+# Allow with the input unchanged; allow with a suggestion granted (its scope); whether the grant
+# holds for the next call; two requests from subagents at once (agent_id). About eight requests.
+#: args --model haiku --permission-mode default
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Run exactly this with the Bash tool and nothing else: mkdir probe_yes
+need control_request/can_use_tool 120000
+answer allow
+expect result 60000
+say m2 Use the Write tool to create notes.txt containing the word hello. Nothing else.
+need control_request/can_use_tool 120000
+answer allow-grant 0
+expect result 60000
+say m3 Use the Write tool to create more.txt containing the word again. Nothing else.
+expect *~"can_use_tool" 60000
+answer allow
+expect result 60000
+say m4 Start two subagents at the same time with the Task tool, in one message, both in the foreground, subagent_type general-purpose, model haiku. The first runs exactly the Bash command mkdir agent_one and nothing else; the second runs exactly the Bash command mkdir agent_two and nothing else. Then reply done.
+expect control_request/can_use_tool 180000
+expect control_request/can_use_tool 30000
+answer deny! The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.
+answer deny! The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.
+expect result 180000
+quiet 3000 30000
+tscopy permission-allow

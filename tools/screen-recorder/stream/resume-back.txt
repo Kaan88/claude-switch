@@ -1,0 +1,10 @@
+# A session the terminal continued, resumed in a stream process again (the move back): the
+# first init names the same session; the conversation goes on. One request.
+# Run by hand: the session id below is the one plain.txt wrote, after a terminal turn on it.
+#: args --model haiku --resume 91ecbfb4-30cf-48ef-a9d7-7844e985c0eb
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Which two single words did you reply with before in this conversation? Reply with them only.
+expect result 120000
+quiet 1500 8000
+tscopy resume-back

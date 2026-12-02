@@ -1,0 +1,22 @@
+{"type":"control_request","request_id":"req_1_a0cd1d4a","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word ready."},"parent_tool_use_id":null,"session_id":"","uuid":"74acc465-580a-4396-913a-19074ddbc6dd"}
+{"type":"user","message":{"role":"user","content":"/effort low"},"parent_tool_use_id":null,"session_id":"","uuid":"60a8e25a-d033-4c54-84e7-c0ab0f2be0c6"}
+{"type":"user","message":{"role":"user","content":"/rename probe-renamed"},"parent_tool_use_id":null,"session_id":"","uuid":"58de3146-c154-45c3-a997-d98611cf5338"}
+{"type":"user","message":{"role":"user","content":"/probe-skill"},"parent_tool_use_id":null,"session_id":"","uuid":"ea5d5c4f-574c-4328-b69a-219a8af4b799"}
+{"type":"user","message":{"role":"user","content":"!echo shell-mode"},"parent_tool_use_id":null,"session_id":"","uuid":"fb46330d-b631-4432-bbf9-64990f16ea4c"}
+{"type":"user","message":{"role":"user","content":"What is the one word in @notes.txt? Reply with only that word."},"parent_tool_use_id":null,"session_id":"","uuid":"da7e8632-70ff-4677-a748-fce9743c1951"}
+{"type":"user","message":{"role":"user","content":"/context"},"parent_tool_use_id":null,"session_id":"","uuid":"51998510-8ae5-4ab4-b981-f871aba37e51"}
+{"type":"user","message":{"role":"user","content":"/rewind"},"parent_tool_use_id":null,"session_id":"","uuid":"f30f64f6-5623-44d8-ac0a-3e2b39586948"}
+{"type":"user","message":{"role":"user","content":"/resume"},"parent_tool_use_id":null,"session_id":"","uuid":"89427055-e9bf-4420-8a98-1628a8594d07"}
+{"type":"user","message":{"role":"user","content":"/theme"},"parent_tool_use_id":null,"session_id":"","uuid":"707769db-7d8b-415c-8286-9e1db3057eeb"}
+{"type":"user","message":{"role":"user","content":"/vim"},"parent_tool_use_id":null,"session_id":"","uuid":"7891a56d-9247-4f4f-bd7c-d6ea857a6efa"}
+{"type":"user","message":{"role":"user","content":"/doctor"},"parent_tool_use_id":null,"session_id":"","uuid":"915e9d51-ae0b-4b00-b046-9775e9ef289d"}
+{"type":"user","message":{"role":"user","content":"/ultracode"},"parent_tool_use_id":null,"session_id":"","uuid":"fd9b72e4-4370-4cd4-abf8-e5239bc3203d"}
+{"type":"control_request","request_id":"req_2_3ff5821d","request":{"title":"probe by request","subtype":"rename_session"}}
+{"type":"control_request","request_id":"req_3_708e203c","request":{"model":"sonnet","subtype":"set_model"}}
+{"type":"control_request","request_id":"req_4_f290c530","request":{"mode":"acceptEdits","subtype":"set_permission_mode"}}
+{"type":"control_request","request_id":"req_5_339efd32","request":{"mode":"default","subtype":"set_permission_mode"}}
+{"type":"control_request","request_id":"req_6_f3085eb3","request":{"subtype":"mcp_status"}}
+{"type":"control_request","request_id":"req_7_aa897bac","request":{"subtype":"get_context_usage"}}
+{"type":"control_request","request_id":"req_8_29b967d0","request":{"subtype":"bogus_request"}}
+{"type":"user","message":{"role":"user","content":"/compact"},"parent_tool_use_id":null,"session_id":"","uuid":"1df31f9a-e13e-4dcf-81b6-1e67bceefb36"}

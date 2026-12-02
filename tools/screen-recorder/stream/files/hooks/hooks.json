@@ -1,0 +1,44 @@
+{
+ "hooks": {
+  "UserPromptSubmit": [
+   {
+    "hooks": [
+     {
+      "type": "command",
+      "command": "echo userpromptsubmit >> hook-userpromptsubmit.txt"
+     }
+    ]
+   }
+  ],
+  "Stop": [
+   {
+    "hooks": [
+     {
+      "type": "command",
+      "command": "echo stop >> hook-stop.txt"
+     }
+    ]
+   }
+  ],
+  "SessionStart": [
+   {
+    "hooks": [
+     {
+      "type": "command",
+      "command": "echo sessionstart >> hook-sessionstart.txt"
+     }
+    ]
+   }
+  ],
+  "SessionEnd": [
+   {
+    "hooks": [
+     {
+      "type": "command",
+      "command": "echo sessionend >> hook-sessionend.txt"
+     }
+    ]
+   }
+  ]
+ }
+}

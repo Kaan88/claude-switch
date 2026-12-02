@@ -1006,6 +1006,8 @@ mod tests {
                 chat_page::RESET_CHIPS,
                 chat_page::SET_COMPACT_CHIP,
                 chat_page::SET_GOAL_NUDGES,
+                chat_page::SET_ENGINE,
+                chat_page::SET_SUGGESTIONS,
                 chat_page::SET_ANSWER_MENUS,
             ],
             &[

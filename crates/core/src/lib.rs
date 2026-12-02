@@ -216,6 +216,10 @@ pub enum Place {
     Terminal,
     /// It is a windowed program or exits at once: start it detached, with no console.
     Detached,
+    /// Claude Code in JSON mode (`-p --input-format stream-json --output-format stream-json`):
+    /// the window owns its stdin and stdout, and there is no terminal (a stream tab,
+    /// docs/JSON-MODE.md). Only [`launch::stream`] makes one.
+    Stream,
 }
 
 /// Why something was not done. Every variant's `Display` is one plain sentence for the window.

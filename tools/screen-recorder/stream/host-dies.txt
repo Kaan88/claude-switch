@@ -1,0 +1,8 @@
+# The host dies (Switch killed): the recorder is ended from outside during the sleep; whether
+# Claude Code leaves when its pipes close. One request.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word alive.
+expect result 120000
+sleep 120000

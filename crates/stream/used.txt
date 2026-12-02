@@ -1,0 +1,111 @@
+# Every name Chat depends on in Claude Code's JSON mode (docs/JSON-MODE.md, section 1, "How the
+# compat check changes"). `recorder names` checks them for a Claude Code version before any model
+# call: every name must be a string in claude.exe, and a [public] name must also be in sdk.d.ts of
+# the Agent SDK package whose `claudeCodeVersion` is that version. Checked by hand against
+# claude.exe 2.1.333 and @anthropic-ai/claude-agent-sdk 0.3.333 (2026-12-02).
+
+[public]
+# Messages and their fields.
+system
+init
+status
+assistant
+result
+user_message_uuid
+user_message_uuids
+session_id
+permissionMode
+slash_commands
+terminal_slash_commands
+capabilities
+mcp_servers
+claude_code_version
+is_error
+terminal_reason
+queued_turn_count
+conversation_reset
+new_conversation_id
+compact_boundary
+background_tasks_changed
+api_retry
+rate_limit_event
+thinking_tokens
+keep_alive
+local_command_output
+isReplay
+parent_tool_use_id
+command_lifecycle
+# Requests from the CLI and their answers.
+control_request
+control_response
+control_cancel_request
+can_use_tool
+tool_name
+tool_use_id
+permission_suggestions
+blocked_path
+decision_reason
+agent_id
+requires_user_interaction
+updatedInput
+updatedPermissions
+addRules
+addDirectories
+setMode
+ruleContent
+toolName
+destination
+behavior
+# Requests from the host.
+initialize
+perTaskStopAffordance
+interrupt
+for_user_message_uuids
+cancel_queued
+cancel_async_message
+message_uuid
+stop_task
+task_id
+background_tasks
+set_permission_mode
+set_model
+rename_session
+mcp_status
+# Next-prompt suggestions (docs/JSON-MODE.md, "Suggestions as built").
+prompt_suggestion
+suggestion
+# Rewind (docs/JSON-MODE.md, "Rewind as built"): the files, by the public request.
+rewind_files
+user_message_id
+dry_run
+canRewind
+filesChanged
+insertions
+deletions
+
+[internal]
+# Not in sdk.d.ts: the binary's own strings.
+command_uuid
+send_now
+spare_background_tasks
+session_title_changed
+unsupported_request
+interrupt_send_now_v1
+interrupt_cancel_queued_v1
+msg_lifecycle_v1
+# Rewind: the conversation in the running process, its reply and refusals, the transcript record
+# it writes, and the variable that turns file checkpointing on under -p.
+rewind_conversation
+target_message_uuid
+last_seen_user_message_uuid
+rewound
+prefillText
+leafUuid
+turn_running
+stale_target
+unseen_later_turn
+target_not_found
+CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING
+# Next-prompt suggestions: the flag, and the variable that wins over the account's own setting.
+--prompt-suggestions
+CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION

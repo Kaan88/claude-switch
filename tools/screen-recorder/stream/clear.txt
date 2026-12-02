@@ -1,0 +1,17 @@
+# Identity across /clear: the reset frame, the next init, the new transcript's derived-from, the
+# live record. Two requests.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word one and nothing else.
+expect result 120000
+live before
+say c1 /clear
+expect conversation_reset 30000
+quiet 2000 10000
+live between
+say m2 Reply with exactly the word two and nothing else.
+expect result 120000
+quiet 1500 10000
+tscopy clear
+live after

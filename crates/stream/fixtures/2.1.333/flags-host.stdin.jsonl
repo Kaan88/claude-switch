@@ -1,0 +1,3 @@
+{"type":"control_request","request_id":"req_1_0bcbf39b","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool and nothing else: mkdir probe_host"},"parent_tool_use_id":null,"session_id":"","uuid":"4faf93eb-9504-43e9-886b-21f01de1ceb8"}
+{"type":"control_response","response":{"subtype":"success","request_id":"f49eb47d-fd2c-45d8-a8d0-1b9e089930f2","response":{"behavior":"deny","message":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.","interrupt":true}}}

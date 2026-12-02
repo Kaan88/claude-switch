@@ -121,6 +121,10 @@ pub struct Term {
     pub find: Option<crate::termfind::Find>,
     /// Counts output and resizes, so that a search knows when to look again.
     pub changes: u64,
+    /// The tab's program when it is not in this terminal: a stream tab's Claude Code
+    /// (`stream_tab`). [`Term::running`] and [`Term::pid`] answer for it, so every check of
+    /// "the tab's program runs" holds for a stream tab too.
+    pub program: Option<std::sync::Arc<dyn claude_switch_stream::child::Link + Sync>>,
 }
 
 impl Term {
@@ -162,12 +166,19 @@ impl Term {
             ended_lines: 0..0,
             find: None,
             changes: 0,
+            program: None,
         }
     }
 
     /// The program runs (closing the tab ends it).
     pub fn running(&self) -> bool {
-        self.ended.is_none() && self.pty.as_ref().is_some_and(Pty::running)
+        self.ended.is_none()
+            && (self.pty.as_ref().is_some_and(Pty::running) || self.program.as_ref().is_some_and(|p| p.running()))
+    }
+
+    /// The program's process id: the terminal's, or the stream tab's Claude Code.
+    pub fn pid(&self) -> Option<u32> {
+        self.pty.as_ref().map(Pty::pid).or_else(|| self.program.as_ref().and_then(|p| p.pid()))
     }
 
     /// Bytes for the program; nothing once it has ended.

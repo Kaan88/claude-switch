@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"req_1_4471c4c6","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word hooked."},"parent_tool_use_id":null,"session_id":"","uuid":"bccf64ee-bffd-4cc4-9996-017fc0f40b74"}

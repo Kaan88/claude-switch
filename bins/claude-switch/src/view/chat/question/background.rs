@@ -43,6 +43,11 @@ pub(super) struct AgentOffer {
     pub description: String,
     /// Its row in the CLI's list (the main session is row 0).
     pub row: usize,
+    /// JSON mode: Claude Code's task id, stopped by request (`stop_task`); a shell's or an
+    /// agent's. `None` in a terminal tab, which drives the CLI's list instead.
+    pub task: Option<String>,
+    /// JSON mode: its stop is on its way.
+    pub stopping: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +105,13 @@ pub(super) fn agent_offers(model: &Model, screen: &Screen) -> Vec<AgentOffer> {
         .skip(1)
         .filter(|(_, row)| row.state == AgentState::Running)
         .filter(|&(i, _)| row_agent(model, &list, i).is_some_and(|a| a.end.is_none()))
-        .map(|(i, row)| AgentOffer { name: row.name.clone(), description: row.description.clone(), row: i })
+        .map(|(i, row)| AgentOffer {
+            name: row.name.clone(),
+            description: row.description.clone(),
+            row: i,
+            task: None,
+            stopping: false,
+        })
         .collect()
 }
 
@@ -311,6 +322,11 @@ pub(super) fn advance_agent(tab: &mut Tab, now: Instant, may_write: bool) -> boo
 }
 
 impl Card {
+    /// JSON mode: a background shell or agent runs (the card offers its stop).
+    pub(in crate::view::chat) fn background_running(&self) -> bool {
+        self.agents.iter().any(|a| a.task.is_some())
+    }
+
     /// The shell call whose "Run in background" stands on its own line in the conversation, and
     /// whether that key is on its way: the offer alone, with no agent to stop and no notice the
     /// card would have to show.
@@ -339,7 +355,12 @@ impl Draw<'_> {
         let card = &chat.question;
         let shell = card.background.clone();
         let mut y = inner.y;
-        let title = if shell.is_some() { "Running a shell command" } else { "Background agents" };
+        let json = card.agents.iter().any(|a| a.task.is_some());
+        let title = match () {
+            _ if shell.is_some() => "Running a shell command",
+            _ if json => "In the background",
+            _ => "Background agents",
+        };
         self.head(p, hits, Rect::new(inner.x, y, inner.w, cards::HEAD), title, ("", ""), "", false);
         y += cards::HEAD + 10.0;
         if let Some(shell) = &shell {
@@ -349,7 +370,16 @@ impl Draw<'_> {
         for (i, agent) in card.agents.iter().enumerate() {
             let row = Rect::new(inner.x, y, inner.w, CHOICE);
             let label = format!("{} · {}", agent.name, agent.description);
-            let w = self.plain(p, hits, row.right() + 8.0, row.cy(), "Stop agent", Hit::StopAgent(i), true);
+            let w = match (&agent.task, agent.stopping) {
+                (Some(_), true) => {
+                    let words = "Stopping…";
+                    let w = p.measure(Face::Ui, 12.5, words);
+                    p.text(Face::Ui, 12.5, row.right() - w, row.cy(), words, pal.muted, w + 2.0);
+                    w
+                }
+                (Some(_), false) => self.plain(p, hits, row.right() + 8.0, row.cy(), "Stop", Hit::StopAgent(i), true),
+                (None, _) => self.plain(p, hits, row.right() + 8.0, row.cy(), "Stop agent", Hit::StopAgent(i), true),
+            };
             p.text(Face::Ui, 12.5, row.x, row.cy(), &label, pal.text, (row.w - w - 8.0).max(0.0));
             y += CHOICE + 4.0;
         }

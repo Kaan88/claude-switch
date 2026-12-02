@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"req_1_fb5b62e3","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 33\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"fdec81bd-f908-412c-9cd9-6f9ecf2fef4e"}

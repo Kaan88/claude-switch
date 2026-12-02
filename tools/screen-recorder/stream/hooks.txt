@@ -1,0 +1,10 @@
+# Hooks from --settings under -p: UserPromptSubmit, Stop, SessionStart, SessionEnd on closing
+# stdin (files in the work folder), with --include-hook-events. One request.
+#: args --model haiku --settings {work}\hooks.json --include-hook-events
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word hooked.
+expect result 120000
+quiet 3000 15000
+tscopy hooks
+close 20000

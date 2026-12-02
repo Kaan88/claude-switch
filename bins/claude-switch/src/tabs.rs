@@ -96,6 +96,9 @@ pub struct Tab {
     pub end_checked: bool,
     /// A line about a missing identity was written for this tab (`identify_tabs`).
     pub identity_logged: bool,
+    /// A stream tab: Claude Code in JSON mode over pipes, and `term` is empty
+    /// (docs/JSON-MODE.md, `stream_tab`). `None` for every other tab.
+    pub stream: Option<crate::stream_tab::StreamTab>,
 }
 
 impl Tab {
@@ -323,6 +326,7 @@ impl Tabs {
             lost_told: None,
             end_checked: false,
             identity_logged: false,
+            stream: None,
         });
         self.active = Some(id);
         self.workers = false;

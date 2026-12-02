@@ -1,0 +1,1019 @@
+//! Stream tabs: a Claude tab whose Chat speaks Claude Code's JSON mode over pipes instead of
+//! typing into a terminal (docs/JSON-MODE.md). Opt-in: only with Settings › Chat › "Chat talks to
+//! Claude Code" on "Directly (JSON)", in the Chat layout. With the setting off nothing here runs
+//! and every tab is as before.
+//!
+//! The tab's `term` is empty; `Term::program` is the stream process, so every "the tab's program
+//! runs" check holds. What Chat shows and may do comes from [`Session`]; the conversation stays
+//! the transcript's, read as for any tab.
+//!
+//! A stream tab can exist before its process: a restored tab starts when it is first shown
+//! (owner, Q8), and a folder Claude Code does not trust yet waits for Switch's own question
+//! (owner, Q3), because `-p` skips Claude Code's.
+
+use crate::dialogs::{Dialog, Pending};
+use crate::state::AppState;
+use crate::tabs::NewTab;
+use crate::term::Term;
+use claude_switch_core::config::ChatEngine;
+use claude_switch_core::{Launch, Place};
+use claude_switch_stream::child::{Child, Link, Spawn};
+use claude_switch_stream::log::Log;
+use claude_switch_stream::session::Session;
+use claude_switch_stream::{caps, wire};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a clean end may take before what is left is ended (docs/JSON-MODE.md, "Ending").
+pub const LEAVE_WAIT: Duration = Duration::from_secs(8);
+/// After a reset, how long the new transcript may exist without naming the old session in its
+/// `derived-from` record before the tab stops sending.
+pub const DERIVED_WAIT: Duration = Duration::from_secs(10);
+/// How much of a transcript's head is read for its `derived-from` record.
+const DERIVED_HEAD: u64 = 256 * 1024;
+
+pub(crate) const TRUST_TITLE: &str = "Start Claude Code in this folder?";
+pub(crate) const NOT_STARTED: &str =
+    "Claude Code has not started in this folder. Press Send to be asked again; the message stays here.";
+
+/// Which engine a saved tab ran in (`engine` in `terminal-tabs.json`, docs/JSON-MODE.md
+/// "Settings"). A row without it follows the setting and its layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedEngine {
+    Json,
+    Terminal,
+}
+
+impl SavedEngine {
+    pub fn key(self) -> &'static str {
+        match self {
+            SavedEngine::Json => "json",
+            SavedEngine::Terminal => "terminal",
+        }
+    }
+
+    pub fn read(v: &serde_json::Value) -> Option<SavedEngine> {
+        match v.as_str()? {
+            "json" => Some(SavedEngine::Json),
+            "terminal" => Some(SavedEngine::Terminal),
+            _ => None,
+        }
+    }
+
+    /// What a saved row says about the tab's engine: JSON for a stream tab, nothing for any other,
+    /// so that the saved tabs of a window with JSON mode off are written as before. A row without
+    /// it follows the setting and its saved layout (a terminal-layout row stays a terminal).
+    pub fn of(tab: &crate::tabs::Tab) -> Option<SavedEngine> {
+        tab.stream.as_ref().map(|_| SavedEngine::Json)
+    }
+}
+
+/// A restored tab about to be opened: what its saved row says about its engine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Restoring {
+    /// The saved layout (`chat`); `None` for a row from before the field.
+    pub chat: Option<bool>,
+    pub engine: Option<SavedEngine>,
+}
+
+/// The window's stream-tab state that is not a tab's.
+#[derive(Default)]
+pub struct Streams {
+    /// Set by the tab restore around its launch: the next stream tab opens asleep, to start when
+    /// first shown, and follows the saved row's engine.
+    pub restoring: Option<Restoring>,
+    /// Tests start stream tabs over this instead of a process.
+    #[cfg(test)]
+    pub fake: Option<Arc<claude_switch_stream::fake::Fake>>,
+    /// What the last start over `fake` would have run.
+    #[cfg(test)]
+    pub spawned: Option<Spawn>,
+}
+
+/// What a waiting tab's process starts with: its launch, and next-prompt suggestions as
+/// Settings › Chat says at the start (owner, Q7), not as it said when the tab was made (a
+/// restored tab can wait for hours before it is shown).
+pub(crate) fn spawn_now(spawn: &Spawn, suggestions: bool) -> Spawn {
+    use claude_switch_core::launch::{PROMPT_SUGGESTIONS_FLAG, PROMPT_SUGGESTIONS_VAR};
+    let mut spawn = spawn.clone();
+    if suggestions && !spawn.args.iter().any(|a| a == PROMPT_SUGGESTIONS_FLAG) {
+        spawn.args.push(PROMPT_SUGGESTIONS_FLAG.to_owned());
+        spawn.env.push((PROMPT_SUGGESTIONS_VAR.0.to_owned(), PROMPT_SUGGESTIONS_VAR.1.to_owned()));
+    }
+    spawn
+}
+
+/// What starts a stream tab that has not started yet.
+pub struct Waiting {
+    pub spawn: Spawn,
+    /// The folder Claude Code runs in, for the trust question.
+    pub folder: PathBuf,
+    /// The question was asked (or the start failed) and nothing starts it by itself: Send asks
+    /// again.
+    pub asked: bool,
+}
+
+/// After a reset: the new session's transcript must name the old one in `derived-from`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derived {
+    pub old: String,
+    pub new: String,
+    pub since: Instant,
+}
+
+pub struct StreamTab {
+    pub link: Arc<dyn Link + Sync>,
+    pub session: Session,
+    pub log: Log,
+    /// A launch's first message (a handover's), written once the process answered `initialize`.
+    pub first: Option<String>,
+    /// The process's end was seen and handled.
+    pub ended: bool,
+    /// stdin was closed at this moment: past [`LEAVE_WAIT`] the rest is ended.
+    pub leaving: Option<Instant>,
+    /// When the session's timers are next looked at without news from the process.
+    pub next_check: Option<Instant>,
+    /// Not started yet, and what starts it.
+    pub waiting: Option<Box<Waiting>>,
+    /// A reset's new session, not yet confirmed by its transcript.
+    pub derived: Option<Derived>,
+    /// The session whose owner record this tab wrote (once per session).
+    pub owner_recorded: Option<String>,
+    /// The command list last given to Chat's picker (`init.slash_commands`).
+    pub offered: Vec<String>,
+    /// Claude Code's next-prompt suggestions are shown (Settings › Chat; the process was started
+    /// with them on, and the setting is still on).
+    pub suggestions: bool,
+}
+
+/// The link of a tab whose process has not started: nothing runs, nothing arrives.
+struct NotStarted;
+
+impl Link for NotStarted {
+    fn send(&self, _: wire::Outgoing) {}
+    fn drain(&self) -> Vec<wire::Incoming> {
+        Vec::new()
+    }
+    fn has_news(&self) -> bool {
+        false
+    }
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+    fn running(&self) -> bool {
+        false
+    }
+    fn exit_code(&self) -> Option<i32> {
+        None
+    }
+    fn leave(&self) {}
+    fn kill(&self) {}
+    fn stderr(&self) -> String {
+        String::new()
+    }
+}
+
+impl StreamTab {
+    /// A tab whose process runs over `link` already (tests, and the demo's `--demo-stream`).
+    pub fn new(link: Arc<dyn Link + Sync>, id: Option<String>, first: Option<String>) -> StreamTab {
+        StreamTab {
+            link,
+            session: Session::new(id),
+            log: Log::default(),
+            first,
+            ended: false,
+            leaving: None,
+            next_check: None,
+            waiting: None,
+            derived: None,
+            owner_recorded: None,
+            offered: Vec::new(),
+            suggestions: false,
+        }
+    }
+
+    /// A tab whose process starts later ([`AppState::start_stream_tab`]).
+    pub fn waiting(spawn: Spawn, folder: PathBuf, id: Option<String>, first: Option<String>) -> StreamTab {
+        StreamTab {
+            link: Arc::new(NotStarted),
+            session: Session::waiting(id),
+            log: Log::default(),
+            first,
+            ended: false,
+            leaving: None,
+            next_check: None,
+            waiting: Some(Box::new(Waiting { spawn, folder, asked: false })),
+            derived: None,
+            owner_recorded: None,
+            offered: Vec::new(),
+            suggestions: false,
+        }
+    }
+
+    /// The process runs over `link` from now on: `initialize` goes out.
+    pub fn begin(&mut self, link: Arc<dyn Link + Sync>, now: Instant) {
+        self.link = link;
+        self.waiting = None;
+        self.session.start(now);
+        self.flush();
+    }
+
+    /// Writes what the session has for the process, and notes each line in the protocol log.
+    /// Nothing is written before the process started: it stays in the session's outbox.
+    pub fn flush(&mut self) {
+        if self.waiting.is_some() {
+            return;
+        }
+        for out in self.session.take_outbox() {
+            let bytes = wire::encode(&out).len();
+            self.log.outgoing(&out, bytes);
+            self.link.send(out);
+        }
+    }
+
+    /// Closes stdin after a Stop; what is still running past [`LEAVE_WAIT`] is ended by
+    /// [`StreamTab::poll_leave`].
+    pub fn leave(&mut self, now: Instant) {
+        if self.leaving.is_none() {
+            if self.session.stop(now).is_some() {
+                self.flush();
+            }
+            // A request left unanswered keeps Claude Code from leaving (Stage 0): deny them.
+            let asked: Vec<String> = self.session.asks().map(|a| a.request_id.clone()).collect();
+            for id in asked {
+                self.session.deny(&id, None);
+            }
+            self.flush();
+            self.session.leave();
+            self.link.leave();
+            self.leaving = Some(now);
+        }
+    }
+
+    /// Ends what is left once the clean end took too long: Claude Code, then what it started
+    /// that has no window.
+    pub fn poll_leave(&mut self, now: Instant) {
+        if self.leaving.is_some_and(|at| now.duration_since(at) >= LEAVE_WAIT) && self.link.running() {
+            self.link.kill();
+        }
+    }
+}
+
+impl Drop for StreamTab {
+    /// The tab was closed (closing asks first while a turn runs, as for any running tab): Stop,
+    /// deny what is asked, close stdin, and end what is left after [`LEAVE_WAIT`] (a background
+    /// shell keeps Claude Code from leaving; Stage 0). If the window itself is closing, the pipes
+    /// close and Claude Code leaves by itself (Stage 0: 0.9 s at rest).
+    fn drop(&mut self) {
+        if self.ended || self.waiting.is_some() {
+            return;
+        }
+        self.leave(Instant::now());
+        let link = self.link.clone();
+        let _ = std::thread::Builder::new().name("claude stream end".into()).spawn(move || {
+            let end = Instant::now() + LEAVE_WAIT;
+            while Instant::now() < end && link.running() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if link.running() {
+                link.kill();
+            }
+        });
+    }
+}
+
+/// A launch made for a Claude Code session in a tab (new or `--resume`), as `view::session_launch`.
+/// Also a launch that names its new session itself (`--session-id`: a handover's new session) and a
+/// fork (`--resume <original> --fork-session --session-id <copy>`).
+fn session_launch(l: &Launch) -> bool {
+    l.place == Place::Terminal
+        && l.program == Path::new("claude")
+        && !claude_switch_core::launch::is_login(l)
+        && (l.args.is_empty() || l.args.first().is_some_and(|a| a == "--resume" || a == "--session-id"))
+}
+
+/// The value after `flag` in a launch's arguments.
+fn flag_value(l: &Launch, flag: &str) -> Option<String> {
+    l.args.iter().position(|a| a == flag).and_then(|i| l.args.get(i + 1)).cloned()
+}
+
+/// The sessions a transcript's `derived-from` record names, from the head of the file; `None`
+/// while the file or the record is not there.
+pub(crate) fn derived_from(path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(DERIVED_HEAD).read_to_end(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head);
+    // Only whole lines: the last one may still be being written.
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    whole.lines().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        (v["type"] == "derived-from").then_some(())?;
+        let ids = v["sessions"]
+            .as_array()?
+            .iter()
+            .filter_map(|s| s.get("id").or_else(|| s.get("sessionId")).and_then(|id| id.as_str()))
+            .map(str::to_owned)
+            .collect();
+        Some(ids)
+    })
+}
+
+/// Whether a transcript holds any whole line yet.
+fn has_lines(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+impl AppState {
+    /// Whether `l` opens as a stream tab: the setting chose JSON, it is a Claude Code session in a
+    /// tab that opens in the Chat layout, a restored row did not run in the terminal, and the marks
+    /// file can be written (the mark keeps a JSON-born session in the list).
+    pub(crate) fn stream_wanted(&self, l: &Launch, account: Option<&str>, restoring: Option<Restoring>) -> bool {
+        if self.source.is_demo()
+            || self.config.chat.engine() != ChatEngine::Json
+            || !session_launch(l)
+            || self.marks_read_only
+        {
+            return false;
+        }
+        let restoring = restoring.unwrap_or_default();
+        if restoring.engine == Some(SavedEngine::Terminal) || !restoring.chat.unwrap_or(self.win_file.chat_default) {
+            return false;
+        }
+        let crate::source::Source::Real(_) = &self.source else { return false };
+        account.is_some() && l.cwd.is_some()
+    }
+
+    /// Claude Code does not trust `folder` for `account`, and the user has not answered Switch's
+    /// question for it.
+    fn stream_needs_trust(&self, account: &str, folder: &Path) -> bool {
+        if self.config.chat.trusts(folder) {
+            return false;
+        }
+        // The demo has no Claude Code to ask: it trusts nothing.
+        let crate::source::Source::Real(roots) = &self.source else { return true };
+        let Ok(account) = claude_switch_core::account(&self.config, account) else { return true };
+        claude_switch_core::accounts::folder_trusted(roots, account, folder) != Some(true)
+    }
+
+    /// Opens `l` as a stream tab when [`AppState::stream_wanted`]; `None` otherwise (the caller
+    /// opens a terminal tab as before).
+    pub(crate) fn try_open_stream_tab(
+        &mut self,
+        l: &Launch,
+        session: Option<&str>,
+        account: Option<&str>,
+    ) -> Option<io::Result<u64>> {
+        let restoring = self.streams.restoring.take();
+        if !self.stream_wanted(l, account, restoring) {
+            return None;
+        }
+        Some(self.open_stream_tab(l, session, account, restoring.is_some()))
+    }
+
+    fn open_stream_tab(
+        &mut self,
+        l: &Launch,
+        session: Option<&str>,
+        account: Option<&str>,
+        restored: bool,
+    ) -> io::Result<u64> {
+        let built = self.build_stream(l, session, account)?;
+        let color = account.map_or(self.pal().muted, |a| self.account_color(a));
+        let new = NewTab {
+            label: built.label.clone(),
+            color,
+            session: Some(built.id.clone()),
+            account: account.map(str::to_owned),
+        };
+        let tab_id = self.tabs.open(new, Term::empty(self.grid));
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.cwd = built.cwd.clone();
+            tab.folder = built.cwd.clone();
+            tab.pane = Some(built.pane);
+            tab.stream = Some(built.stream);
+            let (managed, hooks, offset, resumed) = built.auto;
+            tab.auto.managed = managed;
+            tab.auto.hooks = hooks;
+            if resumed {
+                tab.auto.attach(&built.id, || offset, None, false);
+            }
+        }
+        // A restored tab starts when first shown (owner, Q8); one the user opened starts now.
+        if !restored {
+            self.start_stream_tab(tab_id, Instant::now());
+        }
+        self.see_shown();
+        Ok(tab_id)
+    }
+
+    /// A JSON-mode tab's wake, or a move from the terminal: `l` resumes `session` in tab `id` as a
+    /// stream tab when the tab's layout is Chat and the setting is on; `None` otherwise (the
+    /// caller relaunches a terminal).
+    pub(crate) fn try_relaunch_stream_tab(
+        &mut self,
+        id: u64,
+        l: &Launch,
+        session: &str,
+        account: &str,
+    ) -> Option<io::Result<()>> {
+        let chat = self.tabs.get(id).and_then(|t| t.pane.as_ref()).map(|p| p.chat.enabled);
+        if !self.stream_wanted(l, Some(account), Some(Restoring { chat, engine: None })) {
+            return None;
+        }
+        Some(self.relaunch_stream_tab(id, l, session, account))
+    }
+
+    fn relaunch_stream_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
+        let built = self.build_stream(l, Some(session), Some(account))?;
+        let grid = self.grid;
+        let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
+        let mut pane = built.pane;
+        if let Some(old) = &tab.pane {
+            pane.restore_chat_layout(old.chat.enabled);
+            pane.chat.keep_from(&old.chat);
+            if let Some(draft) = old.chat.draft() {
+                pane.chat.restore_draft(draft);
+            }
+        }
+        tab.term = Term::empty(grid);
+        tab.program_title.clear();
+        let (managed, hooks, offset, _) = built.auto;
+        tab.auto = tab.auto.relaunched(managed, hooks);
+        tab.auto.attach(session, || offset, None, false);
+        tab.session = Some(session.to_owned());
+        tab.resume_id = Some(session.to_owned());
+        tab.attention.clear_transcript();
+        tab.pane = Some(pane);
+        tab.stream = Some(built.stream);
+        self.start_stream_tab(id, Instant::now());
+        Ok(())
+    }
+
+    /// What a stream tab for `l` needs: its session's id (Switch's own for a new one), the pane
+    /// on its transcript, the not-yet-started stream, the label and folder; the list mark set.
+    fn build_stream(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<Built> {
+        // The session the process will run: one the launch names (a fork's copy, a handover's new
+        // session), the one it resumes, or one Switch chooses now, so the tab knows its transcript
+        // at once.
+        let given = flag_value(l, "--session-id");
+        let resumed = flag_value(l, "--resume").filter(|_| given.is_none());
+        let id = match given.clone().or(resumed.clone()).or(session.map(str::to_owned)) {
+            Some(id) => id,
+            None => crate::compact_open::session_id().map_err(io::Error::other)?,
+        };
+        let (mut stream, first) = claude_switch_core::launch::stream(l.clone(), &caps::flags_for(None), &id)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        // Automatic handover watches a JSON tab as a terminal one: Claude Code's own compaction
+        // off, and the rollover hooks in the agent mode (Stage 0: hooks from `--settings` run).
+        let managed = self.auto_handover_env(&mut stream);
+        let hooks = managed && self.rollover_hooks_env(&mut stream);
+        // Next-prompt suggestions are decided when the process starts (`spawn_now`), from the
+        // setting then.
+        if hooks {
+            self.forget_rollover_hints(&id);
+        }
+        let named = Launch { args: vec!["--session-id".into(), id.clone()], ..l.clone() };
+        let mut pane = if resumed.is_some() {
+            self.pane_for_launch(l, Some(&id), account)
+        } else {
+            self.pane_for_launch(&named, Some(&id), account)
+        }
+        .ok_or_else(|| io::Error::other("the session's transcript was not found"))?;
+        let offset = if resumed.is_some() { pane.launch_transcript_offset() } else { 0 };
+        pane.launched_at(&id, offset);
+        pane.chat.set_starting_effort(crate::view::chat::effort::starting(&stream, &self.source.home()));
+        let program = crate::run::native_program(&stream.program)?;
+        let spawn = Spawn {
+            program,
+            args: stream.args.clone(),
+            cwd: stream.cwd.clone(),
+            env: stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            env_remove: claude_switch_core::launch::child_removals(&stream).collect(),
+        };
+        // The mark that keeps a JSON-born session in the list (its transcript says `sdk-cli`).
+        let file = match &resumed {
+            Some(s) => self.by_id.get(s).and_then(|&i| self.sessions.get(i)).map(|s| s.file.clone()),
+            None => account.and_then(|a| crate::compact_open::transcript_path(&self.config, &named, a, &id)),
+        };
+        self.mark_opened_in_tab(&id, file.as_deref());
+        let folder = stream.cwd.clone().unwrap_or_default();
+        let tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first);
+        Ok(Built {
+            stream: tab,
+            id,
+            pane,
+            label: stream.label.clone(),
+            cwd: stream.cwd.clone(),
+            auto: (managed, hooks, offset, resumed.is_some()),
+        })
+    }
+
+    /// [`AppState::prepare_resume`] for a move between engines: the 20-second launch guard is
+    /// skipped (`launch::resume_moved`); the running check is not.
+    pub(crate) fn prepare_resume_moved(
+        &mut self,
+        session: &claude_switch_core::Session,
+        account: &str,
+    ) -> Result<Launch, claude_switch_core::Refusal> {
+        self.running = self.source.running(&self.config);
+        self.index_running();
+        self.rebuild_view();
+        self.source.resume_moved(&self.config, session, account, &self.running)
+    }
+
+    /// Before the shown tab's layout changes to `chat`: a JSON tab going to the Terminal layout
+    /// moves to the terminal only at rest. Whether the layout may change (if not, the tab says
+    /// why and keeps Chat).
+    pub(crate) fn layout_may_move(&mut self, chat: bool, now: Instant) -> bool {
+        let Some(id) = self.tabs.active else { return true };
+        let Some(tab) = self.tabs.get(id) else { return true };
+        if chat || tab.memory.asleep().is_some() || tab.stream.as_ref().is_none_or(|st| st.waiting.is_some()) {
+            return true;
+        }
+        let Some(why) = self.sleep_hold(id, now) else { return true };
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
+            pane.chat.stream_notice(not_moved(why, true));
+        }
+        false
+    }
+
+    /// The shown tab's layout changed to `chat`: its session follows into the engine the layout
+    /// asks for (docs/JSON-MODE.md, "Terminal view and Chat together"). A move is a sleep and a
+    /// wake: the old process ends cleanly (stdin closed, or `/exit` typed at the idle input), and
+    /// once it is gone the tab wakes in the other engine, never two processes at once. A terminal
+    /// tab that is not at rest stays on the terminal, with Chat over it as before, and says why.
+    pub(crate) fn move_for_layout(&mut self, chat: bool, now: Instant) {
+        let Some(id) = self.tabs.active else { return };
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if tab.memory.asleep().is_some() || tab.pane.is_none() {
+            return;
+        }
+        if !chat {
+            let Some(st) = tab.stream.as_mut() else { return };
+            if st.waiting.is_some() {
+                // Never started: the tab wakes as a terminal at once.
+                st.ended = true;
+                tab.stream = None;
+                if let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) {
+                    tab.memory.put_asleep_for_move(session, account);
+                }
+            } else if !self.sleep_tab_as(id, now, true) {
+                return;
+            }
+            self.memory_look = Some(now);
+            return;
+        }
+        let terminal_session = tab.stream.is_none()
+            && tab.term.pty.is_some()
+            && tab.term.running()
+            && !tab.signing_in
+            && tab.opencode.is_none()
+            && tab.resume_id.is_some();
+        if !terminal_session
+            || self.source.is_demo()
+            || self.config.chat.engine() != ChatEngine::Json
+            || self.marks_read_only
+        {
+            return;
+        }
+        let why = match self.sleep_hold(id, now) {
+            Some(why) => Some(why),
+            None if !self.sleep_tab_as(id, now, true) => Some("the Claude Code input is not empty"),
+            None => None,
+        };
+        match why {
+            Some(why) => {
+                if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
+                    pane.chat.stream_notice(not_moved(why, false));
+                }
+            }
+            None => self.memory_look = Some(now),
+        }
+    }
+
+    fn mark_opened_in_tab(&mut self, id: &str, file: Option<&Path>) {
+        if self.marks_read_only {
+            return;
+        }
+        let file = file.unwrap_or(Path::new(""));
+        if !self.marks.opened_in_tab(id) && self.marks.set_opened_in_tab(id, file) {
+            self.save_marks();
+        }
+    }
+
+    /// Starts a stream tab that has not started: after Switch's own trust question when Claude
+    /// Code does not trust the folder. Whether it started.
+    pub(crate) fn start_stream_tab(&mut self, id: u64, now: Instant) -> bool {
+        let Some(tab) = self.tabs.get(id) else { return false };
+        let (Some(st), Some(account)) = (tab.stream.as_ref(), tab.account.clone()) else { return false };
+        let Some(waiting) = st.waiting.as_ref() else { return false };
+        let folder = waiting.folder.clone();
+        if self.stream_needs_trust(&account, &folder) {
+            if self.dialog.is_some() {
+                // Another question is open: this one is asked once that one is answered.
+                return false;
+            }
+            let shown = folder.display();
+            self.dialog = Some(Dialog::Confirm {
+                title: TRUST_TITLE.into(),
+                text: format!(
+                    "Claude Code has not been told to trust {shown}. Its project settings, hooks and MCP servers will run."
+                ),
+                ok: "Start".into(),
+                then: Pending::TrustFolder(id),
+            });
+            self.set_waiting_asked(id, None);
+            return false;
+        }
+        let suggestions = self.config.chat.prompt_suggestions;
+        let spawned = self.spawn_stream(id, suggestions);
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        match spawned {
+            Ok(link) => {
+                tab.term.program = Some(link.clone());
+                tab.term.started_ms = claude_switch_core::usage::now_ms() as i64;
+                if let Some(st) = tab.stream.as_mut() {
+                    st.suggestions = suggestions;
+                    st.begin(link, now);
+                }
+                true
+            }
+            Err(_) => {
+                self.set_waiting_asked(id, Some(START_FAILED));
+                false
+            }
+        }
+    }
+
+    fn set_waiting_asked(&mut self, id: u64, notice: Option<&'static str>) {
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
+            waiting.asked = true;
+        }
+        if let (Some(notice), Some(pane)) = (notice, tab.pane.as_mut()) {
+            pane.chat.stream_notice(notice);
+        }
+    }
+
+    fn spawn_stream(&mut self, id: u64, suggestions: bool) -> io::Result<Arc<dyn Link + Sync>> {
+        let spawn = self
+            .tabs
+            .get(id)
+            .and_then(|t| t.stream.as_ref())
+            .and_then(|st| st.waiting.as_ref())
+            .map(|w| spawn_now(&w.spawn, suggestions))
+            .ok_or_else(|| io::Error::other("started already"))?;
+        #[cfg(test)]
+        if let Some(fake) = &self.streams.fake {
+            let fake = fake.clone();
+            self.streams.spawned = Some(spawn);
+            return Ok(fake);
+        }
+        let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
+        Ok(Arc::new(child))
+    }
+
+    /// The answer to Switch's trust question for a stream tab's folder.
+    pub(crate) fn confirm_stream_trust(&mut self, id: u64, start: bool) {
+        let folder = self
+            .tabs
+            .get(id)
+            .and_then(|t| t.stream.as_ref())
+            .and_then(|st| st.waiting.as_ref())
+            .map(|w| w.folder.clone());
+        let Some(folder) = folder else { return };
+        if !start {
+            self.set_waiting_asked(id, Some(NOT_STARTED));
+            return;
+        }
+        if self.config.chat.trust(&folder) {
+            self.save_config();
+        }
+        self.start_stream_tab(id, Instant::now());
+    }
+
+    /// Every stream tab, shown or hidden: what its process wrote, fed to its session, and what
+    /// that means for Chat. Off the key path: it runs on the stream's own wakes and the Chat tick,
+    /// never because a key was pressed. Whether to redraw.
+    pub(crate) fn drain_stream_tabs(&mut self, now: Instant) -> bool {
+        let active = self.tabs.active;
+        // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
+        // answered no to the trust question or the start failed: then Send asks again.
+        let mut redraw = false;
+        if let Some(id) = active
+            && self
+                .tabs
+                .get(id)
+                .and_then(|t| t.stream.as_ref())
+                .and_then(|st| st.waiting.as_ref())
+                .is_some_and(|w| !w.asked)
+        {
+            redraw |= self.start_stream_tab(id, now) | self.dialog.is_some();
+        }
+        let attended = self.window_focused;
+        let mut drained = Vec::new();
+        // A tab going to sleep or moving is followed by `finish_leaving`, not read here: its end is
+        // not "Claude Code ended".
+        let live = |t: &&mut crate::tabs::Tab| {
+            t.memory.asleep().is_none() && t.stream.as_ref().is_some_and(|st| st.waiting.is_none())
+        };
+        for tab in self.tabs.list.iter_mut().filter(live) {
+            // Only when the process wrote something, or once a second for the session's timers:
+            // a key that runs this tick finds no news and touches nothing here.
+            let st = tab.stream.as_mut().expect("filtered");
+            if !st.link.has_news() && st.next_check.is_some_and(|at| now < at) {
+                continue;
+            }
+            st.next_check = Some(now + Duration::from_secs(1));
+            let shown = Some(tab.id) == active;
+            redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown) && shown;
+            drained.push(tab.id);
+        }
+        redraw | self.stream_identity(now, &drained)
+    }
+
+    /// The wake a stream tab's reader thread sends (once per batch of lines, until they are read).
+    fn stream_wake(&self) -> impl Fn() + Send + Sync + 'static {
+        let proxy = self.proxy.clone();
+        move || {
+            if let Some(p) = &proxy
+                && let Ok(p) = p.lock()
+            {
+                p.send(crate::state::Msg::Stream);
+            }
+        }
+    }
+
+    /// `--demo-stream ARGS` (with `--demo`, for measuring typing under a stream): the demo tab
+    /// becomes a JSON tab over `fake-claude ARGS`, the test stand-in from the folder of this
+    /// program (built with the stream crate's `fake` feature, never packaged).
+    pub(crate) fn demo_stream_tab(&mut self, id: u64, args: &str) -> io::Result<()> {
+        let program = std::env::current_exe()?.with_file_name("fake-claude.exe");
+        let spawn = Spawn {
+            program,
+            args: args.split_whitespace().map(str::to_owned).collect(),
+            cwd: Some(std::env::temp_dir()),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        };
+        let link: Arc<dyn Link + Sync> = Arc::new(Child::spawn(&spawn, Arc::new(self.stream_wake()))?);
+        let tab = self.tabs.get_mut(id).ok_or_else(|| io::Error::other("no demo tab"))?;
+        tab.term.program = Some(link.clone());
+        // fake-claude's lines name this session.
+        tab.stream = Some(StreamTab::new(link, Some("00000000-0000-4000-8000-0000000000aa".into()), None));
+        Ok(())
+    }
+
+    /// A stream tab's process wrote something. Read at once when nobody is typing; while keys come,
+    /// read at the tick put off until after their frame, as terminal output is (`typing`): the
+    /// stream never runs on a key, nor between a key and its frame.
+    pub(crate) fn stream_woke(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) {
+        let now = cx.now();
+        if self.typing.recent(now) {
+            self.defer_tick(cx, false);
+            return;
+        }
+        if crate::keytrace::time("stream", || self.drain_stream_tabs(now)) {
+            cx.request_redraw_all();
+        }
+        if let Some(at) = self.stream_wake_at() {
+            cx.wake_at(at.max(now));
+        }
+        // A request or a turn's end raises attention (toast, tray) as a bell does.
+        self.attention_tick(cx);
+    }
+
+    /// When a stream tab needs its timers looked at without news from its process.
+    pub(crate) fn stream_wake_at(&self) -> Option<Instant> {
+        self.tabs
+            .list
+            .iter()
+            .filter(|t| t.memory.asleep().is_none())
+            .filter_map(|t| t.stream.as_ref())
+            .filter(|st| {
+                st.waiting.is_none()
+                    && !st.ended
+                    && (!st.session.at_rest() || st.derived.is_some() || st.leaving.is_some())
+            })
+            .filter_map(|st| st.next_check)
+            .min()
+    }
+
+    /// What the window keeps about a stream tab's session: the owner record once the stream named
+    /// the tab's session, and after a reset the new session's `derived-from` check, then its parent
+    /// link and list mark (docs/JSON-MODE.md, "Identity"). Whether anything shown changed.
+    fn stream_identity(&mut self, now: Instant, drained: &[u64]) -> bool {
+        let crate::source::Source::Real(roots) = &self.source else { return false };
+        let roots = roots.clone();
+        let mut changed = false;
+        let mut links = Vec::new();
+        for tab in self.tabs.list.iter_mut().filter(|t| drained.contains(&t.id)) {
+            // The tab's session is the one Switch launched (or a reset's, once confirmed): the pane
+            // takes it as verified once its transcript exists, as the live record makes a terminal
+            // tab's (`identify_tabs`, which looks only at terminals). A saved tab needs it.
+            if tab.pane.as_ref().is_some_and(|p| p.chat.identity_unverified)
+                && tab.stream.as_ref().is_some_and(|st| st.derived.is_none() && !st.session.identity_lost())
+                && let Some(id) = tab.resume_id.clone()
+            {
+                changed |= tab.apply_live_identity(Some(&id));
+            }
+            let (Some(st), Some(account), Some(cwd)) = (tab.stream.as_mut(), tab.account.clone(), tab.cwd.clone())
+            else {
+                continue;
+            };
+            if let Some(named) = st.session.named.clone()
+                && st.owner_recorded.as_deref() != Some(&named)
+                && tab.resume_id.as_deref() == Some(&named)
+                && st.derived.is_none()
+            {
+                st.owner_recorded = Some(named.clone());
+                let _ = claude_switch_core::launch::record_verified_owner(&roots, &named, &account);
+            }
+            let Some(derived) = st.derived.clone() else { continue };
+            let Ok(acct) = claude_switch_core::account(&self.config, &account) else { continue };
+            let path = crate::view::handover_transcript(&acct.cli_dir, &cwd, &derived.new);
+            let verdict = match derived_from(&path) {
+                Some(ids) => Some(ids.iter().any(|id| id.eq_ignore_ascii_case(&derived.old))),
+                // A transcript with lines but no record past the wait does not come from the old
+                // session; no transcript yet proves nothing either way.
+                None if has_lines(&path) && now.duration_since(derived.since) >= DERIVED_WAIT => Some(false),
+                None => None,
+            };
+            match verdict {
+                Some(true) => {
+                    st.derived = None;
+                    links.push((derived.new, derived.old, path));
+                }
+                Some(false) => {
+                    st.derived = None;
+                    st.session.lose_identity();
+                    if let Some(pane) = tab.pane.as_mut() {
+                        pane.chat.stream_notice(crate::view::chat::stream::IDENTITY);
+                    }
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        if !self.marks_read_only && !links.is_empty() {
+            let mut any = false;
+            for (new, old, path) in &links {
+                any |= self.marks.set_parent(new, old);
+                any |= self.marks.set_opened_in_tab(new, path);
+            }
+            if any {
+                self.save_marks();
+            }
+        }
+        changed
+    }
+
+    /// Copies a stream tab's protocol log (directions, types, ids and sizes; never content).
+    pub(crate) fn copy_protocol_log(&self, id: u64) -> bool {
+        let Some(st) = self.tabs.get(id).and_then(|t| t.stream.as_ref()) else { return false };
+        mdshared_ui::platform::set_clipboard_text(&st.log.text());
+        true
+    }
+}
+
+pub(crate) const START_FAILED: &str = "Claude Code could not be started. Press Send to try again.";
+
+/// A stream tab about to be opened or woken: what [`AppState::build_stream`] made.
+struct Built {
+    id: String,
+    pane: crate::view::Pane,
+    stream: StreamTab,
+    label: String,
+    cwd: Option<PathBuf>,
+    /// Watched by automatic handover, with the rollover hooks; the transcript's length at the
+    /// launch, and whether it resumes a session.
+    auto: (bool, bool, u64, bool),
+}
+
+/// What a JSON-mode process had set that its successor must start with: the permission mode
+/// (`acceptEdits`, `plan`, `auto`; the default is the flag left out, and no other mode is carried).
+/// The model and effort are not carried yet: a session that set them refuses to move instead
+/// (`unrest_for_memory`, "a model, effort or folder was set in this session").
+#[cfg(test)]
+pub(crate) fn not_moved_for_test(why: &str, to_terminal: bool) -> &'static str {
+    not_moved(why, to_terminal)
+}
+
+pub(crate) fn carried(session: &Session) -> Vec<String> {
+    match session.mode.as_deref() {
+        Some(mode @ ("acceptEdits" | "plan" | "auto")) => vec!["--permission-mode".into(), mode.into()],
+        _ => Vec::new(),
+    }
+}
+
+macro_rules! not_moved {
+    ($($why:literal),* $(,)?) => {
+        /// Why a move did not happen, as the tab says it: to the terminal (a JSON tab keeps
+        /// Chat), or to JSON mode (a terminal tab keeps Chat over the terminal).
+        fn not_moved(why: &str, to_terminal: bool) -> &'static str {
+            match why {
+                $($why => if to_terminal {
+                    concat!("Not moved to the terminal: ", $why, ". Switch the layout again once that is over.")
+                } else {
+                    concat!("Chat stays on the terminal for this tab: ", $why, ". Switch the layout again once that is over.")
+                },)*
+                _ if to_terminal => "Not moved to the terminal: Claude Code is not at rest. Switch the layout again once it is.",
+                _ => "Chat stays on the terminal for this tab: Claude Code is not at rest. Switch the layout again once it is.",
+            }
+        }
+    };
+}
+
+not_moved!(
+    "a turn runs",
+    "Claude Code waits for an answer",
+    "a send is on its way",
+    "a rename is on its way",
+    "a handover continues in this tab",
+    "a handover is being written",
+    "a goal may still send",
+    "a subagent runs",
+    "a subagent's conversation is open",
+    "a background shell runs",
+    "a background task has not reported",
+    "a loop, timer or monitor may still wake it",
+    "a model, effort or folder was set in this session",
+    "a picture waits in the message box",
+    "a permission mode is set",
+    "its session is not verified",
+    "the transcript is not read",
+    "the Claude Code input is not empty",
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_from_reads_whole_lines_and_both_spellings() {
+        let dir = std::env::temp_dir().join(format!("cs-derived-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        assert_eq!(derived_from(&path), None, "no file");
+        std::fs::write(&path, "{\"type\":\"mode\"}\n{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"old\"").unwrap();
+        assert_eq!(derived_from(&path), None, "the record is not whole yet");
+        std::fs::write(
+            &path,
+            "{\"type\":\"mode\"}\n{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"old\",\"via\":\"clear\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(derived_from(&path), Some(vec!["old".to_owned()]));
+        std::fs::write(
+            &path,
+            "{\"type\":\"derived-from\",\"sessions\":[{\"sessionId\":\"a\"},{\"sessionId\":\"b\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(derived_from(&path), Some(vec!["a".to_owned(), "b".to_owned()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_engine_reads_back_and_a_tab_knows_its_own() {
+        for e in [SavedEngine::Json, SavedEngine::Terminal] {
+            assert_eq!(SavedEngine::read(&serde_json::json!(e.key())), Some(e));
+        }
+        assert_eq!(SavedEngine::read(&serde_json::json!("other")), None);
+        assert_eq!(SavedEngine::read(&serde_json::Value::Null), None);
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn launch(args: &[&str]) -> Launch {
+        Launch {
+            program: "claude".into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            cwd: Some(std::env::temp_dir()),
+            env: Default::default(),
+            env_remove: Vec::new(),
+            place: Place::Terminal,
+            label: String::new(),
+        }
+    }
+
+    #[test]
+    fn new_resumed_forked_and_handed_over_sessions_can_open_in_json_mode() {
+        for args in [
+            &[][..],
+            &["--resume", "a"],
+            &["--resume", "a", "--fork-session", "--session-id", "b"],
+            &["--session-id", "c", "--", "Read the handover"],
+        ] {
+            assert!(session_launch(&launch(args)), "{args:?}");
+        }
+        assert!(!session_launch(&launch(&["auth", "login"])), "a sign-in stays a terminal");
+        let fork = launch(&["--resume", "a", "--fork-session", "--session-id", "b"]);
+        assert_eq!(flag_value(&fork, "--session-id").as_deref(), Some("b"), "a fork runs its copy");
+        assert_eq!(flag_value(&launch(&["--resume"]), "--resume"), None);
+    }
+}

@@ -1,9 +1,13 @@
 //! Which records are on the conversation's active branch.
 //!
 //! Claude Code links each message record to the one before it (`parentUuid`; a compaction boundary,
-//! which starts a fresh chain, names the one before it in `logicalParentUuid`). A rewind appends
-//! nothing; the next turn names an earlier message as its parent, so the turns it replaced stay in
-//! the file on a branch of their own. The active branch is the chain from the newest record back.
+//! which starts a fresh chain, names the one before it in `logicalParentUuid`). The terminal's
+//! rewind appends nothing; the next turn names an earlier message as its parent, so the turns it
+//! replaced stay in the file on a branch of their own. The active branch is the chain from the
+//! newest record back. A rewind by request (`rewind_conversation`, JSON mode, 2.1.333) appends a
+//! `last-prompt` record with `rewound: true` and the kept leaf (`leafUuid`): until a newer linked
+//! record comes, the chain starts there, and the rewind counts as a typed prompt written at that
+//! record, so the prompts after the leaf are replaced at once.
 //!
 //! Only what the loaded records prove is hidden: a record is off the branch when, following its own
 //! parents, it reaches a record on the chain through a typed prompt that was written before the
@@ -42,6 +46,8 @@ pub(super) struct Active {
     newest: Option<u64>,
     /// Offsets of the records off the active branch.
     hidden: BTreeSet<u64>,
+    /// The newest rewind record (`last-prompt` with `rewound: true`): its offset and the leaf.
+    rewound: Option<(u64, String)>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +64,10 @@ struct Link<'a> {
     sidechain: Option<serde_json::Value>,
     #[serde(borrow, default)]
     message: Option<Message<'a>>,
+    #[serde(rename = "leafUuid", borrow, default)]
+    leaf: Option<Cow<'a, str>>,
+    #[serde(default)]
+    rewound: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +109,16 @@ impl Active {
     /// Records come in any order (history pages in after newer records).
     pub(super) fn line(&mut self, offset: u64, line: &[u8]) {
         let Ok(link) = serde_json::from_slice::<Link>(line) else { return };
+        if link.kind.as_deref() == Some("last-prompt") {
+            if link.rewound == Some(serde_json::Value::Bool(true))
+                && let Some(leaf) = link.leaf.filter(|l| !l.is_empty())
+                && self.rewound.as_ref().is_none_or(|(at, _)| *at < offset)
+            {
+                self.rewound = Some((offset, leaf.into_owned()));
+                self.dirty = true;
+            }
+            return;
+        }
         let prompt =
             link.kind.as_deref() == Some("user") && link.message.and_then(|m| m.content).is_some_and(is_prompt);
         let sidechain = link.sidechain.as_ref().is_some_and(|s| s != &serde_json::Value::Bool(false));
@@ -172,13 +192,20 @@ impl Active {
     }
 
     fn compute(&self) -> BTreeSet<u64> {
-        let Some((leaf, _)) = self.nodes.iter().max_by_key(|(_, node)| node.offset) else {
+        let Some((newest, node)) = self.nodes.iter().max_by_key(|(_, node)| node.offset) else {
             return BTreeSet::new();
+        };
+        // A rewind newer than every linked record names the leaf, and stands for the prompt that
+        // replaces what followed it.
+        let (leaf, mut next) = match &self.rewound {
+            Some((at, leaf)) if *at > node.offset && self.nodes.contains_key(leaf) => {
+                (leaf, Next { offset: *at, start: TurnStart::Prompt })
+            }
+            _ => (newest, Next { offset: u64::MAX, start: TurnStart::None }),
         };
         // The chain, each record with the chain's record after it and how it starts a turn, if any.
         let mut chain: HashMap<&str, Next> = HashMap::new();
         let mut at = leaf.as_str();
-        let mut next = Next { offset: u64::MAX, start: TurnStart::None };
         // The chain's first record when the chain is whole back to its start.
         let mut start = None;
         loop {

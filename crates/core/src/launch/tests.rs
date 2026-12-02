@@ -260,6 +260,9 @@ fn a_session_opened_a_moment_ago_is_refused() {
     noted_at(0);
     note_launch(&roots, &s.id, "main");
     assert_eq!(again("main", App::Cli), refusal, "the same account again still records the new time");
+    // A move between engines: Switch ended the process itself and saw it gone.
+    let moved = resume_moved(&roots, &config, &s, "main", &[]).unwrap();
+    assert_eq!(moved.args, ["--resume", ID]);
 }
 
 #[test]
@@ -513,4 +516,52 @@ fn every_sessions_last_account_is_read_at_once_as_one_by_one() {
     assert_eq!(all.get(&other.to_ascii_lowercase()).map(String::as_str), Some("work"), "by lowercase id");
     assert!(!all.contains_key("cccc-gone"), "an unknown account is not believed");
     assert_eq!(last_account(&roots, &config, &s), all.get(&s.id.to_ascii_lowercase()).cloned());
+}
+
+#[test]
+fn a_session_launch_becomes_a_stream_launch_with_its_id_and_without_its_prompt() {
+    let flags = ["-p", "--input-format", "stream-json"];
+    let id = "11111111-2222-4333-8444-555555555555";
+    let new = Launch {
+        program: PathBuf::from("claude"),
+        args: vec![
+            "--permission-mode".into(),
+            "default".into(),
+            "--model".into(),
+            "haiku".into(),
+            "--".into(),
+            "go on".into(),
+        ],
+        cwd: None,
+        env: BTreeMap::new(),
+        env_remove: vec!["CLAUDE_CONFIG_DIR".into()],
+        place: Place::Terminal,
+        label: "x".into(),
+    };
+    let (stream_launch, prompt) = stream(new.clone(), &flags, id).unwrap();
+    assert_eq!(stream_launch.place, Place::Stream);
+    assert_eq!(stream_launch.args, ["-p", "--input-format", "stream-json", "--model", "haiku", "--session-id", id]);
+    assert_eq!(prompt.as_deref(), Some("go on"));
+    assert_eq!(stream_launch.env_remove, new.env_remove, "the environment is the launch's own");
+    assert_eq!(
+        stream_launch.env.get("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING").map(String::as_str),
+        Some("true"),
+        "file checkpointing on, for the rewind"
+    );
+    let resume =
+        Launch { args: vec!["--resume".into(), id.into(), "--permission-mode".into(), "plan".into()], ..new.clone() };
+    let (r, prompt) = stream(resume, &flags, "not used").unwrap();
+    assert_eq!(r.args, ["-p", "--input-format", "stream-json", "--resume", id, "--permission-mode", "plan"]);
+    assert_eq!(prompt, None);
+    let mut suggesting = r.clone();
+    prompt_suggestions(&mut suggesting);
+    prompt_suggestions(&mut suggesting);
+    assert_eq!(suggesting.args.iter().filter(|a| *a == "--prompt-suggestions").count(), 1, "once");
+    assert_eq!(suggesting.env.get("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION").map(String::as_str), Some("true"));
+    let mut terminal = new.clone();
+    prompt_suggestions(&mut terminal);
+    assert_eq!(terminal, new, "only a JSON-mode launch");
+    let login = Launch { args: vec!["auth".into(), "login".into()], ..new.clone() };
+    assert!(stream(login, &flags, id).is_err());
+    assert!(stream(Launch { place: Place::Detached, ..new.clone() }, &flags, id).is_err());
 }

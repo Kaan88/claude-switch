@@ -1,0 +1,32 @@
+# Sends: a uuid on each message; two sends during a foreground Bash sleep; cancel_async_message;
+# send_now; the frames that name messages. About six requests.
+#: args --model haiku --allowedTools Bash
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Run the Bash command "sleep 20" in the foreground (not in the background), then reply with exactly the word done.
+need assistant~"tool_use" 120000
+sleep 2000
+say m2 Also reply with exactly the word second.
+sleep 300
+say m3 And reply with exactly the word third.
+expect result 120000
+quiet 4000 120000
+say m4 Run the Bash command "sleep 15" in the foreground (not in the background), then reply with exactly the word done.
+need assistant~"tool_use" 120000
+sleep 1000
+say m5 Reply with exactly the word five.
+sleep 300
+request cancel_async_message {"message_uuid":"$m5"}
+expect control_response 10000
+expect result 120000
+quiet 4000 60000
+say m6 Run the Bash command "sleep 15" in the foreground (not in the background), then reply with exactly the word done.
+need assistant~"tool_use" 120000
+sleep 1000
+say m7 Reply with exactly the word seven.
+sleep 300
+request interrupt {"send_now":true,"message_uuid":"$m7"}
+expect control_response 10000
+expect result 120000
+quiet 4000 60000
+tscopy sends

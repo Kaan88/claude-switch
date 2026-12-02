@@ -1,0 +1,553 @@
+//! The stream process: three pipes, a reader thread, a writer thread, stderr kept in a ring, and a
+//! job object that lists what the process started (docs/JSON-MODE.md, "The child"). The window
+//! thread never blocks on a pipe: it sends through a queue and drains what the reader parsed.
+
+use crate::wire::{Incoming, Outgoing, encode, parse};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+
+/// A line longer than this is skipped to its end and reported as malformed (a `Write` request
+/// holds the whole file).
+pub const LINE_CAP: usize = 64 * 1024 * 1024;
+/// stderr is kept up to this much, the newest part, and shown only when the process ends badly.
+pub const STDERR_RING: usize = 64 * 1024;
+
+/// What a tab holds: [`Child`] for a real process, [`crate::fake::Fake`] in tests.
+pub trait Link: Send {
+    /// Queues a line for the process. Never blocks.
+    fn send(&self, out: Outgoing);
+    /// Every line read since the last call, oldest first.
+    fn drain(&self) -> Vec<Incoming>;
+    /// Lines (or the end of the stream) arrived since the last [`Link::drain`]: one atomic read,
+    /// so the window can skip a tab with nothing new without touching its state.
+    fn has_news(&self) -> bool;
+    fn pid(&self) -> Option<u32>;
+    fn running(&self) -> bool;
+    /// The exit code once the process is gone (`None` while it runs, or when it had none).
+    fn exit_code(&self) -> Option<i32>;
+    /// Closes stdin: Claude Code finishes what is in flight and exits.
+    fn leave(&self);
+    /// Ends Claude Code, then what it started that has no window (never a program with one).
+    fn kill(&self);
+    /// The newest part of stderr.
+    fn stderr(&self) -> String;
+    /// When the process last wrote any line, a quiet one too (a keep-alive is dropped in the
+    /// reader, never handed over, but shows the process is alive).
+    fn heard(&self) -> Option<std::time::Instant> {
+        None
+    }
+}
+
+/// How to start the process: the app's launch, already resolved to the native `claude.exe`.
+#[derive(Debug, Clone, Default)]
+pub struct Spawn {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<OsString>,
+}
+
+/// Called (from the reader thread) when a line arrived that can change what is shown. Wakes are
+/// coalesced: one pending at a time until the host drains.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+struct Shared {
+    lines: Mutex<Vec<Incoming>>,
+    wake_pending: AtomicBool,
+    stdout_closed: AtomicBool,
+    stderr: Mutex<VecDeque<u8>>,
+    /// When the last line of any kind was read.
+    heard: Mutex<Option<std::time::Instant>>,
+}
+
+pub struct Child {
+    process: Mutex<std::process::Child>,
+    pid: u32,
+    writer: Mutex<Option<Sender<Outgoing>>>,
+    shared: Arc<Shared>,
+    exit: Mutex<Option<Option<i32>>>,
+    #[cfg(windows)]
+    job: Arc<job::Job>,
+}
+
+impl Child {
+    /// Starts the process with `CREATE_NO_WINDOW`, inside a job object without kill-on-close.
+    pub fn spawn(spawn: &Spawn, wake: Wake) -> std::io::Result<Child> {
+        let mut command = Command::new(&spawn.program);
+        command.args(&spawn.args);
+        if let Some(cwd) = &spawn.cwd {
+            command.current_dir(cwd);
+        }
+        for name in &spawn.env_remove {
+            command.env_remove(name);
+        }
+        for (k, v) in &spawn.env {
+            command.env(k, v);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut process = command.spawn()?;
+        #[cfg(windows)]
+        let job = Arc::new(job::Job::new(&process));
+        let pid = process.id();
+        let stdin = process.stdin.take().expect("piped");
+        let stdout = process.stdout.take().expect("piped");
+        let stderr = process.stderr.take().expect("piped");
+        let shared = Arc::new(Shared {
+            lines: Mutex::new(Vec::new()),
+            wake_pending: AtomicBool::new(false),
+            stdout_closed: AtomicBool::new(false),
+            stderr: Mutex::new(VecDeque::new()),
+            heard: Mutex::new(None),
+        });
+        let reader_shared = shared.clone();
+        let reader_wake = wake.clone();
+        std::thread::Builder::new()
+            .name("claude stream reader".into())
+            .spawn(move || read_lines(stdout, &reader_shared, &reader_wake))?;
+        let err_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("claude stream stderr".into())
+            .spawn(move || read_stderr(stderr, &err_shared))?;
+        let (tx, rx) = channel::<Outgoing>();
+        std::thread::Builder::new().name("claude stream writer".into()).spawn(move || {
+            let mut stdin = stdin;
+            for out in rx {
+                let mut line = encode(&out);
+                line.push('\n');
+                if stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+            // The sender was dropped (leave) or the pipe broke: stdin closes here.
+        })?;
+        Ok(Child {
+            process: Mutex::new(process),
+            pid,
+            writer: Mutex::new(Some(tx)),
+            shared,
+            exit: Mutex::new(None),
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn poll_exit(&self) -> Option<Option<i32>> {
+        let mut exit = self.exit.lock().expect("exit lock");
+        if exit.is_none()
+            && let Ok(mut p) = self.process.lock()
+            && let Ok(Some(status)) = p.try_wait()
+        {
+            *exit = Some(status.code());
+        }
+        *exit
+    }
+
+    /// The pids in the job: Claude Code and everything it started (that did not break away).
+    pub fn tree(&self) -> Vec<u32> {
+        #[cfg(windows)]
+        return self.job.pids();
+        #[cfg(not(windows))]
+        vec![self.pid]
+    }
+}
+
+impl Link for Child {
+    fn send(&self, out: Outgoing) {
+        if let Some(tx) = self.writer.lock().expect("writer lock").as_ref() {
+            let _ = tx.send(out);
+        }
+    }
+
+    fn drain(&self) -> Vec<Incoming> {
+        self.shared.wake_pending.store(false, Ordering::SeqCst);
+        std::mem::take(&mut *self.shared.lines.lock().expect("lines lock"))
+    }
+
+    fn has_news(&self) -> bool {
+        self.shared.wake_pending.load(Ordering::SeqCst)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
+    fn running(&self) -> bool {
+        self.poll_exit().is_none()
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        self.poll_exit().flatten()
+    }
+
+    fn leave(&self) {
+        // Dropping the sender ends the writer thread, which drops stdin after what was queued.
+        self.writer.lock().expect("writer lock").take();
+    }
+
+    fn kill(&self) {
+        self.leave();
+        if let Ok(mut p) = self.process.lock() {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+        // What it started that has no window (`crate::spare`), on a thread of its own: the
+        // window list is taken a moment after the process list, and the caller may be the
+        // window's thread.
+        #[cfg(windows)]
+        {
+            let job = self.job.clone();
+            let pid = self.pid;
+            let _ = std::thread::Builder::new()
+                .name("claude stream end windowless".into())
+                .spawn(move || job.end_windowless(pid));
+        }
+        self.poll_exit();
+    }
+
+    fn heard(&self) -> Option<std::time::Instant> {
+        *self.shared.heard.lock().expect("heard lock")
+    }
+
+    fn stderr(&self) -> String {
+        let ring = self.shared.stderr.lock().expect("stderr lock");
+        let (a, b) = ring.as_slices();
+        let mut bytes = a.to_vec();
+        bytes.extend_from_slice(b);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// Whether a line can change what the window shows. Quiet lines are dropped in the reader.
+fn wakes(line: &Incoming) -> bool {
+    !matches!(line, Incoming::Quiet | Incoming::Unknown { .. })
+}
+
+fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
+    let mut reader = BufReader::with_capacity(1 << 16, stdout);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        let mut too_large = false;
+        // Reads one line, keeping at most LINE_CAP bytes of it.
+        let done = loop {
+            let chunk = match reader.fill_buf() {
+                Ok([]) => break true,
+                Ok(chunk) => chunk,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break true,
+            };
+            let (take, end) = match chunk.iter().position(|b| *b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (chunk.len(), false),
+            };
+            if !too_large {
+                if buf.len() + take > LINE_CAP {
+                    too_large = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            reader.consume(take);
+            if end {
+                break false;
+            }
+        };
+        let line = if too_large {
+            Some(Incoming::Malformed { name: "(line)".into(), why: "too large" })
+        } else if buf.iter().all(u8::is_ascii_whitespace) {
+            None
+        } else {
+            Some(parse(&String::from_utf8_lossy(&buf)))
+        };
+        if line.is_some() {
+            *shared.heard.lock().expect("heard lock") = Some(std::time::Instant::now());
+        }
+        if let Some(line) = line
+            && wakes(&line)
+        {
+            shared.lines.lock().expect("lines lock").push(line);
+            if !shared.wake_pending.swap(true, Ordering::SeqCst) {
+                wake();
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    shared.stdout_closed.store(true, Ordering::SeqCst);
+    // The end of the stream is news: the host notices the exit.
+    shared.wake_pending.store(true, Ordering::SeqCst);
+    wake();
+}
+
+fn read_stderr(mut stderr: impl std::io::Read, shared: &Shared) {
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = stderr.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let mut ring = shared.stderr.lock().expect("stderr lock");
+        ring.extend(&chunk[..n]);
+        while ring.len() > STDERR_RING {
+            ring.pop_front();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    //! The job object: only the list of what the tab started. No kill-on-close, so closing Switch
+    //! does not end a program a tool started with its own window. What a hang's end may take is
+    //! decided by `crate::spare::to_end`; this module takes the lists it needs.
+    use crate::spare::Proc;
+    use std::collections::{HashMap, HashSet};
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JobObjectBasicProcessIdList, QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+
+    /// How long after the process list the window list is taken: a window a program was opening
+    /// as the list was taken has this long to show.
+    const WINDOW_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+    /// `ProcessConsoleHostProcess` of `NtQueryInformationProcess`: the pid of the process hosting
+    /// a process's console (its low two bits are flags).
+    const CONSOLE_HOST_CLASS: i32 = 49;
+    /// The image subsystem of a console program (`IMAGE_SUBSYSTEM_WINDOWS_CUI`).
+    const CONSOLE_SUBSYSTEM: u16 = 3;
+
+    pub struct Job(HANDLE);
+
+    // SAFETY: a job handle may be used from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    /// An open process handle, closed on drop.
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is ours and open.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn open(pid: u32, access: u32) -> Option<Handle> {
+        // SAFETY: a plain open; a null handle is checked.
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        (!h.is_null()).then_some(Handle(h))
+    }
+
+    impl Job {
+        pub fn new(process: &std::process::Child) -> Job {
+            // SAFETY: null attributes and name create an unnamed job; the handle is closed on drop.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if !job.is_null() {
+                // SAFETY: both handles are valid; a failure (the process is in a job that forbids
+                // nesting) only leaves the list empty.
+                unsafe { AssignProcessToJobObject(job, process.as_raw_handle() as HANDLE) };
+            }
+            Job(job)
+        }
+
+        pub fn pids(&self) -> Vec<u32> {
+            if self.0.is_null() {
+                return Vec::new();
+            }
+            const MAX: usize = 1024;
+            #[repr(C)]
+            struct List {
+                head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                more: [usize; MAX],
+            }
+            // SAFETY: zeroed is a valid List; the size passed is its size.
+            let mut list: List = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    (&mut list as *mut List).cast(),
+                    std::mem::size_of::<List>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Vec::new();
+            }
+            let n = (list.head.NumberOfProcessIdsInList as usize).min(MAX + 1);
+            let first = list.head.ProcessIdList.as_ptr();
+            // SAFETY: the list holds n entries from `ProcessIdList` on, inside `List`.
+            (0..n).map(|i| unsafe { *first.add(i) } as u32).collect()
+        }
+
+        /// Whether the process behind `h` is in this job (the pid may have been reused).
+        fn holds(&self, h: &Handle) -> bool {
+            let mut inside = 0;
+            // SAFETY: both handles are open; `inside` is written on success.
+            unsafe { IsProcessInJob(h.0, self.0, &mut inside) != 0 && inside != 0 }
+        }
+
+        /// Ends what `crate::spare::to_end` allows of the job, Claude Code (`claude`) being ended
+        /// already: the process list first, the window list after a short wait, each process
+        /// checked to be the job's on its own handle before it is ended. Blocks for the wait.
+        pub fn end_windowless(&self, claude: u32) {
+            if self.0.is_null() {
+                return;
+            }
+            let job: HashSet<u32> = self.pids().into_iter().collect();
+            if job.iter().all(|&p| p == claude) {
+                return;
+            }
+            let procs = processes();
+            std::thread::sleep(WINDOW_GRACE);
+            let windowed = windowed_pids();
+            for pid in crate::spare::to_end(claude, &procs, &job, &windowed) {
+                let Some(h) = open(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION) else { continue };
+                if self.holds(&h) {
+                    // SAFETY: an open handle to a process of this job.
+                    unsafe { TerminateProcess(h.0, 1) };
+                }
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the handle is ours. Without kill-on-close this ends nothing.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// Every process now, with what `to_end` needs of it. A process that cannot be opened is
+    /// listed as neither a console program nor on a console: it is spared.
+    fn processes() -> Vec<Proc> {
+        let mut out = Vec::new();
+        // SAFETY: a snapshot handle, checked and closed below.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return out;
+        }
+        let snap = Handle(snap);
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut subsystems: HashMap<std::path::PathBuf, bool> = HashMap::new();
+        // SAFETY: `entry` has its size set; the snapshot is open.
+        let mut more = unsafe { Process32FirstW(snap.0, &mut entry) } != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let pid = entry.th32ProcessID;
+            let (console_program, console_host) = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                Some(h) => {
+                    let console = image(&h).is_some_and(|path| {
+                        *subsystems.entry(path.clone()).or_insert_with(|| subsystem(&path) == Some(CONSOLE_SUBSYSTEM))
+                    });
+                    (console, console_host(&h))
+                }
+                None => (false, None),
+            };
+            out.push(Proc { pid, parent: entry.th32ParentProcessID, name, console_program, console_host });
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snap.0, &mut entry) } != 0;
+        }
+        out
+    }
+
+    /// The image file of an open process.
+    fn image(h: &Handle) -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt as _;
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; `len` is updated to what was written.
+        let ok = unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        (ok != 0).then(|| std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+    }
+
+    /// The subsystem field of an executable's PE header.
+    fn subsystem(path: &std::path::Path) -> Option<u16> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut dos = [0u8; 64];
+        f.read_exact(&mut dos).ok()?;
+        if &dos[..2] != b"MZ" {
+            return None;
+        }
+        let pe = u32::from_le_bytes(dos[60..64].try_into().ok()?) as u64;
+        // "PE\0\0", the 20-byte file header, then the optional header, whose subsystem is at 68
+        // in both PE32 and PE32+.
+        let mut head = [0u8; 4 + 20 + 70];
+        f.seek(SeekFrom::Start(pe)).ok()?;
+        f.read_exact(&mut head).ok()?;
+        if &head[..4] != b"PE\0\0" {
+            return None;
+        }
+        Some(u16::from_le_bytes([head[24 + 68], head[24 + 69]]))
+    }
+
+    /// The pid of the process hosting an open process's console.
+    fn console_host(h: &Handle) -> Option<u32> {
+        let mut value: usize = 0;
+        // SAFETY: `value` is a ULONG_PTR, the size this class writes.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                h.0,
+                CONSOLE_HOST_CLASS,
+                (&mut value as *mut usize).cast(),
+                std::mem::size_of::<usize>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let pid = (value & !3) as u32;
+        (status >= 0 && pid != 0).then_some(pid)
+    }
+
+    /// Pids that own a visible top-level window.
+    pub fn windowed_pids() -> HashSet<u32> {
+        unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> i32 {
+            // SAFETY: `data` is the set passed below, alive for the call.
+            unsafe {
+                if IsWindowVisible(hwnd) != 0 {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    (*(data as *mut HashSet<u32>)).insert(pid);
+                }
+            }
+            1
+        }
+        let mut pids: HashSet<u32> = HashSet::new();
+        // SAFETY: the callback only touches `pids` during the call.
+        unsafe { EnumWindows(Some(each), &mut pids as *mut HashSet<u32> as LPARAM) };
+        pids
+    }
+}

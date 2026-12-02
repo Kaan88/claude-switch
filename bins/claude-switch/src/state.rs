@@ -35,6 +35,9 @@ use crate::winfile::WindowFile;
 pub enum Msg {
     Woke,
     Term,
+    /// A stream tab's process wrote something worth reading (`stream_tab`), coalesced to one
+    /// pending wake until it is read.
+    Stream,
     SessionView,
     ChatClipboard,
     AttachPictures(u64, Vec<std::path::PathBuf>, bool),
@@ -277,6 +280,8 @@ pub struct AppState {
     /// The terminal tabs, and what the last frame laid out for them.
     pub tabs: Tabs,
     pub restore: crate::resume_tabs::Restore,
+    /// Stream tabs' window state (`stream_tab`, docs/JSON-MODE.md).
+    pub streams: crate::stream_tab::Streams,
     /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
     pub autosave: crate::resume_tabs::Autosave,
     pub session_view: crate::view::Window,
@@ -292,6 +297,8 @@ pub struct AppState {
     pub quit: bool,
     /// `--shell` and `--type`: a program to open in a tab at start, and text for it at times.
     pub debug_shell: Option<String>,
+    /// `--demo-stream`: fake-claude's arguments for the demo tab's JSON-mode process.
+    pub debug_stream: Option<String>,
     pub debug_type: Vec<(Instant, Vec<u8>)>,
     pub debug_tab: Option<u64>,
     pub debug_list: bool,
@@ -409,6 +416,7 @@ impl AppState {
             list_scroll_track: None,
             tabs: Tabs::default(),
             restore: Default::default(),
+            streams: Default::default(),
             autosave: Default::default(),
             cell_font: CellFont::new(),
             metrics: None,
@@ -418,6 +426,7 @@ impl AppState {
             window_focused: true,
             quit: false,
             debug_shell: None,
+            debug_stream: None,
             debug_type: Vec::new(),
             debug_tab: None,
             debug_list: false,
@@ -556,6 +565,10 @@ impl AppState {
         for s in &mut self.sessions {
             if let Some(folder) = self.marks.folder(&s.id) {
                 s.cwd = folder.into();
+            }
+            // A session Switch opened in a JSON-mode tab is the user's, not a worker's.
+            if s.worker && self.marks.opened_in_tab(&s.id) {
+                s.worker = false;
             }
         }
         self.grouping.projects = scan.projects;

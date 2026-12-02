@@ -1,0 +1,9 @@
+# The kept flags together under -p: --append-system-prompt, --effort, --add-dir, --allowedTools,
+# --permission-mode acceptEdits, --agent. One request.
+#: args --model haiku --append-system-prompt Always_end_with_the_word_zebra. --effort low --add-dir {work}\extra --allowedTools Read --permission-mode acceptEdits --agent Explore
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word kept.
+expect result 120000
+quiet 1500 8000
+tscopy flags-kept

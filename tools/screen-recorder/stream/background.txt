@@ -1,0 +1,17 @@
+# A turn that starts by itself when a background shell ends; background_tasks (Ctrl+B) on a
+# foreground Bash. Three or four requests.
+#: args --model haiku --allowedTools Bash
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Run the Bash command "sleep 8; echo finished" with run_in_background set to true, then reply with exactly the word started and stop. Do not wait for it.
+expect result 120000
+expect result 60000
+quiet 3000 15000
+say m2 Run the Bash command "sleep 40" in the foreground (not in the background), then reply with exactly the word done.
+need assistant~"tool_use" 120000
+sleep 2000
+request background_tasks {}
+expect control_response 15000
+expect result 60000
+quiet 3000 15000
+tscopy background

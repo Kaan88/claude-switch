@@ -1,0 +1,13 @@
+# Whether a stream session receives a message another session sends it: the session is at rest
+# for three minutes while a message is sent to it from outside (by hand, ListAgents and
+# SendMessage from another Claude Code session). One model request, more if a message arrives.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word ready and nothing else.
+expect result 120000
+live waiting
+sleep 180000
+tscopy messages-in
+live after
+close 15000

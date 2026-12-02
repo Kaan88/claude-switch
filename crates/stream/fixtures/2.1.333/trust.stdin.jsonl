@@ -1,0 +1,3 @@
+{"type":"control_request","request_id":"req_1_cd1cc173","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word trusted."},"parent_tool_use_id":null,"session_id":"","uuid":"46f7e112-e46a-44d8-a610-c849e8f74b41"}
+{"type":"control_request","request_id":"req_2_3e256015","request":{"subtype":"mcp_status"}}

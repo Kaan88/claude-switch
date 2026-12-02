@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"req_1_0d81dd89","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 302\" with run_in_background set to true, then reply with exactly the word started and stop."},"parent_tool_use_id":null,"session_id":"","uuid":"dd240fda-9987-41c6-975c-72309de22337"}

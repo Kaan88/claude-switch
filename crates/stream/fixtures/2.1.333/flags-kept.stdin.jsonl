@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"req_1_dde9ae66","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word kept."},"parent_tool_use_id":null,"session_id":"","uuid":"b0074093-bd65-44ba-938e-fbf9721650a2"}

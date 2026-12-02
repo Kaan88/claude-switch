@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"req_1_9dbc737a","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word pong and nothing else."},"parent_tool_use_id":null,"session_id":"","uuid":"280608f8-3fc3-4e71-bb99-d36cc96fd8c7"}

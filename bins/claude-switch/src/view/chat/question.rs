@@ -20,6 +20,7 @@ mod preview;
 mod prompt;
 pub(in crate::view) mod rewind;
 pub(super) mod screens;
+pub(super) mod stream_card;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -105,6 +106,27 @@ pub(super) struct Pending<'a> {
     /// No other tool of the turn is pending and no subagent may be asking: a prompt on screen can
     /// only be for this one.
     pub alone: bool,
+}
+
+/// The running call of the current turn with this tool use id, as [`pending`] gives one (JSON
+/// mode pairs a request with its own call, so two identical calls are two cards).
+pub(super) fn running_call<'a>(model: &'a Model, tool_use_id: &str) -> Option<Pending<'a>> {
+    let turn = model.chat.prompt.map_or(0, |p| p.saturating_add(1));
+    let alone = pending(model).is_some_and(|p| p.alone);
+    model.items.range(ItemId { offset: turn, block: 0 }..).find_map(|(id, item)| match &item.kind {
+        ItemKind::Tool { id: call, name, state: ToolState::Running, card, .. } if call == tool_use_id => {
+            let kind = if name == "AskUserQuestion" {
+                Kind::Question(match card {
+                    Some(ToolCard::Questions(questions)) => Some(questions.as_slice()),
+                    _ => None,
+                })
+            } else {
+                Kind::Tool(&item.kind)
+            };
+            Some(Pending { item: *id, kind, alone })
+        }
+        _ => None,
+    })
 }
 
 pub(super) fn pending(model: &Model) -> Option<Pending<'_>> {
@@ -535,6 +557,14 @@ pub(super) struct Card {
     agents: Vec<background::AgentOffer>,
     /// A Stop agent in flight. It outlives the pending call: the main turn may move on meanwhile.
     agent_step: Option<background::AgentStep>,
+    /// JSON mode: the tasks whose stop was asked for, until they leave the list.
+    stopping_tasks: Vec<String>,
+    /// JSON mode: the request the card answers (the conversation's card or the prompt card). A
+    /// click answers this request and no other; the revision changes whenever it does.
+    stream_request: Option<String>,
+    /// The task each background row's Stop named when last painted (JSON mode): a Stop answers
+    /// the task it was drawn for, never the one that moved into its place.
+    painted_tasks: Vec<Option<String>>,
     /// A message to an agent, or Back to the main session, through the agent list in flight.
     agent_send: Option<agent_send::Step>,
     /// The agent Chat left Claude Code showing (its input then sends to that agent), until Back
@@ -1561,6 +1591,14 @@ fn rewind_shown(card: &Card, model: &Model) -> bool {
 
 /// A click in the card. Writes nothing unless the screen shows the same prompt.
 pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
+    if tab.stream.is_some() {
+        let pane = tab.pane.as_ref().expect("Chat pane");
+        if matches!(hit, Hit::Option(_) | Hit::Escape | Hit::Close) && rewind_shown(&pane.chat.question, &pane.model) {
+            return rewind::press(tab, now, hit);
+        }
+        // A stream tab's card answers the request by its id; no key goes anywhere.
+        return stream_card::press(tab, now, hit);
+    }
     let pane = tab.pane.as_mut().expect("Chat pane");
     note_user_answer(&mut pane.chat, hit);
     let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
@@ -2406,6 +2444,7 @@ impl Draw<'_> {
     pub(super) fn card(&self, p: &mut Painter, chat: &mut Chat, model: &Model, hits: &mut Vec<(Rect, Target)>) {
         chat.question.painted_form = None;
         chat.question.painted_revision = Some((chat.question.revision, chat.question.form.page));
+        chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
         let r = chat.question.rect;
         if r.h <= 0.0 {
             return;
@@ -2473,6 +2512,10 @@ impl Draw<'_> {
 #[cfg(test)]
 mod tests;
 
+/// A rewind card as tests see it: stopped, its error, its choices, its rows.
+#[cfg(test)]
+pub(in crate::view::chat) type RewindProbe = (bool, Option<&'static str>, Vec<String>, Vec<String>);
+
 #[cfg(test)]
 impl Card {
     /// For pictures: a rewind from a prompt bubble whose first keys went.
@@ -2483,6 +2526,18 @@ impl Card {
     /// For pictures: the rewind's choices are on screen and the card offers them.
     pub(in crate::view::chat) fn rewind_choosing(&self) -> bool {
         self.rewind.as_ref().is_some_and(|r| r.choosing() && r.actions.is_some())
+    }
+
+    /// For tests outside this module: the rewind card's state (stopped, error, choices, rows).
+    pub(in crate::view::chat) fn rewind_card(&self) -> Option<RewindProbe> {
+        let card = self.rewind.as_ref()?;
+        let actions = card.actions.clone();
+        Some((
+            card.failed(),
+            card.error,
+            actions.as_ref().map(|a| a.choices.clone()).unwrap_or_default(),
+            actions.map(|a| a.body).unwrap_or_default(),
+        ))
     }
 
     /// For tests outside this module: whether a step is in flight, and the card's notice.

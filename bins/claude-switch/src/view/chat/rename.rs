@@ -130,6 +130,15 @@ impl AppState {
             tab.finish_cli_rename(now, None); // Another session now runs here; never rename that one.
             return false;
         }
+        if tab.stream.is_some() {
+            // JSON mode: a request, not a typed `/rename` (docs/JSON-MODE.md, "Rename").
+            if super::stream::rename(tab, now, &rename.name) {
+                tab.finish_cli_rename(now, None);
+                return true;
+            }
+            tab.cli_rename_status = Some(CHECKING);
+            return false;
+        }
         let Some(pane) = tab.pane.as_mut() else {
             tab.cli_rename_status = Some(CHECKING);
             return false;

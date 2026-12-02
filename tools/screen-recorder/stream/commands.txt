@@ -1,0 +1,62 @@
+# Slash commands and other input as message text: /effort, /rename, a project skill, !, @file,
+# /context, the terminal-only built-ins, /compact; the control requests for model, mode, name
+# and MCP status. About six requests.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word ready.
+expect result 120000
+say - /effort low
+expect result 60000
+quiet 1500 8000
+say - /rename probe-renamed
+expect result 60000
+quiet 1500 8000
+say - /probe-skill
+expect result 60000
+quiet 1500 8000
+say - !echo shell-mode
+expect result 60000
+quiet 1500 8000
+say - What is the one word in @notes.txt? Reply with only that word.
+expect result 120000
+quiet 1500 8000
+say - /context
+expect result 60000
+quiet 1500 8000
+say - /rewind
+expect result 60000
+quiet 1500 8000
+say - /resume
+expect result 60000
+quiet 1500 8000
+say - /theme
+expect result 60000
+quiet 1500 8000
+say - /vim
+expect result 60000
+quiet 1500 8000
+say - /doctor
+expect result 60000
+quiet 1500 8000
+say - /ultracode
+expect result 60000
+quiet 1500 8000
+request rename_session {"title":"probe by request"}
+expect control_response 10000
+request set_model {"model":"sonnet"}
+expect control_response 10000
+request set_permission_mode {"mode":"acceptEdits"}
+expect control_response 10000
+request set_permission_mode {"mode":"default"}
+expect control_response 10000
+request mcp_status {}
+expect control_response 10000
+request get_context_usage {}
+expect control_response 10000
+request bogus_request {}
+expect control_response 10000
+say - /compact
+expect result 180000
+quiet 1500 8000
+tscopy commands

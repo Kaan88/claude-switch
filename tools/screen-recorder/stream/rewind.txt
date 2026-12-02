@@ -1,0 +1,37 @@
+# Rewind: files back to before a message (rewind_files, a dry run and the real one), then the
+# conversation (rewind_conversation, internal: the newest message the host has seen is named, else
+# it refuses "stale_target"), a message after it, and a resume. File checkpointing is on, as in
+# the app's JSON tabs (the recorder sets CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING). About five
+# requests.
+#: args --model haiku --permission-mode acceptEdits --allowedTools Write Read
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Use the Write tool to create notes.txt containing exactly: one
+expect result 120000
+quiet 1500 8000
+say m2 Use the Write tool to overwrite notes.txt so it contains exactly: two
+expect result 120000
+quiet 1500 8000
+say m3 Use the Write tool to create extra.txt containing exactly: three
+expect result 120000
+quiet 1500 8000
+tscopy before
+request rewind_files {"user_message_id":"$m2","dry_run":true}
+expect control_response 15000
+request rewind_files {"user_message_id":"$m2"}
+expect control_response 15000
+request rewind_conversation {"target_message_uuid":"$m2","last_seen_user_message_uuid":"$m3"}
+expect control_response 15000
+quiet 1500 5000
+tscopy rewound
+say m4 Read notes.txt and reply with its exact content only.
+expect result 120000
+quiet 1500 8000
+tscopy after
+resume
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m5 Which files did you write in this conversation? Reply with their names only.
+expect result 120000
+quiet 1500 8000
+tscopy resumed

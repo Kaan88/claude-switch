@@ -1,0 +1,482 @@
+//! Chat in a stream tab (`stream_tab`, docs/JSON-MODE.md): sends, Stop, slash commands, the
+//! gate and the notices, from the stream's [`Session`] instead of the terminal's screen. Stream
+//! tabs branch off here, before any terminal code; the terminal-driven path is not touched.
+
+use super::{Gate, Reason};
+use crate::tabs::Tab;
+use claude_switch_stream::caps::Version;
+use claude_switch_stream::session::{Event, Hold, Session};
+use claude_switch_stream::wire::{Content, Part, Request};
+use std::time::Instant;
+
+pub(crate) const UNRECORDED: &str = "This Claude Code version has no JSON-mode recordings: switch Chat to the terminal in Settings › Chat and open the session again.";
+pub(crate) const IDENTITY: &str = "Claude Code named another session: Chat stopped sending to this tab.";
+const NO_REPLY: &str = "Claude Code did not answer a request from Chat.";
+const NO_STOP_REPLY: &str = "Claude Code did not answer Stop in time; press Stop again if the turn still runs.";
+/// `initialize` got no answer: what was typed meanwhile is back in the box, and nothing goes
+/// unless the user sends it again (a late answer still starts the tab).
+const NOT_STARTED_IN_TIME: &str = "Claude Code has not answered since it was started, so nothing was sent; your message is back in the box. Wait, or close the tab and open the session again.";
+const UNCONFIRMED: &str = "Claude Code did not confirm a message.";
+const CANNOT_ANSWER: &str =
+    "Claude Code asked something Chat cannot answer; it was declined. Stop, or use the terminal.";
+const ELICITATION: &str =
+    "An MCP server asked a question; Chat declined it (questions from MCP servers need the terminal).";
+const PICTURE_UNREADABLE: &str = "A picture could not be read as an image. Remove it to send.";
+const PICTURE_TOO_LARGE: &str =
+    "A picture is larger than JSON mode sends (3.75 MiB as PNG). Remove it, or paste a smaller one.";
+/// The largest picture JSON mode sends, as PNG bytes: its base64 stays within the API's 5 MB per
+/// image. Claude Code's own limits on an image block are not recorded (Stage 0 sent 32×32).
+const PICTURE_MAX: usize = 3 * 1024 * 1024 + 768 * 1024;
+const TERMINAL_ONLY: &str = "This command needs the terminal; it is not available in JSON mode.";
+/// `/rewind` typed: JSON mode rewinds from the message itself (`question::rewind::stream`).
+const REWIND_FROM_MESSAGE: &str =
+    "In JSON mode, rewind from the message itself: Rewind under it, or \"Rewind to here…\" in its right-click menu.";
+const ENDED: &str = "Claude Code ended.";
+const STARTING: &str = "Starting Claude Code…";
+const CONTROL: &str = "The message has a control character Claude Code cannot take.";
+
+/// The built-in commands 2.1.333 does not offer in JSON mode (Stage 0: "isn't available in this
+/// environment"), besides the ones it lists as `terminal_slash_commands`.
+const NOT_HEADLESS: [&str; 6] = ["rewind", "login", "logout", "resume", "theme", "vim"];
+
+impl super::Chat {
+    /// A line in the composer's notice from the stream tab's window side (`stream_tab`).
+    pub(crate) fn stream_notice(&mut self, text: &'static str) {
+        self.refused(text, None);
+    }
+
+    /// Settings › Chat turned next-prompt suggestions off: the one shown goes.
+    pub(crate) fn drop_suggestion(&mut self) {
+        self.popups.next_prompt = None;
+    }
+
+    /// The next-prompt suggestion shown under the empty box.
+    #[cfg(test)]
+    pub(crate) fn suggestion(&self) -> Option<&str> {
+        self.popups.next_prompt.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suggest_for_test(&mut self, text: &str) {
+        self.popups.next_prompt = Some(text.to_owned());
+    }
+}
+
+/// A tab whose process has not started: Send or a command asks to start it (the trust question
+/// again, or another try), and what was typed stays in the box. Whether it was such a tab.
+fn not_started(tab: &mut Tab) -> bool {
+    let Tab { stream, pane, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
+    let Some(waiting) = st.waiting.as_mut() else { return false };
+    waiting.asked = false;
+    pane.chat.refused(STARTING, None);
+    true
+}
+
+/// What the composer's gate is for a stream tab.
+pub(super) fn gate(session: &Session) -> (Gate, Option<Reason>) {
+    match session.hold() {
+        Some(Hold::Ended | Hold::Leaving) => (Gate::Ended, Some(Reason::Ended)),
+        Some(Hold::Identity) => (Gate::Check, Some(Reason::Identity)),
+        Some(Hold::Starting) => (Gate::Check, Some(Reason::Starting)),
+        Some(Hold::Resetting) => (Gate::Check, Some(Reason::Starting)),
+        Some(Hold::Asked) => (Gate::Check, Some(Reason::Approval)),
+        Some(Hold::Rewinding) => (Gate::Check, Some(Reason::Rewinding)),
+        None if session.turn().is_some() => (Gate::Running, None),
+        None => (Gate::Ready, None),
+    }
+}
+
+fn hold_text(hold: Hold) -> &'static str {
+    match hold {
+        Hold::Starting | Hold::Resetting => STARTING,
+        Hold::Leaving | Hold::Ended => ENDED,
+        Hold::Identity => IDENTITY,
+        Hold::Asked => Reason::Approval.label(),
+        Hold::Rewinding => Reason::Rewinding.label(),
+    }
+}
+
+fn new_uuid() -> String {
+    crate::compact_open::session_id().unwrap_or_else(|_| {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let hex = format!("{n:032x}");
+        format!("{}-{}-4{}-8{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32])
+    })
+}
+
+/// What a stream tab's process wrote since the last call, and what it means for Chat. Whether
+/// anything changed.
+pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) -> bool {
+    let Tab { stream, pane, attention, term, session, resume_id, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
+    if st.waiting.is_some() {
+        return false;
+    }
+    let mut changed = false;
+    st.flush();
+    let mut events = Vec::new();
+    for line in st.link.drain() {
+        st.log.incoming(&line, 0);
+        events.extend(st.session.feed(line, now));
+        changed = true;
+    }
+    // Keep-alives never reach the window, but they are signs of life for the confirmation wait.
+    if let Some(at) = st.link.heard() {
+        st.session.heard(at);
+    }
+    events.extend(st.session.tick(now));
+    st.poll_leave(now);
+    if !st.ended && !st.link.running() {
+        st.ended = true;
+        let code = st.link.exit_code();
+        events.extend(st.session.ended(code));
+        term.finish(mdshared_pty::Exit { code: code.map(|c| c as u32), signal: None });
+    }
+    for event in events {
+        changed = true;
+        match event {
+            Event::Ready { version } => {
+                if !version.as_deref().and_then(Version::parse).is_some_and(Version::recorded) {
+                    // Nothing typed while starting goes to an unrecorded version: back in the box.
+                    let held = st.session.take_held();
+                    if !held.is_empty() {
+                        put_back(&mut pane.chat, held.join("\n\n"));
+                    }
+                    pane.chat.refused(UNRECORDED, None);
+                    st.leave(now);
+                } else {
+                    // The version is taken: what was said while starting goes now, after it.
+                    st.session.accept(now);
+                    if let Some(first) = st.first.take() {
+                        let _ = st.session.say(new_uuid(), Content::Text(first), now);
+                    }
+                }
+            }
+            Event::Asked { request_id } => {
+                if !handover_read(st, &mut pane.chat, resume_id.as_deref(), &request_id) {
+                    attention.signal(attended);
+                }
+            }
+            Event::TurnEnded { .. } => {
+                // The handover's first turn is over: its one Read is not answered any more.
+                pane.chat.drop_handover_read("the first turn ended");
+                attention.signal(attended);
+                pane.model.poll();
+            }
+            Event::Read | Event::Tasks | Event::Compacting(_) => pane.model.poll(),
+            Event::Reset { old, new } => {
+                // The new transcript's `derived-from` must name the old session (`stream_tab`).
+                if let Some(old) = old {
+                    st.derived = Some(crate::stream_tab::Derived { old, new: new.clone(), since: now });
+                }
+                if pane.follow_reset(&new) {
+                    *session = Some(new.clone());
+                    *resume_id = Some(new);
+                } else {
+                    pane.chat.refused(IDENTITY, None);
+                }
+            }
+            Event::IdentityLost { .. } => pane.chat.refused(IDENTITY, None),
+            Event::Refused { subtype, .. } => {
+                pane.chat.refused(if subtype == "elicitation" { ELICITATION } else { CANNOT_ANSWER }, None);
+                attention.signal(attended);
+            }
+            Event::NoReply { what } if super::question::rewind::is_stream_rewind(what) => {
+                super::question::rewind::stream_no_reply(&mut pane.chat, what);
+            }
+            Event::NoReply { what: "initialize" } => {
+                let held = st.session.take_held();
+                if !held.is_empty() {
+                    put_back(&mut pane.chat, held.join("\n\n"));
+                }
+                pane.chat.refused(NOT_STARTED_IN_TIME, None);
+            }
+            Event::NoReply { what: "stop" } => pane.chat.refused(NO_STOP_REPLY, None),
+            Event::NoReply { what } => {
+                super::question::stream_card::background_failed(&mut pane.chat, what);
+                pane.chat.refused(NO_REPLY, None)
+            }
+            Event::Rewound { request_id, what, result } => {
+                super::question::rewind::stream_reply(st, pane, now, &request_id, what, result);
+                pane.model.poll();
+            }
+            Event::Replied { what, ok: false, .. } => {
+                super::question::stream_card::background_failed(&mut pane.chat, what);
+            }
+            Event::Unconfirmed { .. } => pane.chat.refused(UNCONFIRMED, None),
+            // Stop cancelled queued messages: their text goes back into the box (owner, Q9).
+            Event::PutBack { texts } => put_back(&mut pane.chat, texts.join("\n\n")),
+            Event::Ended { .. } => pane.chat.refused(ENDED, None),
+            // Shown under the empty box (the terminal path's next-prompt chip); Tab or a click
+            // puts it into the box, and nothing sends it but the user.
+            Event::Suggestion(text) if st.suggestions => pane.chat.popups.next_prompt = Some(text),
+            Event::Suggestion(_)
+            | Event::AskGone { .. }
+            | Event::TurnByItself
+            | Event::Title(_)
+            | Event::Replied { .. } => {}
+        }
+    }
+    // A suggestion is about the turn before: gone once anything runs or is on its way.
+    if !st.session.at_rest() && pane.chat.popups.next_prompt.take().is_some() {
+        changed = true;
+    }
+    st.flush();
+    let (gate, reason) = gate(&st.session);
+    let chat = &mut pane.chat;
+    let mode = mode_label(st.session.mode.as_deref());
+    changed |= std::mem::replace(&mut chat.mode_shown, mode) != mode;
+    if !st.session.slash_commands.is_empty() && st.offered != st.session.slash_commands {
+        // The picker lists what this version runs headless (docs/JSON-MODE.md, "Slash commands").
+        st.offered = st.session.slash_commands.clone();
+        chat.commands.offer(&st.offered, &st.session.terminal_slash_commands);
+        changed = true;
+    }
+    changed |= chat.stream_gate.replace((gate, reason)) != Some((gate, reason));
+    chat.reason = reason;
+    chat.last_gate = Some(gate);
+    changed |= super::question::stream_card::sync(chat, &pane.model, &st.session);
+    changed |= sync_queued(chat, &st.session);
+    let _ = shown;
+    changed
+}
+
+/// Text Claude Code gave back (cancelled messages, a rewound prompt) goes into the box before
+/// what is there.
+pub(super) fn put_back(chat: &mut super::Chat, mut text: String) {
+    let draft = chat.editor.text.clone();
+    if !draft.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&draft);
+    }
+    chat.editor.set(text);
+}
+
+/// The bubbles of a JSON tab's queued messages follow its session. Whether they changed.
+pub(super) fn sync_queued(chat: &mut super::Chat, session: &Session) -> bool {
+    let queued: Vec<super::queued::StreamQueued> = session
+        .queued()
+        .map(|s| super::queued::StreamQueued {
+            uuid: s.uuid.clone(),
+            text: s.text.clone(),
+            picture: s.picture,
+            asked: s.asked,
+        })
+        .collect();
+    let send_now = session.can_send_now();
+    let changed = chat.stream_queued != queued || chat.stream_send_now != send_now;
+    chat.stream_queued = queued;
+    chat.stream_send_now = send_now;
+    changed
+}
+
+/// Send now or Cancel on the queued message the last frame drew as `n`. Nothing when it is not
+/// waiting any more (its turn took it, or it was asked already). A cancelled message's text comes
+/// back into the box once Claude Code confirms (`Event::PutBack`); Send now hands in that message
+/// only (Stage 0: Claude Code ends the running step and runs it next).
+pub(super) fn queued_action(tab: &mut Tab, now: Instant, n: usize, send_now: bool) {
+    let Tab { stream, pane, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
+    let Some(uuid) = pane.chat.queued_painted.get(n).cloned() else { return };
+    let asked = if send_now { st.session.send_now(&uuid, now) } else { st.session.cancel_message(&uuid, now) };
+    if asked {
+        st.flush();
+    }
+    sync_queued(&mut pane.chat, &st.session);
+}
+
+/// An in-place handover's first message asks to read its saved file: that one request, of the main
+/// conversation, for exactly that file in the handover's new session, is allowed by its id, once
+/// (the authorization a new tab gets as `--allowedTools=Read(<file>)`). Any other request is shown.
+/// Whether it was that one.
+fn handover_read(
+    st: &mut crate::stream_tab::StreamTab,
+    chat: &mut super::Chat,
+    session: Option<&str>,
+    request_id: &str,
+) -> bool {
+    let Some(read) = chat.handover_read.as_ref() else { return false };
+    let Some(ask) = st.session.ask(request_id) else { return false };
+    let path = ask.input_value().get("file_path").and_then(|p| p.as_str()).map(str::to_owned);
+    let ours = ask.tool == "Read"
+        && ask.agent_id.is_none()
+        && ask.unreadable.is_none()
+        && path.is_some_and(|p| read.stream_matches(session, &p));
+    if !ours {
+        return false;
+    }
+    chat.handover_read = None;
+    st.session.allow(request_id, &[]);
+    st.flush();
+    true
+}
+
+/// The composer's message, as the terminal path would send it: attached paths, then the text,
+/// and the pasted pictures as image blocks after it (Stage 0: an image block with text in one
+/// message was answered). No Ultracode line: the keyword does nothing in JSON mode (Stage 0).
+fn message(chat: &super::Chat) -> Result<Option<Content>, &'static str> {
+    let mut images = Vec::new();
+    for chip in &chat.chips {
+        match chip {
+            super::Chip::Path(_) => {}
+            super::Chip::Clipboard(picture) => {
+                let png = picture.to_png().ok_or(PICTURE_UNREADABLE)?;
+                if png.len() > PICTURE_MAX {
+                    return Err(PICTURE_TOO_LARGE);
+                }
+                images.push(Part::Image {
+                    media_type: "image/png".into(),
+                    data: claude_switch_stream::wire::base64(&png),
+                });
+            }
+            // Still being read from the clipboard, or failed: not sent as anything.
+            super::Chip::Loading(_) | super::Chip::PictureFailed => return Err(PICTURE_UNREADABLE),
+        }
+    }
+    let text = text_of(chat)?;
+    if images.is_empty() {
+        return Ok(text.map(Content::Text));
+    }
+    let mut parts: Vec<Part> = text.into_iter().map(Part::Text).collect();
+    parts.extend(images);
+    Ok(Some(Content::Parts(parts)))
+}
+
+/// The message's text: attached paths, then what was typed.
+fn text_of(chat: &super::Chat) -> Result<Option<String>, &'static str> {
+    let text = chat.editor.text.replace('\t', " ");
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(CONTROL);
+    }
+    let paths: Vec<_> = chat
+        .chips
+        .iter()
+        .filter_map(|chip| match chip {
+            super::Chip::Path(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut payload = super::super::attach::paths(&paths);
+    if !payload.is_empty() && !text.is_empty() {
+        payload.push(' ');
+    }
+    payload.push_str(&text);
+    Ok((!payload.trim().is_empty()).then_some(payload))
+}
+
+/// Send from the composer: one message, written at once, also while a turn runs (Claude Code
+/// queues it). Refused only while starting is not over, after an identity loss, at the end, or
+/// while the main conversation asks something.
+pub(super) fn send(tab: &mut Tab, now: Instant) {
+    if not_started(tab) {
+        return;
+    }
+    let Tab { stream, pane, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
+    let chat = &mut pane.chat;
+    let content = match message(chat) {
+        Ok(Some(content)) => content,
+        Ok(None) => return,
+        Err(error) => return chat.refused(error, None),
+    };
+    match st.session.say(new_uuid(), content, now) {
+        Ok(()) => {
+            chat.submitted();
+            st.flush();
+            sync_queued(chat, &st.session);
+        }
+        Err(hold) => chat.refused(hold_text(hold), None),
+    }
+}
+
+/// The permission mode chip: the next mode of Claude Code's own Shift+Tab cycle, by request
+/// (`set_permission_mode`, seen); the chip shows what the stream then says.
+pub(super) fn cycle_mode(tab: &mut Tab, now: Instant) {
+    let Tab { stream, pane, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
+    if let Some(hold) = st.session.hold() {
+        return pane.chat.refused(hold_text(hold), None);
+    }
+    let next = match st.session.mode.as_deref() {
+        Some("acceptEdits") => "plan",
+        Some("plan" | "auto" | "bypassPermissions" | "dontAsk") => "default",
+        _ => "acceptEdits",
+    };
+    st.session.request(Request::SetPermissionMode { mode: next.into() }, now);
+    st.flush();
+}
+
+/// The chip's words for a mode, as the terminal path shows them.
+pub(super) fn mode_label(mode: Option<&str>) -> Option<&'static str> {
+    Some(match mode? {
+        "default" => "Default",
+        "acceptEdits" => "Accept edits",
+        "plan" => "Plan",
+        "auto" => "Auto",
+        "dontAsk" => "Don't ask",
+        "bypassPermissions" => "Bypass",
+        _ => return None,
+    })
+}
+
+/// The tab's rename (Rename tab, a handover's name): `rename_session` by request; the stream's
+/// own title change follows. `false` while the session cannot take it yet.
+pub(crate) fn rename(tab: &mut Tab, now: Instant, name: &str) -> bool {
+    let Some(st) = tab.stream.as_mut() else { return false };
+    if st.waiting.is_some() || st.session.hold().is_some_and(|h| h != Hold::Asked) {
+        return false;
+    }
+    st.session.request(Request::RenameSession { title: name.to_owned() }, now);
+    st.flush();
+    true
+}
+
+/// A message of Switch's own (a goal's reminder), written as it is. Whether it went.
+pub(crate) fn say_text(tab: &mut Tab, now: Instant, text: String) -> bool {
+    let Some(st) = tab.stream.as_mut() else { return false };
+    if st.waiting.is_some() || st.session.say(new_uuid(), Content::Text(text), now).is_err() {
+        return false;
+    }
+    st.flush();
+    true
+}
+
+/// Stop: ends only the turn, names it, spares background work, and puts queued messages back.
+pub(super) fn stop(tab: &mut Tab, now: Instant) {
+    if let Some(st) = tab.stream.as_mut()
+        && st.session.stop(now).is_some()
+    {
+        st.flush();
+    }
+}
+
+/// A slash command, sent as message text (Claude Code runs it). One the running version keeps
+/// for the terminal is refused with its reason.
+pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
+    if not_started(tab) {
+        return;
+    }
+    let Tab { stream, pane, .. } = tab;
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
+    let chat = &mut pane.chat;
+    let name = line.trim_start_matches('/').split_whitespace().next().unwrap_or("");
+    if name == "rewind" {
+        return chat.refused(REWIND_FROM_MESSAGE, None);
+    }
+    if NOT_HEADLESS.contains(&name) || st.session.terminal_slash_commands.iter().any(|c| c == name) {
+        return chat.refused(TERMINAL_ONLY, None);
+    }
+    match st.session.say(new_uuid(), Content::Text(line.to_owned()), now) {
+        Ok(()) => {
+            if from_editor {
+                chat.submitted();
+            }
+            st.flush();
+        }
+        Err(hold) => chat.refused(hold_text(hold), None),
+    }
+}
+
+#[cfg(test)]
+mod tests;

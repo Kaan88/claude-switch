@@ -18,6 +18,10 @@
 use super::screens::{RewindActions, RewindList};
 use super::*;
 
+/// JSON mode: the rewind by request (`rewind_files`, `rewind_conversation`), no keys.
+mod stream;
+pub(in crate::view::chat) use stream::{is_stream_rewind, no_reply as stream_no_reply, reply as stream_reply};
+
 /// How long after the first Esc the second one goes; the CLI takes two within about a second, so
 /// a second Esc that cannot go within `ESC_LATEST` of the first stops the rewind instead.
 const ESC_GAP: Duration = Duration::from_millis(150);
@@ -80,6 +84,8 @@ enum Stage {
     Leaving,
     /// Stopped; the card says why until it is closed.
     Failed,
+    /// JSON mode: a request is on its way to Claude Code (`stream`).
+    Asked,
 }
 
 /// A rewind in progress, for one prompt of the transcript.
@@ -98,6 +104,10 @@ pub(super) struct Rewind {
     pub(super) note: Option<&'static str>,
     pub(super) due: Option<Instant>,
     epoch: u64,
+    /// JSON mode: what Claude Code said, under the note (a refusal's own words).
+    detail: Option<String>,
+    /// JSON mode: the rewind goes by request, not by keys.
+    json: Option<stream::Json>,
 }
 
 impl Rewind {
@@ -114,9 +124,12 @@ impl Rewind {
         self.stage == Stage::Choosing
     }
 
-    /// Stops it before its next key, saying why.
+    /// Stops it before its next key, saying why. A JSON-mode request already went: what Claude
+    /// Code answers decides.
     pub(super) fn interrupt(&mut self, why: &'static str) {
-        fail(self, why);
+        if self.json.is_none() {
+            fail(self, why);
+        }
     }
 }
 
@@ -140,6 +153,9 @@ pub(in crate::view) fn listed(prompt: &str) -> bool {
 
 /// "Rewind to here…" on the prompt at `item`: the first Esc, at a verified idle prompt.
 pub(in crate::view) fn start(tab: &mut Tab, now: Instant, item: ItemId) {
+    if tab.stream.is_some() {
+        return stream::start(tab, now, item);
+    }
     let pane = tab.pane.as_ref().expect("Chat pane");
     let card = &pane.chat.question;
     if card.rewind.as_ref().is_some_and(|r| !r.failed()) || card.step.is_some() || card.agent_step.is_some() {
@@ -166,6 +182,8 @@ pub(in crate::view) fn start(tab: &mut Tab, now: Instant, item: ItemId) {
         note: None,
         due: None,
         epoch,
+        detail: None,
+        json: None,
     };
     let busy = pane.chat.waiting().is_some() || pane.chat.locked();
     rewind.error = match () {
@@ -302,7 +320,9 @@ fn pick_or_up(screen: &Screen, rewind: &Rewind, list: RewindList) -> Next {
 /// Moves a rewind in flight on; true when the card changed.
 pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let chat = &tab.pane.as_ref().unwrap().chat;
-    let Some(mut rewind) = chat.question.rewind.clone().filter(Rewind::in_flight) else { return false };
+    let Some(mut rewind) = chat.question.rewind.clone().filter(|r| r.in_flight() && r.json.is_none()) else {
+        return false;
+    };
     let epoch = chat.output_epoch;
     let next = if ready(tab) { look(tab, now, &rewind) } else { Next::Fail(BLOCKED) };
     // A key that may not be written now waits like any other, and its deadline still holds: a
@@ -406,6 +426,9 @@ fn fail(rewind: &mut Rewind, why: &'static str) {
 pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let Some(mut rewind) = chat.question.rewind.clone() else { return false };
+    if rewind.json.is_some() {
+        return stream::press(tab, now, hit);
+    }
     match hit {
         Hit::Open => {
             chat.open_drawer();
@@ -471,7 +494,7 @@ pub(super) fn height(rewind: &Rewind) -> f32 {
     // The list keeps a gap from the rows over it.
     let gap = if rows > 0 && choices > 0 { CHOICES_GAP } else { 0.0 };
     let list = if choices > 0 { choices as f32 * cards::CHOICE_ROW + 10.0 + gap } else { 0.0 };
-    let note = if rewind.note.is_some() { LINE } else { 0.0 };
+    let note = if rewind.note.is_some() { LINE } else { 0.0 } + if rewind.detail.is_some() { LINE } else { 0.0 };
     cards::HEAD + 10.0 + LINE + 8.0 + rows as f32 * LINE + list + note + cards::FOOT
 }
 
@@ -515,10 +538,18 @@ impl Draw<'_> {
             p.text(Face::Ui, 12.0, inner.x, y + LINE / 2.0, note, pal.muted, inner.w);
             y += LINE;
         }
+        if let Some(detail) = &rewind.detail {
+            p.text(Face::Ui, 12.0, inner.x, y + LINE / 2.0, detail, pal.muted, inner.w);
+            y += LINE;
+        }
+        let in_flight = rewind.json.as_ref().map_or(REWINDING, stream::Json::waiting_words);
         let status =
-            rewind.error.or_else(|| rewind.in_flight().then_some(REWINDING)).or(self.typed(chat)).unwrap_or("");
+            rewind.error.or_else(|| rewind.in_flight().then_some(in_flight)).or(self.typed(chat)).unwrap_or("");
         let mut right = Vec::new();
-        if rewind.failed() {
+        if rewind.failed() && rewind.json.is_some() {
+            // No terminal behind a JSON tab.
+            right.push(("Close", Hit::Close));
+        } else if rewind.failed() {
             right.extend([("Open terminal", Hit::Open), ("Close", Hit::Close)]);
         }
         if rewind.choosing() {
@@ -546,6 +577,8 @@ impl Rewind {
             note: None,
             due: None,
             epoch: u64::MAX,
+            detail: None,
+            json: None,
         }
     }
 }

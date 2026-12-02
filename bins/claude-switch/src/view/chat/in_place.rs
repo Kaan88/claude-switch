@@ -12,6 +12,8 @@ use crate::handover_in_place::Stage;
 use crate::state::AppState;
 use crate::tabs::Tab;
 
+mod stream;
+
 /// The user sent something after the handover was made: clearing now would lose that exchange.
 const STALE: &str = "a message was sent in this session after the handover was made, so it would leave that \
     out (make the handover again)";
@@ -151,6 +153,30 @@ impl FirstRead {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(session: &str, saved: &std::path::Path, prompt: &str) -> Self {
+        Self {
+            session: session.to_owned(),
+            saved: std::path::absolute(saved).unwrap(),
+            prompt: prompt.to_owned(),
+            epoch: 0,
+            due: Instant::now() + READ_WAIT,
+            held: None,
+            blocker: "",
+        }
+    }
+
+    /// A JSON tab's request to read `path` in `session` is this handover's one Read of its saved
+    /// file.
+    pub(super) fn stream_matches(&self, session: Option<&str>, path: &str) -> bool {
+        let same = |a: &std::path::Path, b: &std::path::Path| {
+            let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+            norm(a) == norm(b)
+        };
+        session.is_some_and(|s| s.eq_ignore_ascii_case(&self.session))
+            && std::path::absolute(path).is_ok_and(|p| same(&p, &self.saved))
+    }
+
     fn is_first_prompt(&self, model: &crate::view::model::Model) -> bool {
         let mut prompts = real_prompts(model);
         !model.has_earlier
@@ -221,7 +247,8 @@ enum Step {
 impl AppState {
     pub(super) fn handover_reads_tick(&mut self, now: Instant, may_write: bool) -> bool {
         let mut candidates = Vec::new();
-        for tab in &mut self.tabs.list {
+        // A JSON tab's Read is answered by its request's id when it comes (`stream::drain`).
+        for tab in self.tabs.list.iter_mut().filter(|t| t.stream.is_none()) {
             let Some(pane) = &mut tab.pane else { continue };
             // A minimized window or a dialog over it takes no writes: that time does not count
             // against the wait, so the Yes still goes once the window is back (every check below
@@ -570,8 +597,11 @@ impl AppState {
         let simulated = demo || chat.is_some_and(|chat| chat.demo);
         let behind = chat.is_some_and(|chat| !shown || !chat.enabled);
         let running = tab.term.running() || simulated;
+        // A JSON tab writes to its process, not to a screen: neither the window nor the tab in
+        // front matters to it.
+        let stream = tab.stream.is_some();
         let Some(job) = tab.in_place.as_mut() else { return false };
-        let held = running && (!may_write || job.stage == Stage::Prompt && behind);
+        let held = running && !stream && (!may_write || job.stage == Stage::Prompt && behind);
         job.hold(held, now);
         held
     }
@@ -603,6 +633,10 @@ impl AppState {
     }
 
     fn in_place_step(&mut self, id: u64, now: Instant) -> Step {
+        if self.tabs.get(id).is_some_and(|t| t.stream.is_some()) {
+            // A JSON tab: nothing is typed, and the tab need not be in front (`in_place::stream`).
+            return self.stream_in_place_step(id, now);
+        }
         let shown = self.tabs.active == Some(id);
         let demo = self.source.is_demo();
         let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };

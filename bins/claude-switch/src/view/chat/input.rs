@@ -67,6 +67,9 @@ pub enum Control {
     GoalToggle,
     /// Send now on the messages waiting in Claude Code's queue.
     SendQueued,
+    /// A JSON tab's queued message `n` as the last frame drew it: Send now, or Cancel.
+    QueuedNow(usize),
+    QueuedCancel(usize),
     /// The composer's `!` mark: back from shell mode to a message.
     ShellMode,
     Remove(usize),
@@ -195,9 +198,16 @@ impl AppState {
     }
 
     pub fn set_chat_layout(&mut self, enabled: bool) {
+        // JSON mode: the layout decides the engine; a move that cannot happen now keeps the
+        // Chat layout of a JSON tab, and says why (`stream_tab`).
+        let now = Instant::now();
+        if !self.layout_may_move(enabled, now) {
+            return;
+        }
         if self.set_shown_tab_chat(enabled) {
             self.win_file.chat_default = enabled;
             self.save_window();
+            self.move_for_layout(enabled, now);
         }
     }
 
@@ -248,6 +258,12 @@ impl AppState {
     pub fn chat_input_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let active = self.tabs.active;
         let now = cx.now();
+        if crate::keytrace::time("stream", || self.drain_stream_tabs(now)) {
+            cx.request_redraw_all();
+        }
+        if let Some(at) = self.stream_wake_at() {
+            cx.wake_at(at.max(now));
+        }
         let pending = self.tabs.list.iter().any(Self::has_chat_work);
         // A transcript worker or timer may beat the PTY wake; check the latest screen before writing.
         if pending {
@@ -328,6 +344,10 @@ impl AppState {
         let mut redraw = false;
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
+            if tab.stream.is_some() {
+                // A stream tab has no screen to read and no terminal to write: `drain_stream_tabs`.
+                continue;
+            }
             if let Some(pane) = &mut tab.pane {
                 pane.chat.menus_off = menus_off;
             }
@@ -862,6 +882,13 @@ impl AppState {
                 if let Some(tab) = self.tabs.shown_mut().filter(|tab| tab.pane.as_ref().is_some_and(|p| p.chat.enabled))
                 {
                     AppState::chat_send_queued(tab, cx.now());
+                }
+                return self.arm_chat_tick(cx);
+            }
+            Control::QueuedNow(n) | Control::QueuedCancel(n) => {
+                let now = matches!(control, Control::QueuedNow(_));
+                if let Some(tab) = self.tabs.shown_mut().filter(|tab| tab.stream.is_some()) {
+                    super::stream::queued_action(tab, cx.now(), n, now);
                 }
                 return self.arm_chat_tick(cx);
             }

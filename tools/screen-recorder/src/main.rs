@@ -3,14 +3,28 @@
 //!
 //! recorder <script> <workdir> <cols> <rows> <outdir> [claude args...]
 //! recorder compat [options]
+//! recorder stream <script> <workdir> <outdir> [claude args...]
+//! recorder names <claude.exe> [sdk.d.ts]
+//! recorder stream-check <dir> [report.md]
 mod compat;
+mod json_check;
 mod record;
+mod stream;
 mod tui;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "compat") {
         std::process::exit(compat::main(&args[2..]));
+    }
+    if args.get(1).is_some_and(|a| a == "stream") {
+        std::process::exit(stream::main(&args[2..]));
+    }
+    if args.get(1).is_some_and(|a| a == "names") {
+        std::process::exit(json_check::names(&args[2..]));
+    }
+    if args.get(1).is_some_and(|a| a == "stream-check") {
+        std::process::exit(json_check::stream_check(&args[2..]));
     }
     if args.len() < 6 {
         eprintln!(

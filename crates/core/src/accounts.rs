@@ -22,6 +22,23 @@ pub fn claude_json(roots: &Roots, account: &Account) -> PathBuf {
     if account.primary { roots.home.join(".claude.json") } else { account.cli_dir.join(".claude.json") }
 }
 
+/// Whether Claude Code trusts `folder` for the account: its `.claude.json` has
+/// `hasTrustDialogAccepted` for the folder or a folder above it (keys are absolute paths with
+/// `/`; seen: 2.1.333). `None` when the file cannot be read. Read only: Switch never writes the
+/// trust record. `-p` skips the trust dialog and runs a folder's project hooks and MCP servers
+/// (docs/JSON-MODE.md, Stage 0), so a stream tab starts only in a trusted folder.
+pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path) -> Option<bool> {
+    let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
+    let projects = json.get("projects")?.as_object()?;
+    let key = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let trusted: Vec<String> = projects
+        .iter()
+        .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
+        .map(|(k, _)| key(k))
+        .collect();
+    Some(folder.ancestors().any(|p| trusted.contains(&key(&p.to_string_lossy()))))
+}
+
 /// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
 /// Never opens `.credentials.json`; only asks whether it exists.
 pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
@@ -235,6 +252,23 @@ mod tests {
         assert_eq!(claude_json(&roots, &config.accounts[0]), roots.home.join(".claude.json"));
         let other = crate::util::testing::further(&roots, "work", "Work");
         assert_eq!(claude_json(&roots, &other), other.cli_dir.join(".claude.json"));
+    }
+
+    #[test]
+    fn a_folder_is_trusted_when_it_or_a_folder_above_it_was_accepted() {
+        let t = TempDir::new("acc-trust");
+        let roots = t.roots();
+        let config = crate::config::load(&roots);
+        let main = &config.accounts[0];
+        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work")), None, "no file: unknown");
+        put(
+            &roots.home.join(".claude.json"),
+            r#"{"projects":{"C:/Work/repo":{"hasTrustDialogAccepted":true},"C:/other":{"hasTrustDialogAccepted":false}}}"#,
+        );
+        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work\repo")), Some(true));
+        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work\repo\sub")), Some(true));
+        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\other")), Some(false));
+        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work")), Some(false));
     }
 
     #[test]

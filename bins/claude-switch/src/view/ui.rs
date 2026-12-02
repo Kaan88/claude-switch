@@ -153,6 +153,8 @@ pub struct Ui {
     queued: super::chat::QueuedShown,
     /// Where the last frame drew their Send now.
     queued_rect: Option<Rect>,
+    /// A JSON tab's: where the last frame drew each message's Send now and Cancel.
+    queued_each: Vec<(Option<Rect>, Option<Rect>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -320,11 +322,19 @@ impl Ui {
         self.queued_rect.filter(|_| !self.queued.sending)
     }
 
-    /// The room the queued messages take after the last message.
+    /// A JSON tab's queued messages: where the last frame drew each one's Send now and Cancel,
+    /// in the order of the messages.
+    pub(super) fn queued_each(&self) -> &[(Option<Rect>, Option<Rect>)] {
+        &self.queued_each
+    }
+
+    /// The room the queued messages take after the last message. A JSON tab's have their controls
+    /// on their own rows, and no Send now for all below them.
     fn queued_room(&self, m: &Model) -> f32 {
         let shown = self.chat && self.page == Page::Conversation && m.agent.is_none();
         let n = self.queued.messages.len();
-        if shown && n > 0 { n as f32 * QUEUED_ROW + QUEUED_FOOT } else { 0.0 }
+        let foot = if self.queued.each.is_empty() { QUEUED_FOOT } else { 8.0 };
+        if shown && n > 0 { n as f32 * QUEUED_ROW + foot } else { 0.0 }
     }
 
     /// The last frame drew "Run in background" on the command's line (dimmed or not): it is in
@@ -534,6 +544,7 @@ impl Ui {
         self.offer_rect = None;
         self.progress_rect = None;
         self.queued_rect = None;
+        self.queued_each.clear();
         if visible {
             let body = Rect::new(content.x, top, (content.w - GUTTER).max(0.0), content.h);
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
@@ -733,7 +744,7 @@ impl Ui {
         let edge = super::look::edge(pal);
         let mut y = body.y + self.rows_end() - self.offset + 4.0;
         let max_w = (body.w * 0.78).floor();
-        for (text, picture) in &self.queued.messages {
+        for (i, (text, picture)) in self.queued.messages.iter().enumerate() {
             let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let line = match (*picture, line.is_empty()) {
                 (true, true) => "[Picture]".to_owned(),
@@ -744,11 +755,43 @@ impl Ui {
             let r = Rect::new(body.right() - w, y, w, QUEUED_BUBBLE);
             p.frame(r, (QUEUED_BUBBLE / 2.0).min(16.0), pal.page, edge);
             p.text(Face::Ui, 13.5, r.x + 16.0, r.cy(), &line, pal.muted, (r.w - 32.0).max(0.0));
-            let note = "Queued — waiting for its turn";
+            let each = self.queued.each.get(i).copied();
+            let note = match each {
+                Some(e) if e.asked => "Waiting for Claude Code…",
+                _ => "Queued — waiting for its turn",
+            };
             let nw = p.measure(Face::Ui, 11.5, note);
-            p.icon(mdshared_ui::glyph::RECENT, 11.0, body.right() - nw - 14.0, r.bottom() + 11.0, pal.faint);
-            p.text(Face::Ui, 11.5, body.right() - nw - 4.0, r.bottom() + 11.0, note, pal.faint, nw + 2.0);
+            let ny = r.bottom() + 11.0;
+            p.icon(mdshared_ui::glyph::RECENT, 11.0, body.right() - nw - 14.0, ny, pal.faint);
+            p.text(Face::Ui, 11.5, body.right() - nw - 4.0, ny, note, pal.faint, nw + 2.0);
+            if let Some(e) = each {
+                // JSON mode: each message has its own Cancel (its text comes back into the box)
+                // and, where the version offers it, Send now; to the left of its note.
+                let mut x = body.right() - nw - 28.0;
+                let mut link = |p: &mut Painter, label: &str| {
+                    let w = p.measure(Face::Semibold, 11.5, label) + 16.0;
+                    x -= w;
+                    let lr = Rect::new(x, ny - 10.0, w, 20.0);
+                    x -= 4.0;
+                    let hot = lr.contains(self.mouse.0, self.mouse.1);
+                    p.frame(lr, 10.0, if hot { pal.hover } else { pal.page }, edge);
+                    p.text_center(Face::Semibold, 11.5, lr, label, if hot { pal.text } else { pal.muted });
+                    intersection(lr, body)
+                };
+                let rects = if e.asked {
+                    (None, None)
+                } else {
+                    let cancel = link(p, "Cancel");
+                    let now = if e.send_now { link(p, "Send now") } else { None };
+                    (now, cancel)
+                };
+                self.queued_each.push(rects);
+            }
             y += QUEUED_ROW;
+        }
+        if !self.queued.each.is_empty() {
+            p.restore(clip);
+            return;
         }
         // Claude Code hands every queued message in at once: one Send now for them all.
         let label = match (self.queued.sending, self.queued.messages.len()) {

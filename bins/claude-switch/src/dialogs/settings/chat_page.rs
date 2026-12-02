@@ -6,7 +6,7 @@
 //! slot swaps the two, "None" hides the slot's chip. Own commands are text rows saved as typed
 //! whenever the text is a command line; the page is not rebuilt for them, so the caret stays.
 use super::{AppState, Dialog, Row};
-use claude_switch_core::config::{ChatPrefs, OWN_COMMANDS, QUICK_CHIPS};
+use claude_switch_core::config::{ChatEngine, ChatPrefs, OWN_COMMANDS, QUICK_CHIPS};
 use mdshared_ui::settings::Value;
 
 pub(crate) const CHAT: &str = "Chat";
@@ -18,6 +18,11 @@ pub(super) const RESET_CHIPS: u32 = 230;
 pub(super) const SET_ANSWER_MENUS: u32 = 231;
 pub(super) const SET_COMPACT_CHIP: u32 = 232;
 pub(super) const SET_GOAL_NUDGES: u32 = 233;
+pub(super) const SET_ENGINE: u32 = 234;
+pub(super) const SET_SUGGESTIONS: u32 = 235;
+/// How Chat talks to Claude Code, in the order of the choice: the terminal first (the default
+/// while JSON mode is being built; owner: default only once fully built).
+const ENGINE_CHOICES: [&str; 2] = ["Through the terminal", "Directly (JSON)"];
 const NONE: &str = "None";
 /// What the Compact chip runs, in the order of the choice: the plugin first (the default).
 const COMPACT_CHOICES: [&str; 2] = ["Switch handover plugin", "Claude Code /compact"];
@@ -74,6 +79,20 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::choice(SET_GOAL_NUDGES, "Reminders in a row", &labels, value)
             .help("Then the goal pauses. Set a goal from a tab's menu."),
     );
+    rows.push(Row::header("How Chat talks to Claude Code"));
+    rows.push(
+        Row::choice(
+            SET_ENGINE,
+            "Chat talks to Claude Code",
+            &ENGINE_CHOICES,
+            usize::from(prefs.engine() == ChatEngine::Json),
+        )
+        .help("Early: trusted folders only."),
+    );
+    rows.push(
+        Row::toggle(SET_SUGGESTIONS, "Suggest the next prompt", prefs.prompt_suggestions)
+            .help("JSON tabs: Tab takes it. Never sent."),
+    );
     rows.push(Row::header("Claude Code's menus"));
     rows.push(
         Row::toggle(SET_ANSWER_MENUS, "Answer menus from the chat", prefs.answer_menus)
@@ -85,7 +104,10 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn owns(id: u32) -> bool {
     (CHIP_SLOT..CHIP_SLOT + QUICK_CHIPS.len() as u32).contains(&id)
         || (OWN_COMMAND..OWN_COMMAND + OWN_COMMANDS as u32).contains(&id)
-        || matches!(id, RESET_CHIPS | SET_ANSWER_MENUS | SET_COMPACT_CHIP | SET_GOAL_NUDGES)
+        || matches!(
+            id,
+            RESET_CHIPS | SET_ANSWER_MENUS | SET_COMPACT_CHIP | SET_GOAL_NUDGES | SET_ENGINE | SET_SUGGESTIONS
+        )
 }
 
 /// Applies a change or action of this page and saves it; false when it was not this page's.
@@ -99,9 +121,9 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
     let prefs = &mut st.config.chat;
     let rebuild = match (id, value) {
         (RESET_CHIPS, None) => {
-            let (answer_menus, compact_handover, goal_nudges) =
-                (prefs.answer_menus, prefs.compact_handover, prefs.goal_nudges);
-            *prefs = ChatPrefs { answer_menus, compact_handover, goal_nudges, ..ChatPrefs::default() };
+            // Restore defaults is for the chips and own commands only.
+            let kept = ChatPrefs { chips: Vec::new(), commands: Vec::new(), ..prefs.clone() };
+            *prefs = ChatPrefs { chips: ChatPrefs::default().chips, commands: ChatPrefs::default().commands, ..kept };
             true
         }
         (SET_GOAL_NUDGES, Some(Value::Choice(i))) => {
@@ -114,8 +136,30 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             prefs.compact_handover = i == 0;
             false
         }
+        // Applies to new tabs and a tab's next start; a running process is never restarted.
+        (SET_ENGINE, Some(Value::Choice(i))) if i < ENGINE_CHOICES.len() => {
+            prefs.engine = Some(if i == 1 { ChatEngine::Json } else { ChatEngine::Terminal });
+            false
+        }
         (SET_ANSWER_MENUS, Some(Value::Bool(b))) => {
             prefs.answer_menus = b;
+            false
+        }
+        // A process asks for suggestions from its start; turning them off hides them at once in
+        // every JSON tab, turning them on applies from a tab's next start. A tab that has not
+        // started yet starts as the setting is then (`stream_tab::spawn_now`).
+        (SET_SUGGESTIONS, Some(Value::Bool(b))) => {
+            prefs.prompt_suggestions = b;
+            if !b {
+                for tab in &mut st.tabs.list {
+                    if let Some(stream) = tab.stream.as_mut() {
+                        stream.suggestions = false;
+                        if let Some(pane) = tab.pane.as_mut() {
+                            pane.chat.drop_suggestion();
+                        }
+                    }
+                }
+            }
             false
         }
         (id, Some(Value::Choice(i))) if id >= CHIP_SLOT && id < CHIP_SLOT + QUICK_CHIPS.len() as u32 => {
@@ -188,6 +232,53 @@ mod tests {
         assert_eq!(slots(&st), [0, 1, 2, 3, 4, 5, 6]);
     }
 
+    /// How Chat talks to Claude Code: the terminal unless chosen (JSON mode is off by default),
+    /// saved only once chosen, and kept by Restore defaults.
+    #[test]
+    fn the_engine_is_the_terminal_until_json_is_chosen() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.dialog = Some(settings(&mut st, Some(CHAT)));
+        let choice = |st: &AppState| {
+            let Some(Dialog::Settings(s)) = &st.dialog else { panic!("Settings must be open") };
+            s.form.value(SET_ENGINE)
+        };
+        assert_eq!(st.config.chat.engine, None);
+        assert_eq!(choice(&st), Some(Value::Choice(0)), "through the terminal by default");
+        change(&mut st, SET_ENGINE, Value::Choice(1));
+        assert_eq!(st.config.chat.engine, Some(ChatEngine::Json));
+        settings_outcome(&mut st, Outcome::Action(RESET_CHIPS));
+        assert_eq!(st.config.chat.engine, Some(ChatEngine::Json), "Restore defaults is for the chips");
+        change(&mut st, SET_ENGINE, Value::Choice(0));
+        assert_eq!(st.config.chat.engine(), ChatEngine::Terminal);
+    }
+
+    /// Next-prompt suggestions: off by default, saved when turned on, kept by Restore defaults;
+    /// turning them off hides a JSON tab's suggestion at once and stops showing new ones.
+    #[test]
+    fn suggestions_are_off_by_default_and_turning_them_off_hides_them_at_once() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.start_demo_session();
+        st.dialog = Some(settings(&mut st, Some(CHAT)));
+        assert!(!st.config.chat.prompt_suggestions);
+        change(&mut st, SET_SUGGESTIONS, Value::Bool(true));
+        assert!(st.config.chat.prompt_suggestions);
+        st.config.chat.trusted_folders = vec!["c:/work".into()];
+        settings_outcome(&mut st, Outcome::Action(RESET_CHIPS));
+        assert!(st.config.chat.prompt_suggestions, "Restore defaults is for the chips");
+        assert_eq!(st.config.chat.trusted_folders, ["c:/work"], "and keeps the trusted folders");
+        let link: std::sync::Arc<dyn claude_switch_stream::child::Link + Sync> =
+            std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        let tab = st.tabs.shown_mut().unwrap();
+        let mut stream = crate::stream_tab::StreamTab::new(link, None, None);
+        stream.suggestions = true;
+        tab.stream = Some(stream);
+        tab.pane.as_mut().unwrap().chat.suggest_for_test("go on");
+        change(&mut st, SET_SUGGESTIONS, Value::Bool(false));
+        let tab = st.tabs.shown_mut().unwrap();
+        assert!(!tab.stream.as_ref().unwrap().suggestions);
+        assert_eq!(tab.pane.as_ref().unwrap().chat.suggestion(), None);
+    }
+
     /// What the Compact chip runs: the plugin by default, saved when changed, and kept by
     /// Restore defaults (which is for the chips and own commands).
     #[test]
@@ -242,6 +333,9 @@ mod tests {
                 Row::Choice { id, options, .. } if *id == SET_COMPACT_CHIP => {
                     assert_eq!(options, &["Switch handover plugin", "Claude Code /compact"]);
                 }
+                Row::Choice { id, options, .. } if *id == SET_ENGINE => {
+                    assert_eq!(options, &["Through the terminal", "Directly (JSON)"]);
+                }
                 Row::Choice { id, options, .. } if *id == SET_GOAL_NUDGES => {
                     assert_eq!(options, &["1", "2", "3", "5", "8", "10", "15", "20"]);
                 }
@@ -249,7 +343,7 @@ mod tests {
                     assert!(owns(*id) && *id < OWN_COMMAND && options.len() == QUICK_CHIPS.len() + 1)
                 }
                 Row::Text { id, .. } => assert!((OWN_COMMAND..RESET_CHIPS).contains(id)),
-                Row::Toggle { id, .. } => assert_eq!(*id, SET_ANSWER_MENUS),
+                Row::Toggle { id, .. } => assert!(matches!(*id, SET_ANSWER_MENUS | SET_SUGGESTIONS)),
                 Row::Action { id, .. } => assert_eq!(*id, RESET_CHIPS),
                 Row::Header(_) => {}
                 Row::Number { .. } => panic!("no number rows"),

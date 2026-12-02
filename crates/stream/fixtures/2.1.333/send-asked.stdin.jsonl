@@ -1,0 +1,4 @@
+{"type":"control_request","request_id":"req_1_84e559f1","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool and nothing else: mkdir probe_wait"},"parent_tool_use_id":null,"session_id":"","uuid":"b31b8fce-fd51-4605-9f23-97237939681b"}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word meanwhile."},"parent_tool_use_id":null,"session_id":"","uuid":"d8d7c559-4dba-46fb-976f-9cef6e2dec8e"}
+{"type":"control_response","response":{"subtype":"success","request_id":"2374b07b-d001-4ed0-ae5a-fd5235197b0c","response":{"behavior":"deny","message":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.","interrupt":true}}}

@@ -445,7 +445,7 @@ impl Chat {
         }
     }
 
-    fn submitted(&mut self) {
+    pub(super) fn submitted(&mut self) {
         self.shell_mode = false;
         self.error = None;
         self.retry = None;
@@ -679,6 +679,10 @@ impl AppState {
         allow_clipboard_loss: bool,
         released: Option<Queue>,
     ) {
+        if tab.stream.is_some() {
+            // A stream tab writes the message to Claude Code's stdin: no screen, no gate wait.
+            return super::stream::send(tab, now);
+        }
         clear_recovery(tab, now);
         let error = blocked(tab, now, intent);
         let drafted =
@@ -828,6 +832,9 @@ impl AppState {
     }
 
     pub(super) fn chat_stop(tab: &mut Tab, now: Instant) {
+        if tab.stream.is_some() {
+            return super::stream::stop(tab, now);
+        }
         // Stop is about Claude Code: a drawer showing a shell shows Claude's terminal again.
         tab.pane.as_mut().unwrap().chat.drawer_back_to_claude();
         let stamp = Stamp::at(tab);
@@ -1297,6 +1304,9 @@ impl AppState {
     }
 
     fn submit_slash_kind(tab: &mut Tab, now: Instant, line: &str, from_editor: bool, rename: bool) {
+        if tab.stream.is_some() {
+            return super::stream::slash(tab, now, line, from_editor);
+        }
         if !rename {
             clear_recovery(tab, now);
         }

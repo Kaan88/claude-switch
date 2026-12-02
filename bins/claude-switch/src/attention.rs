@@ -54,6 +54,12 @@ impl TabAttention {
         bell
     }
 
+    /// A stream tab wants the user (a request arrived, a turn ended): the same signal a bell or a
+    /// permission prompt on a terminal's screen gives. `attended`: the user sees the tab now.
+    pub fn signal(&mut self, attended: bool) {
+        self.bell = Some(attended || self.bell == Some(true));
+    }
+
     pub fn transcript(&self) -> Option<&claude_switch_core::Session> {
         self.transcript.as_ref()
     }

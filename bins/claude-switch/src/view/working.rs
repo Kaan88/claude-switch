@@ -88,6 +88,17 @@ impl AppState {
         let Some(tab) = self.tabs.shown_mut() else { return };
         let Some(pane) = &mut tab.pane else { return };
         let now = cx.now();
+        if let Some(st) = &tab.stream {
+            // JSON mode: what runs comes from the stream, with the time counted from the turn's start.
+            let (footer, wake) = stream_line(&st.session, now);
+            if pane.ui.set_working(footer) {
+                cx.request_redraw(area);
+            }
+            if let Some(at) = wake {
+                cx.wake_at(at);
+            }
+            return;
+        }
         let term = &tab.term;
         let allowed = !pane.chat.identity_unverified
             && pane.model.error.is_none()
@@ -118,6 +129,35 @@ impl AppState {
             cx.wake_at(at);
         }
     }
+}
+
+/// A JSON tab's working line (docs/JSON-MODE.md, "Working line"): "Working", "Compacting",
+/// "Retrying (n)" or "Stopping" with the time since the turn began, and the next second to redraw
+/// at; an answer waited for is said instead. Lost against the terminal: the CLI's own word and its
+/// token count.
+fn stream_line(session: &claude_switch_stream::session::Session, now: Instant) -> (Option<Footer>, Option<Instant>) {
+    use claude_switch_stream::session::Phase;
+    if session.asks().any(|a| a.agent_id.is_none()) {
+        return (Some(Footer { label: "Waiting for your answer".into(), stop: None }), None);
+    }
+    let Some(turn) = session.turn() else { return (None, None) };
+    let age = now.saturating_duration_since(turn.began).as_secs();
+    let elapsed = match (age / 3600, (age / 60) % 60, age % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
+        (hours, minutes, seconds) => format!("{hours}h {minutes:02}m {seconds:02}s"),
+    };
+    let word = if session.stopping() {
+        "Stopping…".to_owned()
+    } else if session.phase() == Phase::Compacting {
+        "Compacting…".to_owned()
+    } else if let Some(attempt) = session.retrying() {
+        format!("Retrying ({attempt})…")
+    } else {
+        "Working…".to_owned()
+    };
+    let next = turn.began + Duration::from_secs(age + 1);
+    (Some(Footer { label: format!("{word} ({elapsed})"), stop: None }), Some(next))
 }
 
 /// The spinner glyphs the CLI cycles through; the slot is as wide as the widest of them.
@@ -368,6 +408,26 @@ fn token_count(s: &str) -> bool {
 mod tests {
     use super::*;
     const ASKING: &str = "Waiting for your answer";
+
+    #[test]
+    fn a_json_tabs_line_counts_from_the_turns_start_and_says_what_runs() {
+        use claude_switch_stream::session::Session;
+        use claude_switch_stream::wire::parse;
+        let t0 = Instant::now();
+        let mut s = Session::new(Some("aa".into()));
+        assert_eq!(stream_line(&s, t0), (None, None), "no turn: no line");
+        s.feed(parse(r#"{"type":"system","subtype":"init","session_id":"aa"}"#), t0);
+        let (footer, wake) = stream_line(&s, t0 + Duration::from_millis(65_500));
+        assert_eq!(footer.map(|f| f.label).as_deref(), Some("Working… (1m 05s)"));
+        assert_eq!(wake, Some(t0 + Duration::from_secs(66)));
+        s.feed(parse(r#"{"type":"system","subtype":"api_retry","attempt":2}"#), t0);
+        assert!(stream_line(&s, t0).0.unwrap().label.starts_with("Retrying (2)…"));
+        s.feed(
+            parse(r#"{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}"#),
+            t0,
+        );
+        assert_eq!(stream_line(&s, t0).0.unwrap().label, ASKING);
+    }
 
     #[test]
     fn keeps_cli_word_time_and_tokens_without_echoing_interrupt_or_thinking_hints() {

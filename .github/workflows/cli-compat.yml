@@ -87,7 +87,9 @@ jobs:
     env:
       CARGO_BUILD_JOBS: '2'
     outputs:
+      # The screens' result alone, and every check's together (what the marker records).
       result: ${{ steps.run.outputs.result }}
+      overall: ${{ steps.overall.outputs.result }}
       # What was installed and checked: the issue and the marker name this one.
       installed: ${{ steps.installed.outputs.version }}
       # Whether it was recorded: not when the installed version was already checked.
@@ -194,6 +196,100 @@ jobs:
           $report = Join-Path $out 'report.md'
           if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report >> $env:GITHUB_STEP_SUMMARY }
           exit 0
+      # JSON mode (docs/JSON-MODE.md, section 1). First the names Chat depends on
+      # (crates/stream/used.txt): strings in claude.exe, and the public ones in sdk.d.ts of the
+      # Agent SDK package that names this version. Free, no key.
+      - name: Check the names JSON mode depends on
+        id: names
+        if: steps.decide.outputs.record == 'true' && steps.run.outputs.out != ''
+        env:
+          VERSION: ${{ steps.installed.outputs.version }}
+          OUT: ${{ steps.run.outputs.out }}
+        run: |
+          $sdk = $null
+          try {
+            $meta = Invoke-RestMethod -TimeoutSec 60 https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk
+            $match = $meta.versions.PSObject.Properties | Where-Object { $_.Value.claudeCodeVersion -eq $env:VERSION } | Select-Object -Last 1
+            if ($match) {
+              $dir = Join-Path $env:RUNNER_TEMP 'agent-sdk'
+              New-Item -ItemType Directory -Force $dir | Out-Null
+              $tgz = Join-Path $dir 'sdk.tgz'
+              Invoke-WebRequest -TimeoutSec 120 -Uri $match.Value.dist.tarball -OutFile $tgz
+              tar -xzf $tgz -C $dir
+              $sdk = Join-Path $dir 'package\sdk.d.ts'
+              "Agent SDK $($match.Name) names Claude Code $env:VERSION."
+            } else {
+              "::warning::No Agent SDK package names Claude Code $env:VERSION yet: the public names were looked for in claude.exe only."
+            }
+          } catch {
+            "::warning::The Agent SDK package could not be read: $_"
+          }
+          $given = @(Join-Path $env:USERPROFILE '.local\bin\claude.exe')
+          if ($sdk -and (Test-Path -LiteralPath $sdk)) { $given += $sdk }
+          $lines = & tools\screen-recorder\target\debug\recorder.exe names @given
+          $code = $LASTEXITCODE
+          $lines
+          $result = switch ($code) { 0 { 'ok' } 1 { 'mismatch' } default { 'error' } }
+          "result=$result" >> $env:GITHUB_OUTPUT
+          $section = @('## JSON mode: names', '') + ($lines | ForEach-Object { "    $_" }) + ''
+          $section >> $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { $section | Add-Content -LiteralPath (Join-Path $env:OUT 'report.md') }
+          # The result is in the output: the step itself stays green, so the JSON recordings and
+          # the issue still run (the recorder's exit code would end the step red and skip them).
+          exit 0
+      # Then the stream scripts (tools/screen-recorder/stream), each a real Haiku session in a
+      # scratch folder, read by the app's own parser and state machine (`recorder stream-check`).
+      # The key goes to `claude` alone, through the recorder's REC_ENV.
+      - name: Record the JSON-mode scripts and check them
+        id: json
+        if: steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
+        timeout-minutes: 20
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OUT: ${{ steps.run.outputs.out }}
+        run: |
+          $out = Join-Path $env:OUT 'stream'
+          $scratch = Join-Path $env:RUNNER_TEMP 'cs-stream'
+          $config = Join-Path $scratch 'config'
+          New-Item -ItemType Directory -Force $out, $config | Out-Null
+          $key = $env:ANTHROPIC_API_KEY.Trim()
+          Remove-Item Env:ANTHROPIC_API_KEY
+          # As `recorder compat --ci`: a config folder of its own, the first-run screens done and
+          # this key (Claude Code keeps its last 20 characters) approved.
+          $tail = $key.Substring([Math]::Max(0, $key.Length - 20))
+          @{ hasCompletedOnboarding = $true; customApiKeyResponses = @{ approved = @($tail); rejected = @() } } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $config '.claude.json') -Encoding utf8
+          $env:CLAUDE_CONFIG_DIR = $config
+          $env:REC_ENV = "ANTHROPIC_API_KEY=$key"
+          $rec = 'tools\screen-recorder\target\debug\recorder.exe'
+          $unfinished = @()
+          foreach ($script in 'plain', 'sends', 'permission-allow', 'permission-deny', 'question', 'clear', 'stop', 'picture', 'rewind') {
+            $work = Join-Path $scratch "work-$script"
+            New-Item -ItemType Directory -Force $work | Out-Null
+            $files = "tools\screen-recorder\stream\files\$script"
+            if (Test-Path -LiteralPath $files) { Copy-Item -Recurse -Force "$files\*" $work }
+            & $rec stream "tools\screen-recorder\stream\$script.txt" $work $out
+            if ($LASTEXITCODE -ne 0) {
+              "::warning::The JSON-mode script $script did not finish; its recording is checked as it is."
+              $unfinished += $script
+            }
+          }
+          Remove-Item Env:REC_ENV
+          $report = Join-Path $out 'report.md'
+          & $rec stream-check $out $report
+          $code = $LASTEXITCODE
+          $result = switch ($code) { 0 { 'ok' } 1 { 'mismatch' } default { 'error' } }
+          # A script that did not finish was not checked whole: the version is not taken on it.
+          if ($unfinished.Count -gt 0 -and $result -eq 'ok') { $result = 'error' }
+          "result=$result" >> $env:GITHUB_OUTPUT
+          $lines = @()
+          if (Test-Path -LiteralPath $report) { $lines = @(Get-Content -LiteralPath $report) }
+          if ($unfinished.Count -gt 0) { $lines += @('', "Did not finish: $($unfinished -join ', ').") }
+          if ($code -gt 1) { $lines += @('', 'The recordings could not be checked (no recording, or the check could not run).') }
+          $lines >> $env:GITHUB_STEP_SUMMARY
+          if ($result -ne 'ok') { $lines | Add-Content -LiteralPath (Join-Path $env:OUT 'report.md') }
+          if ($result -eq 'error') { "::warning::The JSON-mode recordings could not be checked whole; see the uploaded recordings." }
+          exit 0
       - name: Upload the recordings
         if: always() && steps.run.outputs.out != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -202,8 +298,42 @@ jobs:
           path: ${{ steps.run.outputs.out }}
           retention-days: 30
           if-no-files-found: warn
+      # Every check counts (owner, Q1: a version is taken only if every check passes, JSON and
+      # terminal alike): `ok` only when the screens, the names and the JSON recordings all passed.
+      # A JSON check that ran but could not check whole is an error: the job fails below, so no
+      # marker is written and the version is checked again; it goes into the issue as well.
+      # A step that did not finish (it timed out, was cancelled, or was skipped after one that
+      # did) wrote no result: nothing was found either way, so no issue is opened for it (a hang
+      # of the runner is not a changed screen); the job fails, no marker is written, and the
+      # version is checked again on the next run.
+      - name: Overall result
+        id: overall
+        if: always() && steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
+        env:
+          SCREENS: ${{ steps.run.outputs.result }}
+          NAMES: ${{ steps.names.outputs.result }}
+          JSON: ${{ steps.json.outputs.result }}
+        run: |
+          # An empty result is a step that did not finish: counted explicitly (PowerShell reads
+          # an array holding one empty value as false, so one alone used to read as `ok`).
+          $results = @([string]$env:SCREENS, [string]$env:NAMES, [string]$env:JSON)
+          $unfinished = @($results | Where-Object { $_ -eq '' }).Count -gt 0
+          $bad = @($results | Where-Object { $_ -ne 'ok' -and $_ -ne 'mismatch' }).Count -gt 0
+          $result = if ($bad) { 'error' } elseif ($results -contains 'mismatch') { 'mismatch' } else { 'ok' }
+          "Screens: $env:SCREENS; names: $env:NAMES; JSON recordings: $env:JSON; overall: $result"
+          "result=$result" >> $env:GITHUB_OUTPUT
+          $json = @(@([string]$env:NAMES, [string]$env:JSON) | Where-Object { $_ -ne 'ok' -and $_ -ne 'mismatch' }).Count -gt 0
+          "json-error=$(if ($json) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+          "unfinished=$(if ($unfinished) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+          $issue = (-not $unfinished) -and (($results -contains 'mismatch') -or $json)
+          "issue=$(if ($issue) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+          if ($unfinished) { "::warning::A check did not finish (timed out, cancelled or skipped): no issue is opened, and the version is checked again." }
+          if ($json -and -not $unfinished) {
+            @('', '## JSON mode: not checked whole', '', "Names: $env:NAMES; recordings: $env:JSON.") |
+              Add-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'cli-compat\report.md')
+          }
       - name: Open or update the issue for this version
-        if: steps.run.outputs.result == 'mismatch' && inputs.only == ''
+        if: always() && steps.overall.outputs.issue == 'true' && inputs.only == ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -214,7 +344,7 @@ jobs:
           $title = "Chat: screens changed in Claude Code $env:VERSION"
           $body = Join-Path $env:RUNNER_TEMP 'cli-compat-issue.md'
           @(
-            "The daily check recorded Claude Code $env:VERSION and Chat's screen readers no longer read some screens as expected."
+            "The daily check recorded Claude Code $env:VERSION and Chat no longer reads some screens, or some of JSON mode's names and recordings, as expected (or a JSON-mode check could not run whole)."
             "Recordings: artifact ``cli-compat-$env:VERSION`` of $env:RUN_URL"
             'What to do: `tools/screen-recorder/README.md`, "After a Claude Code update".'
             ''
@@ -240,6 +370,16 @@ jobs:
         run: |
           "::error::The check could not run (sign-in, build or start-up); see the step above and the uploaded recordings."
           exit 1
+      - name: Fail when a JSON-mode check could not run
+        if: always() && steps.overall.outputs.json-error == 'true' && steps.overall.outputs.unfinished != 'true'
+        run: |
+          "::error::A JSON-mode check could not run whole (the names, or a recording that did not finish); the version is not marked as checked. See the issue and the uploaded recordings."
+          exit 1
+      - name: Fail when a check did not finish
+        if: always() && steps.overall.outputs.unfinished == 'true'
+        run: |
+          "::error::A check did not finish (it timed out, was cancelled or was skipped): nothing was found either way, so no issue was opened; the version is not marked as checked and is checked again on the next run."
+          exit 1
 
   remember:
     name: Remember the checked version
@@ -251,8 +391,12 @@ jobs:
       - name: Write the marker
         env:
           VERSION: ${{ needs.check.outputs.installed }}
-          RESULT: ${{ needs.check.outputs.result }}
-        run: printf '%s %s\n' "$VERSION" "$RESULT" > cli-compat-marker
+          RESULT: ${{ needs.check.outputs.overall }}
+        run: |
+          # Every check's result together: `ok` only when the screens, the names and the JSON
+          # recordings all passed (owner, Q1).
+          case "$RESULT" in ok|mismatch) ;; *) echo "::error::No overall result ($RESULT)."; exit 1 ;; esac
+          printf '%s %s\n' "$VERSION" "$RESULT" > cli-compat-marker
       - name: Keep it
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

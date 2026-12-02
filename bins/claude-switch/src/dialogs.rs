@@ -84,6 +84,9 @@ pub enum Pending {
     },
     /// Close the window, with terminal tabs that run.
     Quit,
+    /// Start a JSON-mode tab's Claude Code in a folder Claude Code does not trust yet
+    /// (`stream_tab`, owner Q3).
+    TrustFolder(u64),
     Suggest {
         ids: Vec<String>,
         batch: bool,
@@ -106,6 +109,8 @@ pub enum Pending {
 impl Pending {
     /// Whether the confirming button is the primary one, which Enter chooses: yes for opening
     /// something, no for what ends or removes something (there the safe choice, Cancel, is).
+    /// Not for trusting a folder: Claude Code then runs there with its hooks and settings, so a
+    /// stray Enter must not say Start.
     pub fn ok_is_primary(&self) -> bool {
         matches!(self, Pending::Open { .. } | Pending::Copy { delete: false, .. } | Pending::RestoreTab)
     }
@@ -614,6 +619,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::CancelWorker(id)) => st.cancel_worker(&id),
             (OK, Pending::CloseOtherTabs(tab)) => st.close_other_tabs(tab),
             (OK | CANCEL, Pending::RestoreTab) => st.confirm_restore_tab(now, id == OK),
+            (OK | CANCEL, Pending::TrustFolder(tab)) => st.confirm_stream_trust(tab, id == OK),
             (OK, Pending::ChatSlash { tab, session, line, from_editor }) => {
                 st.chat_confirm_slash(now, tab, session, &line, from_editor);
             }

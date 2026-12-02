@@ -1351,16 +1351,114 @@ mod tests {
     }
 
     #[test]
-    fn in_the_workflow_only_the_recording_step_has_the_key_and_the_check_is_built_before_it() {
+    fn in_the_workflow_only_the_recording_steps_have_the_key_and_the_check_is_built_before_them() {
         let text = workflow();
         let given: Vec<usize> =
             text.match_indices("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}").map(|m| m.0).collect();
-        assert_eq!(given.len(), 1, "one step has the key");
+        // The screens' recording, and JSON mode's (whose key goes to `claude` alone, by REC_ENV).
+        assert_eq!(given.len(), 2, "two steps have the key");
         let built = text.find("cargo test --locked -p claude-switch --no-run").expect("a step that builds the check");
         assert!(built < given[0], "the check is built before the key is there");
-        let recording = &text[given[0]..];
-        let step_end = recording.find("\n      - ").unwrap_or(recording.len());
-        assert!(recording[..step_end].contains("recorder.exe compat"), "the key goes to the recording step");
+        let with_key: Vec<&str> = steps(&text)
+            .into_iter()
+            .filter(|s| s.contains("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"))
+            .collect();
+        assert!(with_key[0].contains("recorder.exe compat"), "the key goes to the recording step");
+        assert!(with_key[1].contains("& $rec stream ") && with_key[1].contains("Remove-Item Env:ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn a_json_mode_finding_never_ends_its_step_red_and_every_check_decides_the_marker() {
+        let text = workflow();
+        let steps = steps(&text);
+        // The recorder's exit code would end the step red and skip the steps after it (the issue).
+        for step in steps.iter().filter(|s| s.contains("recorder.exe names") || s.contains("& $rec stream-check")) {
+            assert!(step.contains("\"result=$result\" >> $env:GITHUB_OUTPUT"), "{step}");
+            // Its last line (the comments after it are the next step's).
+            let last = step.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with('#'));
+            assert_eq!(last, Some("exit 0"), "the step stays green: {step}");
+        }
+        // The marker records every check together; a JSON check that could not run blocks it.
+        let overall = steps.iter().find(|s| s.contains("id: overall")).expect("an overall result");
+        for result in ["steps.run.outputs.result", "steps.names.outputs.result", "steps.json.outputs.result"] {
+            assert!(overall.contains(result), "{result}");
+        }
+        assert!(text.contains("RESULT: ${{ needs.check.outputs.overall }}"), "the marker writes the overall result");
+        let fail =
+            steps.iter().find(|s| s.contains("Fail when a JSON-mode check could not run")).expect("a failing step");
+        assert!(fail.contains("steps.overall.outputs.json-error == 'true'") && fail.contains("exit 1"));
+        let issue = steps.iter().find(|s| s.contains("Open or update the issue")).expect("the issue step");
+        assert!(issue.contains("steps.overall.outputs.issue == 'true'"), "the overall step decides the issue");
+        assert!(overall.contains("-or $json)"), "a JSON error goes into the issue");
+    }
+
+    /// The `run: |` script of a workflow step, as the runner gets it.
+    fn script(step: &str) -> String {
+        let at = step.find("run: |").expect("a script");
+        let lines: Vec<&str> = step[at..].lines().skip(1).collect();
+        let indent = lines.iter().find(|l| !l.trim().is_empty()).map_or(0, |l| l.len() - l.trim_start().len());
+        lines.iter().map(|l| l.get(indent..).unwrap_or("").trim_end()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The outputs the overall step writes for these three results (empty: the step wrote none),
+    /// by running its script in PowerShell as the runner does.
+    fn overall_outputs(screens: &str, names: &str, json: &str) -> std::collections::BTreeMap<String, String> {
+        let text = workflow();
+        let steps = steps(&text);
+        let overall = steps.iter().find(|s| s.contains("id: overall")).expect("an overall result");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-overall-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("cli-compat")).unwrap();
+        std::fs::write(dir.join("cli-compat").join("report.md"), "").unwrap();
+        let file = dir.join("overall.ps1");
+        std::fs::write(&file, script(overall)).unwrap();
+        let out = dir.join("output.txt");
+        let status = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&file)
+            .env("SCREENS", screens)
+            .env("NAMES", names)
+            .env("JSON", json)
+            .env("GITHUB_OUTPUT", &out)
+            .env("RUNNER_TEMP", &dir)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("pwsh, which the workflow's Windows runner has, runs the step's script");
+        assert!(status.success(), "the step's script fails for {screens:?} {names:?} {json:?}");
+        let text = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_check_that_did_not_finish_opens_no_issue_and_fails_the_job_so_no_marker_is_written() {
+        let issue = |s: &str, n: &str, j: &str| {
+            let out = overall_outputs(s, n, j);
+            (out["issue"].clone(), out["unfinished"].clone(), out["result"].clone())
+        };
+        // The screens' recording timed out: the names and the JSON recordings were skipped.
+        assert_eq!(issue("", "", ""), ("false".into(), "true".into(), "error".into()));
+        // The JSON recordings timed out after the rest passed, or found a change.
+        assert_eq!(issue("ok", "ok", ""), ("false".into(), "true".into(), "error".into()));
+        assert_eq!(issue("mismatch", "ok", ""), ("false".into(), "true".into(), "error".into()));
+        // Every step finished: a finding, or a JSON check that ran but could not check whole,
+        // opens the issue; all passing opens none.
+        assert_eq!(issue("mismatch", "ok", "ok"), ("true".into(), "false".into(), "mismatch".into()));
+        assert_eq!(issue("ok", "ok", "mismatch").0, "true");
+        assert_eq!(issue("ok", "ok", "error"), ("true".into(), "false".into(), "error".into()));
+        assert_eq!(issue("ok", "ok", "ok"), ("false".into(), "false".into(), "ok".into()));
+        // The issue follows the overall step alone; an unfinished check fails the job.
+        let text = workflow();
+        let steps = steps(&text);
+        let open = steps.iter().find(|s| s.contains("Open or update the issue")).expect("the issue step");
+        let condition = open.lines().find(|l| l.trim_start().starts_with("if:")).expect("a condition");
+        assert!(condition.contains("steps.overall.outputs.issue == 'true'"), "{condition}");
+        assert!(!condition.contains("outputs.result == 'mismatch'"), "no step's own result opens it: {condition}");
+        let fail = steps.iter().find(|s| s.contains("Fail when a check did not finish")).expect("a failing step");
+        assert!(fail.contains("always() && steps.overall.outputs.unfinished == 'true'") && fail.contains("exit 1"));
     }
 
     /// What GitHub would read as Markdown outside code: the text left once fenced blocks and

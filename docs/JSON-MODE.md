@@ -13,15 +13,23 @@ messages and puts their text back in the box; Q11 a plain Deny sends exactly wha
 "No" sends (Stage 0 records it) and stops the turn; a typed reason replaces it. Agent cards and
 their live conversations stay (read from the transcripts, as now). Measured the same day: no memory
 gain per session (TODO, memory); the gain is update resistance.
-Design only, reviewed once the same day. Nothing here is built. The review's points are worked in; "Review answers" at the end lists what was not taken.
+Design reviewed once the same day; the review's points are worked in ("Review answers" at the end
+lists what was not taken). **Building (branch `json-mode`, 2026-12-02):** Stage 0 recorded (section
+"Stage 0: what was recorded": a stream session does receive other sessions' messages; the
+terminal's "No" text is recorded and a stream Deny writes the same records); Stage 1 built;
+Stage 2 built, behind the setting (off by default): see "Stage 2 as built"; Stage 3 built (moves,
+sleep and wake): see "Stage 3 as built"; Stage 4 built and Stage 5 built: see their sections;
+rewind in Chat built (Q6): see "Rewind as built"; next-prompt suggestions built as a setting, off
+by default (Q7): see "Suggestions as built"; the typing measurement under a stream flood done: see
+"Typing under a stream flood (measured)".
 
 How sure each fact is:
 
 - **seen**: in the probe on this PC with Claude Code 2.1.333 (about 15 Haiku runs). The probe ran
   as a child of another Claude Code session and inherited its variables (`CLAUDECODE`,
   `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID`, the messaging socket, `CLAUDE_EFFORT`,
-  the memory folder). Switch removes all of these (`C/launch.rs:33-62`). So no "seen" fact counts
-  until Stage 0 has recorded it again through Switch's own launch.
+  the memory folder). Switch removes all of these (`C/launch.rs:33-62`). Stage 0 recorded them
+  again through Switch's own launch (section "Stage 0"); every one held.
 - **schema**: read in the schema text inside `claude.exe` 2.1.333, or in `sdk.d.ts` of the SDK
   package 0.3.334. Not run.
 - **to record**: not known. Stage 0 records it.
@@ -155,8 +163,8 @@ process, nothing (asleep or moving).
   `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN`. `DISABLE_AUTO_COMPACT=1` is not set for a stream tab
   until Stage 5 (see "Auto handover" in section 5).
 - Not passed: `--include-partial-messages` (volume, and it would make a second source of text),
-  `--replay-user-messages` (echoes are not used, see section 3), `--prompt-suggestions` (until
-  its cost is known, Q7), `--bare` (it skips hooks).
+  `--replay-user-messages` (echoes are not used, see section 3), `--prompt-suggestions` (only
+  when Settings › Chat asks for suggestions, Q7; "Suggestions as built"), `--bare` (it skips hooks).
 - `B/view/mod.rs:994` `session_launch()` accepts `Place::Stream` and reads the id from
   `--session-id` or `--resume`. `B/run.rs` refuses `Place::Stream` for an external terminal.
 - The program must be the native `claude.exe` (`B/run.rs:173` `native_program`), so the child's
@@ -265,7 +273,8 @@ needed before the first JSON tab ships:
   - After a clean exit Switch ends nothing else.
   - If Claude Code has not gone after the wait, or the tab is closed on a hang, Switch ends
     Claude Code's process and then the job's remaining processes that have no window. It never
-    ends one with a window.
+    ends one with a window, nor a tree that holds one (as built: "Decided while building", "What
+    a hang's end may take, made safe").
   - If Switch itself dies, the pipes close and Claude Code leaves by the clean end. To record.
   - To record first: what each kind of end leaves running in both engines, so the two can be
     compared.
@@ -470,8 +479,10 @@ Rules it holds:
 - A turn can start without a message from Chat (a background task reports, a scheduled wake-up).
 - **At rest** means: no open turn, nothing in `sent`, nothing asked, phase `Idle`. Sleep, move,
   auto handover and goals wait for it.
-- A message still in `sent` 30 s after the last frame, with no turn open, is shown as "Claude
-  Code did not confirm this message". The tab stays not at rest, so nothing automatic runs, until
+- A message still in `sent` 30 s after it was written and after the last line (a keep-alive
+  counts: the reader drops it but notes when it came), with no turn open, is shown as "Claude
+  Code did not confirm this message". (Review, 2026-12-02: it counted from the last line before
+  the send, so a message sent after 30 s of quiet was reported at once.) The tab stays not at rest, so nothing automatic runs, until
   the user dismisses the line.
 - An `Ask` moves the phase to `Asking` until it is answered or cancelled. No answer means the
   tool does not run.
@@ -481,7 +492,8 @@ Rules it holds:
   CLI sends `control_cancel_request` in these cases itself.
 - A reset follows "Identity" in section 2.
 - A request of ours without a reply within its time (5 s; `interrupt` 10 s) is reported once and
-  is not repeated by itself.
+  is not repeated by itself. A reply that comes later is still matched to it (as built:
+  "Decided while building").
 - `Malformed` on a `can_use_tool`: with a `request_id` the card offers only Deny and "Open in
   terminal"; without one the notice says Claude Code asked something Chat could not read.
 
@@ -539,6 +551,7 @@ first. What this design must guarantee is that a stream tab adds nothing to a ke
 - Test: the time from a key to the field's repaint, measured while `fake-claude` floods a stream
   tab (1,000 lines a second, a 5 MB request among them) and the machine is under load. It must
   not be worse than with no stream running. A call counter alone would show nothing about delay.
+  Measured: "Typing under a stream flood (measured)".
 
 ## 4. Where Chat's code changes
 
@@ -600,7 +613,7 @@ stream tab, with what the user loses.
 | Stop a background shell or agent | Replaced | `stop_task` (to record). Built with Stop in Stage 2, because Stop no longer ends them. |
 | "Run in background" | Replaced | `background_tasks` with the call's `tool_use_id`: "the control-request equivalent of pressing Ctrl+B" (schema; to record). |
 | Message to a subagent | Dropped | No equivalent found (`VC/question/agent_send.rs`). Needs the terminal, and the move refuses while an agent runs, so in practice it is lost. Q5. |
-| Rewind | Dropped at first | `/rewind` is not listed headless. Branch (`C/branch.rs`) stays and covers "go on from here in a new session". Rewind in place with file restore needs `--resume-session-at` and `rewind_files` (Q6); until then "Rewind to here…" offers the move to the terminal. |
+| Rewind | Replaced (built) | `/rewind` is not listed headless. "Rewind to here…" on a prompt, at rest only: `rewind_files` (a dry run, then the files) and `rewind_conversation` in the running process, with Claude Code's own choices. See "Rewind as built". Branch (`C/branch.rs`) stays. |
 | Rename | Replaced | `rename_session` (seen) and `session_title_changed`. `VC/rename.rs`'s typed `/rename` staging is removed. |
 | Compact chip, Clear chip | Kept | `/compact` and `/clear` as text, with today's confirm dialogs. Compacting is shown from `system/status`. `/clear` resets (section 2). |
 | Handover into a new tab | Kept | Summary building and the pipe (`B/handover_pipe.rs`, `B/compact_open.rs`) unchanged. The first message goes to stdin instead of argv. `--allowedTools=Read(<file>)` and `--agent` stay flags. |
@@ -609,7 +622,7 @@ stream tab, with what the user loses.
 | Usage popup and warnings | Kept | Separate OAuth read. `rate_limit_event` and `result.usage` are ignored. |
 | Context chip | Kept | From the transcript as now; `/context` as text for the table. |
 | Working line | Replaced | "Working" with time counted from the turn's start, "Retrying (n)" from `api_retry`, "Compacting". Lost: the CLI's own word and its token count. |
-| Next-prompt suggestion | Dropped at first | `--prompt-suggestions` exists; not passed until its cost is known (Q7). |
+| Next-prompt suggestion | Replaced (built, off by default) | A setting (Q7): with it on, `--prompt-suggestions`, and each `prompt_suggestion` is the terminal path's next-prompt chip under the empty box (Tab or a click fills the box; never sent). See "Suggestions as built". |
 | Attention, toasts, tray | Replaced inputs | A request arriving (a declined MCP question too), a turn's `result`, the process ending. Exact, and the same for hidden tabs. BEL and `screen_permission_prompt` (`B/attention.rs`) are not used. Toast, mark and tray kept. |
 | Terminal drawer, "Answer in terminal", terminal card, find, selection | Dropped in Chat | There is no terminal behind a stream tab. "Open in terminal" is the move. Shell panes stay. |
 | Sign-in | Kept | `claude auth login` stays its own terminal tab. An `auth_status` or sign-in error in the stream offers it. |
@@ -782,6 +795,789 @@ default becomes JSON.
 
 For the next release: Stages 0 to 3 make JSON Chat usable as an option. Whether the default
 flips in the same release depends on Stages 4 to 6 (Q2).
+
+## Stage 0: what was recorded (Claude Code 2.1.333, through Switch's own launch)
+
+Recorded on 2026-12-02 with `recorder stream` (`tools/screen-recorder/stream/*.txt`), Haiku, in
+scratch folders under `%TEMP%`, as the first account. The child's environment is the app's own:
+`core::launch::child_removals` removes every `CLAUDE_*`, `ANTHROPIC_*` and `CLAUDECODE` variable;
+no `TERM`. About 35 runs, under a dollar. The redacted lines are the fixtures in
+`crates/stream/fixtures/2.1.333` (`redact.py`); the app's parser reads all of them with no unknown
+or malformed line (`wire::tests::every_recorded_line_reads`). Every fact below is **seen (2.1.333)**
+unless it says otherwise. The design's earlier "seen" facts were all seen again.
+
+**The two answers asked for first:**
+
+- **Messages from other sessions: yes, a stream session receives them.** It writes
+  `sessions/<pid>.json` with a `messagingSocketPath`, is listed by `ListAgents` as a peer
+  (`interactive`, `idle`), and a `SendMessage` to it started a turn by itself: a
+  `command_lifecycle` `started` whose `command_uuid` is none of the host's, a `system/init` with no
+  `user_message_uuids`, the model's reply, a `result` without `user_message_uuids`, and
+  `completed`. The message's text is not echoed on stdout (it is in the transcript). Chat treats
+  this as a turn it did not start (`Event::TurnByItself`): Stop, "at rest" and attention work on it
+  as on any turn.
+- **The terminal's "No" sends this text, exactly:** `The user doesn't want to proceed with this
+  tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to
+  the file). STOP what you are doing and wait for the user to tell you how to proceed.` Recorded
+  from the terminal (`scripts/permission.txt` with `tscopy`): the tool result has that text,
+  `toolDenialKind:"user-rejected"`, `toolDenialBeforeRun:true`, `toolUseResult:"User rejected tool
+  use"`, then a user row `[Request interrupted by user for tool use]`, and the turn stops. Esc on a
+  Write prompt writes the same. A stream Deny with `message` = that text and `interrupt:true`
+  writes **the same records**, ends the turn with `error_during_execution` / `aborted_tools` and
+  `command_lifecycle` `cancelled`. So a plain Deny is `wire::TERMINAL_NO` with `interrupt:true`
+  (Q11). A Deny with a reason and no `interrupt` writes the reason as the result,
+  `toolDenialKind:"permission-rule"`, `permission_decision {decision:"reject",
+  source:"user_reject"}`, and the turn goes on.
+
+**Go or no-go, one line per Stage 0 item:**
+
+1. **Move: go.** A stream-written session resumed in the terminal (`--resume`, screen recorder)
+   showed its earlier turns and answered; resumed back in a stream process, its first `init`
+   named the same id and the model recalled both earlier replies. Each transcript row keeps its
+   own `entrypoint` (`sdk-cli`, `cli`).
+2. **Live record: written.** `sessions/<pid>.json` with `sessionId`, `cwd`, `kind:"interactive"`,
+   `entrypoint:"sdk-cli"`, `status` (`idle`, `busy`), `messagingSocketPath`, and a
+   `<pid>.<hash>.key` beside it; after `/clear` it names the new session. So `running::find` and
+   other windows see a stream tab as they see a terminal tab: **Switch's own holder record is not
+   needed** (decided below).
+3. **Identity: as designed.** `/clear`: `conversation_reset` (`trigger:"clear"`,
+   `new_conversation_id` not the session id, `user_message_uuid` = the `/clear` message), then a
+   `background_tasks_changed` still naming the old id, then `system/init` with the new id 0.1 s
+   later, then a `result` (`num_turns` 0) naming the new id and the `/clear` uuid. The new
+   transcript starts with `mode`, `session-owner` and `derived-from {sessions:[{id:<old>,
+   via:"clear"}]}`. **Plan approval with "clear context" does not exist for a stream host:**
+   `ExitPlanMode` arrives as `can_use_tool` with `requires_user_interaction:true` and no
+   suggestions; Allow leaves plan mode (`system/status` `permissionMode:"default"`) with no reset.
+   Plan mode ran on Sonnet (the plan-mode model), back on Haiku after approval. A resumed session's
+   first `init` (after the first message) names the resumed id.
+4. **Sends: go.** The host's uuid is honoured. `command_lifecycle` (`queued`, `started`,
+   `completed` or `cancelled`) names it in `command_uuid`; `init`, `assistant` and `result` carry
+   `user_message_uuid(s)`. Two messages sent during a foreground `sleep 20` were `queued`, both
+   `started` when the tool ended, and **one `result` named all three uuids**.
+   `cancel_async_message`: `cancelled`, reply `{cancelled:true, message_uuid}`. Send now
+   (`interrupt` with `send_now` and `message_uuid`): reply `{still_queued:[uuid],
+   send_now:"stopped"}`; it **aborted the running tool** (its result is the rejection text) and
+   ended that turn `aborted_tools`, then the waiting message ran as its own turn. A message sent
+   while a permission request waits is queued and runs after the answer.
+5. **Stop: go.** `interrupt` naming the turn with `spare_background_tasks`: reply
+   `{still_queued:[], turn:"stopped"}` before the `result` (`error_during_execution`,
+   `aborted_streaming` or `aborted_tools`), `cancelled` for its message. A background shell went
+   on after it; `stop_task` ended it (`task_updated` `killed`, `task_notification` `stopped`, reply
+   `{}`). With `cancel_queued`: reply `{still_queued:[], cancelled:[<queued uuid>]}`. While asking:
+   the CLI sent `control_cancel_request` for the request, then the reply and the `result`. A plain
+   `interrupt` from a client that declared nothing also left a background shell running.
+   **Not recorded:** each against the terminal's Esc; a background agent through a whole Stop
+   (Claude Code refused the agent's standalone `sleep 45` and it ended early).
+6. **Requests: go.** Questions: one choice, several (`"Apple, Plum"`) and free text all answered by
+   Allow with `updatedInput` = the input plus `answers` keyed by the question's text. Two requests
+   at once from two foreground subagents, each with `agent_id` (= the agent's task id); denying
+   them with `interrupt` stopped both agents (`killed`). Deny: above. **Not recorded:** a Deny
+   with an empty message (the model did not ask again), an MCP elicitation (no server that asks).
+7. **Transcript records: as today** for what was seen: `queue-operation` rows, the denial records,
+   thinking, local command output (`<local-command-stdout>`), task frames. Stream transcripts also
+   hold `api-request*` rows (large). **Not recorded:** compaction, `continued-in`, agents' side
+   files.
+8. **Hooks: go.** From `--settings`: `SessionStart`, `UserPromptSubmit`, `Stop`, and `SessionEnd`
+   on closing stdin all ran; `--include-hook-events` adds `system/hook_started` and
+   `hook_response`. **Not recorded:** `DISABLE_AUTO_COMPACT`.
+9. **As text:** `/effort low` answers "Set effort level to low (this session only)…" (a `result`
+   with `num_turns` 0); `/rename x` gives `system/session_title_changed` and "Session renamed to:
+   x"; a project skill runs; `!echo` runs the shell and the model then answers about the output;
+   `@notes.txt` is expanded; `/context` returns the usage table as the result; `/rewind`,
+   `/resume`, `/theme`, `/vim` answer "/<name> isn't available in this environment." (0 turns);
+   `/doctor`, listed in `terminal_slash_commands`, ran as a model prompt that asked for a Bash
+   call. **The `ultracode` keyword did nothing visible**: no attachment, nothing before the model
+   call. **Not tried:** `/login` (it signs in), the handover skill (it would run a handover),
+   `/ultracode` and `/compact` (queued behind an unanswered request).
+10. **Turns by themselves: seen** when a background shell ended (an `init` with
+    `user_message_uuids:null`, a `result` without them) and for another session's message.
+    `stop_task`: above. `background_tasks` answered `{}` (nothing was in the foreground).
+11. **Pictures: go.** An image block (a 32×32 PNG, base64) with text in one message: answered
+    "Red". **Not recorded:** size limits.
+12. **Ending:** stdin closed at rest: gone in 0.4 to 1.0 s, exit 0 (exit 1 after an aborted turn).
+    During a foreground Bash: gone in 0.6 s. **With a background shell, having declared
+    `perTaskStopAffordance`: still running 20 s later**; killing `claude.exe` then left the shell's
+    `bash.exe` running. Without the declaration it left in 1 s and the shell ended. **With a
+    permission request unanswered: still running 10 s after stdin closed.** Switch killed (the
+    recorder ended from outside): Claude Code left 0.9 s after its pipes closed. **Not
+    recorded:** the terminal's end, for comparison.
+13. **Start:** `initialize` answered in 0.33 to 0.6 s (up to 6 s while other builds ran); the
+    first `init` came 0.1 to 1 s after the first message; one MCP server of nine was still
+    `pending` in it. Idle: `claude.exe` 232 MB working set (534 MB private); with its children
+    (`conhost`, `node`, `powershell`, `sprawl`) about 410 MB.
+14. **Trust:** in a folder never trusted, `-p` ran the project's `UserPromptSubmit` hook from
+    `.claude/settings.json`, started its `.mcp.json` server, and wrote no `hasTrustDialogAccepted`.
+    So Switch's own question (Q3) is required. Keys in `.claude.json` are absolute paths with `/`.
+    **Not recorded:** the key for a folder inside a repository.
+15. **Prompt cache after a move:** first terminal turn after a stream one: 21,971 tokens read from
+    the cache, 26,179 written; first stream turn after the terminal: 31,556 read, 18,508 written.
+    Part of the prefix differs between the engines: each move re-writes roughly 20k tokens.
+16. **Flags:** without `--permission-prompt-tool stdio`, with `--permission-prompts host`, the
+    request still came: the hidden flag is not needed on 2.1.333 (kept). `--append-system-prompt`,
+    `--effort`, `--add-dir`, `--allowedTools`, `--permission-mode acceptEdits` and `--agent` were
+    taken together under `-p` (`init` showed `acceptEdits`; `additional_directories` stayed empty
+    in `init` even with `--add-dir`).
+
+**What this changes in the design:**
+
+- Section 2, "Running marks": no holder record of Switch's own; the CLI's live record does it.
+- Section 5, "Plan approval": Approve, and "Keep planning" with text; no "clear context".
+- Section 5, "Ultracode": the switch is shown unavailable in a stream tab, with its reason.
+- Section 5, "Send now": it aborts the running tool call. Kept behind `interrupt_send_now_v1`.
+- Section 2, "Ending": before closing stdin, answer or cancel what is asked (Stop first); a clean
+  end waits while background shells run, so the hang rule (end what has no window) is what ends
+  them, as the terminal's close ends what shares its console.
+
+## Stage 2 as built
+
+Behind Settings › Chat › "Chat talks to Claude Code" (`chat.engine`, written only when chosen;
+"Through the terminal" by default). With it on "Directly (JSON)", a Claude session opened in
+a tab (new or resumed) in the Chat layout starts as a stream tab; everything else opens as
+before.
+
+Built:
+
+- `Place::Stream` and `launch::stream` (core): the session's launch with the stream flags first,
+  Switch's own `--session-id` for a new session, the default permission mode left out, a trailing
+  `-- <prompt>` taken off (written as the first message after `initialize`).
+- The trust check (`accounts::folder_trusted`, read only), and Switch's own question for a folder
+  Claude Code does not trust ("Start Claude Code in this folder?"; Start, Cancel). The answer is
+  kept in Switch's settings (`chat.trustedFolders`) and covers the folders below. Until it is
+  answered the tab exists but its process does not; Cancel leaves it so, and Send asks again with
+  the text kept in the box.
+- Restored stream tabs start when first shown (Q8): the restore opens them with no process, and
+  the shown one starts at the next tick.
+- The mark that keeps a stream-born session in the list (`openedInTab` in the marks, set at launch
+  and after a reset): `Session.worker` is cleared where the scan is joined with the marks. While
+  the marks file cannot be written, tabs open through the terminal.
+- After a reset: the new transcript's `derived-from` must name the old session; then the parent
+  link and the list mark are written. A transcript that names another session, or has lines but no
+  such record 10 s after the reset, stops sending (`Reason::Identity`). The owner record
+  (`record_verified_owner`) is written once the stream's `init` names the tab's session.
+- Saved tabs keep the engine they ran in (`engine` in `terminal-tabs.json`; older builds ignore
+  it). A JSON tab is saved with `"engine":"json"`; other rows are written as before, without the
+  key, so the file of a window with JSON mode off does not change. A row saved as `terminal` (not
+  written by this build, read for a later one) reopens in the terminal; a row without it follows
+  the setting and its saved layout.
+- `stream_tab`: the tab's `StreamTab` (link, `Session`, protocol log), opening, draining, the end.
+- Chat (`view/chat/stream.rs`): Send (text and attached paths, written at once, also during a
+  turn), Stop (named turn, background spared, queue back into the box), slash commands as text
+  with the terminal-only ones refused, the gate from the session, notices for the events,
+  attention on a request or a turn's end (hidden tabs too), resets followed to the new session,
+  the process's end.
+- Cards (`view/chat/question/stream_card.rs`): the existing permission card filled from the
+  request (each understood suggestion its own choice, with its scope), answered by request id;
+  "No, and tell Claude…" sends the typed reason; Esc and plain No send the terminal's "No"; a
+  question with one choice or a typed answer; a form (several questions, several choices) with
+  the card's own pages, sent at Submit as one answer per question (several choices as their labels
+  joined by ", "). A subagent's request and one Chat could not read are drawn as the prompt card,
+  built from the request (who asks, the tool, the command or file, the reason); an unreadable one
+  offers only No. A click on a card painted before another request took its place sends nothing.
+- "Copy protocol log" in a stream tab's menu (types, ids and sizes; never content).
+
+Tested: Chat over a `Fake` link (`view/chat/stream/tests.rs`: a send while starting, sends during a
+turn, Stop, a request answered and a late click, the terminal's No, a refused command, the
+process's end, an unrecorded version, a reset, a tick with no news, the setting off, the trust
+question with No, Send asking again and Start, a restored tab starting when shown and not while
+hidden); the cards (`stream_card.rs`: a form with several choices and questions, an unanswered
+form question, a subagent's request, an unreadable request and a stale click); the saved engine
+(`resume_tabs.rs`); `derived-from` reading (`stream_tab.rs`); the child and the session against
+the real Claude Code 2.1.333 (`crates/stream/tests/real.rs`, ignored, run by hand: one turn, a
+clean end in 0.76 s). **Never tried in the running app.**
+
+The typing measurement under a flood (section 3): done later, see "Typing under a stream flood
+(measured)".
+
+## Stage 3 as built
+
+- **The layout decides the engine.** With the setting on JSON, switching a JSON tab to the
+  Terminal layout moves its session to the terminal, and switching a terminal Claude tab to Chat
+  moves it to JSON mode. A move is a sleep and a wake (`tab_memory`, `Asleep::moving`): the old
+  process ends cleanly (stdin closed; `/exit` typed at the idle input for a terminal), and once it
+  is gone the tab wakes at once in the engine its layout asks for (`relaunch_tab` asks
+  `try_relaunch_stream_tab` first). Never two processes for one session.
+- **What must be at rest** is what sleeping already checks (`sleep_hold`, `unrest_for_memory`
+  strict), with a JSON tab's rest taken from its session: no turn, nothing asked, nothing queued,
+  no goal that may send, no handover being written, no subagent, background shell, MCP task,
+  loop or monitor, the session verified. A JSON tab that is not at rest keeps the Chat layout
+  and its composer says why ("Not moved to the terminal: a background shell runs."). A terminal
+  tab that is not at rest gets the Chat layout over the terminal as before, and the same kind of
+  line says it stays on the terminal.
+- **The 20-second guard** (`launch::resume`) is skipped for a move only
+  (`launch::resume_moved`, `Source::resume_moved`): Switch ended the process itself and saw it
+  gone. The running check under the launch reservation stays.
+- **Carried:** the permission mode (`acceptEdits`, `plan`, `auto`) from a JSON tab, as
+  `--permission-mode` on the resume. Not carried: model and effort (a session that set them refuses
+  to move or sleep, as a terminal tab does today: "a model, effort or folder was set in this
+  session"); "allow for this session" answers; background work (the move waits for it).
+- **Sleep and wake of JSON tabs:** a hidden JSON tab idle for the sleep time sleeps as a terminal
+  tab does: stdin closed, what is left after 8 s ended (the hang rule), the tab holding no process.
+  It wakes when shown, as a JSON tab again (a Chat-layout tab with the setting on), with its draft,
+  layout and permission mode. The memory trim takes the stream process's pid as for a terminal.
+- **A JSON tab whose process never started** (a restored tab, a folder waiting for the trust
+  answer) moves to the terminal at once: nothing to end.
+
+Tested (`view/chat/stream/tests.rs`): a hidden JSON tab at rest sleeps by closing stdin, keeps its
+permission mode for the wake, does not say "Claude Code ended", and holds no process once gone; a
+JSON tab keeps Chat while a turn runs and says why; the Terminal layout moves a resting JSON tab
+(stdin closed first, the tab marked as moving, the next look soon, the stream gone before any
+wake); a tab that never started moves without ending anything. **Not tested:** the wake itself into
+each engine (it spawns a process: Claude Code, or the demo's stand-in), the 20-second guard skip
+against a real launch history, a terminal tab's move to JSON (its `/exit` path is today's sleep
+path, tested there). **Never tried in the running app.**
+
+Not built yet: what Stages 4 to 7 list.
+
+## Stage 4 as built (in part)
+
+- **Pictures:** a pasted picture goes as a PNG image block after the message's text, in the same
+  message (Stage 0: answered). A picture over 3.75 MiB as PNG is refused with a notice (its base64
+  stays within the API's 5 MB per image; Claude Code's own limit on an image block is not
+  recorded). A picture still being read, or one that failed, holds the send. The text of a
+  message with pictures is what a Stop puts back; the pictures are not put back.
+- **Permission mode chip:** a click asks for the next mode of Claude Code's own cycle (default,
+  accept edits, plan, default) by `set_permission_mode`; the chip shows the mode the stream reports
+  (`system/status`, `init`). Nothing is typed.
+- **Model and effort chips:** a choice is sent as `/model <name>` or `/effort <level>` text (both
+  seen to work as text). "Open the CLI's own /model menu…" and Ultracode are greyed out in a JSON
+  tab ("not in JSON mode"): there is no CLI menu, and the keyword does nothing (Stage 0).
+- **Rename:** Rename tab (and every rename Switch sends a session) is a `rename_session` request;
+  the stream's own `session_title_changed` follows. No typed `/rename`.
+- **The command picker** lists, once the first `init` came, only the commands the running version
+  offers (`init.slash_commands`), less the ones it keeps for the terminal; a name the built-in
+  table does not know is listed with no description. Before the first `init` the table is shown,
+  and the refusal of terminal-only commands still applies when one is sent.
+- **Goals:** a goal's reminder goes as one message when the JSON session is at rest (`rests` takes
+  the session's rest), counted once written; there is no input line to wait on.
+- **Working line:** "Working…", "Compacting…", "Retrying (n)…" or "Stopping…" with the time since
+  the turn began, "Waiting for your answer" while the main conversation asks. Lost: the CLI's own
+  word and its token count.
+- **Compact and Clear chips:** `/compact` and `/clear` as text, with today's confirm dialogs (as
+  built in Stage 2); compacting shows on the working line.
+
+Tested: a picture as an image block after the text; the mode chip's request and the label the
+stream's status gives; a tab rename as a request; the picker's list after `init`; the working
+line's words and timer; base64. **Not tested:** a goal's reminder in a JSON tab (the goal tests
+drive a terminal screen). **Never tried in the running app.**
+
+- **Forks and handovers into a new tab** open as JSON tabs too (with the setting on, in the Chat
+  layout): a launch that names its session (`--session-id`, a handover's new session, a fork's
+  copy) runs that session, and a handover's first message goes to stdin after `initialize` (its
+  `--allowedTools=Read(<file>)` stays a flag). Before this a fork in JSON mode would have followed
+  a session id of Switch's own and lost its identity at the first `init`.
+
+- **Queue bubbles, Cancel, Send now:** a message sent while a turn runs is a quiet bubble after
+  the conversation, from the session's sent messages by uuid (`Session::queued`: written into a
+  running turn, or confirmed `queued`, and not `started`), until its turn takes it. Each bubble has
+  its own **Cancel** (`cancel_async_message` by uuid; once Claude Code says `cancelled:true` its
+  text goes back into the box before the draft, as Stop puts queued text back) and, where the
+  version lists `interrupt_send_now_v1`, its own **Send now** (`interrupt` with `send_now` and that
+  uuid; Stage 0: Claude Code ends the running step and runs that message next; the others stay
+  queued). While either is on its way the bubble says "Waiting for Claude Code…" and offers
+  nothing. A click names the bubble the frame drew; one whose turn already took it sends nothing.
+
+Tested (`session/tests.rs`, `view/chat/stream/tests.rs`): bubbles until the turn takes each; a
+cancel whose `cancelled` frame comes before its reply (the recorded order) still puts the text
+back; a cancel that came too late puts nothing back and may be asked again; Send now only where the
+version lists it, naming one message; a click on a bubble that moved names nothing.
+
+- **Run in background and Stop on one task:** the background controls' card (the same one a
+  terminal tab shows) is filled from the session and the transcript instead of the screen. "Run in
+  background" is offered for the running shell call when it is the turn's only pending call and
+  nothing is asked, and sends `background_tasks` with that call's tool use id (Claude Code's Ctrl+B
+  by request), once until the call moves. Each background shell running and each background agent
+  launched and not ended has its own **Stop**, which sends `stop_task` with its task id (the
+  shell's id, the agent's id; Stage 0: `task_updated` `killed`, reply `{}`) and reads "Stopping…"
+  until the transcript shows it ended. A refused or unanswered request offers the control again
+  and says so on the card. Stop in the composer still ends only the turn (owner, Q10).
+
+Tested (`stream_card.rs`): Run in background names the call once and is gone when the call moved;
+each shell and agent has its own stop by task id, asked once, offered again after a refusal;
+nothing goes to the background while a request waits.
+
+Not built yet in Stage 4: nothing.
+
+## Stage 5 as built (handover in place, automatic handover)
+
+- **Handover in place in a JSON tab** (`view/chat/in_place/stream.rs`): `in_place_target` takes a
+  JSON tab whose process has started. Its steps are those of the terminal path with nothing typed:
+  `/clear` is written as a message only when the session is at rest (no turn, nothing asked or
+  queued), the box holds no draft and no background shell or agent runs; the reset the stream
+  reports is followed to the new session (`stream::drain`, the `derived-from` check as for a typed
+  `/clear`), and once the new transcript is read the handover goes once as its first message. The
+  automatic summary's checks are the same (`pending_auto`, `auto_basis`, the saved file). Deadlines,
+  the one retry of a step and the reasons are the terminal path's, with two reasons of its own (not
+  at rest; background work).
+- **No focus taken:** a JSON tab's handover runs in the tab where it is, shown or not; it is never
+  brought to the front (`show_in_place_tab` does nothing for it), and nothing holds it for the window
+  being minimized or the tab being behind.
+- **The one Read of the handover file** is answered by its request's id: a `can_use_tool` for
+  `Read` of exactly the saved file (any spelling of the same absolute path), from the main
+  conversation, in the handover's new session, is allowed once (what a new tab gets as
+  `--allowedTools=Read(<file>)`). Any other request, and a second Read, is the user's card. The
+  first turn's end drops it.
+- **Automatic handover watches JSON tabs** as terminal ones: with the setting on, a JSON tab starts
+  with `DISABLE_AUTO_COMPACT=1` and, in the agent mode, the rollover hooks (Stage 0: hooks from
+  `--settings` run under `-p`), and `tab.auto` is managed and attached at the launch's transcript
+  length. The watcher, its points (soft and hard, as % of the model's window), its "never while
+  background work runs" and its focus rule are unchanged; it continues in place where Settings say
+  so, else in a new JSON tab.
+
+Tested (`view/chat/stream/tests.rs`): a handover in place that waits for a turn to end, then
+`/clear`, the reset followed, the first message once, done, in a tab not shown; no `/clear` while
+a background shell runs; the one Read allowed once by id, another file and a second Read shown.
+**Not tested:** the automatic handover's start in a JSON tab (the watcher's tests drive terminal
+tabs; the launch env needs a real account); `DISABLE_AUTO_COMPACT` itself under `-p` (Stage 0 did
+not record it). **Never tried in the running app.**
+
+## Stage 6 as built (the check; not the default)
+
+- `crates/stream/used.txt`: the 71 names Chat depends on, 63 public (in `sdk.d.ts`) and 8
+  internal (`command_uuid`, `send_now`, `spare_background_tasks`, `session_title_changed`,
+  `unsupported_request` and the three capability names); 89 with the rewind's (70 public, 19
+  internal; "Rewind as built"), 93 with the suggestions' (72 public, 21 internal). Checked by hand against `claude.exe`
+  2.1.333 and `@anthropic-ai/claude-agent-sdk` 0.3.333, whose `claudeCodeVersion` is 2.1.333 (so is
+  0.3.334's; the check takes the last).
+- `claude_switch_stream::compat`: `check_names`, and `replay` with `check`, a recording read by
+  `Session` and held to its script's expectations (`expected`: the `initialize` reply, a turn ended
+  without error, requests asked, a reset to another id, at rest at the end, and for `stop` every
+  message its reply cancelled put back; never an unreadable line, a line type the parser does not
+  know, or a lost identity). The recorder's requests are noted as the session's own under their
+  ids, so their replies are read as the app reads them (a Stop's, a cancel's, a Send now's). Every recorded fixture passes (`every_recorded_script_passes_its_
+  expectations`), and a recording that lost its request or its lines fails.
+- `recorder names` and `recorder stream-check` (the recorder now depends on the stream crate, as
+  the design said).
+- `.github/workflows/cli-compat.yml`: after the screen check, the names (no key; the SDK package
+  read from the npm registry), then eight stream scripts recorded with the key (`plain`, `sends`,
+  `permission-allow`, `permission-deny`, `question`, `clear`, `stop`, `picture`) and checked;
+  nine with `rewind` (the files and the conversation must both be rewound).
+  A failure goes into the version's issue with the screens'. Since the review (2026-12-02): each
+  JSON step keeps its result in its output and ends green, so a finding in the names no longer
+  skips the recordings and the issue; the marker records every check together (`ok` only when the
+  screens, the names and the recordings all passed, owner Q1); a JSON check that could not run
+  whole (the names unreadable, a script that did not finish, no recording) fails the job, so no
+  marker is written and the version is checked again, and it goes into the issue too.
+
+Tested: the module's tests; `recorder names` against the installed `claude.exe` 2.1.333 and the
+SDK's `sdk.d.ts` (all 71 found); `recorder stream-check` over the fixtures (all as expected).
+**Not run:** the workflow itself (it runs on GitHub with the key; the YAML parses).
+
+Not built: `claude-code-ok.txt` (the list of versions that passed, which the start-up version
+check in TODO is to read; that check is not built either), and the default: JSON stays off by
+default (owner, Q2).
+
+## Rewind as built (Q6)
+
+Recorded first with 2.1.333 (`tools/screen-recorder/stream/rewind.txt`, fixture `rewind`, Haiku,
+two runs): three Write turns, then `rewind_files` as a dry run (`{canRewind:true,
+filesChanged:[both files], insertions:1, deletions:2}`), `rewind_files` (`{canRewind:true,
+skippedLinks:0}`: the overwritten file back to its first text, the file created after the prompt
+deleted), and `rewind_conversation` (internal, not in `sdk.d.ts`; its schema read in `claude.exe`).
+Without `last_seen_user_message_uuid` it refused (`{rewound:false, reason:"stale_target"}`); with it
+(the newest prompt) it answered `{rewound:true, targetMessageUuid, prefillText:<the prompt's text>,
+precedingAssistantUuid, removedUserMessageUuids, ...}` in 2 ms and appended one transcript record,
+`{"type":"last-prompt", "leafUuid":<the kept answer>, "rewound":true, "cutUuid":<the prompt>}`. The
+next message's `parentUuid` was the kept answer, and after a resume the model knew only the kept
+turns and the one after the rewind: the rewind is on disk, not only in the process.
+
+Built:
+
+- **"Rewind to here…"** (and Rewind under a prompt) in a JSON tab goes by request, no keys. Only at
+  rest: no turn, nothing asked, sent or queued, no handover or goal on its way, and no background
+  work (a subagent, a background shell, a task that has not reported); each refusal says which.
+- **The preview first:** `rewind_files` with `dry_run` for the prompt's uuid (read from its
+  transcript line). The card then offers Claude Code's own choices, worded as its rewind screen:
+  "Restore code and conversation", "Restore conversation", "Restore code" (the code ones only when
+  the preview names files Claude Code can restore) and "Never mind", with what changes (+/- and the
+  files) and Claude Code's warning. Nothing goes without a click.
+- **The files, then the conversation:** `rewind_files`, then `rewind_conversation` naming the
+  prompt and the newest prompt Chat shows. The tab must still be at rest at the click, and what
+  the card was drawn for must still hold (second review, 2026-12-02: the newest prompt was read
+  once, at "Rewind to here…", so a prompt that came before the click restored the files and then
+  had the conversation refused as `stale_target`): the newest prompt is read again and must be
+  the one the card named, no compaction may have come after the message (Claude Code rewinds
+  its conversation only after the last one: `target_not_found`; "Rewind to here…" on such a
+  message is refused at once), and a choice that restores files first asks a new dry run, which
+  must say what the shown one said (which files, how much, whether it can); else nothing is sent
+  and the card says why (a changed preview is shown again to choose from). While a
+  rewind request is on its way nothing is sent (`Hold::Rewinding`, "Rewinding…"), and nothing
+  automatic starts (`Session::at_rest` is false).
+- **Done:** the prompt's text (`prefillText`) goes back into the box before the draft, as the
+  terminal's rewind puts it into its input; the conversation drops the later turns at once (the
+  transcript reader follows the `last-prompt` rewind record, `C/transcript/active.rs`), and stays
+  so after the next prompt and after a resume.
+- **Refusals** say Claude Code's reason: busy (`turn_running` and the like), a later message than
+  Chat shows (`stale_target`, `unseen_later_turn`), the message gone (`target_not_found`), files that
+  could not be restored (nothing else is done then), files restored but the conversation refused
+  (said so). No answer within 20 s says so and asks nothing again; a files or conversation
+  request without its answer still counts as on its way (second review, 2026-12-02): Claude Code
+  may still be restoring or cutting, so nothing is sent and no other rewind starts until its
+  late answer or the process's end (`Session::rewinding`; a preview, a dry run, does not hold).
+- **File checkpointing:** a JSON tab starts with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`
+  (what the Agent SDK's `enableFileCheckpointing` sets): under `-p` Claude Code backs files up
+  only with it; the terminal does by default. The recorder sets it too.
+- A typed `/rewind` says to rewind from the message. The names are in `used.txt`; CI records
+  `rewind` and checks that both rewinds were done (`compat::Expect::Rewound`).
+
+Tested: the requests' lines (`wire`), the session's rest and hold around a rewind and its reply and
+timeout (`session`), the recording against its expectations and a refused one failing (`compat`),
+the transcript reader hiding the rewound turns at once and after the next prompt (`active`), and in
+a JSON tab over a fake Claude Code (`view/chat/stream/tests.rs`): the preview names the prompt's
+uuid, the choices, files then conversation with the newest prompt named, the text back before the
+draft; refusals while a turn or a background shell runs, a preview with no files (conversation
+only), Never mind sending nothing, an unrestorable preview, Claude Code's refusal, no answer.
+**Never tried in the running app.** Not recorded: `rewind_files` without the checkpointing
+variable (the schema says it needs it), a rewind behind a compaction.
+
+## Suggestions as built (Q7)
+
+Recorded with 2.1.333 (`tools/screen-recorder/stream/suggest.txt`, fixture `suggest`, Haiku, three
+short runs in `%TEMP%`; their sessions deleted afterwards):
+
+- The message: `{"type":"prompt_suggestion", "suggestion":"write the script", "uuid":…,
+  "session_id":…, "written_at":…}`, 1.1 to 1.3 s after the turn's `result`, at most one per turn.
+  It is not written to the transcript.
+- Asked for by `--prompt-suggestions` (the SDK's `promptSuggestions`). None came on the first two
+  runs: the account's `settings.json` has `promptSuggestionEnabled: false`, and Claude Code's
+  `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` wins over it (its own rule, read in the binary). Even
+  then none comes on the first turn, nor after a turn that wrote more than 10,000 tokens to the
+  prompt cache (`cache_write`; the second turn wrote 12,246 here): in the four-turn run the third
+  and fourth turns each got one.
+- Cost: each is one more model call that reads the conversation from the prompt cache (here about
+  34k tokens read, about 500 new input tokens and 140 output); with the turn after it, the
+  session's running cost rose by $0.0008 on Haiku. Claude Code skips it when the cache is cold.
+
+Built:
+
+- **Settings › Chat, "Suggest the next prompt"**, off by default (`chat.promptSuggestions`, written
+  only when on). With it on, a JSON tab starts with `--prompt-suggestions` and
+  `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` (`launch::prompt_suggestions`); with it off nothing
+  is passed and nothing changes. Terminal tabs are not touched.
+- **Shown, never sent:** a suggestion that comes at rest is the next-prompt chip the terminal path
+  already draws under the empty box ("↳ … · Tab"). Tab in the empty box, or a click on the chip,
+  puts its text into the box; only Send sends it. It goes once anything runs or is on its way (a
+  send, a turn by itself), and one that comes while a message is on its way is dropped.
+- **Turning it off** hides the shown suggestion in every JSON tab at once and shows no more;
+  turning it on applies from a tab's next start (a process is never restarted for a setting).
+  The flag and the variable are decided when a tab's process starts, from the setting then
+  (`stream_tab::spawn_now`), not when the tab is made (second review, 2026-12-02: a restored tab
+  that waits to be shown, or one waiting on the trust question, was made with them and started
+  with them after the setting was turned off).
+
+Tested: the line (`wire`), the session dropping a late one (`session`), the recording against its
+expectations (`compat`, `recorder stream-check`), the setting's default, saving and Restore defaults
+(`config::chat`, `chat_page`), the flag and variable only on a JSON-mode launch (`launch`), and in
+a JSON tab over a fake Claude Code: nothing shown while off, shown when on, Tab fills the box and
+sends nothing, gone after a send, a late one not shown. **Never tried in the running app.** Not in
+CI: the CLI's own rules (third turn, warm cache) make a short recording uncertain.
+
+## Typing under a stream flood (measured)
+
+How (2026-12-02, as main's typing work measured, `docs/TODO.md` "Typing latency"): release build,
+`claude-switch --demo`, window 1600x1000, `tools/keybench.ps1` posting 200 keys at 50 ms and as
+many Backspaces (400 keys a run), each case twice, timed by `CLAUDE_SWITCH_KEYTRACE`; "load" is 28
+busy processes on the 28 logical cores (i7-14700KF), CPU at 100 %. `--demo` opens no JSON tab by
+itself, so a hidden option does it: `--demo-stream ARGS` makes the demo tab a JSON tab over
+`fake-claude ARGS` (the test stand-in beside the program, built with the stream crate's `fake`
+feature). The streams:
+
+- **quiet**: `echo` (answers `initialize`, then nothing): a JSON tab with no stream work, the
+  baseline.
+- **flood**: `flood 1000 45 5000000 50 assistant`: 1,000 lines a second for 45 s, one in 50 an
+  `assistant` line that wakes the window, the rest `thinking_tokens` (dropped in the reader
+  thread, as real ones are), and a 5 MB line (an `assistant` Write call) in the middle of the
+  typing.
+- **storm**: the same with every line an `assistant` line: 1,000 window wakes asked for a second.
+
+The 5 MB line is an `assistant` call, not a permission request: a request's card is built from
+the transcript's pending call, which fake-claude does not write, so a request would only have
+held the box ("Answer Claude's request above", seen in a screenshot) without being typed into.
+
+Key to the end of its frame, median / p90 / p99 / max, ms (two runs each):
+
+| Case | Idle | Under load |
+| --- | --- | --- |
+| quiet | 6.71 / 9.65 / 11.05 / 11.70; 7.24 / 9.61 / 10.91 / 11.75 | 4.88 / 5.22 / 7.58 / 14.01; 4.88 / 5.18 / 5.44 / 5.91 |
+| flood | 5.80 / 8.96 / 10.71 / 11.29; 5.69 / 8.94 / 10.85 / 12.04 | 4.82 / 5.19 / 5.44 / 9.60; 4.77 / 5.10 / 5.41 / 10.23 |
+| storm | 4.81 / 8.80 / 10.49 / 11.43; 4.60 / 8.87 / 10.33 / 11.19 | 4.79 / 5.15 / 5.41 / 8.10; 4.86 / 5.20 / 5.81 / 13.17 |
+
+- The key's own handler: 0.02 ms median (0.03 under load), at most 0.15 ms, in every case: a key
+  does input work only, with or without a stream. The frame is the rest of a key's time.
+- Queued (posted to read): 0 ms median and p90 everywhere; the 15-16 ms seen at p99 and max is
+  `GetTickCount`'s step, in the quiet runs as much as in the floods.
+- The stream's own work on the window thread (`stream` span, `drain_stream_tabs`): below the 2 ms
+  the trace notes in all flood runs; once 2.23 ms in a storm run under load, between keys (put off
+  while typing, at most every 100 ms). Lines are parsed in the reader thread, the 5 MB one too.
+- Idle runs are faster with a busy stream than with a quiet one (the CPU stays clocked up), and
+  load runs faster than idle ones, for the same reason: compare a column, not across them.
+- For reference, the demo's own tab without `--demo-stream` (Chat over the terminal path) gave
+  5.92 / 9.68 / 11.43 / 13.82 and 7.45 / 9.98 / 11.60 / 12.25 idle, 5.12 / 5.58 / 5.84 / 8.01 and
+  5.27 / 5.67 / 7.85 / 8.10 under load; its wakes after the keys took 6 to 7 ms each (the
+  terminal path's screen reading, which a JSON tab skips), 154 to 338 of them a run, none
+  delaying a key.
+
+So keys are not slowed by stream work, and nothing was changed for it. **Not measured:** a real
+window with real Claude Code JSON tabs (the stand-in writes no transcript, so the transcript
+reader's share of a real stream is not in these numbers; it is the same reader the terminal path
+uses).
+
+## Left after this build (2026-12-02)
+
+Nothing of the design's list is left but making JSON the default, which is not to be done yet
+(owner); the start-up version check and `claude-code-ok.txt` (TODO) gate that. Never tried in the
+running app with real Claude Code: rewind, suggestions, and everything since Stage 2.
+
+## Decided while building
+
+- **The recorder uses the app's launch code** for the environment (`claude-switch-core` as a path
+  dependency, `launch::child_removals`), not a copy. It does not call `launch::new_session`, which
+  syncs settings into the account folders.
+- **Fixtures are redacted** by `tools/screen-recorder/stream/redact.py`: the account's e-mail and
+  organisation, the home folder, the person's own skills and agents, MCP server names; long lists
+  in the `initialize` reply cut to 12. Nothing a parser reads is changed. Since the review
+  (2026-12-02) the MCP servers' names are taken out wherever they stand, not only in the server
+  list: in tool names (`mcp__<server>__<tool>`), /context's table and `server_name`s, and the
+  `mcp_status` reply, whose servers' commands, arguments, addresses and connector ids are replaced
+  too (`probe`, the recordings' own test server, is kept). The fixtures recorded before were
+  redacted again by `redact.py --again` on their raw lines; their tool-name aliases are new ones
+  (`mcp-8` and up where the list has seven), as the list's original names were gone. A test
+  (`no_fixture_names_an_mcp_server_of_the_person_who_recorded_it`) holds every fixture to it.
+  Since the second review (2026-12-02) every skill, plugin and marketplace not built into Claude
+  Code has an alias as well: the skills synced from claude.ai (`anthropic-skills:synced-skill-N`
+  in the lists, `synced-skill-N` in /context's table, `skillFrontmatter` and the synced folder's
+  paths; `redact.py` reads the account's `skills\synced` folder too, and takes a synced skill's
+  bare name out of any text only when it is not a plain word nor also Claude Code's own),
+  plugins whose path is not `builtin` (`plugin-N`, `plugin-N@marketplace-N`, their folder under
+  `C:\Users\me\.claude\plugins`, their skills `plugin-N:plugin-skill-N`; Switch's own handover
+  plugin too, whose marketplace is named after the owner), and the shell's path (it named the
+  package manager). All 27 fixtures were redacted again with `redact.py --again`, line by line
+  from their JSON (every line reads back to the same text, so only those values changed); the
+  branch's history still has the old ones until it is squashed on merge (owner's coordinator).
+  `no_fixture_names_the_person_who_recorded_it` fails on any skill, command, agent or plugin
+  that is neither Claude Code 2.1.333's own (a list in the test, each name a string in its
+  `claude.exe`) nor an alias, on a plugin source or marketplace that is not `builtin` or an
+  alias, on the repository owner's GitHub name, marketplace or real name (read from the
+  repository's own `Cargo.toml` and plugin files) or any GitHub user, and on a path of the
+  person's (a user folder other than `me`, or a folder of theirs other than the scratch folder
+  and Claude Code's own); `the_fixture_check_finds_what_names_a_person` proves the check finds
+  each kind.
+- **A line type the parser does not know fails `every_recorded_line_reads`** on purpose: the app
+  ignores it at run time, but a new recording with a new type is looked at before it is kept.
+- **Stop always names its turn, spares background work and cancels the queue** (Q9, Q10); the
+  cancelled messages' texts come back as `Event::PutBack`.
+- **Messages written while starting are held by `Session`** and go out once the host accepted
+  the version the `initialize` reply named (`Session::accept`), not at the reply itself (review,
+  2026-12-02: they went out with the reply, so an unrecorded version got them on its way out). A
+  refused version gets nothing: their texts go back into the box (`Session::take_held`). A start
+  with no answer in 30 s says so and gives the texts back too; a late answer still starts the
+  tab, and nothing goes that the user does not send again. A request that came while starting
+  is asked once the version is taken: `accept` leaves the phase at Asking, as a reset's `init`
+  does, so the composer is held for it (second review, 2026-12-02: it went to Idle).
+- **A reply after its time is still read, and every timeout leaves a usable state** (review,
+  2026-12-02). A request whose time ran out is kept (the newest 32), so a late reply is matched:
+  a late Stop reply still puts cancelled text back, a late cancel still does, a late
+  `initialize` still starts the tab, and a late rewind is said (a late files answer does not go
+  on to the conversation). A late conversation answer gives the prompt's text back even when its
+  card was closed or another took its place: into the box only if the box is empty, else kept
+  one Ctrl+Z away (`Editor::keep_as_undo`, the draft untouched), and the notice says which (second
+  review, 2026-12-02: with the card closed it was lost, and a draft typed meanwhile was pushed
+  down by it).
+  At the timeout itself: Stop is usable again (with a notice to press it again), a bubble offers
+  Cancel and Send now again, a start says it got no answer.
+- **A subagent's request does not hold the composer** (`Hold::Asked` only for the main
+  conversation's); it still keeps the tab from being at rest.
+- **Wakes:** every line but quiet and unknown ones wakes the window, coalesced to one pending
+  wake; quiet lines are dropped in the reader thread and never reach the window.
+- **The job object is assigned right after the spawn.** A program Claude Code started in its first
+  milliseconds would escape the list; it starts its tools later.
+- **What a hang's end may take, made safe** (review, 2026-12-02; `crates/stream/src/spare.rs`).
+  "No visible window of its own" ended programs that do have one: a browser's or an Electron
+  app's helper processes, `start cmd /k` under Windows Terminal (the window is
+  `WindowsTerminal.exe`'s, outside the job), a windowed program whose window is not up yet, and
+  the shell waiting on any of them. Now a process of the job is ended only when it is a console
+  program (its image's subsystem), is Claude Code's own descendant through console programs of
+  the job, its console is Claude Code's or a hidden one made in the tab's tree (its host found by
+  `NtQueryInformationProcess`, `ProcessConsoleHostProcess`), and nothing below it is a windowed
+  program, owns a visible window or has a console in a window. The process list is taken first,
+  the window list 300 ms later (on a thread of its own, not the window's), and each process is
+  checked to be in the job on its own handle (`IsProcessInJob`) before it is ended, against a
+  reused pid. A process that cannot be read is spared: when unsure, a program is left running.
+  A chain to Claude Code cut where a parent exited counts as Claude Code's own (second review,
+  2026-12-02: `cmd /c start /b node server.js` or `bash -c "node srv.js &"` left the server,
+  whose shell was gone, running forever after a hung tab's end): the job holds only Claude Code
+  and what it and its descendants started, so a process of the job whose parent is gone (its pid
+  not listed, or reused outside the job) is ended under the same rule (a console program, on
+  Claude Code's console or a hidden one, nothing with a window at or below it); a parent still
+  there that is spared spares what it started. Tested from process lists (`spare`) and with a
+  real `cmd /c start /b` orphan (`tests/child.rs`, fails on the old rule).
+  Tested: the rule from process lists (`spare`), the windowless grandchild against real processes
+  (`tests/child.rs`), and a console window with the shell that started it spared (ignored, as it
+  opens a window; run by hand on 2026-12-02: passes, and fails on the old rule, which ended the
+  shell).
+- **"The tab's program" is the terminal's `Term::program`, not `Tab::program()` at 38 sites.**
+  A stream tab's empty `Term` holds the stream process, so `Term::running()` and `Term::pid()`
+  answer for it everywhere at once. This keeps the change to files another branch edits at the
+  same time to a few lines. The places that would type into a terminal refuse a stream tab
+  explicitly instead: sleep (`tab_memory::sleep_hold`), handover in place (`in_place_target`), the
+  screen-reading Chat loop (`progress_chat_tabs_with_reader`); automatic handover never watches one
+  (`auto.managed` is false).
+- **A stream tab drains only on news.** A stream tab costs the Chat tick one atomic read
+  (`Link::has_news`) unless the process wrote something, plus a look at the session's timers once a
+  second.
+- **After the rebase on main's typing rule (2026-12-02, `1043d63`): the stream has its own wake**
+  (`Msg::Stream`), not the terminal's. Before, a stream line woke the window as terminal output,
+  which runs the Chat tick only for a terminal's rows, so a JSON tab's news waited for its 1-second
+  timer or the next key. Now the wake reads the stream tabs at once when nobody is typing; while
+  keys come it puts the read off to the tick after their frame (`defer_tick`, at most every 100
+  ms), as terminal output is. No key runs any stream code but Send, Stop and the chips the user
+  pressed; main's `identify_tabs` (lost terminals, the pid start-time check) looks only at tabs with
+  a terminal, and a JSON tab keeps its own identity path (`stream_identity`); a handover opening a
+  JSON tab takes no focus (it goes through the same `external_handover_attention`).
+- **An unrecorded Claude Code version ends the stream tab with a notice** (switch Chat to the
+  terminal and open the session again), instead of restarting it through the terminal by itself.
+- **Closing a stream tab** (after the usual question while a turn runs): Stop, deny what is asked,
+  close stdin, and end what is left after 8 s, on a thread of its own.
+- **No Ultracode line in a stream tab's message** (the keyword does nothing there, Stage 0).
+- **`fake-claude` is behind the `fake` feature**, switched on for the crate's own tests by a
+  dev-dependency on itself; it is never built for the release.
+- **A stream tab can exist before its process** (`StreamTab::waiting`, `Session::waiting`): one
+  mechanism for the trust question and for restored tabs that start when shown. Nothing is
+  written and no timer runs until it starts; a message said meanwhile is held by the session.
+- **Enter on the trust question is Cancel, not Start** (review, 2026-12-02): trusting a folder
+  lets Claude Code run there with its hooks and settings, so only a click on Start says yes.
+- **The trust question's Cancel opens nothing and asks nothing again by itself**; Send (or a slash
+  command) in that tab asks again, with the text kept. The question is a modal confirmation, not
+  a card in Chat: it must be answered before anything of the folder runs. Switch's answer covers
+  the folders below the one answered, as Claude Code's own trust does.
+- **The demo trusts no folder** for the trust check (no stream tab opens in the demo anyway; the
+  tests use it).
+- **After a reset, a new transcript not written yet proves nothing**: sending goes on (the `init`
+  named the new id), and the `derived-from` check runs once the file has lines. Only a record
+  naming another session, or a file with lines and no record 10 s after the reset, stops sending.
+- **The saved `engine` never overrides the setting**: with the setting on "Through the terminal"
+  every tab reopens through the terminal, as before JSON mode (the setting off must change
+  nothing). With JSON on, a row saved as `terminal` stays a terminal, and a row saved in the
+  Terminal layout stays a terminal (the layout decides the engine).
+- **Each card answers the one request it was filled for** (review, 2026-12-02). The
+  conversation's card is paired with its own call by `tool_use_id` (before, by kind: a second
+  identical Edit could be answered by a click meant for the first), the card notes the request's
+  id, and its revision changes whenever that id does, so a click, Esc or Close painted for one
+  request sends nothing to the next. A request whose call the transcript does not show yet is
+  drawn as the prompt card from the request alone, until the call is read. Only a plain
+  permission request is drawn so with its Yes (second review, 2026-12-02: a question's Yes
+  allowed it with no answers): a question or a plan (`AskUserQuestion`, `ExitPlanMode`), the
+  conversation's or a subagent's, is answered only on its own card, the form or the plan, so
+  until that card shows the prompt card says so and offers only No, which declines it. A background row's
+  Stop names the task the row was painted for (the painter notes each row's task id), and a
+  click painted before the list changed sends nothing.
+- **A subagent's request waits behind the conversation's own card**: the prompt card shows it
+  when no request of the main conversation is shown. It does not hold the composer.
+- **A move is the sleep path with a flag**, not a path of its own: the same holds, the same clean
+  end and hang rule, the same wake with its launch reservation and retries. The flag lets a shown
+  tab sleep, wakes it as soon as the old process is gone, and skips the 20-second guard.
+- **The Terminal layout of a JSON tab shows the empty terminal for the second the move takes**;
+  the terminal appears when the wake has started it. No notice is drawn over it.
+- **A terminal tab switched to Chat is not refused**: the layout changes as before (Chat over the
+  terminal works), and the move happens only at rest. Switching the layout again tries again.
+- **Only the permission mode is carried.** The model a session runs on after a `/model` typed in
+  Chat, and its effort, are not known to Switch reliably yet (the model chip of Stage 4 will know
+  them); such a session refuses to move, as it refuses to sleep today.
+- **The model and effort chips send text, not `set_model`**: `/model` and `/effort` as text were
+  seen to work and leave their result in the transcript, which the context and model chips already
+  read; `set_model` would leave no trace there.
+- **Pictures are encoded on Send**, on the window thread (PNG from the clipboard's DIB, then
+  base64). Send is not a key in the box; a large picture can make that one press slow.
+- **A JSON-mode mismatch is recorded in the marker as `mismatch`, like a screen mismatch; only
+  a check that could not run blocks the marker** (review, 2026-12-02). A mismatch is a finding:
+  it is reported once in the issue and the version is not taken (the marker does not say `ok`).
+  A check that did not run whole found nothing either way, so the version is checked again on
+  the next run. A step that did not finish (it timed out, was cancelled, or was skipped after one
+  that did) opens no issue and writes no marker (second review, 2026-12-02: a screens recording
+  that timed out skipped the names and JSON steps, and "Overall" read their empty results as a
+  JSON error and opened a "screens changed" issue for a hang of the runner): "Overall" counts
+  empty results (`unfinished`), decides the issue alone (`issue`, only when every step
+  finished), and "Fail when a check did not finish" fails the job, so the version is retried.
+  Found on the way: a lone empty result read as `ok` there (PowerShell takes an array holding one
+  empty value as false); the job still failed on the timed-out step, so no marker was written.
+  Tested by running the step's own script in PowerShell for each case (`recorder`'s
+  `a_check_that_did_not_finish_opens_no_issue_and_fails_the_job_so_no_marker_is_written`).
+- **The stream expectations are a table in Rust** (`compat::expected`), not files under
+  `tools/screen-recorder/stream/expect/`: they are a few facts per script, and the same code reads
+  the fixtures in the crate's tests and the new recordings in CI.
+- **CI records eight stream scripts, not all of them**: the ones whose facts the app relies on
+  now. Scripts that need an MCP server, hooks, a second session or a kill stay for runs by hand.
+- **The names check takes the last SDK package that names the version**; a version no package
+  names yet is checked against the binary only, with a warning.
+- **Each queued bubble has its own Send now and Cancel in JSON mode**, not one "Send all now":
+  both requests name one message, and "Chat never sends more than the user asked" (owner). The
+  terminal path's single Send now stays as it is. Send now keeps its name though it ends the
+  running step (Stage 0); the bubble's note does not warn of it, as the terminal's does not.
+- **A JSON tab's in-place handover waits for background work to end before `/clear`**, manual or
+  automatic: clearing would leave a background agent's report to a session that no longer exists.
+  The terminal path leaves that to the watcher's own background check.
+- **Handover in place in a JSON tab has a step function of its own** (`in_place::stream`) beside
+  the terminal path's, sharing its deadlines, link, offer and finish; the terminal path is not
+  touched.
+- **Workflows get no Stop of their own in JSON mode yet**: `stop_task` was recorded for a shell
+  and an agent only; a workflow is stopped from the terminal or by asking Claude. Foreground agents
+  are not listed either: Stop in the composer ends them with the turn.
+- **The background card shows while background work runs**, as a terminal tab's does for its
+  agents; in a JSON tab it lists shells too (a dev server keeps it in view until stopped).
+- **`--demo-stream ARGS`** (hidden, with `--demo` only, also in release builds): the demo tab as a
+  JSON tab over `fake-claude.exe` from the program's folder, to measure typing under a stream as
+  main's typing work measured the composer (release, `--demo`). fake-claude is never packaged; a
+  missing one is reported as an error in the window.
+- **fake-claude's flood takes how often a line wakes the window and what its big line is**
+  (`flood <per-second> <seconds> [big-bytes] [wake-every] [big-kind]`); the defaults are the old
+  behaviour.
+- **The baseline for the flood is a JSON tab with a quiet stream**, not the demo's own tab: that one
+  is Chat over the terminal path, whose tick reads a screen, so it measures something else.
+- **Switch's suggestions setting wins over the account's `promptSuggestionEnabled`** in JSON tabs
+  (the variable, never an edit of `settings.json`): the user turned it on in Switch, and the
+  account's own setting is about the terminal's input line. Off, Switch passes nothing, so the
+  account's setting is all there is.
+- **A suggestion uses the terminal path's next-prompt chip** (`popups.next_prompt`, Tab, a click),
+  not a new control: the same look and the same rule (it fills the box, it never sends).
+- **Restore defaults on the Chat page resets only the chips and own commands**: it kept the four
+  other settings by name before and so reset the trusted folders (and would have reset the
+  suggestions); now it keeps everything else.
+- **Rewind goes in the running process (`rewind_conversation`), not by a restart with
+  `--resume-session-at`.** Both are Claude Code's own means; the public one needs the process
+  ended and resumed (a move's machinery, the 20-second guard, a cold start) and is ignored by an
+  interactive `--resume`, while the internal request rewinds in place in milliseconds, checks that
+  Chat has seen everything (`last_seen_user_message_uuid`), gives the prompt's text back and writes
+  the rewind to the transcript. Its names are in `used.txt`'s internal part, as Send now's are.
+- **The newest prompt Chat shows is what Chat has "seen"**: the last prompt item of the
+  conversation. A later message Claude Code holds (a turn by itself) makes it refuse; Chat says so
+  and the user tries again once it shows.
+- **"Summarize from here" and "Summarize up to here" are not offered** in a JSON tab: no request
+  for them was recorded (`allow_summarized_target` is about a target inside a summary).
+- **Files before the conversation**, in one click, as recorded; if the files fail, the
+  conversation is not touched. The preview's file list is cut to three names and "n more".
+  The other order was weighed (second review): Claude Code has no dry run for
+  `rewind_conversation`, and whether `rewind_files` still finds its backups for a message the
+  conversation no longer holds is not recorded, so the conversation first could leave the
+  conversation rewound and the files not, with no way to check that beforehand. So Claude Code's
+  own order stays, and everything that can make the conversation refuse is checked at the click
+  before any file is touched: at rest, no background work, the newest prompt the one named as
+  seen, no compaction after the message, the files' dry run unchanged. What is left cannot be
+  checked from here (a message from another session arriving in the milliseconds between the
+  two requests, or a transcript line Chat has not read yet): then the files are restored and
+  the card says the conversation was not.
+- **File checkpointing is turned on for JSON tabs only** (the variable in `launch::stream`): with
+  the setting off nothing changes, and terminal tabs checkpoint by themselves already.
+- **A cancelled message's text goes back into the box only on Claude Code's `cancelled:true`**,
+  kept with the request because the `cancelled` frame comes first and takes the message out of
+  the session's list. A picture in it is not put back (as for Stop).
+- **A request Chat cannot read never interrupts a reset** (review, 2026-12-02): it is kept, as a
+  readable one is, but the phase stays `Resetting`, so the reset's 10-second wait and its
+  identity check go on and the next `init` is taken as the reset's new session. Once that `init`
+  came, what was asked meanwhile is asked.
+- **Stop keeps the texts of the messages it may cancel with its request** (review, 2026-12-02):
+  the recorded order is the same as for a cancel (`stop.jsonl` lines 54-55: the queued message's
+  `cancelled` frame, then the Stop's reply listing it), so looking the text up in the session's
+  list at the reply found nothing and nothing was put back. A message written after the Stop is
+  still looked up in the list.
 
 ## 9. Risks
 

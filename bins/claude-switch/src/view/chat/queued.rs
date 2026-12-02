@@ -55,6 +55,27 @@ impl Queued {
 pub(in crate::view) struct Shown {
     pub messages: Vec<(String, bool)>,
     pub sending: bool,
+    /// JSON mode: each message's own controls, in the order of `messages` (empty for a terminal
+    /// tab, whose one Send now hands every queued message in).
+    pub each: Vec<Each>,
+}
+
+/// A JSON tab's queued message: what its bubble offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::view) struct Each {
+    /// Send now is offered (the running version lists it).
+    pub send_now: bool,
+    /// A cancel or a Send now for it is on its way: it offers neither.
+    pub asked: bool,
+}
+
+/// A JSON tab's queued message as the last drain saw it (`stream::sync_queued`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StreamQueued {
+    pub uuid: String,
+    pub text: String,
+    pub picture: bool,
+    pub asked: bool,
 }
 
 /// Text compared without its spacing: the transcript keeps a message's lines, the screen and a
@@ -142,11 +163,23 @@ impl Chat {
         before != (self.queued.len(), self.send_now.is_some())
     }
 
-    /// The bubbles the conversation shows.
+    /// The bubbles the conversation shows. A JSON tab's come from its session, by uuid.
     pub(in crate::view) fn queued_shown(&self) -> Shown {
+        if !self.stream_queued.is_empty() {
+            return Shown {
+                messages: self.stream_queued.iter().map(|q| (q.text.clone(), q.picture)).collect(),
+                sending: false,
+                each: self
+                    .stream_queued
+                    .iter()
+                    .map(|q| Each { send_now: self.stream_send_now, asked: q.asked })
+                    .collect(),
+            };
+        }
         Shown {
             messages: self.queued.iter().map(|q| (q.text.clone(), q.picture)).collect(),
             sending: self.send_now.is_some(),
+            each: Vec::new(),
         }
     }
 

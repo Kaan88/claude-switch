@@ -198,6 +198,10 @@ fn held(tab: &Tab, now: Instant, may_write: bool, handover: bool) -> Option<&'st
 fn rests(tab: &Tab, now: Instant) -> bool {
     let Some(pane) = tab.pane.as_ref() else { return false };
     let chat = &pane.chat;
+    if let Some(st) = &tab.stream {
+        // A JSON tab rests when its session does: no turn, nothing sent unconfirmed, nothing asked.
+        return st.waiting.is_none() && st.session.at_rest() && !chat.locked();
+    }
     let (gate, reason) = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
     reason.is_none()
         && matches!(gate, super::Gate::Ready | super::Gate::Check)
@@ -704,12 +708,39 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     if pane.model.error.is_some() || !pane.model.loaded {
         return Some("the transcript is not read");
     }
-    if pane.model.chat.pending.is_some() || !rests(tab, now) {
+    // A JSON-mode tab's rest is its session's (`stream_tab`); it has no screen or input line.
+    if let Some(st) = &tab.stream {
+        if st.waiting.is_some() {
+            return Some("Claude Code has not started");
+        }
+        if st.session.asks().next().is_some() {
+            return Some("Claude Code waits for an answer");
+        }
+        if !st.session.at_rest() {
+            return Some("a turn runs");
+        }
+    }
+    if pane.model.chat.pending.is_some() || tab.stream.is_none() && !rests(tab, now) {
         return Some("a turn runs");
     }
-    if strict && !chat.screen_idle(&tab.term, now) {
+    if strict && tab.stream.is_none() && !chat.screen_idle(&tab.term, now) {
         return Some("the Claude Code input is not empty");
     }
+    if let Some(work) = background_hold(pane) {
+        return Some(work);
+    }
+    if strict && wakes_itself(pane) {
+        return Some("a loop, timer or monitor may still wake it");
+    }
+    if strict && set_in_process(pane) {
+        return Some("a model, effort or folder was set in this session");
+    }
+    work_hold(tab)
+}
+
+/// Background work the session still runs: a subagent, a background shell, a task that has not
+/// reported. Sleep, a move and a JSON tab's rewind wait for it.
+pub(super) fn background_hold(pane: &crate::view::Pane) -> Option<&'static str> {
     if agents_running(pane) {
         return Some("a subagent runs");
     }
@@ -719,13 +750,7 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     if open_tasks(pane).next().is_some() {
         return Some("a background task has not reported");
     }
-    if strict && wakes_itself(pane) {
-        return Some("a loop, timer or monitor may still wake it");
-    }
-    if strict && set_in_process(pane) {
-        return Some("a model, effort or folder was set in this session");
-    }
-    work_hold(tab)
+    None
 }
 
 /// Reads a hidden tab's transcript for `tab_memory` (review F16): the progress loop leaves a tab
@@ -1384,6 +1409,15 @@ impl AppState {
         }
         let pane = tab.pane.as_mut().unwrap();
         let (end, generation) = transcript_mark(pane);
+        if tab.stream.is_some() {
+            // JSON mode: the reminder is one message, written once, confirmed by its uuid; there is
+            // no input line to see it on. The box (empty: `held` waits for a draft) is not used.
+            if super::stream::say_text(tab, now, text) {
+                tab.goal.as_mut().unwrap().sent(end, generation);
+                return true;
+            }
+            return false;
+        }
         let before = (pane.chat.error, pane.chat.retry);
         pane.chat.editor.set(text);
         // Enter only once the input line shows the reminder: a permission prompt or a menu drawn

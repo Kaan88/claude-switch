@@ -168,6 +168,10 @@ impl AppState {
             // The demo's launches name no folder; the session ran in the tab's.
             l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
         }
+        // JSON mode: a Chat-layout tab wakes as a stream tab, and a move follows the layout.
+        if let Some(woke) = self.try_relaunch_stream_tab(id, &l, session, account) {
+            return woke;
+        }
         let (l, pane, managed, hooks) = self.tab_launch(&l, Some(session), Some(account))?;
         let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
         let offset = pane.launch_transcript_offset();
@@ -194,6 +198,10 @@ impl AppState {
 
     /// Opens a tab that runs `l` and shows it.
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
+        // Settings › Chat on JSON: a Chat-layout session opens as a stream tab (`stream_tab`).
+        if let Some(opened) = self.try_open_stream_tab(l, session, account) {
+            return opened;
+        }
         let signing_in = claude_switch_core::launch::is_login(l);
         let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());

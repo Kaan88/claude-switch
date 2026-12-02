@@ -1,0 +1,12 @@
+{"type":"control_request","request_id":"req_1_45dfd122","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 30\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"6e8b5ffb-7dbb-481f-9ea4-d13f4d820f82"}
+{"type":"control_request","request_id":"req_2_2073eaea","request":{"for_user_message_uuids":["6e8b5ffb-7dbb-481f-9ea4-d13f4d820f82"],"spare_background_tasks":true,"subtype":"interrupt"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 300\" with run_in_background set to true, then reply with exactly the word started and stop."},"parent_tool_use_id":null,"session_id":"","uuid":"856551de-5103-49a5-87fc-a4cc68d25309"}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 30\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"054ecf90-33b7-4f58-bd18-9b10310a77f6"}
+{"type":"control_request","request_id":"req_3_4679b20e","request":{"for_user_message_uuids":["054ecf90-33b7-4f58-bd18-9b10310a77f6"],"spare_background_tasks":true,"subtype":"interrupt"}}
+{"type":"control_request","request_id":"req_4_2920d704","request":{"task_id":"bqjycrd4q","subtype":"stop_task"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 20\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"298cf75f-2e13-4c01-b52e-ada216f714b0"}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word five."},"parent_tool_use_id":null,"session_id":"","uuid":"fe60fcd5-b20a-426d-97ce-0b3e56005541"}
+{"type":"control_request","request_id":"req_5_3b5316bf","request":{"for_user_message_uuids":["298cf75f-2e13-4c01-b52e-ada216f714b0"],"cancel_queued":true,"subtype":"interrupt"}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool and nothing else: mkdir probe_asked"},"parent_tool_use_id":null,"session_id":"","uuid":"db040be9-557d-43ec-8a48-86dbd206338a"}
+{"type":"control_request","request_id":"req_6_cbeb0256","request":{"for_user_message_uuids":["db040be9-557d-43ec-8a48-86dbd206338a"],"spare_background_tasks":true,"subtype":"interrupt"}}

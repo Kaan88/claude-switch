@@ -52,6 +52,7 @@ impl App for AppState {
         let what = match &m {
             Msg::Woke => "msg:woke",
             Msg::Term => "msg:term",
+            Msg::Stream => "msg:stream",
             Msg::SessionView => "msg:session",
             Msg::ChatClipboard => "msg:clipboard",
             _ => "msg",
@@ -398,13 +399,13 @@ impl AppState {
     fn handle_message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
         // A finished job can open a tab or learn a tab's session (the running poll does); terminal
         // output and the clipboard cannot, and the slow check covers what else comes.
-        if !matches!(m, Msg::Term | Msg::ChatClipboard) {
+        if !matches!(m, Msg::Term | Msg::Stream | Msg::ChatClipboard) {
             self.autosave_soon(cx.now());
         }
         // These tick themselves (the terminal's, the Session view's and the clipboard's wakes) or,
         // for a worker's wake, when it changed something; every other message is followed by a
         // frame, and the tick that a frame used to run comes here instead.
-        let tick = !matches!(m, Msg::Term | Msg::SessionView | Msg::ChatClipboard | Msg::Woke);
+        let tick = !matches!(m, Msg::Term | Msg::Stream | Msg::SessionView | Msg::ChatClipboard | Msg::Woke);
         match m {
             Msg::Woke => {
                 let changed = self.take_jobs()
@@ -433,6 +434,7 @@ impl AppState {
                 self.timers(cx);
             }
             Msg::Term => self.term_woke(cx),
+            Msg::Stream => self.stream_woke(cx),
             Msg::Tray(event) => {
                 self.sync_usage_setting();
                 self.tray_event(cx, event);

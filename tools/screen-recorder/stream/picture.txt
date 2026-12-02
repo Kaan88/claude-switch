@@ -1,0 +1,8 @@
+# A picture as an image block in the message. One request.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+picture m1 dot.png What colour is this picture? Reply with one word.
+expect result 120000
+quiet 1500 8000
+tscopy picture

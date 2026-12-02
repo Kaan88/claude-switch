@@ -291,6 +291,12 @@ impl Pane {
         true
     }
 
+    /// A stream tab's session became `id` after a reset (`/clear`): read that session's
+    /// transcript from now on (`view::chat::stream`). Whether it was followed.
+    pub(crate) fn follow_reset(&mut self, id: &str) -> bool {
+        self.follow(id, false)
+    }
+
     /// The session the live record's `found` stands for: the one this pane went on in when the
     /// record still names the session the transcript left (`continued-in`).
     /// The live record named `found`: once it names anything but the session left (the one gone on
@@ -505,6 +511,11 @@ impl AppState {
         pane.ui.chat_conversation(&mut pane.model);
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.pane = Some(pane);
+        }
+        if let Some(args) = self.debug_stream.take()
+            && let Err(e) = self.demo_stream_tab(id, &args)
+        {
+            self.error("Could not start fake-claude", e.to_string());
         }
         if self.debug_list {
             self.show_sessions();

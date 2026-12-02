@@ -1,0 +1,36 @@
+[package]
+name = "claude-switch-stream"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Claude Code's JSON mode (stream-json over pipes): wire types, the session state machine and the child process"
+
+[lib]
+name = "claude_switch_stream"
+
+[dependencies]
+# preserve_order and arbitrary_precision: a permission request's input is sent back as it came.
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# fake-claude, the stand-in for Claude Code in tests. Never packaged.
+fake = []
+
+[[bin]]
+name = "fake-claude"
+required-features = ["fake"]
+
+[dev-dependencies]
+# The tests of the child run fake-claude over real pipes.
+claude-switch-stream = { path = ".", features = ["fake"] }

@@ -1,0 +1,4 @@
+{"type":"control_request","request_id":"req_1_b8191beb","request":{"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 301\" with run_in_background set to true, then reply with exactly the word started and stop."},"parent_tool_use_id":null,"session_id":"","uuid":"91206065-e822-4992-8f89-1dafd320e480"}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 30\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"2a0d38c6-389b-4bc2-a1e3-397b65234b60"}
+{"type":"control_request","request_id":"req_2_163e369c","request":{"subtype":"interrupt"}}

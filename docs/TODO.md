@@ -623,6 +623,21 @@ as the second account, Windows Terminal, the desktop hand-over.
   including whether a stream session receives messages from other sessions. Lost in Chat: only the
   direct box into a running subagent (the user asks the main agent instead). Not a memory fix
   (measured); restored tabs that start only when shown are.
+  Branch `json-mode` (2026-12-02): Stage 0 recorded (a stream session does receive other sessions'
+  messages; the terminal's "No" text is recorded), Stage 1 built, Stage 2 built behind the setting
+  (Switch's own trust question, restored tabs that start when shown, the saved engine, cards for
+  forms, subagents' and unreadable requests, "Copy protocol log"), Stage 3 built (the layout moves
+  a session between the engines at rest; JSON tabs sleep and wake), Stage 4 in part (pictures,
+  mode chip, rename, the picker from `init`, goals, the working line; forks and handovers into a
+  new tab), the check in CI (names and eight stream recordings; not the default); rebased on
+  main's typing rule (stream lines get their own wake, put off while typing); queue bubbles with
+  their own Cancel and Send now; Run in background and Stop on one background shell or agent; handover in place
+  and automatic handover in JSON tabs; rewind in Chat (files and conversation by Claude Code's own
+  requests, recorded); next-prompt suggestions as a setting, off by default (recorded; shown, never
+  sent); typing measured under a 1,000-line-a-second stream with a 5 MB line, idle and with every
+  core busy: no slower than a quiet JSON tab (release, `--demo --demo-stream`). What is left is in
+  docs/JSON-MODE.md, "Left after this build".
+  Never tried in the running app with real Claude Code (only the demo over fake-claude, for typing).
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 

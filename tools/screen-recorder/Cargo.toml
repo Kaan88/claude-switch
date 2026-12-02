@@ -13,7 +13,11 @@ mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f7
 # Only for `recorder compat`: its screen, and the check's summary and the transcripts' usage.
 ratatui = "=0.30.2"
 crossterm = "=0.29.0"
-serde_json = "=1.0.154"
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+# Only for `recorder stream`: the app's own launch code (which variables a child never gets).
+claude-switch-core = { path = "../../crates/core" }
+# Only for `recorder names` and `recorder stream-check`: the app's own parser and state machine.
+claude-switch-stream = { path = "../../crates/stream" }
 
 # A crate of its own: not part of the app's workspace or its release build.
 [workspace]

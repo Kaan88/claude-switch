@@ -28,6 +28,7 @@ mod shortcuts;
 #[cfg(test)]
 mod shots;
 pub(super) mod side;
+pub(crate) mod stream;
 pub(super) mod submission;
 mod terminal_card;
 mod undo;
@@ -41,6 +42,8 @@ pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
+#[cfg(test)]
+pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 pub use shortcuts::MenuMode;
 
@@ -83,6 +86,10 @@ pub enum Reason {
     /// be the end of the blocked-calls list's footer, its start scrolled off
     /// (`question::screens::BlockedSeen::Cut`).
     ShortTerminal,
+    /// A stream tab's Claude Code has not answered `initialize` yet, or follows a reset.
+    Starting,
+    /// A stream tab's rewind is on its way: the conversation may change under the message.
+    Rewinding,
 }
 
 impl Reason {
@@ -106,6 +113,8 @@ impl Reason {
             Self::ShortTerminal => {
                 "Claude Code's terminal is too short for Chat to read what is above its input. Make the terminal taller, or send this message from the terminal."
             }
+            Self::Starting => "Starting Claude Code…",
+            Self::Rewinding => "Rewinding…",
         }
     }
 
@@ -387,6 +396,11 @@ pub struct Chat {
     send_now: Option<Instant>,
     /// What the last refused Send now said, which its next success takes back.
     send_now_refused: Option<&'static str>,
+    /// A JSON tab's queued messages (`stream::sync_queued`), whether its version offers Send now,
+    /// and the uuids of the bubbles the last frame drew: a click acts on what it showed.
+    pub(crate) stream_queued: Vec<queued::StreamQueued>,
+    pub(crate) stream_send_now: bool,
+    pub(crate) queued_painted: Vec<String>,
     image_wait: Option<ImageWait>,
     clipboard_offer: Option<ClipboardOffer>,
     clipboard_restore: clipboard::RestoreReport,
@@ -438,6 +452,9 @@ pub struct Chat {
     /// A message or command Chat submitted: the output it was written after, and when.
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
+    /// A stream tab's gate, from its session (`stream::drain`); `decision` answers with it and
+    /// reads no screen. `None` for every other tab.
+    pub(crate) stream_gate: Option<(Gate, Option<Reason>)>,
     /// The turn the composer's Stop was last drawn for: its click stops that turn only.
     stop_turn: Option<crate::view::working::Turn>,
     demo: bool,
@@ -848,6 +865,9 @@ impl Chat {
     }
 
     fn decision(&self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) -> (Gate, Option<Reason>) {
+        if let Some(gate) = self.stream_gate {
+            return gate;
+        }
         let modes = term.screen.modes();
         if self.identity_unverified {
             return (Gate::Check, Some(Reason::Identity));

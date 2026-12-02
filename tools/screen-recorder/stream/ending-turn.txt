@@ -1,0 +1,12 @@
+# Closing stdin during a turn with a foreground Bash running: exit, time, what is left.
+#: args --model haiku --allowedTools Bash(sleep:*)
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Run the Bash command "sleep 33" in the foreground (not in the background), then reply with exactly the word done.
+need assistant~"tool_use" 120000
+sleep 3000
+procs during
+find during sleep 33
+close 20000
+find after sleep 33
+tscopy ending-turn

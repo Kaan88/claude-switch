@@ -427,6 +427,17 @@ impl Marks {
         true
     }
 
+    /// Session `id` was opened in a tab by Switch in JSON mode (docs/JSON-MODE.md, "The session
+    /// list"): its transcript starts with `entrypoint:"sdk-cli"`, which alone would list it as a
+    /// worker. Whether the mark is (now) set.
+    pub fn set_opened_in_tab(&mut self, id: &str, file: &Path) -> bool {
+        self.opened_in_tab(id) || self.session(id, file, "openedInTab", json!(true))
+    }
+
+    pub fn opened_in_tab(&self, id: &str) -> bool {
+        self.data["sessions"][id]["openedInTab"] == true
+    }
+
     pub fn rename(&mut self, id: &str, file: &Path, name: &str) -> bool {
         self.session(id, file, "name", json!(name.trim()))
     }

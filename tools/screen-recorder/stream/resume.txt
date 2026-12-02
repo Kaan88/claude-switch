@@ -1,0 +1,13 @@
+# A stream session resumed in a stream process (--resume): the first init, and a fork.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Reply with exactly the word first.
+expect result 120000
+resume
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m2 Reply with exactly the word second.
+expect result 120000
+quiet 1500 8000
+tscopy resume

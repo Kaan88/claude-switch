@@ -71,6 +71,9 @@ struct Entry {
     /// draft it held: the id is the one the tab was opened with or last verified as. Rows without
     /// the mark are verified (or, for a new conversation, have no session).
     unverified: bool,
+    /// The engine the tab ran in (`stream_tab::SavedEngine`, docs/JSON-MODE.md "Settings"); a row
+    /// without it follows the setting and its layout.
+    engine: Option<crate::stream_tab::SavedEngine>,
 }
 
 /// How long an ended tab stays in the saves made while the window runs: long enough for the
@@ -178,6 +181,7 @@ impl Entry {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         }
     }
 }
@@ -219,6 +223,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     draft: Some(draft),
                     opencode: false,
                     offered: offered_of(&row),
+                    engine: row.get("engine").and_then(crate::stream_tab::SavedEngine::read),
                     ..Entry::opencode(cwd, active)
                 });
             }
@@ -239,6 +244,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     rename: rename_from(&row),
                     offered: offered_of(&row),
                     unverified: row["unverified"].as_bool() == Some(true),
+                    engine: row.get("engine").and_then(crate::stream_tab::SavedEngine::read),
                 },
             )
         })
@@ -279,6 +285,9 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 }
                 if row.unverified && !row.opencode && !row.id.is_empty() {
                     v["unverified"] = json!(true);
+                }
+                if let Some(engine) = row.engine.filter(|_| !row.opencode) {
+                    v["engine"] = json!(engine.key());
                 }
                 Some(v)
             })
@@ -331,6 +340,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             rename,
             offered: 0,
             unverified: false,
+            engine: crate::stream_tab::SavedEngine::of(t),
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -352,6 +362,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             draft: Some(draft),
             opencode: false,
             unverified: true,
+            engine: crate::stream_tab::SavedEngine::of(t),
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -371,6 +382,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             panes: crate::panes::saved::save(&t.panes),
             draft: Some(draft),
             opencode: false,
+            engine: crate::stream_tab::SavedEngine::of(t),
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -657,6 +669,7 @@ impl AppState {
                     rename: None,
                     offered: 0,
                     unverified: false,
+                    engine: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -939,9 +952,12 @@ impl AppState {
     }
 
     fn try_restore(&mut self, item: &Entry, session: &Session) {
+        // A JSON-mode tab follows its saved engine and starts when first shown (`stream_tab`).
+        self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
         let result = self
             .prepare_resume(session, &item.account, App::Cli)
             .and_then(|launch| self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true));
+        self.streams.restoring = None;
         let id = match result {
             Ok((Ok(id), history)) => {
                 if let Err(error) = history {
@@ -1004,10 +1020,12 @@ impl AppState {
     /// A new conversation that had only a draft: a new session starts in its folder as its
     /// account, as from New session, and the draft goes back into its box. Nothing is sent.
     fn restore_fresh(&mut self, item: &Entry) {
+        self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
         let started = self
             .source
             .new_session(&self.config, &item.account, App::Cli, &item.cwd)
             .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true));
+        self.streams.restoring = None;
         let id = match started {
             Ok((Ok(id), _)) => id,
             Ok((Err(e), _)) => {
@@ -1232,6 +1250,7 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -1301,6 +1320,7 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -1334,6 +1354,7 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -1365,6 +1386,7 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -1499,6 +1521,7 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -1550,6 +1573,7 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -1665,7 +1689,19 @@ mod tests {
             rename: None,
             offered: 0,
             unverified: false,
+            engine: None,
         }
+    }
+
+    #[test]
+    fn the_engine_a_tab_ran_in_is_saved_and_a_row_without_it_reads_as_none() {
+        use crate::stream_tab::SavedEngine;
+        let json = Entry { engine: Some(SavedEngine::Json), ..entry(A) };
+        let terminal = Entry { engine: Some(SavedEngine::Terminal), ..entry(B) };
+        let text = encode([json.clone(), terminal.clone()]);
+        assert_eq!(decode(&text), [json, terminal]);
+        assert!(!encode([entry(A)]).contains("engine"), "no engine: no key, as older builds wrote");
+        assert_eq!(decode(&encode([entry(A)]))[0].engine, None);
     }
 
     #[test]

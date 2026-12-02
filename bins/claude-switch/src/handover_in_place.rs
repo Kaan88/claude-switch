@@ -310,6 +310,8 @@ impl AppState {
                 tab.resume_id.as_deref() == Some(session)
                     && tab.term.running()
                     && tab.pane.is_some()
+                    // A JSON tab whose process has started (`in_place::stream`).
+                    && tab.stream.as_ref().is_none_or(|st| st.waiting.is_none() && !st.ended)
                     && tab.in_place.is_none()
                     && account.is_none_or(|a| tab.account.as_deref() == Some(a))
             })
@@ -421,6 +423,10 @@ impl AppState {
 
     /// Brings the tab of a starting handover to the front, in the Chat view.
     pub(crate) fn show_in_place_tab(&mut self, tab: u64) {
+        // A JSON tab's handover needs no tab in front: it never takes the view from the user.
+        if self.tabs.get(tab).is_some_and(|t| t.stream.is_some()) {
+            return;
+        }
         self.show_tab(tab);
         // Chat for this tab only; the saved default for new tabs stays as it was.
         self.set_shown_tab_chat(true);

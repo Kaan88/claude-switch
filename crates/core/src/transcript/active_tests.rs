@@ -93,6 +93,37 @@ fn the_turns_a_rewind_replaced_go_once_the_next_prompt_is_written() {
     assert_eq!(texts(&Reader::open(&path, 1 << 20).unwrap()), ["> one", "first", "> two again", "second again"]);
 }
 
+/// A rewind by request in JSON mode, as 2.1.333 writes it: a `last-prompt` record naming the kept
+/// leaf (`fixtures/2.1.333/rewind`, the `rewound` transcript).
+fn rewound_to(leaf: &str, cut: &str) -> String {
+    line(
+        json!({"type":"last-prompt","lastPrompt":"two","leafUuid":leaf,"explicit":true,"rewound":true,"cutUuid":cut,"sessionId":"s"}),
+    )
+}
+
+#[test]
+fn a_rewind_by_request_hides_the_replaced_turns_at_once_and_the_next_prompt_keeps_them_hidden() {
+    let folder = Folder::new("rewound");
+    let path = folder.0.join("s.jsonl");
+    fs::write(&path, two_turns()).unwrap();
+    let mut reader = Reader::open(&path, 1 << 20).unwrap();
+    // The turn's own bookkeeping names the newest leaf and changes nothing.
+    append(&path, &line(json!({"type":"last-prompt","lastPrompt":"two","leafUuid":"a2","sessionId":"s"})));
+    assert!(!reader.poll().unwrap().branch_changed);
+    append(&path, &rewound_to("a1", "u2"));
+    let changes = reader.poll().unwrap();
+    assert!(changes.branch_changed, "the shown items are rebuilt");
+    assert_eq!(texts(&reader), ["> one", "first"]);
+    append(&path, &prompt("u3", Some("a1"), "two again"));
+    reader.poll().unwrap();
+    assert_eq!(texts(&reader), ["> one", "first", "> two again"]);
+    assert_eq!(texts(&Reader::open(&path, 1 << 20).unwrap()), ["> one", "first", "> two again"]);
+    // A rewind record naming a leaf that is not loaded changes nothing.
+    append(&path, &rewound_to("not-loaded", "u3"));
+    assert!(!reader.poll().unwrap().branch_changed);
+    assert_eq!(texts(&reader), ["> one", "first", "> two again"]);
+}
+
 #[test]
 fn a_rewind_to_the_first_prompt_hides_the_whole_earlier_conversation() {
     let folder = Folder::new("first");

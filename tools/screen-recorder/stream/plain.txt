@@ -1,0 +1,14 @@
+# One plain message: the initialize reply, the first init, the result, the live record, the
+# process tree, and the clean end by closing stdin at rest. One model request.
+#: args --model haiku
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+procs start
+live start
+say m1 Reply with exactly the word pong and nothing else.
+expect result 120000
+quiet 1500 10000
+tscopy plain
+live after
+procs idle
+close 15000
