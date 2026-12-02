@@ -450,12 +450,12 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Next release (after 0.1.11)
 
-- **Chat over Claude Code's JSON mode: dropped** (owner, 2026-12-02). Designed and reviewed
-  (docs/JSON-MODE.md), then dropped: Chat would lose sending a message to a running subagent (no
-  equivalent in the protocol), and the measured memory per session is the same. The effort goes
-  into the terminal-driven Chat instead. Worth taking from the design anyway: restored tabs that
-  start only when shown, and one program handle per tab in place of the scattered
-  `term.running()` calls (both in JSON-MODE.md).
+- **Chat over Claude Code's JSON mode** (owner, 2026-12-02: for the next release; default only
+  once fully built). The design is docs/JSON-MODE.md (Fable, attacked by Opus, revised); its status
+  line holds the owner's answers. First: Stage 0, recording the protocol through Switch's own launch,
+  including whether a stream session receives messages from other sessions. Lost in Chat: only the
+  direct box into a running subagent (the user asks the main agent instead). Not a memory fix
+  (measured); restored tabs that start only when shown are.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; evidence only, nothing changed yet)
 
