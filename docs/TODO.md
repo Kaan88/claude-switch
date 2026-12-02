@@ -2463,3 +2463,15 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   `editor_drag` anyway.
 - Tests: the badge test rebuilds the badge with the same formula (no geometry check); nothing covers the Session
   view tabs after the move to `Segment`, its details scrollbar, a drag ended by a tab switch, or the hover widening.
+
+## Left from the JSON tab fixes review
+
+- Use `std::path::absolute` on non-verbatim folder paths (`recent_folders.rs:80`). A path ending in a dot or
+  space, or containing `..`, can pass `is_dir` but give the child a different folder spelling and slug.
+- Check the slug for a UNC share root against a real Claude Code run. Switch gives `\\server\share` the slug
+  `--server-share-` (`view/model.rs:1011`).
+- Check verbatim volume paths: Switch no longer strips the prefix from `\\?\Volume{…}`.
+- Delete the closed-request marker with the session or prune old markers at startup. It is removed only on
+  reopen; if session identity is lost, it is filed under the tab's own ID.
+- Add tests that an explicit rename beats a live title and that opening another session does not show the
+  closed-request notice.
