@@ -690,8 +690,16 @@ impl AppState {
         // `/effort <level>` is never pasted (Send anyway, Send now, a held draft let go): Claude Code
         // would save the level as the account's default. It goes for this session only, as the
         // effort menu's (owner, 2026-12-02).
-        if let Some(level) = tab.pane.as_ref().and_then(|p| effort_step::level_line(&p.chat.editor.text)) {
-            return Self::chat_effort(tab, now, level, true);
+        if tab.stream.is_none()
+            && let Some(chat) = tab.pane.as_mut().map(|p| &mut p.chat).filter(|chat| !chat.shell_mode)
+        {
+            let line = chat.editor.text.clone();
+            if let Some(why) = effort_refusal(chat, &line) {
+                return chat.refused(why, None);
+            }
+            if let Some(level) = effort_step::level_line(&line) {
+                return Self::chat_effort(tab, now, level, true);
+            }
         }
         if tab.stream.is_some() {
             // A stream tab writes the message to Claude Code's stdin: no screen, no gate wait.
@@ -2489,6 +2497,16 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         }
     }
     true
+}
+
+/// Why `/effort …` from Chat's box (not in shell mode, a terminal tab) cannot go as it is: a level
+/// with attachments (as Send refuses them), or a word the panel has no level for, which Claude
+/// Code would save as the account's default.
+pub(in crate::view::chat) fn effort_refusal(chat: &Chat, line: &str) -> Option<&'static str> {
+    if effort_step::level_line(line).is_some() && !chat.chips.is_empty() {
+        return Some(attachment_refusal(&chat.chips, line).unwrap_or(effort_step::NO_ATTACHMENTS));
+    }
+    effort_step::saves_default(line).then_some(effort_step::SAVES_DEFAULT)
 }
 
 /// Whether the gate lets a command go now (`None`), else why not.

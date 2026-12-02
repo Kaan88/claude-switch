@@ -319,9 +319,15 @@ impl AppState {
         }
         // A level from Chat's box goes for this session only, as the effort menu's (owner,
         // 2026-12-02): Claude Code would save a typed one as the account's default.
-        if let Some(level) = super::submission::effort_step::level_line(line) {
-            Self::chat_effort(tab, now, level, from_editor);
-            return None;
+        if tab.stream.is_none() && !chat.shell_mode {
+            if let Some(why) = super::submission::effort_refusal(chat, line) {
+                chat.refused(why, None);
+                return None;
+            }
+            if let Some(level) = super::submission::effort_step::level_line(line) {
+                Self::chat_effort(tab, now, level, from_editor);
+                return None;
+            }
         }
         if let Some(action) = commands::confirm_name(line) {
             Some(Dialog::Confirm {

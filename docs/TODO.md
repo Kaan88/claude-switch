@@ -224,8 +224,14 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   encoded for the screen's modes; `/effort` matches in any case and spacing, and Send anyway or
   Send now never paste a level line. The handover's `/effort ultracode off` counts as sent only
   once written, its wait is renewed once, then the handover stops naming it; `effort-ultracode`
-  records it while already off (13 of 13, `effort-session` 3 of 3, no settings change). Not seen
-  in the running app.
+  records it while already off (13 of 13, `effort-session` 3 of 3, no settings change). Third
+  review: the queued step counted in the gate's lock, so a command the gate had parked (a model
+  chosen right after a turn) was refused and its refusal cleared by the effort's success. A queued
+  step now holds neither box nor gate and waits behind parked commands, the queue, other sends,
+  a reply being read and a running turn; it clears only its own line, never another's notice; a
+  level with attachments is refused as Send refuses it, a shell line is left a shell line,
+  `/effort auto` and other words that would save the default are refused, and an Esc the screen
+  refuses says to press it in the terminal. Not seen in the running app.
 - The `kweb` Haiku effort the first round's probe saved was carried by Switch's settings sync to
   the other three accounts at 10:10:21 on 2026-12-02; the owner's restore of `kweb` was carried to
   `idiot` and `kaankasim` at 11:29:30. At 11:32:30 the first account's `settings.json` also got

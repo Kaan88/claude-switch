@@ -4476,11 +4476,20 @@ a multiline numbered draft through the ordinary send gate.
 `settings.json`), and Switch's settings sync then carries it to every account. Chat's effort choices
 change the session only: the effort menu, and `/effort <level>` from Chat's box however it is sent
 (Send, Send anyway, Send now, a held draft let go; the name in any case, the words split on any
-whitespace, as Claude Code reads them), never paste the line. The choice waits until the gate lets
-a command go (another command of the chat still going, such as a model just chosen, a settling
-prompt, a turn; at most 10 s, then the gate's reason is said and nothing was typed); the step then
-types `/effort` itself, with its own lock lifted for that one call, never through the gate's own
-command wait (which its lock would refuse: review of 2026-12-02). Once `/effort` is echoed and
+whitespace, as Claude Code reads them), never paste the line. With attachments the line is refused
+as Send refuses any command with them; in shell mode it is a shell line and goes as one; and an
+`/effort` word the panel has no level for (`auto`, say), which Claude Code would save as the
+account's default, is refused with that reason (`/effort` alone and `/effort ultracode [on|off]`
+are Claude Code's own and go as typed; a JSON tab sends any of them as text, print mode applying
+them for the session). A chosen level first waits as a queued step, which holds neither the box
+(typing goes on) nor the gate: it waits behind the gate's own parked command (a model chosen right
+after a turn), a queued message, any other send or command still going, a command's reply still
+being read and a running turn, all of which go first (third review of 2026-12-02: the queued step
+had made the gate refuse a parked `/model`, and the effort's success then cleared that refusal).
+Its deadline (10 s) runs only while none of these holds it and the gate still refuses; then the
+gate's reason is said and nothing was typed. The step then types `/effort` itself through the gate
+as any command (a line the gate would park after all is taken back and tried again), and leaves any
+notice of someone else's in the box as it was; from then on it holds the box until it ends. Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
 one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the
 terminal's modes), each once the screen shows the last, presses `s` ("s to use this session only")
@@ -4491,7 +4500,8 @@ toggled in the panel: Enter would then apply, never pressed) or no reply (3 s) e
 nothing applied, and the box says why. A screen Chat cannot read as the panel is closed with Esc
 only when it shows the panel's title or footer ("Chat could not read Claude Code's effort panel,
 so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
-terminal, press Esc there"). When the window takes no writes, the Esc waits for it rather than
+terminal, press Esc there"). An Esc the screen refuses is said as such ("Chat could not close
+Claude Code's effort panel. Press Esc in the terminal"). When the window takes no writes, the Esc waits for it rather than
 leave the panel open. Enter in the panel is never pressed: it saves the default. `effort-session` records
 the steps for each new Claude Code version. A JSON tab sends `/effort <level>` as text: print mode
 answers it "(this session only)" (recorded), and the chip reads the applied level from

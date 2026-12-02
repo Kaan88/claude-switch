@@ -264,3 +264,152 @@ fn send_anyway_or_send_now_never_pastes_an_effort_level() {
     assert!(f.chat().effort_step.is_some(), "the panel's way instead");
     assert!(f.chat().editor.text.is_empty(), "taken from the box");
 }
+
+#[test]
+fn a_model_picked_just_before_goes_first_and_the_effort_after_it() {
+    // Third review of 2026-12-02: the gate's own parked `/model` was refused by the queued step's
+    // lock and its error cleared by the effort's success, a model change lost without a word.
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    let second = std::time::Duration::from_secs(1);
+    let rule = "─".repeat(100);
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE); // A turn just ended: the prompt is settling.
+    let now = f.now;
+    AppState::submit_slash(f.tab(), now, "/model sonnet", false);
+    assert!(f.writes().is_empty(), "parked by the gate for the settling prompt");
+    AppState::chat_effort(f.tab(), now, "high", false);
+    assert_eq!(f.chat().error, None);
+    f.pass(second);
+    assert_eq!(f.writes(), [b"/model sonnet".to_vec()], "the model goes first: {:?}", f.chat().error);
+    assert_eq!(f.chat().error, None);
+    f.show(&format!("cursor 1 15\n{rule}\n❯ /model sonnet\n{rule}\n  ⏸ manual mode on"));
+    f.pass(second);
+    let written = f.writes();
+    assert!(written.iter().any(|w| w == b"\r") && !written.iter().any(|w| w == b"/effort"), "{written:?}");
+    f.show(&format!(
+        "cursor 3 2\n❯ /model sonnet\n  ⎿  Set model to Sonnet 5.5 (this session only)\n{rule}\n❯ \n{rule}\n  ⏸ manual mode on"
+    ));
+    let mut written = Vec::new();
+    for _ in 0..6 {
+        f.pass(second);
+        written.extend(f.writes());
+    }
+    assert!(written.iter().any(|w| w == b"/effort"), "then the effort: {written:?} {:?}", f.chat().error);
+    assert_eq!(f.chat().cli_report.model.as_deref(), Some("Sonnet 5.5"), "the model change was read, not lost");
+}
+
+#[test]
+fn a_queued_message_goes_at_its_time_and_the_effort_after_it_never_failing_meanwhile() {
+    use crate::view::chat::ChatPhase;
+    use crate::view::chat::tests::{running, send_held};
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    running(tab, now);
+    send_held(tab, now);
+    assert!(tab.pane.as_ref().unwrap().chat.queue.is_some());
+    writes(tab);
+    AppState::chat_effort(tab, now, "high", false);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.queue.is_some() && chat.editor.text == "next", "the queued draft is left alone");
+    // A long turn: the step waits behind the queue, no deadline runs out.
+    let later = now + QUEUE_WAIT * 3;
+    assert!(!AppState::advance_submission(tab, later, true));
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.effort_step.is_some() && chat.error.is_none(), "{:?}", chat.error);
+    assert!(writes(tab).is_empty());
+    // The turn ends: the message goes first.
+    tab.pane.as_mut().unwrap().model.chat.latest = Some((120, ChatPhase::EndTurn));
+    AppState::advance_submission(tab, later, true);
+    let first = writes(tab);
+    assert!(first.iter().any(|w| w == b"\r"), "the queued message went: {first:?}");
+    assert!(!first.iter().any(|w| w == b"/effort"), "not before it");
+    assert!(tab.pane.as_ref().unwrap().chat.queue.is_none());
+    // Then the effort, once nothing else of the chat goes: the message's own turn over, as the
+    // window's tick reads the gate (`advance_submission` alone does not).
+    {
+        let pane = tab.pane.as_mut().unwrap();
+        pane.model.chat.prompt = Some(130);
+        pane.model.chat.latest = Some((140, ChatPhase::EndTurn));
+        pane.chat.last_gate = Some(crate::view::chat::Gate::Ready);
+    }
+    let mut then = Vec::new();
+    for n in 1..6 {
+        let at = later + std::time::Duration::from_secs(n);
+        tab.pane.as_mut().unwrap().chat.last_output = Some(at - crate::view::chat::QUIET);
+        AppState::advance_submission(tab, at, true);
+        then.extend(writes(tab));
+    }
+    assert!(then.iter().any(|w| w == b"/effort"), "{then:?} {:?}", tab.pane.as_ref().unwrap().chat.error);
+}
+
+#[test]
+fn a_queued_step_leaves_the_box_free_and_someone_elses_notice_in_place() {
+    use crate::view::chat::question::screens::recorded::PLAIN_TYPED;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_TYPED); // Text on Claude Code's input: no command can go yet.
+    f.pass(std::time::Duration::from_secs(1));
+    f.chat().error = Some("Claude Code did not report a model change. Check the terminal.");
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    assert!(!f.chat().locked() && f.chat().waiting().is_none(), "the box takes typing");
+    assert_eq!(f.chat().error, Some("Claude Code did not report a model change. Check the terminal."));
+    f.chat().editor.insert("still typing");
+    assert_eq!(f.chat().editor.text, "still typing");
+}
+
+#[test]
+fn a_level_line_with_attachments_or_in_shell_mode_and_a_default_saving_word_never_go_as_text() {
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(std::time::Duration::from_secs(1));
+    let now = f.now;
+    // Attachments: refused as Send refuses them, nothing typed, the draft kept.
+    f.chat().chips.push(crate::view::chat::Chip::Path("C:/notes.md".into()));
+    f.chat().editor.set("/effort high".into());
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.writes().is_empty() && f.chat().effort_step.is_none());
+    assert!(f.chat().error.is_some_and(|e| e.contains("attachment")), "{:?}", f.chat().error);
+    assert_eq!(f.chat().editor.text, "/effort high");
+    f.chat().chips.clear();
+    // `/effort auto`, or any word the panel has no level for: it would save the default.
+    for line in ["/effort auto", "/Effort  medium-ish"] {
+        f.chat().error = None;
+        f.chat().editor.set(line.into());
+        AppState::chat_send(f.tab(), now, true);
+        assert_eq!(f.chat().error, Some(SAVES_DEFAULT), "{line}");
+        assert!(f.writes().is_empty());
+        assert!(AppState::prepare_slash(f.tab(), now, line, true).is_none());
+        assert_eq!(f.chat().error, Some(SAVES_DEFAULT));
+        assert!(f.writes().is_empty() && f.chat().effort_step.is_none());
+    }
+    // Claude Code's own session switches are no default.
+    assert!(
+        !saves_default("/effort ultracode") && !saves_default("/effort ultracode off") && !saves_default("/effort")
+    );
+    // Shell mode: a shell line, never the panel's way.
+    f.chat().error = None;
+    f.chat().shell_mode = true;
+    f.chat().editor.set("/effort high".into());
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.chat().effort_step.is_none());
+}
+
+#[test]
+fn an_esc_the_screen_refuses_says_to_press_it_in_the_terminal() {
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    // The panel's footer on the alternate screen: Chat writes no key there.
+    let odd = "cursor 3 2\n@modes paste alt\n  Effort\n\n  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel";
+    tab.term.screen = recorded(odd);
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    writes(tab);
+    assert!(advance(tab, now + OPEN_WAIT, true));
+    assert!(writes(tab).is_empty());
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(ESC_REFUSED));
+}

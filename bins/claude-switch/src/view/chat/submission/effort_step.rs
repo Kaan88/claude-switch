@@ -32,8 +32,6 @@ const MAX_PRESSES: u8 = 8;
 const SESSION: &[u8] = b"s";
 const ESC: &[u8] = b"\x1b";
 
-pub(in crate::view::chat) const NOT_FREE: &str =
-    "Claude Code's prompt did not take /effort in time, so the effort was not changed.";
 /// No panel Chat can read, and nothing on the screen like one: it may not have opened, or look
 /// otherwise. Nothing is pressed (Esc could act on another screen).
 pub(in crate::view::chat) const UNREADABLE: &str = "Chat could not read Claude Code's effort panel. If it is open in the terminal, press Esc there; nothing was changed.";
@@ -46,6 +44,14 @@ pub(in crate::view::chat) const NOT_MOVED: &str =
     "The effort could not be moved in Claude Code's panel, so it was closed without a change.";
 pub(in crate::view::chat) const NOT_CONFIRMED: &str =
     "Claude Code did not confirm the effort for this session. Check the terminal.";
+pub(in crate::view::chat) const ESC_REFUSED: &str =
+    "Chat could not close Claude Code's effort panel. Press Esc in the terminal; nothing was changed.";
+/// `/effort <word>` for a word the panel has no level for (`auto`, say): typed, Claude Code would
+/// save it as the account's default for new sessions.
+pub(in crate::view::chat) const SAVES_DEFAULT: &str = "That /effort would change the account's default for new sessions. Choose a level from the Effort menu, which sets it for this session only.";
+/// `/effort <level>` with attachments, which it would take as its argument.
+pub(in crate::view::chat) const NO_ATTACHMENTS: &str =
+    "/effort takes no attachments. Remove them to set the effort for this session.";
 pub(in crate::view::chat) const IN_PROGRESS: &str = "An effort change is already on its way to Claude Code.";
 
 /// A level being set in the panel: its index in `EFFORT`, where it stands, until when.
@@ -82,6 +88,13 @@ impl EffortStep {
         self.due
     }
 
+    /// The step holds the box and the gate (it counts in `waiting` and `locked`): from the moment
+    /// `/effort` was typed. A queued step does not: it waits behind the gate's own parked command
+    /// and the queue, and the box stays free for typing (review of 2026-12-02).
+    pub(in crate::view::chat) fn holds(&self) -> bool {
+        self.stage != Stage::Queued
+    }
+
     /// What the box says while it waits.
     pub(in crate::view::chat) fn notice(&self) -> &'static str {
         match self.stage {
@@ -99,6 +112,18 @@ pub(in crate::view::chat) fn level_line(line: &str) -> Option<&'static str> {
     let (name, arg) = (words.next()?, words.next()?);
     (name.eq_ignore_ascii_case("/effort") && words.next().is_none()).then_some(())?;
     EFFORT.iter().copied().find(|level| arg.eq_ignore_ascii_case(level))
+}
+
+/// `/effort <word>` from Chat's box that is neither a level of the panel (`level_line`) nor Claude
+/// Code's own session switches (`/effort ultracode [on|off]`, `/effort` alone, its panel): in a
+/// terminal tab it would save the account's default (`/effort auto` clears it), so it is refused.
+pub(in crate::view::chat) fn saves_default(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    if !words.next().is_some_and(|name| name.eq_ignore_ascii_case("/effort")) {
+        return false;
+    }
+    let rest: Vec<&str> = words.collect();
+    !rest.is_empty() && level_line(line).is_none() && !super::report::ultracode_args(&rest.join(" "))
 }
 
 /// Claude Code's reply to `s` at `level` (2.1.333): "Set effort level to high (this session
@@ -128,9 +153,14 @@ impl AppState {
         if chat.effort_step.is_some() {
             return chat.refused(IN_PROGRESS, None);
         }
-        chat.error = None;
         if from_editor {
-            chat.submitted();
+            // The line goes this way: off the box (and out of the queue, when it was the queued
+            // draft). Nothing else of the chat is touched, its notice included.
+            chat.editor.set(String::new());
+            chat.editor.clear_history();
+            chat.commands.open = false;
+            chat.recall.end();
+            chat.queue = None;
         }
         chat.effort_step = Some(EffortStep {
             level: index,
@@ -227,35 +257,49 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     }
 }
 
-/// `/effort` still to be typed: typed through the gate as any command once it lets one go, with
-/// the step's own lock lifted for that one call. A line the gate would park for a settling
-/// prompt is taken back: the step tries again itself, until its deadline.
+/// `/effort` still to be typed. The step waits behind whatever else of the chat goes first: a
+/// command the gate parked for a settling prompt, a queued message, any send or command still
+/// going, a command's reply still being read, a running turn; its deadline runs only while none of
+/// these holds it and the gate still refuses (a screen it cannot read). Then `/effort` goes through
+/// the gate as any command. A line the gate would park after all is taken back and tried again,
+/// and a notice of someone else's in the box is left as it was.
 fn queued(tab: &mut Tab, step: EffortStep, now: Instant, may_write: bool) -> bool {
-    let chat = &mut tab.pane.as_mut().unwrap().chat;
-    chat.effort_step = None;
-    // Another send or command of this chat still going (a model just chosen, a queued message),
-    // or the gate not letting a command go yet (a settling prompt, a command Claude Code has yet
-    // to take, a turn): wait, and at the deadline say why.
-    let busy = chat.locked();
-    let blocked = if busy { None } else { blocked(tab, now, Intent::Slash) };
-    if !may_write || busy || blocked.is_some() {
-        let chat = &mut tab.pane.as_mut().unwrap().chat;
-        if now >= step.due {
-            chat.refused(blocked.unwrap_or(NOT_FREE), None);
-            return true;
-        }
-        chat.effort_step = Some(step);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    let behind = chat.staging.command.is_some()
+        || chat.queue.is_some()
+        || chat.locked()
+        || chat.cli_report.tracking
+        || chat.last_gate == Some(crate::view::chat::Gate::Running);
+    let keep = |tab: &mut Tab, step: EffortStep| tab.pane.as_mut().unwrap().chat.effort_step = Some(step);
+    if behind || !may_write {
+        keep(tab, EffortStep { due: now + QUEUE_WAIT, ..step });
         return false;
     }
+    if let Some(why) = blocked(tab, now, Intent::Slash) {
+        if now >= step.due {
+            let chat = &mut tab.pane.as_mut().unwrap().chat;
+            chat.effort_step = None;
+            chat.refused(why, None);
+            return true;
+        }
+        keep(tab, step);
+        return false;
+    }
+    let before = tab.pane.as_ref().unwrap().chat.error;
     AppState::submit_slash(tab, now, "/effort", false);
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     if chat.take_parked_command() {
         // The prompt went busy in between: not typed, tried again.
+        chat.error = before;
         chat.effort_step = Some(step);
         return false;
     }
-    if chat.error.is_some() {
+    if chat.error.is_some() && chat.error != before {
         return true; // Refused by the gate, and said: nothing was typed.
+    }
+    // A notice that was up before (a refused command of the user's, say) stays.
+    if chat.error.is_none() {
+        chat.error = before;
     }
     chat.effort_step = Some(EffortStep { stage: Stage::Opening, due: now + OPEN_WAIT, ..step });
     true
@@ -275,12 +319,12 @@ fn fail(tab: &mut Tab, why: &'static str, may_write: bool) {
 }
 
 fn close(tab: &mut Tab, why: &'static str) {
-    if effort_panel_shown(&tab.term.screen) {
-        let _ = panel_key(tab, ESC);
-    }
+    // An Esc the screen refuses (a dialog came over it, the terminal ended) leaves the panel
+    // open: then the box says so, not that it was closed.
+    let refused = effort_panel_shown(&tab.term.screen) && panel_key(tab, ESC).is_err();
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     chat.effort_step = None;
-    chat.refused(why, None);
+    chat.refused(if refused { ESC_REFUSED } else { why }, None);
 }
 
 #[cfg(test)]
