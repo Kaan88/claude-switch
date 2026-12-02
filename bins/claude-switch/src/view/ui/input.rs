@@ -1038,6 +1038,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_messages_time_shows_and_hides_with_its_buttons() {
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let source = crate::view::model::Source::File(demo.path().into());
+        let (wake, events) = std::sync::mpsc::channel();
+        let mut model = Model::new(source, demo.cwd().into(), move || {
+            let _ = wake.send(());
+        });
+        model.poll();
+        events.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert!(model.collect());
+        let (w, h) = (800u32, 2400u32);
+        let area = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let mut gfx = Gfx::new();
+        let mut draw = |ui: &mut Ui, model: &mut Model, mouse: (f32, f32)| {
+            let mut bmp = Bitmap::new(w, h);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                ui.draw(&mut p, &mdshared_ui::theme::DARK, area, model, mouse, Instant::now(), false);
+            }
+            bmp
+        };
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        draw(&mut ui, &mut model, (-1.0, -1.0));
+        let (x, y) = ui.prompt_point().unwrap();
+        ui.moved(x, y);
+        let pointed = draw(&mut ui, &mut model, (x, y));
+        // Under your bubble the time comes first, just left of the first button (Copy).
+        let Some(Action::Rewind(prompt)) =
+            ui.hits.iter().find(|(_, a)| matches!(a, Action::Rewind(_))).map(|(_, a)| a.clone())
+        else {
+            panic!("the pointed prompt has Rewind")
+        };
+        let r = ui.hits.iter().find(|(_, a)| *a == Action::CopyMessage(prompt)).unwrap().0;
+        let crop = |bmp: &Bitmap| {
+            let (x0, x1) = ((r.x - 34.0) as usize, (r.x - 8.0) as usize);
+            let rows = (r.y as usize + 4)..(r.bottom() as usize - 4);
+            rows.flat_map(|y| bmp.pixels[(y * w as usize + x0) * 4..(y * w as usize + x1) * 4].to_vec())
+                .collect::<Vec<u8>>()
+        };
+        let ink = |pixels: &[u8]| pixels.chunks(4).any(|px| px != &pixels[..4]);
+        assert!(ink(&crop(&pointed)), "the pointed prompt's time is drawn with its buttons");
+        ui.moved(-1.0, -1.0);
+        let away = draw(&mut ui, &mut model, (-1.0, -1.0));
+        assert!(!ink(&crop(&away)), "away from it, neither its buttons nor its time");
+    }
+
     fn long_reply() -> (crate::demo::Transcript, Model) {
         let demo = crate::demo::Transcript::new_long_reply().unwrap();
         let (wake, events) = std::sync::mpsc::channel();

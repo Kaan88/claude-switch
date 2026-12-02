@@ -10,6 +10,9 @@
 - **A handover no longer steals the focus.** A handover from `/switch-compact`, `compact --open` or
   the automatic handover's agent flashes Switch's taskbar button (and shows a tray notice while
   Switch is hidden in the tray) instead of bringing the window to the front over other apps.
+- **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
+  now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
+  instead of always.
 - **Workflow runs sort in with the agents.** A running run is listed with the running agents, a
   finished one with the finished agents, without a heading of its own.
 - **Workflows and agents launched long ago keep their rows.** A workflow still running whose

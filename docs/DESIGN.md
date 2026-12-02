@@ -900,8 +900,9 @@ and over a message Copy message (its Markdown source). Selection Copy stays plai
 top-level code block of an answer has a **Copy** button for its code alone.
 In Chat a small, muted time sits under each prompt and answer with a valid transcript timestamp. It uses
 the local clock: hour and minute today, with the date on other days. Where there are buttons, the
-time comes first. Buttons sit under your messages and each turn's last answer, shown while the
-pointer is over the message or its footer and always under the newest answer, even while the
+time comes first. Buttons sit under your messages and each turn's last answer. The time and the
+buttons show together (owner, 2026-12-02: a time that never went away was noise): while the
+pointer is over the message or its footer, and always under the newest answer, even while the
 next prompt is waiting for an answer. In a narrow column the buttons can show just their icons.
 Their room is kept even when hidden, and the conversation scrolls through the full footer of its
 last message. A press on one conversation cannot activate a button in its replacement.

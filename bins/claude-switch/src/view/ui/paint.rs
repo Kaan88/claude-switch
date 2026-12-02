@@ -287,19 +287,21 @@ impl Ui {
                 let total = time_room + widths.iter().sum::<f32>() + gap;
                 // At the right under your bubble, at the left under an answer.
                 let mut x = if row.style == Style::Prompt { frame.right() - total } else { frame.x };
-                if let Some(time) = time {
+                // The time shows and hides with the buttons (owner, 2026-12-02): while the pointer
+                // is over the message or its footer, and always under the newest answer. Their room
+                // is kept while hidden.
+                let band = Rect::new(body.x, y, body.w, row.h + row.footer_room());
+                let shown = row.actions.is_some_and(|a| a.newest)
+                    || body.contains(mouse.0, mouse.1) && band.contains(mouse.0, mouse.1);
+                if let Some(time) = time.filter(|_| shown) {
                     let cy = top + super::rows::ACTION_H / 2.0;
                     let tx = if stacked && row.style == Style::Prompt { frame.right() - time_w.min(body.w) } else { x };
                     // The buttons' own muted ink, not raised for contrast: a time is a quiet aid
                     // that must not draw the eye from the conversation (owner, 2026-12-01).
                     p.text(Face::Ui, 11.0, tx, cy, &time, pal.muted, time_w.min(body.w));
-                    x += time_room;
                 }
-                // The time is always shown. Only the buttons depend on the pointer.
-                let band = Rect::new(body.x, y, body.w, row.h + row.footer_room());
-                if row.actions.is_some_and(|a| a.newest)
-                    || body.contains(mouse.0, mouse.1) && band.contains(mouse.0, mouse.1)
-                {
+                x += time_room;
+                if shown {
                     for ((icon, word, action), w) in buttons.into_iter().zip(widths) {
                         let r = Rect::new(x, top + row.footer_step(), w, super::rows::ACTION_H);
                         x += w + 2.0;

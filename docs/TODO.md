@@ -198,6 +198,14 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Chat's message time shows and hides with Copy and Branch** (reported after 0.1.11; done
+  2026-12-02 on `fixes-0112`). `ui/paint.rs` draws the time under the same condition as the
+  buttons (pointer over the message or its footer, or the newest answer); its room is kept while
+  hidden, so nothing moves. Decided: a message with a time and no buttons follows the same rule.
+  DESIGN updated. Test: `a_messages_time_shows_and_hides_with_its_buttons` (the pixels left of a
+  prompt's Copy have ink while it is pointed at and none away from it; fails on the old drawing).
+  Not seen in the running app.
+
 - **Workflow rows sorted in with the agents** (reported after 0.1.11; done 2026-12-02 on
   `fixes-0112`). The Agents page and Chat's Details list the running and waiting agents' cards,
   then the running workflow runs, then the finished agents, then the other runs (Completed, Failed,
@@ -677,13 +685,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   blank tab), and make a tab whose process still runs recover (re-attach or say so), and save
   such a tab once its id is known. Also: Switch had restarted at 22:56 (all other tabs resumed
   then).
-- **The message time beside Copy and Branch never disappears.** The owner means Chat's small time
-  under each prompt and answer (added in 0.1.10 with the message buttons). DESIGN ("In Chat a small,
-  muted time sits under each prompt and answer…") makes the time permanent and only the buttons
-  hover-only (shown while the pointer is over the message or its footer, and always under the
-  newest answer). Wanted: the time shows and hides with the buttons. Find the footer drawing in
-  Chat (the time comes first where there are buttons) and tie the time to the buttons' visibility;
-  update that DESIGN paragraph.
 - **Session list: the account dot shows only while a session runs (or is unseen).** `list.rs:359`
   draws the dot only `if flags.running || flags.unseen`, coloured by the tab's or running record's
   account. Wanted: the account dot always (for a stopped session, the account it last ran as:
