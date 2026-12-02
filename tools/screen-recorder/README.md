@@ -351,6 +351,15 @@ checked again on each run (and the job is red). A run
 that could not check anything (the key is refused, the check does not build, Claude Code does not
 start) is red and is tried again the next day.
 
+A version that passed whole (the marker's `ok`: screens, names and JSON recordings) is published
+for Switch's start-up update: the job `publish` adds it to `claude-code-ok.txt`, an asset of the
+newest release (`tools/write-claude-code-ok.ps1` keeps the newest 20, oldest first), which Switch
+reads at `https://github.com/<owner>/claude-switch/releases/latest/download/claude-code-ok.txt`
+without credentials; the release workflow carries the file on to each new release. A mismatch,
+an error, a version already checked (not recorded again) and a partial run (`only`) publish
+nothing. The step's script is run in the recorder's tests with a stand-in `gh`
+(`publishing_adds_the_passed_version_to_the_newest_releases_list`).
+
 It needs the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (a token made with `claude setup-token`)
 or, as the fallback, `ANTHROPIC_API_KEY`: on GitHub, Settings > Secrets and variables > Actions >
 New repository secret. The token is used whenever it is set. It is tied to the owner's Claude

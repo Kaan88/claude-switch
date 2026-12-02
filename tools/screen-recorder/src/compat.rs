@@ -1927,6 +1927,136 @@ mod tests {
         assert!(remember.contains("if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true'"));
     }
 
+    /// The publish job: only a whole run that passed, recorded and remembered, publishes.
+    #[test]
+    fn only_a_whole_run_that_passed_publishes_the_version_and_it_publishes_the_installed_one() {
+        let text = workflow();
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}"));
+        let publish = &text[at("\n  publish:")..];
+        let condition = publish.lines().find(|l| l.trim_start().starts_with("if:")).expect("a condition");
+        for part in ["needs.remember.result == 'success'", "needs.check.outputs.overall == 'ok'", "inputs.only == ''"] {
+            assert!(condition.contains(part), "{part}: {condition}");
+        }
+        assert!(publish.contains("needs: [check, remember]"));
+        // Remembered means recorded: a version already checked (not recorded again) publishes nothing.
+        let remember = &text[at("\n  remember:")..at("\n  publish:")];
+        assert!(remember.contains("needs.check.outputs.recorded == 'true' && inputs.only == ''"));
+        assert!(publish.contains("VERSION: ${{ needs.check.outputs.installed }}"));
+        assert!(publish.contains("contents: write") && !publish.contains("secrets."), "no secret but its own token");
+        // The release workflow carries the list on to each new release, never failing it.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+        let release = std::fs::read_to_string(&path).unwrap();
+        let carry = &release[release.find("Carry on the passed Claude Code versions").expect("a carry step")..];
+        assert!(carry.contains("continue-on-error: true") && carry.contains("--pattern claude-code-ok.txt"));
+    }
+
+    /// What the publish step does, run in PowerShell as the runner does (`$ErrorActionPreference`
+    /// set first, the last exit code returned), with a stand-in `gh` that serves `published` as
+    /// the newest release's file (`None`: it has none) and keeps what is uploaded.
+    fn publish(result: &str, version: &str, tag: &str, published: Option<&str>) -> (bool, Option<String>, String) {
+        let text = workflow();
+        let job = &text[text.find("\n  publish:").expect("the publish job")..];
+        let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-publish-{}-{nonce}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A stand-in for the three `gh release` calls the step makes.
+        let gh = r#"
+"$args" | Add-Content -LiteralPath $env:FAKE_LOG
+switch ($args[1]) {
+  'view' { if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 } }
+  'download' {
+    if ($args[2] -ne $env:FAKE_TAG) { exit 1 }
+    $out = $args[$args.IndexOf('--output') + 1]
+    if (Test-Path -LiteralPath $env:FAKE_PUBLISHED) { Copy-Item -LiteralPath $env:FAKE_PUBLISHED $out; exit 0 }
+    [Console]::Error.WriteLine('no asset'); exit 1
+  }
+  'upload' {
+    if ($args[2] -ne $env:FAKE_TAG -or $args -notcontains '--clobber') { exit 1 }
+    Copy-Item -LiteralPath $args[3] $env:FAKE_UPLOADED; exit 0
+  }
+}
+exit 2
+"#;
+        // A program of its own, as the real `gh` is (a script would run inside the step's shell).
+        std::fs::write(bin.join("gh-fake.ps1"), gh).unwrap();
+        std::fs::write(
+            bin.join("gh.cmd"),
+            "@pwsh -NoProfile -NonInteractive -File \"%~dp0gh-fake.ps1\" %*
+",
+        )
+        .unwrap();
+        let served = dir.join("published.txt");
+        if let Some(body) = published {
+            std::fs::write(&served, body).unwrap();
+        }
+        let file = dir.join("step.ps1");
+        let body = format!(
+            "$ErrorActionPreference = 'stop'\n{}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n",
+            script(step)
+        );
+        std::fs::write(&file, body).unwrap();
+        let uploaded = dir.join("uploaded.txt");
+        let path = std::env::join_paths(
+            std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        let out = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&file)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("PATH", path)
+            .env("RESULT", result)
+            .env("VERSION", version)
+            .env("RUNNER_TEMP", &dir)
+            .env("FAKE_TAG", tag)
+            .env("FAKE_LOG", dir.join("gh.log"))
+            .env("FAKE_PUBLISHED", &served)
+            .env("FAKE_UPLOADED", &uploaded)
+            .output()
+            .expect("pwsh runs the step's script");
+        let mut log = std::fs::read_to_string(dir.join("gh.log")).unwrap_or_default();
+        if !out.status.success() {
+            log.push_str(&String::from_utf8_lossy(&out.stdout));
+            log.push_str(&String::from_utf8_lossy(&out.stderr));
+        }
+        let up = std::fs::read_to_string(&uploaded).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.status.success(), up, log)
+    }
+
+    #[test]
+    fn publishing_adds_the_passed_version_to_the_newest_releases_list() {
+        // No list yet: it starts with this version.
+        let (ok, up, log) = publish("ok", "2.1.335", "v0.1.11", None);
+        assert!(ok, "{log}");
+        let up = up.expect("uploaded");
+        assert!(up.starts_with("claude-code-ok: 1\nupdated: "), "{up}");
+        assert!(up.ends_with("\nok: 2.1.335\n"), "{up}");
+        assert!(log.contains("release upload v0.1.11"), "{log}");
+        // A list: the version joins it, in order, each once; keys it does not know are dropped.
+        let old = "claude-code-ok: 1\nupdated: 2026-11-30\nok: 2.1.333\nok: 2.1.340\nlater: x\n";
+        let (ok, up, _) = publish("ok", "2.1.335", "v0.1.11", Some(old));
+        assert!(ok);
+        let up = up.unwrap();
+        let listed: Vec<&str> = up.lines().filter_map(|l| l.strip_prefix("ok: ")).collect();
+        assert_eq!(listed, ["2.1.333", "2.1.335", "2.1.340"]);
+        let (_, up, _) = publish("ok", "2.1.333", "v0.1.11", Some(old));
+        assert_eq!(up.unwrap().matches("ok: 2.1.333").count(), 1, "once");
+        // Not a pass: nothing is read or written.
+        let (ok, up, log) = publish("mismatch", "2.1.335", "v0.1.11", Some(old));
+        assert!(ok && up.is_none() && log.is_empty(), "{log}");
+        // No release to publish on: the step fails, and nothing is uploaded.
+        let (ok, up, _) = publish("ok", "2.1.335", "", None);
+        assert!(!ok && up.is_none());
+        // A list that does not read as its grammar is replaced by this version alone.
+        let (ok, up, _) = publish("ok", "2.1.336", "v0.1.11", Some("<html>not found</html>"));
+        assert!(ok);
+        let up = up.unwrap();
+        assert_eq!(up.lines().filter(|l| l.starts_with("ok: ")).collect::<Vec<_>>(), ["ok: 2.1.336"], "{up}");
+    }
+
     #[test]
     fn the_stamp_is_a_date_and_a_time() {
         let stamp = stamp();

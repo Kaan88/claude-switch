@@ -2642,6 +2642,40 @@ Left out because only a running Claude Code knows them: the model and permission
 session, whether MCP servers connect, a session's cost and context use, and `/stats`' token totals
 (they would need whole transcripts, not the bounded reads above). See TODO.md, item 81.
 
+## Claude Code updates at the start
+
+Chat reads Claude Code's screens and JSON stream, and Claude Code changes often. Its own updater
+is off (`DISABLE_AUTOUPDATER`, below); instead Switch installs, at its start and before it opens
+any tab, only a version the compatibility check (`.github/workflows/cli-compat.yml`) passed whole.
+
+### What the check publishes
+
+`claude-code-ok.txt`, UTF-8, LF, written by `tools/write-claude-code-ok.ps1`:
+
+    claude-code-ok: 1
+    updated: 2026-12-02
+    ok: 2.1.333
+    ok: 2.1.335
+
+`claude-code-ok: 1` first, then the passed versions as `ok:` lines, oldest first, the newest 20
+kept. Switch takes the newest and ignores keys it does not know (and `#` lines), so later keys
+break no older Switch. It is a file of its own, not a key of `hub.txt`: Hub's parser (the family's
+grammar `mdshared_app::update`) refuses unknown keys, and `hub.txt` is fixed per release while the
+passed versions change on their own schedule.
+
+Where (decided 2026-12-02): an asset of the newest release, so it sits beside `hub.txt` under one
+base address, `https://github.com/<owner>/claude-switch/releases/latest/download/`, readable
+without credentials (the repository is public). The workflow's job `publish` runs only after the
+marker was written (`remember`) with the overall result `ok`, never for a partial run (`only`); it
+downloads the file from the newest release (`gh release view`), adds the installed version and
+uploads it again (`--clobber`). The release workflow's last step carries the file from the release
+before to the new one (and keeps one the check already put there; it never fails the release). A
+file that does not read as the grammar is replaced by one with the passed version alone, with a
+warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
+file committed to a branch (the check would need write access to the code), a fixed release of
+its own (then not beside `hub.txt`). For the owner's Forgejo the two files are mirrored by hand or
+by a job of that server; this repository does not push there.
+
 ## Recent sessions and local marks
 
 Recent is the default. It sorts sessions across folders by activity, newest first, with local
