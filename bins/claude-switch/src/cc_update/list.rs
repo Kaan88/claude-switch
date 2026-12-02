@@ -14,8 +14,10 @@ pub const MAX_BYTES: usize = 16 * 1024;
 pub const FRESH_MS: u64 = 3 * 60 * 60 * 1000;
 
 /// The passed versions, oldest first, each once. The first line that says something must be
-/// `claude-code-ok: 1`; `ok:` lines name versions; other keys and `#` lines are skipped (a later
-/// writer may add keys). A list naming no version, or an `ok:` that is not a version, is refused.
+/// `claude-code-ok: 1`; `ok:` lines name versions; `withdrawn:` lines name versions taken back
+/// after they passed, which never count, wherever else they are named; other keys and `#` lines
+/// are skipped (a later writer may add keys). A list naming no version that counts, or an `ok:`
+/// or `withdrawn:` that is not a version, is refused.
 pub fn parse(bytes: &[u8]) -> Result<Vec<Version>, String> {
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
         .map_err(|_| "the list is not text".to_owned())?;
@@ -23,18 +25,21 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Version>, String> {
     if lines.next() != Some("claude-code-ok: 1") {
         return Err("the address did not give a list of checked versions".into());
     }
-    let mut versions = Vec::new();
+    let (mut versions, mut withdrawn) = (Vec::new(), Vec::new());
     for line in lines {
         let Some((key, value)) = line.split_once(':') else { continue };
-        if key.trim() == "ok" {
-            let v = Version::parse(value.trim()).map_err(|_| "the list names something that is not a version")?;
-            versions.push(v);
-        }
+        let into = match key.trim() {
+            "ok" => &mut versions,
+            "withdrawn" => &mut withdrawn,
+            _ => continue,
+        };
+        into.push(Version::parse(value.trim()).map_err(|_| "the list names something that is not a version")?);
     }
+    versions.retain(|v| !withdrawn.contains(v));
     versions.sort();
     versions.dedup();
     if versions.is_empty() {
-        return Err("the list names no version".into());
+        return Err("the list names no version that counts".into());
     }
     Ok(versions)
 }
@@ -161,6 +166,11 @@ mod tests {
         let text = "\u{feff}claude-code-ok: 1\nupdated: 2026-12-02\n# a note\nok: 2.1.340\nok: 2.1.333\nok: 2.1.333\nlater: x\n";
         assert_eq!(parse(text.as_bytes()).unwrap(), [v("2.1.333"), v("2.1.340")]);
         assert_eq!(parse(b"claude-code-ok: 1\r\nok: 2.1.335-beta.1\r\n").unwrap(), [v("2.1.335-beta.1")]);
+        // A withdrawn version never counts, before or after its `ok:` line.
+        let withdrawn = "claude-code-ok: 1\nwithdrawn: 2.1.335\nok: 2.1.333\nok: 2.1.335\n";
+        assert_eq!(parse(withdrawn.as_bytes()).unwrap(), [v("2.1.333")]);
+        assert!(parse(b"claude-code-ok: 1\nok: 2.1.335\nwithdrawn: 2.1.335\n").is_err(), "nothing left");
+        assert!(parse(b"claude-code-ok: 1\nok: 2.1.333\nwithdrawn: soon\n").is_err());
         for bad in [
             "",
             "<html>Not Found</html>",

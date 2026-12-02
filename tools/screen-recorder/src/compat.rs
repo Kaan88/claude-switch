@@ -2162,6 +2162,22 @@ exit 2
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A version withdrawn on the newest release never comes back from the lists of the releases
+    /// before it, and a version that passes again after it was withdrawn stays withdrawn.
+    #[test]
+    fn a_withdrawn_version_never_comes_back_when_publishing() {
+        let before = "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n";
+        let newest = "claude-code-ok: 1\nok: 2.1.333\nwithdrawn: 2.1.334\n";
+        let (ok, up, log) = publish("ok", "2.1.335", "v0.1.12", &[("v0.1.12", newest), ("v0.1.11", before)]);
+        assert!(ok, "{log}");
+        let up = up.unwrap();
+        let key = |k: &str| up.lines().filter_map(|l| l.strip_prefix(k)).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(key("ok: "), ["2.1.333", "2.1.335"]);
+        assert_eq!(key("withdrawn: "), ["2.1.334"], "kept, so later merges honour it too");
+        let (_, up, _) = publish("ok", "2.1.334", "v0.1.12", &[("v0.1.12", newest), ("v0.1.11", before)]);
+        assert!(!up.unwrap().contains("ok: 2.1.334"), "it passed again, and stays withdrawn");
+    }
+
     #[test]
     fn the_stamp_is_a_date_and_a_time() {
         let stamp = stamp();

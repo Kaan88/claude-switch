@@ -665,7 +665,17 @@ fn a_missing_program_is_offered_back_only_from_a_list_read_now_and_only_put_back
     std::fs::remove_dir_all(dir.join("mirror")).unwrap();
     let app = missing_window(&dir, base.clone());
     assert!(shown(&app).contains("Put back Claude Code 2.1.335"), "{}", shown(&app));
-    // ...but not one remembered from another address: only reinstalling is offered.
+    // A version the list read now names as withdrawn is never offered, though it is kept.
+    let gone = Scratch::created("cs-cc-missing-withdrawn");
+    kept(&gone, "2.1.333", Some("2.1.333"));
+    kept(&gone, "2.1.335", Some("2.1.335"));
+    let base = served(&gone, &["2.1.333", "2.1.335"]);
+    let list = "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.335\nwithdrawn: 2.1.335\n";
+    std::fs::write(gone.join("mirror").join(list::FILE), list).unwrap();
+    let app = missing_window(&gone, base);
+    let info = shown(&app);
+    assert!(info.contains("Put back Claude Code 2.1.333") && !info.contains("2.1.335"), "{info}");
+    // ...nor one remembered from another address: only reinstalling is offered.
     let app = missing_window(&dir, dir.join("elsewhere").display().to_string());
     let info = shown(&app);
     assert!(!info.contains("Put back") && info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");

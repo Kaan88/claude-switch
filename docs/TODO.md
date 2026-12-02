@@ -414,7 +414,8 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   passed, never a withdrawn one) and the reinstall command; a program that does not answer is only
   said once, nothing changed; `~/.local/bin` off the PATH is read directly; the lookup's 5 s cover
   only the lookup, and a given-up lookup writes nothing; the running check is off the window's
-  thread; a New session asked for during the check waits for the
+  thread; a version can be withdrawn (`withdrawn:` lines, `write-claude-code-ok.ps1 -Withdraw`,
+  honoured by the publish merge and never installed or offered); a New session asked for during the check waits for the
   tabs and anything over the window; the update's notices queue instead of replacing one another;
   publishing joins the lists of the five releases before the newest (a release made meanwhile has
   none yet). Each with a test (the job kill with a stand-in that leaves a process of its own).

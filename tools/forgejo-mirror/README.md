@@ -34,6 +34,12 @@ This repository is not on Forgejo: nothing here runs there. Set it up once:
    (with your user or organisation for `<owner>`; the trailing slash may be left or dropped).
    Switch then reads `…/raw/branch/main/claude-code-ok.txt`. It is read at the next start.
 
+## Withdrawing a version
+
+Nothing to do here: a version taken back is written into `claude-code-ok.txt` on GitHub as a
+`withdrawn:` line (claude-switch's docs/DESIGN.md, "Withdrawing a version"), and the mirror takes
+the new file at its next run, within 15 minutes.
+
 ## The token
 
 The commit is pushed with the workflow's automatic token (`secrets.GITHUB_TOKEN`, the same as

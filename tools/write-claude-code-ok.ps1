@@ -12,9 +12,12 @@
       updated: 2026-12-02
       ok: 2.1.333
       ok: 2.1.335
+      withdrawn: 2.1.334
 
   `claude-code-ok: 1` comes first; `ok:` lines name the passed versions, oldest first, at most
-  -Keep of them (the newest kept). Switch takes the newest; it ignores keys it does not know,
+  -Keep of them (the newest kept); `withdrawn:` lines name versions taken back after they passed
+  (-Withdraw): they are never listed as `ok:` again, by this run or any later one that merges this
+  file, and Switch never installs or offers them. Switch takes the newest; it ignores keys it does not know,
   so later keys can be added without breaking older Switches. A separate file and not a key of
   hub.txt: Hub's parser refuses unknown keys, and hub.txt is fixed per release.
 
@@ -23,14 +26,20 @@
   a list a new release has not received yet loses nothing. A missing or empty one is skipped; one
   that does not read as this grammar is skipped with a warning: a broken list must not stop a
   passed version from being published. Exits 1 with a message on stderr, writing nothing,
-  when -Version is not a version. Works in Windows PowerShell 5.1 and PowerShell 7.
+  when -Version or -Withdraw is not a version, or neither is given. Works in Windows PowerShell 5.1
+  and PowerShell 7.
 
 .EXAMPLE
   pwsh tools/write-claude-code-ok.ps1 -Version 2.1.335 -Existing old.txt -Out claude-code-ok.txt
+
+.EXAMPLE
+  Taking 2.1.335 back (docs/DESIGN.md, "Withdrawing a version"):
+  pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335 -Existing old.txt -Out claude-code-ok.txt
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Version,
+    [string]$Version = '',
+    [string[]]$Withdraw = @(),
     [string[]]$Existing = @(),
     [Parameter(Mandatory)][string]$Out,
     [ValidateRange(1, 200)][int]$Keep = 20,
@@ -41,7 +50,10 @@ $ErrorActionPreference = 'Stop'
 function Fail([string]$m) { [Console]::Error.WriteLine("write-claude-code-ok: $m"); exit 1 }
 
 $pattern = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
-if ($Version -notmatch $pattern) { Fail "version '$Version' is not X.Y.Z[-pre]" }
+$Withdraw = @($Withdraw | ForEach-Object { $_ -split '[;,]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+if ($Version -eq '' -and $Withdraw.Count -eq 0) { Fail 'give -Version, -Withdraw or both' }
+if ($Version -ne '' -and $Version -notmatch $pattern) { Fail "version '$Version' is not X.Y.Z[-pre]" }
+foreach ($w in $Withdraw) { if ($w -notmatch $pattern) { Fail "withdrawn version '$w' is not X.Y.Z[-pre]" } }
 if ($Date -eq '') { $Date = [DateTime]::UtcNow.ToString('yyyy-MM-dd') }
 if ($Date -notmatch '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$') { Fail "date '$Date' is not YYYY-MM-DD" }
 
@@ -74,28 +86,40 @@ function Compare-Version([string]$a, [string]$b) {
 }
 
 $versions = New-Object System.Collections.Generic.List[string]
+$withdrawn = New-Object System.Collections.Generic.List[string]
+foreach ($w in $Withdraw) { if (-not $withdrawn.Contains($w)) { $withdrawn.Add($w) } }
 $paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
 foreach ($path in $paths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
     $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path))
     $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
     $found = New-Object System.Collections.Generic.List[string]
+    $taken = New-Object System.Collections.Generic.List[string]
     $good = $lines.Count -gt 0 -and $lines[0] -eq 'claude-code-ok: 1'
     if ($good) {
         foreach ($line in ($lines | Select-Object -Skip 1)) {
             if ($line -match '^ok:\s*(\S+)$') {
                 $v = $Matches[1]
                 if ($v -match $pattern) { $found.Add($v) } else { $good = $false }
+            } elseif ($line -match '^withdrawn:\s*(\S+)$') {
+                $v = $Matches[1]
+                if ($v -match $pattern) { $taken.Add($v) } else { $good = $false }
             }
         }
     }
     if ($good) {
         foreach ($v in $found) { if (-not $versions.Contains($v)) { $versions.Add($v) } }
+        foreach ($v in $taken) { if (-not $withdrawn.Contains($v)) { $withdrawn.Add($v) } }
     } elseif ($text.Trim() -ne '') {
         Write-Host "::warning::A published claude-code-ok.txt ($([IO.Path]::GetFileName($path))) did not read as its grammar; it was left out."
     }
 }
-if (-not $versions.Contains($Version)) { $versions.Add($Version) }
+if ($Version -ne '' -and -not $versions.Contains($Version)) { $versions.Add($Version) }
+if ($Version -ne '' -and $withdrawn.Contains($Version)) {
+    Write-Host "::warning::Claude Code $Version passed, but it was withdrawn: it stays withdrawn."
+}
+# A withdrawn version never comes back, from any list merged here.
+$versions = @($versions | Where-Object { -not $withdrawn.Contains($_) })
 
 # Oldest first, each once, the newest $Keep kept.
 $sorted = New-Object System.Collections.Generic.List[string]
@@ -110,10 +134,18 @@ $sb = New-Object System.Text.StringBuilder
 $null = $sb.Append("claude-code-ok: 1`n")
 $null = $sb.Append("updated: $Date`n")
 foreach ($v in $sorted) { $null = $sb.Append("ok: $v`n") }
+$taken = New-Object System.Collections.Generic.List[string]
+foreach ($v in $withdrawn) {
+    $at = 0
+    while ($at -lt $taken.Count -and (Compare-Version $taken[$at] $v) -lt 0) { $at++ }
+    $taken.Insert($at, $v)
+}
+foreach ($v in $taken) { $null = $sb.Append("withdrawn: $v`n") }
 
 $outFull = [IO.Path]::GetFullPath($Out)
 $dir = Split-Path -Parent $outFull
 if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
 [IO.File]::WriteAllText($outFull, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "write-claude-code-ok: wrote $Out ($($sorted.Count) versions, newest $($sorted[$sorted.Count - 1]))"
+$newest = if ($sorted.Count -gt 0) { $sorted[$sorted.Count - 1] } else { 'none' }
+Write-Host "write-claude-code-ok: wrote $Out ($($sorted.Count) versions, newest $newest; $($taken.Count) withdrawn)"
 exit 0

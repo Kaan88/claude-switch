@@ -2656,10 +2656,27 @@ any tab, only a version the compatibility check (`.github/workflows/cli-compat.y
     updated: 2026-12-02
     ok: 2.1.333
     ok: 2.1.335
+    withdrawn: 2.1.334
 
 `claude-code-ok: 1` first, then the passed versions as `ok:` lines, oldest first, the newest 20
-kept. Switch takes the newest and ignores keys it does not know (and `#` lines), so later keys
-break no older Switch. It is a file of its own, not a key of `hub.txt`: Hub's parser (the family's
+kept, then the withdrawn ones as `withdrawn:` lines. Switch takes the newest version that is not
+withdrawn, never installs or offers a withdrawn one, and ignores keys it does not know (and `#`
+lines), so later keys break no older Switch.
+
+**Withdrawing a version** (a passed version that turns out bad). On a computer with `gh` signed in
+to the repository:
+
+    $tag = gh release view --json tagName --jq .tagName
+    gh release download $tag --pattern claude-code-ok.txt --output old.txt --clobber
+    pwsh tools/write-claude-code-ok.ps1 -Withdraw 2.1.335 -Existing old.txt -Out claude-code-ok.txt
+    gh release upload $tag claude-code-ok.txt --clobber
+
+The version then goes from the `ok:` lines and stays as a `withdrawn:` line: every later publish
+and the release workflow's carry keep it, and a list of an older release that still names it as
+`ok:` does not bring it back (the publish merge drops every withdrawn version, also one that
+passes the check again). Switch stops installing it at once (an install always asks the address
+first) and stops counting it within three hours (a remembered answer); the Forgejo mirror takes
+the new file within 15 minutes. It is a file of its own, not a key of `hub.txt`: Hub's parser (the family's
 grammar `mdshared_app::update`) refuses unknown keys, and `hub.txt` is fixed per release while the
 passed versions change on their own schedule.
 
