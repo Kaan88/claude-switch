@@ -672,7 +672,9 @@ impl AppState {
                     if left > 0 { format!("{left} s") } else { "…".into() }
                 )
             }
-            Phase::Ready { version, .. } => {
+            Phase::Ready { version, base, .. }
+                if self.config.updates.claude_code && self.config.updates.base == *base =>
+            {
                 format!("Claude Code {version} passed the check and is installed once this dialog closes.")
             }
             _ => return top,
