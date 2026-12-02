@@ -979,6 +979,11 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Left from the effort-queue review (2026-12-02, nits):** with [Effort, restored draft, message]
+  the restored draft pops into the box while the effort runs and the message then waits until the box
+  is cleared or sent; the Restore pop does not check `recall.waiting()` (a late page load can preview
+  over a just-restored draft); no test for a typed command with only restored drafts waiting.
+
 - **Left from the round 3 review (2026-12-02, nits):** the model chip's banner is keyed by
   transcript generation, so after `/clear` the old banner is not read again (DESIGN says it is);
   a message queued into a reminder's turn that ends BLOCKED may be released before the screen settles,
