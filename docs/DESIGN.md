@@ -2681,8 +2681,9 @@ must not depend on a download). The source of truth is a tracked file,
     git push                                                   # to main
 
 The push starts `.github/workflows/claude-code-withdrawn.yml`, which publishes the newest
-release's list again with the file applied (it can also be started by hand: Actions › Claude Code
-withdrawals › Run workflow). Every publish (the check's, the release's carry, this one) runs
+release's list again with the file applied. If an older release becomes latest, or the release's
+carry fails, run Actions › Claude Code withdrawals › Run workflow on `main` to apply the current
+withdrawals to the latest release. Every publish (the check's, the release's carry, this one) runs
 `tools/publish-claude-code-ok.ps1`, which reads the file from its checkout, writes each of its
 versions as a `withdrawn:` line and drops it from `ok:`, also when a downloaded list still names
 it as passed or the check passes it again: no failed or older download can bring it back. A line
@@ -2697,15 +2698,14 @@ Where (decided 2026-12-02): an asset of the newest release, so it sits beside `h
 base address, `https://github.com/<owner>/claude-switch/releases/latest/download/`, readable
 without credentials (the repository is public). The workflow's job `publish` runs only after the
 marker was written (`remember`) with the overall result `ok`, never for a partial run (`only`). It,
-the release workflow's last step (the carry, onto the new release) and the withdrawals workflow all
+the release workflow's carry job (onto the new release) and the withdrawals workflow all
 run `tools/publish-claude-code-ok.ps1`: it lists the assets of the target release and of the five
 releases before it (`gh release view --json assets`), downloads the file from each that has it,
 joins their versions with the passed one (newest 20), applies the withdrawals file and uploads the
 result to the target (`--clobber`). A release that lists the file but whose download fails stops
-the publish with nothing uploaded (the job, or the release's carry step, fails visibly): a list is
-never taken for a missing one. The check and a release can run at the same moment: a release made
-while the check publishes has no list yet, and either's join with the releases before keeps every
-version passed (no shared concurrency group, which would hold a release behind a check). A
+the publish with nothing uploaded (the job fails visibly): a list is never taken for a missing
+one. The three publishers share the `claude-code-ok` concurrency group so one cannot overwrite
+another's merge. The release build and the compatibility check can still run at the same time. A
 downloaded file that does not read as the grammar is left out of the join, with a warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
 file committed to a branch (the check would need write access to the code), a fixed release of
 its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the two files
@@ -2738,8 +2738,10 @@ base address and holds the start there.
    within three hours of a lookup from the same base asks nothing when the remembered list has
    nothing newer than the installed version, and a program file that has not changed is not run
    again, so most starts do not wait at all. A remembered list never leads to an install by
-   itself: a version may have been withdrawn since, so before an install the address is asked
-   again and only what it lists now counts; when it cannot be asked, nothing is installed.
+   itself: the installer asks the address again just before starting, even if the lookup read it
+   moments ago. If the list cannot be read or the version no longer counts, the tabs open on the
+   installed version. A lookup that waited for a dialog is discarded if updates are now off or
+   the configured address differs from the one that answered.
 3. Until the lookup ends, the tabs wait: `restore_tabs_if_always` does nothing, and Reopen and New
    session (`begin_tab_restore`, `ask_new_session`, so the button, Ctrl+N, the palette and a
    notification alike) are queued and carried out after it, the tabs first, then New session: it

@@ -82,6 +82,20 @@ jobs:
             dist/THIRD-PARTY-NOTICES
             dist/hub.txt
             dist/notes.md
+
+  carry:
+    needs: release
+    concurrency:
+      group: claude-code-ok
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Claude Switch reads claude-code-ok.txt beside hub.txt, from the newest release
       # (cli-compat.yml, job `publish`): the versions the check has passed so far go on with this
       # release, joined from the releases before it, with the withdrawals of

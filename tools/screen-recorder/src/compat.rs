@@ -1899,6 +1899,14 @@ mod tests {
         starts.windows(2).map(|w| &job[w[0]..w[1]]).collect()
     }
 
+    /// Check the concurrency block at its workflow or job indentation (also on CRLF checkouts).
+    fn assert_publish_group(scope: &str, indent: &str) {
+        let mut lines = scope.lines();
+        assert!(lines.any(|l| l == format!("{indent}concurrency:")), "missing concurrency block");
+        assert_eq!(lines.next().unwrap(), format!("{indent}  group: claude-code-ok"));
+        assert_eq!(lines.next().unwrap(), format!("{indent}  cancel-in-progress: false"));
+    }
+
     #[test]
     fn in_the_workflow_a_version_already_checked_is_not_recorded_again_unless_started_by_hand() {
         let text = workflow();
@@ -1933,6 +1941,7 @@ mod tests {
         let text = workflow();
         let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}"));
         let publish = &text[at("\n  publish:")..];
+        assert_publish_group(publish, "    ");
         let condition = publish.lines().find(|l| l.trim_start().starts_with("if:")).expect("a condition");
         for part in ["needs.remember.result == 'success'", "needs.check.outputs.overall == 'ok'", "inputs.only == ''"] {
             assert!(condition.contains(part), "{part}: {condition}");
@@ -2322,7 +2331,10 @@ exit 2
     fn the_release_carry_and_a_withdrawal_publish_the_list_with_the_withdrawals() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
-        let carry = steps(&release).into_iter().find(|s| s.contains("Carry on the passed")).unwrap().to_owned();
+        let (_, job) = release.split_once("\n  carry:").expect("a separate carry job");
+        assert!(job.lines().any(|l| l == "    needs: release"));
+        assert_publish_group(job, "    ");
+        let carry = steps(job).into_iter().find(|s| s.contains("Carry on the passed")).unwrap().to_owned();
         assert!(!carry.contains("continue-on-error"), "a carry that fails is seen");
         let lists = [("v0.1.11", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n")];
         let (ok, up, log) = on_releases(&script(&carry), &[("GITHUB_REF_NAME", "v0.1.12")], "v0.1.12", &lists, "");
@@ -2331,6 +2343,7 @@ exit 2
         assert!(log.contains("release upload v0.1.12"), "{log}");
         let republish = std::fs::read_to_string(root.join(".github/workflows/claude-code-withdrawn.yml")).unwrap();
         assert!(republish.contains("- tools/claude-code-withdrawn.txt") && republish.contains("workflow_dispatch"));
+        assert_publish_group(&republish, "");
         let step = steps(&republish).into_iter().find(|s| s.contains("run: |")).unwrap().to_owned();
         assert!(script(&step).contains("tools/publish-claude-code-ok.ps1"));
         let (ok, up, log) =

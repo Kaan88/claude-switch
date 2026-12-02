@@ -487,6 +487,9 @@ jobs:
   # skipped or a partial run (`only`) publishes nothing.
   publish:
     name: Publish the passed version
+    concurrency:
+      group: claude-code-ok
+      cancel-in-progress: false
     needs: [check, remember]
     if: needs.remember.result == 'success' && needs.check.outputs.overall == 'ok' && inputs.only == ''
     runs-on: ubuntu-latest
