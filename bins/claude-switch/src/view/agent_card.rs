@@ -53,6 +53,11 @@ pub(super) struct Card {
 }
 
 impl Card {
+    /// Whether the agent is at work or waits (the cards that are listed first).
+    pub fn active(&self) -> bool {
+        self.status.active()
+    }
+
     pub fn new(agent: &Subagent, status: Status) -> Self {
         let start = timestamp(agent.started_at.as_deref());
         let mut info: Vec<String> = [agent.agent_type.as_deref(), agent.model.as_deref(), agent.effort.as_deref()]

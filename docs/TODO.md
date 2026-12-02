@@ -198,6 +198,15 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Workflow rows sorted in with the agents** (reported after 0.1.11; done 2026-12-02 on
+  `fixes-0112`). The Agents page and Chat's Details list the running and waiting agents' cards,
+  then the running workflow runs, then the finished agents, then the other runs (Completed, Failed,
+  Stopped, Unknown), each group in its old order; the "Workflows" heading is gone. Decided: a run
+  whose state is Unknown (its Claude Code is gone) goes with the finished, as its agents show `?`.
+  Test: `running_runs_sort_in_with_the_running_agents_and_ended_ones_with_the_ended` (the rows'
+  places on a drawn page). Not seen in the running app; the README pictures (`12-workflows-*`)
+  were not drawn again.
+
 - **A handover stole focus** (reported after 0.1.11; done 2026-12-02 on `fixes-0112`). Both
   `Msg::Handover` and `Msg::HandoverNotice` came only from the handover channel, that is from
   another process (`/switch-compact`, `compact --open`, the automatic handover's agent), and both
@@ -668,11 +677,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   blank tab), and make a tab whose process still runs recover (re-attach or say so), and save
   such a tab once its id is known. Also: Switch had restarted at 22:56 (all other tabs resumed
   then).
-- **Workflow rows sit below the agents; running ones belong at the top with the running agents.**
-  The Agents page and Chat's Background draw an "Agents" heading, then a separate "Workflows"
-  heading after it (`side/workflows.rs:216`, called from `side/paint.rs:595`; screenshots
-  `12-workflows-*` show the empty "Agents" heading above). Wanted: running and waiting workflows
-  sorted in with the running agents, finished ones with the finished.
 - **The message time beside Copy and Branch never disappears.** The owner means Chat's small time
   under each prompt and answer (added in 0.1.10 with the message buttons). DESIGN ("In Chat a small,
   muted time sits under each prompt and answer…") makes the time permanent and only the buttons

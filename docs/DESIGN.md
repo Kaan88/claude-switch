@@ -4166,9 +4166,12 @@ output file for these tasks. A task's name opens its result (at most 64 KiB, as 
 held it) in the viewer, or jumps to its call while it runs; Switch does not stop MCP tasks (the
 CLI's `/tasks` does). Nothing is fetched or asked of a tool.
 
-**Workflow runs** (Ultracode; owner, 2026-12-01) are one expandable row each, under the agent cards and
-above the MCP tasks, in the Session view's Agents page and Chat's Details; the Agents count includes
-them, and a workflow's agents are in its row and nowhere else (never among the ordinary agents).
+**Workflow runs** (Ultracode; owner, 2026-12-01) are one expandable row each, among the agent cards
+and above the MCP tasks, in the Session view's Agents page and Chat's Details, with no heading of
+their own: a running run after the running and waiting agents, the others after the finished
+agents (owner, 2026-12-01: a running run sat below finished agents under a heading of its own).
+The Agents count includes them, and a workflow's agents are in its row and nowhere else (never
+among the ordinary agents).
 Everything comes from files Claude Code already writes
 (`crates/core/src/transcript/workflow.rs`, checked against the 212 run folders in this account's projects folder, 2026-12-01):
 

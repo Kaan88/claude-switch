@@ -207,17 +207,17 @@ impl Details {
         Some(format!("{word}. {why}"))
     }
 
-    /// The runs, running ones first. Chat's panel and the Agents page show the same rows.
-    pub(super) fn workflow_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32) {
-        if f.model.workflows.is_empty() {
-            return;
-        }
+    /// The runs that are `running`, or the others, in the model's order. Chat's panel and the
+    /// Agents page show the same rows, among the agents' cards and without a heading of their own.
+    pub(super) fn workflow_lines(&self, out: &mut Lines, p: &mut Painter, f: &Frame<'_>, width: f32, running: bool) {
         let now = now_ms();
-        out.push(22.0, Line::Heading("Workflows"));
         for run in &f.model.workflows {
+            let state = run_state(f.model, run);
+            if (state == RunState::Running) != running {
+                continue;
+            }
             let key = Key::Workflow(run.run_id.clone());
             let expanded = self.expanded.contains(&key);
-            let state = run_state(f.model, run);
             let at = run.at;
             let active = state == RunState::Running;
             let name = if run.name.is_empty() { "Workflow".to_owned() } else { run.name.clone() };

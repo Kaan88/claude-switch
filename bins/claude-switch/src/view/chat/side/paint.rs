@@ -587,12 +587,22 @@ impl Details {
                 }
             }
             Side::Agents => {
-                for (i, (_, _, detail)) in
-                    self.agent_cards.as_ref().expect("agent cards are laid out").cards.iter().enumerate()
-                {
-                    out.push(agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP, Line::Agent(i));
+                // Workflow runs sort in with the agents (owner, 2026-12-01): running ones after the
+                // running agents, the others after the finished ones.
+                let cards = &self.agent_cards.as_ref().expect("agent cards are laid out").cards;
+                let active = cards.iter().take_while(|(_, card, _)| card.active()).count();
+                let heights: Vec<f32> = cards
+                    .iter()
+                    .map(|(_, _, detail)| agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP)
+                    .collect();
+                for (i, h) in heights.iter().enumerate().take(active) {
+                    out.push(*h, Line::Agent(i));
                 }
-                self.workflow_lines(out, p, f, width);
+                self.workflow_lines(out, p, f, width, true);
+                for (i, h) in heights.iter().enumerate().skip(active) {
+                    out.push(*h, Line::Agent(i));
+                }
+                self.workflow_lines(out, p, f, width, false);
                 self.mcp_lines(out, p, f, width);
             }
             Side::Files => {

@@ -10,6 +10,8 @@
 - **A handover no longer steals the focus.** A handover from `/switch-compact`, `compact --open` or
   the automatic handover's agent flashes Switch's taskbar button (and shows a tray notice while
   Switch is hidden in the tray) instead of bringing the window to the front over other apps.
+- **Workflow runs sort in with the agents.** A running run is listed with the running agents, a
+  finished one with the finished agents, without a heading of its own.
 - **Workflows and agents launched long ago keep their rows.** A workflow still running whose
   launch lay before the session's last 256 KB disappeared from the Agents page once the tab was read
   again; an old agent's end could be missed the same way. The history before is now scanned for
