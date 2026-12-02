@@ -799,13 +799,16 @@ fn a_new_session_asked_for_during_the_check_opens_after_the_tabs_once_nothing_is
     app.dialog = Some(Dialog::About);
     until_released(&mut app);
     assert!(app.tabs.list.is_empty() && matches!(app.dialog, Some(Dialog::About)), "nothing opened under it");
-    assert!(app.cc_update_deadline(Instant::now()).is_some(), "it is looked at again");
+    assert!(app.cc_update_deadline(Instant::now()).is_none(), "no timer polls while the dialog is open");
+    app.cc_after_event(Instant::now());
+    assert!(app.tabs.list.is_empty(), "an event while it is open opens nothing");
+    // The event that closes the dialog.
     app.dialog = None;
-    app.cc_update_tick(Instant::now());
+    app.cc_after_event(Instant::now());
     assert!(!app.tabs.list.is_empty(), "the tabs first");
     assert!(matches!(app.dialog, Some(Dialog::NewSession(_))), "then New session, still asked for");
     app.dialog = None;
-    app.cc_update_tick(Instant::now());
+    app.cc_after_event(Instant::now());
     assert!(app.dialog.is_none(), "once");
 }
 
@@ -896,4 +899,38 @@ fn a_list_that_does_not_read_is_not_stood_in_for_by_the_remembered_one() {
     let app = missing_window(&dir, base);
     let info = shown(&app);
     assert!(!info.contains("Put back") && info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
+}
+
+#[test]
+fn a_tabs_version_is_read_again_while_its_record_is_not_written_yet() {
+    let dir = Scratch::created("cs-cc-record-late");
+    let mut app = AppState::new(
+        Source::Demo,
+        Some(false),
+        WindowFile { restore_tabs: RestoreTabs::Always, ..Default::default() },
+    );
+    app.load_tab_restore();
+    app.apply_scan(crate::demo::scan(&app.config));
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    let session = app.tabs.list.iter().find_map(|t| t.resume_id.clone()).unwrap();
+    // A real source for the record's folder: the first account's config folder.
+    let roots = claude_switch_core::Roots { home: dir.join("home"), appdata: dir.join("appdata") };
+    let cli = roots.primary_cli_dir();
+    app.source = Source::Real(roots);
+    app.config.accounts[0].cli_dir = cli.clone();
+    app.running.push(claude_switch_core::Running {
+        session_id: session,
+        pid: 4321,
+        app: claude_switch_core::App::Cli,
+        account: app.config.accounts[0].slug.clone(),
+        cwd: dir.to_path_buf(),
+    });
+    app.cc_note_versions();
+    let tab = app.tabs.list.iter().find(|t| t.resume_id.is_some()).unwrap().id;
+    assert_eq!(app.cc_tab_version(app.tabs.get(tab).unwrap()), None, "not written yet");
+    // Claude Code writes its record a moment later: the next look finds it.
+    std::fs::create_dir_all(cli.join("sessions")).unwrap();
+    std::fs::write(cli.join("sessions").join("4321.json"), r#"{"pid":4321,"version":"2.1.335"}"#).unwrap();
+    app.cc_note_versions();
+    assert_eq!(app.cc_tab_version(app.tabs.get(tab).unwrap()), Some(v("2.1.335")));
 }

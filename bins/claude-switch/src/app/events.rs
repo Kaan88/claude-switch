@@ -375,6 +375,8 @@ impl AppState {
         }
         use crate::keytrace::time;
         time("restore", || self.restore_tabs_if_always(cx.now()));
+        // A New session asked for during Claude Code's update check, once nothing is over the window.
+        self.cc_after_event(cx.now());
         // A sleeping tab this event showed wakes before the frame (`tab_memory`).
         time("wake_wanted", || self.wake_wanted(cx.now()));
         // A key that only typed text is saved by the check below, on its own thread: since 0.1.10
@@ -459,7 +461,8 @@ impl AppState {
                     | self.autosave_collect(cx.now())
                     | self.take_opencode_job(cx.now())
                     | crate::dialogs::take_claude_code_jobs(self)
-                    | self.cc_update_tick(cx.now());
+                    | self.cc_update_tick(cx.now())
+                    | self.cc_after_event(cx.now());
                 let changed = changed | self.open_finished_handover(cx.now());
                 self.handover_attention(cx);
                 let changed = changed | self.restore_tabs_if_always(cx.now()) | self.wake_wanted(cx.now());

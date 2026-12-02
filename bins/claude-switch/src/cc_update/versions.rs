@@ -19,10 +19,15 @@ pub fn session_version(cli_dir: &Path, pid: u32) -> Option<Version> {
     Version::parse(v.get("version")?.as_str()?).ok()
 }
 
-/// What was read, by process, and the versions already warned of.
+/// How many times a process's record is read before its version is taken as unknown: Claude Code
+/// writes the record a moment after it starts, so a first read may find none.
+const READS: u8 = 5;
+
+/// What was read, by process (the version, or none yet with the reads made), and the versions
+/// already warned of.
 #[derive(Default)]
 pub struct Seen {
-    by_pid: HashMap<u32, Option<Version>>,
+    by_pid: HashMap<u32, (Option<Version>, u8)>,
     warned: Vec<Version>,
 }
 
@@ -35,8 +40,9 @@ impl AppState {
         Some((running.pid, account.cli_dir.clone()))
     }
 
-    /// Reads the version of each tab's process not read yet (after the running sessions changed),
-    /// forgets processes that ended, and warns of a version newer than the newest checked one.
+    /// Reads the version of each tab's process not read yet (at each look at the running
+    /// sessions; a record not written yet is read again, up to [`READS`] times), forgets
+    /// processes that ended, and warns of a version newer than the newest checked one.
     pub fn cc_note_versions(&mut self) {
         if self.source.is_demo() {
             return;
@@ -46,7 +52,10 @@ impl AppState {
         let seen = &mut self.cc_update.seen;
         seen.by_pid.retain(|pid, _| self.running.iter().any(|r| r.pid == *pid));
         for (pid, cli_dir) in processes {
-            seen.by_pid.entry(pid).or_insert_with(|| session_version(&cli_dir, pid));
+            let entry = seen.by_pid.entry(pid).or_insert((None, 0));
+            if entry.0.is_none() && entry.1 < READS {
+                *entry = (session_version(&cli_dir, pid), entry.1 + 1);
+            }
         }
         self.cc_warn_newer();
     }
@@ -78,7 +87,7 @@ impl AppState {
     pub fn cc_tab_version(&self, tab: &Tab) -> Option<Version> {
         let id = tab.resume_id.as_deref()?;
         let pid = self.running.iter().find(|r| r.session_id == id)?.pid;
-        self.cc_update.seen.by_pid.get(&pid).cloned().flatten()
+        self.cc_update.seen.by_pid.get(&pid).and_then(|(v, _)| v.clone())
     }
 
     /// The tab tip's line for its version: "Claude Code 2.1.333", and when it is newer than the
@@ -110,6 +119,6 @@ impl AppState {
 #[cfg(test)]
 impl Seen {
     pub fn put(&mut self, pid: u32, version: Option<Version>) {
-        self.by_pid.insert(pid, version);
+        self.by_pid.insert(pid, (version, 1));
     }
 }

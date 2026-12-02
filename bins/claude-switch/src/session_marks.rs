@@ -69,9 +69,10 @@ impl AppState {
         self.running = running;
         if running_changed {
             self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
-            // The Claude Code version of a tab's new process (`cc_update::versions`).
-            self.cc_note_versions();
         }
+        // The Claude Code version of a tab's new process, and one whose record was not written
+        // yet at the last look (`cc_update::versions`).
+        self.cc_note_versions();
         if running_changed || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity() || tab.lost_unsettled())
         {
             identify(self) || running_changed

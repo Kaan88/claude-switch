@@ -313,7 +313,6 @@ impl AppState {
             // A notice waits only for the info bar to be free (its closing shows the next one
             // at once, `cc_info_closed`); a New session asked for waits for the window.
             Phase::Idle if !self.cc_update.notices.is_empty() && self.info.is_none() => Some(now),
-            Phase::Idle if self.cc_update.new_session_after => Some(now + Duration::from_millis(500)),
             Phase::Idle => None,
             Phase::Looking { started, .. } | Phase::Installing { started, .. } => {
                 // The next whole second since the start, for the countdown and the elapsed time.
@@ -327,6 +326,13 @@ impl AppState {
     /// The info bar was closed: the next notice of the update, if one waits.
     pub(crate) fn cc_info_closed(&mut self, now: Instant) {
         self.cc_after_check(now);
+    }
+
+    /// After an input event or a finished job: a New session asked for during the check opens
+    /// once what was over the window has closed (a dialog closes only on such an event, so
+    /// nothing polls for it). Nothing but a flag is looked at when none waits.
+    pub(crate) fn cc_after_event(&mut self, now: Instant) -> bool {
+        self.cc_update.new_session_after && self.cc_after_check(now)
     }
 
     fn cc_bar_seconds(&self, now: Instant) -> Option<u64> {

@@ -2744,7 +2744,8 @@ base address and holds the start there.
    session (`begin_tab_restore`, `ask_new_session`, so the button, Ctrl+N, the palette and a
    notification alike) are queued and carried out after it, the tabs first, then New session: it
    waits while the tabs are being reopened or a question of theirs is open, and while anything is
-   over the window (a dialog, the palette, a menu, a picture), and opens once, then. A
+   over the window (a dialog, the palette, a menu, a picture), and opens once, then. No timer polls
+   for it: it is looked at after each input event and finished job, where a dialog closes. A
    bar where the tabs appear says "Checking for a checked Claude Code update… 4 s" and what opens
    after it. Opening a session from the list is not held (it is not a start-up action).
 4. The newest passed version is taken only when it is newer than the installed one (never a
@@ -2811,8 +2812,10 @@ and the file is read beside it.
 ### The version each tab runs, and Claude Code's own updater
 
 Claude Code writes its version into its record of a running session (`<config
-folder>/sessions/<pid>.json`, `"version"`). When the running sessions change, Switch reads it once
-for each tab's new process (`cc_update/versions.rs`) and forgets ended ones. The tab's tip ends with
+folder>/sessions/<pid>.json`, `"version"`). At each look at the running sessions, Switch reads it
+for each tab's new process (`cc_update/versions.rs`); a record not written yet (Claude Code writes
+it a moment after it starts) is read again at the next looks, up to five times; ended processes
+are forgotten. The tab's tip ends with
 "Claude Code 2.1.333", or "Claude Code 2.1.340, newer than the checked 2.1.335"; Settings › Claude
 Code › Updates lists the versions the open tabs run; and a tab on a version newer than the newest
 passed one (Claude Code updated itself, or by hand) gets one warning per version and run: Chat may
