@@ -63,16 +63,32 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             (None, Some(program)) => Some(scope.spawn(move || read_version(program, VERSION_LIMIT))),
             (None, None) => None,
         };
-        let (passed, looked_up) = match remembered.fresh(&ask.base, ask.now_ms) {
-            Some(passed) => (Ok(passed.to_vec()), false),
+        let remembered_list = remembered.fresh(&ask.base, ask.now_ms).map(<[Version]>::to_vec);
+        let (mut passed, mut looked_up) = match &remembered_list {
+            Some(passed) => (Ok(passed.clone()), false),
             None => (look_up(ask), true),
         };
-        listed();
+        let mut listed = Some(listed);
+        if looked_up && let Some(listed) = listed.take() {
+            listed();
+        }
         let installed = match (known_version, reading) {
             (Some(v), _) => Ok(v),
             (None, Some(handle)) => handle.join().unwrap_or_else(|_| Err("reading it failed".into())),
             (None, None) => Err("no claude.exe was found on the PATH".into()),
         };
+        // A remembered list is enough to know there is nothing to do, never to install: a version
+        // may have been withdrawn since. Before an install the address is asked again, and only
+        // what it lists now counts; when it cannot be asked, nothing is installed.
+        if let (Some(cached), Ok(v)) = (&remembered_list, &installed)
+            && list::to_install(cached, v).is_some()
+        {
+            passed = look_up(ask).map_err(|why| format!("the remembered list could not be confirmed: {why}"));
+            looked_up = true;
+        }
+        if let Some(listed) = listed.take() {
+            listed();
+        }
         let mut next = remembered.clone();
         if let (true, Ok(passed)) = (looked_up, &passed) {
             (next.base, next.checked_ms, next.passed) = (ask.base.clone(), ask.now_ms, passed.clone());

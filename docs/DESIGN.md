@@ -2692,8 +2692,11 @@ base address and holds the start there.
    first on the PATH), no window, ended after 15 s.
 2. The answer is remembered in `claude-code-ok.json` beside Switch's settings: the base, the time
    and the versions, and the installed version with the program's path, size and time. A start
-   within three hours of a lookup from the same base asks nothing, and a program file that has not
-   changed is not run again, so most starts do not wait at all.
+   within three hours of a lookup from the same base asks nothing when the remembered list has
+   nothing newer than the installed version, and a program file that has not changed is not run
+   again, so most starts do not wait at all. A remembered list never leads to an install by
+   itself: a version may have been withdrawn since, so before an install the address is asked
+   again and only what it lists now counts; when it cannot be asked, nothing is installed.
 3. Until the lookup ends, the tabs wait: `restore_tabs_if_always` does nothing, and Reopen and New
    session (`begin_tab_restore`, `ask_new_session`, so the button, Ctrl+N, the palette and a
    notification alike) are queued and carried out after it, the tabs first, then New session. A

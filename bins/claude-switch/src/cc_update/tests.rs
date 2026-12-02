@@ -89,22 +89,23 @@ fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch,
 #[test]
 fn the_lookup_reads_the_list_and_the_version_and_remembers_both_for_the_next_start() {
     let dir = Scratch::created("cs-cc-lookup");
-    let program = stand_in(&dir, "2.1.333");
+    let program = stand_in(&dir, "2.1.335");
     let base = served(&dir, &["2.1.333", "2.1.335"]);
     let mut listed = false;
     let answer = lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), 10_000), || listed = true);
     assert!(listed);
     assert_eq!(answer.passed.unwrap(), [v("2.1.333"), v("2.1.335")]);
     assert!(answer.looked_up);
-    assert_eq!(answer.installed.unwrap(), v("2.1.333"));
+    assert_eq!(answer.installed.unwrap(), v("2.1.335"));
     assert_eq!(calls(&dir), ["--version"]);
 
-    // A start an hour later asks neither the address nor the program (still the same file).
+    // A start an hour later with nothing to install asks neither the address nor the program
+    // (still the same file).
     std::fs::remove_dir_all(dir.join("mirror")).unwrap();
     let later = lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), 10_000 + 3_600_000), || {});
     assert_eq!(later.passed.unwrap(), [v("2.1.333"), v("2.1.335")]);
     assert!(!later.looked_up);
-    assert_eq!(later.installed.unwrap(), v("2.1.333"));
+    assert_eq!(later.installed.unwrap(), v("2.1.335"));
     assert_eq!(calls(&dir).len(), 1, "the version was remembered");
 
     // Four hours later the address is asked again: it is gone, so the lookup fails, but what
@@ -112,6 +113,35 @@ fn the_lookup_reads_the_list_and_the_version_and_remembers_both_for_the_next_sta
     let stale = lookup::run(&ask(&dir, base, Some(program), no_fetch(), 10_000 + 4 * 3_600_000), || {});
     assert!(stale.passed.unwrap_err().contains("could not be read"));
     assert_eq!(stale.known, [v("2.1.333"), v("2.1.335")]);
+}
+
+#[test]
+fn a_remembered_list_is_asked_again_before_an_install_and_a_withdrawn_version_is_not_installed() {
+    let dir = Scratch::created("cs-cc-confirm");
+    let program = stand_in(&dir, "2.1.333");
+    let base = served(&dir, &["2.1.335"]);
+    // Remembered with 2.1.335 while it was listed, and the lookup does not install by itself.
+    let first = lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), 10_000), || {});
+    assert_eq!(first.passed.unwrap(), [v("2.1.335")]);
+    // An hour later 2.1.335 has been withdrawn: the address is asked again, and only 2.1.333 counts.
+    served(&dir, &["2.1.333"]);
+    let later = lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), 10_000 + 3_600_000), || {});
+    assert!(later.looked_up, "asked again before an install");
+    assert_eq!(later.passed.as_ref().unwrap(), &[v("2.1.333")]);
+    assert_eq!(list::to_install(later.passed.as_ref().unwrap(), &v("2.1.333")), None);
+    // When it cannot be asked, nothing is installed from the remembered list.
+    let dir = Scratch::created("cs-cc-confirm-gone");
+    let program = stand_in(&dir, "2.1.333");
+    let base = served(&dir, &["2.1.335"]);
+    let now_ms = claude_switch_core::usage::now_ms();
+    lookup::run(&ask(&dir, base.clone(), Some(program.clone()), no_fetch(), now_ms), || {});
+    std::fs::remove_dir_all(dir.join("mirror")).unwrap();
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = base;
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert!(!calls(&dir).iter().any(|c| c.starts_with("install")), "{:?}", calls(&dir));
+    assert!(format!("{:?}", app.info).contains("could not be confirmed"));
 }
 
 #[test]
