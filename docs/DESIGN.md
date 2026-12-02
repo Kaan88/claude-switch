@@ -3327,7 +3327,13 @@ Claude Code then sends the queued messages as the next turn (recorded from 2.1.3
 Code hands it to the turn at its next step, recorded as a `queued_command` (a prompt "during a
 turn"), or sends it as the next prompt when the turn ends or is stopped. Until the transcript
 shows it, Chat shows each such message as a quiet bubble at the end of the conversation, in the
-order it was sent, with "Queued — waiting for its turn" under it (`chat/queued.rs`). A bubble goes
+order it was sent, with "Queued — waiting for its turn" under it (`chat/queued.rs`). Such a bubble
+is a preview, not the message as it will stand: one muted line, its spaces and line ends made one
+space, cut at the bubble's width, outlined on the page. It is not rendered as Markdown (review of
+2026-12-02, kept on purpose): it already changes look when the transcript shows the message and
+the message's own bubble takes its place (lines, full text, the tint, rendered when it has a link,
+emphasis or code), and the queue's rows are one line each, with no room for a code box or a
+second line. A bubble goes
 with the first prompt after its Enter (the transcript's length then) that reads the same,
 spacing aside (or the same after attached paths or picture markers), each prompt taken by one
 bubble in order; at an idle input Claude Code's queue is empty and what is left goes; another
