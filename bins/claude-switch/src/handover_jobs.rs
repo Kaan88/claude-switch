@@ -354,6 +354,21 @@ impl AppState {
     /// A handover finished (written or failed) while the window was not in front: its taskbar
     /// button flashes, and when it is hidden in the notification area a notice says so. It never
     /// takes the focus from another program.
+    /// A handover another process asked for (`/switch-compact`, `compact --open`, the automatic
+    /// handover's agent) or its notice. It never raises the window, which took the keyboard from
+    /// whatever the user was doing, other apps included (owner, 2026-12-02): a window in front
+    /// shows it in its info bar, one behind flashes its taskbar button, and one hidden in the tray
+    /// also says it in a tray notice. Only a handover started in this window may bring it forward.
+    pub fn external_handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>, text: &str) {
+        if cx.focused() && !self.notifications.hidden {
+            return;
+        }
+        if self.notifications.hidden {
+            self.notifications.tray.notice("Handover", text, None);
+        }
+        crate::tray::flash(cx.window());
+    }
+
     pub fn handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) {
         let Some(text) = self.compact.jobs.flash.take() else { return };
         let session = self.compact.jobs.flash_session.take();

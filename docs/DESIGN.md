@@ -1178,7 +1178,11 @@ flag nor a first prompt, so the handover editor continues to open new sessions i
 The CLI runs headlessly for `--print` (the default) and writes the handover only to stdout unless
 `--save` is supplied. Explicit `--open` keeps the handover and hands the request to the running
 Claude Switch window, which opens the tab beside the source session's tab when one of its tabs
-runs it (otherwise at the end) and comes to the front. The channel is one per-user named pipe,
+runs it (otherwise at the end). It does not come to the front, nor does a background handover's
+notice (owner, 2026-12-02: a handover took the keyboard from whatever the user was doing, other
+apps included): a window in front shows it in its info bar, one behind flashes its taskbar
+button, and one hidden in the tray also says it in a tray notice. Only what the user starts in the
+window itself brings it forward. The channel is one per-user named pipe,
 `\\.\pipe\claude-switch-handover-<user SID>`: it is owned by that SID and its DACL grants only
 that SID, remote clients are rejected, and only the first instance can be created. A window
 claims the name at startup before it restores any tabs, so of two windows starting together only

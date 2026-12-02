@@ -198,6 +198,17 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A handover stole focus** (reported after 0.1.11; done 2026-12-02 on `fixes-0112`). Both
+  `Msg::Handover` and `Msg::HandoverNotice` came only from the handover channel, that is from
+  another process (`/switch-compact`, `compact --open`, the automatic handover's agent), and both
+  called `tray::show` (unminimize and `focus_window`). Decided: everything from the channel counts
+  as a background handover, also `compact --open` typed in a terminal (the user is in that
+  terminal, not in Switch). Now `external_handover_attention`: nothing more when the window is in
+  front (the info bar shows it), else `tray::flash`, and a tray notice too when the window is hidden
+  in the tray; never unminimized or focused. A handover started from Switch's own window (the
+  dialog, the Handover chip, the automatic handover in a tab) never went through this path and is
+  unchanged. Not unit-tested (window calls only); not seen in the running app.
+
 - **A running workflow disappeared from the Agents page** (reported after 0.1.11, session
   `43f3e04a`, run s46; done 2026-12-02 on `fixes-0112`). Cause as reported: rows were built only
   from launch records in the loaded 256 KB tail. Decided: rather than rows from run folders alone
@@ -687,14 +698,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   evening. So Switch's automatic handover never tried this tab. To find: whether the tab
   (restored at 22:56 with `--resume`) counts as one with Claude Code's compaction on, which DESIGN
   says is not watched, or whether the watcher skipped it for another reason.
-- **A handover steals focus, even from other apps** (owner, 2026-12-02). Evidence: both
-  `Msg::Handover` (on a successful request) and `Msg::HandoverNotice` (on every Failed or Note)
-  call `crate::tray::show` (`app/events.rs:389`, `:400`), which unminimizes and calls
-  `window.focus_window()` (`tray.rs:378`), whatever `compact --open --background` asked for. That
-  path is what `/switch-compact` and the automatic handover's agent take. Wanted, to decide when
-  built: a background handover does not raise the window; it uses the existing waiting notice and
-  `tray::flash` (as `attention.rs` already does for a waiting handover), and only a handover the
-  user started from Switch's own window may bring it forward. Not reproduced here; no fix made.
 
 ## Later (the owner's list)
 

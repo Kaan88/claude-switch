@@ -453,19 +453,29 @@ impl AppState {
             Msg::Handover(_, _, ticket) if !ticket.take() => {}
             Msg::Handover(request, reply, _) => {
                 let result = self.handover_requested(*request);
-                if result.is_ok() {
-                    crate::tray::show(cx.window());
+                match &result {
+                    Ok(crate::handover_pipe::Outcome::NewTab) => {
+                        self.external_handover_attention(cx, "A handover opened in a new tab.");
+                    }
+                    Ok(_) => self.external_handover_attention(cx, "A handover started in its tab."),
+                    Err(e) => self.external_handover_attention(cx, e),
                 }
                 let _ = reply.send(result);
                 cx.request_redraw_all();
                 self.timers(cx);
             }
             Msg::HandoverNotice(notice) => {
-                match notice {
-                    crate::compact_cli::Notice::Failed(text) => self.error("Could not open handover", text),
-                    crate::compact_cli::Notice::Note(text) => self.note("Handover opened", text),
-                }
-                crate::tray::show(cx.window());
+                let text = match notice {
+                    crate::compact_cli::Notice::Failed(text) => {
+                        self.error("Could not open handover", text.clone());
+                        text
+                    }
+                    crate::compact_cli::Notice::Note(text) => {
+                        self.note("Handover opened", text.clone());
+                        text
+                    }
+                };
+                self.external_handover_attention(cx, &text);
                 cx.request_redraw_all();
                 self.timers(cx);
             }
