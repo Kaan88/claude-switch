@@ -5,7 +5,10 @@ answers so far: Q2 JSON becomes the default only once fully built; Q3 Switch ask
 folder itself; Q4 keep the one screen read; Q5 acceptable: Chat loses only its own box for typing
 straight into a running subagent (as the desktop app has none), and the user asks the main agent to
 message it instead; the agent's own SendMessage is a tool and is unaffected. Stage 0 must also record
-whether a stream session receives messages from other sessions. Measured the same day: no memory
+whether a stream session receives messages from other sessions. More answers (2026-12-02): Q1 no: a version is taken only
+if every check passes, JSON and terminal alike (the start-up version check in TODO, not built yet,
+stays the gate); Q7 a setting, off by default; Q8 yes, restored tabs start when shown; Q10 Stop
+ends only the turn, as the desktop app does. Open: Q6, Q9, Q11 (explained to the owner). Measured the same day: no memory
 gain per session (TODO, memory); the gain is update resistance.
 Design only, reviewed once the same day. Nothing here is built. The review's points are worked in; "Review answers" at the end lists what was not taken.
 
