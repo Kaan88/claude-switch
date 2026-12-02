@@ -2710,9 +2710,15 @@ base address and holds the start there.
    cannot be read counts), nothing is installed and a notice says why. Else, once no dialog is
    open, `claude install <version>` runs (exactly that version, the native installer, no window),
    in a progress window: the version from and to, a moving bar, the time and the installer's last
-   line, and "Skip this time" (neither Enter nor Escape), which ends the installer and opens the
-   tabs on the installed version; the next start offers it again. After the installer,
-   `claude --version` must say the version, or it counts as failed.
+   line, and "Skip this time" (neither Enter nor Escape). The running check is made again right
+   before the installer starts (the installer says nothing of when its download ends, so it
+   cannot be made later). The installer runs in a Windows job object: started suspended, put in
+   the job, then let go, so every process it starts is in the job, and Skip ends the whole job.
+   Skip is offered only until the program's file changes (the installer renames it aside and puts
+   the new one in its place): from then on the window says the step cannot be skipped and the
+   install finishes. Its output is read on threads that are not waited for longer than 2 s after
+   it ends (a process it left may hold the pipes). After the installer, `claude --version` must
+   say the version, or it counts as failed.
 5. Then the tabs open. A notice names the version taken ("Claude Code 2.1.335 is installed (was
    2.1.333): the compatibility check passed it."). No network, a timeout, a list that does not
    read, a failed install or an unreadable version: the tabs open on the installed version and one

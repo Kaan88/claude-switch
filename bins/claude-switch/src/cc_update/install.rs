@@ -4,67 +4,116 @@
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdshared_app::job::{Cancel, Progress};
 use mdshared_app::update::Version;
 
-use super::lookup::{self, no_window};
+use super::list::Stamp;
+use super::lookup;
 
 /// The Claude Code processes running now, each named for the notice (empty: none). Injected for
 /// tests.
 pub type Running = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// How long the output's readers are waited for once the installer has ended: a process it left
+/// behind may hold the pipes open, and the install is not held up for it.
+const READERS: Duration = Duration::from_secs(2);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Installed(Version),
-    /// "Skip this time": the installer was ended.
+    /// "Skip this time": the installer and everything it started were ended before it began
+    /// replacing Claude Code.
     Skipped,
+    /// Claude Code ran when the installer was to start (named for the notice); nothing ran.
+    Busy(Vec<String>),
     Failed(String),
 }
 
-/// Runs `program install <version>`, keeping its last line of output in `line`, until it ends or
-/// `cancel` is set (the installer is then ended); then checks `program --version`.
-pub fn run(program: &Path, version: &Version, cancel: &Cancel, progress: &Progress, line: &Mutex<String>) -> Outcome {
+/// What the install shares with the window while it runs.
+#[derive(Default)]
+pub struct Shared {
+    /// The installer's last line of output.
+    pub line: Mutex<String>,
+    /// The installer has begun replacing the program: from here on it is not ended (Skip is
+    /// gone), as ending it then could leave no working Claude Code.
+    pub writing: AtomicBool,
+}
+
+/// One install: `program install <version>`, with the running check made right before it starts.
+pub struct Plan {
+    pub program: PathBuf,
+    pub version: Version,
+    pub running: Running,
+}
+
+/// Runs the install: nothing when Claude Code runs; else the installer in a job of its own (so
+/// that Skip ends everything it started), its last line of output kept in `shared`, until it ends
+/// or `cancel` is set while it has not begun replacing the program; then checks
+/// `program --version`.
+pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -> Outcome {
+    let (program, version) = (&plan.program, &plan.version);
+    // Right before the installer starts: a Claude Code started since the window's check counts.
+    let busy = (plan.running)();
+    if !busy.is_empty() {
+        return Outcome::Busy(busy);
+    }
+    let original = Stamp::of(program);
     let mut command = Command::new(program);
     command.arg("install").arg(version.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    no_window(&mut command);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let (mut child, job) = match tree::spawn(&mut command) {
+        Ok(spawned) => spawned,
         Err(e) => return Outcome::Failed(format!("the installer could not start ({e})")),
     };
     let lines = Arc::new(AtomicUsize::new(0));
-    let shared = Arc::new(Mutex::new(String::new()));
-    let readers: Vec<_> = [child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>)]
-        .into_iter()
-        .chain([child.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read + Send>)])
-        .flatten()
-        .map(|pipe| {
-            let (lines, shared) = (lines.clone(), shared.clone());
-            std::thread::spawn(move || {
-                for text in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    let text = clean(&text);
-                    if !text.is_empty() {
-                        *shared.lock().unwrap_or_else(|e| e.into_inner()) = text;
-                        lines.fetch_add(1, Ordering::Relaxed);
-                    }
+    let ended = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(Mutex::new(String::new()));
+    let pipes: Vec<Box<dyn std::io::Read + Send>> = [
+        child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
+        child.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let readers = pipes.len();
+    for pipe in pipes {
+        let (lines, ended, last) = (lines.clone(), ended.clone(), last.clone());
+        // Not joined: a process the installer left may hold the pipe open (`READERS`).
+        std::thread::spawn(move || {
+            for text in BufReader::new(pipe).lines().map_while(Result::ok) {
+                let text = clean(&text);
+                if !text.is_empty() {
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = text;
+                    lines.fetch_add(1, Ordering::Relaxed);
                 }
-            })
-        })
-        .collect();
+            }
+            ended.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    let mut reported = 0;
+    let mut show = |n: usize| {
+        if n > 0 {
+            let said = last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            *shared.line.lock().unwrap_or_else(|e| e.into_inner()) = said;
+        }
+        reported += 1;
+        progress.report(reported, reported);
+    };
     let status = loop {
         let n = lines.load(Ordering::Relaxed);
-        if n > 0 {
-            line.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone_from(&shared.lock().unwrap_or_else(|e| e.into_inner()));
-            progress.report(n, n);
+        if !shared.writing.load(Ordering::Relaxed) && Stamp::of(program) != original {
+            shared.writing.store(true, Ordering::Relaxed);
+            show(n);
+        } else if n > 0
+            && *shared.line.lock().unwrap_or_else(|e| e.into_inner()) != *last.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            show(n);
         }
-        if cancel.cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if cancel.cancelled() && !shared.writing.load(Ordering::Relaxed) {
+            tree::end(&mut child, job.as_ref());
             return Outcome::Skipped;
         }
         match child.try_wait() {
@@ -73,10 +122,11 @@ pub fn run(program: &Path, version: &Version, cancel: &Cancel, progress: &Progre
             Err(e) => return Outcome::Failed(format!("the installer could not be followed ({e})")),
         }
     };
-    for reader in readers {
-        let _ = reader.join();
+    let until = Instant::now() + READERS;
+    while ended.load(Ordering::Relaxed) < readers && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let last = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let last = last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !status.success() {
         let said = if last.is_empty() { String::new() } else { format!(": {last}") };
         return Outcome::Failed(format!("claude install {version} ended with {status}{said}"));
@@ -85,6 +135,95 @@ pub fn run(program: &Path, version: &Version, cancel: &Cancel, progress: &Progre
         Ok(now) if now == *version => Outcome::Installed(now),
         Ok(now) => Outcome::Failed(format!("after claude install {version}, claude --version says {now}")),
         Err(why) => Outcome::Failed(format!("after the install, {why}")),
+    }
+}
+
+/// The installer and everything it starts, in a Windows job object: started suspended, put in
+/// the job, then let go, so no process it starts is outside the job, and ending the job ends them
+/// all. Closing the job ends nothing: after a normal end, what the installer left runs on.
+mod tree {
+    use std::process::{Child, Command};
+
+    #[cfg(windows)]
+    pub struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(not(windows))]
+    pub struct Job;
+
+    #[cfg(windows)]
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is ours, closed once; without kill-on-close this ends nothing.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
+        use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let child = command.spawn()?;
+        // SAFETY: a new unnamed job, checked below.
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        let job = (!raw.is_null()).then_some(Job(raw));
+        if let Some(job) = &job {
+            // SAFETY: both handles are open; a failure leaves the process outside the job.
+            unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as _) };
+        }
+        resume(child.id());
+        Ok((child, job))
+    }
+
+    #[cfg(not(windows))]
+    pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
+        Ok((command.spawn()?, None))
+    }
+
+    /// Lets the suspended threads of `pid` run.
+    #[cfg(windows)]
+    fn resume(pid: u32) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+        // SAFETY: a snapshot of the threads, checked and closed; each thread handle is closed.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+                return;
+            }
+            let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut ok = Thread32First(snapshot, &mut t);
+            while ok != 0 {
+                if t.th32OwnerProcessID == pid {
+                    let h = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                    if !h.is_null() {
+                        ResumeThread(h);
+                        CloseHandle(h);
+                    }
+                }
+                ok = Thread32Next(snapshot, &mut t);
+            }
+            CloseHandle(snapshot);
+        }
+    }
+
+    /// Ends the installer and every process of its job.
+    pub fn end(child: &mut Child, job: Option<&Job>) {
+        #[cfg(windows)]
+        if let Some(job) = job {
+            // SAFETY: the job handle is open.
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) };
+        }
+        #[cfg(not(windows))]
+        let _ = job;
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

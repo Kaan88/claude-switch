@@ -18,7 +18,9 @@ fn v(s: &str) -> Version {
 }
 
 /// A stand-in `claude.cmd` in `dir` that says `version`, records each call in `calls.txt`, and
-/// installs by rewriting its version; a file `slow` makes the install wait, `fail` makes it fail.
+/// installs by rewriting its version; a file `slow` makes the install wait, `fail` makes it fail,
+/// `touch` makes it change the program's file, and `linger` makes it start a process of its own
+/// (`linger.cmd`) that writes `late.txt` five seconds later.
 fn stand_in(dir: &Path, version: &str) -> PathBuf {
     let program = dir.join("claude.cmd");
     let script = [
@@ -32,6 +34,10 @@ fn stand_in(dir: &Path, version: &str) -> PathBuf {
         "exit /b 0",
         ":install",
         "echo Downloading %~2",
+        // A process of its own the installer leaves running, holding the output's pipes.
+        "if exist \"%~dp0linger\" start \"\" /b \"%~dp0linger.cmd\"",
+        // Replacing the program: its file changes (same bytes, a new time).
+        "if exist \"%~dp0touch\" pushd \"%~dp0\" & copy /b claude.cmd+,, >nul & popd",
         "if exist \"%~dp0slow\" ping -n 8 127.0.0.1 >nul",
         "if exist \"%~dp0fail\" goto fail",
         ">\"%~dp0version.txt\" echo %~2 (Claude Code)",
@@ -44,6 +50,8 @@ fn stand_in(dir: &Path, version: &str) -> PathBuf {
     ]
     .join("\r\n");
     std::fs::write(&program, script).unwrap();
+    let linger = ["@echo off", "ping -n 6 127.0.0.1 >nul", "echo late>\"%~dp0late.txt\"", ""].join("\r\n");
+    std::fs::write(dir.join("linger.cmd"), linger).unwrap();
     std::fs::write(dir.join("version.txt"), format!("{version} (Claude Code)\r\n")).unwrap();
     program
 }
@@ -167,28 +175,78 @@ fn an_address_that_times_out_or_gives_no_list_is_a_reason_and_only_the_file_is_a
 fn the_installer_installs_exactly_the_version_and_checks_it_after() {
     let dir = Scratch::created("cs-cc-install");
     let program = stand_in(&dir, "2.1.333");
-    let line = Arc::new(std::sync::Mutex::new(String::new()));
-    let their = line.clone();
-    let job =
-        Job::start(|| {}, move |cancel, progress| install::run(&program, &v("2.1.335"), cancel, progress, &their))
-            .unwrap();
+    let (job, _) = installing(&program, "2.1.335", Vec::new());
     let outcome = wait(|| job.take());
     assert_eq!(outcome, Outcome::Installed(v("2.1.335")));
     assert_eq!(calls(&dir), ["install 2.1.335", "--version"]);
 
     // An installer that fails says so with its last line.
     std::fs::write(dir.join("fail"), "").unwrap();
-    let program = dir.join("claude.cmd");
-    let job = Job::start(
-        || {},
-        move |cancel, progress| install::run(&program, &v("2.1.340"), cancel, progress, &Default::default()),
-    )
-    .unwrap();
+    let (job, _) = installing(&program, "2.1.340", Vec::new());
     let Outcome::Failed(why) = wait(|| job.take()) else { panic!("it failed") };
     assert!(
         why.starts_with("claude install 2.1.340 ended with") && why.ends_with("Could not download 2.1.340"),
         "{why}"
     );
+}
+
+/// The installer on a job, with these processes said to run when it is to start.
+fn installing(program: &Path, version: &str, running: Vec<String>) -> (Job<Outcome>, Arc<install::Shared>) {
+    let plan =
+        install::Plan { program: program.to_owned(), version: v(version), running: Arc::new(move || running.clone()) };
+    let shared = Arc::new(install::Shared::default());
+    let theirs = shared.clone();
+    (Job::start(|| {}, move |cancel, progress| install::run(&plan, cancel, progress, &theirs)).unwrap(), shared)
+}
+
+#[test]
+fn a_claude_code_started_since_the_windows_check_stops_the_installer_before_it_starts() {
+    let dir = Scratch::created("cs-cc-late-busy");
+    let program = stand_in(&dir, "2.1.333");
+    let (job, _) = installing(&program, "2.1.335", vec!["process 9".into()]);
+    assert_eq!(wait(|| job.take()), Outcome::Busy(vec!["process 9".into()]));
+    assert!(calls(&dir).is_empty(), "the installer never ran");
+}
+
+#[test]
+fn skip_ends_every_process_the_installer_started() {
+    let dir = Scratch::created("cs-cc-tree");
+    let program = stand_in(&dir, "2.1.333");
+    std::fs::write(dir.join("slow"), "").unwrap();
+    std::fs::write(dir.join("linger"), "").unwrap();
+    let (job, _) = installing(&program, "2.1.335", Vec::new());
+    wait(|| calls(&dir).iter().any(|c| c.starts_with("install")).then_some(()));
+    std::thread::sleep(Duration::from_millis(500));
+    job.cancel();
+    assert_eq!(wait(|| job.take()), Outcome::Skipped);
+    // The lingering process was in the installer's job: it never writes.
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(!dir.join("late.txt").exists(), "a process the installer started outlived Skip");
+    assert_eq!(std::fs::read_to_string(dir.join("version.txt")).unwrap().trim(), "2.1.333 (Claude Code)");
+}
+
+#[test]
+fn once_the_installer_replaces_the_program_skip_is_gone_and_it_finishes() {
+    let dir = Scratch::created("cs-cc-writing");
+    let program = stand_in(&dir, "2.1.333");
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(dir.join("touch"), "").unwrap();
+    std::fs::write(dir.join("slow"), "").unwrap();
+    let (job, shared) = installing(&program, "2.1.335", Vec::new());
+    wait(|| shared.writing.load(std::sync::atomic::Ordering::Relaxed).then_some(()));
+    job.cancel();
+    assert_eq!(wait(|| job.take()), Outcome::Installed(v("2.1.335")), "not ended while replacing");
+}
+
+#[test]
+fn a_process_the_installer_leaves_holding_its_output_does_not_hold_the_install() {
+    let dir = Scratch::created("cs-cc-pipes");
+    let program = stand_in(&dir, "2.1.333");
+    std::fs::write(dir.join("linger"), "").unwrap();
+    let started = Instant::now();
+    let (job, _) = installing(&program, "2.1.335", Vec::new());
+    assert_eq!(wait(|| job.take()), Outcome::Installed(v("2.1.335")));
+    assert!(started.elapsed() < Duration::from_millis(4_500), "{:?}", started.elapsed());
 }
 
 fn wait<T>(mut take: impl FnMut() -> Option<T>) -> T {

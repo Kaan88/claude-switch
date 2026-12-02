@@ -12,7 +12,8 @@
 //! first ([`AppState::switch_update_first`]).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mdshared_app::job::Job;
@@ -85,7 +86,7 @@ enum Phase {
         version: Version,
         from: Version,
         started: Instant,
-        line: Arc<Mutex<String>>,
+        shared: Arc<install::Shared>,
         skipping: bool,
     },
 }
@@ -284,23 +285,33 @@ impl AppState {
         self.cc_try_install(version, installed, now);
     }
 
+    /// The check of running Claude Code processes.
+    fn cc_running(&self) -> install::Running {
+        match (&self.cc_update.seams, &self.source) {
+            (Some(seams), _) => seams.running.clone(),
+            (None, crate::source::Source::Real(roots)) => Seams::production(roots).running,
+            (None, crate::source::Source::Demo) => Arc::new(Vec::new),
+        }
+    }
+
+    /// Claude Code runs: nothing is installed, the notice says so and the tabs open.
+    fn cc_busy(&mut self, version: &Version, installed: &Version, busy: &[String], now: Instant) {
+        let text = format!(
+            "Claude Code {version} passed the compatibility check but was not installed: Claude Code runs \
+             ({}). The tabs run {installed}; {version} is installed at a start when no Claude Code runs.",
+            busy.join(", ")
+        );
+        self.cc_update.outcome = Some(format!("{version} waits: Claude Code was running."));
+        self.warn("Claude Code was not updated", text);
+        self.cc_release(now);
+    }
+
     /// Installs `version` unless Claude Code runs anywhere (then says so and the tabs open), or
-    /// once the open dialog has closed.
+    /// once the open dialog has closed. The installer checks again right before it starts.
     fn cc_try_install(&mut self, version: Version, installed: Version, now: Instant) {
-        let running = self.cc_update.seams.as_ref().map(|s| s.running.clone()).or_else(|| match &self.source {
-            crate::source::Source::Real(roots) => Some(Seams::production(roots).running),
-            crate::source::Source::Demo => None,
-        });
-        let busy = running.map(|r| r()).unwrap_or_default();
+        let busy = self.cc_running()();
         if !busy.is_empty() {
-            let text = format!(
-                "Claude Code {version} passed the compatibility check but was not installed: Claude Code runs \
-                 ({}). The tabs run {installed}; {version} is installed at a start when no Claude Code runs.",
-                busy.join(", ")
-            );
-            self.cc_update.outcome = Some(format!("{version} waits: Claude Code was running."));
-            self.warn("Claude Code was not updated", text);
-            return self.cc_release(now);
+            return self.cc_busy(&version, &installed, &busy, now);
         }
         if self.dialog.is_some() {
             self.cc_update.phase = Phase::Ready { version, from: installed };
@@ -318,14 +329,13 @@ impl AppState {
         else {
             return self.cc_fail("no claude.exe was found on the PATH".into(), now);
         };
-        let line = Arc::new(Mutex::new(String::new()));
-        let (their_line, their_version) = (line.clone(), version.clone());
-        let job = Job::start(self.wake_fn(), move |cancel, progress| {
-            install::run(&program, &their_version, cancel, progress, &their_line)
-        });
+        let shared = Arc::new(install::Shared::default());
+        let plan = install::Plan { program, version: version.clone(), running: self.cc_running() };
+        let theirs = shared.clone();
+        let job = Job::start(self.wake_fn(), move |cancel, progress| install::run(&plan, cancel, progress, &theirs));
         match job {
             Ok(job) => {
-                self.cc_update.phase = Phase::Installing { job, version, from, started: now, line, skipping: false };
+                self.cc_update.phase = Phase::Installing { job, version, from, started: now, shared, skipping: false };
                 self.dialog = Some(Dialog::CcUpdate);
             }
             Err(e) => self.cc_fail(format!("the installer could not start ({e})"), now),
@@ -345,6 +355,12 @@ impl AppState {
                     "Claude Code updated",
                     format!("Claude Code {v} is installed (was {from}): the compatibility check passed it."),
                 );
+            }
+            Outcome::Busy(busy) => {
+                if matches!(self.dialog, Some(Dialog::CcUpdate)) {
+                    self.dialog = None;
+                }
+                return self.cc_busy(&version, &from, &busy, now);
             }
             Outcome::Skipped => {
                 self.cc_update.outcome = Some(format!("{version} was skipped at this start."));
@@ -394,7 +410,8 @@ impl AppState {
     /// "Skip this time" in the progress window.
     pub fn cc_update_click(&mut self, id: u32) {
         if id == SKIP
-            && let Phase::Installing { job, skipping, .. } = &mut self.cc_update.phase
+            && let Phase::Installing { job, skipping, shared, .. } = &mut self.cc_update.phase
+            && !shared.writing.load(Ordering::Relaxed)
         {
             job.cancel();
             *skipping = true;
@@ -450,7 +467,8 @@ pub fn draw_dialog(
     (w, h): (f32, f32),
 ) -> bool {
     use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
-    let Phase::Installing { version, from, started, line, skipping, .. } = &cc.phase else { return false };
+    let Phase::Installing { version, from, started, shared, skipping, .. } = &cc.phase else { return false };
+    let writing = shared.writing.load(Ordering::Relaxed);
     let card = dialog_card(480.0, 210.0 + DIALOG_FOOTER, w, h);
     let footer = d.card(p, card);
     d.title(p, card, "Updating Claude Code");
@@ -466,16 +484,18 @@ pub fn draw_dialog(
     let bar = Rect::new(x, card.y + 70.0 + th, tw, 4.0);
     mdshared_ui::slider::draw_progress_indeterminate(p, &pal, anim, "cc-update", bar);
     let elapsed = now.saturating_duration_since(*started).as_secs();
-    let said = line.lock().map(|l| l.clone()).unwrap_or_default();
-    let status = if *skipping {
+    let said = shared.line.lock().map(|l| l.clone()).unwrap_or_default();
+    let status = if *skipping && !writing {
         "Ending the installer…".to_owned()
+    } else if writing {
+        format!("{}:{:02} · Replacing Claude Code; this step cannot be skipped.", elapsed / 60, elapsed % 60)
     } else if said.is_empty() {
         format!("{}:{:02}", elapsed / 60, elapsed % 60)
     } else {
         format!("{}:{:02} · {said}", elapsed / 60, elapsed % 60)
     };
     p.text(Face::Ui, 12.0, x, bar.bottom() + 20.0, &status, pal.muted, tw);
-    if !*skipping {
+    if !*skipping && !writing {
         d.footer(p, footer, &[("Skip this time", false, SKIP)]);
     }
     true
