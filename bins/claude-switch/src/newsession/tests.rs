@@ -173,6 +173,8 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
 fn real_folder_validation_refuses_blank_missing_and_file_paths() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     assert_eq!(folder_from_text(&here.to_string_lossy(), Path::is_dir), Ok(here.to_owned()));
+    let accepted = folder_from_text(r" C:\work\Sfera\ ", |_| true).unwrap();
+    assert_eq!(accepted.as_os_str(), r"C:\work\Sfera");
     assert!(folder_from_text(" ", Path::is_dir).is_err());
     let file = here.join("Cargo.toml");
     assert!(folder_from_text(&file.to_string_lossy(), Path::is_dir).is_err());

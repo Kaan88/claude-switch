@@ -557,7 +557,7 @@ impl Ui {
             self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
             if self.chat
                 && self.rows.is_empty()
-                && let Some(line) = self.empty_line
+                && let Some(line) = m.missing_notice.as_deref().or(self.empty_line)
             {
                 p.text(Face::Ui, 13.0, self.body.x, self.body.y + 14.0, line, pal.muted, self.body.w);
             }

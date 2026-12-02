@@ -32,6 +32,7 @@ const HANDOVER_CHUNK: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub enum Source {
     File(PathBuf),
+    Predicted(PathBuf),
     Demo(PathBuf),
     Discover { config: PathBuf, cwd: PathBuf, started: SystemTime, verified: Arc<std::sync::OnceLock<String>> },
 }
@@ -42,7 +43,7 @@ pub(super) enum Probe {
     /// The file exists, is new enough and records the tab's folder.
     Found(PathBuf),
     /// No file with that name yet: Claude Code writes it with the session's first prompt.
-    Missing,
+    Missing(PathBuf),
     /// Anything else: an invalid ID, an old or foreign file, or a read error.
     Rejected,
 }
@@ -53,7 +54,7 @@ impl Source {
     pub(super) fn follow(&self, cwd: &Path, id: &str) -> Option<Self> {
         let config = match self {
             Self::Discover { config, .. } => config.clone(),
-            Self::File(path) => {
+            Self::File(path) | Self::Predicted(path) => {
                 let dir = path.parent()?;
                 let config = dir.parent()?.parent()?.to_owned();
                 (project(&config, cwd) == dir).then_some(config)?
@@ -68,6 +69,11 @@ impl Source {
     pub(super) fn probe(&self, id: &str) -> Probe {
         match self {
             Self::Discover { config, cwd, started, .. } => probe(&project(config, cwd), cwd, *started, id),
+            Self::Predicted(path) => match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => Probe::Found(path.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Probe::Missing(path.clone()),
+                _ => Probe::Rejected,
+            },
             Self::File(path) | Self::Demo(path) => Probe::Found(path.clone()),
         }
     }
@@ -76,13 +82,13 @@ impl Source {
     pub(super) fn pin(&self, id: &str) -> bool {
         match self {
             Self::Discover { verified, .. } => verified.get_or_init(|| id.to_owned()).eq_ignore_ascii_case(id),
-            Self::File(_) | Self::Demo(_) => true,
+            Self::File(_) | Self::Predicted(_) | Self::Demo(_) => true,
         }
     }
 
     pub fn find_file(&self) -> Option<PathBuf> {
         match self {
-            Self::File(path) | Self::Demo(path) => Some(path.clone()),
+            Self::File(path) | Self::Predicted(path) | Self::Demo(path) => Some(path.clone()),
             Self::Discover { config, cwd, started, verified } => {
                 discover(&project(config, cwd), cwd, *started, verified.get()?).ok().flatten()
             }
@@ -95,8 +101,11 @@ pub(super) fn project(config: &Path, cwd: &Path) -> PathBuf {
 }
 
 pub(crate) fn project_slug(cwd: &Path) -> String {
-    let cwd = cwd.to_string_lossy();
-    cwd.trim_start_matches(r"\\?\").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    crate::recent_folders::clean(cwd)
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 fn discover(dir: &Path, cwd: &Path, started: SystemTime, verified: &str) -> io::Result<Option<PathBuf>> {
@@ -116,10 +125,11 @@ fn probe(dir: &Path, cwd: &Path, started: SystemTime, id: &str) -> Probe {
     if claude_switch_core::launch::validate_session_id(id).is_err() {
         return Probe::Rejected;
     }
+    let path = dir.join(format!("{id}.jsonl"));
     match discover(dir, cwd, started, id) {
         Ok(Some(path)) => Probe::Found(path),
-        Ok(None) if matches!(fs::symlink_metadata(dir.join(format!("{id}.jsonl"))), Err(e) if e.kind() == io::ErrorKind::NotFound) => {
-            Probe::Missing
+        Ok(None) if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) => {
+            Probe::Missing(path)
         }
         _ => Probe::Rejected,
     }
@@ -245,6 +255,7 @@ pub struct Model {
     pub error: Option<String>,
     /// The reader has delivered the transcript at least once (it may hold nothing).
     pub loaded: bool,
+    pub(super) missing_notice: Option<String>,
     pub revision: u64,
     pub generation: u64,
     pub chat: claude_switch_core::transcript::ChatInfo,
@@ -365,6 +376,7 @@ impl Model {
             earlier_version: 0,
             error: None,
             loaded: false,
+            missing_notice: None,
             revision: 0,
             generation,
             chat: Default::default(),
@@ -402,6 +414,7 @@ impl Model {
             match event {
                 Event::Update(u) => {
                     self.loaded = true;
+                    self.missing_notice = None;
                     if u.reset {
                         self.items.clear();
                         self.files.clear();
@@ -743,7 +756,7 @@ impl Worker {
                 return Ok(None);
             }
             let path = match &self.source {
-                Source::File(path) | Source::Demo(path) => path.clone(),
+                Source::File(path) | Source::Predicted(path) | Source::Demo(path) => path.clone(),
                 Source::Discover { config, cwd, started, verified } => {
                     let id = verified.get().ok_or_else(|| {
                         io::Error::other("Transcript not attached: session identity is unverified or ambiguous.")
@@ -752,7 +765,12 @@ impl Worker {
                     path
                 }
             };
-            let mut root = Reader::open_tail_first(&path, self.initial_bytes, CHUNK)?;
+            let mut root = match Reader::open_tail_first(&path, self.initial_bytes, CHUNK) {
+                Err(e) if matches!(self.source, Source::Predicted(_)) && e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                result => result?,
+            };
             root.watch_workflows(self.watched.clone())?;
             self.root = Some(root);
             self.initial_bytes = CHUNK;
@@ -982,6 +1000,22 @@ mod tests {
     use super::*;
     use claude_switch_core::transcript::ToolState;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn windows_project_slugs_keep_roots_and_ignore_trailing_separators() {
+        for (cwd, slug) in [
+            (r"C:\Users\x\Documents\Sfera", "C--Users-x-Documents-Sfera"),
+            (r"C:\Users\x\Documents\Sfera\", "C--Users-x-Documents-Sfera"),
+            (r"\\?\C:\Users\x\Documents\Sfera\", "C--Users-x-Documents-Sfera"),
+            (r"C:\", "C--"),
+            (r"\\server\share", "--server-share-"),
+            (r"\\?\UNC\server\share\", "--server-share-"),
+            (r"\\server\share\work\", "--server-share-work"),
+            (r"\\?\UNC\server\share\work\", "--server-share-work"),
+        ] {
+            assert_eq!(project_slug(Path::new(cwd)), slug, "{cwd}");
+        }
+    }
 
     #[test]
     fn adjacent_tools_group_including_agents_until_a_message_breaks_the_run() {

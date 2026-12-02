@@ -1091,6 +1091,7 @@ impl Chat {
             && model.items.is_empty()
             && !model.has_earlier
             && model.error.is_none()
+            && model.missing_notice.is_none()
             && (self.awaiting_transcript || model.loaded)
             && !self.first_sent
             && self.queue.is_none()

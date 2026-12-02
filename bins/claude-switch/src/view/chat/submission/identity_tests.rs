@@ -83,6 +83,30 @@ fn discover(root: &std::path::Path) -> model::Source {
 }
 
 #[test]
+fn a_predicted_transcript_waits_then_names_the_missing_file_and_can_still_load() {
+    let mut f = Fixture::new("predicted", |root| model::Source::Predicted(handover_transcript(root, root, A)));
+    let file = handover_transcript(&f.root, &f.root, A);
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.update_identity(Some(A), false);
+    assert!(pane.chat.awaiting_transcript);
+    assert!(pane.model.missing_notice.is_none());
+    pane.turn_ended();
+    assert_eq!(pane.model.missing_notice, Some(format!("Transcript not found: {}", file.display())));
+    f.transcript(A, &f.root);
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.update_identity(Some(A), false);
+    assert!(!pane.chat.awaiting_transcript);
+    let end = Instant::now() + std::time::Duration::from_secs(5);
+    while !pane.model.loaded {
+        assert!(Instant::now() < end);
+        pane.model.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        pane.model.collect();
+    }
+    assert!(pane.model.missing_notice.is_none() && pane.model.error.is_none());
+}
+
+#[test]
 fn a_new_chat_sends_its_first_message_before_its_transcript_exists() {
     let mut f = Fixture::new("first", discover);
     let now = Instant::now();

@@ -122,7 +122,7 @@ impl AppState {
 }
 
 fn folder_from_text(text: &str, is_dir: impl FnOnce(&Path) -> bool) -> Result<PathBuf, &'static str> {
-    let path = PathBuf::from(text.trim());
+    let path = clean(Path::new(text.trim()));
     if path.as_os_str().is_empty() {
         Err("Enter a folder.")
     } else if !is_dir(&path) {

@@ -7,10 +7,13 @@ use std::path::Path;
 const HEAD: u64 = 64 * 1024;
 
 fn normalized(cwd: &str) -> String {
+    if cfg!(windows) {
+        return crate::recent_folders::clean(Path::new(cwd)).to_string_lossy().to_lowercase();
+    }
     let path = cwd.replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     let path = path.trim_end_matches('/');
-    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
+    path.to_owned()
 }
 
 pub fn cwd_matches(path: &Path, cwd: &Path) -> bool {
@@ -42,5 +45,7 @@ mod tests {
         assert!(check(data.as_slice(), &normalized(r"C:\work\my.folder")));
         assert!(!check(data.as_slice(), &normalized(r"C:\work\my-folder")));
         assert!(check(b"{\"type\":\"system\"}\n".as_slice(), &normalized(r"C:\work\my-folder")));
+        assert_eq!(normalized(r"\\?\UNC\server\share\work\"), normalized(r"\\server\share\work"));
+        assert_ne!(normalized(r"C:\"), normalized("C:"));
     }
 }

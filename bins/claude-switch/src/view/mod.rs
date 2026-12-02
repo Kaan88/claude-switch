@@ -241,7 +241,9 @@ impl Pane {
 
     pub(crate) fn pinned_id(&self) -> Option<&str> {
         match &self.transcript_source {
-            model::Source::File(path) | model::Source::Demo(path) => path.file_stem()?.to_str(),
+            model::Source::File(path) | model::Source::Predicted(path) | model::Source::Demo(path) => {
+                path.file_stem()?.to_str()
+            }
             model::Source::Discover { verified, .. } => verified.get().map(String::as_str),
         }
     }
@@ -249,10 +251,9 @@ impl Pane {
     /// What the live record's `id` proves for this pane's source; pins it when it is new.
     fn resolve(&self, id: &str) -> Identity {
         let id = self.pinned_id().unwrap_or(id).to_owned();
-        let discover = matches!(self.transcript_source, model::Source::Discover { .. });
         match self.transcript_source.probe(&id) {
             model::Probe::Found(path) if self.transcript_source.pin(&id) => Identity::Attached(path),
-            model::Probe::Missing if discover && self.transcript_source.pin(&id) => Identity::Awaiting,
+            model::Probe::Missing(_) if self.transcript_source.pin(&id) => Identity::Awaiting,
             _ => Identity::Unverified,
         }
     }
@@ -277,7 +278,7 @@ impl Pane {
             }
             // A session the CLI has yet to write (`/clear`, compaction) continues this one; an
             // existing transcript (`/resume`) is another conversation and is not linked.
-            model::Probe::Missing => {
+            model::Probe::Missing(_) => {
                 self.continued = previous.map(|old| (id.to_owned(), old));
                 (0, Some(0))
             }
@@ -297,6 +298,16 @@ impl Pane {
     /// transcript from now on (`view::chat::stream`). Whether it was followed.
     pub(crate) fn follow_reset(&mut self, id: &str) -> bool {
         self.follow(id, false)
+    }
+
+    pub(super) fn turn_ended(&mut self) {
+        if !self.model.loaded
+            && let Some(id) = self.pinned_id()
+            && let model::Probe::Missing(path) = self.transcript_source.probe(id)
+        {
+            self.model.missing_notice = Some(format!("Transcript not found: {}", path.display()));
+        }
+        self.model.poll();
     }
 
     /// The session the live record's `found` stands for: the one this pane went on in when the
@@ -529,7 +540,7 @@ impl AppState {
         if launch.args.first().is_some_and(|arg| arg == "--session-id") {
             let (id, account) = (session?, account?);
             let path = crate::compact_open::transcript_path(&self.config, launch, account, id)?;
-            return Some(self.new_session_pane(model::Source::File(path), launch.cwd.clone()?));
+            return Some(self.new_session_pane(model::Source::Predicted(path), launch.cwd.clone()?));
         }
         if !session_launch(launch) {
             return None;

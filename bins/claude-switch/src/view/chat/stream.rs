@@ -168,7 +168,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
                 // The handover's first turn is over: its one Read is not answered any more.
                 pane.chat.drop_handover_read("the first turn ended");
                 attention.signal(attended);
-                pane.model.poll();
+                pane.turn_ended();
                 st.session.request(Request::GetSettings, now);
             }
             Event::Read | Event::Tasks | Event::Compacting(_) => pane.model.poll(),

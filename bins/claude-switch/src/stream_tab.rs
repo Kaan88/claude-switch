@@ -917,9 +917,9 @@ impl AppState {
             // The tab's session is the one Switch launched (or a reset's, once confirmed): the pane
             // takes it as verified once its transcript exists, as the live record makes a terminal
             // tab's (`identify_tabs`, which looks only at terminals). A saved tab needs it.
-            if tab.pane.as_ref().is_some_and(|p| p.chat.identity_unverified)
+            if tab.needs_identity()
                 && tab.stream.as_ref().is_some_and(|st| st.derived.is_none() && !st.session.identity_lost())
-                && let Some(id) = tab.resume_id.clone()
+                && let Some(id) = tab.stream.as_ref().and_then(|st| st.session.session()).map(str::to_owned)
             {
                 changed |= tab.apply_live_identity(Some(&id));
             }
