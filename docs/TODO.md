@@ -2449,3 +2449,14 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - An asleep JSON tab's composer chip shows "Terminal ▴" and opens a drawer it does not have (`composer.rs:752`).
 - Not covered by tests: a permission or question card pending at turn end with a switch waiting, sleep blocked while
   a switch waits, Escape in the dialog.
+
+## Left from the panel tabs and scrollbar review
+
+- Hiding the Session view by keyboard during a details-scrollbar drag leaves the grab set (`view/mod.rs:444`,
+  `toggle_session_view`); call `details.hide_scrollbar()` there.
+- A click on the panel scrollbar skips Chat's press housekeeping (`app.rs:525`): the slash picker and popups stay
+  open; close them in `detail_scroll_press` without moving focus.
+- `Chat::end_drag` returns early after a details drag (`view/chat/input.rs:1184`); reset `resizing` and
+  `editor_drag` anyway.
+- Tests: the badge test rebuilds the badge with the same formula (no geometry check); nothing covers the Session
+  view tabs after the move to `Segment`, its details scrollbar, a drag ended by a tab switch, or the hover widening.
