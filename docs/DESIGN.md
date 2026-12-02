@@ -4262,14 +4262,21 @@ Everything comes from files Claude Code already writes
   agents are still to come; the row is sparser than the desktop app's, which reads the live run.
 - **Launches long ago** (owner, 2026-12-02: a run launched 790 KB before the end of a 10 MB
   transcript vanished while it ran, once the tab was read afresh from its last 256 KB). When a tab's
-  transcript is opened, the history before that tail (at most its newest 64 MB) is streamed once on
-  the reader's thread for background work alone (`Reader::scan_head`): the calls, results, notices,
+  transcript is opened or read afresh after it was replaced, the history before that tail (at most
+  its newest 64 MB) is streamed once on the reader's thread for background work alone
+  (`Reader::scan_head`), after the tail itself is shown (`open_tail_first`, then
+  `scan_head_pending`; the conversation does not wait for it): the calls, results, notices,
   stops and SendMessages that launch or end workflows, agents, shells and MCP tasks, parsed only
   for records that can hold them, with no conversation item made. So a run, or an ordinary agent's
   end notice, keeps its place however far back it was launched, and paging history in finds the
   same records again (each is kept by its place in the file). Measured on the reported 11 MB
   session: open in 230 to 290 ms instead of 165 ms, all four runs listed. A launch further back
   than 64 MB, or on a branch a rewind left, is not looked for (a run's folder alone gives no row).
+  Work found that far back that an earlier Claude Code of the session started and never ended is
+  not running: as for MCP tasks, workflow runs and agents, a background shell with no end counts
+  as running only when it started after the Claude Code shown (`Model::shell_running`); otherwise
+  it is listed with the finished ones as "Not reported", with no Follow or Stop, and is left out of
+  the shell count, the Shells page's redraws and the goal's hold (review of f21d7a2).
 
 Every Details row opens its work from its name, the arrow still expanding it: a task jumps to the
 newest plan update, an agent opens its sidechain transcript (not the one being shown), a shell

@@ -648,7 +648,7 @@ pub(super) fn live_shells(
 ) -> impl Iterator<Item = &claude_switch_core::transcript::BackgroundShell> {
     let from = pane.attached_at().unwrap_or(0);
     let model = &pane.model;
-    model.shells.iter().take(model.running_shells()).filter(move |shell| shell.tool.offset >= from)
+    model.shells.iter().filter(move |shell| model.shell_running(shell) && shell.tool.offset >= from)
 }
 
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {

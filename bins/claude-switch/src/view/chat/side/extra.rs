@@ -38,8 +38,8 @@ impl Details {
         }
         match part {
             Part::Full if model.shell_log(shell).is_some() => Some(Action::ShellFull(shell.tool)),
-            Part::Follow if shell.status == ShellStatus::Running => Some(Action::ShellFollow(shell.tool)),
-            Part::Stop if shell.status == ShellStatus::Running => Some(Action::ShellStop(shell.tool)),
+            Part::Follow if model.shell_running(shell) => Some(Action::ShellFollow(shell.tool)),
+            Part::Stop if model.shell_running(shell) => Some(Action::ShellStop(shell.tool)),
             _ => None,
         }
     }
@@ -69,8 +69,13 @@ impl Details {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|n| i64::try_from(n.as_millis()).ok());
         let mut finished = false;
-        for (index, shell) in f.model.shells.iter().enumerate() {
-            let running = shell.status == ShellStatus::Running;
+        // Running first; a shell an earlier Claude Code started and never ended goes with the
+        // finished ones, as "Not reported" (`Model::shell_running`).
+        let mut shells: Vec<(usize, &BackgroundShell)> = f.model.shells.iter().enumerate().collect();
+        shells.sort_by_key(|(_, shell)| !f.model.shell_running(shell));
+        for (index, shell) in shells {
+            let running = f.model.shell_running(shell);
+            let gone = shell.status == ShellStatus::Running && !running;
             if !running && !finished {
                 out.push(22.0, Line::Heading("Finished"));
                 finished = true;
@@ -80,7 +85,8 @@ impl Details {
             let command = shell.command.split_whitespace().collect::<Vec<_>>().join(" ");
             let log = f.model.shell_log(shell).is_some();
             out.push(ROW, Line::Header { label: command, index, expanded, active: running, split: log, opens: log });
-            out.push(17.0, Line::ShellMeta(format!("{} · {}", shell.id, status(shell, now))));
+            let status = if gone { "Not reported".to_owned() } else { status(shell, now) };
+            out.push(17.0, Line::ShellMeta(format!("{} · {status}", shell.id)));
             if !expanded {
                 continue;
             }

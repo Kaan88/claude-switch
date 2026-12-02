@@ -96,6 +96,42 @@ fn agent_card_presses_survive_an_unrelated_update_but_not_a_card_moving_under_th
     assert_ne!(under(draw(&mut details, &m)), pressed, "a different agent now occupies the spot");
 }
 
+/// Review of f21d7a2: a shell an earlier Claude Code of the session started and never ended (now
+/// found however far back) is not counted or offered as running.
+#[test]
+fn a_shell_an_earlier_claude_code_started_is_not_running() {
+    use crate::view::agent_status::Parent;
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut m = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+    let shell = |offset, start_ms| BackgroundShell {
+        tool: ItemId { offset, block: 0 },
+        id: format!("b{offset}"),
+        command: "npm run dev".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: Some(start_ms),
+        end_ms: None,
+    };
+    m.shells = vec![shell(20, 5_000), shell(10, 1_000)];
+    m.set_agent_parent(Parent::Unverified);
+    assert_eq!(m.running_shells(), 2, "nothing says the process changed");
+    m.set_agent_parent(Parent::Running(4_000));
+    assert_eq!(m.running_shells(), 1, "the dev server of the Claude Code before");
+    assert!(m.shell_running(&m.shells[0]) && !m.shell_running(&m.shells[1]));
+    m.set_agent_parent(Parent::Exited);
+    assert_eq!(m.running_shells(), 0);
+    m.set_agent_parent(Parent::Running(4_000));
+    m.revision += 1;
+    let mut details = Details::default();
+    details.toggle(Key::Shell(m.shells[1].tool));
+    let (mut bmp, mut gfx) = (Bitmap::new(300, 600), Gfx::new());
+    let frame = Frame::page(TAB, Rect::new(0.0, 0.0, 300.0, 600.0), Side::Shells, &m, std::path::Path::new("."), None);
+    details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame);
+    let old = hit(&m, Side::Shells, 1, Part::Stop);
+    assert_eq!(details.action(&m, TAB, Side::Shells, old), None, "no Stop for a shell nobody runs");
+    assert!(!details.visible_shells.contains(&m.shells[1].tool), "its output is not followed");
+}
+
 #[test]
 fn file_history_groups_named_successful_writes_and_edits_in_reverse_order() {
     let demo = crate::demo::Transcript::new_chat().unwrap();

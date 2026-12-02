@@ -193,6 +193,8 @@ enum Command {
     ShellTail(u64, ItemId),
     /// The workflow runs whose agents are read (the ones expanded in the panel).
     Watch(BTreeSet<String>),
+    /// The history before the tail, scanned for background work once the tail is delivered.
+    HeadScan,
 }
 
 #[derive(Default)]
@@ -323,6 +325,16 @@ impl Model {
                 let new_error = result.as_ref().err().map(ToString::to_string);
                 let mut changed = false;
                 if let Ok(Some(event)) = result {
+                    if events.send(event).is_err() {
+                        break;
+                    }
+                    changed = true;
+                }
+                // The tail is shown; the history before it is scanned for background work now
+                // (up to 64 MB on a long session), and what it finds follows.
+                if worker.root.as_ref().is_some_and(Reader::head_pending)
+                    && let Ok(Some(event)) = worker.run(Command::HeadScan)
+                {
                     if events.send(event).is_err() {
                         break;
                     }
@@ -632,8 +644,26 @@ impl Model {
         self.markdown.take()
     }
 
+    /// The background shells running now ([`shell_running`](Self::shell_running)).
     pub(super) fn running_shells(&self) -> usize {
-        self.shells.iter().take_while(|s| s.status == ShellStatus::Running).count()
+        self.shells.iter().filter(|shell| self.shell_running(shell)).count()
+    }
+
+    /// A shell with no end recorded runs only while the Claude Code that started it can still
+    /// report it: launched by this process, not by an earlier one of the session that ended
+    /// without a word (a dev server, then an exit and a `/resume`), as for MCP tasks and workflow
+    /// runs. Once the history before the tail is scanned (`Reader::scan_head`) such old launches
+    /// are many (review of f21d7a2).
+    pub fn shell_running(&self, shell: &claude_switch_core::transcript::BackgroundShell) -> bool {
+        use super::agent_status::Parent;
+        if shell.status != ShellStatus::Running {
+            return false;
+        }
+        match self.parent {
+            Parent::Exited => false,
+            Parent::Running(start) => shell.start_ms.is_none_or(|at| at >= start),
+            Parent::Unverified => true,
+        }
     }
 
     pub(super) fn shell_log(&self, shell: &BackgroundShell) -> Option<NamedFile> {
@@ -722,7 +752,7 @@ impl Worker {
                     path
                 }
             };
-            let mut root = Reader::open_with_initial(&path, self.initial_bytes, CHUNK)?;
+            let mut root = Reader::open_tail_first(&path, self.initial_bytes, CHUNK)?;
             root.watch_workflows(self.watched.clone())?;
             self.root = Some(root);
             self.initial_bytes = CHUNK;
@@ -745,6 +775,7 @@ impl Worker {
                 }
             }
             Command::Poll => {}
+            Command::HeadScan => lists = root.scan_head_pending()?,
             Command::Watch(runs) => {
                 if runs == self.watched {
                     return Ok(None);

@@ -302,6 +302,14 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   listed (s46-class-points-round2 has finished since the report), open in 230 to 290 ms on the
   reader's thread instead of 165 ms; a 167 MB session opens in 270 to 285 ms (scan capped). Not
   seen in the running app. Left: a launch further back than 64 MB has no row.
+  Review fix (2026-12-02): shells found by the scan that an earlier Claude Code started and never
+  ended showed as running (count, rows, a redraw every poll). Verified: MCP tasks, workflow runs
+  and agents already applied the parent-start rule (`mcp_running`, `workflow_running`,
+  `agent_status`), shells did not. Now `Model::shell_running` applies it to the shell count, rows,
+  Follow/Stop, tail reads and the goal's `live_shells`. The scan also runs after a reset, and the
+  model's worker shows the tail first (`open_tail_first`) and sends the scan's result after it.
+  Tests: the tail first, then the run; a replaced file scanned again; an old shell not counted, not
+  stoppable and not followed.
 
 - **The "sprawl" agent revived by SendMessage showed Finished** (second case of the report
   "A running workflow disappears from the Agents page", done 2026-12-02 on `fixes-0112`).

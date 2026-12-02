@@ -268,6 +268,9 @@ pub struct Reader {
     /// The workflow runs' folders, followed. Their agents are not in `agents`: a workflow's agents
     /// appear only in its run's row.
     workflows: workflow::Runs,
+    /// The history before the tail is still to be scanned for background work
+    /// ([`Reader::scan_head_pending`]): set when the tail is read afresh (an open, a reset).
+    head_pending: bool,
 }
 
 impl Reader {
@@ -279,12 +282,41 @@ impl Reader {
 
     /// A larger first read need not increase the budget after a replacement or reset.
     pub fn open_with_initial(path: impl AsRef<Path>, initial_bytes: usize, chunk_bytes: usize) -> io::Result<Self> {
+        let mut reader = Self::open_tail_first(path, initial_bytes, chunk_bytes)?;
+        reader.scan_head_pending()?;
+        Ok(reader)
+    }
+
+    /// As [`open_with_initial`](Self::open_with_initial) with the history before the tail not yet
+    /// scanned for background work: the window shows the tail at once, and its worker then calls
+    /// [`scan_head_pending`](Self::scan_head_pending), which may take a while on a long session.
+    pub fn open_tail_first(path: impl AsRef<Path>, initial_bytes: usize, chunk_bytes: usize) -> io::Result<Self> {
         let mut reader = Self::open_transcript(path.as_ref(), initial_bytes)?;
-        reader.scan_head()?;
+        reader.head_pending = !reader.view.is_agent;
         reader.tail.chunk = chunk_bytes;
         reader.refresh_agents(&mut Changes::default(), SystemTime::now())?;
         reader.refresh_workflows(&mut Changes::default())?;
         Ok(reader)
+    }
+
+    /// The history before the tail is still to be scanned (after an open with
+    /// [`open_tail_first`](Self::open_tail_first), or a reset of a replaced file).
+    pub fn head_pending(&self) -> bool {
+        self.head_pending
+    }
+
+    /// Scans the history before the tail for background work when that is still to be done
+    /// (`scan_head`), and settles the agents and workflow runs on what it found.
+    pub fn scan_head_pending(&mut self) -> io::Result<Changes> {
+        let mut changes = Changes::default();
+        if !std::mem::take(&mut self.head_pending) {
+            return Ok(changes);
+        }
+        self.scan_head()?;
+        changes.background_changed = true;
+        self.settle_agents(&mut changes);
+        self.refresh_workflows(&mut changes)?;
+        Ok(changes)
     }
 
     /// The records before the tail just read, for the background work alone: the launches of
@@ -379,6 +411,7 @@ impl Reader {
             agents: BTreeMap::new(),
             subagent_dir,
             workflows: workflow::Runs::default(),
+            head_pending: false,
         };
         reader.initial(&mut Changes::default())?;
         Ok(reader)
@@ -584,6 +617,8 @@ impl Reader {
         self.workflows.follows.clear();
         let mut changes = Changes { reset: true, ..Changes::default() };
         self.initial(&mut changes)?;
+        // The history before the new tail is scanned too, after the tail is delivered.
+        self.head_pending = !self.view.is_agent;
         Ok(changes)
     }
 

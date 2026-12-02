@@ -1,5 +1,5 @@
 //! The only terminal input for Shells is one Down key at a verified management footer.
-use claude_switch_core::transcript::{ChatInfo, ChatPhase, ItemId, ShellStatus};
+use claude_switch_core::transcript::{ChatInfo, ChatPhase, ItemId};
 use mdshared_term::{Screen, input};
 
 use super::chat::submission::screen::clean_prompt;
@@ -44,7 +44,7 @@ impl AppState {
     pub(super) fn ask_shell_manager(&mut self, tool: ItemId) {
         let Some(tab) = self.tabs.shown() else { return };
         let Some(pane) = &tab.pane else { return };
-        let Some(shell) = pane.model.shells.iter().find(|s| s.tool == tool && s.status == ShellStatus::Running) else {
+        let Some(shell) = pane.model.shells.iter().find(|s| s.tool == tool && pane.model.shell_running(s)) else {
             return;
         };
         self.dialog = Some(Dialog::Confirm {
@@ -70,7 +70,7 @@ impl AppState {
         pane.model.collect();
         if pane.model.generation != generation
             || pane.model.error.is_some()
-            || !pane.model.shells.iter().any(|s| s.tool == tool && s.status == ShellStatus::Running)
+            || !pane.model.shells.iter().any(|s| s.tool == tool && pane.model.shell_running(s))
         {
             self.warn("Shell state changed", "No terminal input was sent. Check the current Shells list.".into());
             return;

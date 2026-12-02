@@ -473,6 +473,32 @@ fn a_run_launched_before_the_first_read_keeps_its_row_and_its_end() {
     assert_eq!((runs.len(), runs[0].end, runs[0].resumed), (1, None, false));
 }
 
+/// Review of f21d7a2: the window gets the tail first and the head scan's runs after it, and a
+/// replaced transcript is scanned again.
+#[test]
+fn the_tail_comes_first_and_a_replaced_file_is_scanned_again() {
+    let folder = Folder::new("tail-first");
+    let mut session = launch("toolu_wf", "w45bj218p", RUN, Some(SCRIPT), "2026-12-01T20:18:00.000Z");
+    session.extend(filler(400 * 1024));
+    fs::write(folder.session(), rows(session.clone())).unwrap();
+    fs::write(folder.run(RUN).join("journal.jsonl"), LIVE).unwrap();
+    let mut reader = Reader::open_tail_first(folder.session(), 256 * 1024, 256 * 1024).unwrap();
+    assert!(reader.head_pending());
+    assert!(reader.workflows().is_empty(), "the tail alone has no launch");
+    assert!(reader.scan_head_pending().unwrap().background_changed);
+    assert!(!reader.head_pending());
+    assert_eq!(reader.workflows().len(), 1);
+    assert!(!reader.scan_head_pending().unwrap().background_changed, "once");
+    // The file is replaced by a shorter one: a reset reads its tail and scans its head again.
+    let mut shorter = launch("toolu_wf2", "w2", "wf_d00d0000-001", None, "2026-12-01T21:00:00.000Z");
+    shorter.extend(filler(300 * 1024));
+    fs::write(folder.session(), rows(shorter)).unwrap();
+    assert!(reader.poll().unwrap().reset);
+    assert!(reader.head_pending());
+    reader.scan_head_pending().unwrap();
+    assert_eq!(reader.workflows().iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), ["wf_d00d0000-001"]);
+}
+
 fn open_with_chunk(folder: &Folder, session: Vec<Value>, journal: &str, chunk: usize) -> Reader {
     fs::write(folder.session(), rows(session)).unwrap();
     fs::write(folder.run(RUN).join("journal.jsonl"), journal).unwrap();
