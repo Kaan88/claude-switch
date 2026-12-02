@@ -1327,5 +1327,5 @@ fn pasted_text(plain: bool) -> Option<String> {
     if plain {
         return Some(text);
     }
-    Some(platform::clipboard_html().and_then(|html| super::rich_paste::markdown_of(&html)).unwrap_or(text))
+    Some(super::rich_paste::pasted(text, platform::clipboard_html))
 }

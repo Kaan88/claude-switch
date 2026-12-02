@@ -44,6 +44,34 @@ pub fn markdown_of_cf_html(cf: &[u8]) -> Option<String> {
     markdown_of(&cf_html::fragment(cf)?)
 }
 
+/// What a paste puts in the box: Markdown made from the clipboard's HTML fragment (`html`, read
+/// only when needed) when it has structure, else the plain text as copied. A plain text that is
+/// one address is pasted as it is: Chrome copies its address bar as a link titled with the page
+/// (owner, 2026-12-02: a URL came in as `[Forgejo: Beyond coding. We forge.](https://…/)`).
+pub fn pasted(plain: String, html: impl FnOnce() -> Option<String>) -> String {
+    if one_url(&plain) {
+        return plain;
+    }
+    html().and_then(|html| markdown_of(&html)).unwrap_or(plain)
+}
+
+/// One address alone on one line, spaces around it aside: `scheme://…` or `mailto:…`.
+fn one_url(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty();
+    }
+    lower.split_once("://").is_some_and(|(scheme, rest)| {
+        !rest.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 /// The Markdown for an HTML fragment, `None` as above.
 pub fn markdown_of(html: &str) -> Option<String> {
     if html.len() > clean::MAX_HTML || clean::too_deep(html) {
@@ -249,6 +277,61 @@ mod tests {
     fn a_picture_alone_leaves_nothing_to_paste() {
         assert_eq!(from_browser("<a href=\"x\"><img src=\"data:image/png;base64,AAAA\"></a>"), None);
         assert_eq!(from_browser("<img src=\"https://example.test/a.png\">"), None);
+    }
+
+    /// What Chrome writes when its address bar is copied: the page's title as a link in the HTML
+    /// (with the header and the page around the fragment), the bare address as the text.
+    fn chrome_address_bar(url: &str, title: &str) -> Vec<u8> {
+        let page = format!(
+            "<html>\r\n<body>\r\n<!--StartFragment--><a href=\"{url}\">{title}</a><!--EndFragment-->\r\n</body>\r\n</html>"
+        );
+        let header = |at: [usize; 4]| {
+            format!(
+                "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+                at[0], at[1], at[2], at[3]
+            )
+        };
+        let start = header([0; 4]).len();
+        let fragment = start + page.find("<a ").unwrap();
+        let end = start + page.find("<!--EndFragment").unwrap();
+        format!("{}{page}", header([start, start + page.len(), fragment, end])).into_bytes()
+    }
+
+    #[test]
+    fn an_address_copied_from_the_address_bar_pastes_as_the_address() {
+        let url = "https://forge.example.test/";
+        let cf = chrome_address_bar(url, "Forgejo: Beyond coding. We forge.");
+        let html = || cf_html::fragment(&cf);
+        // The HTML alone is a titled link: what was pasted before.
+        assert_eq!(
+            markdown_of(&html().unwrap()).as_deref(),
+            Some("[Forgejo: Beyond coding. We forge.](https://forge.example.test/)")
+        );
+        assert_eq!(pasted(url.into(), html), url);
+        // Copied with a line end, or a long address with a query: the text as copied.
+        let long = "https://example.test/a/b?q=one+two&x=%20#part";
+        let cf = chrome_address_bar(&long.replace('&', "&amp;"), "A page &amp; more");
+        assert_eq!(pasted(format!("{long}\r\n"), || cf_html::fragment(&cf)), format!("{long}\r\n"));
+        let mail = "mailto:someone@example.test";
+        assert_eq!(pasted(mail.into(), || cf_html::fragment(&cf)), mail);
+        // The HTML is not even read.
+        assert_eq!(pasted(url.into(), || panic!("read")), url);
+    }
+
+    #[test]
+    fn a_link_inside_more_text_still_becomes_markdown() {
+        let cf = cf_html::cf_html("<p>See <a href=\"https://example.test/\">the page</a> first</p>");
+        let html = || cf_html::fragment(cf.as_bytes());
+        assert_eq!(pasted("See the page first".into(), html), "See [the page](https://example.test/) first");
+        // Two addresses, an address in a sentence, a scheme-less name: not one address.
+        let not = ["https://a.test/ https://b.test/", "see https://a.test/", "https://a.test/\nnext", "example.test"];
+        for text in not.into_iter().chain(["C:\\x", "://x", "1http://x", "mailto:", ""]) {
+            assert!(!one_url(text), "{text}");
+        }
+        let one = ["https://a.test", "  http://localhost:8080/x\n", "chrome://settings", "file:///C:/a.txt"];
+        for text in one.into_iter().chain(["MAILTO:a@b.test"]) {
+            assert!(one_url(text), "{text}");
+        }
     }
 
     #[test]

@@ -4168,6 +4168,15 @@ Code's settings. The alternate-screen veto stays for every tab; in a tab started
 variable it names the setting and `/tui default`. Recognizing the fullscreen renderer's own input box
 needs a capture from a real session and is not attempted.
 
+**A copied address pastes as the address** (owner, 2026-12-02). When the clipboard's plain text is
+one address alone (`scheme://…` or `mailto:…`, spaces and a line end around it aside, nothing else
+on the line), the rich text paste below is skipped and the text goes in as copied. Chrome copies
+its address bar as a link titled with the page (`<a href="https://forge.example.test/">Forgejo: Beyond
+coding. We forge.</a>` in the HTML, the bare address as the text), which the conversion made
+`[Forgejo: Beyond coding. We forge.](https://forge.example.test/)`. The HTML is then not read at all
+(`rich_paste::pasted`). A link inside more text, or a page's selection with a link in it, is still
+converted.
+
 **Rich text paste** (owner, 2026-12-01). A paste into the message box (Ctrl+V, the context menu's Paste,
 Attach… → Paste) takes the clipboard's HTML (Windows "HTML Format", read from its fragment markers
 or offsets) and pastes it as Markdown (`view/chat/rich_paste.rs`, the `htmd` crate): headings, lists

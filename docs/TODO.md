@@ -317,6 +317,15 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   marked ended: not known, then identified and kept when its record comes, said once, let go
   after it is killed.
 
+- **A URL copied from Chrome's address bar pasted as a Markdown link with the page title** (owner,
+  2026-12-02; done 2026-12-02 on `round4`). Chrome puts `<a href>title</a>` in the HTML and the
+  bare address in the text, and the rich paste converted the HTML. Done: when the clipboard's plain
+  text is one address alone (`scheme://…` or `mailto:…`, trimmed, one line), it is pasted as
+  copied and the HTML is not read (`rich_paste::pasted`). Tests: Chrome-shaped CF_HTML (header,
+  offsets, page around the fragment) for the address bar gives the address, also with a line end
+  and a long query; a link inside more text is still converted; what counts as one address. Not
+  seen in the running app (no paste from a real Chrome).
+
 - **Handover thresholds: "make it simple", soft and hard points, a quiet spell** (reported after
   0.1.11, session `e3b10474`; done 2026-12-02 on `fixes-0112`). The percentage now counts from the
   model's whole context (`model_window`: 1M for Opus 5.5, 200K for older models), not from Claude
@@ -834,14 +843,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   change; Switch reads the raw files from it. A pull from the LAN needs no token on GitHub and no
   exposure of Forgejo. Ship the workflow file and setup steps in the repository (the owner creates
   the Forgejo repository). Away from home the lookup may fail; it then opens the tabs as usual.
-- **A URL copied from Chrome's address bar pastes as a Markdown link with the page title** (owner,
-  2026-12-02: "[Forgejo: Beyond coding. We forge.](https://git.kweb.ovh/)"). Chrome puts an `<a>`
-  with the title in the HTML and the bare URL in the plain text; the rich paste converts the HTML.
-  Wanted: when the plain text is a single URL, paste the plain text.
-  **Also (owner, same day): the look.** A Markdown link the user sends shows as raw
-  `[title](url)` in Chat; the user's own messages are not rendered as Markdown. Maybe: render links
-  (and simple emphasis and code) in the user's sent messages as the answers are rendered, keeping
-  the exact sent text for Copy and Branch. Do it if it is small; otherwise it stays here.
+- **The user's own messages are not rendered as Markdown** (owner, 2026-12-02, "the look", said
+  with the copied address above, which is done). A Markdown link the user sends shows as raw
+  `[title](url)` in Chat. Maybe: render links (and simple emphasis and code) in the user's sent
+  messages as the answers are rendered, keeping the exact sent text for Copy and Branch. Do it if
+  it is small; otherwise it stays here.
 
 - **Chat's effort choices apply to this session only** (owner, 2026-12-02: agreed). Claude Code
   2.1.333 saves a typed `/effort <level>` as the account's default (seen: a probe's `/effort high`

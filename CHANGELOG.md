@@ -22,6 +22,9 @@
   Switch is hidden in the tray) instead of bringing the window to the front over other apps.
 - **Every session in the list shows its account's colour.** A stopped session's dot is the account
   it last ran as; a running session has a ring around its dot.
+- **An address copied from the browser's address bar pastes as the address.** Chrome copies its
+  address bar as a link titled with the page, and Chat's message box pasted
+  `[Page title](https://…)`; when the copied text is one address alone, it now goes in as copied.
 - **Chat's message time shows with the message's buttons.** The small time under a prompt or answer
   now appears with Copy, Rewind and Branch (pointing at the message, or under the newest answer)
   instead of always.
