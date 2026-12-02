@@ -206,7 +206,11 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool) ->
             }
             Event::Unconfirmed { .. } => pane.chat.refused(UNCONFIRMED, None),
             // Stop cancelled queued messages: their text goes back into the box (owner, Q9).
-            Event::PutBack { texts } => put_back(&mut pane.chat, texts.join("\n\n")),
+            Event::PutBack { texts } => {
+                // Given back: never recorded, so no goal pairs a prompt with them.
+                pane.chat.drop_entered_texts(&texts);
+                put_back(&mut pane.chat, texts.join("\n\n"))
+            }
             Event::Ended { .. } => pane.chat.refused(ENDED, None),
             // Shown under the empty box (the terminal path's next-prompt chip); Tab or a click
             // puts it into the box, and nothing sends it but the user.

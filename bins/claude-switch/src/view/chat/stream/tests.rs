@@ -124,23 +124,36 @@ fn a_message_during_a_turn_is_written_at_once_and_stop_names_the_turn() {
 
 #[test]
 fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() {
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
     tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("first");
     AppState::chat_send(tab(&mut app), Instant::now(), false);
     let first = says(&fake).remove(0).0;
-    let generation = tab(&mut app).pane.as_ref().unwrap().model.chat.generation;
-    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.entered_at(generation, u64::MAX, "first"), None, "at rest");
     fake.push(&format!(
         r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"]}}"#
     ));
     drain(&mut app);
     let at = super::super::goal::transcript_end(tab(&mut app).pane.as_ref().unwrap());
-    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("second");
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("continue");
     AppState::chat_send(tab(&mut app), Instant::now(), false);
-    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
-    assert_eq!(chat.entered_at(generation, at + 500, "second"), Some(at), "entered while the turn ran");
-    assert_eq!(chat.entered_at(generation, at + 500, "other"), None);
+    // Recorded once the turn is over, then "continue" again, typed at rest later.
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    let generation = pane.model.chat.generation;
+    for offset in [at + 200, at + 400] {
+        let kind = ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false };
+        pane.model.items.insert(ItemId { offset, block: 0 }, Item { timestamp: None, kind });
+    }
+    pane.chat.pair_entered(&pane.model);
+    assert_eq!(pane.chat.entered_at(generation, at + 200), Some(at), "the first prompt after it is its own");
+    assert_eq!(pane.chat.entered_at(generation, at + 400), None, "the same words later are not");
+    // A message Stop gave back is never recorded: it pairs with nothing.
+    pane.chat.note_entered("again", generation, at + 500);
+    pane.chat.drop_entered_texts(&["again".to_owned()]);
+    let kind = ItemKind::Prompt { text: "again".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    pane.model.items.insert(ItemId { offset: at + 600, block: 0 }, Item { timestamp: None, kind });
+    pane.chat.pair_entered(&pane.model);
+    assert_eq!(pane.chat.entered_at(generation, at + 600), None);
 }
 
 #[test]

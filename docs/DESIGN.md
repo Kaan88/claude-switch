@@ -2183,7 +2183,17 @@ input. A goal on a terminal whose Claude Code process exited pauses.
     released as the next prompt once the turn was over (it was written before BLOCKED could be
     read): Chat remembers where the last messages it entered into a running turn went in
     (`queued::Entered`, terminal and JSON tabs; the goal's `user_entered`), and such a message is
-    heard without answering. The answer makes the goal run again as after Resume (counts at
+    heard without answering. Each entry is paired with exactly one prompt, as the queue's bubbles
+    are: the first after its Enter that reads the same and that no earlier entry took, so the same
+    words typed again at rest after BLOCKED ("continue") are the answer. Entries are kept until
+    paired (for the transcript's generation; a JSON message Stop put back goes), never dropped for
+    room or because the input rested, so a queued message never reads as typed at rest because
+    Chat forgot it; the cost is a terminal message Esc gave back and sent again later with the same
+    words, which then does not answer (Resume does). BLOCKED counts from its own record (the turn's
+    final text, which is where the goal takes the turn's end): a message entered after Claude Code
+    wrote it is the answer. Only one entered in the instant between the terminal drawing BLOCKED
+    and Claude Code writing that record reads as queued into the turn (Chat shows BLOCKED only
+    from the record); the screen's time is not compared with transcript offsets. The answer makes the goal run again as after Resume (counts at
     nought, from where the transcript ends), and the first reminder goes after the message's
     turn; the look that takes the goal up sends nothing itself (its facts were read for a goal
     that sends nothing), the next look decides with all of them (review of `round3`). The window keeps reading a blocked goal's transcript for that, in the tab that shows

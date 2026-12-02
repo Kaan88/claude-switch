@@ -288,6 +288,32 @@ fn a_message_queued_into_the_blocked_turn_is_not_taken_for_its_answer() {
 }
 
 #[test]
+fn the_same_words_typed_again_after_blocked_are_its_answer() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    f.show(WORKING_TOOL);
+    let generation = f.tab().pane.as_ref().unwrap().model.chat.generation;
+    f.chat().note_queued("continue".into(), false, generation, 120);
+    answer(&mut f, 150, "GOAL STATUS: BLOCKED - shall I go on?");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    // The queued "continue", released after the BLOCKED end: no answer.
+    prompt(&mut f, 200, "continue");
+    answer(&mut f, 250, "Continuing.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert!(goal(&mut f).answerable());
+    // "continue" typed again at rest, after reading BLOCKED: the answer.
+    prompt(&mut f, 300, "continue");
+    answer(&mut f, 350, "Going on.");
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).status, Status::Active);
+}
+
+#[test]
 fn an_answer_to_a_blocked_goal_never_lets_a_reminder_past_the_window_or_a_handover() {
     let mut f = live();
     set(&mut f);

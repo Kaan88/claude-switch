@@ -1089,6 +1089,11 @@ impl AppState {
             }
             return Step::Changed;
         }
+        // Chat's messages entered into a running turn, paired with the prompts they were recorded as
+        // (a message queued into a BLOCKED turn is not its answer).
+        if let Some(pane) = &mut tab.pane {
+            pane.chat.pair_entered(&pane.model);
+        }
         let Some(tab) = self.tabs.get(id) else { return Step::Wait };
         let (Some(goal), Some(pane)) = (&tab.goal, &tab.pane) else { return Step::Wait };
         let carrying = tab.in_place.as_ref().is_some_and(|job| job.from_session.eq_ignore_ascii_case(&goal.session));
@@ -1109,11 +1114,7 @@ impl AppState {
             facts.unsettled = (!facts.settled).then(|| unrest(tab, now));
             let read = read(pane, goal);
             facts.user_prompt = read.user_prompt;
-            facts.user_entered = read.user_prompt.and_then(|at| {
-                let item = pane.model.items.get(&ItemId { offset: at, block: 0 })?;
-                let ItemKind::Prompt { text, .. } = &item.kind else { return None };
-                pane.chat.entered_at(pane.model.chat.generation, at, text)
-            });
+            facts.user_entered = read.user_prompt.and_then(|at| pane.chat.entered_at(pane.model.chat.generation, at));
             facts.nudge_prompt = read.nudge_prompt;
             facts.ended = read.ended;
             facts.empty = read.empty;

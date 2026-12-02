@@ -42,28 +42,47 @@ pub(super) struct Queued {
     /// written after it can be this message.
     generation: u64,
     floor: u64,
+    /// Its `Entered` (by `seq`), paired with the prompt the bubble is taken off by.
+    entry: u64,
 }
 
 impl Queued {
     pub(super) fn new(text: String, picture: bool, generation: u64, floor: u64) -> Self {
-        Self { text, picture, generation, floor }
+        Self { text, picture, generation, floor, entry: 0 }
     }
 }
 
 /// A message entered into a running turn (a terminal tab's queue, or a JSON tab's message sent
-/// while a turn ran): its transcript's generation, its text, and the transcript's length when its
-/// Enter went. Claude Code may record it as a prompt only once that turn is over; a goal asks when
-/// it was entered (`Chat::entered_at`), so a message queued into a BLOCKED turn is not taken for
-/// the answer to it.
+/// while a turn ran): its transcript's generation, its text, the transcript's length when its
+/// Enter went, and the prompt it was recorded as once that is known. Claude Code may record it
+/// only once that turn is over; a goal asks when the prompt it reads was entered
+/// (`Chat::entered_at`), so a message queued into a BLOCKED turn is not taken for the answer.
+///
+/// Each entry is paired with exactly one prompt, as the bubbles are (`reconcile_queued`): the
+/// first prompt after its Enter that reads the same and that no earlier entry took. A later
+/// prompt with the same words (a "continue" typed again at rest) is not the entry's. Entries are
+/// kept until paired, for the transcript's generation only, or until Chat knows the message will
+/// never be recorded (a JSON message Stop put back); paired ones are kept for the goal's look,
+/// the oldest of them going first past [`ENTERED_KEPT`].
+/// Decided (review of `round3`, 2026-12-02): no unpaired entry is dropped for room or because the
+/// input rested (the screen may rest between a turn's end and the queued prompt's record), so a
+/// queued message never counts as typed at rest because Chat forgot it. The cost is the other
+/// way: a terminal message Esc gave back that is sent again later with the same words pairs with
+/// it, and does not answer a blocked goal (Resume does). Past [`ENTERED_MOST`] unpaired entries
+/// (a queue that never reaches the transcript) the oldest goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entered {
+    seq: u64,
     generation: u64,
     text: String,
     at: u64,
+    paired: Option<u64>,
 }
 
-/// How many entered messages are remembered.
-const ENTERED_KEPT: usize = 8;
+/// How many paired entries are kept for the goal's look.
+const ENTERED_KEPT: usize = 16;
+/// The bound on unpaired entries.
+const ENTERED_MOST: usize = 256;
 
 /// What the conversation shows for the queue: each message, and whether Send now's keys went.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,33 +157,90 @@ impl Chat {
         if text.trim().is_empty() && !picture {
             return;
         }
-        self.note_entered(&text, generation, floor);
-        self.queued.push(Queued::new(text, picture, generation, floor));
+        let entry = self.note_entered(&text, generation, floor);
+        let mut queued = Queued::new(text, picture, generation, floor);
+        queued.entry = entry.unwrap_or(0);
+        self.queued.push(queued);
     }
 
     /// A message of the user's was entered while a turn ran, where the transcript of `generation`
-    /// ended at `at`.
-    pub(super) fn note_entered(&mut self, text: &str, generation: u64, at: u64) {
+    /// ended at `at`; its entry's number.
+    pub(super) fn note_entered(&mut self, text: &str, generation: u64, at: u64) -> Option<u64> {
         if text.trim().is_empty() {
-            return;
+            return None;
         }
-        if self.entered.len() >= ENTERED_KEPT {
-            self.entered.remove(0);
+        self.entered_seq += 1;
+        let seq = self.entered_seq;
+        self.entered.push(Entered { seq, generation, text: text.to_owned(), at, paired: None });
+        // Room: the oldest paired entries first; an unpaired one only past the bound.
+        while self.entered.iter().filter(|e| e.paired.is_some()).count() > ENTERED_KEPT {
+            let oldest = self.entered.iter().position(|e| e.paired.is_some()).unwrap();
+            self.entered.remove(oldest);
         }
-        self.entered.push(Entered { generation, text: text.to_owned(), at });
+        while self.entered.iter().filter(|e| e.paired.is_none()).count() > ENTERED_MOST {
+            let oldest = self.entered.iter().position(|e| e.paired.is_none()).unwrap();
+            self.entered.remove(oldest);
+        }
+        Some(seq)
     }
 
-    /// Where the transcript ended when the message recorded at `offset` as `prompt` was entered,
-    /// when Chat entered it into a running turn (the newest such message that reads the same and
-    /// went before that record); `None` otherwise.
-    pub(super) fn entered_at(&self, generation: u64, offset: u64, prompt: &str) -> Option<u64> {
-        let probe = |e: &Entered| Queued::new(e.text.clone(), false, e.generation, e.at);
-        self.entered
-            .iter()
-            .rev()
-            .filter(|e| e.generation == generation && e.at <= offset)
-            .find(|e| same(prompt, 0, &probe(e)))
-            .map(|e| e.at)
+    /// Pairs the entries not paired yet with the prompts `model` shows: each with the first
+    /// prompt after its Enter that reads the same and that no other entry took, in the order they
+    /// were entered. Entries of another transcript generation go.
+    pub(super) fn pair_entered(&mut self, model: &Model) {
+        let generation = model.chat.generation;
+        self.entered.retain(|e| e.generation == generation);
+        if self.entered.iter().all(|e| e.paired.is_some()) {
+            return;
+        }
+        let mut taken: std::collections::BTreeSet<u64> = self.entered.iter().filter_map(|e| e.paired).collect();
+        for entry in &mut self.entered {
+            if entry.paired.is_some() {
+                continue;
+            }
+            let probe = Queued::new(entry.text.clone(), false, entry.generation, entry.at);
+            let found =
+                model.items.range(ItemId { offset: entry.at, block: 0 }..).find_map(|(id, item)| match &item.kind {
+                    ItemKind::Prompt { text, pictures, synthetic: false, .. }
+                        if !taken.contains(&id.offset) && same(text, pictures.len(), &probe) =>
+                    {
+                        Some(id.offset)
+                    }
+                    _ => None,
+                });
+            if let Some(offset) = found {
+                entry.paired = Some(offset);
+                taken.insert(offset);
+            }
+        }
+    }
+
+    /// The bubble of entry `seq` was taken off by the prompt at `offset`: that is its pair.
+    fn pair_entry(&mut self, seq: u64, offset: u64) {
+        let taken = self.entered.iter().any(|e| e.paired == Some(offset) && e.seq != seq);
+        if let Some(entry) = self.entered.iter_mut().find(|e| e.seq == seq && e.paired.is_none())
+            && !taken
+        {
+            entry.paired = Some(offset);
+        }
+    }
+
+    /// Messages Claude Code gave back (a JSON tab's Stop cancelled them): their entries go, the
+    /// newest unpaired one with each text.
+    pub(super) fn drop_entered_texts(&mut self, texts: &[String]) {
+        for text in texts {
+            let squashed = squash(text);
+            if let Some(at) = self.entered.iter().rposition(|e| e.paired.is_none() && squash(&e.text) == squashed) {
+                self.entered.remove(at);
+            }
+        }
+    }
+
+    /// Where the transcript of `generation` ended when the message recorded at `offset` was
+    /// entered, when Chat entered it into a running turn and paired that entry with exactly this
+    /// prompt; `None` otherwise (typed at rest, or in the terminal).
+    pub(super) fn entered_at(&self, generation: u64, offset: u64) -> Option<u64> {
+        self.entered.iter().find(|e| e.generation == generation && e.paired == Some(offset)).map(|e| e.at)
     }
 
     /// Takes off the bubbles of messages the transcript now shows (handed to the turn, or sent as
@@ -183,6 +259,7 @@ impl Chat {
         self.queued.retain(|q| q.generation == generation);
         let mut next_floor = 0;
         let mut kept = Vec::with_capacity(self.queued.len());
+        let mut pairs = Vec::new();
         for mut queued in std::mem::take(&mut self.queued) {
             queued.floor = queued.floor.max(next_floor);
             let from = ItemId { offset: queued.floor, block: 0 };
@@ -193,9 +270,15 @@ impl Chat {
                 _ => None,
             });
             match found {
-                Some(id) => next_floor = id.offset.saturating_add(1),
+                Some(id) => {
+                    next_floor = id.offset.saturating_add(1);
+                    pairs.push((queued.entry, id.offset));
+                }
                 None => kept.push(queued),
             }
+        }
+        for (seq, offset) in pairs {
+            self.pair_entry(seq, offset);
         }
         self.queued = if idle { Vec::new() } else { kept };
         if self.queued.is_empty() {

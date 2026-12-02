@@ -309,3 +309,40 @@ fn a_message_sent_with_ultracode_matches_its_prompt_with_the_keyword() {
     let own = Queued::new("run it ultracode".into(), false, 0, 0);
     assert!(same("run it ultracode", 0, &own));
 }
+
+/// A model whose transcript holds these prompts.
+fn prompts(texts: &[(u64, &str)]) -> Model {
+    let mut model = Model::new(crate::view::model::Source::File(Default::default()), Default::default(), || {});
+    for (offset, text) in texts {
+        let kind = ItemKind::Prompt { text: (*text).into(), pictures: Vec::new(), synthetic: false, queued: false };
+        model.items.insert(ItemId { offset: *offset, block: 0 }, Item { timestamp: None, kind });
+    }
+    model
+}
+
+#[test]
+fn an_entered_message_pairs_with_one_prompt_and_no_unpaired_one_is_forgotten_for_room() {
+    let mut chat = Chat::default();
+    let generation = prompts(&[]).chat.generation;
+    // Two "continue"s queued, each into its own turn; a third typed at rest.
+    chat.note_entered("continue", generation, 100);
+    chat.note_entered("continue", generation, 300);
+    let model = prompts(&[(200, "continue"), (400, "continue"), (600, "continue")]);
+    chat.pair_entered(&model);
+    assert_eq!(chat.entered_at(generation, 200), Some(100));
+    assert_eq!(chat.entered_at(generation, 400), Some(300));
+    assert_eq!(chat.entered_at(generation, 600), None, "typed at rest: its own");
+    // Many more messages entered than are paired: none of the unpaired ones is forgotten, so
+    // its prompt, once recorded, still reads as entered into the turn.
+    for i in 0..40 {
+        chat.note_entered(&format!("message {i}"), generation, 1_000 + i);
+    }
+    let model = prompts(&[(5_000, "message 0")]);
+    chat.pair_entered(&model);
+    assert_eq!(chat.entered_at(generation, 5_000), Some(1_000));
+    // Another generation (a rewritten transcript): its offsets mean nothing.
+    let mut other = prompts(&[(5_000, "message 0")]);
+    other.chat.generation = generation + 1;
+    chat.pair_entered(&other);
+    assert_eq!(chat.entered_at(generation, 5_000), None);
+}

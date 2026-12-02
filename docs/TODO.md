@@ -257,7 +257,9 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   into the BLOCKED turn and Claude Code released after it is not the answer (`queued::Entered`,
   terminal and JSON tabs); a message after the reminder's turn ended no longer takes its status
   away; a `!` prompt is no message; a reminder in a rewritten transcript forgets what was heard.
-  Tests for each.
+  Tests for each. Second review: each entered message pairs with exactly one prompt (the same
+  words typed again at rest after BLOCKED are the answer), and unpaired entries are kept until
+  paired instead of the last eight. Tests for both.
 
 - **The compatibility check on the owner's subscription** (owner, 2026-12-02, done on `round3`).
   The `ANTHROPIC_API_KEY` secret's account had only promotional credit, which Claude Code cannot

@@ -396,6 +396,7 @@ pub struct Chat {
     /// The last messages entered into a running turn, kept after the transcript shows them: a
     /// goal asks where one's Enter went (`queued::Entered`).
     entered: Vec<queued::Entered>,
+    entered_seq: u64,
     send_now: Option<Instant>,
     /// What the last refused Send now said, which its next success takes back.
     send_now_refused: Option<&'static str>,
