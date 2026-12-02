@@ -384,7 +384,11 @@ environment only) however the run ended, over the terminal and the JSON recordin
 and the issue (whose body is the report) go only when it worked. It fails (exit 1) on anything it
 could not scrub: a folder it could not list, a file it could not read or write (one held open
 without sharing), and any link or junction, which it never follows; it names each, never a
-secret. No helper (`taskkill` included) gets a secret either. So the uploaded artifact holds no secret even if Claude Code or a tool
+secret. No helper (`taskkill` included) gets a secret either. Known limit: a process of a
+recording step that outlives the step (an orphaned `claude` or tool still writing after the step
+was ended at its limit) could append to a file after this scrub; the upload follows at once, so
+the window is short, but it is not closed (the scrub cannot wait for processes the recorder no
+longer knows about). So the uploaded artifact holds no secret even if Claude Code or a tool
 printed it.
 
 ### What a run costs
