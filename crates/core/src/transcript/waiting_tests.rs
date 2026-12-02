@@ -448,3 +448,25 @@ fn a_message_before_the_finished_notice_does_not_revive_it() {
     let reader = open(&folder, &format!("{}{send}\n{}", lines(0..2), lines(4..5)), AGENT);
     assert_eq!(agent(&reader).end, Some((AgentEnd::Finished, EndSource::Notification)));
 }
+
+#[test]
+fn an_agents_end_notice_before_the_first_read_still_ends_it() {
+    // Launched and finished long ago: its notices are before the session's last 256 KB. Without
+    // them its own file (an answer after open launches) read as waiting.
+    let text = "Working on it. ".repeat(60);
+    let filler: String = (0..300)
+        .map(|i| {
+            let record = json!({"type":"assistant","uuid":format!("f{i}"),
+                "message":{"content":[{"type":"text","text":text}],"stop_reason":"end_turn"}});
+            format!("{record}\n")
+        })
+        .collect();
+    let folder = Folder::new("before-tail");
+    fs::write(folder.session(), format!("{}{filler}", lines(0..5))).unwrap();
+    fs::write(folder.agent_file(), AGENT).unwrap();
+    let reader = Reader::open(folder.session(), 256 * 1024).unwrap();
+    assert!(reader.has_earlier());
+    let a = agent(&reader);
+    assert!(!a.waiting);
+    assert_eq!(a.end, Some((AgentEnd::Finished, EndSource::Notification)));
+}

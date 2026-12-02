@@ -1597,7 +1597,10 @@ fn review_launch_outside_chat_tail_still_holds_then_releases() {
     let pane = f.tab().pane.as_mut().unwrap();
     pane.verified_path = Some(path.clone());
     pane.model.chat = reader.chat();
-    assert!(reader.background_shells().is_empty());
+    // The reader finds the launch before its tail too (`scan_head`), but the goal's hold does not
+    // depend on it: only the chat tail is given to the model here.
+    assert_eq!(reader.background_shells().len(), 1);
+    assert!(reader.items().all(|(id, _)| id.offset > 0), "the launch made no item");
     set(&mut f);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty(), "the chat tail missed the launch");

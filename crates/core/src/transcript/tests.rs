@@ -704,7 +704,8 @@ fn a_message_handed_to_an_agent_is_a_prompt_of_its_own_transcript() {
     assert_eq!(prompts(&agent), [("Count slowly".to_owned(), false), ("Reply with kilo".to_owned(), true)]);
 }
 
-/// A notification paged in with earlier history settles an agent the newest slice left unknown.
+/// A notification in earlier history settles the agent at once (the history before the newest
+/// slice is scanned for background work, `scan_head`), and paging it in keeps that end.
 #[test]
 fn an_agent_end_in_earlier_history_is_found_when_it_loads() {
     let folder = Folder::new();
@@ -720,13 +721,12 @@ fn an_agent_end_in_earlier_history_is_found_when_it_loads() {
     fs::write(&path, session).unwrap();
     let mut reader = Reader::open(&path, 512).unwrap();
     assert!(reader.has_earlier());
-    assert_eq!(reader.subagents().next().unwrap().end, None);
-    let mut changed = false;
+    let end = Some((AgentEnd::Finished, EndSource::Notification));
+    assert_eq!(reader.subagents().next().unwrap().end, end);
     while reader.has_earlier() {
-        changed |= reader.earlier().unwrap().subagents_changed;
+        reader.earlier().unwrap();
     }
-    assert!(changed);
-    assert_eq!(reader.subagents().next().unwrap().end, Some((AgentEnd::Finished, EndSource::Notification)));
+    assert_eq!(reader.subagents().next().unwrap().end, end);
 }
 
 #[test]

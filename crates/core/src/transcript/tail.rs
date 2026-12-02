@@ -278,6 +278,11 @@ impl Tail {
         self.history.head != 0
     }
 
+    /// Where the records read so far begin: those before it are history not yet read.
+    pub(super) fn head(&self) -> u64 {
+        self.history.head
+    }
+
     /// Read each byte once, keeping split records across chunks and presses. Visit only whole
     /// lines, in file order within this chunk, without borrowing bytes from the next chunk.
     pub(super) fn earlier(&mut self, limit: u64, mut visit: impl FnMut(u64, &[u8])) -> io::Result<u64> {

@@ -427,3 +427,68 @@ fn an_ended_run_with_no_folder_is_looked_for_once() {
     reader.poll().unwrap();
     assert!(!reader.workflows()[0].found);
 }
+
+/// Records of ordinary conversation, `bytes` long or a little more, to push a launch out of the
+/// first read.
+fn filler(bytes: usize) -> Vec<Value> {
+    let text = "Working on it. ".repeat(60);
+    (0..bytes / text.len() + 1)
+        .map(|i| {
+            json!({"type":"assistant","timestamp":"2026-12-01T23:30:00.000Z","uuid":format!("f{i}"),
+                "message":{"content":[{"type":"text","text":text}],"stop_reason":"end_turn"}})
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_launched_before_the_first_read_keeps_its_row_and_its_end() {
+    // The s46 case (owner, 2026-12-02): launched 790 KB before the end of a 10 MB transcript, still
+    // running, gone from the Agents page once the tab was read afresh from its last 256 KB.
+    let folder = Folder::new("before-tail");
+    let mut session = launch("toolu_wf", "w45bj218p", RUN, Some(SCRIPT), "2026-12-01T20:18:00.000Z");
+    session.extend(filler(400 * 1024));
+    let reader = open_with_chunk(&folder, session.clone(), LIVE, 256 * 1024);
+    assert!(reader.tail.has_earlier(), "the launch is before the first read");
+    let runs = reader.workflows();
+    assert_eq!(runs.len(), 1, "the run keeps its row");
+    assert_eq!(runs[0].run_id, RUN);
+    assert_eq!(runs[0].name, "fixture-review");
+    assert_eq!(runs[0].end, None, "nothing ended it");
+    assert!(runs[0].found, "its folder is read");
+    assert!(reader.items().all(|(id, _)| id.offset >= reader.tail.head()), "no item from before the tail");
+    // Its end notice, also before the tail, ends it.
+    let mut ended = launch("toolu_wf", "w45bj218p", RUN, Some(SCRIPT), "2026-12-01T20:18:00.000Z");
+    ended.push(notice("w45bj218p", "completed", "2026-12-01T21:00:00.000Z"));
+    ended.extend(filler(400 * 1024));
+    let folder = Folder::new("before-tail-ended");
+    let reader = open_with_chunk(&folder, ended, LIVE, 256 * 1024);
+    assert_eq!(reader.workflows()[0].end, Some(WorkflowEnd::Completed));
+    // Paging the history in finds the same run, once.
+    let folder = Folder::new("before-tail-paged");
+    let mut reader = open_with_chunk(&folder, session, LIVE, 256 * 1024);
+    while reader.has_earlier() {
+        reader.earlier().unwrap();
+    }
+    let runs = reader.workflows();
+    assert_eq!((runs.len(), runs[0].end, runs[0].resumed), (1, None, false));
+}
+
+fn open_with_chunk(folder: &Folder, session: Vec<Value>, journal: &str, chunk: usize) -> Reader {
+    fs::write(folder.session(), rows(session)).unwrap();
+    fs::write(folder.run(RUN).join("journal.jsonl"), journal).unwrap();
+    Reader::open(folder.session(), chunk).unwrap()
+}
+
+/// The time to open a recorded session from its last 256 KB, the history before it scanned for
+/// background work, when `CS_TRANSCRIPT` names one; prints its runs.
+#[test]
+#[ignore = "reads a recording on this machine"]
+fn opening_a_recorded_session_with_its_head_scanned() {
+    let Some(path) = std::env::var_os("CS_TRANSCRIPT") else { return };
+    let start = std::time::Instant::now();
+    let reader = Reader::open(&path, 256 * 1024).unwrap();
+    eprintln!("opened in {:?}, {} bytes before the tail", start.elapsed(), reader.tail.head());
+    for run in reader.workflows() {
+        eprintln!("{} {} {:?} found={}", run.run_id, run.name, run.end, run.found);
+    }
+}

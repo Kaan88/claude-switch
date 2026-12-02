@@ -4208,6 +4208,16 @@ Everything comes from files Claude Code already writes
   stale only with its run. MCP rows keep their indices.
 - Not on disk, so not shown: `log()` lines, `phase()` calls of a phase that starts no agent, and how many
   agents are still to come; the row is sparser than the desktop app's, which reads the live run.
+- **Launches long ago** (owner, 2026-12-02: a run launched 790 KB before the end of a 10 MB
+  transcript vanished while it ran, once the tab was read afresh from its last 256 KB). When a tab's
+  transcript is opened, the history before that tail (at most its newest 64 MB) is streamed once on
+  the reader's thread for background work alone (`Reader::scan_head`): the calls, results, notices,
+  stops and SendMessages that launch or end workflows, agents, shells and MCP tasks, parsed only
+  for records that can hold them, with no conversation item made. So a run, or an ordinary agent's
+  end notice, keeps its place however far back it was launched, and paging history in finds the
+  same records again (each is kept by its place in the file). Measured on the reported 11 MB
+  session: open in 230 to 290 ms instead of 165 ms, all four runs listed. A launch further back
+  than 64 MB, or on a branch a rewind left, is not looked for (a run's folder alone gives no row).
 
 Every Details row opens its work from its name, the arrow still expanding it: a task jumps to the
 newest plan update, an agent opens its sidechain transcript (not the one being shown), a shell

@@ -11,6 +11,8 @@ pub(crate) mod handover;
 
 const MAX_PICTURE: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_LINE: usize = 48 * 1024 * 1024;
+/// The most of a session's history before its tail read for background work (`scan_head`).
+const HEAD_SCAN: u64 = 64 * 1024 * 1024;
 const MAX_SIDECAR: u64 = 1024 * 1024;
 /// Allow for quiet stretches during a model response or tool call, but let an unrecorded exit age out.
 const AGENT_FRESHNESS: Duration = Duration::from_secs(120);
@@ -278,10 +280,47 @@ impl Reader {
     /// A larger first read need not increase the budget after a replacement or reset.
     pub fn open_with_initial(path: impl AsRef<Path>, initial_bytes: usize, chunk_bytes: usize) -> io::Result<Self> {
         let mut reader = Self::open_transcript(path.as_ref(), initial_bytes)?;
+        reader.scan_head()?;
         reader.tail.chunk = chunk_bytes;
         reader.refresh_agents(&mut Changes::default(), SystemTime::now())?;
         reader.refresh_workflows(&mut Changes::default())?;
         Ok(reader)
+    }
+
+    /// The records before the tail just read, for the background work alone: the launches of
+    /// workflows, agents, shells and MCP tasks, their notices, stops and messages. A run launched
+    /// long before the session's last 256 KB kept no row once the tab was read afresh (owner,
+    /// 2026-12-02: a workflow launched 790 KB before the end of a 10 MB transcript vanished from
+    /// the Agents page while it ran), and an agent's end notice that far back was not known. No
+    /// conversation item is made; paging the same records in later finds the same work (each is
+    /// kept by its place in the file). At most [`HEAD_SCAN`] bytes, the newest; only records that
+    /// can carry such work are parsed.
+    fn scan_head(&mut self) -> io::Result<()> {
+        let head = self.tail.head();
+        if head == 0 || self.view.is_agent {
+            return Ok(());
+        }
+        let from = head.saturating_sub(HEAD_SCAN);
+        let mut file = File::open(&self.tail.path)?;
+        io::Seek::seek(&mut file, io::SeekFrom::Start(from))?;
+        let mut reader = io::BufReader::with_capacity(256 * 1024, file.take(head - from));
+        let (mut line, mut offset) = (Vec::new(), from);
+        // Started inside a record: it is not whole, so it is skipped like an oversized one.
+        let mut first = from != 0;
+        loop {
+            line.clear();
+            let mut oversized = false;
+            let (read, whole) = bounded_line(&mut reader, &mut line, &mut oversized, MAX_LINE)?;
+            if read == 0 {
+                break;
+            }
+            if whole && !oversized && !std::mem::take(&mut first) {
+                self.view.background_line(offset, &line);
+            }
+            first = false;
+            offset += read;
+        }
+        Ok(())
     }
 
     /// Only the bounded main transcript tail, with no subagent or sidecar reads.
@@ -823,6 +862,68 @@ struct ToolResult {
 }
 
 impl View {
+    /// A record before the tail, for the background state alone (`Reader::scan_head`): what
+    /// [`View::line`] tells `background` of it, and nothing else.
+    fn background_line(&mut self, offset: u64, line: &[u8]) {
+        let Some(kind) = decode::line_kind(line) else { return };
+        // Only records that can name background work are parsed: a call, a result, a notice
+        // (attachments are mostly large context records; a queued notice is the one that counts).
+        let has = |word: &[u8]| line.windows(word.len()).any(|w| w == word);
+        let worth = match kind {
+            LineKind::Assistant => has(b"\"tool_use\""),
+            LineKind::Attachment => has(b"queued_command"),
+            LineKind::User | LineKind::System => has(b"tool_result") || has(b"task"),
+        };
+        if !worth {
+            return;
+        }
+        let Some((kind, value)) = message_line_with_meta(line) else { return };
+        if flag(&value, "isSidechain") {
+            return;
+        }
+        let id = |block| ItemId { offset, block };
+        let timestamp = value["timestamp"].as_str();
+        if matches!(kind, LineKind::User | LineKind::System | LineKind::Attachment) {
+            let payload = incoming::task_payload(kind, &value);
+            if self.background.notification(id(0), &value, payload) {
+                return;
+            }
+        }
+        let content = &value["message"]["content"];
+        match kind {
+            LineKind::User => {
+                let results: Vec<(usize, &Value)> =
+                    blocks(content).enumerate().filter(|(_, b)| b["type"] == "tool_result").collect();
+                let structured = if results.len() == 1 { &value["toolUseResult"] } else { &Value::Null };
+                for (i, block) in results {
+                    let Some(tool) = block["tool_use_id"].as_str() else { continue };
+                    let state = if flag(block, "is_error") { ToolState::Failed } else { ToolState::Ok };
+                    let details = ResultDetails {
+                        text: background::bounded_text(&block["content"]),
+                        timestamp: timestamp.filter(|s| s.len() <= 64).map(str::to_owned),
+                    };
+                    let ok = state == ToolState::Ok;
+                    if let Some(start) = ok.then(|| background::start(&block["content"], structured)).flatten() {
+                        self.background.moved(tool, start);
+                    }
+                    self.background.result(tool, id(i), &details, structured, ok);
+                    let lines = chat::result_lines(&block["content"]);
+                    if let Some(end) = self.background.agent_result(tool, &lines, structured, state) {
+                        self.agent_results.insert(tool.into(), (id(i), end));
+                    }
+                }
+            }
+            LineKind::Assistant => {
+                for (i, block) in blocks(content).enumerate() {
+                    if let Some((tool, name, input)) = tool_use(block) {
+                        self.background.tool(tool, id(i), name, input, timestamp);
+                    }
+                }
+            }
+            LineKind::System | LineKind::Attachment => {}
+        }
+    }
+
     fn line(&mut self, offset: u64, line: &[u8], changes: &mut Changes) {
         let line_kind = decode::line_kind(line);
         // Most attachments are large context records; parse only the kinds that are shown. Each

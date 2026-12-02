@@ -198,6 +198,22 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A running workflow disappeared from the Agents page** (reported after 0.1.11, session
+  `43f3e04a`, run s46; done 2026-12-02 on `fixes-0112`). Cause as reported: rows were built only
+  from launch records in the loaded 256 KB tail. Decided: rather than rows from run folders alone
+  (a folder has no task id, so its end notice could not be matched, nor whether it still runs),
+  the reader streams the history before its tail once when it opens a transcript, for background
+  work only (`Reader::scan_head`, at most the newest 64 MB, records that can hold a call, result
+  or notice parsed): launches, end notices, stops and SendMessages of workflows, agents, shells and
+  MCP tasks are then known however old. Tests: a run launched 400 KB before the end, read from a
+  256 KB tail, keeps its row, running, with its folder read; its end notice that far back ends it;
+  paging the history in gives the same single run; an ordinary agent's finished notice before the
+  tail ends it (before, its own file read as waiting). Both fail without the scan. Checked
+  read-only on the reported session (11 MB, still growing): s47 running and the three s46 runs
+  listed (s46-class-points-round2 has finished since the report), open in 230 to 290 ms on the
+  reader's thread instead of 165 ms; a 167 MB session opens in 270 to 285 ms (scan capped). Not
+  seen in the running app. Left: a launch further back than 64 MB has no row.
+
 - **The "sprawl" agent revived by SendMessage showed Finished** (second case of the report
   "A running workflow disappears from the Agents page", done 2026-12-02 on `fixes-0112`).
   `Background::agent_end` now drops a notification that a SendMessage to the agent (by id or
@@ -555,25 +571,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   the send gate's recordings cover; offer the "updates off" choice in Settings (writes
   `DISABLE_AUTOUPDATER` to each account through the settings sync), and check after a rollback
   that the settings sync does not carry `autoUpdatesChannel` back.
-
-- **A running workflow disappears from the Agents page after a while.** Owner, 2026-12-02:
-  class-compass session, run s46. Evidence: session `43f3e04a` (class-points-mockups2, a Switch
-  tab). `s46-class-points-round2` (task `w45bj218p`, run `wf_a9633c49-dfa`) was launched at
-  23:18 local (transcript line 3270) and is still running: no end notice in the transcript, and
-  its `journal.jsonl` was written at 02:01 (last line: agent "fix:r3" started). `s47-student-page`
-  was launched later (01:04, line 4038), so two runs were live at once. The transcript is 10.2 MB
-  and the s46 launch sits about 790 KB before its end. The window reads a transcript from its
-  last 256 KB (`view/model.rs` `CHUNK`, `Reader::open_with_initial`), and the workflow rows are
-  built only from launch records that were read (`background.rs` `workflow_launches`). So after
-  any fresh read of the tab (reopening it, a wake after the idle memory trim, a replaced file) the
-  s46 launch is no longer loaded and its row is gone, while the newer s47 launch still is; paging
-  older history in would bring it back. Fix direction: find a session's runs from its run folders
-  (`<session>/subagents/workflows/wf_*/journal.jsonl`, with the launch's name and meta from the
-  script or journal) and from the end notices, not only from launch records in the loaded tail;
-  the handover's background check already looks past the context tail for launches (DESIGN,
-  "including launches that have fallen out of the context tail"): reuse that. The same holds for
-  ordinary background agents launched long ago. A test over a transcript whose launch lies before
-  the first 256 KB read.
 
 - **Chat's Ultracode switch should drive Claude Code's own Ultracode, not add a keyword**
   (owner, 2026-12-02: "it makes no sense to use the built-in switch"). Today the effort menu's
