@@ -67,6 +67,7 @@ impl AppState {
             self.field_deadline(),
             self.palette.as_ref().and_then(|p| p.text_deadline()),
             self.handover_held(cx.now()),
+            self.typing.due(),
         ]
         .into_iter()
         .flatten()

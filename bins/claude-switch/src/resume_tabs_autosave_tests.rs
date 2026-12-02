@@ -1503,3 +1503,30 @@ fn an_unverified_row_resumes_its_session_with_the_draft_or_keeps_the_draft_as_a_
 fn box_of(app: &mut AppState, tab: u64) -> &mut crate::view::chat::Chat {
     &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat
 }
+
+/// What a key typed in the composer cost while every key checkpointed the saved tabs (0.1.10 and
+/// 0.1.11): the draft changed, so each key wrote and flushed `terminal-tabs.json` on the window
+/// thread. Not run by default: `cargo test -p claude-switch -- --ignored perf_checkpoint --nocapture`.
+#[test]
+#[ignore = "timings, run by hand"]
+fn perf_checkpoint_per_typed_key() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-perf-checkpoint");
+    let disk = app.source.clone();
+    app.source = Source::Demo;
+    let tab = new_conversation(&mut app);
+    app.source = disk;
+    for id in [A, B] {
+        open_tab(&mut app, id);
+    }
+    let mut times = Vec::new();
+    for _ in 0..200 {
+        box_of(&mut app, tab).append_draft(crate::view::chat::Draft { text: "a".into(), ..Default::default() });
+        let start = Instant::now();
+        app.checkpoint_input(Instant::now());
+        times.push(start.elapsed());
+    }
+    assert!(file.exists());
+    times.sort();
+    let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+    println!("checkpoint per typed key: median {:?}, p90 {:?}, max {:?}", at(0.5), at(0.9), at(1.0));
+}

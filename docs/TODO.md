@@ -198,6 +198,37 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Typing latency** (reported after 0.1.11, owner's top priority, done 2026-12-02 on
+  `fixes-0112`). Measured first with a trace added for it (`CLAUDE_SWITCH_KEYTRACE=<file>`,
+  `keytrace.rs`: each key's time from arrival to the end of its frame, its handler, the frame, and
+  for a terminal key the frame of its echo) and `tools/keybench.ps1` (posts key messages to one
+  Switch window, optionally with every core busy). What a key ran before its frame: the saved tabs'
+  checkpoint (since 0.1.10, `431765c`: a key in the message box changed the draft, so every key
+  encoded, wrote and flushed `terminal-tabs.json` twice and renamed it on the window thread; release,
+  this PC: 7.3 ms median, 13.3 ms p90, 20.7 ms max idle, 70 ms max seen with all cores busy), the
+  whole session tick (Chat's gate over the screen, 1.1 to 1.3 ms per Claude tab in release over
+  recorded screens; more with cards), the attention and usage checks, then a frame of the whole
+  window; terminal output that echoed a key ran the tick with a transcript poll before drawing its
+  rows. Now (`typing.rs`): a key does its input work and draws, nothing else; the checkpoint only
+  when the key opened, closed or moved a tab (text is saved by the timed check 1.5 s later, on its
+  thread: a crash loses at most that much typing); the tick, attention and usage checks run at a
+  wake right after the frame, at most every 100 ms while keys keep coming; a key sent to a terminal
+  draws only the terminal's region; terminal output draws first and ticks after. Numbers (release,
+  `--demo`, window 1600x1000, 200 keys at 50 ms twice, "load" = 28 busy processes on 28 logical
+  cores, CPU at 100 %), before → after on the same binary:
+  - Composer (demo Chat tab): handler 1.32 → 0.02 ms idle, 2.25 → 0.03 ms under load; key to frame
+    median 4.3 → 3.1 ms idle, 7.1 → 4.9 ms under load; max under load 58 → 12 ms. The demo has no
+    saved tabs, so its "before" leaves out the checkpoint above, which a real window paid on top.
+  - Terminal (`--demo --shell cmd`, a real pty): key to echo frame median 5.1 → 3.6 ms idle,
+    7.3 → 6.3 ms under load, p99 46 → 9 ms and max 91 → 15 ms under load; the key's own frame
+    3.1 → 2.1 ms (the terminal's region only).
+  Not measured: a real window with Claude tabs (the owner's case; a measuring run with the owner's
+  data would have needed a second Switch on the owner's accounts). Left: the frame is now the whole cost of
+  a composer key (3 to 6 ms at 1600x1000 to 2560x1400, the whole window repainted); drawing only
+  the composer box needs Chat's flow and popup checks moved before the draw (`draw_chat_with`
+  re-lays the box when the draft's rows change), not done to keep Chat's composer files apart from
+  the `json-mode` branch. Not seen in the running app with real tabs.
+
 - Toolkit adoption, second batch (2026-12-01, branch `toolkit/adopt-mid`): the details facts use `propgrid` and the composer notice uses `InfoBar` with `action_with` kinds (`docs/toolkit-suggestions-2026-12.md`). Left: selecting and copying values in the details grid (the grid is built each frame; its selection state would have to live in `AppState`), and the InfoBar's pressed look is not wired. Seen only in picture tests (`notice`, `notice-wake`, `notice-unsaved`, the details shot).
 
 - The Sessions details show the conversation with the shared view, read-only, in a region that
@@ -655,18 +686,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   account. Wanted: the account dot always (for a stopped session, the account it last ran as:
   the verified owner record or marks), and a running session marked by something else (a row
   highlight or a separate running mark).
-- **Typing is very slow, and worse under system load; other toolkit apps are fine.** Not measured
-  yet. Lead: since 0.1.11's "Less CPU" change Chat's checks run on events, input included
-  (CHANGELOG), so each key may run the gate's screen reads or other per-key work on the UI thread;
-  slowness that grows with system load points at work or waits per key rather than drawing. To
-  find: time one key in the composer (and in the terminal view, to see which one) with a trace of
-  what runs per key, compare with mdedit's field, and compare with 0.1.10.
-  **Priority (owner, 2026-12-02): text input must be smooth, always.** The rest of the window may
-  be sluggish under load (lists, cards, the Agents page, refreshes), but a typed key must show at
-  once in the composer and the terminal. So a key's own path (input, caret, redraw of the field)
-  comes first and does no other work: no screen reads, transcript polls, gate checks or layout of
-  the rest of the window on the keystroke; anything else a key causes is deferred or coalesced
-  behind it. A fix is done only when typing stays smooth with the machine under load.
 - **Starting a new session leaves the agent selection chip empty until one is picked.** Not yet
   pinned to a place: Chat's model chip falls back to "Model ▾" (`composer.rs:572`), and the
   handover dialog's agent chip reads "Agent: <name or default>" (`compact_dialog/choices.rs:60`),

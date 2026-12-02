@@ -601,6 +601,7 @@ impl AppState {
     }
 
     pub fn session_tick(&mut self, cx: &mut Cx<'_, Msg>, output: bool) {
+        self.typing.last_tick = Some(cx.now());
         if cx.window().is_minimized() == Some(true) {
             self.chat_input_tick(cx);
             return;

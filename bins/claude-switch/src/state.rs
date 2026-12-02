@@ -223,6 +223,8 @@ pub struct AppState {
     pub focus: Focus,
     /// The keyboard moved the focus last: the focus ring shows.
     pub key_used: bool,
+    /// What a typed key put off until after its frame (`typing`).
+    pub typing: crate::typing::Typing,
     pub accounts_dd: Dropdown<String>,
     pub splitter: Splitter,
     /// The selected session's conversation in the details, read-only.
@@ -360,6 +362,7 @@ impl AppState {
             field_mouse: Default::default(),
             focus: Focus::List,
             key_used: false,
+            typing: Default::default(),
             accounts_dd: Dropdown::new(Vec::<(String, String)>::new(), 0),
             splitter,
             details_reader: None,

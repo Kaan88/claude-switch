@@ -1006,7 +1006,17 @@ Only the visible pane requests polling: on terminal output, with a 500 ms fallba
 picture work run off the window thread; worker results wake the window rather than making it redraw
 every poll. The tick that polls it and runs Chat's gate (`session_tick`) runs after each input
 event, message and wake that leads to a frame, never inside a draw: a redraw asked for from a draw
-starts the next frame at once, and animation frames (a caret, a spinner) need no tick. The gate's
+starts the next frame at once, and animation frames (a caret, a spinner) need no tick. A typed key
+and terminal output are the exception (owner, 2026-12-02: "text input must be smooth, always"):
+a key does only its input work and draws (the whole window for the composer, the terminal's
+region for bytes sent to the terminal, whose echo then draws the rows it changed), and its tick,
+the attention and usage checks and a held handover run at a wake right after that frame
+(`typing.rs`); terminal output draws its rows first and ticks the same way. While keys keep coming
+(400 ms after the last), those ticks run at most every 100 ms, so an Enter that sends waits at
+most that long for the gate. `CLAUDE_SWITCH_KEYTRACE=<file>` writes each key's time from arrival
+to its frame (and a terminal key's to the frame of its echo) with what ran meanwhile, and
+`tools/keybench.ps1` types into a window by posting key messages to it, also with every core
+busy (measured numbers: docs/TODO.md, "Completed follow-ups"). The gate's
 own timing is its wakes (250 ms while a send or a queue waits, the quiet time, the stage
 deadlines); a goal is looked at once a second, and on every tick only while a reminder or a
 cleared goal's notice is on its way (owner's approval of the CPU review, 2026-12-01). Output that
@@ -2705,7 +2715,10 @@ A tab that opens with no message box (no Chat pane) cannot take its draft either
 new conversation in the folder, and the notice says so.
 
 The timed writes (temporary file, flush to disk, rename) run on a thread of their own, one
-write at a time. An input checkpoint can wait for the disk before showing the edit. A check
+write at a time. A press or a release checkpoints at once and can wait for the disk; a typed key
+does only when it opened, closed or moved a tab (from 0.1.10 every key in the message box wrote
+and flushed the saved tabs before it was drawn, its draft having changed): text typed is saved
+by the timed check, 1.5 s after it, so a crash loses at most that much typing. A check
 while a write is under way waits for it, and the write's result is applied
 before the next one is planned (the written text is the next baseline). The exit and dismissing
 the offer write synchronously as before and first wait for a write still under way, so the exit's

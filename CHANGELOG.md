@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Typing is immediate again, also under load.** A key in the message box or the terminal does
+  only its own work before it is drawn. Since 0.1.10 every key in the message box saved the open
+  tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks
+  before the frame; the draft is now saved 1.5 s after typing, on a thread of its own, and the
+  checks run right after the frame, at most ten times a second while you type.
+
 ## 0.1.11 (2026-12-01)
 
 - **Split panes show in Chat too.** A tab split in the terminal layout gets a switcher in Chat's

@@ -471,6 +471,10 @@ impl AppState {
                 }
             }
             KeyAction::Send(bytes) if !ended => {
+                if k.name != Some(KeyName::Escape) {
+                    self.typing.frame = crate::typing::KeyFrame::Terminal;
+                }
+                crate::keytrace::to_terminal();
                 self.note_chat_terminal_input();
                 let demo_echo = self.source.is_demo() && self.usage.demo_echo;
                 if let Some(tab) = self.tabs.shown_mut() {
@@ -492,6 +496,8 @@ impl AppState {
 
     /// Text an input method committed.
     pub fn term_text(&mut self, text: &str) {
+        self.typing.frame = crate::typing::KeyFrame::Terminal;
+        crate::keytrace::to_terminal();
         self.flush_drop_before_input();
         self.note_chat_terminal_input();
         let demo_echo = self.source.is_demo() && self.usage.demo_echo;
@@ -789,11 +795,17 @@ impl AppState {
     /// A terminal's program wrote or ended: feeds them all and redraws what changed.
     pub fn term_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let w = self.pump_terms();
-        self.attention_tick(cx);
+        // While typing, the bells wait for the tick after the frame like the rest (`typing`).
+        if self.typing.recent(cx.now()) {
+            self.defer_tick(cx, w.output);
+        } else {
+            self.attention_tick(cx);
+        }
         // Output of the tab shown, or a title or end that redraws the strip: the tick a frame used
-        // to run. A hidden tab's output alone ticks at the wakes, as it did.
+        // to run, now after the frame that draws the output. A hidden tab's output alone ticks at
+        // the wakes, as it did.
         if w.output || w.strip || w.all {
-            self.session_tick(cx, w.output);
+            self.defer_tick(cx, w.output);
         }
         // Only a cursor that changed starts its blink again. A program that repaints around a
         // parked cursor (Claude Code's counter while it works) would otherwise cut every off

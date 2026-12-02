@@ -32,6 +32,52 @@ impl App for AppState {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let (what, key) = match &event {
+            Event::Key(_) => ("key", true),
+            Event::Text(_) => ("text", true),
+            Event::Wake(_) => ("wake", false),
+            Event::PointerMove { .. } => ("move", false),
+            Event::Press { .. } => ("press", false),
+            Event::Release { .. } => ("release", false),
+            Event::Wheel { .. } => ("wheel", false),
+            _ => ("event", false),
+        };
+        crate::keytrace::begin(what, key);
+        self.handle_event(cx, event);
+        crate::keytrace::end();
+    }
+
+    fn message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
+        let what = match &m {
+            Msg::Woke => "msg:woke",
+            Msg::Term => "msg:term",
+            Msg::SessionView => "msg:session",
+            Msg::ChatClipboard => "msg:clipboard",
+            _ => "msg",
+        };
+        crate::keytrace::begin(what, false);
+        self.handle_message(cx, m);
+        crate::keytrace::end();
+    }
+
+    fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        self.handle_raw(cx, event);
+    }
+
+    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _damage: Rect) {
+        let start = std::time::Instant::now();
+        crate::app_draw::draw(self, cx, p);
+        // The frame just rebuilt the hit map. A tab or overlay can move under a stationary pointer.
+        if self.refresh_pointer(cx) {
+            cx.request_redraw_all();
+        }
+        self.timers(cx);
+        crate::keytrace::drawn(start.elapsed());
+    }
+}
+
+impl AppState {
+    fn handle_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         if matches!(event, Event::Wake(_)) {
             self.chat_clipboard_tick(cx);
         }
@@ -49,6 +95,10 @@ impl App for AppState {
             PeekInput::Pass => {}
         }
         let checkpoint = matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { .. } | Event::Release { .. });
+        // A typed key does its input work and draws first; the rest waits (`typing`).
+        let typed = matches!(event, Event::Key(_) | Event::Text(_));
+        let tabs_before = typed.then(|| self.tab_ids());
+        self.typing.frame = crate::typing::KeyFrame::All;
         match event {
             Event::PointerMove { x, y } => {
                 if self.moved(cx, x, y) {
@@ -146,8 +196,8 @@ impl App for AppState {
                     self.moved(cx, x, y);
                 }
             }
-            Event::Key(k) => self.key(cx, k),
-            Event::Text(t) => {
+            Event::Key(k) => crate::keytrace::time("handle", || self.key(cx, k)),
+            Event::Text(t) => crate::keytrace::time("handle", || {
                 if self.dialog.is_some() {
                     dialogs::text_input(self, &t);
                 } else if self.find_focused() {
@@ -163,7 +213,7 @@ impl App for AppState {
                 {
                     self.after_search();
                 }
-            }
+            }),
             Event::Focus(false) => {
                 self.pointer_lost();
                 self.usage.popup = Default::default();
@@ -208,7 +258,9 @@ impl App for AppState {
                     cx.request_redraw_all();
                 }
                 self.terminal_drop_due(cx, now);
-                self.session_tick(cx, false);
+                // Also the tick a key or terminal output put off (`typing`).
+                let output = self.typing.take(now).unwrap_or(false);
+                self.session_tick(cx, output);
                 // A written handover held while the keyboard was in use.
                 if self.open_finished_handover(now) {
                     cx.request_redraw_all();
@@ -284,28 +336,44 @@ impl App for AppState {
         if self.exit_if_requested(cx) {
             return;
         }
-        self.restore_tabs_if_always(cx.now());
+        use crate::keytrace::time;
+        time("restore", || self.restore_tabs_if_always(cx.now()));
         // A sleeping tab this event showed wakes before the frame (`tab_memory`).
-        self.wake_wanted(cx.now());
-        if checkpoint {
-            self.checkpoint_input(cx.now());
+        time("wake_wanted", || self.wake_wanted(cx.now()));
+        // A key that only typed text is saved by the check below, on its own thread: since 0.1.10
+        // every key wrote and flushed the saved tabs (its draft changed) before it was drawn.
+        if checkpoint && tabs_before.is_none_or(|before| before != self.tab_ids()) {
+            time("checkpoint", || self.checkpoint_input(cx.now()));
         }
         // Input can open, close, move or split a tab, or move the window: the saved tabs and
         // window.ini follow shortly after.
         self.autosave_soon(cx.now());
+        if typed {
+            self.typing.last_key = Some(cx.now());
+            windowlook::apply(self, cx);
+            // The attention and usage checks, a held handover and the session tick run at the
+            // wake after the frame (the Wake event runs them all).
+            self.defer_tick(cx, false);
+            match self.typing.frame {
+                crate::typing::KeyFrame::All => cx.request_redraw_all(),
+                crate::typing::KeyFrame::Terminal => cx.request_redraw(self.term_region),
+            }
+            self.timers(cx);
+            return;
+        }
         // A written handover waits for whatever modal thing this event may have closed.
-        self.open_finished_handover(cx.now());
-        self.attention_tick(cx);
-        self.usage_warning_tick(cx.now());
-        windowlook::apply(self, cx);
+        time("handover", || self.open_finished_handover(cx.now()));
+        time("attention", || self.attention_tick(cx));
+        time("usage_warn", || self.usage_warning_tick(cx.now()));
+        time("look", || windowlook::apply(self, cx));
         // What the frame used to run first: Chat's gate and the Session view see the input
         // before it is drawn (a send from Enter goes now, not at the next wake).
-        self.session_tick(cx, false);
+        time("session_tick", || self.session_tick(cx, false));
         cx.request_redraw_all();
-        self.timers(cx);
+        time("timers", || self.timers(cx));
     }
 
-    fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+    fn handle_raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
         // The host reduces only key presses; a held Space's peek ends on its release.
         if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
             && event.state == winit::event::ElementState::Released
@@ -326,7 +394,7 @@ impl App for AppState {
         }
     }
 
-    fn message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
+    fn handle_message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
         // A finished job can open a tab or learn a tab's session (the running poll does); terminal
         // output and the clipboard cannot, and the slow check covers what else comes.
         if !matches!(m, Msg::Term | Msg::ChatClipboard) {
@@ -429,15 +497,6 @@ impl App for AppState {
         if tick && !self.quit {
             self.session_tick(cx, false);
         }
-    }
-
-    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _damage: Rect) {
-        crate::app_draw::draw(self, cx, p);
-        // The frame just rebuilt the hit map. A tab or overlay can move under a stationary pointer.
-        if self.refresh_pointer(cx) {
-            cx.request_redraw_all();
-        }
-        self.timers(cx);
     }
 }
 

@@ -38,6 +38,7 @@ mod folder_defaults;
 mod handover_in_place;
 mod handover_jobs;
 mod handover_pipe;
+mod keytrace;
 mod list;
 mod local_clock;
 mod meaning;
@@ -65,6 +66,7 @@ mod termtheme;
 mod testing;
 mod topbar;
 mod tray;
+mod typing;
 mod usage;
 mod usage_fetch;
 mod usage_shape;
@@ -89,7 +91,9 @@ fn main() {
     if args.next_if(|a| a == rollover_hook::COMMAND).is_some() {
         std::process::exit(rollover_hook::entry(args));
     }
-    let options = match cli_args::parse(args, cfg!(debug_assertions)) {
+    // The terminal flags also in a release build that measures typing (`keytrace`).
+    let testing = cfg!(debug_assertions) || std::env::var_os("CLAUDE_SWITCH_KEYTRACE").is_some();
+    let options = match cli_args::parse(args, testing) {
         Ok(options) => options,
         Err(stop) => {
             let (text, code) = cli_args::message(&stop);
