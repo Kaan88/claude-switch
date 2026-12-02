@@ -18,9 +18,11 @@
   so later keys can be added without breaking older Switches. A separate file and not a key of
   hub.txt: Hub's parser refuses unknown keys, and hub.txt is fixed per release.
 
-  -Existing is the file as published now (may be missing or empty). A file that does not read as
-  this grammar is replaced by one listing -Version alone, with a warning: a broken list must not
-  stop a passed version from being published. Exits 1 with a message on stderr, writing nothing,
+  -Existing names the files as published now, one or more (separated by ';', so that one argument
+  of `pwsh -File` can carry several): the newest release's and the ones before it, merged, so that
+  a list a new release has not received yet loses nothing. A missing or empty one is skipped; one
+  that does not read as this grammar is skipped with a warning: a broken list must not stop a
+  passed version from being published. Exits 1 with a message on stderr, writing nothing,
   when -Version is not a version. Works in Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
@@ -29,7 +31,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Version,
-    [string]$Existing = '',
+    [string[]]$Existing = @(),
     [Parameter(Mandatory)][string]$Out,
     [ValidateRange(1, 200)][int]$Keep = 20,
     [string]$Date = ''
@@ -72,8 +74,10 @@ function Compare-Version([string]$a, [string]$b) {
 }
 
 $versions = New-Object System.Collections.Generic.List[string]
-if ($Existing -ne '' -and (Test-Path -LiteralPath $Existing -PathType Leaf)) {
-    $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($Existing))
+$paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+foreach ($path in $paths) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path))
     $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
     $found = New-Object System.Collections.Generic.List[string]
     $good = $lines.Count -gt 0 -and $lines[0] -eq 'claude-code-ok: 1'
@@ -86,9 +90,9 @@ if ($Existing -ne '' -and (Test-Path -LiteralPath $Existing -PathType Leaf)) {
         }
     }
     if ($good) {
-        $versions.AddRange($found)
+        foreach ($v in $found) { if (-not $versions.Contains($v)) { $versions.Add($v) } }
     } elseif ($text.Trim() -ne '') {
-        Write-Host '::warning::The published claude-code-ok.txt did not read as its grammar; it is replaced by one listing this version alone.'
+        Write-Host "::warning::A published claude-code-ok.txt ($([IO.Path]::GetFileName($path))) did not read as its grammar; it was left out."
     }
 }
 if (-not $versions.Contains($Version)) { $versions.Add($Version) }

@@ -1953,7 +1953,7 @@ mod tests {
     /// What the publish step does, run in PowerShell as the runner does (`$ErrorActionPreference`
     /// set first, the last exit code returned), with a stand-in `gh` that serves `published` as
     /// the newest release's file (`None`: it has none) and keeps what is uploaded.
-    fn publish(result: &str, version: &str, tag: &str, published: Option<&str>) -> (bool, Option<String>, String) {
+    fn publish(result: &str, version: &str, tag: &str, published: &[(&str, &str)]) -> (bool, Option<String>, String) {
         let text = workflow();
         let job = &text[text.find("\n  publish:").expect("the publish job")..];
         let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
@@ -1961,15 +1961,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rec-publish-{}-{nonce}", std::process::id()));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        // A stand-in for the three `gh release` calls the step makes.
+        // A stand-in for the `gh release` calls the step makes: the newest release `FAKE_TAG`, the
+        // releases `FAKE_TAGS` (newest first), and each one's list in `FAKE_DIR/<tag>.txt`.
         let gh = r#"
 "$args" | Add-Content -LiteralPath $env:FAKE_LOG
 switch ($args[1]) {
   'view' { if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 } }
+  'list' { $env:FAKE_TAGS -split ',' | Where-Object { $_ }; exit 0 }
   'download' {
-    if ($args[2] -ne $env:FAKE_TAG) { exit 1 }
     $out = $args[$args.IndexOf('--output') + 1]
-    if (Test-Path -LiteralPath $env:FAKE_PUBLISHED) { Copy-Item -LiteralPath $env:FAKE_PUBLISHED $out; exit 0 }
+    $file = Join-Path $env:FAKE_DIR "$($args[2]).txt"
+    if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file $out; exit 0 }
     [Console]::Error.WriteLine('no asset'); exit 1
   }
   'upload' {
@@ -1981,15 +1983,16 @@ exit 2
 "#;
         // A program of its own, as the real `gh` is (a script would run inside the step's shell).
         std::fs::write(bin.join("gh-fake.ps1"), gh).unwrap();
-        std::fs::write(
-            bin.join("gh.cmd"),
-            "@pwsh -NoProfile -NonInteractive -File \"%~dp0gh-fake.ps1\" %*
-",
-        )
-        .unwrap();
-        let served = dir.join("published.txt");
-        if let Some(body) = published {
-            std::fs::write(&served, body).unwrap();
+        std::fs::write(bin.join("gh.cmd"), "@pwsh -NoProfile -NonInteractive -File \"%~dp0gh-fake.ps1\" %*\r\n")
+            .unwrap();
+        let served = dir.join("published");
+        std::fs::create_dir_all(&served).unwrap();
+        for (from, body) in published {
+            std::fs::write(served.join(format!("{from}.txt")), body).unwrap();
+        }
+        let mut tags: Vec<&str> = published.iter().map(|(from, _)| *from).collect();
+        if !tag.is_empty() && !tags.contains(&tag) {
+            tags.insert(0, tag);
         }
         let file = dir.join("step.ps1");
         let body = format!(
@@ -2012,7 +2015,8 @@ exit 2
             .env("RUNNER_TEMP", &dir)
             .env("FAKE_TAG", tag)
             .env("FAKE_LOG", dir.join("gh.log"))
-            .env("FAKE_PUBLISHED", &served)
+            .env("FAKE_DIR", &served)
+            .env("FAKE_TAGS", tags.join(","))
             .env("FAKE_UPLOADED", &uploaded)
             .output()
             .expect("pwsh runs the step's script");
@@ -2029,7 +2033,7 @@ exit 2
     #[test]
     fn publishing_adds_the_passed_version_to_the_newest_releases_list() {
         // No list yet: it starts with this version.
-        let (ok, up, log) = publish("ok", "2.1.335", "v0.1.11", None);
+        let (ok, up, log) = publish("ok", "2.1.335", "v0.1.11", &[]);
         assert!(ok, "{log}");
         let up = up.expect("uploaded");
         assert!(up.starts_with("claude-code-ok: 1\nupdated: "), "{up}");
@@ -2037,24 +2041,41 @@ exit 2
         assert!(log.contains("release upload v0.1.11"), "{log}");
         // A list: the version joins it, in order, each once; keys it does not know are dropped.
         let old = "claude-code-ok: 1\nupdated: 2026-11-30\nok: 2.1.333\nok: 2.1.340\nlater: x\n";
-        let (ok, up, _) = publish("ok", "2.1.335", "v0.1.11", Some(old));
+        let (ok, up, _) = publish("ok", "2.1.335", "v0.1.11", &[("v0.1.11", old)]);
         assert!(ok);
         let up = up.unwrap();
         let listed: Vec<&str> = up.lines().filter_map(|l| l.strip_prefix("ok: ")).collect();
         assert_eq!(listed, ["2.1.333", "2.1.335", "2.1.340"]);
-        let (_, up, _) = publish("ok", "2.1.333", "v0.1.11", Some(old));
+        let (_, up, _) = publish("ok", "2.1.333", "v0.1.11", &[("v0.1.11", old)]);
         assert_eq!(up.unwrap().matches("ok: 2.1.333").count(), 1, "once");
         // Not a pass: nothing is read or written.
-        let (ok, up, log) = publish("mismatch", "2.1.335", "v0.1.11", Some(old));
+        let (ok, up, log) = publish("mismatch", "2.1.335", "v0.1.11", &[("v0.1.11", old)]);
         assert!(ok && up.is_none() && log.is_empty(), "{log}");
         // No release to publish on: the step fails, and nothing is uploaded.
-        let (ok, up, _) = publish("ok", "2.1.335", "", None);
+        let (ok, up, _) = publish("ok", "2.1.335", "", &[]);
         assert!(!ok && up.is_none());
         // A list that does not read as its grammar is replaced by this version alone.
-        let (ok, up, _) = publish("ok", "2.1.336", "v0.1.11", Some("<html>not found</html>"));
+        let (ok, up, _) = publish("ok", "2.1.336", "v0.1.11", &[("v0.1.11", "<html>not found</html>")]);
         assert!(ok);
         let up = up.unwrap();
         assert_eq!(up.lines().filter(|l| l.starts_with("ok: ")).collect::<Vec<_>>(), ["ok: 2.1.336"], "{up}");
+    }
+
+    /// A release made while the check ran has no list yet (release.yml carries it on after): the
+    /// versions passed before are read from the releases before it, so publishing drops none.
+    #[test]
+    fn publishing_keeps_the_versions_of_the_releases_before_the_newest() {
+        let before = "claude-code-ok: 1\nupdated: 2026-11-30\nok: 2.1.333\nok: 2.1.334\n";
+        let (ok, up, log) = publish("ok", "2.1.335", "v0.1.12", &[("v0.1.11", before)]);
+        assert!(ok, "{log}");
+        let listed =
+            |up: &str| up.lines().filter_map(|l| l.strip_prefix("ok: ")).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(listed(&up.unwrap()), ["2.1.333", "2.1.334", "2.1.335"]);
+        assert!(log.contains("release upload v0.1.12"), "{log}");
+        // Both have one (the carry came first, or each has its own): their versions are joined.
+        let newest = "claude-code-ok: 1\nok: 2.1.336\n";
+        let (_, up, _) = publish("ok", "2.1.337", "v0.1.12", &[("v0.1.12", newest), ("v0.1.11", before)]);
+        assert_eq!(listed(&up.unwrap()), ["2.1.333", "2.1.334", "2.1.336", "2.1.337"]);
     }
 
     #[test]

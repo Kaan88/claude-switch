@@ -2667,14 +2667,17 @@ Where (decided 2026-12-02): an asset of the newest release, so it sits beside `h
 base address, `https://github.com/<owner>/claude-switch/releases/latest/download/`, readable
 without credentials (the repository is public). The workflow's job `publish` runs only after the
 marker was written (`remember`) with the overall result `ok`, never for a partial run (`only`); it
-downloads the file from the newest release (`gh release view`), adds the installed version and
-uploads it again (`--clobber`). The release workflow's last step carries the file from the release
-before to the new one (and keeps one the check already put there; it never fails the release). A
-file that does not read as the grammar is replaced by one with the passed version alone, with a
-warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
+downloads the file from the newest release (`gh release view`) and from the five releases before
+it, joins their versions with the installed one (newest 20) and uploads it to the newest release
+(`--clobber`). The release workflow's last step carries the file from the release before to the
+new one (and keeps one the check already put there; it never fails the release). The two can run
+at the same moment: a release made while the check publishes has no list yet, and the check's
+join with the releases before keeps every version passed (no shared concurrency group, which would
+hold a release behind a check). A file that does not read as the grammar is left out of the join,
+with a warning. Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
 file committed to a branch (the check would need write access to the code), a fixed release of
-its own (then not beside `hub.txt`). For the owner's Forgejo the two files are mirrored by hand or
-by a job of that server; this repository does not push there.
+its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the two files
+(`tools/forgejo-mirror/`); this repository does not push there.
 
 ### At the start (`cc_update.rs`)
 

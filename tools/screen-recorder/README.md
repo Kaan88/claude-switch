@@ -353,7 +353,8 @@ start) is red and is tried again the next day.
 
 A version that passed whole (the marker's `ok`: screens, names and JSON recordings) is published
 for Switch's start-up update: the job `publish` adds it to `claude-code-ok.txt`, an asset of the
-newest release (`tools/write-claude-code-ok.ps1` keeps the newest 20, oldest first), which Switch
+newest release, joined with the lists of the releases before it (a release made meanwhile has
+none yet; `tools/write-claude-code-ok.ps1` keeps the newest 20, oldest first), which Switch
 reads at `https://github.com/<owner>/claude-switch/releases/latest/download/claude-code-ok.txt`
 without credentials; the release workflow carries the file on to each new release. A mismatch,
 an error, a version already checked (not recorded again) and a partial run (`only`) publish
