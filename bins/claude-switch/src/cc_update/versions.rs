@@ -63,7 +63,8 @@ impl AppState {
             .collect();
         let Some(newer) = tabs.into_iter().max() else { return };
         self.cc_update.seen.warned.push(newer.clone());
-        self.warn(
+        self.cc_notice(
+            super::Notice::Warn,
             "A tab runs an unchecked Claude Code",
             format!(
                 "A tab runs Claude Code {newer}, newer than {newest}, the newest version the compatibility check \

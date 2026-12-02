@@ -546,7 +546,11 @@ fn a_missing_or_broken_native_program_is_put_back_from_a_kept_checked_version() 
     // 2.1.335's kept file does not answer: 2.1.333 is put back, and then 2.1.335 is installed
     // through it (the stand-in kept file installs nothing, so the install says it failed).
     assert_eq!(lookup::read_version(&native, lookup::VERSION_LIMIT).unwrap(), v("2.1.333"));
-    assert!(format!("{:?}", app.info).contains("2.1.333") || app.cc_update.outcome.is_some());
+    // Both are said, one after the other: the repair, then why 2.1.335 was not installed.
+    assert!(format!("{:?}", app.info).contains("Switch put back 2.1.333"), "{:?}", app.info);
+    app.info = None;
+    app.cc_update_tick(Instant::now());
+    assert!(format!("{:?}", app.info).contains("2.1.335 could not be installed"), "{:?}", app.info);
     assert!(!app.tabs.list.is_empty());
 
     // Broken: the program is there but does not start; it is kept aside.
@@ -578,4 +582,49 @@ fn a_missing_or_broken_native_program_is_put_back_from_a_kept_checked_version() 
     let info = format!("{:?}", app.info);
     assert!(info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
     assert!(!dir.join("bin").join("claude.cmd").exists());
+}
+
+#[test]
+fn a_new_session_asked_for_during_the_check_opens_after_the_tabs_once_nothing_is_over_the_window() {
+    let dir = Scratch::created("cs-cc-after");
+    let program = stand_in(&dir, "2.1.335");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.start_cc_update(Instant::now());
+    app.ask_new_session();
+    // Something is over the window when the check ends (a question of the restore, a dialog).
+    app.dialog = Some(Dialog::About);
+    until_released(&mut app);
+    assert!(app.tabs.list.is_empty() && matches!(app.dialog, Some(Dialog::About)), "nothing opened under it");
+    assert!(app.cc_update_deadline(Instant::now()).is_some(), "it is looked at again");
+    app.dialog = None;
+    app.cc_update_tick(Instant::now());
+    assert!(!app.tabs.list.is_empty(), "the tabs first");
+    assert!(matches!(app.dialog, Some(Dialog::NewSession(_))), "then New session, still asked for");
+    app.dialog = None;
+    app.cc_update_tick(Instant::now());
+    assert!(app.dialog.is_none(), "once");
+}
+
+#[test]
+fn a_notice_of_the_update_waits_for_the_one_shown_and_none_is_lost() {
+    let dir = Scratch::created("cs-cc-notices");
+    let program = stand_in(&dir, "2.1.333");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = dir.join("no-such-mirror").display().to_string();
+    app.note("Something else", "Shown first.".into());
+    app.cc_update.passed = vec![v("2.1.333")];
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert!(format!("{:?}", app.info).contains("Shown first."), "not overwritten");
+    app.cc_notice(Notice::Warn, "A second one", "Also kept.".into());
+    app.info = None;
+    app.cc_update_tick(Instant::now());
+    assert!(format!("{:?}", app.info).contains("could not be read"), "{:?}", app.info);
+    app.info = None;
+    app.cc_update_tick(Instant::now());
+    assert!(format!("{:?}", app.info).contains("Also kept."));
+    app.info = None;
+    app.cc_update_tick(Instant::now());
+    assert!(app.info.is_none());
 }

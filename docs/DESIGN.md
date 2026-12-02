@@ -2700,7 +2700,9 @@ base address and holds the start there.
    again and only what it lists now counts; when it cannot be asked, nothing is installed.
 3. Until the lookup ends, the tabs wait: `restore_tabs_if_always` does nothing, and Reopen and New
    session (`begin_tab_restore`, `ask_new_session`, so the button, Ctrl+N, the palette and a
-   notification alike) are queued and carried out after it, the tabs first, then New session. A
+   notification alike) are queued and carried out after it, the tabs first, then New session: it
+   waits while the tabs are being reopened or a question of theirs is open, and while anything is
+   over the window (a dialog, the palette, a menu, a picture), and opens once, then. A
    bar where the tabs appear says "Checking for a checked Claude Code update… 4 s" and what opens
    after it. Opening a session from the list is not held (it is not a start-up action).
 4. The newest passed version is taken only when it is newer than the installed one (never a
@@ -2732,7 +2734,8 @@ base address and holds the start there.
 5. Then the tabs open. A notice names the version taken ("Claude Code 2.1.335 is installed (was
    2.1.333): the compatibility check passed it."). No network, a timeout, a list that does not
    read, a failed install or an unreadable version: the tabs open on the installed version and one
-   notice says why. Settings › Claude Code › Updates shows the installed and newest checked
+   notice says why. The update's notices never replace one another or another notice unread: one
+   shown while another is open waits until it is closed. Settings › Claude Code › Updates shows the installed and newest checked
    version and what this start's check came to.
 
 Not in the demo, not in a second window (the first one checks; its tabs would hold the file

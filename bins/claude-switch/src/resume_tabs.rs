@@ -1174,6 +1174,11 @@ impl Restore {
         !self.pending.is_empty()
     }
 
+    /// Saved tabs are being reopened, or one waits for its question to be answered.
+    pub(crate) fn restoring(&self) -> bool {
+        self.started || self.waiting.is_some()
+    }
+
     /// [`load_snapshot`](Self::load_snapshot), tried three times with a moment between: another
     /// program may hold the file for a moment (a scanner, a backup).
     fn load_snapshot_retrying(&mut self, file: &Path) -> io::Result<()> {

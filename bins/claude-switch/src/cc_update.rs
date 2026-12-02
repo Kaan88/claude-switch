@@ -37,6 +37,13 @@ pub const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 /// The dialog's button: an id of its own, so neither Enter (OK) nor Escape (Cancel) skips.
 const SKIP: u32 = 77;
 
+/// A notice of the update, shown in the info bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Note,
+    Warn,
+}
+
 /// What opens once the check has ended, asked for while it ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Queued {
@@ -121,6 +128,11 @@ pub struct CcUpdate {
     seen: versions::Seen,
     /// The second the bar last showed, so a wake redraws it only when it changes.
     shown_seconds: Option<u64>,
+    /// New session was asked for while the check ran: it opens once the tabs have opened and
+    /// nothing is over the window (the restore's questions answered).
+    new_session_after: bool,
+    /// Notices waiting for the one shown to be closed, so none hides another unread.
+    notices: std::collections::VecDeque<(Notice, String, String)>,
 }
 
 impl CcUpdate {
@@ -240,6 +252,7 @@ impl AppState {
             }
             _ => {}
         }
+        changed |= self.cc_after_check(now);
         let seconds = self.cc_bar_seconds(now);
         if seconds != self.cc_update.shown_seconds {
             self.cc_update.shown_seconds = seconds;
@@ -250,7 +263,9 @@ impl AppState {
 
     /// When [`AppState::cc_update_tick`] wants to run next.
     pub fn cc_update_deadline(&self, now: Instant) -> Option<Instant> {
+        let waiting = self.cc_update.new_session_after || !self.cc_update.notices.is_empty();
         match &self.cc_update.phase {
+            Phase::Idle if waiting => Some(now + Duration::from_millis(250)),
             Phase::Idle => None,
             Phase::Looking { started, .. } | Phase::Installing { started, .. } => {
                 // The next whole second since the start, for the countdown and the elapsed time.
@@ -281,7 +296,8 @@ impl AppState {
             Err(why) => return self.cc_fail(why, now),
         };
         if let Some(v) = &answer.repaired {
-            self.note(
+            self.cc_notice(
+                Notice::Note,
                 "Claude Code repaired",
                 format!(
                     "Claude Code's program was missing or did not start; Switch put back {v}, a checked \
@@ -305,7 +321,8 @@ impl AppState {
         if let Some(program) = &answer.not_native {
             self.cc_update.outcome = Some("Not updated: not the native install.".to_owned());
             if answer.tell_not_native {
-                self.warn(
+                self.cc_notice(
+                    Notice::Warn,
                     "Claude Code is not updated by Switch",
                     format!(
                         "The claude.exe first on the PATH ({}) is not Claude Code's native install \
@@ -336,7 +353,7 @@ impl AppState {
             busy.join(", ")
         );
         self.cc_update.outcome = Some(format!("{version} waits: Claude Code was running."));
-        self.warn("Claude Code was not updated", text);
+        self.cc_notice(Notice::Warn, "Claude Code was not updated", text);
         self.cc_release(now);
     }
 
@@ -385,7 +402,8 @@ impl AppState {
             Outcome::Installed(v) => {
                 self.cc_update.installed = Some(v.clone());
                 self.cc_update.outcome = Some(format!("Updated from {from} at this start."));
-                self.note(
+                self.cc_notice(
+                    Notice::Note,
                     "Claude Code updated",
                     format!("Claude Code {v} is installed (was {from}): the compatibility check passed it."),
                 );
@@ -402,7 +420,8 @@ impl AppState {
             }
             Outcome::Failed(why) => {
                 self.cc_update.outcome = Some(format!("{version} could not be installed."));
-                self.warn(
+                self.cc_notice(
+                    Notice::Warn,
                     "Claude Code was not updated",
                     format!("Claude Code {version} could not be installed: {why}. The tabs run {from}."),
                 );
@@ -424,7 +443,11 @@ impl AppState {
             |v| format!("Claude Code {v}, the installed version"),
         );
         self.cc_update.outcome = Some("Not updated at this start: see its notice.".to_owned());
-        self.warn("Claude Code was not updated", format!("Claude Code was not updated: {why}. The tabs run {on}."));
+        self.cc_notice(
+            Notice::Warn,
+            "Claude Code was not updated",
+            format!("Claude Code was not updated: {why}. The tabs run {on}."),
+        );
     }
 
     /// The check has ended: the tabs open (by themselves, or as Reopen asked meanwhile), then a
@@ -436,8 +459,47 @@ impl AppState {
         if !self.restore_tabs_if_always(now) && queued.contains(&Queued::Restore) {
             self.begin_tab_restore(now);
         }
-        if queued.contains(&Queued::NewSession) && self.dialog.is_none() {
-            self.ask_new_session();
+        self.cc_update.new_session_after |= queued.contains(&Queued::NewSession);
+        self.cc_after_check(now);
+    }
+
+    /// What waits for the check's end and for the window: a notice once the one shown is closed,
+    /// and New session once the tabs have opened and nothing is over the window. True when
+    /// something was shown.
+    fn cc_after_check(&mut self, now: Instant) -> bool {
+        let mut shown = false;
+        if self.info.is_none()
+            && let Some((kind, title, text)) = self.cc_update.notices.pop_front()
+        {
+            self.cc_show(kind, &title, text);
+            shown = true;
+        }
+        if !self.cc_update.new_session_after || self.cc_update.holds() {
+            return shown;
+        }
+        // Tabs first: the ones that reopen by themselves go now if they can.
+        self.restore_tabs_if_always(now);
+        if self.restore.restoring() || !self.nothing_over() || self.picture_overlay() {
+            return shown;
+        }
+        self.cc_update.new_session_after = false;
+        self.ask_new_session();
+        true
+    }
+
+    /// A notice of the update: shown now, or after the one shown is closed.
+    pub(crate) fn cc_notice(&mut self, kind: Notice, title: &str, text: String) {
+        if self.info.is_some() || !self.cc_update.notices.is_empty() {
+            self.cc_update.notices.push_back((kind, title.to_owned(), text));
+        } else {
+            self.cc_show(kind, title, text);
+        }
+    }
+
+    fn cc_show(&mut self, kind: Notice, title: &str, text: String) {
+        match kind {
+            Notice::Note => self.note(title, text),
+            Notice::Warn => self.warn(title, text),
         }
     }
 
