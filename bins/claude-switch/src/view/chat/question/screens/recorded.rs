@@ -1094,7 +1094,7 @@ fn ultracode_reads_from_the_effort_indicator_and_an_unnamed_sessions_rule() {
     let panel_screen = recorded(EFFORT_ULTRACODE_PANEL);
     assert_eq!(ultracode(&panel_screen), None);
     assert!(panel(&panel_screen).is_some());
-    // An older screen without the indicator, at a clean prompt with a plain rule: off.
+    // An older screen with the /effort panel open, no indicator under an input: it does not say.
     assert_eq!(ultracode(&recorded(MENU_EFFORT)), None, "a panel open");
 }
 

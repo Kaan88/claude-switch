@@ -72,10 +72,20 @@ impl App for AppState {
         // asked for a frame meanwhile and the box is as the last full frame left it (`typing`).
         let field = self.typing.field.take().filter(|field| within(damage, *field));
         if field.is_some_and(|field| self.draw_chat_field(cx, p, field)) {
+            // The rest of the window was not drawn: what moves there is kept, not forgotten (a
+            // toast at rest would enter again), and while something moves the animator's next
+            // frame draws the window whole.
+            cx.anim().keep_group(WINDOW);
+            if cx.anim().animating() {
+                let (w, h) = cx.size();
+                cx.animating(Rect::new(0.0, 0.0, w, h));
+            }
             self.timers(cx);
             crate::keytrace::drawn(start.elapsed());
             return;
         }
+        // Everything a whole frame asks of the animator, in one group a field-only frame keeps.
+        cx.anim().group(WINDOW);
         crate::app_draw::draw(self, cx, p);
         if field.is_some() {
             // This frame shows only the field's pixels: the box changed more than its text.
@@ -89,6 +99,9 @@ impl App for AppState {
         crate::keytrace::drawn(start.elapsed());
     }
 }
+
+/// The animator's group of everything a whole frame draws (`keep_group` in a field-only frame).
+const WINDOW: &str = "window";
 
 /// `damage` lies within `field` (the host rounds it out to whole device pixels).
 fn within(damage: Rect, field: Rect) -> bool {

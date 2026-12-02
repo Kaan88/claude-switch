@@ -21,11 +21,13 @@ pub(super) struct FieldLook {
 }
 
 /// What of the box besides its field a key can change: the notice, whether Send is armed for
-/// something to send, the shell mode, the attachments, a lock and the next prompt's chip.
+/// something to send, the Queue pill in its place (its width moves the toolbar), the shell mode,
+/// the attachments, a lock and the next prompt's chip.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FieldBasis {
     notice: Option<&'static str>,
     something: bool,
+    queues: bool,
     shell: bool,
     chips: usize,
     locked: bool,
@@ -37,6 +39,7 @@ impl FieldBasis {
         FieldBasis {
             notice: chat.notice(info),
             something: !chat.editor.text.trim().is_empty() || !chat.chips.is_empty(),
+            queues: queues(chat),
             shell: chat.shell_mode,
             chips: chat.chips.len(),
             locked: chat.locked(),
@@ -988,6 +991,22 @@ mod tests {
     use crate::view::chat::{Layout, clipboard};
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::Gfx;
+
+    #[test]
+    fn a_key_that_turns_send_into_queue_or_back_is_drawn_whole() {
+        // While a turn runs Send is the wider Queue pill unless the draft is a command: a `/`
+        // typed first changes it, and the toolbar beside it moves (review of 2026-12-02).
+        let mut chat = Chat { last_gate: Some(Gate::Running), ..Default::default() };
+        let info = ChatInfo::default();
+        chat.editor.insert("fix");
+        let before = FieldBasis::of(&chat, &info);
+        chat.editor.move_to(0, false);
+        chat.editor.insert("/");
+        assert_ne!(FieldBasis::of(&chat, &info), before, "Queue became Send");
+        let command = FieldBasis::of(&chat, &info);
+        chat.editor.insert("x");
+        assert_eq!(FieldBasis::of(&chat, &info), command, "more of the command: the field alone");
+    }
 
     #[test]
     fn the_clipboard_loss_choice_fits_and_is_not_the_send_gate_override() {

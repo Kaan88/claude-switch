@@ -325,7 +325,8 @@ fn handover_read(
 
 /// The composer's message, as the terminal path would send it: attached paths, then the text,
 /// and the pasted pictures as image blocks after it (Stage 0: an image block with text in one
-/// message was answered). No Ultracode line: the keyword does nothing in JSON mode (Stage 0).
+/// message was answered). Nothing is added for Ultracode: it is Claude Code's own session switch
+/// (`/effort ultracode`), as in a terminal tab.
 fn message(chat: &super::Chat) -> Result<Option<Content>, &'static str> {
     let mut images = Vec::new();
     for chip in &chat.chips {
