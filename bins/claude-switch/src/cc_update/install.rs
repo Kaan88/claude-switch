@@ -112,9 +112,15 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
         {
             show(n);
         }
+        // Skip and the replacement are one decision: the program's file is looked at again
+        // right before the installer is ended, and once it changed Skip is refused.
         if cancel.cancelled() && !shared.writing.load(Ordering::Relaxed) {
-            tree::end(&mut child, job.as_ref());
-            return Outcome::Skipped;
+            if Stamp::of(program) == original {
+                tree::end(&mut child, job.as_ref());
+                return Outcome::Skipped;
+            }
+            shared.writing.store(true, Ordering::Relaxed);
+            show(n);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -174,7 +180,12 @@ mod tree {
             // SAFETY: both handles are open; a failure leaves the process outside the job.
             unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as _) };
         }
-        resume(child.id());
+        // A process none of whose threads could be let go would wait suspended for ever.
+        let mut child = child;
+        if resume(child.id()) == 0 {
+            end(&mut child, job.as_ref());
+            return Err(std::io::Error::other("its threads could not be let go"));
+        }
         Ok((child, job))
     }
 
@@ -183,9 +194,9 @@ mod tree {
         Ok((command.spawn()?, None))
     }
 
-    /// Lets the suspended threads of `pid` run.
+    /// Lets the suspended threads of `pid` run; how many were let go.
     #[cfg(windows)]
-    fn resume(pid: u32) {
+    pub(super) fn resume(pid: u32) -> usize {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -195,21 +206,25 @@ mod tree {
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-                return;
+                return 0;
             }
+            let mut resumed = 0;
             let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
             let mut ok = Thread32First(snapshot, &mut t);
             while ok != 0 {
                 if t.th32OwnerProcessID == pid {
                     let h = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
                     if !h.is_null() {
-                        ResumeThread(h);
+                        if ResumeThread(h) != u32::MAX {
+                            resumed += 1;
+                        }
                         CloseHandle(h);
                     }
                 }
                 ok = Thread32Next(snapshot, &mut t);
             }
             CloseHandle(snapshot);
+            resumed
         }
     }
 
@@ -386,6 +401,14 @@ fn processes(_name: &str) -> Vec<(u32, Option<PathBuf>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The count spawn's check rests on: no thread of a process that is not there is let go, so
+    /// an installer none of whose threads could be resumed is ended, not left suspended.
+    #[cfg(windows)]
+    #[test]
+    fn no_thread_is_let_go_of_a_process_that_is_not_there() {
+        assert_eq!(tree::resume(u32::MAX - 3), 0);
+    }
 
     #[test]
     fn an_output_line_is_shown_without_its_escapes_and_only_as_far_as_its_last_return() {

@@ -2729,10 +2729,12 @@ base address and holds the start there.
    line, and "Skip this time" (neither Enter nor Escape). The running check is made again right
    before the installer starts (the installer says nothing of when its download ends, so it
    cannot be made later). The installer runs in a Windows job object: started suspended, put in
-   the job, then let go, so every process it starts is in the job, and Skip ends the whole job.
+   the job, then let go, so every process it starts is in the job, and Skip ends the whole job; an
+   installer none of whose threads could be let go is ended at once and counts as failed.
    Skip is offered only until the program's file changes (the installer renames it aside and puts
    the new one in its place): from then on the window says the step cannot be skipped and the
-   install finishes. Its output is read on threads that are not waited for longer than 2 s after
+   install finishes. Skip and the change are one decision: the file is looked at again right before
+   the installer is ended, and a change found then refuses the Skip. Its output is read on threads that are not waited for longer than 2 s after
    it ends (a process it left may hold the pipes). After the installer, `claude --version` must
    say the version, or it counts as failed.
    **A missing or broken program** (decided 2026-12-02: no automatic repair; replacing
