@@ -1462,7 +1462,10 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
     let cwd = scratch.to_path_buf();
     let mut app = AppState::new(Source::Demo, None, Default::default());
     let mut launch = claude_switch_core::launch::shell(&cwd);
-    launch.program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+    // A process that runs until it is killed. Joined part by part: cmd.exe reads a `/` in its own
+    // path as a switch, says "The syntax of the command is incorrect" and ends at once, and the
+    // test failed whenever it ended before the second poll.
+    launch.program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
     launch.args = vec!["/d".into(), "/k".into()];
     let term = Term::spawn(&crate::term::command(&launch), (80, 24), || {}).unwrap();
     let new = NewTab { label: "Sfera".into(), color: [0; 3], session: None, account: Some("main".into()) };

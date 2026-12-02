@@ -343,6 +343,19 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   is not a link as it is in a plain bubble (the answers' renderer links only Markdown files and web
   addresses); headings, lists and quotes alone are left as typed on purpose.
 
+- **The test `a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_process_ends`
+  failed about one run in four** (done 2026-12-02 on `round4`). Not a race in the app: the test's
+  stand-in process ended by itself. It started `%SystemRoot%\System32/cmd.exe`, and cmd.exe reads
+  the `/` in its own path as a switch, prints "The syntax of the command is incorrect." and exits
+  with code 1 within milliseconds (seen in its output, and its exit code read from the process).
+  The test passed only when both polls ran before that exit; under load (parallel tests) the second
+  poll came after it, the app rightly let the tab go, and the session id was never applied. With a
+  pause of 300 ms between the polls it failed 32 of 32 runs. Fixed by joining the path part by
+  part (and the same in `termapp`'s test stand-in for Claude Code, built the same way and meant
+  to run `exit 0`). Checked: with a 1.5 s pause between the polls, 24 of 24 runs passed with 8 at
+  once; without it, 32 of 32 with 8 at once (3 of 32 had failed before); 20 runs alone; three full
+  workspace runs.
+
 - **Handover thresholds: "make it simple", soft and hard points, a quiet spell** (reported after
   0.1.11, session `e3b10474`; done 2026-12-02 on `fixes-0112`). The percentage now counts from the
   model's whole context (`model_window`: 1M for Opus 5.5, 200K for older models), not from Claude

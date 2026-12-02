@@ -147,7 +147,8 @@ impl AppState {
         if RESTORE_TEST_PROCESS.with(|flag| flag.replace(false)) {
             // Everything up to the spawn describes a real fresh Claude tab. Substitute
             // only the child; no Claude installation or user profile is needed.
-            l.program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+            l.program =
+                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
             l.args = vec!["/d".into(), "/c".into(), "exit".into(), "0".into()];
         }
         l.program = crate::run::native_program(&l.program)?;
