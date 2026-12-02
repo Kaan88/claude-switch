@@ -1,17 +1,16 @@
 # A Forgejo mirror of the update files
 
-Claude Switch reads `claude-code-ok.txt` (the Claude Code versions the compatibility check passed)
-from one base address, and Switch's own `hub.txt` lives beside it. By default that is GitHub's
+Claude Switch reads `claude-switch-update.txt` and `claude-code-ok.txt` from one base address.
+The app update points to the executable on its tagged GitHub release. Hub reads `hub.txt`
+from the same address. By default that is GitHub's
 newest release: `https://github.com/Kaan88/claude-switch/releases/latest/download/`. A mirror on
 your own Forgejo answers from the local network at once, so the lookup at Switch's start rarely
 waits, and needs no token on GitHub and no opening of Forgejo to the internet.
 
 `mirror.yml` is a Forgejo Actions workflow for a small repository of its own. Every 15 minutes, and
-when started by hand, it downloads both files from GitHub, checks that each reads as Switch reads
-it (at most 16 KiB; `claude-code-ok.txt`: the grammar of claude-switch's
-`tools/claude-code-ok-grammar.txt`, with at least one `ok:` or `withdrawn:` line, so a list in
-which every version is withdrawn is mirrored too; `hub.txt`: its header `hub: 1`,
-`app: claude-switch` and a `version:` line), and commits only what changed. A file
+when started by hand, it downloads and checks all three files from GitHub, and commits only
+what changed. The Switch manifest can be up to 8 KiB. The other files can be up to 16 KiB.
+A file
 that cannot be downloaded or does not read is left as it was, with a warning, so Switch keeps
 reading the last good copy. Away from home the mirror cannot be reached; Switch then opens the tabs
 on the installed Claude Code and says why, as with any failed lookup.
@@ -26,7 +25,8 @@ This repository is not on Forgejo: nothing here runs there. Set it up once:
    it says `ubuntu-latest`, the owner's runner's label; change it if yours has another.
 3. Add this file to the repository as `.forgejo/workflows/mirror.yml` and push.
 4. Run it once by hand (Actions › Mirror the update files › Run workflow) and check that
-   `hub.txt` appears in the repository. `claude-code-ok.txt` appears once the compatibility check
+   `hub.txt` appears in the repository. `claude-switch-update.txt` appears once a release publishes
+   it. `claude-code-ok.txt` appears once the compatibility check
    has passed a version and published the file on GitHub; until then the run says it could not be
    downloaded, and Switch, pointed at the mirror, says so at its start.
 5. In Claude Switch: Settings › Claude Code › Updates › Address, enter the repository's raw branch
@@ -35,7 +35,8 @@ This repository is not on Forgejo: nothing here runs there. Set it up once:
        https://git.kweb.ovh/<owner>/claude-switch-updates/raw/branch/main/
 
    (with your user or organisation for `<owner>`; the trailing slash may be left or dropped).
-   Switch then reads `…/raw/branch/main/claude-code-ok.txt`. It is read at the next start.
+   Switch reads both update files from that address at its next start. **Check for updates**
+   uses the saved address right away.
 
 The owner's mirror (set up 2026-12-02, first run passed and mirrored `hub.txt`) is
 `kaan/claude-switch-updates` on `git.kweb.ovh`, on the runner label `ubuntu-latest`; its address
@@ -66,5 +67,5 @@ token) with the scope **write:repository** only, and add it to the mirror reposi
 
 ## What it sends
 
-Only two GETs to GitHub's public release download addresses, with no credentials; the commits are
-made as "Update mirror <update-mirror@localhost>".
+The workflow fetches the three public release files without credentials. Commits are made as
+"Update mirror <update-mirror@localhost>".

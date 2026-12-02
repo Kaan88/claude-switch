@@ -10,7 +10,7 @@ opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472", features = ["host", "term"] }
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
-# The one GET of the start-up update (`cc_update`): the toolkit's updater download.
+# HTTPS downloads for the app and Claude Code updaters.
 mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
 mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
 mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
@@ -30,4 +30,4 @@ winit = { version = "=0.30.13", default-features = false }
 htmd = "0.7.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

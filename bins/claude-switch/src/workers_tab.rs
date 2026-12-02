@@ -64,6 +64,12 @@ pub struct WorkersTab {
     asked: Option<String>,
 }
 
+impl WorkersTab {
+    pub(crate) fn cancel_pending(&self) -> bool {
+        self.cancel.is_some()
+    }
+}
+
 /// The selected job's output: its event log's tail, read off the window's thread.
 struct Output {
     id: String,

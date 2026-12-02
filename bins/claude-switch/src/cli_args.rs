@@ -31,6 +31,7 @@ pub struct Options {
     /// `--demo-stream ARGS`: the demo tab is a JSON tab over `fake-claude ARGS` (with `--demo`).
     pub demo_stream: Option<String>,
     pub list_tab: bool,
+    pub restarted: bool,
 }
 
 impl std::fmt::Debug for Options {
@@ -93,8 +94,9 @@ Hidden, diagnostic:
                              token unless --demo is given
   --labels                   With --usage-shape, also print the labels
 
-Hidden, internal (started by `compact --open`, not for typing):
-  --compact-open-window ...  Open a handover in a new window";
+Hidden, internal:
+  --compact-open-window ...  Open a handover in a new window
+  --restarted                Reopen after an app update";
 
 /// Reads the arguments after the program name, without the `compact` subcommand.
 pub fn parse(args: impl IntoIterator<Item = String>, debug_build: bool) -> Result<Options, Stop> {
@@ -123,6 +125,7 @@ pub fn parse(args: impl IntoIterator<Item = String>, debug_build: bool) -> Resul
             "--shell" => o.shell = debug_build.then_some(value("a program")?),
             "--type" => o.typed.extend(debug_build.then_some(value("some text")?)),
             "--sessions-tab" => o.list_tab = true,
+            mdshared_app::relaunch::FLAG => o.restarted = true,
             "--demo-search" => o.demo_search = Some(value("a search")?),
             "--demo-compact" => o.demo_compact = Some(false),
             "--demo-compact-preview" => o.demo_compact = Some(true),
@@ -289,6 +292,7 @@ mod tests {
             "--sessions-tab",
             "--labels",
             "--compact-open-window",
+            "--restarted",
         ] {
             let at = HELP.find(flag).unwrap_or_else(|| panic!("{flag} missing from --help"));
             assert!(at > hidden, "{flag} should be under a Hidden heading");

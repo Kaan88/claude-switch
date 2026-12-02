@@ -15,6 +15,8 @@ pub(super) const FOUND: u32 = 4104;
 pub(super) const SET_UPDATER_OFF: u32 = 4105;
 /// The read-only row of the versions the open tabs run.
 pub(super) const TABS: u32 = 4106;
+pub(super) const SET_APP_AT_START: u32 = 4107;
+pub(super) const CHECK_APP: u32 = 4108;
 const LAST: u32 = 4110;
 
 pub(super) fn owns(id: u32) -> bool {
@@ -38,18 +40,27 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         });
     }
     let mut rows = vec![
-        Row::header("At Switch's start"),
+        Row::header("Claude Switch"),
+        Row::toggle(SET_APP_AT_START, "Auto-update Claude Switch", st.config.updates.app)
+            .help("Checks when you open Claude Switch."),
+        Row::action(CHECK_APP, concat!("Version ", env!("CARGO_PKG_VERSION")), st.switch_update.label()),
+    ];
+    if let Some(feedback) = &st.switch_update.feedback {
+        rows.push(Row::header(feedback));
+    }
+    rows.extend([
+        Row::header("Claude Code at startup"),
         Row::toggle(SET_AT_START, "Update to the newest checked version", st.config.updates.claude_code)
             .help("Before the tabs open; never a downgrade."),
         found,
         Row::header("Where updates are looked up"),
         Row::text(SET_BASE, "Address", base)
             .placeholder(DEFAULT_UPDATE_BASE)
-            .help("https, or a folder. Read at the next start."),
+            .help("HTTPS, or a folder for Claude Code."),
         Row::action(SAVE_BASE, "Use the address above", "Save"),
         Row::action(RESET_BASE, "GitHub, the default", "Reset"),
         Row::header("Claude Code's own updater"),
-    ];
+    ]);
     let state = updater_state(st);
     let help = match &state {
         Some(s) if !s.unreadable.is_empty() => format!("{} settings file(s) could not be read.", s.unreadable.len()),
@@ -104,6 +115,11 @@ fn set_updater(st: &mut AppState, off: bool) {
 /// work.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
     match (id, value) {
+        (SET_APP_AT_START, Some(Value::Bool(on))) => {
+            st.config.updates.app = on;
+            st.save_config();
+        }
+        (CHECK_APP, None) => st.switch_update_action(std::time::Instant::now()),
         (SET_AT_START, Some(Value::Bool(on))) => {
             st.config.updates.claude_code = on;
             st.save_config();
@@ -120,10 +136,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                     st.config.updates.base = base;
                     st.cc_update.typed_base = None;
                     st.save_config();
-                    st.toast(
-                        "The update address is saved; it is read at the next start.".into(),
-                        std::time::Instant::now(),
-                    );
+                    st.toast("Update address saved.".into(), std::time::Instant::now());
                 }
                 Err(why) => st.error("The update address was not saved", why),
             }
@@ -139,11 +152,11 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
 }
 
 pub(crate) fn refresh(st: &mut AppState) {
-    let rows = rows(st);
-    if let Some(Dialog::Settings(settings)) = &mut st.dialog
-        && settings.category() == UPDATES
-    {
-        settings.form.set_rows(rows);
+    if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == UPDATES) {
+        let rows = rows(st);
+        if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+            settings.form.set_rows(rows);
+        }
     }
 }
 
@@ -168,5 +181,8 @@ mod tests {
         assert_eq!(st.config.updates.base, DEFAULT_UPDATE_BASE);
         apply(&mut st, SET_AT_START, Some(Value::Bool(false)));
         assert!(!st.config.updates.claude_code);
+        assert!(st.config.updates.app);
+        apply(&mut st, SET_APP_AT_START, Some(Value::Bool(false)));
+        assert!(!st.config.updates.app);
     }
 }

@@ -285,6 +285,9 @@ pub struct AppState {
     pub restore: crate::resume_tabs::Restore,
     /// Claude Code's update at the start (`cc_update`).
     pub cc_update: crate::cc_update::CcUpdate,
+    pub switch_update: crate::switch_update::SwitchUpdate,
+    /// Transcript copies that have yet to return and open their new tabs.
+    pub(crate) branch_jobs: usize,
     /// Stream tabs' window state (`stream_tab`, docs/JSON-MODE.md).
     pub streams: crate::stream_tab::Streams,
     /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
@@ -422,6 +425,8 @@ impl AppState {
             tabs: Tabs::default(),
             restore: Default::default(),
             cc_update: Default::default(),
+            switch_update: Default::default(),
+            branch_jobs: 0,
             streams: Default::default(),
             autosave: Default::default(),
             cell_font: CellFont::new(),

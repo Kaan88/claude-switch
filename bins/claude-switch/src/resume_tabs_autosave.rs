@@ -482,7 +482,7 @@ impl AppState {
         if self.restore.second_window || self.autosave.unread || self.autosave.blocked {
             return None;
         }
-        if self.win_file.restore_tabs == RestoreTabs::Never {
+        if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
             return Some("[]".into());
         }
         // Offered and not yet answered, or being reopened: what is still to come stays saved

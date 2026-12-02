@@ -125,6 +125,8 @@ fn rename_of(t: &crate::tabs::Tab, id: &str) -> Option<(String, bool)> {
 pub struct Restore {
     /// Another Claude Switch window holds the handover channel: that one restores the saved tabs.
     pub second_window: bool,
+    /// An explicit update restart reopens the saved tabs once, independent of the usual setting.
+    pub(crate) after_update: bool,
     pub save_failed: bool,
     pub(crate) private_save_failed: bool,
     pub window_save_failed: bool,
@@ -631,6 +633,9 @@ impl AppState {
             }
         }
         self.offer_loaded();
+        if !self.autosave.unread && self.restore.pending.is_empty() {
+            self.restore.after_update = false;
+        }
     }
 
     /// The saved tabs as just read become the ones to reopen, with the tabs of second windows
@@ -645,7 +650,7 @@ impl AppState {
             return;
         }
         let file = path(&self.source);
-        if self.win_file.restore_tabs == RestoreTabs::Never {
+        if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
             // Nothing is reopened: what such windows left is only removed.
             file.iter().flat_map(|file| side::orphans(file)).for_each(|(_, left)| left.remove());
             return;
@@ -713,13 +718,17 @@ impl AppState {
 
     pub fn save_tab_restore(&mut self) -> Result<(), Refusal> {
         self.autosave_drain();
+        let restarting = self.switch_update.restarting;
         // The saved tabs are the first window's: a second one neither restores nor replaces them
         // while the first runs, so they survive whichever window closes first.
         if self.restore.second_window || self.autosave.blocked || self.autosave.unread {
+            if restarting {
+                return Err(Refusal::Invalid("The saved tabs are unavailable.".into()));
+            }
             return Ok(());
         }
         let Some(file) = path(&self.source) else { return Ok(()) };
-        if self.win_file.restore_tabs == RestoreTabs::Never {
+        if self.win_file.restore_tabs == RestoreTabs::Never && !restarting && !self.restore.after_update {
             return self.commit_tab_rows(&file, Vec::new());
         }
         if self.tabs.list.iter().any(|tab| tab.cwd.is_some())
@@ -836,8 +845,8 @@ impl AppState {
             && !self.autosave.unread
             && !self.autosave.blocked
             && !self.restore.pending.is_empty()
-            && self.win_file.restore_tabs == RestoreTabs::Always
-            && !self.cc_update.holds()
+            && (self.win_file.restore_tabs == RestoreTabs::Always || self.restore.after_update)
+            && !self.updates_hold_start()
         {
             // A crash inside a launch must not launch the same batch at every startup.
             // Commit a manual-only copy first; if that fails, leave the offer manual.
@@ -912,6 +921,7 @@ impl AppState {
         let failures = std::mem::take(&mut self.restore.failures);
         // Rows kept for their drafts are saved beside the tabs now open.
         self.autosave_soon(now);
+        self.restore.after_update = false;
         self.restore.started = false;
         self.restore.active = None;
         self.restore.initial = None;
@@ -1244,7 +1254,8 @@ mod tests {
     #[test]
     fn a_split_tab_is_saved_with_its_panes_and_reopens_with_them() {
         use crate::panes::saved;
-        let mut app = AppState::new(Source::Demo, None, Default::default());
+        let prefs = crate::winfile::WindowFile { restore_tabs: RestoreTabs::Never, ..Default::default() };
+        let mut app = AppState::new(Source::Demo, None, prefs);
         app.apply_scan(crate::demo::scan(&app.config));
         let tmp = std::env::temp_dir();
         let (left, right) = (tmp.join("pane-a"), tmp.join("pane-b"));
@@ -1274,7 +1285,10 @@ mod tests {
         old.panes = None;
         assert!(!encode([old.clone()]).contains("panes"));
         app.restore.pending = decode(&text);
-        app.begin_tab_restore(Instant::now());
+        app.restore.after_update = true;
+        assert!(app.restore_tabs_if_always(Instant::now()));
+        assert!(!app.restore.after_update);
+        assert_eq!(app.win_file.restore_tabs, RestoreTabs::Never);
         let tab = app.tabs.list.iter().find(|t| t.resume_id.as_deref() == Some(&entry.id)).unwrap();
         assert_eq!(tab.panes.count(), 3);
         assert_eq!(tab.panes.focus, 2);

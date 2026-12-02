@@ -3,12 +3,12 @@
 //! "Claude Code updates at the start").
 //!
 //! ```json
-//! "updates": {"claudeCode": true, "base": "https://github.com/Kaan88/claude-switch/releases/latest/download"}
+//! "updates": {"app": true, "claudeCode": true, "base": "https://github.com/Kaan88/claude-switch/releases/latest/download"}
 //! ```
 
 use serde_json::{Value, json};
 
-/// Where `hub.txt` and `claude-code-ok.txt` are by default: the assets of the newest release.
+/// The default location of the update manifests and compatibility list.
 pub const DEFAULT_UPDATE_BASE: &str = "https://github.com/Kaan88/claude-switch/releases/latest/download";
 
 /// The longest base address kept.
@@ -16,16 +16,17 @@ const MAX_BASE: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdatePrefs {
+    /// Check for and prepare a Claude Switch update at launch.
+    pub app: bool,
     /// Install, at the start, the newest Claude Code the check passed (on by default, owner).
     pub claude_code: bool,
-    /// The base address both files are read from: an `https` address without credentials, or a
-    /// folder on this computer or the network (a mirror; the tests). No trailing slash.
+    /// An HTTPS base address without credentials, or a folder for the Claude Code list.
     pub base: String,
 }
 
 impl Default for UpdatePrefs {
     fn default() -> Self {
-        UpdatePrefs { claude_code: true, base: DEFAULT_UPDATE_BASE.into() }
+        UpdatePrefs { app: true, claude_code: true, base: DEFAULT_UPDATE_BASE.into() }
     }
 }
 
@@ -33,13 +34,14 @@ impl UpdatePrefs {
     pub(crate) fn read(v: &Value) -> Self {
         let d = Self::default();
         UpdatePrefs {
+            app: v.get("app").and_then(Value::as_bool).unwrap_or(d.app),
             claude_code: v.get("claudeCode").and_then(Value::as_bool).unwrap_or(d.claude_code),
             base: v.get("base").and_then(Value::as_str).and_then(|s| check_base(s).ok()).unwrap_or(d.base),
         }
     }
 
     pub(crate) fn json(&self) -> Value {
-        json!({"claudeCode": self.claude_code, "base": self.base})
+        json!({"app": self.app, "claudeCode": self.claude_code, "base": self.base})
     }
 }
 
@@ -141,8 +143,8 @@ mod tests {
     fn the_settings_read_their_defaults_and_refuse_a_bad_base() {
         assert_eq!(UpdatePrefs::read(&Value::Null), UpdatePrefs::default());
         let read = UpdatePrefs::read(&json!({"claudeCode": false, "base": "http://plain.example"}));
-        assert_eq!(read, UpdatePrefs { claude_code: false, base: DEFAULT_UPDATE_BASE.into() });
-        let kept = UpdatePrefs { claude_code: true, base: "https://mirror.example/cs".into() };
+        assert_eq!(read, UpdatePrefs { app: true, claude_code: false, base: DEFAULT_UPDATE_BASE.into() });
+        let kept = UpdatePrefs { app: false, claude_code: true, base: "https://mirror.example/cs".into() };
         assert_eq!(UpdatePrefs::read(&kept.json()), kept);
     }
 }

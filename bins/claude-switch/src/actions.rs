@@ -433,6 +433,7 @@ impl AppState {
         }
         match self.proxy.clone() {
             Some(proxy) => {
+                self.branch_jobs += 1;
                 std::thread::spawn(move || {
                     // Whatever happens, the window hears of it.
                     let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.write()))

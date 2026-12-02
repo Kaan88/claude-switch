@@ -2759,18 +2759,36 @@ asset to `claude-code-ok.recover-<numeric asset ID>.txt` before running the with
 
 Rejected: a tag per version (a list needs the API, rate-limited without credentials), a
 file committed to a branch (the check would need write access to the code), a fixed release of
-its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the two files
+its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mirrors the update files
 (`tools/forgejo-mirror/`); this repository does not push there.
 
-### At the start (`cc_update.rs`)
+### At the start (`switch_update.rs`, `cc_update.rs`)
 
-Order: Switch's own update first, then Claude Code, then the tabs. Switch has no updater of its
-own (Hub updates it from `hub.txt`), so the first step is only a seam
-(`AppState::switch_update_first`, false); an updater added later reads `hub.txt` from the same
-base address and holds the start there.
+Switch checks its own version first, then checks Claude Code, then reopens tabs. Only the window
+that holds the handover channel at launch can update Switch. The app check is on by default.
+Settings › Claude Code › Updates and About can check on demand.
 
-1. The lookup starts first thing in the window's `start`, before the saved tabs are read and while
-   the sessions are scanned, on a job: `<base>/claude-code-ok.txt`, one GET through the toolkit's
+Switch reads `<base>/claude-switch-update.txt` over HTTPS with a five-second limit. The release
+publishes this toolkit manifest beside Hub's `hub.txt`. It names the version, the tagged Windows
+executable URL, its SHA-256 and its size. Only newer versions qualify. A stable build accepts
+stable updates. The same address setting works for the Forgejo mirror.
+
+Once the app check returns, the executable downloads in the background and Claude Code's check
+can start. The toolkit keeps the download in memory under the size limit, checks its exact size
+and SHA-256, and syncs the verified file to `claude-switch.exe.new` before swapping it in.
+The running executable moves to `claude-switch.exe.old` and keeps running. The toolkit cleans
+up the stage on failure and removes the retired file when no process uses it. A failure shows
+a notice and the next automatic check tries again. The installer registers a fixed display name.
+The swap keeps the uninstall entry and shortcuts in place and updates the matching entry's
+display version.
+
+The next launch uses the new executable. **Restart to update** is also available once it is
+ready. The restart waits for running tabs and background work to finish and requires the usual
+safe saves of the tabs, drafts and window layout. The new process waits for the old window's
+handover channel to close and reopens the saved tabs once using the normal restore flow.
+
+1. The Claude Code lookup runs on a job while the sessions are scanned. It reads
+   `<base>/claude-code-ok.txt`, one GET through the toolkit's
    updater download (`mdshared_fetch::fetch_file`: https only, user agent `claude-switch`, no
    cookies, credentials or referrer, redirects followed by hand and never down to http, 16 KiB at
    most), limited to 5 s, which covers only the lookup: the limit ends the moment the list is

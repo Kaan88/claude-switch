@@ -14,8 +14,10 @@ impl App for AppState {
         if let Some(place) = &self.win_file.place {
             winfile::apply(cx.window(), place);
         }
-        // Before anything else: the lookup runs while the sessions are read (`cc_update`).
-        self.start_cc_update(cx.now());
+        self.start_switch_update();
+        if !self.switch_update.holds_start() {
+            self.start_cc_update(cx.now());
+        }
         self.load_tab_restore();
         windowlook::apply(self, cx);
         let now = cx.now();
@@ -452,7 +454,8 @@ impl AppState {
         let tick = !matches!(m, Msg::Term | Msg::Stream | Msg::SessionView | Msg::ChatClipboard | Msg::Woke);
         match m {
             Msg::Woke => {
-                let changed = self.take_jobs()
+                let changed = self.take_switch_update(cx.now())
+                    | self.take_jobs()
                     | self.take_workers()
                     | self.take_usage_jobs(cx.now())
                     | self.take_desktop_job(cx.now())
@@ -541,6 +544,7 @@ impl AppState {
                 cx.request_redraw_all();
             }
             Msg::BranchWritten(job, written) => {
+                self.branch_jobs -= 1;
                 self.branch_written(cx.now(), *job, written);
                 cx.request_redraw_all();
             }
@@ -570,6 +574,20 @@ impl AppState {
     fn exit_if_requested(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.quit {
             return false;
+        }
+        if self.switch_update.restarting {
+            if let Err(why) = self.switch_restart_allowed() {
+                self.switch_update.restarting = false;
+                self.quit = false;
+                self.toast(why.into(), cx.now());
+                cx.request_redraw_all();
+                return true;
+            }
+            self.finish_exit(cx);
+            return true;
+        }
+        if self.switch_update.applying() {
+            return true;
         }
         if self.opencode.restart_pending() {
             return true;
@@ -621,7 +639,8 @@ impl AppState {
         if self.restore.second_window && !self.source.is_demo() {
             self.claim_first_window();
         }
-        if !self.restore.window_save_failed
+        let restarting = self.switch_update.restarting;
+        if (restarting || !self.restore.window_save_failed)
             && let Err(error) = self.write_window()
         {
             self.restore.window_save_failed = true;
@@ -630,7 +649,7 @@ impl AppState {
         // The first window has gone if its channel can be claimed: this one is then the last to
         // close and its tabs are the ones to restore. Should the exit stop below, it serves the
         // channel like a first window.
-        if !self.restore.save_failed
+        if (restarting || !self.restore.save_failed)
             && let Err(error) = self.save_tab_restore()
         {
             self.restore.save_failed = true;
@@ -656,8 +675,12 @@ impl AppState {
         self.capture_window(cx);
         if let Err(stop) = self.exit_saves() {
             self.quit = false;
+            let restarting = std::mem::take(&mut self.switch_update.restarting);
             match stop {
                 ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
+                ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {
+                    self.error("Could not save before restarting", error.to_string());
+                }
                 ExitStop::Window(error) => {
                     self.error(
                         "Could not save window settings",
@@ -674,6 +697,7 @@ impl AppState {
         }
         if !self.finish_chat_clipboard() {
             self.quit = false;
+            self.switch_update.restarting = false;
             self.error(
                 "Chat could not put your clipboard back",
                 "Close again to exit. The clipboard may still contain a staged picture or only part of its earlier contents."
@@ -681,6 +705,18 @@ impl AppState {
             );
             cx.request_redraw_all();
             return;
+        }
+        if std::mem::take(&mut self.switch_update.restarting) {
+            let result = self.switch_update.ready_target().map_or_else(
+                || Err(std::io::Error::other("The updated executable is missing.")),
+                mdshared_app::relaunch::spawn,
+            );
+            if let Err(error) = result {
+                self.quit = false;
+                self.error("Could not restart Claude Switch", error.to_string());
+                cx.request_redraw_all();
+                return;
+            }
         }
         self.autosave_closed();
         // Handovers left unopened are no longer this window's: the next start offers them.

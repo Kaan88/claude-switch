@@ -76,6 +76,11 @@ transparency, and tabs that reopen after a restart.
 
 Want to look around first? `claude-switch --demo` starts it with made-up sessions and accounts.
 
+Claude Switch checks for app updates when it opens. A prepared update starts the next time
+you open it, or you can choose **Restart to update** once your tabs and background work are
+finished. Change automatic updates in **Settings › Claude Code › Updates**, or check from
+**About**.
+
 ## Learn more
 
 The [guide](https://github.com/Kaan88/claude-switch/wiki) covers everything in detail:

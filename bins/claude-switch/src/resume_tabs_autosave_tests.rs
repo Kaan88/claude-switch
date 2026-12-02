@@ -1264,6 +1264,32 @@ fn the_exit_of_a_second_window_after_the_first_ended_saves_through_the_one_wirin
 }
 
 #[test]
+fn an_update_restart_saves_the_draft_and_layout_even_with_normal_reopen_off() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-update-restart-save");
+    let disk = app.source.clone();
+    app.source = Source::Demo;
+    let tab = new_conversation(&mut app);
+    let draft = crate::view::chat::Draft { text: "finish this after updating".into(), ..Default::default() };
+    assert!(box_of(&mut app, tab).restore_draft(draft.clone()));
+    app.source = disk.clone();
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    app.win_file.w = 987.0;
+    app.switch_update.restarting = true;
+    assert!(app.exit_saves().is_ok());
+
+    let win_file = crate::winfile::load(app.source.window_file().as_deref());
+    assert_eq!(win_file.w, 987.0);
+    assert_eq!(win_file.restore_tabs, RestoreTabs::Never);
+    let mut next = AppState::new(Source::Demo, None, win_file);
+    next.source = disk;
+    next.restore.after_update = true;
+    next.load_tab_restore();
+    assert_eq!(next.restore.pending[0].draft.as_ref(), Some(&draft));
+    next.autosave_tabs().unwrap();
+    assert_eq!(decode(&std::fs::read_to_string(file).unwrap())[0].draft.as_ref(), Some(&draft));
+}
+
+#[test]
 fn a_failed_reopen_never_drops_a_draft_silently() {
     let draft = |text: &str| crate::view::chat::Draft { text: text.into(), files: vec![], shell: false };
     // A session that is gone: kept as a new conversation in its folder with the draft.

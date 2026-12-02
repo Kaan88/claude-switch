@@ -1,0 +1,519 @@
+//! Claude Switch's update check, background installation, and restart offer.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use claude_switch_core::config::{UpdatePrefs, file_at, is_address};
+use mdshared_app::job::Job;
+use mdshared_app::relaunch;
+use mdshared_app::update::{MAX_MANIFEST_BYTES, Version};
+use mdshared_app::updater::{self, App, Fetch, Files, Offer};
+
+use crate::cc_update::Notice;
+use crate::state::AppState;
+
+const FILE: &str = "claude-switch-update.txt";
+#[cfg(windows)]
+const EXE: &str = "claude-switch.exe";
+const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const RESTART: u32 = 0x4700_0002;
+pub const RESTART_LABEL: &str = "Restart to update";
+
+#[cfg(windows)]
+const UNINSTALL: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{4F2C369B-84AF-4A46-AE8B-D22103025F78}_is1";
+
+const APP: App = App {
+    name: "Claude Switch",
+    version: env!("CARGO_PKG_VERSION"),
+    // The address is read from settings. Use `offer` directly so an environment variable
+    // cannot replace that address, even in a debug build.
+    manifest_url: "",
+    manifest_env: "",
+    engine: None,
+    extras: &[],
+    uninstall_key: None,
+};
+
+fn fetch(url: &str, cap: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    mdshared_fetch::fetch_file("claude-switch", url, cap, timeout)
+}
+
+fn check(base: &str, current: &Version, fetch: Fetch<'_>) -> Result<Option<Offer>, String> {
+    if !is_address(base) {
+        return Err("Claude Switch updates need an HTTPS address.".into());
+    }
+    let bytes = fetch(&file_at(base, FILE), MAX_MANIFEST_BYTES, CHECK_TIMEOUT)
+        .map_err(|why| format!("Could not download the update list ({why})."))?;
+    let Some(offer) = updater::offer(&APP, &bytes, current).map_err(|why| format!("Invalid update list ({why})."))?
+    else {
+        return Ok(None);
+    };
+    if offer.version.is_prerelease() && !current.is_prerelease() {
+        return Ok(None);
+    }
+    if !matches!(offer.app.size(), Some(size) if size <= MAX_EXE_BYTES as u64) {
+        return Err("The update list has no valid download size.".into());
+    }
+    Ok(Some(offer))
+}
+
+fn may_check(automatic: bool, enabled: bool, second_window: bool) -> bool {
+    !second_window && (!automatic || updater::check_due(enabled, true, 0, 0))
+}
+
+fn source_is_current(updates: &UpdatePrefs, second: bool, automatic: bool, base: &str) -> bool {
+    may_check(automatic, updates.app, second) && updates.base == base
+}
+
+struct Installation {
+    files: Files,
+    original: same_file::Handle,
+}
+
+impl Installation {
+    fn identify() -> Option<Self> {
+        let files = updater::installed_files(&APP)?;
+        if !cfg!(windows) {
+            return None;
+        }
+        let original = same_file::Handle::from_path(&files.app).ok()?;
+        Some(Self { files, original })
+    }
+
+    fn unchanged(&self) -> bool {
+        same_file::Handle::from_path(&self.files.app).is_ok_and(|current| current == self.original)
+    }
+}
+
+fn install(offer: &Offer, files: &Files, bytes: Vec<u8>) -> Result<(), String> {
+    // The toolkit checks the size and hash, syncs the verified .new file, swaps it in,
+    // and removes an incomplete stage on failure. The HTTP body has no on-disk partial.
+    let body = std::cell::Cell::new(Some(bytes));
+    updater::install(offer, files, &|_, _, _| body.take().ok_or_else(|| "Missing download.".into()))
+}
+
+#[cfg(windows)]
+fn record_version(files: &Files, version: &Version) {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let mut path = vec![0u16; 32_768];
+    let mut bytes = (path.len() * size_of::<u16>()) as u32;
+    // SAFETY: NUL-terminated key/value names and a writable buffer of the supplied byte size.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(&UNINSTALL["HKCU\\".len()..]).as_ptr(),
+            wide("InstallLocation").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            path.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status == 0
+        && let Some(end) = path.iter().position(|&c| c == 0)
+        && end > 0
+    {
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
+        if dir.is_absolute() && same_file::is_same_file(dir.join(EXE), &files.app).unwrap_or(false) {
+            updater::record_version(&App { uninstall_key: Some(UNINSTALL), ..APP }, version);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn record_version(_: &Files, _: &Version) {}
+
+#[derive(Default)]
+pub struct SwitchUpdate {
+    installation: Option<Arc<Installation>>,
+    phase: Phase,
+    pub(crate) restarting: bool,
+    pub(crate) feedback: Option<String>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Checking {
+        startup: bool,
+        base: String,
+        job: Job<Result<Option<Offer>, String>>,
+    },
+    Downloading {
+        startup: bool,
+        base: String,
+        offer: Offer,
+        job: Job<Result<Vec<u8>, String>>,
+    },
+    Applying {
+        offer: Offer,
+        job: Job<Result<(), String>>,
+    },
+    Ready {
+        target: PathBuf,
+    },
+}
+
+impl SwitchUpdate {
+    pub fn holds_start(&self) -> bool {
+        matches!(self.phase, Phase::Checking { startup: true, .. })
+    }
+
+    pub fn applying(&self) -> bool {
+        matches!(self.phase, Phase::Applying { .. })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.phase {
+            Phase::Idle => updater::CHECK,
+            Phase::Checking { .. } => "Checking…",
+            Phase::Downloading { .. } | Phase::Applying { .. } => "Preparing update…",
+            Phase::Ready { .. } => RESTART_LABEL,
+        }
+    }
+
+    pub fn ready_target(&self) -> Option<&std::path::Path> {
+        match &self.phase {
+            Phase::Ready { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+}
+
+fn restart_blocker(second_window: bool, busy: bool, save_blocked: bool) -> Result<(), &'static str> {
+    if second_window {
+        Err("Use the main Claude Switch window.")
+    } else if busy {
+        Err("Finish running tabs and background work before restarting.")
+    } else if save_blocked {
+        Err("Claude Switch needs to be able to save your tabs and layout before restarting.")
+    } else {
+        Ok(())
+    }
+}
+
+impl AppState {
+    /// Only the window that claimed the handover pipe at launch may replace this executable.
+    pub(crate) fn start_switch_update(&mut self) {
+        if !self.source.is_demo() && !self.restore.second_window {
+            self.switch_update.installation = Installation::identify().map(Arc::new);
+        }
+        self.check_switch_update(true);
+    }
+
+    pub(crate) fn switch_update_action(&mut self, now: Instant) {
+        if self.switch_update.ready_target().is_some() {
+            match self.switch_restart_allowed() {
+                Ok(()) => {
+                    self.switch_update.restarting = true;
+                    self.quit = true;
+                }
+                Err(why) => {
+                    self.switch_update.feedback = Some(why.into());
+                    if self.dialog.is_none() {
+                        self.toast(why.into(), now);
+                    }
+                }
+            }
+        } else {
+            self.check_switch_update(false);
+        }
+    }
+
+    pub(crate) fn switch_restart_allowed(&self) -> Result<(), &'static str> {
+        restart_blocker(
+            self.restore.second_window,
+            self.tabs.running() != 0
+                || self.restore.restoring()
+                || self.cc_update.holds()
+                || self.cc_update.repairing()
+                || self.desktop_job.is_some()
+                || self.naming_job.is_some()
+                || self.branch_jobs != 0
+                || self.opencode.job_pending()
+                || self.workers.cancel_pending()
+                || self.handover_close_note().is_some()
+                || !self.compact.retiring.is_empty(),
+            self.autosave.unread || self.autosave.blocked,
+        )
+    }
+
+    fn check_switch_update(&mut self, startup: bool) {
+        if !matches!(self.switch_update.phase, Phase::Idle) {
+            return;
+        }
+        if !may_check(startup, self.config.updates.app, self.restore.second_window) {
+            if !startup {
+                self.switch_update_notice("Use the main Claude Switch window.".into());
+            }
+            return;
+        }
+        let Some(installation) = self.switch_update.installation.clone() else {
+            if !startup {
+                self.switch_update_notice("Open a release copy of Claude Switch to check for updates.".into());
+            }
+            return;
+        };
+        self.switch_update.feedback = None;
+        let base = self.config.updates.base.clone();
+        let address = base.clone();
+        match Job::start(self.wake_fn(), move |_, _| {
+            if installation.unchanged() {
+                updater::clean_up(&installation.files);
+                check(&address, &APP.current_version(), &fetch)
+            } else {
+                Err("The executable changed. Reopen Claude Switch and try again.".into())
+            }
+        }) {
+            Ok(job) => self.switch_update.phase = Phase::Checking { startup, base, job },
+            Err(e) => self.switch_update_notice(format!("Could not start the update check ({e}).")),
+        }
+    }
+
+    fn switch_update_notice(&mut self, why: String) {
+        self.switch_update.feedback = Some(why.clone());
+        self.cc_notice(Notice::Warn, "Claude Switch update", why);
+    }
+
+    /// A completed check releases startup before downloading the executable in the background.
+    pub(crate) fn take_switch_update(&mut self, now: Instant) -> bool {
+        match &mut self.switch_update.phase {
+            Phase::Checking { startup, base, job } => {
+                let Some(result) = job.take() else { return false };
+                let (startup, base) = (*startup, std::mem::take(base));
+                self.switch_update.phase = Phase::Idle;
+                if !self.quit && source_is_current(&self.config.updates, self.restore.second_window, startup, &base) {
+                    match result {
+                        Ok(Some(offer)) => self.download_switch_update(startup, base, offer),
+                        Ok(None) if !startup => {
+                            let text = "Claude Switch is up to date.";
+                            self.switch_update.feedback = Some(text.into());
+                            if self.dialog.is_none() {
+                                self.toast(text.into(), now);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(why) => self.switch_update_notice(why),
+                    }
+                }
+                if startup && !self.quit {
+                    self.start_cc_update(now);
+                    if !self.cc_update.holds() {
+                        self.cc_release(now);
+                    }
+                }
+            }
+            Phase::Downloading { startup, base, job, .. } => {
+                let Some(result) = job.take() else { return false };
+                let current = source_is_current(&self.config.updates, self.restore.second_window, *startup, base);
+                let Phase::Downloading { offer, .. } = std::mem::take(&mut self.switch_update.phase) else {
+                    unreachable!()
+                };
+                if !self.quit && current {
+                    match result {
+                        Ok(bytes) => self.apply_switch_update(offer, bytes),
+                        Err(why) => self.switch_update_notice(format!("Could not download the update ({why}).")),
+                    }
+                }
+            }
+            Phase::Applying { job, .. } => {
+                let Some(result) = job.take() else { return false };
+                let Phase::Applying { offer, .. } = std::mem::take(&mut self.switch_update.phase) else {
+                    unreachable!()
+                };
+                match result {
+                    Ok(()) => {
+                        let files = self.switch_update.installation.as_ref().map(|i| &i.files);
+                        if let Some(target) = relaunch::target(files) {
+                            self.switch_update.phase = Phase::Ready { target };
+                            let text = format!("Version {} starts when you reopen Claude Switch.", offer.version);
+                            self.switch_update.feedback = Some(text.clone());
+                            self.cc_notice_with(
+                                Notice::Note,
+                                "Claude Switch update ready",
+                                text,
+                                Some((RESTART, RESTART_LABEL.into())),
+                            );
+                        } else {
+                            self.switch_update_notice("The updated executable could not be found.".into());
+                        }
+                    }
+                    Err(why) => self.switch_update_notice(why),
+                }
+            }
+            Phase::Idle | Phase::Ready { .. } => return false,
+        }
+        crate::dialogs::refresh_updates(self);
+        true
+    }
+
+    fn download_switch_update(&mut self, startup: bool, base: String, offer: Offer) {
+        let url = offer.app.url.clone();
+        let size = offer.app.size().expect("the check requires a size") as usize;
+        match Job::start(self.wake_fn(), move |_, _| fetch(&url, size, DOWNLOAD_TIMEOUT)) {
+            Ok(job) => self.switch_update.phase = Phase::Downloading { startup, base, offer, job },
+            Err(e) => self.switch_update_notice(format!("Could not start the update download ({e}).")),
+        }
+    }
+
+    fn apply_switch_update(&mut self, offer: Offer, bytes: Vec<u8>) {
+        let Some(installation) = self.switch_update.installation.clone() else { return };
+        let download = offer.clone();
+        match Job::start(self.wake_fn(), move |_, _| {
+            if !installation.unchanged() {
+                return Err("The executable changed. Reopen Claude Switch and try again.".into());
+            }
+            install(&download, &installation.files, bytes)
+                .map_err(|why| format!("Could not install the update ({why})."))?;
+            record_version(&installation.files, &download.version);
+            Ok(())
+        }) {
+            Ok(job) => self.switch_update.phase = Phase::Applying { offer, job },
+            Err(e) => self.switch_update_notice(format!("Could not start the update install ({e}).")),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::testing::Scratch;
+    use mdshared_app::selfupdate;
+    use std::fs;
+
+    const BASE: &str = "https://mirror.example/raw/branch/main";
+    const URL: &str = "https://example.org/releases/v2.0.0/claude-switch.exe";
+    const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn manifest(version: &str, url: &str, size: &str) -> Vec<u8> {
+        format!(
+            "manifest: 1\nversion: {version}\nwindows-x86_64.asset: claude-switch.exe\n\
+             windows-x86_64.url: {url}\nwindows-x86_64.sha256: {SHA256}\n{size}"
+        )
+        .into_bytes()
+    }
+
+    fn look(current: &str, offered: &str) -> Option<Offer> {
+        check(BASE, &current.parse().unwrap(), &|url, cap, timeout| {
+            assert_eq!(url, format!("{BASE}/{FILE}"));
+            assert_eq!(cap, MAX_MANIFEST_BYTES);
+            assert_eq!(timeout, CHECK_TIMEOUT);
+            Ok(manifest(offered, URL, "windows-x86_64.size: 3\n"))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn checks_the_saved_base_and_only_offers_newer_versions() {
+        let offer = look("1.0.0", "2.0.0").unwrap();
+        assert_eq!(offer.version.to_string(), "2.0.0");
+        assert_eq!(offer.app.size(), Some(3));
+        assert_eq!(offer.app.url, URL);
+        assert!(look("2.0.0", "2.0.0").is_none());
+        assert!(look("3.0.0", "2.0.0").is_none());
+    }
+
+    #[test]
+    fn only_a_prerelease_can_take_another_prerelease() {
+        assert!(look("1.0.0", "2.0.0-rc.1").is_none());
+        assert!(look("2.0.0-rc.1", "2.0.0-rc.2").is_some());
+        assert!(look("2.0.0-rc.2", "2.0.0-rc.1").is_none());
+        assert!(look("2.0.0-rc.2", "2.0.0").is_some());
+    }
+
+    #[test]
+    fn the_switch_only_disables_automatic_checks_and_secondary_windows_cannot_update() {
+        assert!(may_check(true, true, false));
+        assert!(!may_check(true, false, false));
+        assert!(may_check(false, false, false));
+        assert!(!may_check(true, true, true));
+        assert!(!may_check(false, true, true));
+
+        let updates = UpdatePrefs { app: false, base: BASE.into(), ..UpdatePrefs::default() };
+        assert!(source_is_current(&updates, false, false, BASE));
+        assert!(!source_is_current(&updates, false, true, BASE));
+        assert!(!source_is_current(&updates, false, false, "https://old.example"));
+    }
+
+    #[test]
+    fn restart_needs_the_primary_window_idle_and_able_to_save() {
+        assert!(restart_blocker(false, false, false).is_ok());
+        assert!(restart_blocker(true, false, false).is_err());
+        assert!(restart_blocker(false, true, false).is_err());
+        assert!(restart_blocker(false, false, true).is_err());
+    }
+
+    #[test]
+    fn a_failed_startup_check_releases_the_queue_and_a_manual_check_does_not_hold_it() {
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        let now = Instant::now();
+        for startup in [true, false] {
+            let base = state.config.updates.base.clone();
+            let job = Job::start(|| {}, |_, _| Err("The test source did not answer.".into())).unwrap();
+            state.switch_update.phase = Phase::Checking { startup, base, job };
+            assert_eq!(state.cc_update_queue(crate::cc_update::Queued::NewSession), startup);
+            let until = Instant::now() + Duration::from_secs(2);
+            while !state.take_switch_update(now) {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!state.updates_hold_start());
+            assert_eq!(state.switch_update.feedback.as_deref(), Some("The test source did not answer."));
+        }
+    }
+
+    #[test]
+    fn failed_fetch_and_invalid_urls_or_sizes_are_reported() {
+        let version = "1.0.0".parse().unwrap();
+        let result = check(BASE, &version, &|_, _, _| Err("timed out".into()));
+        assert!(result.unwrap_err().contains("timed out"));
+        let no_fetch = |_: &str, _, _| panic!("should not fetch");
+        assert!(check("http://mirror.example", &version, &no_fetch).is_err());
+        assert!(check(r"C:\fixture", &version, &no_fetch).is_err());
+        for (url, size) in [
+            ("http://example.org/claude-switch.exe", "windows-x86_64.size: 3\n"),
+            ("https://user@example.org/claude-switch.exe", "windows-x86_64.size: 3\n"),
+            (URL, ""),
+            (URL, "windows-x86_64.size: 134217729\n"),
+        ] {
+            assert!(check(BASE, &version, &|_, _, _| Ok(manifest("2.0.0", url, size))).is_err());
+        }
+    }
+
+    #[test]
+    fn only_verified_bytes_replace_the_executable_and_failed_swaps_leave_it_alone() {
+        let dir = Scratch::created("cs-switch-update");
+        let files = Files { app: dir.join(EXE), engine: None, extras: Vec::new() };
+        let stage = selfupdate::staged(&files.app);
+        let retired = selfupdate::retired(&files.app);
+        fs::write(&files.app, "old").unwrap();
+        let installation =
+            Installation { original: same_file::Handle::from_path(&files.app).unwrap(), files: files.clone() };
+        let offer = look("1.0.0", "2.0.0").unwrap();
+        assert!(install(&offer, &files, b"a".to_vec()).unwrap_err().contains("bytes long"));
+        assert!(install(&offer, &files, b"xyz".to_vec()).unwrap_err().contains("SHA-256"));
+        assert!(!stage.exists());
+        assert!(!retired.exists());
+        fs::create_dir(&retired).unwrap();
+        assert!(install(&offer, &files, b"abc".to_vec()).is_err());
+        assert_eq!(fs::read(&files.app).unwrap(), b"old");
+        assert!(!stage.exists());
+        fs::remove_dir(&retired).unwrap();
+        assert!(installation.unchanged());
+        install(&offer, &files, b"abc".to_vec()).unwrap();
+        assert!(!installation.unchanged());
+        assert_eq!(fs::read(&files.app).unwrap(), b"abc");
+        assert_eq!(fs::read(&retired).unwrap(), b"old");
+        assert!(!stage.exists());
+        drop(installation);
+        updater::clean_up(&files);
+        assert!(!retired.exists());
+    }
+}

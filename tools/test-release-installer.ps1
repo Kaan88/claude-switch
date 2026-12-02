@@ -38,6 +38,11 @@ try {
     $exe = Join-Path $installDir 'claude-switch.exe'
     $version = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
     if ($version -cne $AppVersion) { throw "Installed version '$version' does not match the tag '$AppVersion'." }
+    $registered = Get-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$uninstallKey"
+    if ($registered.DisplayName -cne 'Claude Switch' -or $registered.DisplayVersion -cne $AppVersion -or
+        $registered.InstallLocation.TrimEnd('\') -ne $installDir) {
+        throw 'The uninstall entry must have the app name, current version and matching install location.'
+    }
     foreach ($file in 'claude-switch.exe', 'THIRD-PARTY-NOTICES') {
         $actual = (Get-FileHash -LiteralPath (Join-Path $installDir $file)).Hash
         $expected = (Get-FileHash -LiteralPath (Join-Path $dist $file)).Hash

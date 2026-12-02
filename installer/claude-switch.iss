@@ -20,6 +20,7 @@ PrivilegesRequired=lowest
 CloseApplications=no
 DisableProgramGroupPage=yes
 SetupIconFile=..\assets\icon.ico
+UninstallDisplayName=Claude Switch
 UninstallDisplayIcon={app}\icon.ico
 Uninstallable=yes
 OutputDir=..\dist
@@ -39,6 +40,10 @@ Source: "{#Notices}"; DestDir: "{app}"; DestName: "THIRD-PARTY-NOTICES"; Flags: 
 [Icons]
 Name: "{autoprograms}\Claude Switch"; Filename: "{app}\claude-switch.exe"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"
 Name: "{autodesktop}\Claude Switch"; Filename: "{app}\claude-switch.exe"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
+
+[UninstallDelete]
+Type: files; Name: "{app}\claude-switch.exe.old"
+Type: files; Name: "{app}\claude-switch.exe.new"
 
 ; User settings and Claude profiles are not installed or uninstalled by this script.
 

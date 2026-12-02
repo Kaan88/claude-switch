@@ -26,6 +26,7 @@ mod opencode_rows;
 mod settings;
 mod terminal_appearance;
 pub(crate) use opencode_rows::update_opencode_rows;
+pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
     CcPage, CcRead, OPENCODE, TERMINAL, refresh_sessions_page, settings, settings_event, take_claude_code_jobs,
@@ -38,6 +39,7 @@ pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
 const ACCOUNT: u32 = 100;
+const APP_UPDATE: u32 = 6;
 const ACT_LOGIN: u32 = 0;
 const ACT_DESKTOP: u32 = 1;
 const ACT_RENAME: u32 = 2;
@@ -453,10 +455,12 @@ pub fn draw_with(
                 x,
                 card.y + 78.0,
                 tw,
-                "Lists the Claude Code sessions on this computer and opens them in the CLI or the desktop app, as either account.",
+                st.switch_update.feedback.as_deref().unwrap_or(
+                    "Lists the Claude Code sessions on this computer and opens them in the CLI or the desktop app, as either account.",
+                ),
                 pal.text,
             );
-            d.footer(p, footer, &[("Close", true, CANCEL)]);
+            d.footer(p, footer, &[("Close", true, CANCEL), (st.switch_update.label(), false, APP_UPDATE)]);
         }
         Dialog::Accounts { scroll, shares } => {
             draw_accounts((&st.config, &st.statuses, &usage), &mut d, p, w, h, scroll, shares)
@@ -694,6 +698,9 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         Dialog::About => {
             if id != CANCEL {
                 st.dialog = Some(Dialog::About);
+            }
+            if id == APP_UPDATE {
+                st.switch_update_action(now);
             }
         }
         Dialog::Accounts { scroll, shares } => match id {

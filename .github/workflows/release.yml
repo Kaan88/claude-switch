@@ -53,7 +53,7 @@ jobs:
           "ISCC=$iscc" >> $env:GITHUB_ENV
       - name: Build, generate notices and package
         run: .\tools\package.ps1 -AppVersion $env:GITHUB_REF_NAME.Substring(1) -Iscc $env:ISCC
-      - name: Write release notes and hub.txt
+      - name: Write release notes and update manifests
         shell: pwsh
         run: |
           $v = $env:GITHUB_REF_NAME.Substring(1)
@@ -68,10 +68,12 @@ jobs:
             -Files @{ Name = $setup; Role = 'setup'; Path = "dist/$setup"; Silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; Scope = 'user' } `
             -Out $manifest
           Get-Content -LiteralPath $manifest
+          .\tools\test-write-switch-update.ps1
+          .\tools\write-switch-update.ps1 -Version $v -Exe dist/claude-switch.exe -Out dist/claude-switch-update.txt
       - name: Smoke-test the staged installer
         timeout-minutes: 5
         run: .\tools\test-release-installer.ps1 -AppVersion $env:GITHUB_REF_NAME.Substring(1)
-      - name: Publish installer, bare executable, notices and Hub manifest
+      - name: Publish installer, executable, notices and update manifests
         uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
@@ -81,6 +83,7 @@ jobs:
             dist/claude-switch.exe
             dist/THIRD-PARTY-NOTICES
             dist/hub.txt
+            dist/claude-switch-update.txt
             dist/notes.md
 
   carry:

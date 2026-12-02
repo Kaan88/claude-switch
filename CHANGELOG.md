@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Claude Switch updates itself.** It checks at startup and prepares verified updates in the
+  background. Choose **Restart to update** when work is finished, or reopen the app later.
+  Automatic updates can be turned off in Settings, and About can check on demand.
+
 ## 0.1.12 (2026-12-03)
 
 - **Chat shows a handover as it happens.** A card at the end of the old conversation follows

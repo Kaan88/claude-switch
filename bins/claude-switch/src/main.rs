@@ -57,6 +57,7 @@ mod session_size;
 mod source;
 mod state;
 mod stream_tab;
+mod switch_update;
 mod tab_memory;
 mod tabcontrols;
 mod tabs;
@@ -126,6 +127,7 @@ fn main() {
         typed,
         demo_stream,
         list_tab,
+        restarted,
     } = options;
     let (handoff, handoff_ack) = handoff.map_or((None, None), |(request, ack)| (Some(request), Some(ack)));
     if let Some(account) = usage_shape {
@@ -144,7 +146,13 @@ fn main() {
     };
     // Claim the handover channel before restoring anything: only the window that holds it is the
     // main one. A window started for a handover gives it to the holder instead.
-    let mut claim = if demo { handover_pipe::Claim::Failed(String::new()) } else { handover_pipe::claim() };
+    let mut claim = if demo {
+        handover_pipe::Claim::Failed(String::new())
+    } else if restarted {
+        claim_after_restart()
+    } else {
+        handover_pipe::claim()
+    };
     if matches!(claim, handover_pipe::Claim::Taken)
         && let (Some(request), Some(ack)) = (&handoff, &handoff_ack)
     {
@@ -187,6 +195,7 @@ fn main() {
         demo_terminal::show_settings(&mut state);
     }
     startup_claim(&mut state, claim, demo);
+    state.restore.after_update = restarted && !demo && !state.restore.second_window;
     state.compact.startup = startup;
     state.compact.startup_ack = handoff_ack;
     state.compact.demo = demo_compact.filter(|_| demo);
@@ -231,6 +240,17 @@ fn startup_claim(state: &mut AppState, claim: handover_pipe::Claim, demo: bool) 
             state.compact.listen_failed = Some(reason);
         }
         handover_pipe::Claim::Failed(_) => {}
+    }
+}
+
+fn claim_after_restart() -> handover_pipe::Claim {
+    let until = std::time::Instant::now() + mdshared_app::relaunch::WAIT;
+    loop {
+        let claim = handover_pipe::claim();
+        if !matches!(claim, handover_pipe::Claim::Taken) || std::time::Instant::now() >= until {
+            return claim;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 

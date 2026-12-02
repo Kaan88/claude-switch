@@ -10,8 +10,7 @@
 //! <version>` in a progress window with "Skip this time"; then the tabs open. Any failure opens
 //! them on the installed version and says why once. Switch never puts a program in place by
 //! itself: a missing one is offered back (a notice's button), a broken one is only said.
-//! Switch has no updater of its own (Hub updates it): when it gets one, its check comes first
-//! ([`AppState::switch_update_first`]).
+//! Switch checks its own version first (`switch_update`).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -171,6 +170,10 @@ impl CcUpdate {
         !matches!(self.phase, Phase::Idle)
     }
 
+    pub(crate) fn repairing(&self) -> bool {
+        self.putting_back.is_some()
+    }
+
     /// The newest version the check passed, as far as known.
     pub fn newest(&self) -> Option<&Version> {
         self.checked.passed.iter().max()
@@ -202,12 +205,8 @@ impl CcUpdate {
 }
 
 impl AppState {
-    /// The order seam: Switch's own update first, then Claude Code's, then the tabs. Switch has no
-    /// updater of its own (Hub updates it from `hub.txt`), so nothing comes first yet. When it
-    /// gets one, it runs here, reading `hub.txt` from the same base address
-    /// (`config.updates.base`), and returns true while it holds the start.
-    fn switch_update_first(&mut self) -> bool {
-        false
+    pub(crate) fn updates_hold_start(&self) -> bool {
+        self.switch_update.holds_start() || self.cc_update.holds()
     }
 
     /// The seams in force: a test's, or the real ones (none in the demo).
@@ -237,7 +236,7 @@ impl AppState {
     /// setting off.
     pub fn start_cc_update(&mut self, now: Instant) {
         self.cc_read_checked();
-        if !self.config.updates.claude_code || self.restore.second_window || self.switch_update_first() {
+        if !self.config.updates.claude_code || self.restore.second_window {
             return;
         }
         let Some(seams) = self.cc_seams() else { return };
@@ -268,7 +267,7 @@ impl AppState {
     /// Asks for `what` once the check has ended; true when it was queued (the caller does
     /// nothing now).
     pub fn cc_update_queue(&mut self, what: Queued) -> bool {
-        if !self.cc_update.holds() {
+        if !self.updates_hold_start() {
             return false;
         }
         if !self.cc_update.queued.contains(&what) {
@@ -644,7 +643,7 @@ impl AppState {
 
     /// The check has ended: the tabs open (by themselves, or as Reopen asked meanwhile), then a
     /// New session asked meanwhile opens over them.
-    fn cc_release(&mut self, now: Instant) {
+    pub(crate) fn cc_release(&mut self, now: Instant) {
         self.cc_update.shown_seconds = None;
         self.cc_warn_newer();
         let queued = std::mem::take(&mut self.cc_update.queued);
@@ -666,7 +665,7 @@ impl AppState {
             self.cc_show(waiting);
             shown = true;
         }
-        if !self.cc_update.new_session_after || self.cc_update.holds() {
+        if !self.cc_update.new_session_after || self.updates_hold_start() {
             return shown;
         }
         // Tabs first: the ones that reopen by themselves go now if they can.
@@ -684,7 +683,7 @@ impl AppState {
         self.cc_notice_with(kind, title, text, None);
     }
 
-    fn cc_notice_with(&mut self, kind: Notice, title: &str, text: String, action: Option<(u32, String)>) {
+    pub(crate) fn cc_notice_with(&mut self, kind: Notice, title: &str, text: String, action: Option<(u32, String)>) {
         let waiting = Waiting { kind, title: title.to_owned(), text, action };
         if self.info.is_some() || !self.cc_update.notices.is_empty() {
             self.cc_update.notices.push_back(waiting);
@@ -730,6 +729,7 @@ impl AppState {
 
     fn cc_update_bar_text(&self, now: Instant) -> Option<String> {
         let update = match &self.cc_update.phase {
+            _ if self.switch_update.holds_start() => Some("Checking for a Claude Switch update…".into()),
             Phase::Looking { started, .. } => {
                 let left = LOOKUP_LIMIT.as_secs().saturating_sub(now.saturating_duration_since(*started).as_secs());
                 Some(format!(
@@ -762,7 +762,8 @@ impl AppState {
 
     /// Tabs reopen by themselves (Always) once the check ends.
     fn restore_waits_for_check(&self) -> bool {
-        self.win_file.restore_tabs == crate::winfile::RestoreTabs::Always && self.restore.has_pending()
+        (self.win_file.restore_tabs == crate::winfile::RestoreTabs::Always || self.restore.after_update)
+            && self.restore.has_pending()
     }
 }
 

@@ -16,6 +16,12 @@ pub struct Workers {
     restarting: bool,
 }
 
+impl Workers {
+    pub(crate) fn job_pending(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 enum Update {
     Refreshed(Status, bool),
     Confirm { path: PathBuf, running: Option<usize> },

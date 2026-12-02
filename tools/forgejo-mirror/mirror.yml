@@ -1,16 +1,14 @@
 # Mirrors Claude Switch's update files from GitHub into this Forgejo repository, so that Switch
 # (Settings > Claude Code > Updates > Address) can read them from the local network:
 #
-#   hub.txt             Switch's own release manifest (for Hub)
-#   claude-code-ok.txt  the Claude Code versions the compatibility check passed
+#   hub.txt                    Switch's release manifest for Hub
+#   claude-switch-update.txt   Switch's own update manifest
+#   claude-code-ok.txt         the Claude Code versions the compatibility check passed
 #
 # Put this file at .forgejo/workflows/mirror.yml of the mirror repository (see README.md beside it
 # in the claude-switch repository, tools/forgejo-mirror/). Every 15 minutes, and when started by
-# hand, it downloads both from GitHub's newest release, checks that each reads as Switch reads it
-# (at most 16 KiB; claude-code-ok.txt: its grammar, tools/claude-code-ok-grammar.txt in the
-# claude-switch repository, with at least one `ok:` or `withdrawn:` line; hub.txt: its header,
-# `app: claude-switch` and a `version:`), and commits only what changed. A file that cannot be downloaded or does not read is
-# left as it was (with a warning), so Switch keeps reading the last good copy.
+# hand, it downloads the lists from GitHub's newest release, checks them, and commits only
+# what changed. A failed download or check leaves the last good copy in place.
 
 name: Mirror the update files
 
@@ -106,6 +104,18 @@ jobs:
                   grep -qx 'app: claude-switch' "$1.lines" &&
                   grep -qEx "version: $num\.$num\.$num(-[0-9A-Za-z.-]+)?" "$1.lines"
                 ;;
+              claude-switch-update.txt)
+                # Check the six lines this repository writes, including the versioned asset URL.
+                [ "$(wc -l < "$1.lines")" -eq 6 ] &&
+                  [ "$(sed -n '1p' "$1.lines")" = 'manifest: 1' ] || return 1
+                update_version="$(sed -n '2s/^version: //p' "$1.lines")"
+                is_version "$update_version" &&
+                  [ "$(sed -n '3p' "$1.lines")" = 'windows-x86_64.asset: claude-switch.exe' ] &&
+                  [ "$(sed -n '4p' "$1.lines")" = "windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v$update_version/claude-switch.exe" ] &&
+                  sed -n '5p' "$1.lines" | grep -qEx 'windows-x86_64\.sha256: [0-9a-f]{64}' || return 1
+                size="$(sed -n '6s/^windows-x86_64\.size: //p' "$1.lines")"
+                printf '%s\n' "$size" | grep -qEx '[1-9][0-9]{0,8}' && [ "$size" -le 134217728 ]
+                ;;
               claude-code-ok.txt)
                 [ "$(head -n 1 "$1.lines")" = 'claude-code-ok: 1' ] || return 1
                 # Every `ok:` and `withdrawn:` a version (Switch refuses the list else), and at
@@ -128,9 +138,10 @@ jobs:
               echo "::warning::$name could not be downloaded; the mirror keeps its copy."
               return 0
             fi
-            # Switch reads at most 16 KiB of it.
-            if [ "$(wc -c < "$tmp/$name")" -gt 16384 ]; then
-              echo "::warning::$name is larger than 16 KiB; the mirror keeps its copy."
+            limit=16384
+            if [ "$name" = claude-switch-update.txt ]; then limit=8192; fi
+            if [ "$(wc -c < "$tmp/$name")" -gt "$limit" ]; then
+              echo "::warning::$name exceeds its size limit; the mirror keeps its copy."
               return 0
             fi
             if ! reads "$tmp/$name" "$name"; then
@@ -144,6 +155,7 @@ jobs:
             changed="$changed $name"
           }
           mirror hub.txt
+          mirror claude-switch-update.txt
           mirror claude-code-ok.txt
           if [ -z "$changed" ]; then
             echo "Nothing changed."

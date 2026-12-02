@@ -12,7 +12,7 @@ use mdshared_ui::settings::{Form, Outcome, Row, Value};
 mod appearance;
 mod cc_advanced;
 mod cc_status;
-mod cc_updates;
+pub(crate) mod cc_updates;
 mod chat_page;
 mod claude_code;
 mod meaning;
@@ -1026,6 +1026,8 @@ mod tests {
             &advanced,
             &status,
             &[
+                cc_updates::SET_APP_AT_START,
+                cc_updates::CHECK_APP,
                 cc_updates::SET_AT_START,
                 cc_updates::FOUND,
                 cc_updates::SET_BASE,
