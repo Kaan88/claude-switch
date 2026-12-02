@@ -418,10 +418,9 @@ pub struct Chat {
     /// for the agent's note, for this session). It is staged and withdrawn as a reminder is, and
     /// reports to no goal. Taken by the send.
     own_paste: Option<String>,
-    /// Ultracode, switched on in the effort menu: each message the user sends from Chat ends with
-    /// the keyword, so Claude Code runs it as a workflow (owner, 2026-12-01). This tab only, until
-    /// switched off; nothing Switch sends by itself carries it.
-    pub(super) ultracode: bool,
+    /// The tab runs with Claude Code's own compaction while automatic handover is on (it started
+    /// before the setting was): said once in the composer until dismissed (`auto_handover`).
+    pub unwatched: bool,
     commands: commands::Picker,
     popups: popups::Popups,
     cli_report: submission::CliReport,
@@ -537,9 +536,10 @@ impl Chat {
         question::screens::mode(screen).is_some_and(|mode| self.launch_mode != Some(mode))
     }
 
-    /// What a woken tab's new pane takes over from the one it replaces besides the draft.
-    pub fn keep_from(&mut self, old: &Chat) {
-        self.ultracode = old.ultracode;
+    /// Claude Code's own Ultracode is on in this tab's session, as its screen last said
+    /// (`submission::report`; the effort menu switches it with `/effort ultracode`).
+    pub(super) fn ultracode_on(&self) -> bool {
+        self.cli_report.ultracode == Some(true)
     }
 
     /// Puts a saved draft back into an empty box. It is only shown there: nothing is queued or

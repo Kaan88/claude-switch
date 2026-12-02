@@ -33,12 +33,18 @@ pub(in crate::view::chat) struct CliReport {
     model_seen: bool,
     /// The transcript's reports last applied: generation and the effort and model offsets.
     local: Option<(u64, Option<u64>, Option<u64>)>,
+    /// Claude Code's own Ultracode as the screen last said it (`None`: not read yet). It lives
+    /// only in the process: a resumed or woken session starts without it.
+    pub ultracode: Option<bool>,
+    /// The output epoch the screen was last read at for it.
+    ultracode_read: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
     Model,
     Effort,
+    Ultracode,
 }
 
 impl CliReport {
@@ -56,6 +62,7 @@ impl CliReport {
         self.floor = floor;
         self.expects = match line.split_once(' ') {
             Some(("/model", arg)) if !arg.trim().is_empty() => Some(Choice::Model),
+            Some(("/effort", arg)) if ultracode_args(arg) => Some(Choice::Ultracode),
             Some(("/effort", arg)) if !arg.trim().is_empty() => Some(Choice::Effort),
             _ => None,
         };
@@ -65,7 +72,7 @@ impl CliReport {
 }
 
 // Read only local-command output rows, not arbitrary Markdown, the prompt itself or scrollback.
-pub(super) fn local_reports(screen: &Screen) -> Vec<(u64, String)> {
+pub(in crate::view::chat) fn local_reports(screen: &Screen) -> Vec<(u64, String)> {
     let row = screen.cursor().row;
     (row.saturating_sub(12)..(row + 3).min(screen.rows()))
         .filter_map(|i| {
@@ -80,6 +87,38 @@ pub(super) fn reported_effort(line: &str) -> Option<&'static str> {
     let value = line.strip_prefix("Set effort level to ").or_else(|| line.strip_prefix("Effort level: "))?;
     let word = value.split(|c: char| !c.is_ascii_alphabetic()).next()?;
     crate::view::chat::commands::EFFORT.into_iter().chain(["auto"]).find(|s| word.eq_ignore_ascii_case(s))
+}
+
+/// `/effort ultracode`, `/effort ultracode on` or `/effort ultracode off`: Claude Code's own
+/// switch for the session (2.1.333), which leaves the effort level as it is.
+pub(in crate::view::chat) fn ultracode_args(args: &str) -> bool {
+    let mut words = args.split_whitespace();
+    words.next().is_some_and(|w| w.eq_ignore_ascii_case("ultracode"))
+        && words.next().is_none_or(|w| w.eq_ignore_ascii_case("on") || w.eq_ignore_ascii_case("off"))
+        && words.next().is_none()
+}
+
+/// The command Chat sends to switch Claude Code's Ultracode `on` or off.
+pub(in crate::view::chat) fn ultracode_command(on: bool) -> &'static str {
+    if on { "/effort ultracode" } else { "/effort ultracode off" }
+}
+
+/// How Claude Code answers about Ultracode (2.1.333, recorded): "Ultracode on (this session
+/// only): …", "Ultracode off. Effort stays …", a level set or auto with "· Ultracode off" at
+/// its end, and its refusals ("Ultracode needs dynamic workflows turned on …", "Ultracode isn't
+/// available on …"), which leave it off. `Some(state)` for a reply about it.
+pub(in crate::view::chat) fn reported_ultracode(line: &str) -> Option<bool> {
+    if line.starts_with("Ultracode on (") {
+        Some(true)
+    } else if line.starts_with("Ultracode off")
+        || line.starts_with("Ultracode needs ")
+        || line.starts_with("Ultracode isn't available")
+        || line.contains(" · Ultracode off")
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(super) fn reported_model(line: &str) -> Option<String> {
@@ -182,6 +221,13 @@ impl Chat {
             report.banner_model = Some((info.generation, banner.model));
             changed = true;
         }
+        // Claude Code's Ultracode, from the screen whenever it says (once per screen change).
+        if report.ultracode_read != Some(self.output_epoch) {
+            report.ultracode_read = Some(self.output_epoch);
+            if let Some(on) = crate::view::chat::question::screens::ultracode(screen) {
+                changed |= report.ultracode.replace(on) != Some(on);
+            }
+        }
         let usage = info.usage_offset().map(|at| (info.generation, at));
         if let Some((_, offset)) = usage.filter(|u| Some(*u) != report.transcript) {
             report.transcript = usage;
@@ -193,12 +239,19 @@ impl Chat {
         if report.tracking && self.output_epoch != report.epoch {
             let mut newest_model = None;
             let mut newest_effort = None;
+            let mut newest_ultracode = None;
             for (_, line) in local_reports(screen).into_iter().filter(|s| !report.baseline.contains(s)) {
                 if let Some(model) = reported_model(&line) {
                     newest_model = Some(model);
                     newest_effort = None;
                 }
                 newest_effort = reported_effort(&line).or(newest_effort);
+                newest_ultracode = reported_ultracode(&line).or(newest_ultracode);
+            }
+            if let Some(on) = newest_ultracode {
+                changed |= report.ultracode != Some(on);
+                report.ultracode = Some(on);
+                report.confirmed |= report.expects == Some(Choice::Ultracode);
             }
             if let Some(model) = newest_model {
                 if report.model.as_ref() != Some(&model) {
@@ -227,6 +280,7 @@ impl Chat {
                     self.error = Some(match choice {
                         Choice::Model => "Claude Code did not report a model change. Check the terminal.",
                         Choice::Effort => "Claude Code did not report an effort change. Check the terminal.",
+                        Choice::Ultracode => "Claude Code did not report an Ultracode change. Check the terminal.",
                     });
                     self.retry = None;
                 }

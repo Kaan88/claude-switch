@@ -3518,7 +3518,7 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
     f.tab().session = Some(session.id.clone());
     f.tab().resume_id = Some(session.id.clone());
     f.chat().editor.set("keep me".into());
-    f.chat().ultracode = true;
+    f.chat().cli_report.ultracode = Some(true);
     f.app.tabs.active = None;
     put_to_sleep(&mut f, id);
     assert!(f.tab().term.pty.is_none());
@@ -3535,7 +3535,9 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
     let pane = tab.pane.as_ref().unwrap();
     assert!(!pane.chat.scripted, "a new pane, as for a reopened tab");
     assert_eq!(pane.chat.draft().map(|d| d.text), Some("keep me".into()));
-    assert!(pane.chat.ultracode, "the Ultracode switch is kept (review F23)");
+    // Claude Code's Ultracode lives in its process: the new one starts without it (recorded with
+    // 2.1.333), and the chip reads it again from the new screen.
+    assert_eq!(pane.chat.cli_report.ultracode, None);
 }
 
 #[test]

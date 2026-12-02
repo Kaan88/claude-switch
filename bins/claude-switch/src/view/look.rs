@@ -38,6 +38,17 @@ pub(super) fn bubble(pal: &Palette) -> Rgb {
     mix(pal.page, pal.text, if pal.dark { 0.10 } else { 0.065 })
 }
 
+/// Claude Code's own Ultracode colour, as its terminal draws the word (its theme's `effortUltra`
+/// in 2.1.333): a light purple in a dark theme, a deep one in a light theme.
+const ULTRA_DARK: Rgb = mdshared_ui::gfx::rgb(0xaf87ff);
+const ULTRA_LIGHT: Rgb = mdshared_ui::gfx::rgb(0x8700ff);
+
+/// Ultracode's purple for text on `ground` (the effort chip while it is on), raised to 4.5:1
+/// where a theme's ground needs it.
+pub(super) fn ultra(pal: &Palette, ground: Rgb) -> Rgb {
+    legible(if pal.dark { ULTRA_DARK } else { ULTRA_LIGHT }, ground, 4.5)
+}
+
 /// Text between the body and the muted colour: a step's target, a card's description.
 pub(super) fn soft(pal: &Palette) -> Rgb {
     mix(pal.text, pal.muted, 0.55)
@@ -103,4 +114,28 @@ pub(super) fn edged_box(p: &mut Painter, pal: &Palette, r: Rect, colour: Rgb) {
 pub(super) fn round_icon(p: &mut Painter, r: Rect, fill: Rgb, icon: &str, size: f32, ink: Rgb) {
     p.rbox(r, r.h / 2.0, fill);
     p.icon(icon, size, r.cx(), r.cy(), ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use mdshared_ui::cover::contrast;
+    use mdshared_ui::theme::{DARK, LIGHT};
+
+    use super::*;
+
+    #[test]
+    fn ultracodes_purple_reads_on_the_chip_in_both_themes_and_any_ground() {
+        for pal in [&DARK, &LIGHT] {
+            for ground in [pal.field, pal.hover, raised(pal)] {
+                let ink = ultra(pal, ground);
+                assert!(contrast(ink, ground) >= 4.5, "dark {}: {ink:?} on {ground:?}", pal.dark);
+            }
+            // As Claude Code draws it, without lifting, on the plain chip.
+            let base = if pal.dark { ULTRA_DARK } else { ULTRA_LIGHT };
+            assert_eq!(ultra(pal, pal.field), base);
+        }
+        // A ground near the purple itself is moved away from it.
+        let ground = mdshared_ui::gfx::rgb(0x9a70ee);
+        assert!(contrast(ultra(&DARK, ground), ground) >= 4.5);
+    }
 }

@@ -215,6 +215,21 @@ pub(in crate::view::chat) const BLOCKED_TWO_SECOND: &str = include_str!("../fixt
 pub(in crate::view::chat) const BLOCKED_TWO_RETRY: &str = include_str!("../fixtures/blocked_two_retry.ansi");
 pub(in crate::view::chat) const BLOCKED_TWO_APPROVE: &str = include_str!("../fixtures/blocked_two_approve.ansi");
 pub(in crate::view::chat) const PERM_TAB_ALLOW: &str = include_str!("../fixtures/perm_tab_allow.ansi");
+/// Claude Code's own Ultracode (2.1.333, Haiku, 100 x 40, recorded 2026-12-02): on through the
+/// `/effort` panel (Tab, then `s`) in a session without a name, the word on the input's rule and a
+/// notice where the effort indicator goes; off again, a plain rule and `◐ medium · /effort`; on
+/// after a turn, the indicator naming it; a named session (`--name`) with it on, its name on the
+/// rule, without and with the indicator; the panel with it toggled on, not yet applied; and a
+/// session resumed after it was on, which starts with it off.
+pub(in crate::view::chat) const EFFORT_ULTRACODE_ON: &str = include_str!("../fixtures/effort_ultracode_on.ansi");
+pub(in crate::view::chat) const EFFORT_ULTRACODE_OFF: &str = include_str!("../fixtures/effort_ultracode_off.ansi");
+pub(in crate::view::chat) const EFFORT_ULTRACODE_DONE: &str = include_str!("../fixtures/effort_ultracode_done.ansi");
+pub(in crate::view::chat) const EFFORT_ULTRACODE_NAMED: &str = include_str!("../fixtures/effort_ultracode_named.ansi");
+pub(in crate::view::chat) const EFFORT_ULTRACODE_NAMED_SHOWN: &str =
+    include_str!("../fixtures/effort_ultracode_named_shown.ansi");
+pub(in crate::view::chat) const EFFORT_ULTRACODE_PANEL: &str = include_str!("../fixtures/effort_ultracode_panel.ansi");
+pub(in crate::view::chat) const EFFORT_ULTRACODE_RESUMED: &str =
+    include_str!("../fixtures/effort_ultracode_resumed.ansi");
 
 fn sends_blocked(screen: &Screen) -> bool {
     !crate::view::chat::submission::screen::clean_prompt(screen)
@@ -1065,4 +1080,33 @@ fn choices_start_under_the_rule_over_the_menus_first_choice() {
     // A question's choices on both sides of its inner rule are one menu.
     assert_eq!(menu(&recorded(ASK_SINGLE)).expect("the question").entries.len(), 5);
     assert_eq!(menu(&recorded(ASK_SINGLE_OTHER)).expect("the question").entries.len(), 5);
+}
+
+#[test]
+fn ultracode_reads_from_the_effort_indicator_and_an_unnamed_sessions_rule() {
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_ON)), Some(true), "the word on the rule");
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_OFF)), Some(false), "a plain rule, the indicator without it");
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_DONE)), Some(true), "the indicator names it");
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_NAMED)), None, "a name on the rule and a notice below");
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_NAMED_SHOWN)), Some(true));
+    assert_eq!(ultracode(&recorded(EFFORT_ULTRACODE_RESUMED)), Some(false), "a resumed session starts without it");
+    // The panel, toggled but not applied, says nothing about the session.
+    let panel_screen = recorded(EFFORT_ULTRACODE_PANEL);
+    assert_eq!(ultracode(&panel_screen), None);
+    assert!(panel(&panel_screen).is_some());
+    // An older screen without the indicator, at a clean prompt with a plain rule: off.
+    assert_eq!(ultracode(&recorded(MENU_EFFORT)), None, "a panel open");
+}
+
+#[test]
+fn the_effort_indicator_is_the_right_aligned_group_only() {
+    let row = |right: &str| format!("  ⏸ manual mode on · ? for shortcuts{}{right}", " ".repeat(30));
+    assert_eq!(effort_indicator(&row("◐ medium · ultracode · /effort")), Some(true));
+    assert_eq!(effort_indicator(&row("● high · /effort")), Some(false));
+    assert_eq!(effort_indicator(&row("◉ max · ultracode · /effort  ")), Some(true));
+    for other in ["● high · /effort-ish", "ultracode · /effort", "◐ loud · /effort", "● high · other · /effort"]
+    {
+        assert_eq!(effort_indicator(&row(other)), None, "{other}");
+    }
+    assert_eq!(effort_indicator("  run /effort"), None);
 }

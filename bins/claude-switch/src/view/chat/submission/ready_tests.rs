@@ -132,19 +132,15 @@ fn a_named_sessions_idle_input_is_ready_and_a_message_goes_at_once() {
 }
 
 #[test]
-fn ultracode_ends_each_message_of_the_users_with_the_keyword_and_nothing_else() {
+fn with_ultracode_on_a_message_goes_as_written() {
+    // Claude Code's own session switch covers every prompt: nothing is appended (owner,
+    // 2026-12-02).
     let mut f = Live::new();
     f.show(PLAIN_NAMED);
     assert_eq!(f.pass(SECOND), (Gate::Ready, None));
-    f.chat().ultracode = true;
+    f.chat().cli_report.ultracode = Some(true);
     f.send("fix the tests");
-    let writes = f.writes();
-    let pasted = String::from_utf8_lossy(&writes[0]).replace('\r', "\n");
-    assert_eq!(pasted, format!("\x1b[200~fix the tests\n\n{ULTRACODE}\x1b[201~"));
-    // Not twice when the user wrote it.
-    for text in ["ultracode go", "do it ULTRACODE"] {
-        assert_eq!(message_bytes(&[], text, false, true), message_bytes(&[], text, false, false));
-    }
+    assert_eq!(f.writes(), message("fix the tests"));
 }
 
 #[test]

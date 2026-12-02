@@ -199,6 +199,44 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Chat's Ultracode drives Claude Code's own Ultracode** (owner, 2026-12-02; done 2026-12-02 on
+  `ultracode`). Recorded first with 2.1.333 and Haiku in a scratch folder (`tools/screen-recorder`,
+  the `kweb` account): in the `/effort` panel Tab toggles "Ultracode  on/off" (the panel then adds
+  "Ultracode: dynamic workflows on every task" and its footer says "Enter to use this session
+  only"), `s` applies it for the session; `/effort ultracode`, `/effort ultracode on` and
+  `/effort ultracode off` do the same as text. The reply is "Ultracode on (this session only):
+  dynamic workflows on every task. Effort stays <level>." or "Ultracode off. Effort stays
+  <level>.", in the terminal and in the transcript's `<local-command-stdout>` (the note here that
+  it is written nowhere was wrong for the reply; the state itself is in neither settings file).
+  Afterwards the screen says it in two places: the effort indicator at the right end of the row
+  under the input (`◐ medium · ultracode · /effort`, `● high · /effort` when off; a usage notice
+  can stand in its place) and, in a session without a name, the input's top rule
+  (`──── ultracode ─`, plain when off; a named session shows its name there either way). The
+  logo gets a purple wand. A level set while it is on keeps it on; a resumed session starts
+  without it although its transcript's last reply says on; JSON mode answers the same text and
+  reports the state in `get_settings` (JSON-MODE.md, "Ultracode"). Done: the effort menu's
+  Ultracode entry sends `/effort ultracode` or `/effort ultracode off` through the send gate and
+  expects one of those replies; its check mark and the chip follow the screen (indicator, rule,
+  reply), nothing is appended to messages (the keyword line, its queue matching and the wake
+  carry-over are gone), and the effort chip's label and dots turn purple while it is on (`look::ultra`,
+  Claude Code's own `effortUltra`, #af87ff dark and #8700ff light, raised to 4.5:1 on the chip's
+  ground; tested for both themes and the hover fill). JSON tabs: greyed out, decided and written
+  down in JSON-MODE.md. No Ultracode on a handover. New compat script `effort-ultracode` (panel and
+  both commands, 9 states) passed against the installed 2.1.333; seven redacted screens are
+  fixtures with reader tests. Not seen in the running app: the menu entry, the chip's purple and
+  the round trip were tested over recorded screens only.
+- **The toolkit tab compacted by Claude Code** (owner's question, 2026-12-01; answered 2026-12-02
+  on `ultracode`). By design, not a bug: the tab's process was resumed at 22:58 (the transcript's
+  `deferred_tools_record` right after "resume") and ran on, never restarted, past the evening's
+  first automatic handover at 23:06 (`handover-starts.log` starts there, with `cf76be13` at 40%);
+  its Claude Code compacted at its own default point for the 400K window (367,490 tokens,
+  `trigger: auto`, `precomputed: true`), which a process with `DISABLE_AUTO_COMPACT=1` does not do.
+  So it was started before automatic handover was on and never had the variable; Switch watches
+  only tabs it started with it (Claude Code reads it once, at start). Now such a tab says so once
+  in its composer while the setting is on, with Dismiss (`auto_handover::unwatched`, tested). The
+  same session is watched today (a line at 10:07 on 2026-12-02), in a process started since.
+  Read only: the transcript and Switch's own log; nothing in the account was changed.
+
 - **Ctrl+Shift+V pastes plain text in Chat** (owner, 2026-12-02; done on `round3`). In the message
   box Ctrl+Shift+V now pastes the clipboard's plain text, unconverted (as the context menu's
   "Paste as plain text"); a picture is Ctrl+V's when the clipboard holds only a picture, or
@@ -857,33 +895,13 @@ as the second account, Windows Terminal, the desktop hand-over.
   `DISABLE_AUTOUPDATER` to each account through the settings sync), and check after a rollback
   that the settings sync does not carry `autoUpdatesChannel` back.
 
-- **Chat's Ultracode switch should drive Claude Code's own Ultracode, not add a keyword**
-  (owner, 2026-12-02: "it makes no sense to use the built-in switch"). Today the effort menu's
-  Ultracode entry (`shortcuts.rs:84`, `chat.ultracode`) makes `message_bytes`
-  (`submission.rs:2116`) end every Chat message with a line `ultracode`: per tab, kept across a
-  wake, Chat messages only (not the terminal), stamped into the transcript, and dependent on
-  Claude Code's keyword trigger (`workflowKeywordTriggerEnabled`). Claude Code now has its own
-  session Ultracode in the `/effort` panel, which covers every prompt and leaves the text alone.
-  Wanted: the entry switches Claude Code's own Ultracode (through the send gate, like any
-  `/effort`), the label shows the session's real state, and nothing is appended. Not found on
-  disk: Claude Code 2.1.333 writes its Ultracode state to neither the transcript nor
-  `settings.json` or `.claude.json`, so it is set only through the `/effort` panel. Needs a
-  recording of that panel (keys to toggle Ultracode, how it confirms) and of where the state shows
-  on screen, so Switch can read it back. For later (owner, 2026-12-02): if driving or reading
-  Claude Code's own Ultracode turns out unreliable, keep the current keyword switch as it is and
-  make only the colour change. Also: **the effort chip turns purple while Ultracode is on**,
-  as Claude Code's CLI shows it (today it turns the accent colour, `composer.rs:722`); a purple
-  token in the palette for light and dark, checked for contrast.
-
-- **The toolkit session was compacted by Claude Code, not handed over by Switch.** Owner's
-  question, 2026-12-01. Session `eb8eeca8` (mds-wt/anim, kweb): `compact_boundary` at 23:34 local,
-  `trigger: auto`, `precomputed: true`, 367,490 tokens before and 44,735 after, out of a 400,000
-  window, so Claude Code's own automatic compaction at about 92%. `handover-starts.log` has no line
-  for this session at all, while three other tabs had automatic starts at 40% (160,000) that
-  evening. So Switch's automatic handover never tried this tab. To find: whether the tab
-  (restored at 22:56 with `--resume`) counts as one with Claude Code's compaction on, which DESIGN
-  says is not watched, or whether the watcher skipped it for another reason.
-
+- **Chat's effort level choices save the level as the account's default** (found 2026-12-02 while
+  recording Ultracode). Claude Code 2.1.333 answers `/effort high` typed at the prompt with "Set
+  effort level to high (saved as your default for new sessions)" and writes `effortLevel` for the
+  model into the account's `settings.json` (its per-model table); Chat's effort
+  menu sends exactly that text. Whether Chat should ask for the session only (the `/effort` panel's
+  `s`) is for the owner. The recording itself changed the `kweb` account's Haiku entry from medium
+  to high (line 61 of its `settings.json`); restoring it by hand is left to the owner.
 
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›

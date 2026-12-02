@@ -97,6 +97,8 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
         }
     } else if restore_failed {
         add.push(("Dismiss", Control::DismissClipboardNotice));
+    } else if note == UNWATCHED {
+        add.push(("Dismiss", Control::DismissUnwatched));
     } else if consent {
         add.push((SEND_WITHOUT_BACKUP, Control::SendWithoutClipboardBackup));
     } else if chat.enter_only() {
@@ -130,7 +132,7 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
     let mut controls = Vec::new();
     for (label, control) in add.into_iter().rev() {
         let kind = match control {
-            Control::CancelSend | Control::DismissClipboardNotice => ActionKind::Subtle,
+            Control::CancelSend | Control::DismissClipboardNotice | Control::DismissUnwatched => ActionKind::Subtle,
             Control::SendNow | Control::PressEnter | Control::WakeAgain => ActionKind::Accent,
             _ => ActionKind::Secondary,
         };
@@ -183,6 +185,10 @@ impl Suggestions {
         if self.bounds.contains(mouse.0, mouse.1) { (-1.0, -1.0) } else { mouse }
     }
 }
+
+/// Said once in a tab that runs with Claude Code's own compaction while automatic handover is on.
+pub(crate) const UNWATCHED: &str = "This tab still has Claude Code's own compaction: it started before automatic \
+     handover was on. Close and reopen it to have Switch hand it over instead.";
 
 /// What the composer says while a read-only panel card is up.
 pub(super) const PANEL_UP: &str = "Close Claude Code's panel above to send.";
@@ -240,6 +246,7 @@ impl Chat {
             .or_else(|| self.reason.map(reason))
             .or_else(|| self.user_waiting())
             .or_else(|| self.held_notice())
+            .or_else(|| self.unwatched.then_some(UNWATCHED))
             .or_else(|| (self.queue.is_some() && self.pictures_loading()).then_some("Preparing pasted pictures…"))
             .or_else(|| self.recall.waiting().then_some("Loading earlier prompts…"))
             .or_else(|| {
@@ -608,7 +615,7 @@ impl Draw<'_> {
             }
             let chip = Rect::new(x, top, w, 24.0);
             if control == Control::Effort {
-                self.effort_pill(p, chip, &effort, level, chat.ultracode);
+                self.effort_pill(p, chip, &effort, level, chat.ultracode_on());
             } else {
                 self.toolbar_pill(p, chip, label, control, control == Control::Commands && chat.commands.open, true);
             }
@@ -709,17 +716,20 @@ impl Draw<'_> {
         }
     }
 
-    /// The effort level, and Ultracode by the label's accent colour when it is on.
+    /// The effort level, purple (label and lit dots) while Claude Code's own Ultracode is on, as
+    /// its terminal draws the word.
     fn effort_pill(&mut self, p: &mut Painter, r: Rect, label: &str, level: &str, ultracode: bool) {
         let target = Target::Chat(Control::Effort);
-        p.rbox(r, 5.0, if self.hover == Some(target) { self.pal.hover } else { self.pal.field });
+        let ground = if self.hover == Some(target) { self.pal.hover } else { self.pal.field };
+        p.rbox(r, 5.0, ground);
+        let ultra = ultracode.then(|| look::ultra(self.pal, ground));
         let active = commands::EFFORT.iter().position(|&name| name == level).map(|n| n + 1).unwrap_or(0);
         for n in 0..5 {
             let dot = Rect::new(r.x + 5.0 + n as f32 * 5.0, r.cy() - 2.0, 4.0, 4.0);
-            p.rbox(dot, 2.0, if n < active { self.pal.accent } else { self.pal.line });
+            p.rbox(dot, 2.0, if n < active { ultra.unwrap_or(self.pal.accent) } else { self.pal.line });
         }
         debug_assert!(p.measure(Face::Semibold, PILL_FONT, label) <= r.w - 33.0);
-        let ink = if ultracode { self.pal.accent } else { self.pal.text };
+        let ink = ultra.unwrap_or(self.pal.text);
         p.text_center(Face::Semibold, PILL_FONT, Rect::new(r.x + 29.0, r.y, r.w - 31.0, r.h), label, ink);
         self.hits.push((r, target));
     }

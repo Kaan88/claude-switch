@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Ultracode is Claude Code's own switch.** The effort menu's Ultracode turns on Claude Code's
+  session Ultracode with `/effort ultracode` (and off with `/effort ultracode off`), as typing it in
+  the terminal does; messages are no longer sent with an extra line `ultracode`. The menu's check
+  mark shows what Claude Code's screen says, and the effort chip turns purple while it is on. A
+  woken tab starts without it, as Claude Code does. Not in JSON tabs yet.
+- **A tab that Claude Code still compacts by itself says so.** With automatic handover on, a tab
+  started before it was turned on keeps Claude Code's own compaction until it is reopened; it now
+  tells you once, in its message box.
 - **Typing is immediate again, also under load.** A key in the message box or the terminal does
   only its own work before it is drawn. Since 0.1.10 every key in the message box saved the open
   tabs to disk first (its draft had changed), and every key and terminal echo ran Chat's checks

@@ -555,6 +555,58 @@ pub(in crate::view::chat) fn mode(screen: &Screen) -> Option<&'static str> {
     })
 }
 
+/// Claude Code's own Ultracode, as the screen shows it (2.1.333, recorded 2026-12-02,
+/// `effort_ultracode_*` fixtures): `Some(true)` on, `Some(false)` off, `None` when the screen does
+/// not say. Two places say it. The effort indicator at the right end of a row under the input
+/// (`◐ medium · ultracode · /effort`, `● high · /effort` when off), shown whenever no notice
+/// stands in its place; and, at a clean prompt, the input's top rule, which carries the word
+/// (`──── ultracode ─`) for a session without a name and is plain when Ultracode is off. A named
+/// session shows its name on the rule either way, so there only the indicator tells.
+pub(in crate::view::chat) fn ultracode(screen: &Screen) -> Option<bool> {
+    let row = screen.cursor().row;
+    let below = row + 1..(row + 1 + MODE_ROWS).min(screen.rows());
+    if let Some(on) = below.into_iter().find_map(|i| effort_indicator(&screen.row_text(i))) {
+        return Some(on);
+    }
+    if !crate::view::chat::submission::screen::clean_prompt(screen) {
+        return None;
+    }
+    let (top, _) = input_box(screen)?;
+    rule_ultracode(screen.row_text(top).trim())
+}
+
+/// The effort indicator at the end of a row under the input: whether it names Ultracode.
+pub(in crate::view::chat) fn effort_indicator(row: &str) -> Option<bool> {
+    let rest = row.trim_end().strip_suffix("/effort")?.trim_end().strip_suffix('·')?;
+    // Right-aligned: the group after the last run of spaces that sets it apart.
+    let group = rest.trim_end().rsplit("  ").next()?.trim();
+    let level = |part: &str| {
+        let mut words = part.split_whitespace();
+        let (glyph, word) = (words.next(), words.next());
+        words.next().is_none()
+            && glyph.is_some_and(|g| g.chars().count() == 1 && !g.chars().all(char::is_alphanumeric))
+            && word.is_some_and(|w| crate::view::chat::commands::EFFORT.iter().chain(&["auto"]).any(|l| *l == w))
+    };
+    match group.split(" · ").collect::<Vec<_>>().as_slice() {
+        [part, "ultracode"] if level(part) => Some(true),
+        [part] if level(part) => Some(false),
+        _ => None,
+    }
+}
+
+/// The input's top rule: plain (off), with the word `ultracode` (on), or with a session's name
+/// (the rule does not say).
+fn rule_ultracode(text: &str) -> Option<bool> {
+    if solid_rule(text) {
+        return Some(false);
+    }
+    if !crate::view::chat::submission::screen::named_rule(text) {
+        return None;
+    }
+    let label = text.trim_matches(|c| matches!(c, '─' | '━' | '═')).trim();
+    (label == "ultracode").then_some(true)
+}
+
 /// Any CLI menu, picker or dialog near the input: its title row, its numbered choices when it has
 /// them, else its rows to show read-only.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,0 +1,46 @@
+# Claude Code's own Ultracode, which Chat's effort menu switches (DESIGN.md, "Ultracode"): on
+# through the /effort panel (Tab, then s for this session only) and with `/effort ultracode` and
+# `/effort ultracode off` as Chat sends them, and where the screen says it afterwards. No model
+# request. Never `/effort <level>` nor Enter in the panel before Tab: both save the level as the
+# account's default in its settings.json.
+#: args --permission-mode default
+#: seconds 35
+start
+snap start
+send /effort
+sleep 800
+send \r
+need Tab to toggle 6000
+sleep 1000
+snap panel
+send \t
+need Ultracode: dynamic 3000
+sleep 800
+snap panel_on
+send s
+sleep 3000
+snap on_panel
+send /effort ultracode off
+sleep 800
+send \r
+sleep 3000
+snap off_command
+send /effort ultracode
+sleep 800
+send \r
+sleep 3000
+snap on_command
+send /effort
+sleep 800
+send \r
+need Tab to toggle 6000
+sleep 1000
+snap panel_shows_on
+send \e
+sleep 1500
+snap panel_closed
+send /effort ultracode off
+sleep 800
+send \r
+sleep 3000
+snap off_again

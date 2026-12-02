@@ -716,7 +716,9 @@ transcript itself (`refresh_for_memory`: collect what the last look asked for, a
 the progress loop leaves a hidden tab without work alone and its stale model kept it "in a turn"
 for good; a box holding a pasted or loading picture holds sleep (a draft carries only text and
 files); a permission mode other than the one the process started in (`Chat::launch_mode`, the first
-mode seen) holds sleep, and the Ultracode switch is carried over on a wake. A `/model`, `/effort`
+mode seen) holds sleep. Claude Code's own Ultracode lives in its process (a resumed session starts
+without it, recorded with 2.1.333), so a wake does not carry it: the effort chip reads it again
+from the new screen, off. A `/model`, `/effort` (also `/effort ultracode`)
 or `/add-dir` given to the process (its records since it attached) holds sleep too (verification of
 F23: a wake would silently go back to the default model or effort). Not kept over a sleep:
 "allow for this session" answers (more prompts, never fewer), the undo history, the caret, the
@@ -1403,7 +1405,14 @@ changes (no plugin hook, no global or account setting; only the agent-chosen rol
 tabs two hooks through `--settings`, below). While it is on, those tabs start Claude
 Code with `DISABLE_AUTO_COMPACT=1` in that process's environment only, which per Claude Code's
 docs turns off automatic (and idle) compaction and keeps manual `/compact`. Tabs started while it
-was off keep Claude Code's compaction and are not watched. A tab started with compaction off
+was off keep Claude Code's compaction and are not watched; once the setting is on, each such tab
+says so once in its composer ("This tab still has Claude Code's own compaction: it started before
+automatic handover was on. Close and reopen it to have Switch hand it over instead.", with
+Dismiss): Claude Code reads the variable only when it starts, so only a new process can be
+watched. The toolkit tab of 2026-12-01 (session `eb8eeca8`) was one: resumed at 22:58, before the
+evening's first automatic handover at 23:06, and never restarted, it was compacted by Claude Code at
+its own point (367,490 of a 400,000-token window) while the other tabs were handed over at 40%. A
+tab started with compaction off
 stays watched for as long as it runs, whatever the setting is later: switching to Off then makes
 it ask first, since nothing else keeps its context in bounds. Sign-in tabs never get it.
 
@@ -4451,6 +4460,38 @@ a multiline numbered draft through the ordinary send gate.
 The composer toolbar separates session values, actions and panels by their surfaces. Fixed-width
 value controls keep their neighbours still as values change; effort is a five-dot scale and
 context remains a token count, not a filled bar, because the transcript supplies no verified limit.
+
+**Ultracode** (owner, 2026-12-02: "it makes no sense to use the built-in switch" as a keyword). The
+effort menu's last entry switches Claude Code's own session Ultracode ("dynamic workflows on every
+task"), which covers every prompt and leaves the text alone; nothing is appended to a message (until
+0.1.11 each Chat message ended with a line `ultracode`). The entry sends `/effort ultracode` or
+`/effort ultracode off` through the send gate as any `/effort <level>` (verified, quiet, empty
+prompt; the text is echoed before Enter), and the command expects Claude Code's reply: "Ultracode
+on (this session only): …", "Ultracode off. …", or a refusal ("Ultracode needs dynamic workflows
+turned on (see /config)", "Ultracode isn't available on <model>"), else it says "Claude Code did not
+report an Ultracode change". The command form was chosen over the `/effort` panel's own keys (Tab
+toggles, `s` applies for this session): it needs no keys in a panel, and the panel's Enter, before
+Tab, saves the effort level as the account's default. Never `/effort <level>` for this either:
+Claude Code 2.1.333 answers a typed level with "(saved as your default for new sessions)" and
+writes `effortLevel` into the account's `settings.json` per model (seen while recording; Chat's
+level choices do the same, as typing them in the terminal does).
+The entry's check mark and the chip show the session's real state, read back from the screen
+(`question::screens::ultracode`, recorded with 2.1.333, fixtures `effort_ultracode_*`): the effort
+indicator at the right end of a row under the input (`◐ medium · ultracode · /effort`, without the
+word when off), which a notice (a usage warning) can take the place of; at a clean prompt, the
+input's top rule, which carries the word (`──── ultracode ─`) in a session without a name and is
+plain when it is off (a named session, as Switch names its sessions, shows its name there either
+way, so there only the indicator tells); and the `⎿` reply after the command. Until one of them
+has said it the state is unknown and shown off. The transcript records the replies too (a
+`<local-command-stdout>`), but is not used: a resumed session starts without Ultracode while its
+transcript's last reply still says on. While it is on, the effort chip's label and lit dots are
+purple, as Claude Code draws the word: its theme's `effortUltra` (#af87ff dark, #8700ff light) as
+`look::ultra`, raised to 4.5:1 on the chip's ground (a test checks both themes and the hover fill).
+No Ultracode on a handover (owner): a new or continued session starts as Claude Code starts it.
+`tools/screen-recorder/scripts/effort-ultracode.txt` records the panel and both commands for each
+new Claude Code version; it never sends a level and never presses Enter in the panel.
+JSON tabs: the entry stays greyed out ("not in JSON mode"); see JSON-MODE.md, "Ultracode", for what
+was recorded there and why.
 An unknown model name too long for the control is shown as Model rather than a cut-off name.
 **Composer conveniences**, all local (`view/chat/popups.rs`). `@` at the caret opens a list of
 the session folder's files and folders, read once per tab on a worker: breadth first, at most 8

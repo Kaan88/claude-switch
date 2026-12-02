@@ -12,8 +12,9 @@ use claude_switch_core::transcript::ChatInfo;
 use super::{Chat, ChatPhase, Chip, Drawer, Gate, Reason, clipboard};
 use crate::auto_handover::Cover;
 use crate::{state::AppState, tabs::Tab};
-pub(super) use report::CliReport;
-use report::local_reports;
+#[cfg(test)]
+pub(super) use report::reported_ultracode;
+pub(super) use report::{CliReport, local_reports, ultracode_command};
 use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
 pub(super) use stages::Staging;
 pub(super) use stages::{CommandResult, GoalOutcome};
@@ -701,7 +702,6 @@ impl AppState {
         let goal_over = matches!(&tab.goal_over, goal::Over::Pending(session) if super::goal::matches_session(tab, session))
             && !super::in_place::own_first_message(tab)
             && tab.pane.as_ref().is_some_and(|p| p.model.agent.is_none());
-        let own_first = super::in_place::own_first_message(tab);
         let pane = tab.pane.as_mut().unwrap();
         let chat = &mut pane.chat;
         if chat.waiting().is_some() || chat.enter_only() || chat.queue.is_some() && intent == Intent::Draft {
@@ -742,13 +742,7 @@ impl AppState {
             && !chat.echo_first
             && !text.trim().is_empty()
             && !text.trim_start().starts_with('/');
-        let ultracode = chat.ultracode
-            && !own_first
-            && !chat.shell_mode
-            && !chat.echo_first
-            && !text.trim().is_empty()
-            && !text.trim_start().starts_with('/');
-        let Some(bytes) = message_bytes(&chat.chips, text, notice, ultracode) else {
+        let Some(bytes) = message_bytes(&chat.chips, text, notice) else {
             chat.refused(BAD_TEXT, None);
             return;
         };
@@ -2108,14 +2102,12 @@ fn local_command(line: &str) -> bool {
 }
 
 pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
-    message_bytes(chips, text, false, false)
+    message_bytes(chips, text, false)
 }
 
-/// The keyword that makes Claude Code run a prompt as a workflow, put on a line of its own after
-/// the user's text when Ultracode is on.
-pub(super) const ULTRACODE: &str = "ultracode";
-
-fn message_bytes(chips: &[Chip], text: &str, notice: bool, ultracode: bool) -> Option<Vec<u8>> {
+/// A message's bytes as the user wrote it: Ultracode is Claude Code's own session switch
+/// (`/effort ultracode`), so nothing is added to the text for it.
+fn message_bytes(chips: &[Chip], text: &str, notice: bool) -> Option<Vec<u8>> {
     if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
         return None;
     }
@@ -2134,10 +2126,6 @@ fn message_bytes(chips: &[Chip], text: &str, notice: bool, ultracode: bool) -> O
         payload.push(' ');
     }
     payload.push_str(&text);
-    if ultracode && !payload.split_whitespace().any(|word| word.eq_ignore_ascii_case(ULTRACODE)) {
-        payload.push_str("\n\n");
-        payload.push_str(ULTRACODE);
-    }
     if notice {
         payload = goal::with_over_notice(&payload);
     }

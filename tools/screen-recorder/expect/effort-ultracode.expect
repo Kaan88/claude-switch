@@ -1,0 +1,50 @@
+# A session without a name: the rule over the input carries the word while Ultracode is on, and
+# is plain when it is off (a named session shows its name there; then only the effort indicator
+# under the input tells, which a notice can take the place of).
+[start]
+kind = idle
+ultracode = off
+
+[panel]
+kind = panel
+rows = *Ultracode off*
+esc = yes
+send = no
+ultracode = -
+
+[panel_on]
+kind = panel
+rows = *Ultracode on*Ultracode: dynamic workflows on every task*
+send = no
+ultracode = -
+
+[on_panel]
+kind = idle
+send = yes
+ultracode = on
+replied = on
+
+[off_command]
+kind = idle
+ultracode = off
+replied = off
+
+[on_command]
+kind = idle
+ultracode = on
+replied = on
+
+[panel_shows_on]
+kind = panel
+rows = *Ultracode on*
+ultracode = -
+
+[panel_closed]
+kind = idle
+ultracode = on
+
+[off_again]
+kind = idle
+send = yes
+ultracode = off
+replied = off

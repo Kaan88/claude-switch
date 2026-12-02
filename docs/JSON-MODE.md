@@ -1040,7 +1040,8 @@ Not built yet: what Stages 4 to 7 list.
   (`system/status`, `init`). Nothing is typed.
 - **Model and effort chips:** a choice is sent as `/model <name>` or `/effort <level>` text (both
   seen to work as text). "Open the CLI's own /model menu…" and Ultracode are greyed out in a JSON
-  tab ("not in JSON mode"): there is no CLI menu, and the keyword does nothing (Stage 0).
+  tab ("not in JSON mode"): there is no CLI menu, and Ultracode is not offered there yet (below,
+  "Ultracode").
 - **Rename:** Rename tab (and every rename Switch sends a session) is a `rename_session` request;
   the stream's own `session_title_changed` follows. No typed `/rename`.
 - **The command picker** lists, once the first `init` came, only the commands the running version
@@ -1440,7 +1441,24 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   terminal and open the session again), instead of restarting it through the terminal by itself.
 - **Closing a stream tab** (after the usual question while a turn runs): Stop, deny what is asked,
   close stdin, and end what is left after 8 s, on a thread of its own.
-- **No Ultracode line in a stream tab's message** (the keyword does nothing there, Stage 0).
+- **No Ultracode line in a stream tab's message** (the keyword does nothing there, Stage 0). Since
+  2026-12-02 no tab appends it: the terminal's Ultracode is Claude Code's own `/effort ultracode`
+  (DESIGN.md, "Ultracode").
+- **Ultracode** (recorded 2026-12-02 with 2.1.333, Haiku, `tools/screen-recorder/stream`
+  scratch run, not kept as a fixture). JSON mode has a reliable way: `/effort ultracode` and
+  `/effort ultracode off` sent as user text are answered at once, without a model request, by an
+  `assistant` text and a `result` with the same words as the terminal's ("Ultracode on (this
+  session only): dynamic workflows on every task. Effort stays high.", "Ultracode off. Effort
+  stays high."), and the `get_settings` control request reports the state in its reply's
+  `applied`: `ultracode` (in effect), `ultracodeRequested` and `ultracodeAvailable` (dynamic
+  workflows on and a model that supports it; the schema says hosts should offer an Ultracode
+  control only while it is true). `apply_flag_settings` with `{"settings":{"ultracode":true}}`
+  switches it as well (also confirmed by `get_settings`). Decided: not built in this round, so the
+  entry stays greyed out in a JSON tab. When it is built, the entry sends the `/effort` text (as
+  the level choices do) and the state and availability come from `get_settings`, asked when the
+  process is ready and after each such command: `get_settings`, `applied`, `ultracode` and
+  `ultracodeAvailable` go into `crates/stream/used.txt` (`[internal]` until sdk.d.ts is checked),
+  and the recording becomes a fixture with `redact.py`.
 - **`fake-claude` is behind the `fake` feature**, switched on for the crate's own tests by a
   dev-dependency on itself; it is never built for the release.
 - **A stream tab can exist before its process** (`StreamTab::waiting`, `Session::waiting`): one

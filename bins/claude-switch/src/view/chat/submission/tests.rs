@@ -155,6 +155,63 @@ fn unchanged_screen_reports_are_not_confirmation_but_repeated_new_reports_are() 
 }
 
 #[test]
+fn ultracode_replies_and_commands_read_as_claude_code_words_them() {
+    // 2.1.333, recorded 2026-12-02.
+    assert_eq!(
+        reported_ultracode("Ultracode on (this session only): dynamic workflows on every task. Effort stays medium."),
+        Some(true)
+    );
+    assert_eq!(reported_ultracode("Ultracode off. Effort stays high."), Some(false));
+    assert_eq!(reported_ultracode("Effort level set to auto · Ultracode off"), Some(false));
+    assert_eq!(
+        reported_ultracode("Ultracode needs dynamic workflows turned on (see /config). Options: low"),
+        Some(false)
+    );
+    assert_eq!(reported_ultracode("Set effort level to high (saved as your default for new sessions): x"), None);
+    assert_eq!(reported_ultracode("Ultracode keyword ignored for this prompt"), None);
+    for (args, ultra) in [("ultracode", true), ("ultracode off", true), ("Ultracode on", true), ("high", false)] {
+        assert_eq!(super::report::ultracode_args(args), ultra, "{args}");
+    }
+    assert!(!super::report::ultracode_args("ultracode now please"));
+    assert_eq!(ultracode_command(true), "/effort ultracode");
+    assert_eq!(ultracode_command(false), "/effort ultracode off");
+    let mut report = CliReport::default();
+    report.begin(Vec::new(), 0, false, None, "/effort ultracode off");
+    assert!(report.expects == Some(Choice::Ultracode));
+    report.begin(Vec::new(), 0, false, None, "/effort high");
+    assert!(report.expects == Some(Choice::Effort));
+}
+
+#[test]
+fn the_effort_menus_ultracode_is_confirmed_by_claude_codes_reply_and_read_from_the_screen() {
+    use crate::view::chat::question::screens::recorded::{EFFORT_ULTRACODE_OFF, EFFORT_ULTRACODE_ON, recorded};
+    let now = Instant::now();
+    let before = Screen::new(100, 40, 0);
+    let mut chat = Chat { slash: true, ..Default::default() };
+    chat.cli_report.begin(local_reports(&before), chat.output_epoch, false, None, "/effort ultracode");
+    chat.output(now - QUIET, true, false);
+    let on = recorded(EFFORT_ULTRACODE_ON);
+    assert!(chat.observe_cli(&ChatInfo::default(), &on, now));
+    assert_eq!(chat.cli_report.ultracode, Some(true));
+    assert!(chat.ultracode_on());
+    assert!(chat.error.is_none(), "{:?}", chat.error);
+    // Off again: the plain rule and the indicator say so, whoever typed the command.
+    chat.output(now - QUIET, true, false);
+    assert!(chat.observe_cli(&ChatInfo::default(), &recorded(EFFORT_ULTRACODE_OFF), now));
+    assert_eq!(chat.cli_report.ultracode, Some(false));
+
+    // No reply about it: the command is reported as not confirmed, and the state is left alone.
+    let mut chat = Chat { slash: true, ..Default::default() };
+    let mut idle = Screen::new(80, 16, 0);
+    idle.feed("  ⎿ Set effort level to low\r\n❯ ".as_bytes());
+    chat.cli_report.begin(local_reports(&idle), chat.output_epoch, false, None, "/effort ultracode");
+    chat.output(now - QUIET, true, false);
+    chat.observe_cli(&ChatInfo::default(), &idle, now);
+    assert_eq!(chat.cli_report.ultracode, None);
+    assert!(chat.error.unwrap().contains("did not report an Ultracode change"));
+}
+
+#[test]
 fn slash_refuses_controls_and_requires_a_command_name() {
     assert_eq!(slash_bytes("/model sonnet").unwrap(), b"/model sonnet");
     assert!(slash_bytes("/").is_none());

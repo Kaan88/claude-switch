@@ -76,13 +76,15 @@ impl AppState {
         let choices = if control == Control::Model { &commands::MODELS[..] } else { &commands::EFFORT[..] };
         let mode = if control == Control::Model { MenuMode::Model } else { MenuMode::Effort };
         let mut items: Vec<_> = choices.iter().enumerate().map(|(i, label)| Item::new(i as u32, *label)).collect();
-        // JSON mode has no CLI menu to open, and the Ultracode keyword does nothing there (Stage 0).
+        // JSON mode has no CLI menu to open, and Ultracode is not offered there yet (DESIGN.md,
+        // "Ultracode").
         let stream = tab.stream.is_some();
         if mode == MenuMode::Model {
             items.push(Item::new(choices.len() as u32, "Open the CLI’s own /model menu…").enabled(!stream).sep());
         } else {
-            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode) && !stream;
-            let hint = if stream { "not in JSON mode" } else { "each message runs as a workflow" };
+            // Claude Code's own session switch, checked as its screen last said.
+            let on = tab.pane.as_ref().is_some_and(|p| p.chat.ultracode_on()) && !stream;
+            let hint = if stream { "not in JSON mode" } else { "dynamic workflows on every task" };
             items.push(Item::new(choices.len() as u32, "Ultracode").hint(hint).checked(on).enabled(!stream).sep());
         }
         let Some(anchor) = self.hits.iter().find_map(|(r, t)| (*t == Target::Chat(control)).then_some(*r)) else {
@@ -134,7 +136,11 @@ impl AppState {
             MenuMode::Model if index as usize == commands::MODELS.len() => {
                 self.chat_run_slash(cx, "/model".into(), false);
             }
-            MenuMode::Effort if index as usize == commands::EFFORT.len() => chat.ultracode = !chat.ultracode,
+            MenuMode::Effort if index as usize == commands::EFFORT.len() => {
+                // Through the send gate as any `/effort`; the chip follows Claude Code's reply.
+                let command = super::submission::ultracode_command(!chat.ultracode_on());
+                self.chat_run_slash(cx, command.into(), false);
+            }
             MenuMode::Model | MenuMode::Effort => {
                 let name = if mode == MenuMode::Model { "model" } else { "effort" };
                 if let Some(value) = commands::choices(name).get(index as usize) {

@@ -184,6 +184,10 @@ turn and right after a send; a question, a typed answer, a form and its review; 
 prompts (Bash, Write, a subagent's, two calls of one message), a prompt answered No, a call a
 deny rule refuses, a call auto mode blocks and the list of blocked calls with a call marked and
 unmarked; plan approval; the rewind list; the panels of `/model`, `/config` and `/permissions`;
+Claude Code's own Ultracode switched on and off through the `/effort` panel and with
+`/effort ultracode` (`effort-ultracode`: where the screen says it afterwards, as the effort chip
+reads it; it never sends a level and never presses Enter in the panel, both of which save the
+level in the account's `settings.json`);
 where the terminal card's rows start (a running call in `working`, its bullet lit or not, and an
 answer's `●`/`⏺` bullet at column 0 in `context`).
 

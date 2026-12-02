@@ -34,6 +34,8 @@ pub enum Control {
     Override,
     SendWithoutClipboardBackup,
     DismissClipboardNotice,
+    /// Dismisses the notice that the tab still has Claude Code's own compaction.
+    DismissUnwatched,
     /// A sleeping tab whose wake keeps failing: wake it now, or close it (asking as any close).
     WakeAgain,
     CloseAsleep,
@@ -991,6 +993,7 @@ impl AppState {
             Control::CancelSend => chat.stop_waiting(),
             Control::SendWithoutClipboardBackup => Self::send_without_clipboard_backup(tab, cx.now()),
             Control::DismissClipboardNotice => chat.clipboard_restore.set_failed(false),
+            Control::DismissUnwatched => chat.unwatched = false,
             Control::Send | Control::Override | Control::SendNow
                 if control == Control::Send
                     || (control == Control::SendNow && chat.queue.is_some())

@@ -75,6 +75,8 @@ pub struct TabAuto {
     decided: Option<Decided>,
     /// Told that the agent mode does not run here: the window is too small for its band.
     small_told: bool,
+    /// Told that this tab still has Claude Code's own compaction ([`unwatched`]).
+    unwatched_told: bool,
 }
 
 /// The agent's rollover note for one session ([`rollover::Mode::Agent`], owner 2026-12-01): at
@@ -621,7 +623,13 @@ impl TabAuto {
     /// it fresh, except what is told once per tab, which stays told (verification V1-N5,
     /// 2026-12-01: the small-window notice came again at every wake).
     pub(crate) fn relaunched(&self, managed: bool, hooks: bool) -> TabAuto {
-        TabAuto { managed, hooks, small_told: self.small_told, ..Default::default() }
+        TabAuto {
+            managed,
+            hooks,
+            small_told: self.small_told,
+            unwatched_told: self.unwatched_told,
+            ..Default::default()
+        }
     }
 
     /// The same incremental journal as automatic handover. On the UI thread a busy
@@ -1374,6 +1382,30 @@ fn runs(tab: &crate::tabs::Tab) -> bool {
     tab.term.running() || tab.pane.as_ref().is_some_and(|pane| pane.chat.is_demo())
 }
 
+/// A Claude tab that runs with Claude Code's own compaction on. While the setting is on every
+/// Claude tab Switch starts gets `DISABLE_AUTO_COMPACT` ([`AppState::auto_handover_env`]), so such
+/// a tab started before it was turned on, and only a new process can change that: Claude Code
+/// reads the variable when it starts. The toolkit tab of 2026-12-01 (session `eb8eeca8`) was one:
+/// resumed at 22:58 and never restarted, it reached 367,490 of its 400,000-token window after the
+/// first automatic handovers of the evening (23:06) and Claude Code compacted it by itself.
+fn unwatched(tab: &crate::tabs::Tab) -> bool {
+    !tab.auto.managed && !tab.signing_in && tab.pane.is_some() && tab.term.running()
+}
+
+/// Raises the notice in each [`unwatched`] tab not told yet; true when one was.
+fn tell_unwatched_in(tabs: &mut [crate::tabs::Tab]) -> bool {
+    let mut told = false;
+    for tab in tabs.iter_mut().filter(|tab| unwatched(tab)) {
+        if !std::mem::replace(&mut tab.auto.unwatched_told, true)
+            && let Some(pane) = tab.pane.as_mut()
+        {
+            pane.chat.unwatched = true;
+            told = true;
+        }
+    }
+    told
+}
+
 /// A tab whose current session is watched: started with compaction off, running, verified, and
 /// not yet asked or handed over for this session.
 fn watching(tab: &crate::tabs::Tab) -> bool {
@@ -1436,7 +1468,7 @@ impl AppState {
 
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
-        if self.take_auto_samples(now) {
+        if self.take_auto_samples(now) | self.tell_unwatched() {
             cx.request_redraw_all();
         }
         if let Some(at) = self.take_auto_handover(now) {
@@ -1550,6 +1582,16 @@ impl AppState {
         if let Some(at) = self.compact.auto.next {
             cx.wake_at(at.max(now + Duration::from_millis(50)));
         }
+    }
+
+    /// Says once in each tab that still has Claude Code's own compaction while the setting is on
+    /// ([`unwatched`]) that it is not watched and needs a restart. True when a tab was told.
+    pub(crate) fn tell_unwatched(&mut self) -> bool {
+        // The demo starts no tab with the variable: none of its tabs is watched.
+        if self.config.compact.auto == AutoHandover::Off || self.source.is_demo() {
+            return false;
+        }
+        tell_unwatched_in(&mut self.tabs.list)
     }
 
     /// Once, for a handover point saved by a version before it counted from the model's whole
@@ -2141,6 +2183,48 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_started_before_automatic_handover_says_once_that_claude_code_still_compacts_it() {
+        use std::sync::Arc;
+
+        use claude_switch_stream::child::Link;
+        use claude_switch_stream::fake::Fake;
+
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let root = crate::testing::unique("cs-unwatched");
+        let open = |st: &mut AppState, managed: bool, running: bool| {
+            let mut term = Term::empty((8, 4));
+            if running {
+                let link: Arc<dyn Link + Sync> = Arc::new(Fake::new());
+                term.program = Some(link);
+            }
+            let new = NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+            let id = st.tabs.open(new, term);
+            let pane = st.new_session_pane(crate::view::model::Source::File(root.join("t.jsonl")), root.clone());
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            tab.auto.managed = managed;
+            id
+        };
+        let old = open(&mut st, false, true);
+        let watched = open(&mut st, true, true);
+        let ended = open(&mut st, false, false);
+        st.config.compact.auto = AutoHandover::Automatic;
+        assert!(!st.tell_unwatched(), "never in the demo, whose tabs all run without the variable");
+        assert!(tell_unwatched_in(&mut st.tabs.list));
+        let notice = |st: &AppState, id: u64| st.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.unwatched;
+        assert!(notice(&st, old), "the tab Claude Code still compacts says so");
+        assert!(!notice(&st, watched) && !notice(&st, ended));
+        // Once: dismissed, it does not come back, and a woken process of the tab keeps it told.
+        st.tabs.get_mut(old).unwrap().pane.as_mut().unwrap().chat.unwatched = false;
+        assert!(!tell_unwatched_in(&mut st.tabs.list));
+        assert!(!notice(&st, old));
+        let tab = st.tabs.get_mut(old).unwrap();
+        tab.auto = tab.auto.relaunched(false, false);
+        assert!(!tell_unwatched_in(&mut st.tabs.list));
+    }
 
     #[test]
     fn ask_first_opens_the_handover_dialog_for_that_tab_once_per_session() {

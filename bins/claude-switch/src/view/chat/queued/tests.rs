@@ -297,17 +297,13 @@ fn a_message_that_could_answer_a_prompt_waits_while_a_call_is_pending() {
 }
 
 #[test]
-fn a_message_sent_with_ultracode_matches_its_prompt_with_the_keyword() {
-    // Review of 2026-12-01, F15: the prompt is the text plus a line "ultracode"; the bubble has
-    // the text alone and must go when the transcript has the prompt.
-    let queued = Queued::new("also fix the tests".into(), false, 0, 0);
-    assert!(same("also fix the tests\n\nultracode", 0, &queued));
-    assert!(same("also fix the tests\n\nUltraCode", 0, &queued));
-    assert!(same("D:/a.txt also fix the tests\n\nultracode", 0, &queued));
-    assert!(!same("fix the tests\n\nultracode", 0, &queued));
-    // A message that itself ends with the keyword still matches as it is.
+fn a_message_that_ends_with_the_word_ultracode_matches_as_it_is() {
+    // Nothing is added for Ultracode any more (Claude Code's own `/effort ultracode`): the prompt
+    // is the bubble's text, and a prompt with more after it is another message.
     let own = Queued::new("run it ultracode".into(), false, 0, 0);
     assert!(same("run it ultracode", 0, &own));
+    let queued = Queued::new("also fix the tests".into(), false, 0, 0);
+    assert!(!same("also fix the tests\n\nultracode", 0, &queued));
 }
 
 /// A model whose transcript holds these prompts.

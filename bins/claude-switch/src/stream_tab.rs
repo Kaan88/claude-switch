@@ -433,7 +433,6 @@ impl AppState {
         let mut pane = built.pane;
         if let Some(old) = &tab.pane {
             pane.restore_chat_layout(old.chat.enabled);
-            pane.chat.keep_from(&old.chat);
             if let Some(draft) = old.chat.draft() {
                 pane.chat.restore_draft(draft);
             }
