@@ -986,6 +986,11 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Later (the owner's list)
 
+- **Left from the publishing review (2026-12-02, nits):** delete our own pending asset whatever its
+  state after a failed upload (`publish-claude-code-ok.ps1:148`); compare reservation ages with the
+  API response's `Date` header instead of the local clock; the withdrawals workflow's main-only guard
+  only stops an accidental dispatch.
+
 - **Left from the effort-queue review (2026-12-02, nits):** with [Effort, restored draft, message]
   the restored draft pops into the box while the effort runs and the message then waits until the box
   is cleared or sent; the Restore pop does not check `recall.waiting()` (a late page load can preview
