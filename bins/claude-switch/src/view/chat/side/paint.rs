@@ -147,7 +147,7 @@ impl Lines {
 }
 
 pub(super) struct AgentCards {
-    key: (u64, f32, f32, Palette),
+    key: (u64, u64, f32, f32, Palette),
     cards: Vec<(Entry, Card, TextLayout)>,
 }
 
@@ -194,7 +194,7 @@ impl Details {
     }
 
     fn layout_agents(&mut self, model: &Model, pal: &Palette, scale: f32, width: f32) {
-        let key = (model.revision, width, scale, *pal);
+        let key = (model.generation, model.revision, width, scale, *pal);
         if self.agent_cards.as_ref().is_some_and(|cards| cards.key == key) {
             return;
         }
@@ -395,11 +395,15 @@ impl Details {
                     p.text(Face::Ui, 10.5, tx, r.y + 25.0, meta, pal.muted, r.right() - tx - 7.0);
                 }
                 Line::Agent(i, expanded) => {
-                    let (entry, card, detail) = &self.agent_cards.as_ref().expect("agent cards are laid out").cards[*i];
+                    let Some((entry, card, detail)) = self.agent_cards.as_ref().and_then(|cache| cache.cards.get(*i))
+                    else {
+                        continue;
+                    };
                     let r = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
                     let (opens, hot) = match *entry {
                         Entry::Agent(index) => {
-                            let opens = f.model.agent.as_deref() != Some(f.model.agents[index].id.as_str());
+                            let Some(agent) = f.model.agents.get(index) else { continue };
+                            let opens = f.model.agent.as_deref() != Some(agent.id.as_str());
                             (opens, opens && button(r, index, Part::Open))
                         }
                         Entry::Mcp(i) => {
@@ -657,9 +661,13 @@ impl Details {
                 for (i, (entry, _, detail)) in cards.iter().enumerate() {
                     let h = agent_card::HEAD + detail.height() + agent_card::BOTTOM + agent_card::GAP;
                     match *entry {
-                        Entry::Agent(_) => out.push(h, Line::Agent(i, false)),
+                        Entry::Agent(index) => {
+                            if f.model.agents.get(index).is_some() {
+                                out.push(h, Line::Agent(i, false));
+                            }
+                        }
                         Entry::Mcp(index) => {
-                            let task = &f.model.mcp_tasks[index];
+                            let Some(task) = f.model.mcp_tasks.get(index) else { continue };
                             let expanded = self.expanded.contains(&Key::Mcp(task.id.clone()));
                             out.push(h, Line::Agent(i, expanded));
                             if expanded {
@@ -667,7 +675,7 @@ impl Details {
                             }
                         }
                         Entry::Flow { at, index } => {
-                            let run = &f.model.workflows[index];
+                            let Some(run) = f.model.workflows.get(index).filter(|run| run.at == at) else { continue };
                             let expanded = self.expanded.contains(&Key::Workflow(run.run_id.clone()));
                             out.push(h, Line::Flow(at, Box::new(Line::Agent(i, expanded))));
                             if expanded {

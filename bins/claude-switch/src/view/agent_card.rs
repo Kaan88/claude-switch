@@ -180,7 +180,7 @@ impl Card {
     }
 
     pub fn has_timer(&self) -> bool {
-        self.active()
+        self.active() && self.start.is_some()
     }
 
     pub fn detail_rect(frame: Rect) -> Rect {
@@ -253,10 +253,9 @@ mod tests {
             agent("older-running", Some("2026-11-30T00:00:00.010Z"), false),
         ];
         model.set_listed([("older-running".into(), Listed::Running)].into());
-        assert_eq!(
-            entries(&model).into_iter().map(|(e, _)| e).collect::<Vec<_>>(),
-            [2, 5, 4, 3, 1, 0].map(Entry::Agent)
-        );
+        let cards = entries(&model);
+        assert!(!cards.iter().find(|(entry, _)| *entry == Entry::Agent(4)).unwrap().1.has_timer());
+        assert_eq!(cards.into_iter().map(|(e, _)| e).collect::<Vec<_>>(), [2, 5, 4, 3, 1, 0].map(Entry::Agent));
     }
 
     #[test]

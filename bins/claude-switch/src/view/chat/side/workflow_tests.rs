@@ -438,6 +438,41 @@ fn an_agent_of_a_run_opens_in_the_subagent_view_with_its_label_and_state_in_the_
 }
 
 #[test]
+fn replacing_a_model_at_the_same_revision_rebuilds_the_cards_and_their_hits() {
+    use claude_switch_core::transcript::McpStatus;
+    let old_demo = demo();
+    let mut old = model_of(&old_demo);
+    settle(&mut old, |m| m.workflows.len() == 3);
+    old.agents.push(Subagent { id: "previous".into(), ..Default::default() });
+    old.mcp_tasks.push(super::tests::mcp_task(88, "build", McpStatus::Running, None));
+
+    let new_demo = crate::demo::Transcript::new().unwrap();
+    let mut new =
+        Model::after(Source::File(new_demo.path().into()), new_demo.cwd().into(), old.generation, false, || {});
+    settle(&mut new, |m| m.loaded);
+    assert_ne!(old.generation, new.generation);
+    assert!(!new.agents.is_empty() && new.workflows.is_empty() && new.mcp_tasks.is_empty());
+    old.revision = new.revision;
+    let mut details = Details::default();
+    let previous = draw(&mut details, &old, Side::Agents, false, 1200);
+    assert!(has(&previous, flow(&old, RUNNING, Part::Expand)));
+    // Missing model rows must not paint or create targets, even with the old cache still in place.
+    old.agents.clear();
+    old.mcp_tasks.clear();
+    old.workflows.clear();
+    assert!(draw(&mut details, &old, Side::Agents, false, 1200).is_empty());
+    // Exercise the cache's own key, even if Details has already adopted the new generation.
+    details.generation = Some(new.generation);
+    let current = draw(&mut details, &new, Side::Agents, false, 1200);
+    assert_eq!(current.len(), new.agents.len());
+    for (i, agent) in new.agents.iter().enumerate() {
+        let hit = Hit::new(&new, TAB, Side::Agents, i, Part::Open);
+        assert!(has(&current, hit));
+        assert_eq!(details.action(&new, TAB, Side::Agents, hit), Some(Action::AgentTranscript(agent.id.clone())));
+    }
+}
+
+#[test]
 fn running_cards_sort_first_then_newest_start() {
     use claude_switch_core::transcript::{AgentEnd, EndSource};
     let demo = demo();
