@@ -1109,7 +1109,13 @@ impl Chat {
                 true
             }
             Some(KeyName::Char('v' | 'V')) if shortcut => {
-                self.paste_clipboard(mods.shift);
+                // Ctrl+Shift+V pastes the plain text, as most apps do (owner, 2026-12-02); a
+                // picture is Ctrl+V's when the clipboard holds no text, or Attach… → Paste picture.
+                if mods.shift {
+                    self.paste_plain()
+                } else {
+                    self.paste_clipboard(false)
+                }
                 true
             }
             Some(key @ (KeyName::Up | KeyName::Down | KeyName::Escape))
@@ -1171,10 +1177,25 @@ impl Chat {
         self.paste_clipboard_as(picture_only, plain);
     }
 
-    /// The context menu's "Paste as plain text": the clipboard's text as copied, whatever its HTML
-    /// holds (review of 2026-12-01, F12).
+    /// Ctrl+Shift+V and the context menu's "Paste as plain text": the clipboard's text as copied,
+    /// whatever its HTML holds (review of 2026-12-01, F12). Text only: with no text on the
+    /// clipboard nothing is pasted and the box says where a picture is pasted from.
     pub(super) fn paste_plain(&mut self) {
-        self.paste_clipboard_as(false, true);
+        self.paste_plain_from(|| pasted_text(true));
+    }
+
+    pub(super) fn paste_plain_from(&mut self, text: impl FnOnce() -> Option<String>) {
+        match text().filter(|s| !s.is_empty()) {
+            Some(text) => {
+                self.recall.end();
+                self.editor.paste(&text);
+            }
+            None => {
+                self.error = Some(NO_TEXT);
+                self.retry = None;
+            }
+        }
+        self.recall.cancel_load();
     }
 
     fn paste_clipboard_as(&mut self, picture_only: bool, plain: bool) {
@@ -1294,6 +1315,9 @@ impl Chat {
         (x - rect.x - super::composer::editor_left(self.shell_mode), y - rect.y)
     }
 }
+
+/// Ctrl+Shift+V or "Paste as plain text" with no text on the clipboard.
+pub(super) const NO_TEXT: &str = "The clipboard holds no text. Ctrl+V or Attach… → Paste picture pastes a picture.";
 
 /// The clipboard's text for the message box: Markdown made from its HTML when it has structure
 /// (a heading, list, link, code, table, bold), else the plain text. The HTML is read only when

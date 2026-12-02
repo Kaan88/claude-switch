@@ -212,6 +212,24 @@ fn background_queue_and_image_respect_window_vetoes_but_still_progress_or_expire
 }
 
 #[test]
+fn ctrl_shift_v_pastes_the_plain_text_as_copied_and_never_a_picture() {
+    let mut chat = Chat::default();
+    // The text as copied: no Markdown made from HTML, nothing escaped.
+    chat.paste_plain_from(|| Some("**bold** <b>R&D</b> my_notes".into()));
+    assert_eq!(chat.editor.text, "**bold** <b>R&D</b> my_notes");
+    assert!(chat.chips.is_empty() && chat.error.is_none());
+    // A clipboard with only a picture: nothing is attached, and the box says where pictures go.
+    chat.paste_plain_from(|| None);
+    chat.paste_plain_from(|| Some(String::new()));
+    assert!(chat.chips.is_empty());
+    assert_eq!(chat.error, Some(crate::view::chat::input::NO_TEXT));
+    assert!(chat.error.unwrap().contains("Ctrl+V") && chat.error.unwrap().contains("Paste picture"));
+    // Ctrl+V still attaches the picture when there is no text.
+    chat.paste_from(false, || None, |_| Ok(Some(Chip::Clipboard(clipboard::Picture::sample(3)))));
+    assert_eq!(chat.chips, [Chip::Clipboard(clipboard::Picture::sample(3))]);
+}
+
+#[test]
 fn clipboard_text_wins_without_consulting_the_bitmap_and_picture_can_be_requested() {
     let mut chat = Chat::default();
     let photo = |n| Ok(Some(Chip::Clipboard(clipboard::Picture::sample(n))));

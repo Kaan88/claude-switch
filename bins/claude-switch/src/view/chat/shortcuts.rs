@@ -63,8 +63,8 @@ impl AppState {
             Item::new(REDO, "Redo").hint("Ctrl+Y").enabled(editable && chat.editor.history.can_redo()).sep(),
             Item::new(0, "Cut").enabled(selected && !chat.locked()),
             Item::new(1, "Copy").enabled(selected),
-            Item::new(2, "Paste").enabled(!chat.locked()),
-            Item::new(PASTE_PLAIN, "Paste as plain text").enabled(!chat.locked()),
+            Item::new(2, "Paste").hint("Ctrl+V").enabled(!chat.locked()),
+            Item::new(PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V").enabled(!chat.locked()),
             Item::new(3, "Select all").enabled(!chat.editor.text.is_empty()).sep(),
             Item::new(GOAL, if tab.goal.is_some() { "Edit goal…" } else { "Set goal…" }).sep(),
         ];

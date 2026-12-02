@@ -4134,7 +4134,7 @@ Code's settings. The alternate-screen veto stays for every tab; in a tab started
 variable it names the setting and `/tui default`. Recognizing the fullscreen renderer's own input box
 needs a capture from a real session and is not attempted.
 
-**Rich text paste** (owner, 2026-12-01). A paste into the message box (Ctrl+V, the context menu,
+**Rich text paste** (owner, 2026-12-01). A paste into the message box (Ctrl+V, the context menu's Paste,
 Attach… → Paste) takes the clipboard's HTML (Windows "HTML Format", read from its fragment markers
 or offsets) and pastes it as Markdown (`view/chat/rich_paste.rs`, the `htmd` crate): headings, lists
 (`-` and `1.`), bold, italic, links, inline and block code (fenced, with the language when the
@@ -4143,16 +4143,21 @@ carries an `<img>` and no text, and still pastes as a picture) and the HTML has 
 a plain selection or an editor's copy (only `span` and `div`) pastes as the plain text, unescaped.
 Pictures, scripts, styles and Word's conditional comments and `o:p` are left out, non-breaking
 spaces become spaces, runs of blank lines collapse. A conversion that fails or leaves nothing pastes
-the plain text. Shift+Ctrl+V (picture only) and files are unchanged. Review of 2026-12-01 (F12, F13):
+the plain text. Files are unchanged. Review of 2026-12-01 (F12, F13):
 htmd's backslashes are taken out of the text outside code (a path, `my_notes`, `$5` and `R&D` paste as
 copied); Google Docs' `font-weight:normal` wrapper is not bold and a one-cell table is its text;
 HTML over 1 MiB or nested over 200 deep is not converted; a paste that is only one code span or one
 fenced line (`git status`, `/model opus`) pastes as the plain text; in shell mode, and when the draft
-starts with `/` or `!`, the plain text is always used. The context menu has **Paste as plain text**
-for any other case (Ctrl+Shift+V stays picture only).
+starts with `/` or `!`, the plain text is always used. **Ctrl+Shift+V** and the context menu's
+**Paste as plain text** paste the clipboard's plain text as copied, unconverted, in any case (owner,
+2026-12-02: "ctrl+shift+v occupied for plain text paste", as most apps and the terminal view do;
+until then Ctrl+Shift+V pasted only a picture). They paste text only: with no text on the
+clipboard nothing is attached and the box says that Ctrl+V or Attach… → Paste picture pastes a
+picture. The context menu shows both keys beside Paste and Paste as plain text.
 
-**Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text. Use
-Ctrl+Shift+V or **Attach… → Paste picture** to choose the picture explicitly. Each paste keeps
+**Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
+the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new
+session's "Paste a picture") to choose the picture explicitly. Each paste keeps
 its own picture data and thumbnail in memory, in paste order. Each attachment has its own remove
 button, with paging for more than three at a time. A draft can hold up to 20 pasted pictures and
 256 MiB of picture data, up to 96 MiB per picture. All tabs together have a 512 MiB draft-picture

@@ -42,6 +42,9 @@
 - **A new session's model chip names its model.** Before the first answer it read just "Model"; it
   now names the model Claude Code's header names (or the one the tab was started with) until the
   conversation says otherwise.
+- **Ctrl+Shift+V pastes plain text in Chat**, as in most apps and Switch's terminal: the text as
+  copied, never converted to Markdown. A picture is pasted with Ctrl+V (when the clipboard holds
+  only a picture) or Attach… → Paste picture.
 - Development: the daily Claude Code compatibility check signs in with a subscription token
   (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) when the repository has one, and with the
   API key otherwise (`recorder compat --oauth-token-env`); neither ever reaches the build, and the

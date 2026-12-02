@@ -199,6 +199,16 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Ctrl+Shift+V pastes plain text in Chat** (owner, 2026-12-02; done on `round3`). In the message
+  box Ctrl+Shift+V now pastes the clipboard's plain text, unconverted (as the context menu's
+  "Paste as plain text"); a picture is Ctrl+V's when the clipboard holds only a picture, or
+  Attach… → Paste picture. Decided: plain paste is text only, so with only a picture on the
+  clipboard it attaches nothing and the box says where pictures are pasted from (the context
+  menu's entry used to fall through to the picture); the context menu now shows Ctrl+V and
+  Ctrl+Shift+V. Tests: the text as copied, a picture-only clipboard, Ctrl+V's picture. Not seen in
+  the running app; the key route itself (Ctrl+Shift+V reaching the plain paste) is not under test
+  (it reads the real clipboard).
+
 - **A new session's model chip read "Model ▾"** (owner's screenshot, 2026-12-02: the header over
   the new chat read "Opus 5.5 with medium effort"; done on `round3`). The chip now names, in this
   order: a `/model` reported since, the transcript's model, the model Claude Code's banner names
@@ -786,11 +796,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   (restored at 22:56 with `--resume`) counts as one with Claude Code's compaction on, which DESIGN
   says is not watched, or whether the watcher skipped it for another reason.
 
-- **Ctrl+Shift+V should paste plain text** (owner, 2026-12-02: "ctrl+shift+v occupied for plain
-  text paste"). In Chat's composer Ctrl+Shift+V is picture only today (DESIGN, "Paste as plain
-  text" is only in the context menu). Wanted: Ctrl+Shift+V pastes the clipboard's plain text,
-  unconverted, as most apps do; a picture stays reachable by Ctrl+V when the clipboard holds only a
-  picture and by Attach… → Paste picture. The terminal view already pastes text on Ctrl+Shift+V.
 
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02), so Settings › Claude Code ›
