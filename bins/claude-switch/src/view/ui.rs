@@ -155,6 +155,7 @@ pub struct Ui {
     queued_rect: Option<Rect>,
     /// A JSON tab's: where the last frame drew each message's Send now and Cancel.
     queued_each: Vec<(Option<Rect>, Option<Rect>)>,
+    pub(super) pending_cancel: Vec<(u64, Rect)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -332,8 +333,8 @@ impl Ui {
     /// on their own rows, and no Send now for all below them.
     fn queued_room(&self, m: &Model) -> f32 {
         let shown = self.chat && self.page == Page::Conversation && m.agent.is_none();
-        let n = self.queued.messages.len();
-        let foot = if self.queued.each.is_empty() { QUEUED_FOOT } else { 8.0 };
+        let n = self.queued.messages.len() + self.queued.pending.len();
+        let foot = if self.queued.each.is_empty() && !self.queued.messages.is_empty() { QUEUED_FOOT } else { 8.0 };
         if shown && n > 0 { n as f32 * QUEUED_ROW + foot } else { 0.0 }
     }
 
@@ -545,6 +546,7 @@ impl Ui {
         self.progress_rect = None;
         self.queued_rect = None;
         self.queued_each.clear();
+        self.pending_cancel.clear();
         if visible {
             let body = Rect::new(content.x, top, (content.w - GUTTER).max(0.0), content.h);
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
@@ -744,9 +746,23 @@ impl Ui {
         let edge = super::look::edge(pal);
         let mut y = body.y + self.rows_end() - self.offset + 4.0;
         let max_w = (body.w * 0.78).floor();
-        for (i, (text, picture)) in self.queued.messages.iter().enumerate() {
+        let native = self
+            .queued
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(i, (text, picture))| (text, *picture, self.queued.each.get(i).copied(), None));
+        let pending = self.queued.pending.iter().map(|(id, text, cancel)| {
+            (text, false, Some(super::chat::QueuedEach { send_now: false, asked: !cancel }), Some(*id))
+        });
+        let send_all = !self.queued.messages.is_empty() && self.queued.each.is_empty();
+        let footer_y = y + self.queued.messages.len() as f32 * QUEUED_ROW;
+        for (i, (text, picture, each, pending_id)) in native.chain(pending).enumerate() {
+            if send_all && i == self.queued.messages.len() {
+                y += QUEUED_FOOT;
+            }
             let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let line = match (*picture, line.is_empty()) {
+            let line = match (picture, line.is_empty()) {
                 (true, true) => "[Picture]".to_owned(),
                 (true, false) => format!("[Picture] {line}"),
                 _ => line,
@@ -755,8 +771,8 @@ impl Ui {
             let r = Rect::new(body.right() - w, y, w, QUEUED_BUBBLE);
             p.frame(r, (QUEUED_BUBBLE / 2.0).min(16.0), pal.page, edge);
             p.text(Face::Ui, 13.5, r.x + 16.0, r.cy(), &line, pal.muted, (r.w - 32.0).max(0.0));
-            let each = self.queued.each.get(i).copied();
             let note = match each {
+                Some(e) if pending_id.is_some() && e.asked => "Waiting to return to the message box",
                 Some(e) if e.asked => "Waiting for Claude Code…",
                 _ => "Queued — waiting for its turn",
             };
@@ -785,11 +801,17 @@ impl Ui {
                     let now = if e.send_now { link(p, "Send now") } else { None };
                     (now, cancel)
                 };
-                self.queued_each.push(rects);
+                if let Some(id) = pending_id {
+                    if let Some(rect) = rects.1 {
+                        self.pending_cancel.push((id, rect));
+                    }
+                } else {
+                    self.queued_each.push(rects);
+                }
             }
             y += QUEUED_ROW;
         }
-        if !self.queued.each.is_empty() {
+        if !send_all {
             p.restore(clip);
             return;
         }
@@ -800,7 +822,7 @@ impl Ui {
             _ => "Send all now",
         };
         let w = p.measure(Face::Semibold, 12.0, label) + 24.0;
-        let r = Rect::new(body.right() - w, y - 4.0, w, 26.0);
+        let r = Rect::new(body.right() - w, footer_y - 4.0, w, 26.0);
         let hot = !self.queued.sending && r.contains(self.mouse.0, self.mouse.1);
         p.frame(r, 13.0, if hot { pal.hover } else { pal.page }, edge);
         let ink = if self.queued.sending { pal.muted } else { pal.text };

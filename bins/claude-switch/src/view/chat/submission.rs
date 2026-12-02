@@ -1,6 +1,7 @@
 //! The only composer PTY writes. Pictures are staged one at a time, with a screen check between keys.
 pub(super) mod effort_step;
 pub(super) mod mode;
+pub(super) mod order;
 mod report;
 pub(in crate::view) mod screen;
 mod stages;
@@ -160,6 +161,13 @@ pub(super) enum Intent {
     Interrupted,
 }
 
+#[derive(PartialEq, Eq)]
+enum SlashKind {
+    User,
+    Rename,
+    Effort,
+}
+
 pub(super) struct Queue {
     generation: u64,
     latest: Option<u64>,
@@ -248,6 +256,10 @@ impl Chat {
         self.queue.is_some() || self.waiting().is_some() || self.enter_only()
     }
 
+    pub(super) fn editor_locked(&self) -> bool {
+        self.effort_step.is_none() && self.locked()
+    }
+
     /// Takes back a command the gate parked for a settling prompt (`CommandWait`): a step that
     /// types its own command tries again itself, and counts it sent only once written.
     pub(in crate::view::chat) fn take_parked_command(&mut self) -> bool {
@@ -278,6 +290,7 @@ impl Chat {
     }
 
     pub(super) fn interrupt_staging_except_rename(&mut self) {
+        self.interrupt_outbox();
         self.interrupt_staging_kind(true);
     }
 
@@ -297,7 +310,14 @@ impl Chat {
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
+        self.interrupt_outbox();
         self.interrupt_staging_kind(false);
+    }
+
+    fn interrupt_outbox(&mut self) {
+        if self.outbox.interrupt() | self.effort_step.take().is_some() {
+            self.refused("The terminal queue was interrupted. Check the terminal before sending again.", None);
+        }
     }
 
     fn interrupt_staging_kind(&mut self, keep_rename: bool) {
@@ -435,7 +455,9 @@ impl Chat {
         if self.managed_rename_in_flight() && !self.cancellable_wait() {
             return;
         }
-        self.interrupt_layout();
+        // Only cancel this send. An effort behind it has its own Cancel action.
+        self.interrupt_card();
+        self.interrupt_staging_kind(true);
         if self.staging.recovery.is_none() && !self.goal_withdrawing() {
             self.error = None;
         }
@@ -694,7 +716,7 @@ impl AppState {
             && let Some(chat) = tab.pane.as_mut().map(|p| &mut p.chat).filter(|chat| !chat.shell_mode)
         {
             let line = chat.editor.text.clone();
-            if let Some(why) = effort_refusal(chat, &line) {
+            if let Some(why) = effort_refusal(chat, &line, true) {
                 return chat.refused(why, None);
             }
             if let Some(level) = effort_step::level_line(&line) {
@@ -704,6 +726,13 @@ impl AppState {
         if tab.stream.is_some() {
             // A stream tab writes the message to Claude Code's stdin: no screen, no gate wait.
             return super::stream::send(tab, now);
+        }
+        let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if released.is_none() && !chat.outbox.is_empty() && !chat.locked() {
+            if !chat.editor.text.trim().is_empty() || !chat.chips.is_empty() {
+                chat.enqueue_draft(intent);
+            }
+            return;
         }
         clear_recovery(tab, now);
         let error = blocked(tab, now, intent);
@@ -923,6 +952,7 @@ impl AppState {
         let dropped = drop_rename && tab.pane.as_mut().unwrap().chat.clear_managed_rename();
         let changed = super::question::advance(tab, now, may_write)
             | mode::advance(tab, now)
+            | order::advance(tab, now, may_write)
             | effort_step::advance(tab, now, may_write)
             | clear_recovery(tab, now)
             | dropped;
@@ -1318,7 +1348,7 @@ impl AppState {
     }
 
     pub(super) fn submit_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
-        Self::submit_slash_kind(tab, now, line, from_editor, false);
+        Self::submit_slash_kind(tab, now, line, from_editor, SlashKind::User);
     }
 
     /// An automatic handover keeps its summary in memory until the slash gate is ready to stage.
@@ -1327,10 +1357,11 @@ impl AppState {
     }
 
     pub(super) fn submit_rename(tab: &mut Tab, now: Instant, line: &str) {
-        Self::submit_slash_kind(tab, now, line, false, true);
+        Self::submit_slash_kind(tab, now, line, false, SlashKind::Rename);
     }
 
-    fn submit_slash_kind(tab: &mut Tab, now: Instant, line: &str, from_editor: bool, rename: bool) {
+    fn submit_slash_kind(tab: &mut Tab, now: Instant, line: &str, from_editor: bool, kind: SlashKind) {
+        let rename = kind == SlashKind::Rename;
         if tab.stream.is_some() {
             return super::stream::slash(tab, now, line, from_editor);
         }
@@ -1357,7 +1388,7 @@ impl AppState {
             }
             return;
         }
-        if !rename {
+        if kind == SlashKind::User {
             chat.recall.end();
         }
         if from_editor && let Some(why) = attachment_refusal(&chat.chips, line) {
@@ -1373,8 +1404,12 @@ impl AppState {
         // The handover's own /clear: only for this call (a /clear typed by the user has none).
         // It is never deferred to the gate's own later tick: the handover's step tries again,
         // with its checks, once the prompt is quiet.
-        let guard = if rename { None } else { chat.clear_guard.take() };
-        if !rename && error == Some(NO_QUIET_PROMPT) && !chat.demo && chat.staging.command.is_none() && guard.is_none()
+        let guard = if kind == SlashKind::User { chat.clear_guard.take() } else { None };
+        if kind == SlashKind::User
+            && error == Some(NO_QUIET_PROMPT)
+            && !chat.demo
+            && chat.staging.command.is_none()
+            && guard.is_none()
         {
             // The prompt may only be settling (a turn just ended, a key just went): the command
             // waits a moment for it and runs by itself.
@@ -1450,7 +1485,9 @@ impl AppState {
         }
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         if !rename {
-            chat.commands.open = false;
+            if kind == SlashKind::User {
+                chat.commands.open = false;
+            }
             chat.error = None;
             chat.retry = None;
             chat.staging.unseen = None;
@@ -2484,7 +2521,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
             chat.cli_report.begin(baseline.unwrap_or_default(), chat.output_epoch, chat.demo, chat.input_floor, &line);
             if from_editor {
                 chat.submitted();
-            } else {
+            } else if chat.effort_step.is_none() {
                 chat.error = None;
                 chat.retry = None;
             }
@@ -2502,8 +2539,8 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
 /// Why `/effort …` from Chat's box (not in shell mode, a terminal tab) cannot go as it is: a level
 /// with attachments (as Send refuses them), or a word the panel has no level for, which Claude
 /// Code would save as the account's default.
-pub(in crate::view::chat) fn effort_refusal(chat: &Chat, line: &str) -> Option<&'static str> {
-    if effort_step::level_line(line).is_some() && !chat.chips.is_empty() {
+pub(in crate::view::chat) fn effort_refusal(chat: &Chat, line: &str, from_editor: bool) -> Option<&'static str> {
+    if from_editor && effort_step::level_line(line).is_some() && !chat.chips.is_empty() {
         return Some(attachment_refusal(&chat.chips, line).unwrap_or(effort_step::NO_ATTACHMENTS));
     }
     effort_step::saves_default(line).then_some(effort_step::SAVES_DEFAULT)

@@ -1434,6 +1434,7 @@ impl Chat {
         // Any other menu the screen shows, unless a question or prompt card already covers it.
         // A Stop agent or a rewind drives the CLI's list itself; so does a stopped one left open.
         let free = !self.menus_off
+            && !(self.effort_step.is_some() && screens::effort_panel_shown(screen))
             && shown.is_none()
             && self.question.agent_step.is_none()
             && !rewind_holds

@@ -22,7 +22,7 @@ use crate::tabs::Tab;
 /// How often a tab with a running goal is looked at while nothing else wakes the window.
 pub(super) const POLL: Duration = Duration::from_secs(1);
 /// A key in the terminal this recently: the user is typing there.
-const TYPING_HOLD: Duration = Duration::from_secs(3);
+pub(super) const TYPING_HOLD: Duration = Duration::from_secs(3);
 
 const WAIT_WINDOW: &str = "waiting until the window is restored and dialogs are closed";
 const WAIT_HANDOVER: &str = "waiting for the handover";
@@ -177,7 +177,7 @@ fn held(tab: &Tab, now: Instant, may_write: bool, handover: bool) -> Option<&'st
     if chat.has_draft() {
         return Some(WAIT_DRAFT);
     }
-    if chat.locked() || chat.command_in_flight() || !chat.queued.is_empty() {
+    if chat.submission_pending() || !chat.queued.is_empty() {
         return Some(WAIT_SEND);
     }
     if chat.last_terminal_input.is_some_and(|at| now.saturating_duration_since(at) < TYPING_HOLD) {
@@ -208,8 +208,7 @@ fn rests(tab: &Tab, now: Instant) -> bool {
         && !matches!(tab.program_title.as_str(), "Claude Code — Working" | "Claude Code — Running")
         && (chat.screen_idle(&tab.term, now)
             || pane.model.chat.pending.is_none() && chat.screen_resting(&tab.term, now))
-        && !chat.locked()
-        && !chat.command_in_flight()
+        && !chat.submission_pending()
 }
 
 /// Why the screen has not settled, in a few words (see [`settled`]).
@@ -229,7 +228,7 @@ fn unrest(tab: &Tab, now: Instant) -> &'static str {
     if tab.term.screen.modes().alt_screen {
         return "the terminal shows a full-screen view";
     }
-    if chat.locked() || chat.command_in_flight() {
+    if chat.submission_pending() {
         return "a send is on its way";
     }
     if !chat.screen_resting(&tab.term, now) && !chat.screen_idle(&tab.term, now) && gate != super::Gate::Running {
@@ -699,7 +698,7 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     if tab.cli_rename.is_some() || chat.managed_rename_in_flight() {
         return Some("a rename is on its way");
     }
-    if tab.goal_sending.is_some() || chat.locked() || chat.command_in_flight() || !chat.queued.is_empty() {
+    if tab.goal_sending.is_some() || chat.submission_pending() || !chat.queued.is_empty() {
         return Some("a send is on its way");
     }
     if chat.question.docked() || chat.question_notice().is_some() {
@@ -817,8 +816,7 @@ fn exit_keys_may_go(tab: &Tab, now: Instant) -> bool {
         && tab.in_place.is_none()
         && tab.cli_rename.is_none()
         && tab.goal_sending.is_none()
-        && !chat.locked()
-        && !chat.command_in_flight()
+        && !chat.submission_pending()
         && !chat.managed_rename_in_flight()
         && chat.queued.is_empty()
         && !chat.question.docked()

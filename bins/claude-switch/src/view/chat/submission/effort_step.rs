@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use mdshared_term::{Key, Mods, Screen};
 
-use super::{Intent, blocked, local_reports};
+use super::{SlashKind, local_reports};
 use crate::state::AppState;
 use crate::tabs::Tab;
 use crate::view::chat::commands::EFFORT;
@@ -23,7 +23,7 @@ use crate::view::chat::question::screens::{effort_panel, effort_panel_shown};
 
 /// How long `/effort` may wait for the gate (a prompt that settles, another command still going),
 /// the panel to open once it was entered, a press to move the marker, and the reply once `s` went.
-const QUEUE_WAIT: Duration = Duration::from_secs(10);
+pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(10);
 const OPEN_WAIT: Duration = Duration::from_secs(8);
 const STEP_WAIT: Duration = Duration::from_secs(3);
 /// More presses than the panel has levels: something else moves the marker.
@@ -52,7 +52,6 @@ pub(in crate::view::chat) const SAVES_DEFAULT: &str = "That /effort would change
 /// `/effort <level>` with attachments, which it would take as its argument.
 pub(in crate::view::chat) const NO_ATTACHMENTS: &str =
     "/effort takes no attachments. Remove them to set the effort for this session.";
-pub(in crate::view::chat) const IN_PROGRESS: &str = "An effort change is already on its way to Claude Code.";
 
 /// A level being set in the panel: its index in `EFFORT`, where it stands, until when.
 #[derive(Clone, Debug)]
@@ -69,9 +68,6 @@ pub(in crate::view::chat) struct EffortStep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-    /// `/effort` is still to be typed: the step types it once the gate lets a command go (never
-    /// parked in the gate's own command wait, which the step's lock would then refuse).
-    Queued,
     /// `/effort` was typed; its echo, Enter and the panel are waited for.
     Opening,
     /// An arrow went; the marker is waited for.
@@ -88,17 +84,9 @@ impl EffortStep {
         self.due
     }
 
-    /// The step holds the box and the gate (it counts in `waiting` and `locked`): from the moment
-    /// `/effort` was typed. A queued step does not: it waits behind the gate's own parked command
-    /// and the queue, and the box stays free for typing (review of 2026-12-02).
-    pub(in crate::view::chat) fn holds(&self) -> bool {
-        self.stage != Stage::Queued
-    }
-
     /// What the box says while it waits.
     pub(in crate::view::chat) fn notice(&self) -> &'static str {
         match self.stage {
-            Stage::Queued => "Waiting for Claude Code's prompt to set the effort for this session…",
             Stage::Closing(_) => "Closing Claude Code's effort panel…",
             _ => "Setting the effort for this session in Claude Code's panel…",
         }
@@ -150,26 +138,22 @@ impl AppState {
         let Some(index) = EFFORT.iter().position(|l| *l == level) else { return };
         let Some(pane) = tab.pane.as_mut() else { return };
         let chat = &mut pane.chat;
-        if chat.effort_step.is_some() {
-            return chat.refused(IN_PROGRESS, None);
-        }
         if from_editor {
-            // The line goes this way: off the box (and out of the queue, when it was the queued
-            // draft). Nothing else of the chat is touched, its notice included.
-            chat.editor.set(String::new());
-            chat.editor.clear_history();
-            chat.commands.open = false;
-            chat.recall.end();
-            chat.queue = None;
+            if chat.waiting().is_some()
+                || chat.enter_only()
+                || chat.queue.is_some() && level_line(&chat.editor.text) != Some(level)
+            {
+                return;
+            }
+            // The user's own submitted line takes its refusal off the box with it.
+            chat.submitted();
         }
-        chat.effort_step = Some(EffortStep {
-            level: index,
-            stage: Stage::Queued,
-            due: now + QUEUE_WAIT,
-            presses: 0,
-            pressed: None,
-            baseline: Vec::new(),
-        });
+        let first = chat.outbox.is_empty();
+        chat.outbox.effort(index, (!chat.awaiting_transcript).then_some(pane.model.chat.generation));
+        if first {
+            let may_write = !chat.drawer_focus;
+            super::order::advance(tab, now, may_write);
+        }
     }
 }
 
@@ -179,7 +163,6 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let Some(step) = tab.pane.as_ref().and_then(|pane| pane.chat.effort_step.clone()) else { return false };
     let keep = |tab: &mut Tab, step: EffortStep| tab.pane.as_mut().unwrap().chat.effort_step = Some(step);
     match step.stage {
-        Stage::Queued => queued(tab, step, now, may_write),
         Stage::Closing(why) => {
             if !may_write {
                 return false;
@@ -257,52 +240,26 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     }
 }
 
-/// `/effort` still to be typed. The step waits behind whatever else of the chat goes first: a
-/// command the gate parked for a settling prompt, a queued message, any send or command still
-/// going, a command's reply still being read, a running turn; its deadline runs only while none of
-/// these holds it and the gate still refuses (a screen it cannot read). Then `/effort` goes through
-/// the gate as any command. A line the gate would park after all is taken back and tried again,
-/// and a notice of someone else's in the box is left as it was.
-fn queued(tab: &mut Tab, step: EffortStep, now: Instant, may_write: bool) -> bool {
-    let chat = &tab.pane.as_ref().unwrap().chat;
-    let behind = chat.staging.command.is_some()
-        || chat.queue.is_some()
-        || chat.locked()
-        || chat.cli_report.tracking
-        || chat.last_gate == Some(crate::view::chat::Gate::Running);
-    let keep = |tab: &mut Tab, step: EffortStep| tab.pane.as_mut().unwrap().chat.effort_step = Some(step);
-    if behind || !may_write {
-        keep(tab, EffortStep { due: now + QUEUE_WAIT, ..step });
-        return false;
-    }
-    if let Some(why) = blocked(tab, now, Intent::Slash) {
-        if now >= step.due {
-            let chat = &mut tab.pane.as_mut().unwrap().chat;
-            chat.effort_step = None;
-            chat.refused(why, None);
-            return true;
-        }
-        keep(tab, step);
-        return false;
-    }
-    let before = tab.pane.as_ref().unwrap().chat.error;
-    AppState::submit_slash(tab, now, "/effort", false);
+/// Only called for the head of the queue, after the gate reads ready. A write refusal ends this
+/// item; another user's retryable notice keeps its retry on success.
+pub(super) fn start(tab: &mut Tab, now: Instant, level: usize) {
     let chat = &mut tab.pane.as_mut().unwrap().chat;
-    if chat.take_parked_command() {
-        // The prompt went busy in between: not typed, tried again.
-        chat.error = before;
-        chat.effort_step = Some(step);
-        return false;
+    let before = (chat.error.take(), chat.retry.take());
+    AppState::submit_slash_kind(tab, now, "/effort", false, SlashKind::Effort);
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    if chat.staging.echo.is_some() {
+        (chat.error, chat.retry) = before;
+        chat.effort_step = Some(EffortStep {
+            level,
+            stage: Stage::Opening,
+            due: now + OPEN_WAIT,
+            presses: 0,
+            pressed: None,
+            baseline: Vec::new(),
+        });
+    } else {
+        chat.outbox.interrupt();
     }
-    if chat.error.is_some() && chat.error != before {
-        return true; // Refused by the gate, and said: nothing was typed.
-    }
-    // A notice that was up before (a refused command of the user's, say) stays.
-    if chat.error.is_none() {
-        chat.error = before;
-    }
-    chat.effort_step = Some(EffortStep { stage: Stage::Opening, due: now + OPEN_WAIT, ..step });
-    true
 }
 
 /// Ends the step with `why`. A panel still on the screen is closed with Esc first; when no key may
@@ -324,6 +281,7 @@ fn close(tab: &mut Tab, why: &'static str) {
     let refused = effort_panel_shown(&tab.term.screen) && panel_key(tab, ESC).is_err();
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     chat.effort_step = None;
+    chat.outbox.interrupt();
     chat.refused(if refused { ESC_REFUSED } else { why }, None);
 }
 

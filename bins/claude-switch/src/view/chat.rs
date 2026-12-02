@@ -42,7 +42,6 @@ pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
-#[cfg(test)]
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 pub use shortcuts::MenuMode;
@@ -333,6 +332,8 @@ pub struct Chat {
     mode_step: Option<submission::mode::ModeStep>,
     /// An effort level being set for this session in Claude Code's `/effort` panel.
     effort_step: Option<submission::effort_step::EffortStep>,
+    /// User requests waiting for their turn at the terminal send gate.
+    outbox: submission::order::Outbox,
     /// The permission mode as the screen last showed it.
     mode_shown: Option<&'static str>,
     /// The first mode the screen showed for this process: what a resumed one starts in too.
@@ -1092,6 +1093,7 @@ impl Chat {
             && (self.awaiting_transcript || model.loaded)
             && !self.first_sent
             && self.queue.is_none()
+            && self.outbox.is_empty()
             && self.waiting().is_none()
             && !self.question.asks(model)
     }

@@ -113,12 +113,10 @@ const ENTERED_KEPT: usize = 16;
 /// The bound on unpaired entries.
 const ENTERED_MOST: usize = 32;
 
-/// Whether `prompt` may be `text` as Chat sent it: their last words agree (or the prompt ends with
-/// Ultracode's keyword). Compares without allocating; [`same`] decides.
+/// Whether `prompt` may be `text` as Chat sent it: their last words agree. Compares without
+/// allocating; [`same`] decides.
 fn may_be(prompt: &str, text: &str) -> bool {
-    let last = prompt.split_whitespace().next_back();
-    last == text.split_whitespace().next_back()
-        || last.is_some_and(|word| word.eq_ignore_ascii_case(super::submission::ULTRACODE))
+    prompt.split_whitespace().next_back() == text.split_whitespace().next_back()
 }
 
 /// What the conversation shows for the queue: each message, and whether Send now's keys went.
@@ -129,9 +127,12 @@ pub(in crate::view) struct Shown {
     /// JSON mode: each message's own controls, in the order of `messages` (empty for a terminal
     /// tab, whose one Send now hands every queued message in).
     pub each: Vec<Each>,
+    /// Still in Switch, in submission order: a stable Cancel target, bubble text and whether
+    /// Cancel is available (an interrupted draft is already waiting to return to the box).
+    pub pending: Vec<(u64, String, bool)>,
 }
 
-/// A JSON tab's queued message: what its bubble offers.
+/// Per-message controls (JSON submissions and requests still local to Switch).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::view) struct Each {
     /// Send now is offered (the running version lists it).
@@ -389,6 +390,7 @@ impl Chat {
             return Shown {
                 messages: self.stream_queued.iter().map(|q| (q.text.clone(), q.picture)).collect(),
                 sending: false,
+                pending: Vec::new(),
                 each: self
                     .stream_queued
                     .iter()
@@ -399,6 +401,7 @@ impl Chat {
         Shown {
             messages: self.queued.iter().map(|q| (q.text.clone(), q.picture)).collect(),
             sending: self.send_now.is_some(),
+            pending: self.outbox.bubbles(),
             each: Vec::new(),
         }
     }

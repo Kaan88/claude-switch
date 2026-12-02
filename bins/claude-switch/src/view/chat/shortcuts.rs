@@ -151,7 +151,9 @@ impl AppState {
             MenuMode::Effort => {
                 // For this session only, never the account's default (owner, 2026-12-02).
                 if let Some(&level) = commands::EFFORT.get(index as usize) {
-                    self.end_chat_recall();
+                    if self.tabs.shown().is_some_and(|t| t.stream.is_some()) {
+                        self.end_chat_recall();
+                    }
                     self.term_woke(cx);
                     if let Some(tab) = self.tabs.shown_mut() {
                         Self::chat_effort(tab, cx.now(), level, false);
@@ -266,7 +268,8 @@ impl AppState {
                 let Some(cmd) = chat.commands.catalog.get(i) else { return };
                 let Some(value) = commands::choices(&cmd.name).get(n) else { return };
                 let line = format!("/{} {value}", cmd.name);
-                let typed = chat.editor.text.starts_with('/');
+                let typed = chat.editor.text.starts_with('/')
+                    && !(tab.stream.is_none() && cmd.name == "effort" && !chat.chips.is_empty());
                 self.chat_run_slash(cx, line, typed);
             }
             Control::PinCommand(i) => {
@@ -293,7 +296,12 @@ impl AppState {
     }
 
     pub(super) fn chat_run_slash(&mut self, cx: &mut Cx<'_, Msg>, line: String, from_editor: bool) {
-        self.end_chat_recall();
+        if from_editor
+            || self.tabs.shown().is_some_and(|t| t.stream.is_some())
+            || super::submission::effort_step::level_line(&line).is_none()
+        {
+            self.end_chat_recall();
+        }
         self.term_woke(cx);
         let Some(tab) = self.tabs.shown_mut() else { return };
         if let Some(confirm) = Self::prepare_slash(tab, cx.now(), &line, from_editor) {
@@ -305,8 +313,13 @@ impl AppState {
     pub(super) fn prepare_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) -> Option<Dialog> {
         let pane = tab.pane.as_mut()?;
         let chat = &mut pane.chat;
-        chat.commands.open = false;
         let line = line.trim_matches(' ');
+        let panel_choice = tab.stream.is_none()
+            && (!chat.shell_mode || !from_editor)
+            && super::submission::effort_step::level_line(line).is_some();
+        if from_editor || !panel_choice {
+            chat.commands.open = false;
+        }
         if from_editor && !chat.locked() && chat.editor.text != line {
             chat.recall.end();
             chat.editor.set(line.to_owned());
@@ -319,8 +332,8 @@ impl AppState {
         }
         // A level from Chat's box goes for this session only, as the effort menu's (owner,
         // 2026-12-02): Claude Code would save a typed one as the account's default.
-        if tab.stream.is_none() && !chat.shell_mode {
-            if let Some(why) = super::submission::effort_refusal(chat, line) {
+        if tab.stream.is_none() && (!chat.shell_mode || !from_editor) {
+            if let Some(why) = super::submission::effort_refusal(chat, line, from_editor) {
                 chat.refused(why, None);
                 return None;
             }
@@ -347,7 +360,7 @@ impl AppState {
                 },
             })
         } else {
-            Self::submit_slash(tab, now, line, from_editor);
+            Self::submit_user_slash(tab, now, line, from_editor);
             None
         }
     }
@@ -376,7 +389,7 @@ impl AppState {
             pane.chat.retry = None;
             return;
         }
-        Self::submit_slash(tab, now, line, from_editor);
+        Self::submit_user_slash(tab, now, line, from_editor);
     }
 }
 

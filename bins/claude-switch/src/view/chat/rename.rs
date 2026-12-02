@@ -354,7 +354,7 @@ fn wait_for(
     if !may_write {
         return Some(PAUSED);
     }
-    if chat.locked() || chat.command_in_flight() {
+    if chat.submission_pending() {
         return Some(OTHER_KEYS);
     }
     if terminal_has_keys

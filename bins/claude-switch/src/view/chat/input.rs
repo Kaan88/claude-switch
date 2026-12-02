@@ -42,6 +42,7 @@ pub enum Control {
     SendNow,
     PressEnter,
     CancelSend,
+    CancelPending(u64),
     Model,
     Effort,
     Context,
@@ -181,7 +182,7 @@ impl AppState {
             return true;
         }
         // A card stands where the composer is: its hidden draft takes no paste.
-        if !chat.locked() && !chat.question.docked() {
+        if !chat.editor_locked() && !chat.question.docked() {
             chat.paste_clipboard(false);
             self.chat_editor_changed();
         }
@@ -455,6 +456,7 @@ impl AppState {
                 || pane.chat.question_notice().is_some()
                 || pane.chat.enabled
                     && (pane.chat.queue.is_some()
+                        || !pane.chat.outbox.is_empty()
                         || pane.chat.waiting().is_some()
                         || pane.chat.command_in_flight()
                         || !pane.chat.queued.is_empty())
@@ -630,7 +632,7 @@ impl AppState {
         if chat.shell_key(text) {
             return true;
         }
-        if !chat.locked() {
+        if !chat.editor_locked() {
             chat.insert_text(text);
             self.chat_editor_changed();
             self.typing.frame = crate::typing::KeyFrame::Field;
@@ -997,6 +999,7 @@ impl AppState {
             }
             Control::Attach if !chat.locked() => self.chat_attach_menu(),
             Control::CancelSend => chat.stop_waiting(),
+            Control::CancelPending(id) => chat.outbox.cancel(id),
             Control::SendWithoutClipboardBackup => Self::send_without_clipboard_backup(tab, cx.now()),
             Control::DismissClipboardNotice => chat.clipboard_restore.set_failed(false),
             Control::DismissUnwatched => chat.unwatched = false,
@@ -1108,7 +1111,7 @@ impl Chat {
                 self.editor.select_all();
                 false
             }
-            _ if self.locked() => false,
+            _ if self.editor_locked() => false,
             Some(KeyName::Char(c @ ('z' | 'Z' | 'y' | 'Y'))) if shortcut => {
                 // Ctrl+Z undoes; Ctrl+Y and Ctrl+Shift+Z redo, as in Windows text boxes.
                 self.undo_or_redo(matches!(c, 'y' | 'Y') || mods.shift)

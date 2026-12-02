@@ -656,6 +656,23 @@ mod tests {
     }
 
     #[test]
+    fn a_local_queue_bubble_has_its_own_cancel_even_beside_the_terminals_send_now() {
+        let demo = crate::demo::Transcript::new_chat().unwrap();
+        let mut m = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.queued.messages.push(("already in Claude Code".into(), false));
+        ui.queued.pending.push((7, "Effort: high (this session)".into(), true));
+        let (mut gfx, mut bitmap) = (Gfx::new(), Bitmap::new(600, 600));
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 600.0, 600.0);
+        ui.draw(&mut p, &mdshared_ui::theme::DARK, area, &mut m, (-1.0, -1.0), Instant::now(), false);
+        let [(7, cancel)] = ui.pending_cancel[..] else { panic!("no local Cancel") };
+        assert!(ui.queued_rect().unwrap().bottom() <= cancel.y);
+        assert!(ui.queued_each().is_empty(), "no JSON controls");
+    }
+
+    #[test]
     fn redesign_review_a_queued_bubble_fits_a_sliver_of_conversation() {
         let demo = crate::demo::Transcript::new_chat().unwrap();
         let mut m = Model::new(crate::view::model::Source::File(demo.path().into()), demo.cwd().into(), || {});

@@ -4481,20 +4481,27 @@ as Send refuses any command with them; in shell mode it is a shell line and goes
 `/effort` word the panel has no level for (`auto`, say), which Claude Code would save as the
 account's default, is refused with that reason (`/effort` alone and `/effort ultracode [on|off]`
 are Claude Code's own and go as typed; a JSON tab sends any of them as text, print mode applying
-them for the session). A chosen level first waits as a queued step, which holds neither the box
-(typing goes on) nor the gate: it waits behind the gate's own parked command (a model chosen right
-after a turn), a queued message, any other send or command still going, a command's reply still
-being read and a running turn, all of which go first (third review of 2026-12-02: the queued step
-had made the gate refuse a parked `/model`, and the effort's success then cleared that refusal).
-Its deadline (10 s) runs only while none of these holds it and the gate still refuses; then the
-gate's reason is said and nothing was typed. The step then types `/effort` itself through the gate
-as any command (a line the gate would park after all is taken back and tried again), and leaves any
-notice of someone else's in the box as it was; from then on it holds the box until it ends. Once `/effort` is echoed and
+them for the session). When the prompt is free, the box empty (including attachments and shell
+mode), and typing has rested for three seconds, a choice at the head of the queue opens the
+panel at once. Otherwise a queued bubble names the level and offers Cancel. An older held draft,
+a parked `/model`, a command whose input or reply is still being followed, and messages already
+in Claude Code's running turn go first. Later messages, commands and effort choices wait in the
+order submitted. A submitted draft waiting behind an effort keeps its text and attachments off
+the editor so the user can start another. Picking from the menu does not submit the draft or its
+attachments. The queue progresses in hidden tabs; sleeping waits for it.
+
+Only at the head, with no draft, recent typing, turn or earlier work, does an unreadable prompt
+use the effort's ten-second wait. On expiry the notice gives the gate's reason. While the panel
+is being driven, its progress takes precedence over an earlier refusal, sending is locked, and
+typing still edits the draft. Opening the panel does not close a picker or end history recall.
+A refusal that belongs to another send keeps its retry; submitting the user's own effort line
+clears its earlier refusal. If the effort fails, drafts behind it return to the empty box for
+the user to send. Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
 one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the
 terminal's modes), each once the screen shows the last, presses `s` ("s to use this session only")
 at the level, and waits for "Set effort level to <level> (this session only)" (or "Kept effort
-level as …"), which the chip then shows. The box waits meanwhile. A panel that does not open
+level as …"), which the chip then shows. A panel that does not open
 (8 s), a marker that does not move (3 s a press, at most 8), a footer without `s` (Ultracode
 toggled in the panel: Enter would then apply, never pressed) or no reply (3 s) ends it with Esc,
 nothing applied, and the box says why. A screen Chat cannot read as the panel is closed with Esc

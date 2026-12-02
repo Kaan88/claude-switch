@@ -145,7 +145,7 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
         if chat.reason.is_none() {
             add.push(("Press Enter", Control::PressEnter));
         }
-    } else if chat.locked() {
+    } else if chat.locked() && chat.effort_step.is_none() {
         if chat.cancellable_wait() {
             add.push(("Cancel", Control::CancelSend));
         }
@@ -168,7 +168,7 @@ pub(super) fn notice_bar(chat: &Chat, info: &ChatInfo) -> Option<(InfoBar, Vec<C
     } else if note == UNWATCHED {
         add.push(("Dismiss", Control::DismissUnwatched));
     }
-    let severity = if chat.error.is_some() || restore_failed { Severity::Warning } else { Severity::Info };
+    let severity = if chat.error == Some(note) || restore_failed { Severity::Warning } else { Severity::Info };
     let mut bar = InfoBar::new(severity, "", note).closable(false).inline_actions(true);
     let mut controls = Vec::new();
     for (label, control) in add.into_iter().rev() {
@@ -282,6 +282,7 @@ impl Chat {
             })
             .or_else(|| (self.clipboard_restore.failed() && !self.locked()).then_some(super::clipboard::RESTORE_FAILED))
             .or_else(|| self.wake_note.map(super::WakeNote::text))
+            .or_else(|| self.effort_step.as_ref().map(|step| step.notice()))
             .or(error)
             .or_else(|| self.recovery_notice())
             .or_else(|| self.reason.map(reason))
@@ -304,6 +305,7 @@ impl Chat {
             })
             // Last, and only at rest with nothing on its way: a send's status and buttons (Cancel,
             // Send now, Stop) never wait behind it (review 2026-12-02).
+            .or_else(|| (!self.outbox.is_empty()).then_some("Waiting for an empty message box and a free prompt."))
             .or_else(|| self.unwatched_shown().then_some(UNWATCHED))
     }
 

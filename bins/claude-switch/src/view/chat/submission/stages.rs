@@ -318,7 +318,7 @@ impl Chat {
         } else if self.mode_step.is_some() {
             // Part of the chat's work, so it also ends in a hidden tab.
             Some("Waiting for Claude Code to change the permission mode…")
-        } else if let Some(step) = self.effort_step.as_ref().filter(|step| step.holds()) {
+        } else if let Some(step) = &self.effort_step {
             Some(step.notice())
         } else {
             self.question_notice()

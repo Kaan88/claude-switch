@@ -309,6 +309,9 @@ impl AppState {
                 self.hits.push((*r, Target::Chat(Control::QueuedCancel(i))));
             }
         }
+        for &(id, rect) in &pane.ui.pending_cancel {
+            self.hits.push((rect, Target::Chat(Control::CancelPending(id))));
+        }
         if let Some(r) = pane.ui.offer_rect() {
             // "Run in background" on the command's line: the same click as the card's button.
             self.hits.push((r, Target::Chat(Control::Question(super::question::Hit::Background))));

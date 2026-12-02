@@ -224,8 +224,6 @@ fn the_effort_menu_and_a_level_from_the_box_open_the_panel_never_type_the_level(
     tab.pane.as_mut().unwrap().chat.last_output = Some(now - crate::view::chat::QUIET);
     writes(tab);
     AppState::chat_effort(tab, now, "high", false);
-    assert!(writes(tab).is_empty(), "the step types it, at its next tick");
-    advance(tab, now, true);
     let chat = &tab.pane.as_ref().unwrap().chat;
     assert!(chat.effort_step.is_some(), "{:?}", chat.error);
     let written = writes(tab);
@@ -260,7 +258,7 @@ fn send_anyway_or_send_now_never_pastes_an_effort_level() {
     let now = f.now;
     f.chat().editor.set("/Effort\tHIGH".into());
     AppState::chat_send(f.tab(), now, true);
-    assert!(f.writes().is_empty(), "nothing pasted");
+    assert_eq!(f.writes(), [b"/effort".to_vec()], "only the panel command");
     assert!(f.chat().effort_step.is_some(), "the panel's way instead");
     assert!(f.chat().editor.text.is_empty(), "taken from the box");
 }
@@ -317,7 +315,7 @@ fn a_queued_message_goes_at_its_time_and_the_effort_after_it_never_failing_meanw
     let later = now + QUEUE_WAIT * 3;
     assert!(!AppState::advance_submission(tab, later, true));
     let chat = &tab.pane.as_ref().unwrap().chat;
-    assert!(chat.effort_step.is_some() && chat.error.is_none(), "{:?}", chat.error);
+    assert!(!chat.outbox.is_empty() && chat.error.is_none(), "{:?}", chat.error);
     assert!(writes(tab).is_empty());
     // The turn ends: the message goes first.
     tab.pane.as_mut().unwrap().model.chat.latest = Some((120, ChatPhase::EndTurn));
@@ -412,4 +410,176 @@ fn an_esc_the_screen_refuses_says_to_press_it_in_the_terminal() {
     assert!(advance(tab, now + OPEN_WAIT, true));
     assert!(writes(tab).is_empty());
     assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(ESC_REFUSED));
+}
+
+#[test]
+fn effort_then_message_during_a_turn_run_in_order_even_after_switching_tabs() {
+    use crate::view::chat::question::screens::recorded::{PLAIN_IDLE, WORKING_TOOL};
+    use crate::view::chat::submission::ready_tests::Live;
+    let second = Duration::from_secs(1);
+    let mut f = Live::new();
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(second);
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.send("use the new effort");
+    assert!(f.writes().is_empty());
+    assert!(f.chat().editor.text.is_empty());
+    assert!(AppState::has_chat_work(f.tab()));
+    // Don't poll a real transcript for the fake terminal.
+    f.tab().pane.as_mut().unwrap().next = Some(now + second * 60);
+    f.app.tabs.active = None;
+    f.show(PLAIN_IDLE);
+    f.pass(second);
+    assert_eq!(f.writes(), [b"/effort".to_vec()]);
+    let rule = "─".repeat(100);
+    f.show(&format!("cursor 1 9\n{rule}\n❯ /effort\n{rule}\n  ⏸ manual mode on"));
+    f.pass(second);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    f.show(EFFORT_PANEL_HIGH);
+    f.pass(second);
+    assert_eq!(f.writes(), [SESSION.to_vec()]);
+    assert_ne!(f.chat().cli_report.effort, Some("high"));
+    f.show(EFFORT_SESSION_SET);
+    f.pass(second);
+    assert_eq!(f.chat().cli_report.effort, Some("high"));
+    for _ in 0..3 {
+        f.pass(second);
+    }
+    assert_eq!(f.writes(), [b"\x1b[200~use the new effort\x1b[201~".to_vec(), b"\r".to_vec()]);
+}
+
+#[test]
+fn the_effort_waits_for_typing_and_keeps_the_next_key_during_echo_and_in_the_panel() {
+    use crate::view::chat::goal::TYPING_HOLD;
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    use mdshared_ui::keys::Mods;
+    let second = Duration::from_secs(1);
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(second);
+    let now = f.now;
+    f.chat().editor.set("draft".into());
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.pass(QUEUE_WAIT * 2);
+    assert!(f.writes().is_empty());
+    let now = f.now;
+    f.chat().editor.set(String::new());
+    f.chat().typed_at = Some(now);
+    f.chat().commands.open = true;
+    f.pass(TYPING_HOLD - second);
+    assert!(f.writes().is_empty());
+    f.pass(second);
+    assert_eq!(f.writes(), [b"/effort".to_vec()]);
+    assert!(f.chat().commands.open);
+    let type_key = |f: &mut Live, text: &str| {
+        let pane = f.tab().pane.as_mut().unwrap();
+        assert!(pane.chat.editor_key(&pane.model, None, Mods::default(), Some(text)));
+    };
+    type_key(&mut f, "a");
+    let rule = "─".repeat(100);
+    f.show(&format!("cursor 1 9\n{rule}\n❯ /effort\n{rule}\n  ⏸ manual mode on"));
+    f.pass(second);
+    f.show(EFFORT_PANEL_HIGH);
+    f.pass(second);
+    assert!(f.chat().question.menu.is_none(), "no panel card takes the composer's keys");
+    type_key(&mut f, "b");
+    f.show(EFFORT_SESSION_SET);
+    f.pass(second);
+    assert_eq!(f.chat().editor.text, "ab");
+    assert_eq!(f.writes(), [b"\r".to_vec(), SESSION.to_vec()]);
+}
+
+#[test]
+fn a_picker_choice_with_attachments_is_shown_and_cancelled_without_touching_the_draft() {
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    let now = f.now;
+    f.chat().chips.push(crate::view::chat::Chip::Path("C:/notes.md".into()));
+    f.chat().commands.open = true;
+    AppState::prepare_slash(f.tab(), now, "/effort high", false);
+    assert!(f.chat().commands.open && f.chat().error.is_none());
+    let bubbles = f.chat().queued_shown().pending;
+    let [(id, label, true)] = &bubbles[..] else { panic!("{bubbles:?}") };
+    assert_eq!(label, "Effort: high (this session)");
+    f.chat().outbox.cancel(*id);
+    assert!(!AppState::has_chat_work(f.tab()));
+    assert_eq!(f.chat().chips.len(), 1);
+    f.chat().chips.clear();
+    f.pass(QUEUE_WAIT * 2);
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn progress_precedes_a_refusal_and_its_retry_survives_the_panel_command() {
+    use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
+    use crate::view::chat::submission::{Intent, ready_tests::Live};
+    let second = Duration::from_secs(1);
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(second);
+    f.chat().refused("An earlier send was refused", Some(Intent::Draft));
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    assert_eq!(f.chat().retry, Some(Intent::Draft));
+    assert!(f.chat().notice(&Default::default()).unwrap().starts_with("Setting the effort"));
+    let rule = "─".repeat(100);
+    f.show(&format!("cursor 1 9\n{rule}\n❯ /effort\n{rule}\n  ⏸ manual mode on"));
+    f.pass(second);
+    assert_eq!(f.chat().retry, Some(Intent::Draft), "the Enter kept the retry too");
+    f.show(EFFORT_PANEL_HIGH);
+    f.pass(second);
+    f.show(EFFORT_SESSION_SET);
+    for _ in 0..4 {
+        f.pass(second);
+    }
+    assert_eq!((f.chat().error, f.chat().retry), (None, None));
+
+    f.chat().editor.set("/effort high".into());
+    f.chat().refused(NO_ATTACHMENTS, None);
+    let now = f.now;
+    AppState::prepare_slash(f.tab(), now, "/effort high", true);
+    assert_eq!(f.chat().error, None, "Enter retires the line's own earlier refusal");
+}
+
+#[test]
+fn following_an_owned_command_does_not_use_up_the_efforts_gate_deadline() {
+    use crate::view::chat::question::screens::recorded::{PLAIN_IDLE, PLAIN_TYPED};
+    use crate::view::chat::submission::{owned_entered, ready_tests::Live};
+    let mut f = Live::new();
+    f.show(PLAIN_TYPED);
+    let now = f.now;
+    owned_entered(f.tab(), now, "/model sonnet");
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.pass(QUEUE_WAIT * 3);
+    assert!(f.writes().is_empty() && !f.chat().outbox.is_empty());
+    assert_eq!(f.chat().error, None);
+    f.show(PLAIN_IDLE);
+    for _ in 0..3 {
+        f.pass(Duration::from_secs(1));
+    }
+    assert_eq!(f.writes(), [b"/effort".to_vec()]);
+}
+
+#[test]
+fn a_failed_effort_returns_later_text_and_attachments_without_sending_at_the_old_level() {
+    use crate::view::chat::Chip;
+    use crate::view::chat::question::screens::recorded::PLAIN_TYPED;
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.show(PLAIN_TYPED);
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.chat().chips.push(Chip::Path("notes.md".into()));
+    f.send("needs high");
+    f.pass(QUEUE_WAIT * 2);
+    assert!(f.chat().error.is_some());
+    f.pass(Duration::from_secs(1));
+    assert_eq!(f.chat().editor.text, "needs high");
+    assert_eq!(f.chat().chips, [Chip::Path("notes.md".into())]);
+    assert!(f.writes().is_empty());
 }

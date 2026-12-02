@@ -798,6 +798,7 @@ impl AppState {
                 if !shown
                     || !pane.chat.enabled
                     || pane.chat.locked()
+                    || !pane.chat.outbox.is_empty()
                     || pane.chat.gate_retries()
                     || pane.chat.drawer_has_keyboard()
                 {
@@ -977,7 +978,7 @@ impl AppState {
                 // As before /clear: only a refusal the gate retries is waited for. A notice
                 // nothing clears would otherwise hold the handover until its deadline, with the
                 // session already cleared.
-                if !shown || !chat.enabled || chat.locked() || chat.gate_retries() {
+                if !shown || !chat.enabled || chat.locked() || !chat.outbox.is_empty() || chat.gate_retries() {
                     return Step::Wait;
                 }
                 if chat.has_draft() {
