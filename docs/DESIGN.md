@@ -1394,8 +1394,9 @@ above 200K is configured for the model (Claude Code can compact there only with 
 and a transcript can omit `[1m]`); the compaction window's size is not the scale
 (`auto_handover::model_window`). Until 0.1.11 the percentage counted
 from that compaction window, so the owner's 40 % with a 400K `autoCompactWindow` for Opus 5.5 came
-at 160K, said nowhere; it now comes at 400K, and a window started with a percentage set from
-before is told so once (`compact.auto.scaleTold`; the number itself is kept). The page shows
+at 160K, said nowhere; it now comes at 400K, and a window started with a percentage saved by an
+older version is told so once (`compact.auto.scaleTold`; the number itself is kept); a percentage
+chosen in Settings since is on the new scale and marks itself told. The page shows
 where the point lands for a 1M and a 200K model ("Opus 5.5 400K · Sonnet 4.6
 80K"), and the start log and the notices name it the same way ("40% of Opus 5.5's 1M = 400K").
 

@@ -1552,7 +1552,8 @@ impl AppState {
         }
     }
 
-    /// Once, for a handover point set before it counted from the model's whole context (0.1.12):
+    /// Once, for a handover point saved by a version before it counted from the model's whole
+    /// context (0.1.12); a point chosen in Settings since marks itself told (`scale_told`). It
     /// says what the same number means now, and what it meant (owner, 2026-12-02: "keep their
     /// meaning sensible after the change or migrate in a way that says so"). The number itself is
     /// left as it is.

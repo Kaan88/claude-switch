@@ -640,7 +640,12 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         }
         Outcome::Changed { id: SET_AUTO_PERCENT, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&percent) = auto_percents(st).get(i) {
-                update_handover_prefs(st, |prefs| prefs.auto_percent = percent);
+                // Chosen on the new scale: nothing is to be told of the old one
+                // (`tell_handover_scale`).
+                update_handover_prefs(st, |prefs| {
+                    prefs.auto_percent = percent;
+                    prefs.scale_told = true;
+                });
             }
         }
         Outcome::Changed { id: SET_AUTO_SOFT, value: Value::Choice(i) } if !st.config_damaged => {
@@ -795,6 +800,19 @@ mod tests {
         settings_outcome(&mut st, Outcome::Changed { id: SET_AUTO_PERCENT, value: Value::Choice(1) });
         assert_eq!(st.config.compact.auto_percent, Some(40));
         assert_eq!(auto_percents(&st), options, "40% is not duplicated when selected");
+        // Set on the new scale: the notice about the old one is not shown (review of 48f632d).
+        let scratch = crate::testing::Scratch::new("cs-scale-set");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        std::fs::write(roots.config_file(), r#"{"compact": {"auto": {"mode": "automatic"}}}"#).unwrap();
+        st.source = Source::Real(roots.clone());
+        st.config.compact = claude_switch_core::config::load(&roots).compact;
+        settings_outcome(&mut st, Outcome::Changed { id: SET_AUTO_PERCENT, value: Value::Choice(2) });
+        assert_eq!((st.config.compact.auto_percent, st.config.compact.scale_told), (Some(50), true));
+        assert!(claude_switch_core::config::load(&roots).compact.scale_told, "saved");
+        st.info = None;
+        st.tell_handover_scale();
+        assert!(st.info.is_none(), "nothing to tell");
     }
 
     #[test]
