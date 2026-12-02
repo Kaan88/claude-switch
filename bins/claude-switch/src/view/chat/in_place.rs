@@ -434,12 +434,19 @@ impl AppState {
                     changed = true;
                 }
                 Step::RetryAuto => {
+                    const RETRY: &str = "Automatic handover will retry: the old session changed before /clear.";
                     if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
+                        if let Some(t) = self.tabs.get_mut(id) {
+                            let mut card = job
+                                .seen
+                                .progress
+                                .clone()
+                                .unwrap_or_else(|| crate::handover_progress::Card::for_job(&job));
+                            card.stop(RETRY);
+                            t.handover_card = Some(card);
+                        }
                         if self.auto_retry_changed(id, &job.from_session) {
-                            self.toast(
-                                "Automatic handover will retry: the old session changed before /clear.".into(),
-                                now,
-                            );
+                            self.toast(RETRY.into(), now);
                         }
                         changed = true;
                     }
@@ -565,6 +572,12 @@ impl AppState {
                     None if pane.chat.has_draft() || pane.chat.locked() => now < offer.since + OFFER_WAIT,
                     None => {
                         pane.chat.editor.set(offer.job.prompt.clone());
+                        if let Some(card) = &mut tab.handover_card
+                            && card.failure.is_some()
+                            && card.source == from
+                        {
+                            card.destination = Some(new.clone());
+                        }
                         offer.put = Some(new);
                         notices.push(format!(
                             "The conversation of \"{}\" was cleared without its handover. The handover is in the message box: press Send to continue from it, as the handover. It is saved at {}.",
@@ -1563,6 +1576,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_leaves_the_reason_on_the_save_step() {
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("progress-save-fail", now);
+        let Source::Real(roots) = &r.st.source else { unreachable!() };
+        let folder = roots.config_file().parent().unwrap().join("handover");
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        std::fs::write(&folder, "blocks the handover folder").unwrap();
+        assert!(r.st.in_place_tick(now));
+        let card = r.st.progress_card(r.st.tabs.get(r.id).unwrap()).unwrap();
+        assert_eq!(card.current, crate::handover_progress::Phase::Save);
+        assert!(card.done.is_empty());
+        assert_eq!(card.failure.as_deref(), Some(r.notice().as_str()));
+        assert!(r.notice().contains("could not be saved"));
+        assert!(r.tab().in_place.is_none() && r.chat().writes.is_empty());
+    }
+
+    #[test]
     fn review_a_busy_handover_folder_at_tab_close_does_not_destroy_the_paid_summary() {
         let (mut r, _) = Real::auto("busy-on-close", Instant::now());
         let Source::Real(roots) = &r.st.source else { unreachable!() };
@@ -1703,6 +1733,10 @@ mod tests {
         let mut first = job(Stage::Clear, now);
         first.from_session = OLD.into();
         first.cwd = r.root.clone();
+        let mut card = crate::handover_progress::Card::for_job(&first);
+        card.saved_before_start(now);
+        card.percent = Some(46);
+        first.seen.progress = Some(card);
         r.tab().in_place = Some(first);
         r.chat().last_output = Some(now - super::super::QUIET);
 
@@ -1725,6 +1759,12 @@ mod tests {
         r.st.marks.set_parent(&child, &parent);
         r.st.in_place_tick(now);
         assert_eq!(r.stage(), Some(Stage::Prompt));
+        let progress = r.st.progress_card(r.st.tabs.get(r.id).unwrap()).unwrap();
+        use crate::handover_progress::Phase;
+        assert_eq!(progress.current, Phase::Send);
+        assert_eq!(progress.done.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Phase::Save, Phase::Fresh]);
+        assert!(progress.done[1].1.is_some());
+        assert_eq!(r.st.marks.completed_handover(NEW), None);
         // Linked and named as soon as the new id is known, before the first message, so a crash
         // from here on keeps the chain; the `/rename` waits for the first turn.
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
@@ -1760,6 +1800,8 @@ mod tests {
         assert!(r.chat().writes.iter().any(|w| w == b"\r"), "{error:?}");
         assert!(r.chat().first_sent, "the gate counts it as the new chat's first message");
         assert!(r.st.in_place_tick(now));
+        assert_eq!(r.st.marks.completed_handover(NEW), Some((OLD, Some(46))));
+        assert!(r.st.progress_card(r.st.tabs.get(r.id).unwrap()).is_none());
         let tab = r.tab();
         assert!(tab.in_place.is_none(), "done");
         let rename = tab.cli_rename.clone().unwrap();
@@ -1792,6 +1834,12 @@ mod tests {
         assert!(r.chat().writes.iter().any(|w| w == b"\r"));
         assert!(!r.st.send_cli_rename(now));
         assert!(r.tab().cli_rename.is_none(), "taken");
+        list_old(&mut r);
+        let index = r.st.by_id[OLD];
+        r.st.open_handover_source(index);
+        assert_eq!(r.st.selected.as_deref(), Some(OLD));
+        assert!(r.st.details_shown() && r.st.details_scroll.conversation);
+        assert_eq!(r.st.details_reader.as_ref().unwrap().id, OLD);
     }
 
     /// A handover the skill `/switch-handover:switch-compact` started, typed in the terminal drawer
@@ -2200,6 +2248,7 @@ mod tests {
                 stamp: crate::auto_handover::stamp(&file).unwrap(),
                 text: "## Goal\n\nA good summary.".into(),
             });
+            job.seen.progress = Some(crate::handover_progress::Card::for_job(&job));
             r.tab().in_place = Some(job);
             r.tab().auto.done = Some(OLD.into());
             r.chat().last_output = Some(now - super::super::QUIET);
@@ -2264,6 +2313,9 @@ mod tests {
         let job = r.tab().in_place.as_ref().unwrap();
         assert_eq!((job.stage, job.pending_auto.is_none(), &job.saved), (Stage::Clear, true, &saved[0]));
         assert!(job.prompt.contains("A good summary."));
+        let card = job.seen.progress.as_ref().unwrap();
+        assert_eq!(card.current, crate::handover_progress::Phase::Fresh);
+        assert_eq!(card.done[0].0, crate::handover_progress::Phase::Save);
         assert!(!r.st.in_place_tick(now + Duration::from_secs(1)), "still waiting for the gate's retry");
         assert!(r.tab().in_place.is_some());
         assert!(r.st.in_place_tick(now + crate::handover_in_place::CLEAR_WAIT), "the deadline stops it");
@@ -2374,6 +2426,10 @@ mod tests {
         assert!(r.st.take_auto_handover(now).is_some());
         assert!(r.st.take_auto_handover(now + Duration::from_secs(60)).is_some());
         assert!(r.st.auto_summary_pending() && r.saved().is_empty());
+        use crate::handover_progress::Phase;
+        let card = r.st.rollover_card(r.st.tabs.get(id).unwrap(), OLD).unwrap();
+        assert_eq!(card.current, Phase::Summary);
+        assert!(card.done.is_empty() && card.waiting.is_some());
         // The identity never settles: at the end of the hold it is saved and named.
         assert_eq!(r.st.take_auto_handover(now + Duration::from_secs(90)), None);
         assert!(!r.st.auto_summary_pending());
@@ -2382,6 +2438,11 @@ mod tests {
         assert!(r.notice().contains("could not be verified") && r.notice().contains(&saved[0].display().to_string()));
         assert_eq!(r.st.auto_retries(id), 0, "no retry for an unchanged session");
         assert!(r.tab().auto.ask);
+        let reason = r.notice();
+        let card = r.tab().handover_card.as_ref().unwrap();
+        assert_eq!(card.done.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(), [Phase::Summary, Phase::Save]);
+        assert_eq!(card.current, Phase::Fresh);
+        assert_eq!(card.failure.as_deref(), Some(reason.as_str()));
 
         // The tab closed (here: moved on) with the session unchanged: saved and named, too.
         r.tab().apply_live_identity(Some(OLD));
@@ -2697,6 +2758,10 @@ mod tests {
         assert!(r.tab().in_place.is_none() && r.tab().cli_rename.is_none());
         assert_eq!(r.st.marks.handed_over_to(OLD), None, "never marked handed over");
         assert!(r.notice().contains("send was cancelled"), "{}", r.notice());
+        let stopped = r.st.progress_card(r.st.tabs.get(r.id).unwrap()).unwrap();
+        assert_eq!(stopped.current, crate::handover_progress::Phase::Send);
+        assert_eq!(stopped.failure.as_deref(), Some(r.notice().as_str()));
+        assert!(r.st.marks.completed_handover(NEW).is_none());
 
         // A handover still queued when its job stops leaves the queue and stays in the box: it
         // must not go by itself after the notice said nothing else was sent.

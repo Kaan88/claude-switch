@@ -1157,7 +1157,11 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     let id = tab(&mut app).id;
     tab(&mut app).resume_id = Some(SID.into());
     let saved = std::env::temp_dir().join("jm-handover-in-place.md");
-    tab(&mut app).in_place = Some(handover_job(&saved));
+    let mut handover = handover_job(&saved);
+    let mut card = crate::handover_progress::Card::for_job(&handover);
+    card.saved_before_start(handover.since);
+    handover.seen.progress = Some(card);
+    tab(&mut app).in_place = Some(handover);
     // A turn runs: no /clear under it.
     tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("busy");
     AppState::chat_send(tab(&mut app), Instant::now(), false);
@@ -1199,6 +1203,14 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
             pane.model.collect();
         }
         app.in_place_tick(Instant::now());
+        if let Some(job) = &tab(&mut app).in_place
+            && job.stage == Stage::Prompt
+        {
+            let card = job.seen.progress.as_ref().unwrap();
+            assert_eq!(card.current, crate::handover_progress::Phase::Send);
+            assert_eq!(card.done.last().unwrap().0, crate::handover_progress::Phase::Fresh);
+            assert!(app.marks.completed_handover(new).is_none());
+        }
         // Claude Code answers `/effort ultracode off` at once, and `get_settings` after its turn.
         let (said, asked) = sent_split(&fake);
         for (uuid, text) in &said {
@@ -1225,6 +1237,7 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(tab(&mut app).in_place.is_none(), "done");
+    assert_eq!(app.marks.completed_handover(new), Some((SID, None)));
     let _ = std::fs::remove_dir_all(&config);
     first
 }

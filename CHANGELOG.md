@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Chat shows a handover as it happens.** A card at the end of the old conversation follows
+  the summary, saved file, fresh session and first message. If a step stops, its reason stays
+  until dismissed. A completed handover leaves a divider at the start of the new conversation.
+  **Open** there shows the old transcript when it is still available.
 - **JSON mode: Chat can talk to Claude Code directly.** Settings › Chat › "Directly (JSON)" runs a
   Chat tab's Claude Code over its stream protocol instead of reading its terminal. Off by default; it
   becomes the default only when fully built. It has a queue with Cancel and Send now, Stop that ends
@@ -28,12 +32,6 @@
   tab takes Claude Code's session title; a permission request declined because its tab was closed is
   explained when the tab opens again.
 - **Usage warnings come once.** A reset time that moves by a second no longer counts as a new window.
-
-- Worker task cards in Session view and Chat show the worker, effort and job label. Click the
-  detail line to see the directory, timing, status, result preview and available actions.
-
-- JSON Chat now accepts Claude Code versions that passed the published compatibility check,
-  including 2.1.334. Withdrawn versions are refused even if their recordings shipped with Switch.
 
 - **The worker bridge's new names.** The bridge (now `claude-workers`, version 4.0.0) moved its worker
   list to `.config\claude-workers\workers.json` and its job folder to `%TEMP%\claude-workers`. The Workers

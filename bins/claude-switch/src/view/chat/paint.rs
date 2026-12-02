@@ -34,8 +34,28 @@ impl AppState {
         // The goal Switch keeps for the session has its chip in the row the running shells' has.
         let limit = self.config.chat.goal_nudges;
         let goal = self.tabs.shown().and_then(|t| t.goal.as_ref()).map(|goal| super::goal::line(goal, limit));
+        let cut = self
+            .tabs
+            .shown()
+            .map(|tab| {
+                let card = self.progress_card(tab);
+                let id = tab.pane.as_ref().and_then(|p| p.pinned_id());
+                let before = card.as_ref().is_some_and(|c| {
+                    Some(c.source.as_str()) != id && c.destination.as_deref().is_some_and(|s| Some(s) == id)
+                });
+                let divider = id.and_then(|id| self.marks.completed_handover(id)).map(|(source, percent)| {
+                    let at = percent.map_or_else(String::new, |p| format!(" at {p}%"));
+                    let short: String = source.chars().take(8).collect();
+                    let open = self.by_id.get(source).copied();
+                    let separator = if open.is_some() { " ·" } else { "" };
+                    (format!("Handed over{at} · from session {short}{separator}"), open)
+                });
+                crate::view::ui::Cut { card, before, divider, in_place: tab.in_place.is_some() }
+            })
+            .unwrap_or_default();
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return Rect::default() };
         let chat = &mut pane.chat;
+        pane.ui.cut = cut;
         chat.goal_line = goal;
         chat.shell_count = pane.model.running_shells();
         // The panel opens when it has a first section to show and closes when none is left,
@@ -70,7 +90,7 @@ impl AppState {
         chat.laid_lines = lines;
         let left = composer::left_group(&composer::chips_of(&self.config.chat));
         // A session with no message yet has its box in the middle, under a greeting.
-        let welcome = chat.welcome(&pane.model);
+        let welcome = chat.welcome(&pane.model) && pane.ui.cut.card.is_none() && pane.ui.cut.divider.is_none();
         // The composer and the cards go on the conversation's reading column.
         pane.ui.set_chat_reading(reading);
         let main_w = (area.w - Layout::panel_width(area, panel, reveal)).max(0.0);
@@ -317,7 +337,8 @@ impl AppState {
             // "Run in background" on the command's line: the same click as the card's button.
             self.hits.push((r, Target::Chat(Control::Question(super::question::Hit::Background))));
         }
-        frame.0 = pane.ui.scroll_deadline();
+        self.hits.extend(pane.ui.cut_hits.iter().map(|(r, c)| (*r, Target::Chat(*c))));
+        frame.0 = pane.ui.scroll_deadline().into_iter().chain(pane.ui.cut_deadline).min();
         if pane.ui.animating() && motion {
             frame.1 = Some(l.conversation);
         }

@@ -73,6 +73,8 @@ pub enum Control {
     GoalToggle,
     /// Send now on the messages waiting in Claude Code's queue.
     SendQueued,
+    OpenHandover(usize),
+    DismissHandover(Instant),
     /// A JSON tab's queued message `n` as the last frame drew it: Send now, or Cancel.
     QueuedNow(usize),
     QueuedCancel(usize),
@@ -939,6 +941,13 @@ impl AppState {
                     super::question::press(tab, cx.now(), hit);
                 }
                 return self.arm_chat_tick(cx);
+            }
+            Control::OpenHandover(index) => return self.open_handover_source(index),
+            Control::DismissHandover(since) => {
+                if let Some(t) = self.tabs.shown_mut() {
+                    t.handover_card.take_if(|c| c.since == since && c.failure.is_some());
+                }
+                return;
             }
             Control::SendQueued => {
                 // As Send: read the newest screen before the checks.

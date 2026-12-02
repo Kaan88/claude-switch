@@ -199,11 +199,20 @@ fn cancel_or_escape_parks_the_review_in_the_strip_and_review_brings_it_back() {
 #[test]
 fn cancel_stops_the_worker_and_a_failure_shows_its_reason_and_retries() {
     let mut st = app();
+    let session = st.sessions[0].id.clone();
+    let tab = st.tabs.open(
+        crate::tabs::NewTab { label: "Summary".into(), color: [0; 3], session: Some(session.clone()), account: None },
+        crate::term::Term::empty((40, 8)),
+    );
+    st.tabs.get_mut(tab).unwrap().resume_id = Some(session);
     ask(&mut st, 0);
     let (_keep, rx) = std::sync::mpsc::channel();
     make(&mut st, rx);
     let id = st.compact.jobs.list[0].id;
     st.handover_act(id, Act::Cancel, Instant::now());
+    let card = st.tabs.get(tab).unwrap().handover_card.as_ref().unwrap();
+    assert_eq!(card.current, crate::handover_progress::Phase::Summary);
+    assert!(card.failure.as_ref().unwrap().contains("canceled"));
     assert!(st.compact.jobs.list.is_empty());
     assert!(st.toasts.find(|t| t.contains("canceled")).is_some());
     let deadline = Instant::now() + Duration::from_secs(5);

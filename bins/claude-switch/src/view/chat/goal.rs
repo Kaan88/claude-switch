@@ -1332,7 +1332,7 @@ impl AppState {
         if now >= since + ASK_WAIT {
             // It could not be sent in time (Chat off, a draft left in the box, the window busy):
             // the rollover goes on without a note, as the fixed mode would have (review F5).
-            tab.auto.note = Some(Note::Ready { session, note: None });
+            tab.auto.note = Some(Note::Ready { session, note: None, elapsed: None });
             tab.auto.stamp_again();
             return true;
         }

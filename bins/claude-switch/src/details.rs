@@ -19,6 +19,7 @@ pub struct Scroll {
     pub area: Rect,
     pub offset: f32,
     max: f32,
+    pub(crate) conversation: bool,
 }
 
 impl Scroll {
@@ -177,6 +178,11 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, false);
     }
     p.restore(old);
+    if std::mem::take(&mut st.details_scroll.conversation) && offset != st.details_scroll.max {
+        st.details_scroll.offset = st.details_scroll.max;
+        st.hits.truncate(first_hit);
+        draw(st, p, area);
+    }
 }
 
 /// The details conversation's height in a pane `h` tall: the pane less the room of its heading,

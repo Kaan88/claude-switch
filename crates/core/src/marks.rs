@@ -214,6 +214,21 @@ impl Marks {
         self.data["sessions"][id]["name"].as_str().filter(|name| !name.is_empty())
     }
 
+    /// Early links can belong to interrupted handovers. Only a confirmed cut has this mark.
+    pub fn completed_handover(&self, id: &str) -> Option<(&str, Option<u8>)> {
+        let done = &self.data["sessions"][id]["completedHandover"];
+        let from = done["from"].as_str()?;
+        self.parent(id)?
+            .eq_ignore_ascii_case(from)
+            .then(|| (from, done["percent"].as_u64().filter(|&p| p <= 100).map(|p| p as u8)))
+    }
+
+    pub fn complete_handover(&mut self, id: &str, from: &str, percent: Option<u8>) {
+        if self.parent(id).is_some_and(|p| p.eq_ignore_ascii_case(from)) {
+            self.set("sessions", id, "completedHandover", json!({"from": from, "percent": percent}));
+        }
+    }
+
     pub fn handover_from(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["handoverFrom"].as_str()
     }
@@ -331,6 +346,10 @@ impl Marks {
         crate::launch::validate_session_id(id).is_ok()
             && self.data["sessions"][id].get("handoverLaunchName").is_none()
             && self.set("sessions", id, "handoverLaunchName", json!({"name": name, "at": now_ms}))
+    }
+
+    pub fn set_launch_percent(&mut self, id: &str, percent: u8) {
+        self.set("sessions", id, "launchPercent", json!(percent));
     }
 
     pub fn clear_handover_launch_name(&mut self, id: &str) {
@@ -473,6 +492,11 @@ impl Marks {
         {
             next.pin(old, Path::new(""), false);
         }
+        if let Some(parent) = self.parent(id) {
+            let percent = self.data["sessions"][id]["launchPercent"].as_u64().and_then(|p| u8::try_from(p).ok());
+            next.complete_handover(id, parent, percent);
+        }
+        next.clear_session_key(id, "launchPercent");
         next.clear_session_key(id, "pendingPinFile");
         next.write_locked(&path)?;
         *self = next;

@@ -1084,6 +1084,35 @@ session, writes only to temp, and appends a few updates without starting Claude 
 
 ## Handover
 
+### Progress in Chat
+
+The [handover card](screenshots/handover-progress.png) sits after the old transcript and moves
+to the start of the fresh transcript when Switch follows it. The current step uses the palette's
+spinner. A visible live card asks for one redraw per second. Checks record milestones and show
+the elapsed time when Switch witnessed the start. Queued handovers and a first message waiting
+for the user's Enter have a stationary indicator.
+
+* An automatic handover can wait for the background scan or for a requested rollover note.
+  Switch checks off the scan when it reports clear and the handover starts. A received note
+  counts when the watcher takes its actual text for the summary. A timeout can proceed without it.
+* The summary step covers reading the transcript and running the compact model. The manual
+  workflow shows the writing job until review. An automatic summary advances when Switch
+  takes a usable result. The save step includes waiting for the gate that lets Switch save it.
+  A reviewed file already on disk has a check without a duration.
+* In terminal and JSON tabs, the fresh-session check requires the handover to follow its
+  destination after `/clear`. The first-message step ends on the terminal gate's own successful
+  Enter or the JSON transport's successful send. Permission to read a long note establishes
+  neither a successful read nor an answer, so neither is a milestone. Short notes travel inline.
+* A stopped handover keeps the failing step and the same reason as its notice. Dismissing the
+  card leaves the existing draft recovery and retry behaviour available.
+* The divider belongs to the destination's first page of messages. Its completion mark in
+  `marks.json` records the source ID and, for an automatic handover, its sampled percentage.
+  The early continuation link alone is insufficient after a crash. Older links without
+  completion evidence produce no divider. **Open** selects the source in Sessions and shows its
+  read-only conversation while it is still indexed.
+* With **A new tab**, the source shows preparation. The destination gets its divider when
+  the session scan finds the reserved ID at the expected transcript path.
+
 **Compact and open** reads a full sequential snapshot through the existing JSONL decoder with no
 subagent files. A local reducer collects prompts and timestamps, the latest known task list,
 Write/Edit paths, the last 15 shell calls, and six recent turns. A prompt is capped at 4,000 Unicode

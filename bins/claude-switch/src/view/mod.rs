@@ -434,7 +434,10 @@ impl AppState {
             return false;
         }
         self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| {
-            [pane.ui.scroll_deadline(), pane.chat.details.visibility.deadline()].into_iter().flatten().any(|d| d <= now)
+            [pane.ui.scroll_deadline(), pane.chat.details.visibility.deadline(), pane.ui.cut_deadline]
+                .into_iter()
+                .flatten()
+                .any(|d| d <= now)
         })
     }
     pub fn session_visible(&self, width: f32) -> bool {

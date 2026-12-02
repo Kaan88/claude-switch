@@ -3790,7 +3790,7 @@ fn an_ask_that_cannot_be_sent_gives_way_to_the_rollover_without_a_note() {
     assert!(!rollover_tick(&mut f, SECOND) && f.writes().is_empty());
     assert!(matches!(f.tab().auto.note, Some(Note::Ask { .. })));
     assert!(rollover_tick(&mut f, ASK_WAIT));
-    assert_eq!(f.tab().auto.note, Some(Note::Ready { session: OLD.into(), note: None }));
+    assert_eq!(f.tab().auto.note, Some(Note::Ready { session: OLD.into(), note: None, elapsed: None }));
     assert!(f.writes().is_empty());
 }
 

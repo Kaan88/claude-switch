@@ -10,6 +10,7 @@
 //! the user sent nothing since the handover was made. With a new tab chosen it opens the new
 //! chat in the same account instead. Either way the new session is linked to the old one
 //! (handover provenance), never forked, and the old session is marked handed over.
+use crate::handover_progress::{Card, Phase as HandoverPhase};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -94,10 +95,21 @@ pub(crate) enum Note {
     /// Asked: the answer is the turn that starts at or past `from` in the transcript.
     Asked { session: String, from: u64, at: Instant },
     /// The note to put on top (`None`: the agent gave none, the handover goes as it is).
-    Ready { session: String, note: Option<String> },
+    Ready { session: String, note: Option<String>, elapsed: Option<Duration> },
 }
 
 impl Note {
+    /// An unsolicited marker or hook answer has no observed start time.
+    fn received(previous: Option<&Note>, sample: &Sample, note: Option<String>, now: Instant) -> Self {
+        let elapsed = match previous.filter(|p| p.session() == sample.session && note.is_some()) {
+            Some(Note::Asked { at, from, .. }) if sample.ended && sample.turn.is_some_and(|turn| turn >= *from) => {
+                Some(now.saturating_duration_since(*at))
+            }
+            Some(Note::Ready { note: was, elapsed, .. }) if was == &note => *elapsed,
+            _ => None,
+        };
+        Self::Ready { session: sample.session.clone(), note, elapsed }
+    }
     pub(crate) fn session(&self) -> &str {
         match self {
             Note::Ask { session, .. }
@@ -135,6 +147,7 @@ fn read_account_settings(cli_dir: &std::path::Path) -> serde_json::Value {
 }
 
 struct Making {
+    card: Card,
     tab: u64,
     session: Session,
     from: String,
@@ -1037,6 +1050,7 @@ pub(crate) fn log_handover(
 /// read again at log time they would show a later, correct state, not the one that fired (F25).
 #[derive(Clone, Debug)]
 pub(crate) struct Decided {
+    background_wait: Option<Duration>,
     session: String,
     context: u64,
     window: u64,
@@ -1089,7 +1103,11 @@ fn handover_line(
     };
     let limits = cli_dir.map(|dir| account_limits(dir, model.as_deref())).unwrap_or_default();
     let (window, at) = point(model.as_deref(), context, &limits, set);
-    decided_line(how, &Decided { session: session.to_owned(), context, window, at, ended, model }, set)
+    decided_line(
+        how,
+        &Decided { session: session.to_owned(), context, window, at, ended, model, background_wait: None },
+        set,
+    )
 }
 
 /// Whether this sample calls for a handover now.
@@ -1321,7 +1339,7 @@ fn rollover_due(
         Decision::Roll { percent, note } => {
             // Only a note that will be used is kept: a kept note holds the goal.
             if automatic && note.is_some() {
-                tab.auto.note = Some(Note::Ready { session, note });
+                tab.auto.note = Some(Note::received(tab.auto.note.as_ref(), sample, note, now));
             }
             (Some(percent), false)
         }
@@ -1341,7 +1359,7 @@ fn rollover_due(
                     .answer
                     .as_deref()
                     .and_then(|text| rollover::marker(text).map_or_else(|| rollover::note(text), |m| m.note));
-                tab.auto.note = Some(Note::Ready { session, note });
+                tab.auto.note = Some(Note::received(tab.auto.note.as_ref(), sample, note, now));
                 (Some(percent), true)
             }
             Some(Note::Asked { from, at, .. }) => {
@@ -1353,7 +1371,7 @@ fn rollover_due(
                         .as_deref()
                         .filter(|_| answered)
                         .and_then(|text| rollover::marker(text).map_or_else(|| rollover::note(text), |m| m.note));
-                    tab.auto.note = Some(Note::Ready { session, note });
+                    tab.auto.note = Some(Note::received(tab.auto.note.as_ref(), sample, note, now));
                     (Some(percent), true)
                 } else {
                     // Looked at again at the next poll, also when the transcript stays as it is.
@@ -1783,6 +1801,12 @@ impl AppState {
             }
             changed |= asked;
             if let Some(percent) = due {
+                let waited = tab
+                    .auto
+                    .background
+                    .as_ref()
+                    .filter(|w| w.session == sample.session)
+                    .map(|w| now.saturating_duration_since(w.until - BACKGROUND_WAIT));
                 let decide = if automatic {
                     tab.auto.wait_for_background(&sample.session, sample.background, now)
                 } else {
@@ -1792,6 +1816,7 @@ impl AppState {
                 changed |= status != tab.auto.background_status(Some(&sample.session));
                 let tab = self.tabs.get_mut(sample.tab).unwrap();
                 tab.auto.decided = Some(Decided {
+                    background_wait: waited.filter(|_| matches!(sample.background, Background::Clear)),
                     session: sample.session.clone(),
                     context: sample.context,
                     window: band.window,
@@ -1827,6 +1852,34 @@ impl AppState {
 
     fn wants_auto(&self, tab: u64) -> bool {
         self.config.compact.auto == AutoHandover::Automatic && self.tabs.get(tab).is_some_and(|t| !t.auto.ask)
+    }
+
+    pub(crate) fn rollover_card(&self, tab: &crate::tabs::Tab, id: &str) -> Option<Card> {
+        if let Some(making) = &self.compact.auto.making
+            && making.tab == tab.id
+            && making.session.id == id
+        {
+            let mut card = making.card.clone();
+            if making.held.is_some() || making.partial.is_some() {
+                card.waiting = Some("Waiting to verify the summary against the session");
+            }
+            return Some(card);
+        }
+        if (tab.auto.background.is_none() && tab.auto.note.is_none()) || !watching(tab) || !self.auto_can_run(tab.id) {
+            return None;
+        }
+        if let Some(w) = &tab.auto.background
+            && w.session == id
+        {
+            let mut card = Card::new(id, HandoverPhase::Background, w.until - BACKGROUND_WAIT);
+            card.waiting = w.paused.then_some(w.why);
+            return Some(card);
+        }
+        match tab.auto.note.as_ref().filter(|note| note.session() == id)? {
+            Note::Ask { since, .. } | Note::Sending { since, .. } => Some(Card::new(id, HandoverPhase::Note, *since)),
+            Note::Asked { at, .. } => Some(Card::new(id, HandoverPhase::Note, *at)),
+            Note::Ready { .. } => None,
+        }
     }
 
     fn auto_can_run(&self, tab: u64) -> bool {
@@ -1894,13 +1947,12 @@ impl AppState {
     fn start_auto_handover(&mut self, tab: u64, session: Session, account: String, percent: u8, sampled: Stamp) {
         let Source::Real(roots) = &self.source else { return };
         let roots: Roots = roots.clone();
-        let (note, decided) = self.tabs.get_mut(tab).map_or((None, None), |t| {
-            let note = match t.auto.note.take() {
-                Some(Note::Ready { session: of, note }) if of.eq_ignore_ascii_case(&session.id) => note,
-                _ => None,
-            };
-            (note, t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id)))
-        });
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        let (note, elapsed) = match t.auto.note.take() {
+            Some(Note::Ready { session: of, note, elapsed }) if of.eq_ignore_ascii_case(&session.id) => (note, elapsed),
+            _ => (None, None),
+        };
+        let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id));
         let how = if note.is_some() { "automatic, with the agent's rollover note" } else { "automatic" };
         let set = self.config.compact.auto_percent;
         match &decided {
@@ -1910,9 +1962,20 @@ impl AppState {
                 log_handover(&roots, how, &session, cli_dir.as_deref(), set);
             }
         }
+        let mut card = Card::new(&session.id, HandoverPhase::Summary, Instant::now());
+        card.percent = Some(percent);
+        if note.is_some() {
+            card.done.push((HandoverPhase::Note, elapsed));
+        }
+        if let Some(wait) = decided.and_then(|d| d.background_wait) {
+            card.done.push((HandoverPhase::Background, Some(wait)));
+        }
         let program = match crate::compact_runner::opencode() {
             Ok(program) => program,
-            Err(e) => return self.auto_failed(tab, &session.id, &e),
+            Err(e) => {
+                t.handover_card = Some(card);
+                return self.auto_failed(tab, &session.id, &e);
+            }
         };
         let model = self.config.compact.model.clone();
         let from = self.title_of(&session).to_owned();
@@ -1942,11 +2005,26 @@ impl AppState {
                 } else {
                     format!("Context at {percent}%: making a handover for a new chat…")
                 };
-                self.compact.auto.making =
-                    Some(Making { tab, session, from, account, stamp: sampled, job, held: None, partial: None, note });
+                self.compact.auto.making = Some(Making {
+                    card,
+                    tab,
+                    session,
+                    from,
+                    account,
+                    stamp: sampled,
+                    job,
+                    held: None,
+                    partial: None,
+                    note,
+                });
                 self.toast(toast, Instant::now());
             }
-            Err(_) => self.auto_failed(tab, &session.id, "Could not start the handover worker."),
+            Err(_) => {
+                if let Some(t) = self.tabs.get_mut(tab) {
+                    t.handover_card = Some(card);
+                }
+                self.auto_failed(tab, &session.id, "Could not start the handover worker.");
+            }
         }
     }
 
@@ -1954,10 +2032,9 @@ impl AppState {
     /// tab still runs with Claude Code's compaction off.
     fn auto_failed(&mut self, tab: u64, session: &str, why: &str) {
         self.auto_ask_again(tab, session);
-        self.warn(
-            "Automatic handover failed",
-            format!("{why} Compaction stays off in this tab, so Switch asks with the handover dialog instead."),
-        );
+        let text = format!("{why} Compaction stays off in this tab, so Switch asks with the handover dialog instead.");
+        self.stop_handover_card(tab, &text);
+        self.warn("Automatic handover failed", text);
     }
 
     /// Watch `session` in `tab` again, asking first.
@@ -2038,31 +2115,51 @@ impl AppState {
                 return Some((now + look).min(since + hold));
             }
         }
-        let Making { tab, session, from, account, stamp: sampled, job, note, .. } = self.compact.auto.making.take()?;
+        let Making { tab, session, from, account, stamp: sampled, job, note, card, .. } =
+            self.compact.auto.making.take()?;
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.handover_card = Some(card);
+        }
         let result = job.take().unwrap_or_else(|| Err("The handover worker stopped.".into()));
         let result = result.map(|made| made.map(|(text, basis)| (rollover::compose(note.as_deref(), &text), basis)));
         let result = match result {
             // Nothing was summarized yet: sample again at no cost.
             Ok(None) => {
+                self.stop_handover_card(
+                    tab,
+                    "The session changed before the summary was made. Switch will sample it again.",
+                );
                 self.auto_retry(tab, &session.id);
                 return None;
             }
             Ok(Some(_)) if !covers(&session.file, sampled) => {
+                self.stop_handover_card(
+                    tab,
+                    "The session changed while its summary was made. Switch will sample it again.",
+                );
                 self.auto_retry_changed(tab, &session.id);
                 return None;
             }
-            Ok(Some((text, basis))) => match self.auto_blocked(tab, &session.id) {
-                Some(why) => {
-                    self.auto_kept(tab, &session.id, why, &text);
-                    return None;
+            Ok(Some((text, basis))) => {
+                if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
+                    card.advance(HandoverPhase::Save, now);
                 }
-                None => self.open_auto_handover(&session, &from, &account, &text, basis, sampled),
-            },
+                match self.auto_blocked(tab, &session.id) {
+                    Some(why) => {
+                        self.auto_kept(tab, &session.id, why, &text);
+                        return None;
+                    }
+                    None => self.open_auto_handover(tab, &session, (&from, &account), &text, basis, sampled),
+                }
+            }
             Err(why) => Err(why),
         };
         match result {
             Ok(true) => {}
             Ok(false) => {
+                if let Some(t) = self.tabs.get_mut(tab) {
+                    t.handover_card = None;
+                }
                 self.toast("Handed over: the new chat continues from a summary.".into(), Instant::now());
             }
             Err(e) => self.auto_failed(tab, &session.id, &e),
@@ -2078,9 +2175,20 @@ impl AppState {
         while job.running() {
             std::thread::sleep(Duration::from_millis(2));
         }
+        let card = Card::new(&session.id, HandoverPhase::Summary, Instant::now());
         let (from, account) = (session.title.clone(), "main".to_owned());
-        self.compact.auto.making =
-            Some(Making { tab, session, from, account, stamp: sampled, job, held: None, partial: None, note: None });
+        self.compact.auto.making = Some(Making {
+            card,
+            tab,
+            session,
+            from,
+            account,
+            stamp: sampled,
+            job,
+            held: None,
+            partial: None,
+            note: None,
+        });
     }
 
     #[cfg(test)]
@@ -2144,7 +2252,15 @@ impl AppState {
             _ => Err("there is no handover folder".into()),
         };
         let text = match saved {
-            Ok(file) => crate::handover_in_place::failure_text(why, &file),
+            Ok(file) => {
+                if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut())
+                    && card.current == HandoverPhase::Save
+                    && card.failure.is_none()
+                {
+                    card.advance(HandoverPhase::Fresh, Instant::now());
+                }
+                crate::handover_in_place::failure_text(why, &file)
+            }
             Err(e) => {
                 self.compact.unsaved.push((session.into(), text.into()));
                 crate::handover_in_place::failure_text(
@@ -2153,14 +2269,15 @@ impl AppState {
                 )
             }
         };
+        self.stop_handover_card(tab, &text);
         self.warn("Automatic handover did not continue", text);
     }
 
     fn open_auto_handover(
         &mut self,
+        source_tab: u64,
         session: &Session,
-        from: &str,
-        account: &str,
+        (from, account): (&str, &str),
         text: &str,
         basis: u64,
         sampled: Stamp,
@@ -2176,6 +2293,10 @@ impl AppState {
         }
         let saved =
             compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+        let percent = self.tabs.get_mut(source_tab).and_then(|t| t.handover_card.as_mut()).and_then(|card| {
+            card.advance(HandoverPhase::Fresh, Instant::now());
+            card.percent
+        });
         let agent = self.config.compact.default_agent.clone().filter(|default| {
             let found = claude_switch_core::account(&self.config, account)
                 .map(|target| crate::compact_dialog::agents::discover(&roots, target, &session.cwd, || false))
@@ -2192,7 +2313,7 @@ impl AppState {
             &saved,
         )?
         .with_agent(agent.as_deref())?;
-        self.open_handover_tab(request)?;
+        self.open_handover_tab_at(request, percent)?;
         Ok(false)
     }
 }
@@ -2547,7 +2668,11 @@ ROLLOVER: READY"
         assert_eq!(step(tab, &at("Parser done; next the writer.", 600), true, now), (Some(95), true));
         assert_eq!(
             tab.auto.note,
-            Some(Note::Ready { session: "s".into(), note: Some("Parser done; next the writer.".into()) })
+            Some(Note::Ready {
+                session: "s".into(),
+                note: Some("Parser done; next the writer.".into()),
+                elapsed: Some(Duration::ZERO)
+            })
         );
         tab.auto.note = Some(Note::Asked { session: "s".into(), from: 500, at: now });
         assert_eq!(
@@ -2564,7 +2689,10 @@ ROLLOVER: READY",
             ),
             (Some(95), false)
         );
-        assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: Some("Writer next.".into()) }));
+        assert_eq!(
+            tab.auto.note,
+            Some(Note::Ready { session: "s".into(), note: Some("Writer next.".into()), elapsed: Some(Duration::ZERO) })
+        );
         // No answer in time: on without a note.
         tab.auto.note = Some(Note::Asked { session: "s".into(), from: 500, at: now });
         assert_eq!(
@@ -2573,7 +2701,7 @@ ROLLOVER: READY",
             "running"
         );
         assert_eq!(step(tab, &at("Done.", 10), true, now + NOTE_WAIT), (Some(95), true));
-        assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: None }));
+        assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: None, elapsed: None }));
         // A marker inside the window (90% of the threshold) brings it forward, with the note.
         tab.auto.note = None;
         let early = Sample {
@@ -2586,7 +2714,10 @@ ROLLOVER: READY",
             )
         };
         assert_eq!(step(tab, &early, true, now), (Some(86), false));
-        assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: Some("Half done.".into()) }));
+        assert_eq!(
+            tab.auto.note,
+            Some(Note::Ready { session: "s".into(), note: Some("Half done.".into()), elapsed: None })
+        );
         // Below the window it says nothing.
         tab.auto.note = None;
         assert_eq!(step(tab, &Sample { context: 80_000, ..early }, true, now), (None, false));
@@ -2610,7 +2741,10 @@ ROLLOVER: READY",
         };
         let due = rollover::Decision::AskNote { percent: 41 };
         assert_eq!(rollover_due(tab, &answered, due, (true, true), Instant::now()), (Some(41), true));
-        assert_eq!(tab.auto.note, Some(Note::Ready { session: "s".into(), note: Some("Writer next.".into()) }));
+        assert_eq!(
+            tab.auto.note,
+            Some(Note::Ready { session: "s".into(), note: Some("Writer next.".into()), elapsed: None })
+        );
         assert_eq!(tab.auto.hook_ask, None);
     }
 
@@ -2647,6 +2781,7 @@ ROLLOVER: READY",
         assert!(line.contains("(Claude Code's point, 950K of 1M)"), "{line}");
         // An automatic start logs the sample it was decided on, not a later read (review F25).
         let decided = Decided {
+            background_wait: None,
             session: "s4".into(),
             context: 380_000,
             window: 1_000_000,

@@ -597,13 +597,21 @@ impl Compact {
             return Ok(());
         };
         compact_open::validate_prompt(&self.preview.text)?;
-        let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+        use crate::handover_progress::Phase as Step;
+        let saved = match compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref()) {
+            Ok(saved) => saved,
+            Err(why) => {
+                st.stopped_attempt(&self.session.id, Step::Save, now, &why);
+                return Err(why);
+            }
+        };
         let basis = self.data.as_ref().map(|data| data.basis());
         if let (Some(tab), Some(basis)) = (st.in_place_target(&self.session.id, Some(account)), basis) {
             self.saved = Some(saved.clone());
             let names = (self.name.clone(), name);
             let text = self.preview.text.clone();
-            st.continue_in_place(tab, &self.session.clone(), names, &text, (saved, basis))?;
+            st.continue_in_place(tab, &self.session, names, &text, (saved, basis))
+                .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
             // Deleted once the tab has followed Claude Code to the new session (`in_place_done`).
             if let Some(job) = st.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
                 job.delete_original = self.delete_original;
@@ -618,12 +626,13 @@ impl Compact {
             account,
             &self.preview.text,
             &saved,
-        )?
-        .with_agent(self.agent_name())?;
+        )
+        .and_then(|request| request.with_agent(self.agent_name()))
+        .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         self.saved = Some(saved);
         let id = request.id.clone();
         let original = self.delete_original.then(|| crate::auto_handover::stamp(&self.session.file)).flatten();
-        st.open_handover_tab(request)?;
+        st.open_handover_tab(request).inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         if self.delete_original {
             if let Some(stamp) = original
                 && let Some(job) = st.compact.launched.get_mut(&id)

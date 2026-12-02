@@ -530,7 +530,8 @@ fn a_pending_pin_survives_restart_and_retries_only_for_the_expected_transcript()
     let mut r = pinned_old("pin-restart", true);
     let req = new_tab_request(&r, true);
     let file = req.pin_file.clone();
-    r.st.open_handover_tab(req).unwrap();
+    r.st.open_handover_tab_at(req, Some(46)).unwrap();
+    assert_eq!(r.st.marks.completed_handover(NEW), None);
     r.st.compact.launched.clear();
     r.st.marks = Marks::load(&r.roots).unwrap();
     let other = r.root.join("other-account").join("new.jsonl");
@@ -549,6 +550,7 @@ fn a_pending_pin_survives_restart_and_retries_only_for_the_expected_transcript()
     r.st.finish_launched_handovers();
     let saved = Marks::load(&r.roots).unwrap();
     assert!(saved.pinned(NEW) && !saved.pinned(ID));
+    assert_eq!(saved.completed_handover(NEW), Some((ID, Some(46))));
     r.kept();
 }
 

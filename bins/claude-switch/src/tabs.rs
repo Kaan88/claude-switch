@@ -44,6 +44,8 @@ pub struct Tab {
     pub(crate) cli_rename_notice_floor: Option<(u64, u64, std::time::Instant)>,
     /// Automatic handover instead of Claude Code's compaction (`auto_handover`).
     pub auto: crate::auto_handover::TabAuto,
+    /// A stopped attempt, or the automatic worker's result while it is passed to its destination.
+    pub(crate) handover_card: Option<crate::handover_progress::Card>,
     /// A handover continuing in this tab (`handover_in_place`).
     pub in_place: Option<crate::handover_in_place::InPlace>,
     /// A handover that stopped after its `/clear`, its first message offered in the message box
@@ -303,6 +305,7 @@ impl Tabs {
             cli_rename_status: None,
             cli_rename_notice_floor: None,
             auto: Default::default(),
+            handover_card: None,
             in_place: None,
             handover_offer: None,
             delete_after: None,

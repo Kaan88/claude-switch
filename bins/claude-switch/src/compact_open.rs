@@ -225,6 +225,10 @@ fn prepare_with(
 
 impl AppState {
     pub fn open_handover_tab(&mut self, request: NewHandover) -> Result<(), String> {
+        self.open_handover_tab_at(request, None)
+    }
+
+    pub(crate) fn open_handover_tab_at(&mut self, request: NewHandover, percent: Option<u8>) -> Result<(), String> {
         let Source::Real(roots) = &self.source else { return Ok(()) };
         let roots = roots.clone();
         let roots = &roots;
@@ -250,6 +254,9 @@ impl AppState {
             self.marks = old;
             return Err("Could not record the new session's provenance.".into());
         }
+        if let Some(percent) = percent {
+            self.marks.set_launch_percent(&request.id, percent);
+        }
         // Reserve the links now. The pin stays on the original until a scan sees this transcript.
         if let Err(e) = self.marks.save(roots) {
             self.marks = old;
@@ -260,6 +267,9 @@ impl AppState {
             && let Some(source) = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id)
         {
             self.tabs.place_after(tab, source);
+            if let Some(t) = self.tabs.get_mut(source) {
+                t.handover_card.take_if(|c| c.source == request.parent && c.failure.is_some());
+            }
         }
         if let Ok(tab) = result {
             self.compact.launched.insert(
@@ -392,6 +402,17 @@ impl AppState {
         if !self.marks.awaits_handover_pin(id, &job.file) || self.marks.parent(id) != Some(job.parent.as_str()) {
             return;
         }
+        let report_tab = self.tabs.by_session(&job.parent, |_| true).map(|t| t.id).unwrap_or(job.tab);
+        if let Some(tab) = self.tabs.get_mut(report_tab) {
+            let mut card = crate::handover_progress::Card::new(
+                &job.parent,
+                crate::handover_progress::Phase::Fresh,
+                std::time::Instant::now(),
+            );
+            card.destination = Some(id.to_owned());
+            card.stop("The handover’s tab ended before Claude Code wrote the new session.");
+            tab.handover_card = Some(card);
+        }
         self.marks.restore_entry(id, &Marks::default());
         if self.marks.handed_over_to(&job.parent).is_some_and(|to| to.eq_ignore_ascii_case(id)) {
             match job.earlier.as_deref() {
@@ -495,6 +516,7 @@ impl AppState {
         request: crate::compact_cli::Loaded,
     ) -> Result<crate::handover_pipe::Outcome, String> {
         use crate::handover_pipe::Outcome;
+        let source_id = request.session.id.clone();
         let account = request.explicit_account.then_some(request.account.as_str());
         let target = request.basis.and_then(|basis| Some((self.in_place_target(&request.session.id, account)?, basis)));
         let result = if let Some((tab, basis)) = target {
@@ -507,6 +529,7 @@ impl AppState {
             request.new_tab(&roots, &self.config).and_then(|r| self.open_handover_tab(r)).map(|()| Outcome::NewTab)
         };
         if let Err(e) = &result {
+            self.stopped_attempt(&source_id, crate::handover_progress::Phase::Fresh, std::time::Instant::now(), e);
             self.error("Could not open handover", e.clone());
         }
         result

@@ -1,5 +1,7 @@
 //! The read-only session pane. Worker updates change its content; they never give it keyboard focus.
 pub(in crate::view) mod grid;
+mod handover;
+pub(super) use handover::Cut;
 mod input;
 mod markdown;
 mod paint;
@@ -71,6 +73,11 @@ enum Action {
 pub struct Ui {
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
+    pub(super) cut: Cut,
+    cut_top: f32,
+    cut_bottom: f32,
+    pub(super) cut_deadline: Option<Instant>,
+    pub(super) cut_hits: Vec<(Rect, super::chat::Control)>,
     page: Page,
     area: Rect,
     body: Rect,
@@ -297,7 +304,8 @@ impl Ui {
     }
 
     fn visible_empty_line<'a>(&self, model: &'a Model) -> Option<&'a str> {
-        if self.chat && self.rows.is_empty() && self.working_room(model) == 0.0 {
+        if self.chat && self.rows.is_empty() && self.working_room(model) == 0.0 && self.cut_top + self.cut_bottom == 0.0
+        {
             model.missing_notice.as_deref().or(self.empty_line)
         } else {
             None
@@ -418,6 +426,8 @@ impl Ui {
         now: Instant,
         motion: bool,
     ) {
+        self.cut_hits.clear();
+        self.cut_deadline = None;
         self.mouse = mouse;
         self.busy_visible = false;
         if self.generation.replace(m.generation).is_some_and(|g| g != m.generation) {
@@ -561,6 +571,7 @@ impl Ui {
         if visible {
             let body = Rect::new(content.x, top, (content.w - GUTTER).max(0.0), content.h);
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
+            self.measure_cut(p, m);
             self.layout(m, pal, p.scale);
             self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
             if let Some(line) = self.visible_empty_line(m) {
@@ -571,6 +582,7 @@ impl Ui {
                 p.text(Face::Ui, 13.0, self.body.x, self.body.y + 14.0, line, pal.muted, self.body.w);
             }
             self.paint_rows(p, pal, m);
+            self.paint_cut(p, pal, now, motion);
             self.paint_queued(p, pal, m);
             self.paint_working(p, pal, m);
             self.scrollbar =
@@ -662,7 +674,7 @@ impl Ui {
             let mut r = Rows {
                 previous,
                 list: Vec::new(),
-                end: 0.0,
+                end: self.cut_top,
                 width: self.body.w,
                 pal,
                 scale,
@@ -711,7 +723,7 @@ impl Ui {
 
     /// Where the conversation's rows end, with a little air under the last.
     fn rows_end(&self) -> f32 {
-        self.rows.last().map_or(0.0, |r| r.bottom() + 4.0)
+        self.rows.last().map_or(self.cut_top, |r| r.bottom() + 4.0) + self.cut_bottom
     }
 
     /// Chat's working line after the last message, where the next text will appear.

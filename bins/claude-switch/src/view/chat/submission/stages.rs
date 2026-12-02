@@ -339,7 +339,7 @@ impl Chat {
         self.staging.command.is_some() || self.staging.echo.is_some() || self.staging.owned.is_some()
     }
 
-    pub(in crate::view::chat) fn enter_only(&self) -> bool {
+    pub(crate) fn enter_only(&self) -> bool {
         self.staging.retry.is_some()
     }
 

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::Session;
 use claude_switch_core::marks::ContinuationMarks;
 
+use crate::handover_progress::{Card, Phase};
 use crate::state::AppState;
 
 /// From the start until Claude Code takes `/clear` (waiting for an idle prompt included).
@@ -83,6 +84,7 @@ pub struct EarlyLink {
 /// What a job's steps have seen so far.
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
+    pub progress: Option<Card>,
     /// When this job sent `/effort ultracode off` after `/clear` (owner: no Ultracode on a
     /// handover; Claude Code keeps it over `/clear`, recorded with 2.1.333). The first message
     /// waits for Claude Code to say it is off.
@@ -263,6 +265,9 @@ impl InPlace {
             .map_err(|e| format!("the handover could not be saved: {e}"))?;
         self.auto_basis = Some((file.clone(), *stamp));
         let prompt = crate::compact_open::in_place_prompt(text, &self.saved);
+        if let Some(card) = &mut self.seen.progress {
+            card.advance(Phase::Fresh, Instant::now());
+        }
         self.pending_auto = None;
         self.prompt = sendable(prompt?);
         Ok(())
@@ -396,6 +401,17 @@ impl AppState {
             claude_switch_core::compact::mark_unopened(roots, &saved)
                 .map_err(|e| format!("Could not keep {} for recovery: {e}", saved.display()))?;
         }
+        let now = Instant::now();
+        let mut card = t
+            .handover_card
+            .take()
+            .filter(|c| {
+                pending_auto.is_some() && c.source == session.id && c.failure.is_none() && c.current == Phase::Save
+            })
+            .unwrap_or_else(|| Card::new(&session.id, Phase::Save, now));
+        if pending_auto.is_none() {
+            card.saved_before_start(now);
+        }
         t.in_place = Some(InPlace {
             from_session: session.id.clone(),
             from_name: from,
@@ -412,7 +428,7 @@ impl AppState {
             delete_original: false,
             goal: claude_switch_core::goal::handover_goal(text),
             token: token(),
-            seen: Seen { queued, ..Seen::default() },
+            seen: Seen { queued, progress: Some(card), ..Seen::default() },
             linked: None,
         });
         if queued {
@@ -461,6 +477,7 @@ impl AppState {
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        let mut card = job.seen.progress.clone().unwrap_or_else(|| Card::for_job(&job));
         let given = reason;
         // The gate can withdraw its own exact /clear without moving the user's keyboard focus.
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
@@ -522,6 +539,11 @@ impl AppState {
                 Offered::No => {}
             }
         }
+        card.destination = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.pinned_id()).map(str::to_owned);
+        card.stop(&text);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.handover_card = Some(card);
+        }
         self.warn("The handover did not continue here", text);
     }
 
@@ -543,6 +565,10 @@ impl AppState {
         let before = self.marks.continuation_marks(new);
         let after = self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
         if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+            if let Some(card) = &mut job.seen.progress {
+                card.advance(Phase::Send, Instant::now());
+                card.destination = Some(new.to_owned());
+            }
             job.linked = Some(EarlyLink { new: new.to_owned(), earlier, before, after });
         }
     }
@@ -572,6 +598,10 @@ impl AppState {
         }
         self.marks.set_handover_from(new, from_name);
         self.marks.set_parent(new, from);
+        if move_pin {
+            let percent = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()?.seen.progress.as_ref()?.percent);
+            self.marks.complete_handover(new, from, percent);
+        }
         self.marks.set_handed_over_to(from, new);
         if let Some(file) = &file {
             self.marks.rename(new, file, name);
@@ -606,6 +636,9 @@ impl AppState {
         let (from_session, from_name, name) = (job.from_session.clone(), job.from_name.clone(), job.name.clone());
         self.link_continuation(tab, new, (&from_session, &from_name, &name), true);
         let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.handover_card.take_if(|c| c.source == job.from_session);
+        }
         // The goal Switch keeps for the old session goes on in the new one, counter at nought.
         let told = claude_switch_core::goal::Handover { goal: job.goal.clone(), prompt: job.prompt.clone() };
         self.carry_goal(&job.from_session, new, tab, Some(&told));

@@ -39,6 +39,7 @@ mod folder_defaults;
 mod handover_in_place;
 mod handover_jobs;
 mod handover_pipe;
+mod handover_progress;
 mod keytrace;
 mod list;
 mod local_clock;

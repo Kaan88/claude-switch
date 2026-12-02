@@ -95,6 +95,7 @@ impl AppState {
     /// anything else is dropped, its worker cancelled.
     pub(crate) fn compact_closed(&mut self, mut dialog: Box<Compact>, now: Instant) {
         if dialog.generating() {
+            self.clear_stopped_summary(dialog.session_id());
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Writing });
             return;
@@ -188,6 +189,12 @@ impl AppState {
                     changed = true;
                 }
                 Some(Err(reason)) => {
+                    self.stopped_attempt(
+                        job.session_id(),
+                        crate::handover_progress::Phase::Summary,
+                        job.started,
+                        &reason,
+                    );
                     if self.terminal_shown() {
                         let text = format!("“{}”: {reason}", job.title());
                         self.info = Some(
@@ -272,11 +279,19 @@ impl AppState {
                 // A written one dismissed unopened: its copy saved on arrival is deleted.
                 job.dialog.discard_arrival(self);
                 if act == Act::Cancel {
-                    self.toast(format!("Handover of “{}” canceled.", job.title()), now);
+                    let text = format!("Handover of “{}” canceled.", job.title());
+                    self.stopped_attempt(
+                        job.session_id(),
+                        crate::handover_progress::Phase::Summary,
+                        job.started,
+                        &text,
+                    );
+                    self.toast(text, now);
                 }
             }
             Act::Retry => {
                 let mut job = self.compact.jobs.list.remove(i);
+                self.clear_stopped_summary(job.session_id());
                 if job.dialog.retry(self) {
                     job.state = State::Writing;
                     job.started = now;

@@ -416,6 +416,35 @@ fn readme_screenshots() {
         save(dir, "handover.png", &settled(&mut st, now));
     }
 
+    if want("handover-progress") {
+        use crate::handover_progress::{Card, Phase};
+        let demo = crate::demo::Transcript::new_showcase(None).unwrap();
+        let (mut st, id) = chat_window(true, &demo);
+        let now = show(&mut st, id, IDLE, now);
+        let mut source = st.sessions[0].clone();
+        source.id = demo.path().file_stem().unwrap().to_str().unwrap().into();
+        source.file = demo.path().into();
+        source.cwd = demo.cwd().into();
+        let tab = tab(&mut st, id);
+        tab.resume_id = Some(source.id.clone());
+        let mut card = Card::new(&source.id, Phase::Summary, now - Duration::from_secs(46));
+        card.advance(Phase::Save, now - Duration::from_secs(5));
+        tab.handover_card = Some(card);
+        let stamp = crate::auto_handover::stamp(&source.file).unwrap();
+        st.continue_auto_in_place(
+            id,
+            &source,
+            ("Tile cache".into(), "Tile cache continued".into()),
+            "Continue from the passing tile cache tests.",
+            source.bytes,
+            stamp,
+        )
+        .unwrap();
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        st.tabs.get_mut(id).unwrap().in_place.as_mut().unwrap().save_auto(&roots).unwrap();
+        save(dir, "handover-progress.png", &settled(&mut st, now + Duration::from_secs(3)));
+    }
+
     if want("settings-appearance") {
         let mut st = window(true);
         st.dialog = Some(dialogs::settings(&mut st, Some("Appearance")));
