@@ -390,8 +390,9 @@ jobs:
             @('', '## JSON mode: not checked whole', '', "Names: $env:NAMES; recordings: $env:JSON.") |
               Add-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'cli-compat\report.md')
           }
+      # Its body is the report, so it waits for the scrub as the upload does.
       - name: Open or update the issue for this version
-        if: always() && steps.overall.outputs.issue == 'true' && inputs.only == ''
+        if: always() && steps.overall.outputs.issue == 'true' && inputs.only == '' && steps.scrub.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

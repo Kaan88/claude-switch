@@ -1050,39 +1050,88 @@ pub fn scrub_bytes(bytes: &[u8], secrets: &[&str]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Applies [`scrub_bytes`] to every file under `dir`; how many files were changed. Never says
-/// which secret or where.
-pub fn scrub(dir: &Path, secrets: &[&str]) -> usize {
-    if secrets.iter().all(|s| s.trim().len() < SECRET_RUN) {
-        return 0;
+/// What [`scrub`] did: how many files it changed, and what it could not look at or write (a
+/// folder it could not list, a file it could not read or write, a link it does not follow), each
+/// with its path and why. Never which secret or where in a file.
+#[derive(Debug, Default)]
+pub struct Scrubbed {
+    pub changed: usize,
+    pub failed: Vec<String>,
+}
+
+/// Whether a folder entry is a link of any kind: a symbolic link, a junction or another reparse
+/// point. The scrub follows none (it would leave its own folder) and counts each as a failure.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
     }
-    fn walk(dir: &Path, secrets: &[&str]) -> usize {
-        let mut changed = 0;
-        for entry in std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok) {
+    meta.file_type().is_symlink()
+}
+
+/// Applies [`scrub_bytes`] to every file under `dir`. Nothing is skipped quietly: anything it
+/// could not look at or write is in [`Scrubbed::failed`], and a caller that must be sure (the
+/// workflow's step before the upload) treats any as a failure.
+pub fn scrub(dir: &Path, secrets: &[&str]) -> Scrubbed {
+    let mut done = Scrubbed::default();
+    if secrets.iter().all(|s| s.trim().len() < SECRET_RUN) {
+        return done;
+    }
+    fn walk(dir: &Path, secrets: &[&str], done: &mut Scrubbed) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => return done.failed.push(format!("{}: cannot be listed: {e}", dir.display())),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    done.failed.push(format!("{}: cannot be listed: {e}", dir.display()));
+                    continue;
+                }
+            };
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            if meta.is_dir() {
-                changed += walk(&path, secrets);
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else { continue };
-            if let Some(clean) = scrub_bytes(&bytes, secrets)
-                && std::fs::write(&path, clean).is_ok()
-            {
-                changed += 1;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    done.failed.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            if is_link(&meta) {
+                done.failed.push(format!("{}: a link, not followed", path.display()));
+            } else if meta.is_dir() {
+                walk(&path, secrets, done);
+            } else if !meta.is_file() {
+                done.failed.push(format!("{}: neither a file nor a folder", path.display()));
+            } else {
+                match std::fs::read(&path) {
+                    Err(e) => done.failed.push(format!("{}: cannot be read: {e}", path.display())),
+                    Ok(bytes) => {
+                        if let Some(clean) = scrub_bytes(&bytes, secrets) {
+                            match std::fs::write(&path, clean) {
+                                Ok(()) => done.changed += 1,
+                                Err(e) => done.failed.push(format!("{}: cannot be written: {e}", path.display())),
+                            }
+                        }
+                    }
+                }
             }
         }
-        changed
     }
-    walk(dir, secrets)
+    walk(dir, secrets, &mut done);
+    done
 }
 
 /// `recorder scrub <dir>...`: [`scrub`] with the secrets of the recorder's own environment
 /// (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and those `REC_ENV` carries), for the workflow's
-/// last step before the upload, however the recording ended. Prints only how many files changed.
+/// last step before the upload, however the recording ended. Prints how many files changed and
+/// each thing it could not scrub; exits 1 when there is any (the upload then does not go), 2 when
+/// a folder given is none.
 pub fn scrub_main(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("recorder scrub <dir>...");
@@ -1093,17 +1142,22 @@ pub fn scrub_main(args: &[String]) -> i32 {
     let rec = std::env::var("REC_ENV").unwrap_or_default();
     secrets.extend(rec.split(';').filter_map(|pair| pair.split_once('=')).map(|(_, value)| value.to_owned()));
     let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let mut changed = 0;
+    let (mut changed, mut failed) = (0, Vec::new());
     for dir in args {
         let dir = Path::new(dir);
         if !dir.is_dir() {
             eprintln!("{}: not a folder", dir.display());
             return 2;
         }
-        changed += scrub(dir, &secrets);
+        let done = scrub(dir, &secrets);
+        changed += done.changed;
+        failed.extend(done.failed);
     }
     println!("scrubbed: a sign-in secret was replaced in {changed} file(s)");
-    0
+    for why in &failed {
+        eprintln!("not scrubbed: {why}");
+    }
+    if failed.is_empty() { 0 } else { 1 }
 }
 
 /// Windows PowerShell (it has the clipboard's picture calls) with a script, in a single-threaded
@@ -1214,7 +1268,9 @@ fn run_for_output(
                 let stopped = stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
                 if stopped || Instant::now() > end {
                     // The child's own handle is with `wait_with_output`: end it by its id.
-                    let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &id.to_string()]).output();
+                    let _ = without_secrets(&mut std::process::Command::new("taskkill"))
+                        .args(["/F", "/T", "/PID", &id.to_string()])
+                        .output();
                     return stopped;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -1348,7 +1404,10 @@ pub fn main(args: &[String]) {
         .filter(|(name, _)| [crate::compat::KEY_VAR, crate::compat::TOKEN_VAR].contains(&name.as_str()))
         .map(|(_, value)| value.as_str())
         .collect();
-    scrub(&out, &secrets);
+    let done = scrub(&out, &secrets);
+    for why in &done.failed {
+        eprintln!("not scrubbed: {why}");
+    }
     if let Err(why) = result {
         eprintln!("{why}");
         std::process::exit(1);
@@ -1399,15 +1458,15 @@ mod tests {
             .unwrap();
         std::fs::write(dir.join("clean.txt"), "nothing here").unwrap();
         // Two files changed; an empty or short secret changes nothing.
-        assert_eq!(scrub(&dir, &["", "short", token]), 2);
+        assert_eq!(scrub(&dir, &["", "short", token]).changed, 2);
         assert_eq!(
             std::fs::read_to_string(dir.join("log.txt")).unwrap(),
             "env: CLAUDE_CODE_OAUTH_TOKEN=[secret]\n[secret]"
         );
         assert_eq!(std::fs::read(dir.join("inner").join("screen.bin")).unwrap(), b"\x1b[2J[secret]");
         assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "nothing here");
-        assert_eq!(scrub(&dir, &[token]), 0);
-        assert_eq!(scrub(&dir, &["", "tiny"]), 0);
+        assert_eq!(scrub(&dir, &[token]).changed, 0);
+        assert_eq!(scrub(&dir, &["", "tiny"]).changed, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1430,6 +1489,56 @@ mod tests {
         // Ordinary text is left alone; the secret's public prefix, 13 characters, is not.
         assert_eq!(scrub_bytes(b"cursor 1 1\nsk-ant-oat is a prefix", &[token]), None);
         assert_eq!(scrub_bytes(b"sk-ant-oat01-", &[token]).as_deref(), Some(b"[secret]".as_slice()));
+    }
+
+    #[test]
+    fn what_cannot_be_scrubbed_is_a_failure_and_the_command_says_so() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-scrub-fail-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let token = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz";
+        let out = dir.join("out");
+        std::fs::write(out.join("fine.txt"), format!("x {token} y")).unwrap();
+        let done = scrub(&out, &[token]);
+        assert_eq!((done.changed, done.failed.len()), (1, 0));
+        std::fs::write(out.join("fine.txt"), format!("x {token} y")).unwrap();
+        // A file another process holds without sharing: it cannot be read.
+        let locked = out.join("locked.log");
+        std::fs::write(&locked, token).unwrap();
+        #[cfg(windows)]
+        let hold = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap()
+        };
+        let done = scrub(&out, &[token]);
+        #[cfg(windows)]
+        {
+            assert_eq!(done.changed, 1, "the rest is still scrubbed");
+            assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+            assert!(done.failed[0].contains("locked.log") && done.failed[0].contains("cannot be read"));
+            assert!(!done.failed[0].contains(token));
+            drop(hold);
+        }
+        // A junction (or link) inside it is not followed, and is a failure.
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+            std::fs::write(dir.join("elsewhere").join("other.txt"), token).unwrap();
+            let made = std::process::Command::new("cmd.exe")
+                .current_dir(&out)
+                .args(["/D", "/C", "mklink", "/J", "linked", r"..\elsewhere"])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            let done = scrub(&out, &[token]);
+            assert!(done.failed.iter().any(|f| f.contains("linked") && f.contains("a link")), "{:?}", done.failed);
+            let other = std::fs::read_to_string(dir.join("elsewhere").join("other.txt")).unwrap();
+            assert!(other.contains(token), "nothing outside the folder is touched");
+            let _ = std::fs::remove_dir(out.join("linked"));
+        }
+        // A folder that is not there cannot be listed.
+        assert_eq!(scrub(&dir.join("missing"), &[token]).failed.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

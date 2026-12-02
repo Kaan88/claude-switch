@@ -283,6 +283,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   PowerShell) gets a secret variable or `REC_ENV`. Tests: the step's place and condition, runs
   across a wrap and an escape, the helpers' environment; `recorder scrub` run by hand on a
   scratch folder.
+  Second review: the scrub counts what it could not list, read or write, and any link or
+  junction, and `recorder scrub` exits 1 on any (no upload, no issue: the issue step waits for
+  the scrub too); `taskkill` gets no secret. Tests: a file held without sharing, a junction, a
+  missing folder; the binary run by hand on a junction (exit 1).
 
 - **A new tab whose terminal is taken as ended while its process lives** (reported after 0.1.11,
   session `af386738`; done in part 2026-12-02 on `fixes-0112`). Not reproduced, and the cause was

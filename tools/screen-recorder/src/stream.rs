@@ -69,9 +69,12 @@ pub fn main(args: &[String]) -> i32 {
     run.finish();
     // What the recording wrote holds no secret given through REC_ENV, even if something printed it.
     let secrets: Vec<String> = rec_env().into_iter().filter(|(k, _)| secret_var(k)).map(|(_, v)| v).collect();
-    let changed = crate::record::scrub(&out, &secrets.iter().map(String::as_str).collect::<Vec<_>>());
-    if changed > 0 {
-        eprintln!("the sign-in secret was found in {changed} file(s) and replaced with [secret]");
+    let done = crate::record::scrub(&out, &secrets.iter().map(String::as_str).collect::<Vec<_>>());
+    if done.changed > 0 {
+        eprintln!("the sign-in secret was found in {} file(s) and replaced with [secret]", done.changed);
+    }
+    for why in done.failed {
+        eprintln!("not scrubbed: {why}");
     }
     code
 }

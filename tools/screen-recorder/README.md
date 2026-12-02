@@ -381,7 +381,10 @@ characters, so at most 11 of its characters stay on either side of a cut (and th
 cancel or a crash never gets that far, so the workflow's step "Take the secrets out of the
 recordings" runs `recorder scrub <out>` (the same replacement, with both secrets in that step's
 environment only) however the run ended, over the terminal and the JSON recordings, and the upload
-goes only when it worked. So the uploaded artifact holds no secret even if Claude Code or a tool
+and the issue (whose body is the report) go only when it worked. It fails (exit 1) on anything it
+could not scrub: a folder it could not list, a file it could not read or write (one held open
+without sharing), and any link or junction, which it never follows; it names each, never a
+secret. No helper (`taskkill` included) gets a secret either. So the uploaded artifact holds no secret even if Claude Code or a tool
 printed it.
 
 ### What a run costs

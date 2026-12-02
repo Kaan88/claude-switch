@@ -737,9 +737,13 @@ fn secrets(setup: &Setup) -> Vec<&str> {
 
 /// Takes any copy of the run's secret out of what is under `dir` (`record::scrub`), saying so.
 fn scrub(setup: &Setup, run: &Run, dir: &Path) {
-    let changed = crate::record::scrub(dir, &secrets(setup));
-    if changed > 0 {
+    let done = crate::record::scrub(dir, &secrets(setup));
+    if done.changed > 0 {
+        let changed = done.changed;
         say(run, format!("          the sign-in secret was found in {changed} file(s) and replaced with [secret]"));
+    }
+    for why in done.failed {
+        say(run, format!("          not scrubbed: {why}"));
     }
 }
 
@@ -1065,9 +1069,13 @@ fn wrap_up(setup: &Setup, run: &Run) {
     let _ = std::fs::write(shared.out.join("summary.json"), serde_json::to_string_pretty(&summary(&shared)).unwrap());
     shared.report = Some(path);
     let out = shared.out.clone();
-    let changed = crate::record::scrub(&out, &secrets(setup));
-    if changed > 0 {
+    let done = crate::record::scrub(&out, &secrets(setup));
+    if done.changed > 0 {
+        let changed = done.changed;
         shared.lines.push(format!("the sign-in secret was found in {changed} file(s) and replaced with [secret]"));
+    }
+    for why in done.failed {
+        shared.lines.push(format!("not scrubbed: {why}"));
     }
     let (_, fail, skipped) = shared.counts();
     if shared.fatal.is_none() && skipped == 0 && !run.stop.load(Ordering::Relaxed) {
@@ -1553,6 +1561,11 @@ mod tests {
         let steps = steps(&text);
         let upload = steps.iter().find(|s| s.contains("name: Upload the recordings")).expect("the upload");
         assert!(upload.contains("steps.scrub.outcome == 'success'") && upload.contains("${{ steps.run.outputs.out }}"));
+        // The issue's body is the report: it waits for the scrub too.
+        let issue = steps.iter().find(|s| s.contains("name: Open or update the issue")).expect("the issue step");
+        let condition = issue.lines().find(|l| l.trim_start().starts_with("if:")).expect("a condition");
+        assert!(condition.contains("steps.scrub.outcome == 'success'"), "{condition}");
+        assert!(text.find("id: scrub").unwrap() < text.find("name: Open or update the issue").unwrap());
         assert!(text.find("id: scrub").unwrap() < text.find("name: Upload the recordings").unwrap());
         assert!(text.find("id: json").unwrap() < text.find("id: scrub").unwrap(), "after the JSON recordings too");
         let decide = with.iter().find(|s| s.contains("HAS_KEY")).expect("the first job's decision");
@@ -1589,7 +1602,12 @@ mod tests {
         let at = step.find("run: |").expect("a script");
         let lines: Vec<&str> = step[at..].lines().skip(1).collect();
         let indent = lines.iter().find(|l| !l.trim().is_empty()).map_or(0, |l| l.len() - l.trim_start().len());
-        lines.iter().map(|l| l.get(indent..).unwrap_or("").trim_end()).collect::<Vec<_>>().join("\n")
+        // As YAML reads a block: it ends at the first line indented less (the next step's comments).
+        let end = lines
+            .iter()
+            .position(|l| !l.trim().is_empty() && l.len() - l.trim_start().len() < indent)
+            .unwrap_or(lines.len());
+        lines[..end].iter().map(|l| l.get(indent..).unwrap_or("").trim_end()).collect::<Vec<_>>().join("\n")
     }
 
     /// The outputs the overall step writes for these three results (empty: the step wrote none),
