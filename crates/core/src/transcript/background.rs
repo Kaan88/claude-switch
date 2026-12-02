@@ -412,20 +412,37 @@ impl Background {
 
     /// A SendMessage to the agent, by its id or by the name it was launched with, lies in `from..to`.
     fn resumed_between(&self, id: &str, from: &ItemId, to: &ItemId) -> bool {
-        let sent = |to_whom: &str| {
-            from < to && self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(from..to).next().is_some())
-        };
-        sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name))
+        from < to && self.sent_in(id, *from..*to)
     }
 
     /// A SendMessage to the agent, by its id or by the name it was launched with, after `from`.
     fn sent_since(&self, id: &str, from: &ItemId) -> bool {
-        let sent = |to_whom: &str| {
-            self.agent_sends.get(to_whom).is_some_and(|sends| {
-                sends.range((std::ops::Bound::Excluded(from), std::ops::Bound::Unbounded)).next().is_some()
-            })
-        };
-        sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name))
+        self.sent_in(id, (std::ops::Bound::Excluded(*from), std::ops::Bound::Unbounded))
+    }
+
+    /// A SendMessage to the agent in `range`: by its id, or by the name it was launched with while
+    /// that name was its own. A later agent launched with the same name takes the name over, so a
+    /// message to it from then on is not this agent's (review of 8b75848: a failed agent would
+    /// otherwise be revived by messages meant for its namesake, and run for ever).
+    fn sent_in(&self, id: &str, range: impl std::ops::RangeBounds<ItemId> + Clone) -> bool {
+        if self.agent_sends.get(id).is_some_and(|sends| sends.range(range.clone()).next().is_some()) {
+            return true;
+        }
+        let Some(name) = self.agent_names.get(id) else { return false };
+        let Some(sends) = self.agent_sends.get(name) else { return false };
+        sends.range(range).any(|at| self.name_holder(name, at).is_none_or(|holder| holder == id))
+    }
+
+    /// The agent a message to `name` at `at` reaches: the newest launched with that name before
+    /// it. `None` when no launch of that name is known (then each agent of the name counts).
+    fn name_holder(&self, name: &str, at: &ItemId) -> Option<&str> {
+        self.agent_names
+            .iter()
+            .filter(|(_, n)| n.as_str() == name)
+            .filter_map(|(agent, _)| Some((self.launched.get(agent)?.0, agent.as_str())))
+            .filter(|(launched, _)| launched < at)
+            .max_by_key(|(launched, _)| *launched)
+            .map(|(_, agent)| agent)
     }
 
     /// The agent's newest notification said it ended and a SendMessage to it came after: it was
@@ -438,9 +455,7 @@ impl Background {
     /// A successful TaskStop of the agent that no SendMessage has undone since.
     pub(super) fn agent_stopped(&self, id: &str) -> bool {
         let Some(stop) = self.agent_stops.get(id) else { return false };
-        let sent =
-            |to_whom: &str| self.agent_sends.get(to_whom).is_some_and(|sends| sends.range(stop..).next().is_some());
-        !(sent(id) || self.agent_names.get(id).is_some_and(|name| sent(name)))
+        !self.sent_in(id, *stop..)
     }
 
     fn note_wait(&mut self, at: ItemId, id: Option<&str>) {

@@ -470,3 +470,31 @@ fn an_agents_end_notice_before_the_first_read_still_ends_it() {
     assert!(!a.waiting);
     assert_eq!(a.end, Some((AgentEnd::Finished, EndSource::Notification)));
 }
+
+#[test]
+fn a_message_to_a_name_a_later_agent_took_over_does_not_revive_the_first() {
+    // Review of 8b75848: agent A, launched as "mdplay", failed; agent B was launched as "mdplay"
+    // later; a message to "mdplay" is B's, and A stays failed.
+    let named = lines(0..2).replace(r#""run_in_background":true"#, r#""run_in_background":true,"name":"mdplay""#);
+    let failed = lines(4..5).replace("<status>completed</status>", "<status>failed</status>");
+    assert!(failed.contains("<status>failed</status>"));
+    const B: &str = "a0000000000000b2";
+    let launch_b = [
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b","name":"Agent",
+            "input":{"description":"Second try","run_in_background":true,"name":"mdplay","prompt":"p"}}]}}),
+        json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":B},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"Async agent launched successfully."}]}}),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    let send = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"SendMessage",
+        "input":{"to":"mdplay","message":"Next round."}}]}});
+    let folder = Folder::new("name-taken-over");
+    let reader = open(&folder, &format!("{named}{failed}{launch_b}{send}\n"), AGENT);
+    assert_eq!(agent(&reader).end, Some((AgentEnd::Failed, EndSource::Notification)), "the message was B's");
+    // Without B, the message by name is A's and revives it.
+    let folder = Folder::new("name-own");
+    let reader = open(&folder, &format!("{named}{failed}{send}\n"), AGENT);
+    assert_ne!(agent(&reader).end.map(|(_, source)| source), Some(EndSource::Notification));
+}

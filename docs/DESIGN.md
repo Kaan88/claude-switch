@@ -850,7 +850,9 @@ notification revives it the same way (owner, 2026-12-02: an agent that finished 
 of fixes still read Finished): that notification no longer ends it, and once its own file has
 taken the message up its sidecar's `finished` (never cleared) and its old final answer do not
 either, so it is Running until its next notification. Before its file grows it still reads
-Finished, from those (a message that never reached it changes nothing).
+Finished, from those (a message that never reached it changes nothing). A message by name reaches
+the agent that holds the name then: the newest launched with it before the message, so an
+earlier agent of the same name is neither revived nor un-stopped by it.
 A wait takes the
 place of the result, sidecar and own-transcript ends and shows no end (`Subagent::waiting`). Without
 a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch rules (a shell's
