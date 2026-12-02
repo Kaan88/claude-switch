@@ -1,0 +1,5 @@
+{"type":"control_request","request_id":"req_1_940bced2","request":{"perTaskStopAffordance":true,"subtype":"initialize"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 30\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"b4a5e1d6-8fdc-4576-a7c4-0aa8ab9ce634"}
+{"type":"control_request","request_id":"req_2_24354381","request":{"for_user_message_uuids":["b4a5e1d6-8fdc-4576-a7c4-0aa8ab9ce634"],"spare_background_tasks":true,"subtype":"interrupt"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 300\" with run_in_background set to true, then reply with exactly the word started and stop."},"parent_tool_use_id":null,"session_id":"","uuid":"1dd04791-8512-40e9-8fc2-f1244194a47c"}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 30\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"144e826f-54be-47a8-bbf9-32eda39f6a5a"}

@@ -236,16 +236,16 @@ fn base64_is_the_standard_alphabet_with_padding() {
     assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
 }
 
-/// Claude Code 2.1.333's own skills, commands, agents and plugins as the recordings list them
-/// (each one a string in its `claude.exe`). A recording that lists another is looked at before it
+/// Claude Code's own names as the recordings list them. A recording that lists another is looked at before it
 /// is kept: Claude Code's new one goes here, anything else gets an alias from `redact.py`.
-const BUILT_IN: [&str; 60] = [
+const BUILT_IN: [&str; 61] = [
     "__remote-workflow",
     "advisor",
     "agents",
     "auto-mode-setup",
     "autocompact",
     "batch",
+    "checkup", // Alias of the built-in doctor command in 2.1.334's initialize reply.
     "claude-api",
     "claude-approvals",
     "clear",

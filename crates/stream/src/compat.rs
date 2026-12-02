@@ -380,6 +380,21 @@ mod tests {
     }
 
     #[test]
+    fn the_incomplete_2_1_334_stop_recording_does_not_restore_the_interrupted_prompt() {
+        // CI run 46875885364 stopped waiting for a foreground tool call before it sent the
+        // queueing prompt. The first interrupt cancelled only the prompt that opened its turn.
+        let r = replay(
+            include_str!("../fixtures/2.1.334/stop.jsonl"),
+            include_str!("../fixtures/2.1.334/stop.stdin.jsonl"),
+            None,
+        );
+        assert!(r.events.iter().any(|e| matches!(e, Event::Replied { what: "stop", ok: true, .. })));
+        assert!(r.cancelled.is_empty());
+        assert!(!r.events.iter().any(|e| matches!(e, Event::PutBack { .. })));
+        assert_eq!(check("stop", &r), ["expected PutBack"]);
+    }
+
+    #[test]
     fn names_are_looked_for_in_the_binary_and_public_ones_in_the_sdk() {
         let used = "[public]\ncan_use_tool\n# a note\n[internal]\nsend_now\n";
         assert_eq!(used_names(used), (vec!["can_use_tool"], vec!["send_now"]));
