@@ -86,13 +86,28 @@ pub struct Tab {
     /// Further panes the tab is split into (`panes`); `term` is pane 0.
     pub panes: crate::panes::Panes,
     /// Its terminal ended while the Claude Code it started still runs, with that process id
-    /// (`identify_tabs`): the tab is identified and kept in the saved tabs all the same.
+    /// (`identify_tabs`): the tab is identified all the same, and kept in the saved tabs once its
+    /// session is known. Cleared when the process is gone.
     pub lost: Option<u32>,
+    /// What the window said about the lost terminal: `Some(true)` that the session is kept,
+    /// `Some(false)` that it is not known yet (said again once it is).
+    pub lost_told: Option<bool>,
+    /// The ended terminal's process was looked for and is gone: not looked for again.
+    pub end_checked: bool,
     /// A line about a missing identity was written for this tab (`identify_tabs`).
     pub identity_logged: bool,
 }
 
 impl Tab {
+    /// A Claude tab whose terminal ended and whose process is still to be looked for, or is
+    /// lost and still running: the running poll identifies tabs while one is there.
+    pub(crate) fn lost_unsettled(&self) -> bool {
+        self.pane.is_some()
+            && self.term.pty.is_some()
+            && !self.term.running()
+            && (self.lost.is_some() || !self.end_checked)
+    }
+
     pub(crate) fn needs_identity(&self) -> bool {
         // Awaiting: the record will not change when the transcript appears, so keep looking.
         self.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified || pane.chat.awaiting_transcript)
@@ -305,6 +320,8 @@ impl Tabs {
             folder: None,
             panes: Default::default(),
             lost: None,
+            lost_told: None,
+            end_checked: false,
             identity_logged: false,
         });
         self.active = Some(id);

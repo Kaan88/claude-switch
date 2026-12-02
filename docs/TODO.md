@@ -213,6 +213,14 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   stays in the saves past the minute an ended tab is kept; the process check (a reused id of
   another program does not count); the log line's content. Not seen in the running app. Left: the
   cause, from the log once it happens again.
+  Review fix (2026-12-02): a lost tab was tried once, so a record that came later never identified
+  it while the notice said it was kept. Now it is identified at every poll until it is (the poll
+  runs while such a tab is there, `Tab::lost_unsettled`), the notice says "kept" only when the
+  session is known (else that it is not saved yet, and again once found), the log line is written
+  at once for it, the process must have started within a minute of the tab (`win::started`), and
+  `lost` is cleared when the process is gone. Test with a real `cmd.exe` pty whose terminal is
+  marked ended: not known, then identified and kept when its record comes, said once, let go
+  after it is killed.
 
 - **Handover thresholds: "make it simple", soft and hard points, a quiet spell** (reported after
   0.1.11, session `e3b10474`; done 2026-12-02 on `fixes-0112`). The percentage now counts from the

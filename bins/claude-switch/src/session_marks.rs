@@ -70,7 +70,8 @@ impl AppState {
         if running_changed {
             self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
         }
-        if running_changed || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity()) {
+        if running_changed || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity() || tab.lost_unsettled())
+        {
             identify(self) || running_changed
         } else {
             false

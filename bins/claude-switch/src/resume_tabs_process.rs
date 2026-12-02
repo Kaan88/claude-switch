@@ -3,6 +3,27 @@
 #[derive(Default)]
 pub struct Processes(Vec<Process>);
 
+/// How far a tab's process may have started from the tab's own start (100 ns units: a minute).
+const START_SLACK: u64 = 60 * 10_000_000;
+
+/// A Unix time in milliseconds as Windows' process times count (100 ns since 1601).
+pub fn filetime(unix_ms: i64) -> u64 {
+    (unix_ms.max(0) as u64 + 11_644_473_600_000) * 10_000
+}
+
+/// When the process `pid` was started (100 ns since 1601), if it can be read.
+pub fn started(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        crate::tab_memory::win::started(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 struct Process {
     pid: u32,
     parent: u32,
@@ -19,12 +40,15 @@ impl Processes {
             })
     }
 
-    /// The process is still there and is a Claude Code (or the npm shim's cmd that wraps one).
-    pub fn claude_alive(&self, pid: u32) -> bool {
-        self.0.iter().any(|p| {
+    /// The process is still there, is a Claude Code (or the npm shim's cmd that wraps one), and
+    /// was started near `expected` (100 ns since 1601, as `born` gives it): an id Windows has
+    /// given to a newer process is not it. A start time that cannot be read is not held against it.
+    pub fn claude_alive(&self, pid: u32, expected: u64, born: impl Fn(u32) -> Option<u64>) -> bool {
+        let claude = self.0.iter().any(|p| {
             p.pid == pid
                 && ["claude.exe", "node.exe", "cmd.exe"].iter().any(|image| p.image.eq_ignore_ascii_case(image))
-        })
+        });
+        claude && born(pid).is_none_or(|at| at.abs_diff(expected) <= START_SLACK)
     }
 
     /// The process's parent id and image name, for the identity log.
@@ -115,9 +139,14 @@ mod tests {
     fn a_lost_terminals_process_counts_only_while_it_is_a_claude_code() {
         let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
         let all = Processes(vec![p(10, 1, "claude.exe"), p(11, 1, "CMD.EXE"), p(12, 1, "notepad.exe")]);
-        assert!(all.claude_alive(10) && all.claude_alive(11));
-        assert!(!all.claude_alive(12), "its id given to another program");
-        assert!(!all.claude_alive(13), "gone");
+        let tab = filetime(1_764_000_000_000);
+        let unknown = |_| None;
+        assert!(all.claude_alive(10, tab, unknown) && all.claude_alive(11, tab, unknown));
+        assert!(!all.claude_alive(12, tab, unknown), "its id given to another program");
+        assert!(!all.claude_alive(13, tab, unknown), "gone");
+        assert!(all.claude_alive(10, tab, |_| Some(tab + 2 * 10_000_000)), "started with the tab");
+        assert!(!all.claude_alive(10, tab, |_| Some(tab + 3600 * 10_000_000)), "a newer claude.exe given the id");
+        assert_eq!(filetime(0), 116_444_736_000_000_000);
         assert_eq!(all.describe(10), Some((1, "claude.exe")));
     }
 

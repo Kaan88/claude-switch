@@ -527,29 +527,38 @@ impl AppState {
         let mut unidentified = Vec::new();
         for tab in &mut self.tabs.list {
             let (Some(pty), Some(account), Some(cwd)) = (&tab.term.pty, &tab.account, &tab.cwd) else { continue };
-            if !tab.term.running() {
+            let own = pty.pid();
+            let ended = !tab.term.running();
+            if ended {
                 // A terminal that ended while the Claude Code it started still runs (reported
                 // after 0.1.11: a new session's tab never got its id, so it was neither shown in
-                // Chat nor saved): identified all the same, kept in the saved tabs, and said once.
+                // Chat nor saved): identified all the same, at every poll until it is, and kept in
+                // the saved tabs once its session is known. Let go when the process is gone.
                 let processes = processes.get_or_insert_with(process::Processes::current);
-                if tab.pane.is_none() || tab.lost.is_some() || !processes.claude_alive(pty.pid()) {
+                let expected = process::filetime(tab.term.started_ms);
+                if tab.pane.is_none() || !processes.claude_alive(own, expected, process::started) {
+                    tab.end_checked = true;
+                    changed |= tab.lost.take().is_some();
                     continue;
                 }
-                tab.lost = Some(pty.pid());
-                lost.push((tab.label.clone(), pty.pid()));
+                tab.lost.get_or_insert(own);
             }
             let processes = processes.get_or_insert_with(process::Processes::current);
-            let found = live_id(&self.running, account, cwd, |pid| pid == pty.pid() || processes.wraps(pty.pid(), pid));
-            if found.is_none()
+            let found = live_id(&self.running, account, cwd, |pid| pid == own || processes.wraps(own, pid));
+            changed |= apply_live_identity(tab, found);
+            let known = saved_id(tab, true).is_some();
+            if !known
                 && tab.pane.is_some()
-                && saved_id(tab, true).is_none()
                 && !tab.identity_logged
-                && claude_switch_core::usage::now_ms() as i64 - tab.term.started_ms > IDENTITY_LOG_AFTER_MS
+                && (ended || claude_switch_core::usage::now_ms() as i64 - tab.term.started_ms > IDENTITY_LOG_AFTER_MS)
             {
                 tab.identity_logged = true;
-                unidentified.push(identity_line(tab, pty.pid(), &self.running, processes));
+                unidentified.push(identity_line(tab, own, &self.running, processes));
             }
-            changed |= apply_live_identity(tab, found);
+            if ended && tab.lost_told.is_none_or(|kept| !kept && known) {
+                tab.lost_told = Some(known);
+                lost.push((tab.label.clone(), own, known));
+            }
             continued.extend(tab.pane.as_mut().and_then(|pane| pane.continued.take()));
             if let Source::Real(roots) = &self.source
                 && let Some(id) = found.filter(|id| tab.resume_id.as_deref() == Some(*id))
@@ -568,13 +577,17 @@ impl AppState {
             }
         }
         self.restore.verified_owners.retain(|(id, _)| self.tabs.get(*id).is_some());
-        for (label, pid) in lost {
-            self.warn(
-                "A tab's terminal ended while Claude Code still runs",
+        for (label, pid, kept) in lost {
+            let text = if kept {
                 format!(
-                    "\"{label}\": Claude Code (process {pid}) still runs, but its terminal in Switch has ended. Its session is kept in the saved tabs and its conversation still shows in Chat; close the tab and reopen the session to type into it again."
-                ),
-            );
+                    "\"{label}\": Claude Code (process {pid}) still runs, but its terminal in Switch has ended. Its session is kept in the saved tabs and its conversation shows in Chat; close the tab and reopen the session to type into it again."
+                )
+            } else {
+                format!(
+                    "\"{label}\": Claude Code (process {pid}) still runs, but its terminal in Switch has ended, and its session is not known yet: the tab is not in the saved tabs until it is. Switch keeps looking and says so when it finds it; what it compared is in tab-identity.log."
+                )
+            };
+            self.warn("A tab's terminal ended while Claude Code still runs", text);
             changed = true;
         }
         if let Source::Real(roots) = &self.source {

@@ -1452,6 +1452,86 @@ fn an_ended_tab_leaves_the_running_save_after_a_minute() {
     assert_eq!(rows(&tabs, true).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
 }
 
+/// Review of fe772e2: a lost terminal is identified at every poll until its record comes, the
+/// window says it is kept only once it is, and the tab is let go when its process is gone.
+#[test]
+#[cfg(windows)]
+fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_process_ends() {
+    let scratch = crate::testing::Scratch::created("cs-lost-terminal");
+    let cwd = scratch.to_path_buf();
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let mut launch = claude_switch_core::launch::shell(&cwd);
+    launch.program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+    launch.args = vec!["/d".into(), "/k".into()];
+    let term = Term::spawn(&crate::term::command(&launch), (80, 24), || {}).unwrap();
+    let new = NewTab { label: "Sfera".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = app.tabs.open(new, term);
+    // A new session's pane, which finds its transcript in the account's folder once it is written.
+    let config = scratch.join("cli");
+    let transcript = crate::view::handover_transcript(&config, &cwd, A);
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        b"{}
+",
+    )
+    .unwrap();
+    let source = crate::view::model::Source::Discover {
+        config,
+        cwd: cwd.clone(),
+        started: std::time::UNIX_EPOCH,
+        verified: Default::default(),
+    };
+    let pane = app.new_session_pane(source, cwd.clone());
+    let t = app.tabs.get_mut(tab).unwrap();
+    t.cwd = Some(cwd.clone());
+    t.pane = Some(pane);
+    let pid = t.term.pty.as_ref().unwrap().pid();
+    // Its terminal is taken as ended while its process runs on.
+    t.term.finish(mdshared_pty::Exit { code: Some(0), signal: None });
+    assert!(t.lost_unsettled(), "the running poll looks at it");
+    let said = |app: &mut AppState| app.info.take().map(|info| format!("{info:?}")).unwrap_or_default();
+    // Another Claude Code in the same folder and account is not this tab's.
+    let record = |id: &str, pid| claude_switch_core::Running {
+        session_id: id.into(),
+        pid,
+        app: claude_switch_core::App::Cli,
+        account: "main".into(),
+        cwd: cwd.clone(),
+    };
+    app.running = vec![record(B, pid + 4)];
+    app.identify_tabs();
+    let t = app.tabs.get(tab).unwrap();
+    assert_eq!((t.lost, t.lost_told), (Some(pid), Some(false)));
+    assert!(t.identity_logged, "written down at once, not after a minute");
+    let first = said(&mut app);
+    assert!(first.contains("not known yet") && !first.contains("is kept"), "{first}");
+    assert!(rows(&app.tabs, true).is_empty(), "not saved without its session");
+    // Its record comes at a later poll.
+    app.running = vec![record(B, pid + 4), record(A, pid)];
+    app.identify_tabs();
+    assert_eq!(app.tabs.get(tab).unwrap().resume_id.as_deref(), Some(A));
+    assert!(said(&mut app).contains("is kept in the saved tabs"));
+    assert_eq!(rows(&app.tabs, true).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);
+    app.identify_tabs();
+    assert!(app.info.is_none(), "said once");
+    // The process ends: the tab is no longer kept past the minute an ended tab stays.
+    app.tabs.get(tab).unwrap().term.pty.as_ref().unwrap().kill().unwrap();
+    let gone = || crate::resume_tabs::process::Processes::current().describe(pid).is_none();
+    for _ in 0..100 {
+        if gone() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.identify_tabs();
+    let t = app.tabs.get_mut(tab).unwrap();
+    assert_eq!(t.lost, None);
+    assert!(!t.lost_unsettled(), "not looked for again");
+    t.term.ended_at = Instant::now().checked_sub(Duration::from_secs(61));
+    assert!(rows(&app.tabs, true).is_empty());
+}
+
 #[test]
 fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
     let mut tabs = crate::tabs::Tabs::default();
