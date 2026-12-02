@@ -2514,3 +2514,32 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - An older Switch finishing the pin leaves `launchPercent` in the mark (`marks.rs:351`); note it in DESIGN.md.
 - Tests missing: the Note and Background checks and their times, the RetryAuto card, the card from
   `drop_unwritten_launch`, a Dismiss click, two tabs handing over at once, Open when the source is gone.
+
+## Left from the app self-update review
+
+- The restart is safe only if the new process wins the handover channel (`main.rs:246`,
+  `resume_tabs_autosave.rs:456`): an old second window can claim it, or the old process can take over 15 s
+  to exit, and then nothing is restored; with reopen set to Never the inheriting window writes `[]` over the
+  restart's rows. Write an "update restart pending" marker beside the tabs file and leave the rows alone
+  while it exists.
+- Two primaries of different Windows users (an elevated other admin) can race on `claude-switch.exe.new`:
+  take an exclusive lock around stage and swap, create `.new` with `create_new` and no write sharing.
+- A crash between the two renames in the toolkit's `selfupdate::swap_one` leaves no `claude-switch.exe`
+  (microseconds); add a roadmap row in the toolkit or recovery in the installer.
+- "Restart to update" waits for every open Claude tab, idle ones too (`switch_update.rs:233`); check that
+  ended tabs reopen and say "End the Claude Code sessions in your tabs (they reopen after the update)".
+- The restart skips `cancel_compact_work()` (`app/events.rs:578`): block it while a Compact dialog's job
+  is still writing.
+- Offline starts wait about 10 s (the app check and the Claude Code lookup run one after the other) and
+  warn twice; a folder base warns at every start. Fetch both lists at once, keep automatic failures to the
+  Settings row, skip the app check quietly for a folder base.
+- `THIRD-PARTY-NOTICES`, LICENSE and the icon in the install folder are never refreshed by a self-update;
+  embed the notices in the exe or say the release asset is authoritative.
+- `record_version` updates only `DisplayVersion`; Inno's `MajorVersion`/`MinorVersion` stay old.
+- Tests weaker than their names: the failed-start-check test does not assert the queued NewSession ran;
+  the restart test covers only `restart_blocker`, not `switch_restart_allowed`; the failed-swap case fails
+  before any rename; `a_split_tab_is_saved_with_its_panes…` moved onto `after_update` (add a new test
+  instead).
+- `docs/DESIGN.md` still says the Claude Code lookup runs while sessions are scanned; it now starts after
+  the app check. `action-gh-release` publishes before its uploads end, so `latest/download/` can briefly
+  404 or name an exe not yet there: publish a draft, then release it.

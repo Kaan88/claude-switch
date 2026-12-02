@@ -1,13 +1,12 @@
 # Changelog
 
-## Unreleased
-
-- **Claude Switch updates itself.** It checks at startup and prepares verified updates in the
-  background. Choose **Restart to update** when work is finished, or reopen the app later.
-  Automatic updates can be turned off in Settings, and About can check on demand.
-
 ## 0.1.12 (2026-12-03)
 
+- **Claude Switch updates itself.** It checks at startup and prepares verified updates in the
+  background, downloaded only from this project's GitHub release, with the size and SHA-256
+  checked. Choose **Restart to update** when work is finished, or reopen the app later; tabs and
+  drafts come back. Automatic updates can be turned off in Settings, and About can check on
+  demand. This release must be installed by hand once; later ones arrive by themselves.
 - **Chat shows a handover as it happens.** A card at the end of the old conversation follows
   the summary, saved file, fresh session and first message. If a step stops, its reason stays
   until dismissed. A completed handover leaves a divider at the start of the new conversation.
