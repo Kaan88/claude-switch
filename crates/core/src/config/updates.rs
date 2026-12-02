@@ -129,6 +129,12 @@ mod tests {
         );
         assert_eq!(check_base(&base).as_deref(), Ok(base.as_str()), "saved and read again unchanged");
         assert_eq!(UpdatePrefs::read(&json!({"base": typed})).base, base);
+        // The owner's mirror, as set up on 2026-12-02.
+        let owners = check_base("https://git.kweb.ovh/kaan/claude-switch-updates/raw/branch/main/").unwrap();
+        assert_eq!(
+            file_at(&owners, "claude-code-ok.txt"),
+            "https://git.kweb.ovh/kaan/claude-switch-updates/raw/branch/main/claude-code-ok.txt"
+        );
     }
 
     #[test]

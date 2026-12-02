@@ -7,8 +7,10 @@ your own Forgejo answers from the local network at once, so the lookup at Switch
 waits, and needs no token on GitHub and no opening of Forgejo to the internet.
 
 `mirror.yml` is a Forgejo Actions workflow for a small repository of its own. Every 15 minutes, and
-when started by hand, it downloads both files from GitHub, checks that each starts with its header
-line (`hub: 1`, `claude-code-ok: 1`) and is at most 64 KiB, and commits only what changed. A file
+when started by hand, it downloads both files from GitHub, checks that each reads as Switch reads
+it (at most 16 KiB; `claude-code-ok.txt`: its header `claude-code-ok: 1`, every `ok:` and
+`withdrawn:` a version, at least one passed version that is not withdrawn; `hub.txt`: its header
+`hub: 1`, `app: claude-switch` and a `version:` line), and commits only what changed. A file
 that cannot be downloaded or does not read is left as it was, with a warning, so Switch keeps
 reading the last good copy. Away from home the mirror cannot be reached; Switch then opens the tabs
 on the installed Claude Code and says why, as with any failed lookup.
@@ -19,8 +21,8 @@ This repository is not on Forgejo: nothing here runs there. Set it up once:
    `claude-switch-updates`, **public** (Switch reads the files without credentials), with a first
    commit on `main` (a README is enough).
 2. In the repository's settings, turn on Actions (Settings › Units › Actions) if it is off, and
-   make sure a runner can take its jobs. The workflow asks for the label `docker` (the Forgejo
-   runner's default); change `runs-on:` in the file to your runner's label if it is another.
+   make sure a runner can take its jobs. `runs-on:` in the file must match a label of that runner:
+   it says `ubuntu-latest`, the owner's runner's label; change it if yours has another.
 3. Add this file to the repository as `.forgejo/workflows/mirror.yml` and push.
 4. Run it once by hand (Actions › Mirror the update files › Run workflow) and check that
    `hub.txt` appears in the repository. `claude-code-ok.txt` appears once the compatibility check
@@ -33,6 +35,12 @@ This repository is not on Forgejo: nothing here runs there. Set it up once:
 
    (with your user or organisation for `<owner>`; the trailing slash may be left or dropped).
    Switch then reads `…/raw/branch/main/claude-code-ok.txt`. It is read at the next start.
+
+The owner's mirror (set up 2026-12-02, first run passed and mirrored `hub.txt`) is
+`kaan/claude-switch-updates` on `git.kweb.ovh`, on the runner label `ubuntu-latest`; its address
+for Switch is:
+
+    https://git.kweb.ovh/kaan/claude-switch-updates/raw/branch/main/
 
 ## Withdrawing a version
 

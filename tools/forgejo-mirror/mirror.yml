@@ -6,9 +6,11 @@
 #
 # Put this file at .forgejo/workflows/mirror.yml of the mirror repository (see README.md beside it
 # in the claude-switch repository, tools/forgejo-mirror/). Every 15 minutes, and when started by
-# hand, it downloads both from GitHub's newest release, checks that each starts with its header
-# line, and commits only what changed. A file that cannot be downloaded or does not read is left
-# as it was (with a warning), so Switch keeps reading the last good copy.
+# hand, it downloads both from GitHub's newest release, checks that each reads as Switch reads it
+# (at most 16 KiB; claude-code-ok.txt: its header, every `ok:` and `withdrawn:` a version, at
+# least one passed version that is not withdrawn; hub.txt: its header, `app: claude-switch` and a
+# `version:`), and commits only what changed. A file that cannot be downloaded or does not read is
+# left as it was (with a warning), so Switch keeps reading the last good copy.
 
 name: Mirror the update files
 
@@ -19,8 +21,8 @@ on:
 
 jobs:
   mirror:
-    # The label of your runner; `docker` is the Forgejo runner's default.
-    runs-on: docker
+    # Must match a label of your Forgejo runner (the owner's runner has `ubuntu-latest`).
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v4
@@ -35,21 +37,42 @@ jobs:
           set -eu
           tmp="$(mktemp -d)"
           changed=""
-          # mirror <file> <its first line>
+          version='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'
+          # reads <file> <name>: whether Switch (or Hub) would read the file.
+          reads() {
+            # Without carriage returns, a byte-order mark and blank or comment lines.
+            sed 's/\r$//; 1s/^\xEF\xBB\xBF//' "$1" | grep -v -e '^[[:space:]]*$' -e '^#' > "$1.lines" || true
+            case "$2" in
+              hub.txt)
+                [ "$(head -n 1 "$1.lines")" = 'hub: 1' ] &&
+                  grep -qx 'app: claude-switch' "$1.lines" &&
+                  grep -qEx "version: $version" "$1.lines"
+                ;;
+              claude-code-ok.txt)
+                [ "$(head -n 1 "$1.lines")" = 'claude-code-ok: 1' ] || return 1
+                # Every `ok:` and `withdrawn:` must be a version, as Switch refuses the list else.
+                if grep -E '^(ok|withdrawn):' "$1.lines" | grep -vEx "(ok|withdrawn): *$version *" | grep -q .; then
+                  return 1
+                fi
+                grep -Ex "withdrawn: *$version *" "$1.lines" | sed 's/^withdrawn: *//; s/ *$//' > "$1.gone" || true
+                grep -Ex "ok: *$version *" "$1.lines" | sed 's/^ok: *//; s/ *$//' | grep -vxF -f "$1.gone" | grep -q .
+                ;;
+            esac
+          }
+          # mirror <file>
           mirror() {
             name="$1"
-            header="$2"
             if ! curl -fsSL --max-time 60 --retry 2 -o "$tmp/$name" "$SOURCE/$name"; then
               echo "::warning::$name could not be downloaded; the mirror keeps its copy."
               return 0
             fi
-            first="$(head -n 1 "$tmp/$name" | tr -d '\r' | sed 's/^\xEF\xBB\xBF//')"
-            if [ "$first" != "$header" ]; then
-              echo "::warning::$name does not start with '$header'; the mirror keeps its copy."
+            # Switch reads at most 16 KiB of it.
+            if [ "$(wc -c < "$tmp/$name")" -gt 16384 ]; then
+              echo "::warning::$name is larger than 16 KiB; the mirror keeps its copy."
               return 0
             fi
-            if [ "$(wc -c < "$tmp/$name")" -gt 65536 ]; then
-              echo "::warning::$name is larger than 64 KiB; the mirror keeps its copy."
+            if ! reads "$tmp/$name" "$name"; then
+              echo "::warning::$name does not read as Switch reads it; the mirror keeps its copy."
               return 0
             fi
             if [ -f "$name" ] && cmp -s "$tmp/$name" "$name"; then
@@ -58,8 +81,8 @@ jobs:
             cp "$tmp/$name" "$name"
             changed="$changed $name"
           }
-          mirror hub.txt 'hub: 1'
-          mirror claude-code-ok.txt 'claude-code-ok: 1'
+          mirror hub.txt
+          mirror claude-code-ok.txt
           if [ -z "$changed" ]; then
             echo "Nothing changed."
             exit 0

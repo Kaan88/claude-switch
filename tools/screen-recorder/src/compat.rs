@@ -2155,10 +2155,33 @@ exit 2
         std::fs::remove_file(source.join("claude-code-ok.txt")).unwrap();
         let (ok, said) = mirror(&work, &source);
         assert!(ok, "{said}");
-        assert!(said.contains("hub.txt does not start with 'hub: 1'"), "{said}");
+        assert!(said.contains("hub.txt does not read as Switch reads it"), "{said}");
         assert!(said.contains("claude-code-ok.txt could not be downloaded"), "{said}");
         assert_eq!(commits(), 3);
         assert_eq!(std::fs::read_to_string(work.join("hub.txt")).unwrap(), hub);
+
+        // Only what Switch reads is mirrored: a list with no version that counts, one naming
+        // something that is not a version, one larger than Switch reads, a manifest of another app.
+        std::fs::write(source.join("hub.txt"), "hub: 1\napp: other\nversion: 1.0.0\n").unwrap();
+        for (list, why) in [
+            ("claude-code-ok: 1\n".to_owned(), "no version"),
+            ("claude-code-ok: 1\nok: 2.1.336\nwithdrawn: 2.1.336\n".to_owned(), "all withdrawn"),
+            ("claude-code-ok: 1\nok: 2.1.336\nok: soon\n".to_owned(), "not a version"),
+            (format!("claude-code-ok: 1\nok: 2.1.336\n# {}\n", "x".repeat(16_400)), "too large"),
+        ] {
+            std::fs::write(source.join("claude-code-ok.txt"), list).unwrap();
+            let (ok, said) = mirror(&work, &source);
+            assert!(ok && said.contains("Nothing changed."), "{why}: {said}");
+            assert_eq!(commits(), 3, "{why}");
+        }
+        // A withdrawn line beside a version that counts is mirrored.
+        let with = "claude-code-ok: 1\nok: 2.1.335\nok: 2.1.336\nwithdrawn: 2.1.336\n";
+        std::fs::write(source.join("claude-code-ok.txt"), with).unwrap();
+        let (ok, said) = mirror(&work, &source);
+        assert!(ok, "{said}");
+        assert_eq!(commits(), 4, "{said}");
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-mirror/mirror.yml"));
+        assert!(text.unwrap().contains("runs-on: ubuntu-latest"), "the owner's runner's label");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
