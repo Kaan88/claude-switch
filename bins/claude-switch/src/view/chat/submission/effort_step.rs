@@ -139,7 +139,7 @@ impl AppState {
         let Some(pane) = tab.pane.as_mut() else { return };
         let chat = &mut pane.chat;
         if from_editor {
-            if chat.waiting().is_some()
+            if chat.effort_step.is_none() && chat.waiting().is_some()
                 || chat.enter_only()
                 || chat.queue.is_some() && level_line(&chat.editor.text) != Some(level)
             {
@@ -258,7 +258,7 @@ pub(super) fn start(tab: &mut Tab, now: Instant, level: usize) {
             baseline: Vec::new(),
         });
     } else {
-        chat.outbox.interrupt();
+        chat.restore_outbox();
     }
 }
 
@@ -281,7 +281,7 @@ fn close(tab: &mut Tab, why: &'static str) {
     let refused = effort_panel_shown(&tab.term.screen) && panel_key(tab, ESC).is_err();
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     chat.effort_step = None;
-    chat.outbox.interrupt();
+    chat.restore_outbox();
     chat.refused(if refused { ESC_REFUSED } else { why }, None);
 }
 

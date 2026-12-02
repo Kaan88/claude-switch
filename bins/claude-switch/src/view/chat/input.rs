@@ -966,7 +966,7 @@ impl AppState {
         if !chat.enabled {
             return;
         }
-        if control == Control::Send && !chat.locked() && chat.editor.text.trim_start().starts_with('/') {
+        if control == Control::Send && !chat.editor_locked() && chat.editor.text.trim_start().starts_with('/') {
             let line = chat.editor.text.clone();
             self.chat_run_slash(cx, line, true);
             return;

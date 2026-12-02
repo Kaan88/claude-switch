@@ -3126,6 +3126,25 @@ fn sleepy() -> Live {
 }
 
 #[test]
+fn switching_to_the_terminal_returns_the_efforts_queued_draft_and_releases_sleep() {
+    let mut f = sleepy();
+    let (now, id) = (f.now, f.tab().id);
+    f.chat().editor.set("use the new effort".into());
+    AppState::chat_effort(f.tab(), now, "high", false);
+    AppState::chat_send(f.tab(), now, false);
+    assert_eq!(f.chat().queued_shown().pending.len(), 2);
+    assert!(f.chat().editor.text.is_empty());
+    assert_eq!(f.app.sleep_hold(id, now), Some("a send is on its way"));
+
+    assert!(f.app.set_shown_tab_chat(false));
+    assert_eq!(f.chat().editor.text, "use the new effort");
+    assert!(f.chat().outbox.is_empty());
+    assert_eq!(f.app.sleep_hold(id, now), None);
+    assert!(exit_keys_may_go(f.tab(), now));
+    assert!(f.writes().is_empty());
+}
+
+#[test]
 fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
     const MINUTE: Duration = Duration::from_secs(60);
     let mut f = sleepy();

@@ -897,6 +897,14 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
+- **Terminal Chat's session-only effort panel (review of `b6fbef18`):**
+  - A terminal mouse-wheel report interrupts the step without sending Esc, leaving the panel open.
+    Distinguish wheel reports from typed input or arrange a checked close.
+  - Context-menu Paste/Undo and the attachment chip's × still check `locked()`. Use the same
+    `editor_locked()` rule as the keyboard while the panel owns terminal writes.
+  - Enter on an ordinary draft during the panel can save a screen report on every press. Avoid
+    repeated reports for this expected wait.
+
 - **Update Claude Code only to versions the compatibility check passed, at Switch's start**
   (owner, 2026-12-02). Claude Code's own updater is off (`DISABLE_AUTOUPDATER` in every account,
   see the next item). Wanted: when `.github/workflows/cli-compat.yml` passes a version, Switch

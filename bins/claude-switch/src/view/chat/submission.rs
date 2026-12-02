@@ -290,8 +290,7 @@ impl Chat {
     }
 
     pub(super) fn interrupt_staging_except_rename(&mut self) {
-        self.interrupt_outbox();
-        self.interrupt_staging_kind(true);
+        self.interrupt_staging_and_outbox(true);
     }
 
     /// Cancel is for a user operation, not for a rename that happens to be underway.
@@ -310,14 +309,15 @@ impl Chat {
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
-        self.interrupt_outbox();
-        self.interrupt_staging_kind(false);
+        self.interrupt_staging_and_outbox(false);
     }
 
-    fn interrupt_outbox(&mut self) {
-        if self.outbox.interrupt() | self.effort_step.take().is_some() {
+    fn interrupt_staging_and_outbox(&mut self, keep_rename: bool) {
+        if self.effort_step.take().is_some() || !self.outbox.is_empty() {
             self.refused("The terminal queue was interrupted. Check the terminal before sending again.", None);
         }
+        self.interrupt_staging_kind(keep_rename);
+        self.restore_outbox();
     }
 
     fn interrupt_staging_kind(&mut self, keep_rename: bool) {

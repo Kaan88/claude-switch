@@ -320,7 +320,7 @@ impl AppState {
         if from_editor || !panel_choice {
             chat.commands.open = false;
         }
-        if from_editor && !chat.locked() && chat.editor.text != line {
+        if from_editor && !chat.editor_locked() && chat.editor.text != line {
             chat.recall.end();
             chat.editor.set(line.to_owned());
             chat.editor.move_to(line.len(), false);
@@ -396,7 +396,7 @@ impl AppState {
 impl Chat {
     fn fill_suggestion(&mut self, index: usize) {
         let Some(cmd) = self.commands.catalog.get(index) else { return };
-        if self.locked() || !self.editor.text.trim().is_empty() && !self.editor.text.starts_with('/') {
+        if self.editor_locked() || !self.editor.text.trim().is_empty() && !self.editor.text.starts_with('/') {
             self.error = Some("Finish or clear the current draft before filling in a command.");
             self.retry = None;
             return;

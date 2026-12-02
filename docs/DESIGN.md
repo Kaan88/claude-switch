@@ -4495,8 +4495,13 @@ use the effort's ten-second wait. On expiry the notice gives the gate's reason. 
 is being driven, its progress takes precedence over an earlier refusal, sending is locked, and
 typing still edits the draft. Opening the panel does not close a picker or end history recall.
 A refusal that belongs to another send keeps its retry; submitting the user's own effort line
-clears its earlier refusal. If the effort fails, drafts behind it return to the empty box for
-the user to send. Once `/effort` is echoed and
+clears its earlier refusal. Commands and further effort choices submitted from the list or box
+while the panel is open join the queue. If the effort fails or the queue is interrupted (including
+a switch to terminal layout), drafts and menu commands return to the box immediately, unsent.
+Their text is in queue order, then any text still being edited, separated by blank lines; all
+attachment chips are kept in that order too. A lone shell draft keeps shell mode; in a combined
+draft each shell command has its `!` prefix instead. Restored text does not keep the tab awake.
+Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
 one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the
 terminal's modes), each once the screen shows the last, presses `s` ("s to use this session only")

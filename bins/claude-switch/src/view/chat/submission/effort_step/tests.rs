@@ -566,6 +566,72 @@ fn following_an_owned_command_does_not_use_up_the_efforts_gate_deadline() {
 }
 
 #[test]
+fn commands_from_the_picker_and_box_and_a_typed_level_wait_behind_the_open_panel() {
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    let now = f.now;
+    f.chat().effort_step = Some(step(2, now));
+    f.show(EFFORT_PANEL_HIGH);
+    AppState::prepare_slash(f.tab(), now, "/model sonnet", false);
+    assert_eq!(f.chat().error, None);
+    f.chat().editor.set("/context".into());
+    AppState::prepare_slash(f.tab(), now, "/context", true);
+    assert_eq!(f.chat().error, None);
+    assert!(f.chat().editor.text.is_empty());
+    f.send("/effort medium");
+    assert!(f.chat().editor.text.is_empty());
+    let labels: Vec<_> = f.chat().outbox.bubbles().into_iter().map(|(_, text, _)| text).collect();
+    assert_eq!(labels, ["/model sonnet", "Draft: /context", "Effort: medium (this session)"]);
+    assert!(f.writes().is_empty());
+    f.pass(Duration::from_secs(1));
+    assert_eq!(f.writes(), [SESSION.to_vec()]);
+    f.show(EFFORT_SESSION_SET);
+    for _ in 0..3 {
+        f.pass(Duration::from_secs(1));
+    }
+    assert_eq!(f.writes(), [b"/model sonnet".to_vec()]);
+}
+
+#[test]
+fn interruption_restores_menu_commands_and_all_drafts_with_the_current_box_last() {
+    use crate::view::chat::{Chip, submission::ready_tests::Live};
+    let mut f = Live::new();
+    let now = f.now;
+    f.chat().editor.set("first".into());
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.chat().chips.push(Chip::Path("first.md".into()));
+    AppState::chat_send(f.tab(), now, false);
+    AppState::prepare_slash(f.tab(), now, "/model sonnet", false);
+    f.chat().shell_mode = true;
+    f.send("pwd");
+    f.chat().editor.set("still typing".into());
+    f.chat().chips.push(Chip::Path("last.md".into()));
+
+    f.chat().interrupt_layout();
+    assert_eq!(f.chat().editor.text, "first\n\n/model sonnet\n\n!pwd\n\nstill typing");
+    assert_eq!(f.chat().chips, [Chip::Path("first.md".into()), Chip::Path("last.md".into())]);
+    assert!(!f.chat().shell_mode && f.chat().outbox.is_empty());
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_cancelled_draft_waiting_for_the_box_is_not_a_pending_send() {
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    let now = f.now;
+    f.chat().editor.set("keep me".into());
+    AppState::chat_effort(f.tab(), now, "high", false);
+    AppState::chat_send(f.tab(), now, false);
+    for (id, _, _) in f.chat().outbox.bubbles() {
+        f.chat().outbox.cancel(id);
+    }
+    assert!(!f.chat().outbox.is_empty() && !f.chat().submission_pending());
+    f.chat().interrupt_layout();
+    assert_eq!(f.chat().editor.text, "keep me");
+    assert!(f.chat().outbox.is_empty());
+}
+
+#[test]
 fn a_failed_effort_returns_later_text_and_attachments_without_sending_at_the_old_level() {
     use crate::view::chat::Chip;
     use crate::view::chat::question::screens::recorded::PLAIN_TYPED;

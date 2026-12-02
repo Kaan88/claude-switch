@@ -37,23 +37,6 @@ impl Outbox {
         self.items.is_empty()
     }
 
-    pub(super) fn interrupt(&mut self) -> bool {
-        let mut changed = false;
-        self.items.retain_mut(|(_, request)| {
-            if let Request::Draft { action, .. } = request {
-                changed |= !matches!(action, Action::Restore);
-                *action = Action::Restore;
-                true
-            } else {
-                changed = true;
-                false
-            }
-        });
-        self.blocked_since = None;
-        self.generation = None;
-        changed
-    }
-
     pub(in crate::view::chat) fn cancel(&mut self, id: u64) {
         let Some(index) = self.items.iter().position(|(key, _)| *key == id) else { return };
         if let Request::Draft { action, .. } = &mut self.items[index].1 {
@@ -95,6 +78,48 @@ impl Outbox {
 }
 
 impl Chat {
+    /// Nothing will tick the outbox in the terminal layout. Return everything the user can
+    /// edit now, including cancelled drafts and commands picked from a menu.
+    pub(super) fn restore_outbox(&mut self) {
+        let mut parts = Vec::new();
+        let mut attachments = Vec::new();
+        for (_, request) in self.outbox.items.drain(..) {
+            match request {
+                Request::Effort(_) => {}
+                Request::Shortcut(line) => parts.push((line, false)),
+                Request::Draft { text, chips, shell, .. } => {
+                    parts.push((text, shell));
+                    attachments.extend(chips);
+                }
+            }
+        }
+        self.outbox.blocked_since = None;
+        self.outbox.generation = None;
+        if parts.is_empty() {
+            return;
+        }
+        if self.has_draft() {
+            parts.push((self.editor.text.clone(), self.shell_mode));
+        }
+        self.shell_mode = matches!(parts.as_slice(), [(_, true)]);
+        let mut restored = String::new();
+        for (text, shell) in parts {
+            if text.is_empty() && !shell {
+                continue;
+            }
+            if !restored.is_empty() {
+                restored.push_str("\n\n");
+            }
+            if shell && !self.shell_mode {
+                restored.push('!');
+            }
+            restored.push_str(&text);
+        }
+        self.editor.set(restored);
+        attachments.append(&mut self.chips);
+        self.chips = attachments;
+    }
+
     pub(super) fn enqueue_draft(&mut self, intent: Intent) {
         let text = std::mem::take(&mut self.editor.text);
         self.enqueue_text(text, Action::Message(intent));
@@ -107,7 +132,9 @@ impl Chat {
     }
 
     pub(in crate::view::chat) fn submission_pending(&self) -> bool {
-        !self.outbox.is_empty() || self.locked() || self.command_in_flight()
+        self.locked()
+            || self.command_in_flight()
+            || self.outbox.items.iter().any(|(_, r)| !matches!(r, Request::Draft { action: Action::Restore, .. }))
     }
 }
 
@@ -117,7 +144,7 @@ impl AppState {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         if tab.stream.is_none()
             && (!chat.outbox.is_empty() || chat.effort_step.is_some())
-            && (!from_editor || !chat.locked())
+            && (!from_editor || !chat.editor_locked())
         {
             if from_editor {
                 chat.enqueue_text(line.into(), Action::Command);
@@ -141,7 +168,7 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             || pane.model.error.is_some()
             || chat.outbox.generation.is_some_and(|generation| generation != pane.model.chat.generation))
     {
-        chat.outbox.interrupt();
+        chat.restore_outbox();
         chat.refused("The session changed or ended. The terminal queue was cancelled.", None);
         return true;
     }
@@ -171,7 +198,7 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             if now.saturating_duration_since(*since) < effort_step::QUEUE_WAIT {
                 return false;
             }
-            chat.outbox.interrupt();
+            chat.restore_outbox();
             chat.refused(why, None);
             return true;
         }
