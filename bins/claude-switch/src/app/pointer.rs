@@ -188,10 +188,23 @@ impl AppState {
             .or_else(|| {
                 let anchor = self.settings_peek_tip().filter(|_| layer == Layer::Dialog)?;
                 Some(Over { key: Target::SettingsPeek, text: crate::dialogs::PEEK_TIP.into(), anchor })
-            });
+            })
+            .or_else(|| self.sent_link_over(layer));
         changed |= self.tip.hover_at(cx.now(), over, self.mouse);
         cx.set_cursor(self.pointer_cursor(layer, hover, cx.size()));
         changed
+    }
+
+    /// The tooltip over a link in one of the user's own messages in Chat: where it goes, as its
+    /// title may say something else (review of 2026-12-02). Keyed by the address, so moving to
+    /// another link shows that one's.
+    fn sent_link_over(&self, layer: Layer) -> Option<Over<Target>> {
+        if layer != Layer::Base {
+            return None;
+        }
+        let (text, anchor) = self.sent_link_tip(self.mouse.0, self.mouse.1)?;
+        let key = Target::SentLink(sent_link_key(&text));
+        Some(Over { key, text, anchor })
     }
 
     fn pointer_cursor(&self, layer: Layer, hover: Option<Target>, (w, h): (f32, f32)) -> Cursor {
@@ -230,6 +243,13 @@ impl AppState {
             _ => Cursor::Default,
         }
     }
+}
+
+fn sent_link_key(address: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    address.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

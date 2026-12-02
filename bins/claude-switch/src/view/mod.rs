@@ -974,6 +974,19 @@ impl AppState {
         self.tabs.shown()?.pane.as_ref()?.ui.pointer_cursor(x, y)
     }
 
+    /// The address a link under the pointer in one of the user's own messages goes to, and where
+    /// its tooltip points (`Ui::sent_link_at`).
+    pub fn sent_link_tip(&self, x: f32, y: f32) -> Option<(String, mdshared_ui::gfx::Rect)> {
+        if self.tabs.workers_shown() || !self.terminal_shown() || self.picture_overlay() {
+            return None;
+        }
+        if !self.session_visible(self.session_view.area.w) {
+            return None;
+        }
+        let (link, anchor) = self.tabs.shown()?.pane.as_ref()?.ui.sent_link_at(x, y)?;
+        Some((link.to_owned(), anchor))
+    }
+
     pub fn session_pointer_left(&mut self) {
         self.mouse = (-1.0, -1.0);
         if let Some(reader) = self.shown_reader() {

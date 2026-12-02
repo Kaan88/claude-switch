@@ -353,6 +353,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   above drawn as typed, ordinary messages still rendered with only their marks gone, an indented
   block's code exact, the bubble's height with a last table, rule or picture, the pixel test with
   a Windows path drawn as typed.
+  A link in a message of the user's shows its address in a tooltip when the pointer rests on it
+  (`Target::SentLink`); tested at the conversation (the address over the link, nothing over the
+  rest or a message with no link); the tooltip itself not seen drawn. The queued bubble stays a
+  one-line preview, not rendered (DESIGN, Queued messages: why).
 
 - **The test `a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_process_ends`
   failed about one run in four** (done 2026-12-02 on `round4`). Not a race in the app: the test's

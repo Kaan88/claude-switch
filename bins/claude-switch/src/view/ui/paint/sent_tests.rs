@@ -92,5 +92,19 @@ fn a_sent_link_code_and_emphasis_render_as_in_answers_and_the_sent_text_is_kept(
         let top = ui.body.y + linked.top - ui.offset;
         let px = pixels(&bmp, Rect::new(ui.body.x + linked.geo.tx, top, linked.geo.tw, linked.h));
         assert!(px.iter().any(|&c| near(c, pal.accent, 40)), "{name}: the link in the accent colour");
+
+        // Over the link, its address is what the tooltip says (its title says something else); over
+        // the rest of the message, or a message with no link, nothing.
+        let along = |row: &Row| {
+            let y = ui.body.y + row.top - ui.offset + row.geo.ty + 10.0;
+            let x0 = ui.body.x + row.geo.tx;
+            (0..row.geo.tw as i32).step_by(4).map(move |dx| (x0 + dx as f32, y)).collect::<Vec<_>>()
+        };
+        let found: Vec<_> = along(linked).into_iter().filter_map(|(x, y)| ui.sent_link_at(x, y)).collect();
+        assert!(!found.is_empty(), "{name}: the link is found under the pointer");
+        assert!(found.iter().all(|(link, r)| *link == "https://forge.example.test/" && r.w > 0.0), "{name}");
+        let (x, y) = along(linked)[1];
+        assert!(ui.sent_link_at(x, y).is_none(), "{name}: \"See\" is not the link");
+        assert!(along(coded).into_iter().all(|(x, y)| ui.sent_link_at(x, y).is_none()), "{name}");
     }
 }

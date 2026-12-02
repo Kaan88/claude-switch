@@ -253,6 +253,15 @@ impl Ui {
             || self.area.contains(x, y)
     }
 
+    /// The web address of a link under the pointer in a message the user sent, and a box around
+    /// the pointer for its tooltip: a rendered link shows its title, so the address is said on
+    /// hover (review of 2026-12-02).
+    pub fn sent_link_at(&self, x: f32, y: f32) -> Option<(&str, Rect)> {
+        let (row, _, link) = self.text_at(x, y)?;
+        let link = link.filter(|link| row.style == Style::Prompt && links::url(link))?;
+        Some((link, Rect::new(x - 6.0, y - 10.0, 12.0, 20.0)))
+    }
+
     pub fn pointer_cursor(&self, x: f32, y: f32) -> Option<Cursor> {
         if self.divider_hot(x, y) {
             return Some(Cursor::ResizeEw);

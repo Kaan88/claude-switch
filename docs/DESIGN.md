@@ -895,7 +895,10 @@ pictures; a group can be expanded independently of its rows.
 **The user's own messages, rendered** (owner, 2026-12-02: a pasted `[title](url)` showed raw). In
 Chat, a sent message with a link (a bare address counts), emphasis, strikethrough, a code span or a
 code block is drawn by the same renderer as the answers (`Preview::sent`, from `Rows::shape`), on
-the bubble's colour: the link is the accent's and opens on a click, code has its box, and a fenced
+the bubble's colour: the link is the accent's and opens on a click, and the pointer resting on it
+shows its address in a tooltip (review of 2026-12-02: a link shows its title, which may say
+something else than where it goes; `Ui::sent_link_at`, `Target::SentLink`; the same over a bare
+address in a plain bubble), code has its box, and a fenced
 block has a Copy button in its box beside its language (no header above it, as an answer's has).
 Its typed line ends stay line ends (two spaces are put before each line end inside a paragraph
 before rendering; never in a fenced or indented code block or a quote, so a code box copies its
