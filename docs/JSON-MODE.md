@@ -1488,6 +1488,10 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   `applied`'s state fields: the whole reply carries the account's effective settings. The names
   are in `used.txt` (`[internal]`, not checked against sdk.d.ts); the stream check expects off,
   on, off (`compat::Expect::Ultracode`).
+  An in-place handover keeps the same process and its Ultracode setting across `/clear`
+  (owner, 2026-12-03). After Switch follows the new session, the handover is the next message.
+  Its send is independent of the routine `get_settings` reply. A new-tab handover starts a
+  fresh process with Ultracode off.
 - **`fake-claude` is behind the `fake` feature**, switched on for the crate's own tests by a
   dev-dependency on itself; it is never built for the release.
 - **A stream tab can exist before its process** (`StreamTab::waiting`, `Session::waiting`): one

@@ -222,8 +222,8 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   itself once the gate lets a command go. A panel Chat cannot read is closed only when it looks
   like one, else the box says to press Esc; Esc waits for a window that takes writes; arrows are
   encoded for the screen's modes; `/effort` matches in any case and spacing, and Send anyway or
-  Send now never paste a level line. The handover's `/effort ultracode off` counts as sent only
-  once written, its wait is renewed once, then the handover stops naming it; `effort-ultracode`
+  Send now never paste a level line. The former in-place handover off command and its retry
+  were removed by the owner's 2026-12-03 decision (DESIGN.md, "Ultracode"). `effort-ultracode`
   records it while already off (13 of 13, `effort-session` 3 of 3, no settings change). Third
   review: the queued step counted in the gate's lock, so a command the gate had parked (a model
   chosen right after a turn) was refused and its refusal cleared by the effort's success. A queued
@@ -262,11 +262,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   ground; tested for both themes and the hover fill). JSON tabs: the same text, the state and
   availability from `get_settings` (asked at start and after each turn; JSON-MODE.md, "Ultracode";
   new stream script and fixture `ultracode-effort`, a session test, an app test over the fake
-  process, `recorder stream-check` and `recorder names` passed). No Ultracode on a handover:
-  review of 2026-12-02 found it survives `/clear` (recorded: terminal and JSON), so an in-place
-  handover now turns it off after `/clear` and before its first message, unless read off (tests
-  for both kinds of tab; `effort-ultracode` records `/clear` too, 12 of 12 states); a new-tab
-  handover starts a new process without it. New compat script `effort-ultracode` (panel and
+  process, `recorder stream-check` and `recorder names` passed). Claude Code keeps Ultracode
+  over `/clear` (recorded in terminal and JSON). Since the owner's 2026-12-03 decision, an
+  in-place handover carries that setting through to its first message. A new-tab handover starts
+  a new process without it. New compat script `effort-ultracode` (panel and
   both commands, 9 states) passed against the installed 2.1.333; seven redacted screens are
   fixtures with reader tests. Not seen in the running app: the menu entry, the chip's purple and
   the round trip were tested over recorded screens and a fake JSON process only.

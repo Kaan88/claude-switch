@@ -61,7 +61,7 @@ kind = idle
 ultracode = on
 replied = on
 
-# Claude Code keeps Ultracode over /clear (2.1.333): a handover in place turns it off first.
+# Claude Code keeps Ultracode over /clear (2.1.333), including for a handover in place.
 [after_clear]
 kind = idle
 ultracode = on

@@ -6,6 +6,9 @@
   in its own tab while you keep working in the tab you are in; a queued handover also starts
   behind. Switch only asks you to show that tab when that is the only fix: you switched it to the
   terminal view, or Claude Code missed an Enter and you need to choose **Press Enter**.
+- In-place handovers in terminal and JSON tabs now keep Ultracode as you set it. The handover
+  goes straight into the cleared session as its first message. A handover into a new tab still
+  starts with Ultracode off.
 
 ## 0.1.14 (2026-12-03)
 

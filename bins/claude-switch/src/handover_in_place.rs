@@ -85,13 +85,6 @@ pub struct EarlyLink {
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
     pub progress: Option<Card>,
-    /// When this job sent `/effort ultracode off` after `/clear` (owner: no Ultracode on a
-    /// handover; Claude Code keeps it over `/clear`, recorded with 2.1.333). The first message
-    /// waits for Claude Code to say it is off.
-    pub ultracode_off: Option<Instant>,
-    /// Since when that command has waited for a prompt that lets it go, and how many times its
-    /// wait was renewed (once; then the handover stops, `ULTRACODE_NOT_SENT`).
-    pub ultracode_wait: Option<(Instant, u8)>,
     /// Set only by the successful Enter write, never by typing or by an identity change.
     pub clear_entered: bool,
     /// First verified destination observed after that Enter, even between two handover ticks.

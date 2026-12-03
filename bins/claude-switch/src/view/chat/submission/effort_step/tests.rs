@@ -211,7 +211,7 @@ fn an_effort_chosen_right_after_a_model_waits_for_the_models_command() {
         written.extend(f.writes());
     }
     let now = f.now;
-    let blocked = crate::view::chat::submission::command_blocked(f.tab(), now);
+    let blocked = super::super::blocked(f.tab(), now, super::super::Intent::Slash);
     let waiting = f.chat().waiting();
     assert!(written.iter().any(|w| w == b"/effort"), "{written:?} {:?} {blocked:?} {waiting:?}", f.chat().error);
 }

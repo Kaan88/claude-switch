@@ -2,13 +2,12 @@
 # through the /effort panel (Tab, then s for this session only) and with `/effort ultracode` and
 # `/effort ultracode off` as Chat sends them, and where the screen says it afterwards. No model
 # request. Never `/effort <level>` nor Enter in the panel before Tab: both save the level as the
-# account's default in its settings.json. At the end: Ultracode survives /clear (why a handover in
-# place turns it off before its first message).
+# account's default in its settings.json. The final snapshots show that Ultracode survives /clear.
 #: args --permission-mode default
 #: seconds 50
 start
 snap start
-# Off while already off: what Chat sends before a handover when it cannot read the state.
+# Record the reply when Ultracode is already off.
 send /effort ultracode off
 sleep 800
 send \r

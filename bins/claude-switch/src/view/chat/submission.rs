@@ -16,7 +16,7 @@ use crate::auto_handover::Cover;
 use crate::{state::AppState, tabs::Tab};
 #[cfg(test)]
 pub(super) use report::reported_ultracode;
-pub(super) use report::{CliReport, ULTRACODE_NOT_REPORTED, local_reports, ultracode_command};
+pub(super) use report::{CliReport, local_reports, ultracode_command};
 use screen::{clean_prompt, idle_slash_prompt, new_image_marker, prompt};
 pub(super) use stages::Staging;
 pub(super) use stages::{CommandResult, GoalOutcome};
@@ -258,12 +258,6 @@ impl Chat {
 
     pub(super) fn editor_locked(&self) -> bool {
         self.effort_step.is_none() && self.locked()
-    }
-
-    /// Takes back a command the gate parked for a settling prompt (`CommandWait`): a step that
-    /// types its own command tries again itself, and counts it sent only once written.
-    pub(in crate::view::chat) fn take_parked_command(&mut self) -> bool {
-        self.staging.command.take().is_some()
     }
 
     /// A draft queued behind the running turn, as Queue makes it.
@@ -2551,11 +2545,6 @@ pub(in crate::view::chat) fn effort_refusal(chat: &Chat, line: &str, from_editor
         return Some(attachment_refusal(&chat.chips, line).unwrap_or(effort_step::NO_ATTACHMENTS));
     }
     effort_step::saves_default(line).then_some(effort_step::SAVES_DEFAULT)
-}
-
-/// Whether the gate lets a command go now (`None`), else why not.
-pub(in crate::view::chat) fn command_blocked(tab: &Tab, now: Instant) -> Option<&'static str> {
-    blocked(tab, now, Intent::Slash)
 }
 
 pub(super) fn write(tab: &mut Tab, bytes: &[u8], demo_text: &str) -> Result<(), &'static str> {

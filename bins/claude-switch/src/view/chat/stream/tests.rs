@@ -1281,8 +1281,12 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     use crate::handover_in_place::Stage;
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
-    // What `get_settings` last said of Ultracode.
-    tab(&mut app).stream.as_mut().unwrap().session.ultracode = Some(ultracode);
+    let (_, settings) = sent_split(&fake);
+    let [id] = settings.as_slice() else { panic!("expected the initial get_settings request") };
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"applied":{{"ultracode":{ultracode},"ultracodeAvailable":true}}}}}}}}"#
+    ));
+    drain(&mut app);
     // A pane on a transcript in a project folder, so that the reset's new session can be followed.
     let config = std::env::temp_dir().join(format!("jm-in-place-{}-{ultracode}", std::process::id()));
     let cwd = config.join("work");
@@ -1345,7 +1349,6 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     assert_eq!(hold(&mut app), None, "the same child reports the job in its new session");
     // The new session's transcript is read by the pane's worker before the first message goes.
     let mut first: Vec<String> = Vec::new();
-    let mut on = ultracode;
     for _ in 0..300 {
         if let Some(pane) = tab(&mut app).pane.as_mut() {
             pane.model.collect();
@@ -1361,32 +1364,17 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
             app.cli_rename_tick(Instant::now(), true);
             assert!(tab(&mut app).cli_rename.is_some(), "the early link's rename stays queued");
         }
-        // Claude Code answers `/effort ultracode off` at once, and `get_settings` after its turn.
-        let (said, asked) = sent_split(&fake);
-        for (uuid, text) in &said {
-            if text == crate::view::chat::in_place::ULTRACODE_OFF {
-                on = false;
-                fake.push(&format!(
-                    r#"{{"type":"system","subtype":"init","session_id":"{new}","user_message_uuids":["{uuid}"]}}"#
-                ));
-                fake.push(&format!(
-                    r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{new}","result":"Ultracode off. Effort stays medium.","user_message_uuids":["{uuid}"]}}"#
-                ));
-            }
-        }
-        for id in asked {
-            fake.push(&format!(
-                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"applied":{{"ultracode":{on},"ultracodeAvailable":true}}}}}}}}"#
-            ));
-        }
-        drain(&mut app);
-        first.extend(said.into_iter().map(|(_, t)| t));
+        // Leave the routine post-turn settings requests unanswered throughout the handover.
+        first.extend(says(&fake).into_iter().map(|(_, text)| text));
         if tab(&mut app).in_place.is_none() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(tab(&mut app).in_place.is_none(), "done");
+    let t = tab(&mut app);
+    assert_eq!(t.stream.as_ref().unwrap().session.ultracode, Some(ultracode));
+    assert_eq!(t.pane.as_ref().unwrap().chat.cli_report.ultracode, Some(ultracode));
     assert_eq!(app.marks.completed_handover(new), Some((SID, None)));
     let now = Instant::now();
     assert!(app.cli_rename_tick(now, true));
@@ -1408,11 +1396,8 @@ fn a_handover_in_place_waits_for_rest_then_clears_follows_and_sends_its_first_me
 }
 
 #[test]
-fn ultracode_goes_off_before_a_json_handovers_first_message() {
-    // Claude Code keeps Ultracode over `/clear` (recorded with 2.1.333); owner: no Ultracode on a
-    // handover. Off first, and the handover once `get_settings` says it is off.
-    let said = handover_in_place_flow(true);
-    assert_eq!(said, [crate::view::chat::in_place::ULTRACODE_OFF, "Read the handover file first."]);
+fn a_json_handover_keeps_ultracode_on_and_sends_its_first_message_directly_after_clear() {
+    assert_eq!(handover_in_place_flow(true), ["Read the handover file first."]);
 }
 
 #[test]

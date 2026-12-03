@@ -137,7 +137,7 @@ impl FirstRead {
         if pane.chat.first_sent
             || pane.model.has_earlier
             || pane.model.agent.is_some()
-            || !newest_prompt_own(&pane.model)
+            || pane.model.chat.prompt.is_some_and(|at| Some(at) != pane.model.chat.local_clear)
             || real_prompts(&pane.model).next().is_some()
         {
             read_gave_up(&h.saved, "the handover would not be the first message");
@@ -209,76 +209,8 @@ fn real_prompts(model: &crate::view::model::Model) -> impl Iterator<Item = (u64,
     if prompts.peek().is_some_and(|&(at, text)| Some(at) == model.chat.local_clear && text == "/clear") {
         prompts.next();
     }
-    // The handover's own `/effort ultracode off` after `/clear`: Claude Code's command record
-    // reads `/effort` (its arguments are not kept), a JSON tab's typed text the whole line.
-    while prompts.peek().is_some_and(|&(_, text)| own_effort(text)) {
-        prompts.next();
-    }
     prompts
 }
-
-/// A prompt record of the handover's own `/effort ultracode off`.
-fn own_effort(text: &str) -> bool {
-    matches!(text.trim(), "/effort" | ULTRACODE_OFF)
-}
-
-/// The newest prompt record is one of the handover's own commands (`/clear`, then its
-/// `/effort ultracode off`), not a message: what the new transcript may hold before the
-/// handover's first message.
-fn newest_prompt_own(model: &crate::view::model::Model) -> bool {
-    let Some(at) = model.chat.prompt else { return true };
-    Some(at) == model.chat.local_clear
-        || model.items.iter().any(|(id, item)| {
-            id.offset == at && matches!(&item.kind, ItemKind::Prompt { text, synthetic: false, .. } if own_effort(text))
-        })
-}
-
-/// What a handover sends after `/clear` while Ultracode may be on.
-pub(super) const ULTRACODE_OFF: &str = "/effort ultracode off";
-
-/// Why a handover stopped when its `/effort ultracode off` never found a prompt that took it.
-pub(super) const ULTRACODE_NOT_SENT: &str =
-    "Claude Code's prompt did not take /effort ultracode off in time, so the handover was not sent under Ultracode";
-/// How long that command waits for a prompt that lets it go, before its one retry.
-const ULTRACODE_WAIT: Duration = Duration::from_secs(3);
-
-/// Types `/effort ultracode off` through the gate before the handover's first message; counts it
-/// sent only once it was written (a line the gate would park for a settling prompt is taken back
-/// and tried again here). A prompt that does not let it go gets its wait once more, then the
-/// handover stops naming it.
-fn ultracode_off_step(tab: &mut Tab, now: Instant) -> Step {
-    match super::submission::command_blocked(tab, now) {
-        None => {
-            AppState::submit_slash(tab, now, ULTRACODE_OFF, false);
-            let chat = &mut tab.pane.as_mut().unwrap().chat;
-            let parked = chat.take_parked_command();
-            if !parked
-                && chat.error.is_none()
-                && let Some(job) = tab.in_place.as_mut()
-            {
-                job.seen.ultracode_off = Some(now);
-            }
-            Step::Wait
-        }
-        Some(why) if why == super::submission::NO_QUIET_PROMPT => {
-            let Some(job) = tab.in_place.as_mut() else { return Step::Wait };
-            let (since, tries) = *job.seen.ultracode_wait.get_or_insert((now, 0));
-            if now >= since + ULTRACODE_WAIT {
-                if tries >= 1 {
-                    return Step::Fail(ULTRACODE_NOT_SENT);
-                }
-                job.seen.ultracode_wait = Some((now, tries + 1));
-            }
-            Step::Wait
-        }
-        // A turn, a menu, a screen the gate cannot read: the step's deadline decides.
-        Some(_) => Step::Wait,
-    }
-}
-
-/// Why a handover stopped when Claude Code did not say Ultracode went off before its first message.
-pub(super) const ULTRACODE_NOT_OFF: &str =
-    "Claude Code did not report Ultracode off before the handover's first message";
 
 pub(super) fn read_gave_up(saved: &std::path::Path, why: &str) {
     let name = saved.file_name().unwrap_or_default();
@@ -1070,19 +1002,6 @@ impl AppState {
                 if chat.has_draft() {
                     return Step::Wait; // Never replace the user's draft; the deadline says why.
                 }
-                if chat.error == Some(super::submission::ULTRACODE_NOT_REPORTED) {
-                    return Step::Fail(ULTRACODE_NOT_OFF);
-                }
-                // Owner, 2026-12-02: no Ultracode on a handover. Claude Code keeps it over the
-                // `/clear` above (recorded with 2.1.333), so unless the tab reads it off it is
-                // switched off first, through the gate as any `/effort`, and the first message
-                // waits for Claude Code's "Ultracode off".
-                if chat.cli_report.ultracode != Some(false) {
-                    if tab.in_place.as_ref().is_some_and(|job| job.seen.ultracode_off.is_some()) {
-                        return Step::Wait;
-                    }
-                    return self::ultracode_off_step(tab, now);
-                }
                 let prompt = tab.in_place.as_ref().map(|j| j.prompt.clone()).unwrap_or_default();
                 // Only the send initiated here (including its staged Enter) can arm a Read.
                 let job = tab.in_place.as_mut().unwrap();
@@ -1215,9 +1134,6 @@ mod tests {
             pane.chat.demo = true;
             pane.chat.demo_progress = true;
             pane.chat.enabled = true;
-            // Read off: the step that turns Ultracode off before the first message has its own
-            // test (`ultracode_is_turned_off_before_the_handovers_first_message`).
-            pane.chat.cli_report.ultracode = Some(false);
             let mut term = Term::empty((80, 12));
             term.feed("\x1b[?2004h❯ ".as_bytes());
             let id = st.tabs.open(NewTab { label: "t".into(), color: [0; 3], session: None, account: None }, term);
@@ -1698,110 +1614,9 @@ mod tests {
     }
 
     #[test]
-    fn ultracode_off_counts_as_sent_only_once_written_and_a_prompt_that_never_settles_stops_it() {
-        // Review of 2026-12-02: a line the gate parked was taken for sent, and its timed-out wait
-        // left the handover waiting for an "off" that could not come. A tab with the real gate.
-        use crate::view::chat::question::screens::recorded::PLAIN_IDLE;
-        use crate::view::chat::submission::ready_tests::Live;
-        let mut f = Live::new();
-        f.show(PLAIN_IDLE); // Just drawn: not quiet yet.
-        let now = f.now;
-        f.tab().in_place = Some(job(Stage::Prompt, now));
-        let seen = |f: &mut Live| f.tab().in_place.as_ref().unwrap().seen.ultracode_off;
-        assert!(matches!(ultracode_off_step(f.tab(), now), Step::Wait));
-        assert!(f.writes().is_empty() && seen(&mut f).is_none());
-        assert!(!f.chat().take_parked_command(), "never parked behind the step's back");
-        // The prompt never settles: its wait is renewed once, then the handover stops naming it.
-        for (n, waits) in [(1, true), (2, false)] {
-            f.now += ULTRACODE_WAIT;
-            f.show(PLAIN_IDLE);
-            let now = f.now;
-            let step = ultracode_off_step(f.tab(), now);
-            assert_eq!(matches!(step, Step::Wait), waits, "wait {n}");
-            if !waits {
-                assert!(matches!(step, Step::Fail(why) if why == ULTRACODE_NOT_SENT));
-            }
-        }
-        assert!(f.writes().is_empty());
-        assert!(ULTRACODE_NOT_SENT.contains("/effort ultracode off"));
-
-        // A quiet prompt: typed, and only now counted as sent.
-        let mut f = Live::new();
-        f.show(PLAIN_IDLE);
-        f.pass(Duration::from_secs(1));
-        let now = f.now;
-        f.tab().in_place = Some(job(Stage::Prompt, now));
-        assert!(matches!(ultracode_off_step(f.tab(), now), Step::Wait));
-        assert_eq!(f.writes(), [ULTRACODE_OFF.as_bytes().to_vec()]);
-        assert_eq!(seen(&mut f), Some(now));
-    }
-
-    #[test]
-    fn ultracode_is_turned_off_before_the_handovers_first_message() {
-        // Owner, 2026-12-02: no Ultracode on a handover. Claude Code keeps it over `/clear`
-        // (recorded with 2.1.333), so it goes off through the gate before the first message.
-        use claude_switch_core::transcript::{Item, ItemId};
-        let mut r = Real::new("ultra-off");
-        let now = Instant::now();
-        let mut first = job(Stage::Clear, now);
-        first.from_session = OLD.into();
-        first.cwd = r.root.clone();
-        r.tab().in_place = Some(first);
-        r.chat().cli_report.ultracode = Some(true);
-        r.chat().last_output = Some(now - super::super::QUIET);
-        r.st.in_place_tick(now);
-        r.settle(now);
-        assert!(r.tab().apply_live_identity(Some(NEW)));
-        let (child, parent) = r.tab().pane.as_mut().unwrap().continued.take().unwrap();
-        r.st.marks.set_parent(&child, &parent);
-        r.st.in_place_tick(now);
-        assert_eq!(r.stage(), Some(Stage::Prompt));
-
-        r.chat().writes.clear();
-        r.chat().last_output = Some(now - super::super::QUIET);
-        r.st.in_place_tick(now);
-        let error = r.chat().error;
-        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(ULTRACODE_OFF.as_bytes()), "{error:?}");
-        assert_eq!(r.stage(), Some(Stage::Prompt), "the first message waits");
-        r.settle(now);
-        assert!(r.chat().writes.iter().any(|w| w == b"\r"), "entered once the input line shows it");
-        let goal = |r: &mut Real| r.chat().writes.iter().any(|w| String::from_utf8_lossy(w).contains("## Goal"));
-        r.chat().last_output = Some(now - super::super::QUIET);
-        r.st.in_place_tick(now);
-        assert!(!goal(&mut r), "not before Claude Code says it is off");
-
-        // Its reply read ("Ultracode off. …"), and its command record the new transcript's first.
-        r.chat().cli_report.ultracode = Some(false);
-        let pane = r.tab().pane.as_mut().unwrap();
-        pane.model.items.insert(
-            ItemId { offset: 1, block: 0 },
-            Item {
-                kind: ItemKind::Prompt { text: "/effort".into(), synthetic: false, queued: false, pictures: vec![] },
-                timestamp: None,
-            },
-        );
-        (pane.model.loaded, pane.model.chat.prompt) = (true, Some(1));
-        for _ in 0..3 {
-            r.settle(now);
-            r.chat().last_output = Some(now - super::super::QUIET);
-            r.st.in_place_tick(now);
-        }
-        let error = r.chat().error;
-        assert!(goal(&mut r), "the handover goes next: {error:?} {:?}", r.stage());
-        // Not said again, and a missing reply stops a handover instead of sending under Ultracode.
-        assert_eq!(r.chat().writes.iter().filter(|w| w.as_slice() == ULTRACODE_OFF.as_bytes()).count(), 1);
-        let mut late = job(Stage::Prompt, now);
-        late.seen.ultracode_off = Some(now);
-        r.tab().in_place = Some(late);
-        r.chat().cli_report.ultracode = Some(true);
-        r.chat().error = Some(super::super::submission::ULTRACODE_NOT_REPORTED);
-        r.st.in_place_tick(now);
-        assert!(r.tab().in_place.is_none(), "stopped");
-    }
-
-    #[test]
     fn clear_then_follow_then_the_handover_as_first_message_all_through_the_gate() {
         let mut r = Real::new("flow");
+        r.chat().cli_report.ultracode = Some(true);
         let now = Instant::now();
         let mut first = job(Stage::Clear, now);
         first.from_session = OLD.into();
@@ -1845,6 +1660,8 @@ mod tests {
         let rename = r.tab().cli_rename.clone().unwrap();
         assert!(rename.after_handover && rename.session == NEW && !rename.sent);
 
+        assert_eq!(r.chat().writes, [b"/clear".to_vec(), b"\r".to_vec()]);
+
         // A draft of the user's own is never replaced.
         r.chat().editor.set("A draft of mine".into());
         r.chat().writes.clear();
@@ -1872,6 +1689,8 @@ mod tests {
         let error = r.chat().error;
         assert!(r.chat().writes.iter().any(|w| w == b"\r"), "{error:?}");
         assert!(r.chat().first_sent, "the gate counts it as the new chat's first message");
+        assert!(r.chat().ultracode_on(), "the same process keeps Ultracode over /clear");
+        assert_eq!(r.chat().writes.len(), 2, "just the handover paste and its Enter");
         assert!(r.st.in_place_tick(now));
         assert_eq!(r.st.marks.completed_handover(NEW), Some((OLD, Some(46))));
         assert!(r.st.progress_card(r.st.tabs.get(r.id).unwrap()).is_none());
@@ -2684,15 +2503,11 @@ mod tests {
         let now = Instant::now();
         // The user went on to an existing conversation (`/resume`) after /clear was entered.
         let other = Real::transcript_at(&r.root, NEW);
-        std::fs::write(
-            &other,
-            format!(
-                "{}\n{}\n",
-                serde_json::json!({"type":"user","cwd":r.root,"message":{"role":"user","content":"An old question"}}),
-                serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"An answer"}]}})
-            ),
-        )
-        .unwrap();
+        // Even a single local /effort belongs to the user in that conversation.
+        let effort = "<command-name>/effort</command-name>\n<command-message>effort</command-message>\n\
+                      <command-args>ultracode off</command-args>";
+        let record = serde_json::json!({"type":"user","cwd":r.root,"message":{"role":"user","content":effort}});
+        std::fs::write(&other, format!("{record}\n")).unwrap();
         let mut job = job(Stage::Follow, now);
         job.from_session = OLD.into();
         r.tab().in_place = Some(job);

@@ -576,14 +576,17 @@ mod tests {
                 .unwrap()
                 .with_agent(Some("reviewer"))
                 .unwrap()
-                .launch
         };
 
         // A further account whose `projects` is a link: the handover's own program and arguments,
         // and the environment of the account's new session, with where its memory is.
-        let launch = prepared(&work.slug);
+        let request = prepared(&work.slug);
+        let launch = request.launch;
         assert_eq!(launch.program, program);
-        assert!(launch.args.iter().any(|a| a == "--session-id") && launch.args.iter().any(|a| a == "reviewer"));
+        assert_eq!(
+            launch.args,
+            ["--session-id", &request.id, "--name=Source · continued", "--agent", "reviewer", "--", "## Handover"]
+        );
         assert_eq!(launch.label, "Source · continued");
         let core = launch::new_session(&roots, &config, &work.slug, App::Cli, &folder).unwrap();
         assert_eq!(launch.env, core.env);
@@ -595,7 +598,7 @@ mod tests {
 
         // The first account's handover is told nothing.
         let first = config.accounts.iter().find(|a| a.primary).unwrap().slug.clone();
-        assert!(prepared(&first).env.is_empty());
+        assert!(prepared(&first).launch.env.is_empty());
 
         // Without a native claude.exe nothing is prepared.
         let names = ("Source".to_owned(), "Source · continued");

@@ -99,8 +99,7 @@ pub(in crate::view::chat) fn ultracode_args(args: &str) -> bool {
 }
 
 /// Said when Claude Code gave no reply about Ultracode to `/effort ultracode [off]`.
-pub(in crate::view::chat) const ULTRACODE_NOT_REPORTED: &str =
-    "Claude Code did not report an Ultracode change. Check the terminal.";
+const ULTRACODE_NOT_REPORTED: &str = "Claude Code did not report an Ultracode change. Check the terminal.";
 
 /// The command Chat sends to switch Claude Code's Ultracode `on` or off.
 pub(in crate::view::chat) fn ultracode_command(on: bool) -> &'static str {

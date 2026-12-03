@@ -1931,7 +1931,9 @@ minutes). Above 100,000 the first message still asks the session to read the sav
 running session has no rule for that file, which lies outside the project folder. If Claude Code
 asks during the verified first turn, Switch uses Chat's permission reader to approve just that
 Read, once. The new transcript can start with the CLI's own local `/clear` command record; that
-is not the first model message. For file-based in-place handovers the new pane reads up to 2 MiB
+is not the first model message, and it is the only record the checks skip (a `/effort` before the
+handover means it would not be the first message). Ultracode stays as it was over `/clear` (see
+"Ultracode"). For file-based in-place handovers the new pane reads up to 2 MiB
 on its first open so API-request records do not push the first prompt out of the normal tail;
 later reopens use the normal 256 KiB. Approval requires the full permission prompt and exact
 absolute drive path (Windows slash, verbatim prefix and ordinal case
@@ -4974,20 +4976,14 @@ has said it the state is unknown and shown off. The transcript records the repli
 transcript's last reply still says on. While it is on, the effort chip's label and lit dots are
 purple, as Claude Code draws the word: its theme's `effortUltra` (#af87ff dark, #8700ff light) as
 `look::ultra`, raised to 4.5:1 on the chip's ground (a test checks both themes and the hover fill).
-No Ultracode on a handover (owner). Claude Code keeps Ultracode over `/clear` (recorded with
-2.1.333: the rule's word and the logo's wand stay; in JSON mode `get_settings` still says on), so
-a handover continued in place sends `/effort ultracode off` after its `/clear` and before its
-first message, through the gate as any `/effort`, unless the tab reads Ultracode off (2.1.333
-answers it "Ultracode off. Effort stays …" also when it was already off, recorded). It counts as
-sent only once written: a line the gate would park for a settling prompt is taken back and tried
-again by the step; a prompt that does not let it go within 3 s gets 3 s more, then the handover
-stops ("Claude Code's prompt did not take /effort ultracode off in time"). The first message waits
-for Claude Code's "Ultracode off" (a JSON tab: for `get_settings` to say off after
-the command's turn, or the turn's end if no reply says), and a missing reply stops the handover
-("Claude Code did not report Ultracode off before the handover's first message"). The command's
-record in the new transcript is the handover's own, as `/clear`'s is: the checks that the
-handover is the new session's first message skip it. A handover in a new tab starts a new
-process, which starts without Ultracode (no account sets the `ultracode` settings key).
+
+**Ultracode on handover (owner, 2026-12-03).** An in-place handover preserves the current
+Ultracode setting so work can continue with the same workflows. Claude Code 2.1.333 keeps it
+over `/clear` in both terminal and JSON tabs. Once Switch follows the new session and verifies
+it can send its first message, it sends the handover directly. The only leading command record
+the first-message check skips is Claude Code's local `/clear`. A handover into a new tab starts
+a fresh process with Ultracode off.
+
 `tools/screen-recorder/scripts/effort-ultracode.txt` records the panel and both commands for each
 new Claude Code version; it never sends a level and never presses Enter in the panel.
 JSON tabs (JSON-MODE.md, "Ultracode"): the entry sends the same text, and the state comes from
