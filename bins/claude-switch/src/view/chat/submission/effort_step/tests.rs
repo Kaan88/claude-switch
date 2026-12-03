@@ -614,6 +614,15 @@ fn interruption_returns_drafts_and_menu_commands_apart_and_leaves_the_box_alone(
     let unsent: Vec<_> = f.chat().outbox.bubbles().into_iter().map(|(_, label, _)| label).collect();
     assert_eq!(unsent, ["Unsent draft: first", "Unsent draft: /model sonnet", "Unsent draft: pwd"]);
     assert!(!f.chat().submission_pending(), "none of them is on its way");
+    // A relaunch (waking from sleep) and the saved tabs keep them too, apart (review of D4).
+    let saved = f.chat().draft().expect("kept with the box");
+    assert_eq!((saved.text.as_str(), saved.unsent.len()), ("still typing", 3));
+    assert_eq!(saved.unsent[0].files, [std::path::PathBuf::from("first.md")]);
+    assert!(saved.unsent[2].shell);
+    let mut fresh = crate::view::chat::Chat::default();
+    assert!(fresh.restore_draft(saved));
+    let woken: Vec<_> = fresh.outbox.bubbles().into_iter().map(|(_, label, _)| label).collect();
+    assert_eq!((fresh.editor.text.as_str(), &woken), ("still typing", &unsent));
     // Each comes into the box once it is empty, with its own attachments and shell mode.
     let next = |f: &mut Live| {
         f.chat().editor.set(String::new());
@@ -706,4 +715,19 @@ fn a_failed_effort_returns_later_text_and_attachments_without_sending_at_the_old
     assert_eq!(f.chat().editor.text, "needs high");
     assert_eq!(f.chat().chips, [Chip::Path("notes.md".into())]);
     assert!(f.writes().is_empty());
+}
+
+/// Review of D4: a picture that lives in memory only, in a draft waiting in the queue, counts as
+/// the box's own does: the tab does not sleep and lose it.
+#[test]
+fn a_picture_in_a_queued_draft_keeps_the_tab_from_losing_it() {
+    use crate::view::chat::{Chip, clipboard::Picture, submission::ready_tests::Live};
+    let mut f = Live::new();
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.chat().editor.set("look at this".into());
+    f.chat().chips.push(Chip::Clipboard(Picture::sample(42)));
+    AppState::chat_send(f.tab(), now, false);
+    assert!(f.chat().chips.is_empty() && f.chat().editor.text.is_empty(), "queued behind the effort");
+    assert!(f.chat().holds_pictures());
 }

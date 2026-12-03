@@ -3717,7 +3717,11 @@ with the last explicitly selected layout as the new-tab default in `window.ini`.
 draft is saved with the tab in `terminal-tabs.json` (`draft`: the text, the attached files' paths,
 and shell mode), through the same autosave as the tabs, and put back into the box of the reopened
 tab, only when that box is empty. It is never sent by itself, and a queued send is saved as its
-draft text, never as a send. Attached files that no longer exist are left out quietly; pictures
+draft text, never as a send. Drafts and commands waiting in the send queue, or returned unsent
+from it, are saved beside it, each apart (`draft.unsent`, in order, each with its text, files and
+shell mode; older builds ignore the key), and a relaunch of the tab (waking from sleep) carries
+them the same way: they come back as **Unsent draft** bubbles, never joined into the box's text
+(review of D4, 2026-12-03: kept only in memory, they were lost on sleep or exit). Attached files that no longer exist are left out quietly; pictures
 from the clipboard live in memory only and are not saved. Text is not cut to fit. When the
 encoded rows exceed 8 MiB, Switch writes them to one of two files beside the snapshot, then
 atomically replaces the small header that says which one to use. It never stages changes in
@@ -4988,7 +4992,9 @@ empty; the others wait as **Unsent draft** bubbles in queue order and come into 
 time as it empties, each with its own attachments and shell mode. The box's own draft is left as
 it was; when history is open, the draft from before Up is the box's (the previewed prompt stays
 in history). Effort choices are not kept: the notice says the queue did not go. Restored text
-does not keep the tab awake.
+does not keep the tab awake: it is saved with the tab and carried over its sleep (see the saved
+draft under Chat over the terminal), except a picture from the clipboard, which lives in memory
+only and keeps the tab awake as one in the box does.
 Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
 one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the

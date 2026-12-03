@@ -34,7 +34,8 @@
   the meantime.
 - When a queued effort change fails or the queue is interrupted, your drafts and commands come
   back one by one as unsent drafts instead of joined into one text (where a command could have
-  turned the whole text into one slash command). The draft you were typing is left as it was.
+  turned the whole text into one slash command). The draft you were typing is left as it was, and
+  the unsent drafts are kept when the tab sleeps or Switch closes.
 - The Workers tab no longer blanks a worker's whole output because of one line in another format.
 
 ## 0.1.14 (2026-12-03)

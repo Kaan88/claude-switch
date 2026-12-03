@@ -82,6 +82,8 @@ const ENDED_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Attached files saved with one draft.
 const DRAFT_FILES_MAX: usize = 64;
+/// Drafts waiting apart saved with one tab (`Draft::unsent`).
+const DRAFT_UNSENT_MAX: usize = 32;
 
 /// Preserve the text exactly; only bounded, absolute UTF-8 file references are portable.
 fn bounded(draft: &Draft) -> Option<Draft> {
@@ -92,21 +94,42 @@ fn bounded(draft: &Draft) -> Option<Draft> {
         .take(DRAFT_FILES_MAX)
         .cloned()
         .collect();
-    (!draft.text.is_empty() || !files.is_empty() || draft.shell).then(|| Draft {
+    let unsent: Vec<Draft> = draft
+        .unsent
+        .iter()
+        .filter_map(|d| bounded(&Draft { unsent: Vec::new(), ..d.clone() }))
+        .take(DRAFT_UNSENT_MAX)
+        .collect();
+    (!draft.text.is_empty() || !files.is_empty() || draft.shell || !unsent.is_empty()).then(|| Draft {
         text: draft.text.clone(),
         files,
         shell: draft.shell,
+        unsent,
     })
 }
 
 fn draft_of(row: &Value) -> Option<Draft> {
-    let draft = row.get("draft")?;
+    bounded(&draft_value(row.get("draft")?))
+}
+
+fn draft_value(draft: &Value) -> Draft {
     let files = draft["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from);
-    bounded(&Draft {
+    Draft {
         text: draft["text"].as_str().unwrap_or_default().to_owned(),
         files: files.collect(),
         shell: draft["shell"].as_bool().unwrap_or(false),
-    })
+        // Older builds wrote none, and ignore the key.
+        unsent: draft["unsent"].as_array().into_iter().flatten().map(draft_value).collect(),
+    }
+}
+
+fn draft_json(d: &Draft) -> Value {
+    let files: Vec<&str> = d.files.iter().filter_map(|f| f.to_str()).collect();
+    let mut v = json!({"text": d.text, "files": files, "shell": d.shell});
+    if !d.unsent.is_empty() {
+        v["unsent"] = Value::Array(d.unsent.iter().map(draft_json).collect());
+    }
+    v
 }
 
 fn rename_from(row: &Value) -> Option<(String, bool)> {
@@ -258,10 +281,7 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
     Value::Array(
         rows.into_iter()
             .filter_map(|row| {
-                let draft = row.draft.as_ref().and_then(bounded).map(|d| {
-                    let files: Vec<&str> = d.files.iter().filter_map(|f| f.to_str()).collect();
-                    json!({"text": d.text, "files": files, "shell": d.shell})
-                });
+                let draft = row.draft.as_ref().and_then(bounded).map(|d| draft_json(&d));
                 let mut v = if row.opencode {
                     json!({"kind": "opencode", "folder": row.cwd.to_str()?, "active": row.active})
                 } else if row.id.is_empty() {
@@ -1020,8 +1040,13 @@ impl AppState {
         }
         let Some(draft) = &item.draft else { return };
         if let Some(pane) = tab.pane.as_mut() {
-            let files = draft.files.iter().filter(|f| f.is_file()).cloned().collect();
-            if pane.chat.restore_draft(Draft { files, ..draft.clone() }) {
+            let present = |d: &Draft| Draft {
+                files: d.files.iter().filter(|f| f.is_file()).cloned().collect(),
+                unsent: Vec::new(),
+                ..d.clone()
+            };
+            let unsent = draft.unsent.iter().map(present).collect();
+            if pane.chat.restore_draft(Draft { unsent, ..present(draft) }) {
                 return;
             }
         }
@@ -1737,12 +1762,14 @@ mod tests {
     fn a_draft_and_a_pending_rename_round_trip_and_an_older_row_has_neither() {
         let file = std::env::temp_dir().join("attached.txt");
         let mut row = entry(A);
-        row.draft = Some(Draft { text: "half a thought".into(), files: vec![file.clone()], shell: true });
+        let waiting = Draft { text: "/model sonnet".into(), ..Default::default() };
+        let unsent = vec![waiting, Draft { text: "second".into(), files: vec![file.clone()], ..Default::default() }];
+        row.draft = Some(Draft { text: "half a thought".into(), files: vec![file.clone()], shell: true, unsent });
         row.rename = Some(("Build · continued".into(), true));
         let text = encode([row.clone()]);
         assert_eq!(decode(&text)[0], row);
         // Relative attachments and an empty draft are not saved.
-        row.draft = Some(Draft { text: String::new(), files: vec!["relative.txt".into()], shell: false });
+        row.draft = Some(Draft { files: vec!["relative.txt".into()], ..Default::default() });
         assert!(!encode([row.clone()]).contains("draft"));
         assert!(!encode([entry(A)]).contains("draft") && !encode([entry(A)]).contains("rename"));
     }
@@ -1771,7 +1798,7 @@ mod tests {
         let (here, gone) = (scratch.join("here.txt"), scratch.join("gone.txt"));
         std::fs::write(&here, "x").unwrap();
         let mut row = entry(A);
-        row.draft = Some(Draft { text: "not sent".into(), files: vec![here.clone(), gone], shell: false });
+        row.draft = Some(Draft { text: "not sent".into(), files: vec![here.clone(), gone], ..Default::default() });
         row.rename = Some(("Notes".into(), true));
         app.restore_tab_extras(tab, &row);
         let t = app.tabs.get(tab).unwrap();

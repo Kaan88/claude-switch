@@ -510,6 +510,10 @@ pub struct Draft {
     pub text: String,
     pub files: Vec<PathBuf>,
     pub shell: bool,
+    /// The drafts and commands still waiting apart for the box (queued behind an effort, or
+    /// returned unsent when that queue did not go): each kept separate, in order, never joined
+    /// into the box's text (review D4, 2026-12-03). Their own `unsent` is always empty.
+    pub unsent: Vec<Draft>,
 }
 
 impl Chat {
@@ -529,10 +533,12 @@ impl Chat {
             })
             .collect();
         let text = &self.editor.text;
-        (!text.is_empty() || !files.is_empty() || self.shell_mode).then(|| Draft {
+        let unsent = self.outbox.unsent();
+        (!text.is_empty() || !files.is_empty() || self.shell_mode || !unsent.is_empty()).then(|| Draft {
             text: text.clone(),
             files,
             shell: self.shell_mode,
+            unsent,
         })
     }
 
@@ -540,6 +546,7 @@ impl Chat {
     /// does not carry it, so ending the pane would lose it (review F11).
     pub fn holds_pictures(&self) -> bool {
         self.chips.iter().any(|chip| matches!(chip, Chip::Clipboard(_) | Chip::Loading(_)))
+            || self.outbox.holds_pictures()
     }
 
     /// The CLI's screen shows a permission mode other than the one it started in (plan, accept edits ...):
@@ -560,6 +567,14 @@ impl Chat {
         if !self.editor.text.is_empty() || self.has_draft() || self.locked() {
             return false;
         }
+        let Draft { text, files, shell, mut unsent } = draft;
+        // Only drafts waiting apart: the first comes into the empty box, the rest wait.
+        let draft = if text.is_empty() && files.is_empty() && !shell && !unsent.is_empty() {
+            unsent.remove(0)
+        } else {
+            Draft { text, files, shell, unsent: Vec::new() }
+        };
+        self.outbox.restore_unsent(unsent);
         self.editor.set(draft.text);
         let end = self.editor.text.len();
         self.editor.move_to(end, false);
@@ -583,6 +598,8 @@ impl Chat {
         if draft.shell {
             return false;
         }
+        // Drafts waiting apart stay apart, behind any already waiting.
+        self.outbox.restore_unsent(draft.unsent);
         let (old, new) = (self.editor.text.clone(), draft.text);
         let text = match (old.is_empty(), new.is_empty()) {
             (_, true) => old,

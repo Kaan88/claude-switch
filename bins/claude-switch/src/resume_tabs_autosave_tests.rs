@@ -757,7 +757,8 @@ fn a_new_conversation_with_a_draft_is_saved_for_its_draft_and_reopens_as_a_new_s
     // Without a draft there is nothing to keep, in a tab or in a file.
     assert!(rows(&app.tabs, true).is_empty());
     assert!(decode(r#"[{"kind":"new","account":"main","folder":"C:/a","active":false}]"#).is_empty());
-    let draft = crate::view::chat::Draft { text: "a long first message".into(), files: vec![], shell: false };
+    let draft =
+        crate::view::chat::Draft { text: "a long first message".into(), files: vec![], shell: false, unsent: vec![] };
     app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(draft);
     // No session to resume: saved while the window runs for the draft alone.
     let saved = rows(&app.tabs, true);
@@ -1041,7 +1042,8 @@ fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run(
     drop(app);
     let folder = std::env::temp_dir();
     // What an earlier run left: a session, an OpenCode tab and a new conversation's draft.
-    let draft = crate::view::chat::Draft { text: "typed and not sent".into(), files: vec![], shell: false };
+    let draft =
+        crate::view::chat::Draft { text: "typed and not sent".into(), files: vec![], shell: false, unsent: vec![] };
     let fresh = Entry { id: String::new(), draft: Some(draft), ..row(A) };
     std::fs::write(&file, super::super::encode([row(A), Entry::opencode(folder.clone(), false), fresh])).unwrap();
     let id = |run: usize, n: usize| format!("{:08x}-0000-0000-0000-00000000000{n}", run + 1);
@@ -1111,7 +1113,7 @@ fn the_offer_leaves_out_rows_ignored_before_for_its_limit_and_rows_whose_session
     // A session deleted since leaves the offer after a scan. A scan that found nothing proves
     // nothing, and a row with a draft stays for its text.
     let mut app = AppState::new(Source::Demo, None, Default::default());
-    let draft = crate::view::chat::Draft { text: "kept".into(), files: vec![], shell: false };
+    let draft = crate::view::chat::Draft { text: "kept".into(), files: vec![], shell: false, unsent: vec![] };
     let with_draft = Entry { draft: Some(draft), ..row(B) };
     app.restore.pending = [row(A), with_draft.clone()].into();
     app.apply_scan(Default::default());
@@ -1291,7 +1293,8 @@ fn an_update_restart_saves_the_draft_and_layout_even_with_normal_reopen_off() {
 
 #[test]
 fn a_failed_reopen_never_drops_a_draft_silently() {
-    let draft = |text: &str| crate::view::chat::Draft { text: text.into(), files: vec![], shell: false };
+    let draft =
+        |text: &str| crate::view::chat::Draft { text: text.into(), files: vec![], shell: false, unsent: vec![] };
     // A session that is gone: kept as a new conversation in its folder with the draft.
     let mut app = AppState::new(Source::Demo, None, Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
@@ -1349,7 +1352,7 @@ fn a_failed_reopen_never_drops_a_draft_silently() {
     let mut app = AppState::new(Source::Demo, Some(false), Default::default());
     let tab = new_conversation(&mut app);
     app.tabs.get_mut(tab).unwrap().session = Some(A.into());
-    let shell = crate::view::chat::Draft { text: "ls".into(), files: vec![], shell: true };
+    let shell = crate::view::chat::Draft { text: "ls".into(), files: vec![], shell: true, unsent: vec![] };
     app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(shell.clone());
     assert!(app.keep_draft(&open, super::super::ALREADY_OPEN));
     assert_eq!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.draft(), Some(shell));
@@ -1363,7 +1366,7 @@ fn a_tab_that_opens_without_a_message_box_keeps_the_draft() {
     let new = NewTab { label: "t".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) };
     let tab = app.tabs.open(new, Term::empty((8, 4)));
     assert!(app.tabs.get(tab).unwrap().pane.is_none());
-    let draft = crate::view::chat::Draft { text: "typed".into(), files: vec![], shell: false };
+    let draft = crate::view::chat::Draft { text: "typed".into(), files: vec![], shell: false, unsent: vec![] };
     let item = Entry { draft: Some(draft.clone()), ..row(A) };
     app.restore_tab_extras(tab, &item);
     assert_eq!(app.restore.kept.len(), 1);
@@ -1380,7 +1383,8 @@ fn a_tab_that_opens_without_a_message_box_keeps_the_draft() {
 fn a_new_conversation_row_reopens_with_its_draft_active_and_layout() {
     let mut app = AppState::new(Source::Demo, Some(false), Default::default());
     let tab = new_conversation(&mut app);
-    let draft = crate::view::chat::Draft { text: "back in the box".into(), files: vec![], shell: false };
+    let draft =
+        crate::view::chat::Draft { text: "back in the box".into(), files: vec![], shell: false, unsent: vec![] };
     let item = Entry { id: String::new(), draft: Some(draft.clone()), chat: Some(true), active: true, ..row(A) };
     app.fresh_opened(tab, &item);
     assert_eq!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.draft(), Some(draft));
@@ -1391,7 +1395,7 @@ fn a_new_conversation_row_reopens_with_its_draft_active_and_layout() {
 fn a_session_tab_is_never_saved_as_a_new_conversation_row() {
     let mut app = AppState::new(Source::Demo, Some(false), Default::default());
     let tab = new_conversation(&mut app);
-    let draft = crate::view::chat::Draft { text: "typed".into(), files: vec![], shell: false };
+    let draft = crate::view::chat::Draft { text: "typed".into(), files: vec![], shell: false, unsent: vec![] };
     app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(draft);
     // A session it was opened with, not verified (the exit's scan did not confirm it).
     app.tabs.get_mut(tab).unwrap().session = Some(A.into());
@@ -1438,7 +1442,7 @@ fn the_text_an_in_place_handover_stages_is_not_the_tabs_draft() {
         linked: None,
     };
     let text = "## Goal\n\nKeep going.";
-    let staged = crate::view::chat::Draft { text: text.into(), files: vec![], shell: false };
+    let staged = crate::view::chat::Draft { text: text.into(), files: vec![], shell: false, unsent: vec![] };
     app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(staged);
     let draft = |app: &AppState| rows(&app.tabs, true)[0].draft.clone();
     assert!(draft(&app).is_some(), "without a handover it is the user's text");
@@ -1615,7 +1619,8 @@ fn files_left_aside_are_offered_while_the_saved_tabs_cannot_be_read_and_once_eac
 
 #[test]
 fn an_unverified_row_resumes_its_session_with_the_draft_or_keeps_the_draft_as_a_new_conversation() {
-    let draft = crate::view::chat::Draft { text: "typed before the exit".into(), files: vec![], shell: false };
+    let draft =
+        crate::view::chat::Draft { text: "typed before the exit".into(), files: vec![], shell: false, unsent: vec![] };
     let unverified = |id: &str| Entry { draft: Some(draft.clone()), unverified: true, ..row(id) };
     // The session exists: the tab that reopens gets the draft in its box.
     let mut app = AppState::new(Source::Demo, Some(false), Default::default());

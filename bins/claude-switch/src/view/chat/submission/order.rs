@@ -44,6 +44,49 @@ impl Outbox {
         self.items.is_empty()
     }
 
+    /// Every draft and command in the queue, as the user's unsent drafts (effort choices are no
+    /// text): what the saved tab and a relaunch keep of the queue, each apart (`Draft::unsent`).
+    pub(in crate::view::chat) fn unsent(&self) -> Vec<crate::view::chat::Draft> {
+        let draft = |text: &str, chips: &[Chip], shell: bool| crate::view::chat::Draft {
+            text: text.to_owned(),
+            files: chips
+                .iter()
+                .filter_map(|chip| match chip {
+                    Chip::Path(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect(),
+            shell,
+            unsent: Vec::new(),
+        };
+        self.items
+            .iter()
+            .filter_map(|(_, request)| match request {
+                Request::Effort(_) => None,
+                Request::Shortcut(line) => Some(draft(line, &[], false)),
+                Request::Draft { text, chips, shell, .. } => Some(draft(text, chips, *shell)),
+            })
+            .filter(|d| !d.text.is_empty() || !d.files.is_empty() || d.shell)
+            .collect()
+    }
+
+    /// Saved drafts waiting apart, back at the end of the queue as unsent drafts: each comes into
+    /// the box once it is empty, never sent by itself.
+    pub(in crate::view::chat) fn restore_unsent(&mut self, drafts: Vec<crate::view::chat::Draft>) {
+        for draft in drafts {
+            let chips = draft.files.into_iter().map(Chip::Path).collect();
+            self.push(Request::Draft { text: draft.text, chips, shell: draft.shell, action: Action::Restore });
+        }
+    }
+
+    /// A queued draft holds a picture that lives in memory only (`Chat::holds_pictures`).
+    pub(in crate::view::chat) fn holds_pictures(&self) -> bool {
+        self.items.iter().any(|(_, request)| {
+            matches!(request, Request::Draft { chips, .. }
+                if chips.iter().any(|chip| matches!(chip, Chip::Clipboard(_) | Chip::Loading(_))))
+        })
+    }
+
     pub(super) fn has_pending_send(&self) -> bool {
         self.items.iter().any(|(_, request)| !matches!(request, Request::Draft { action: Action::Restore, .. }))
     }
