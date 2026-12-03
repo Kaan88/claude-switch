@@ -325,8 +325,9 @@ fn pending_codex_items_are_isolated_to_one_log_format_and_file() {
     assert!(tail.read().unwrap());
     assert_eq!(tail.pending.rows(true).len(), 1);
     std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(text_line("mixed").as_bytes()).unwrap();
-    assert!(tail.read().unwrap());
-    assert!(tail.pending.rows(false).is_empty());
+    // One line of another format is skipped: it neither shows nor touches Codex's pending items.
+    assert!(!tail.read().unwrap());
+    assert_eq!(tail.pending.rows(true).len(), 1);
     put(&path, start);
     assert!(tail.read().unwrap());
     assert_eq!(tail.pending.rows(true).len(), 1);
@@ -387,7 +388,20 @@ fn the_tail_detects_a_format_across_appends_and_forgets_it_on_truncation() {
     append("ne\"}}\r\n");
     assert!(tail.read().unwrap());
     assert_eq!(tail.entries[0].text, "Done");
+    // A stray line of another format is skipped; what was shown stays (review C6).
     append(&text_line("other format"));
+    assert!(!tail.read().unwrap());
+    assert_eq!(tail.entries[0].text, "Done");
+    // A stream that turns out to be mostly another format is read again from its start in that.
+    append(&text_line("other format").repeat(9));
+    assert!(tail.read().unwrap());
+    while tail.behind() {
+        tail.read().unwrap();
+    }
+    assert_eq!(tail.entries.len(), 10);
+    assert!(tail.entries.iter().all(|e| e.text == "other format"));
+    // Chosen by its count, it stays; more lines of another kind than its own make it mixed.
+    append(&"{\"type\":\"turn.started\"}\n".repeat(11));
     assert!(tail.read().unwrap());
     assert!(tail.entries.is_empty());
     assert_eq!(tail.empty_message(), "No readable output.");
@@ -411,8 +425,29 @@ fn a_large_log_checks_its_opening_format_before_rendering_its_tail() {
     put(&path, &format!("{head}{padding}\n{}", text_line("other format")));
     let mut tail = Tail::new(&path);
     tail.read().unwrap();
+    // The tail is not rendered in another format than the opening record's.
     assert!(tail.entries.is_empty());
-    assert_eq!(tail.empty_message(), "No readable output.");
+    assert_eq!(tail.empty_message(), "No output yet.");
+}
+
+#[test]
+fn one_stray_record_of_another_shape_does_not_blank_a_workers_output() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-stray");
+    let path = t.0.join("job_a_1.jsonl");
+    put(&path, &text_line("first"));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    let append =
+        |s: &str| std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(s.as_bytes()).unwrap();
+    // A bare `system` or `result` line is no Claude Code record; an `error` with a string message
+    // reads as Codex's, but one such line in an OpenCode stream is skipped, not taken as its format.
+    append("{\"type\":\"system\"}\n{\"type\":\"result\"}\n{\"type\":\"error\",\"message\":\"stray\"}\n");
+    append(&text_line("second"));
+    assert!(tail.read().unwrap());
+    let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["first", "second"]);
+    assert_eq!(tail.empty_message(), "No output yet.");
 }
 
 #[test]
@@ -516,4 +551,26 @@ fn the_tail_starts_near_the_end_of_a_long_stream_reads_in_steps_and_skips_huge_l
     assert_eq!(tail.entries.back().unwrap().text, "after");
     assert!(tail.entries.iter().all(|e| e.text.len() < 10_000));
     assert!(tail.entries.len() <= log::KEEP);
+}
+
+#[test]
+fn a_stray_record_first_does_not_decide_the_format_against_the_stream() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-leading-stray");
+    let path = t.0.join("job_a_1.jsonl");
+    // A Codex-shaped error first, then an OpenCode stream: once OpenCode's lines outnumber it, the
+    // stream is read again from its start as OpenCode, and nothing of it is lost (review of C6).
+    let stray = "{\"type\":\"error\",\"message\":\"stray\"}\n";
+    put(&path, &format!("{stray}{}{}{}", text_line("one"), text_line("two"), text_line("three")));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    while tail.behind() {
+        tail.read().unwrap();
+    }
+    let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+    // Chosen by its count, it stays: more strays of the first kind are only skipped.
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(stray.as_bytes()).unwrap();
+    tail.read().unwrap();
+    assert_eq!(tail.entries.len(), 3);
 }

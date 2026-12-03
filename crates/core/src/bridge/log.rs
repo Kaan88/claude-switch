@@ -32,6 +32,9 @@ pub const MAX_LINE: usize = 4 * 1024 * 1024;
 pub const KEEP: usize = 2_000;
 /// The longest text an entry keeps.
 const TEXT: usize = 8 * 1024;
+/// Lines of another format a stream may carry before it counts as mixed, as long as they are
+/// fewer than its own.
+const STRAYS: u64 = 8;
 
 /// Find a record boundary at or before the ordinary window, including at least eight
 /// newline-terminated records if they fit. The bool means the first record is too long
@@ -87,7 +90,11 @@ impl Format {
             "error" if !v["error"].is_null() => Self::OpenCode,
             "text" | "reasoning" | "tool_use" | "step_start" | "step_finish" if v["part"].is_object() => Self::OpenCode,
             "assistant" | "user" if v["message"].is_object() => Self::ClaudeCode,
-            "system" | "result" => Self::ClaudeCode,
+            // Claude Code's `system` records name their subtype, and its `result` a subtype or
+            // whether it failed; a bare one (a wrapper's own line, say) says nothing about the
+            // stream's format.
+            "system" if v["subtype"].is_string() => Self::ClaudeCode,
+            "result" if v["subtype"].is_string() || v["is_error"].is_boolean() => Self::ClaudeCode,
             _ => Self::Unknown,
         }
     }
@@ -154,6 +161,15 @@ pub struct Tail {
     pub pushed: u64,
     /// Bumped when the stream is read again from its start (it shrank or was replaced).
     pub resets: u64,
+    /// Lines read in the stream's own format, and lines that read as another one (skipped).
+    kept: u64,
+    strays: u64,
+    /// The last other format seen, and how many of the strays were it.
+    other: Option<(Format, u64)>,
+    /// The format was chosen over an earlier one by its count: it is kept from then on.
+    chosen: bool,
+    /// The stream turned out to be this format: read again from the start in it.
+    switch: Option<Format>,
 }
 
 impl Tail {
@@ -171,6 +187,11 @@ impl Tail {
             revision: 0,
             pushed: 0,
             resets: 0,
+            kept: 0,
+            strays: 0,
+            other: None,
+            chosen: false,
+            switch: None,
         }
     }
 
@@ -232,7 +253,14 @@ impl Tail {
         let mut bytes = Vec::with_capacity(want as usize);
         file.take(want).read_to_end(&mut bytes)?;
         self.offset += bytes.len() as u64;
-        Ok(self.feed(&bytes))
+        let changed = self.feed(&bytes);
+        if let Some(format) = self.switch.take() {
+            // Read again from the start (the next read), now in the format it turned out to be.
+            self.reset();
+            (self.format, self.chosen) = (format, true);
+            return Ok(true);
+        }
+        Ok(changed)
     }
 
     /// More than [`STEP`] bytes are waiting: read again soon.
@@ -251,6 +279,7 @@ impl Tail {
         self.revision += 1;
         self.pushed = 0;
         self.resets += 1;
+        (self.kept, self.strays, self.other, self.chosen, self.switch) = (0, 0, None, false, None);
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> bool {
@@ -266,6 +295,9 @@ impl Tail {
                 }
                 break;
             };
+            if self.switch.is_some() {
+                break;
+            }
             if self.skipping {
                 self.skipping = false;
             } else {
@@ -288,16 +320,37 @@ impl Tail {
         let event = serde_json::from_slice::<Value>(line).ok();
         let format = event.as_ref().map_or(Format::Unknown, Format::event);
         match (self.format, format) {
-            (Format::Empty | Format::Unknown, _) => self.format = format,
+            (Format::Empty | Format::Unknown, _) => {
+                self.format = format;
+                self.kept += u64::from(format != Format::Unknown);
+            }
             (_, Format::Unknown) => return,
+            // A line that reads as another format in a stream whose format is known is skipped,
+            // not taken as the stream's: one stray record (a wrapper's line, an `error` record
+            // shaped like Codex's) used to blank everything already shown and everything after
+            // it (review C6, 2026-12-03). Only a stream that is mostly another format is mixed.
             (known, other) if known != other => {
-                self.entries.clear();
-                self.pending = Pending::default();
-                self.format = Format::Mixed;
-                self.revision += 1;
+                // Counted for one other format: a line of yet another one starts the count again.
+                self.other = match self.other {
+                    Some((format, n)) if format == other => Some((format, n + 1)),
+                    _ => Some((other, 1)),
+                };
+                self.strays += 1;
+                let (_, theirs) = self.other.unwrap_or((other, 0));
+                if !self.chosen && theirs > self.kept {
+                    // The first line was the stray: the stream is the other format. It is read
+                    // again from the start in that one (`read_available`), which is never chosen
+                    // again (review of C6: a leading stray blanked the output).
+                    self.switch = Some(other);
+                } else if self.strays > STRAYS && self.strays > self.kept {
+                    self.entries.clear();
+                    self.pending = Pending::default();
+                    self.format = Format::Mixed;
+                    self.revision += 1;
+                }
                 return;
             }
-            _ => {}
+            _ => self.kept += 1,
         }
         if show && let Some(v) = event {
             if format == Format::Codex && self.pending.observe(&v) {

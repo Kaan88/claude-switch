@@ -517,6 +517,12 @@ impl AppState {
     ) -> Result<crate::handover_pipe::Outcome, String> {
         use crate::handover_pipe::Outcome;
         let source_id = request.session.id.clone();
+        // A second handover of a session whose handover is still continuing in its tab (or being
+        // made automatically) would give it two continuations (review C2, 2026-12-03).
+        if let Some(why) = self.handover_continuing(&source_id) {
+            self.warn("Handover not started", why.clone());
+            return Err(why);
+        }
         let account = request.explicit_account.then_some(request.account.as_str());
         let target = request.basis.and_then(|basis| Some((self.in_place_target(&request.session.id, account)?, basis)));
         let result = if let Some((tab, basis)) = target {

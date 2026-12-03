@@ -724,7 +724,7 @@ impl AppState {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         if released.is_none() && chat.outbox.has_pending_send() && !chat.locked() {
             if !chat.editor.text.trim().is_empty() || !chat.chips.is_empty() {
-                chat.enqueue_draft(intent);
+                chat.enqueue_draft();
             }
             return;
         }
@@ -2462,14 +2462,19 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
         tab.goal_over = goal::Over::Told;
     }
     let own = matches!(input.completion, Completion::Message(_)) && super::in_place::own_first_message(tab);
+    // Whose it is: the tab's running job's, or a stopped one's offered in the box. Both can be
+    // there at once (a handover started while an offer waits): the offer's text, sent, must not
+    // count as the other job's Enter (review C5, 2026-12-03).
+    let text = tab.pane.as_ref().map_or("", |pane| pane.chat.editor.text.as_str());
+    let job_own = own && tab.in_place.as_ref().is_some_and(|job| job.is_prompt(text));
     if command == Some("/clear")
         && let Some(job) = &mut tab.in_place
         && tab.pane.as_ref().and_then(|p| p.chat.job_clear.as_ref()).is_some_and(|clear| clear.guard.job == job.token)
     {
         job.seen.clear_entered = true;
     }
-    let first_read = if own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
-    if own && let Some(job) = &mut tab.in_place {
+    let first_read = if job_own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
+    if job_own && let Some(job) = &mut tab.in_place {
         job.seen.entered = true;
     } else if own && let Some(offer) = &mut tab.handover_offer {
         // A stopped handover's first message, offered in the box and sent by the user as it is:

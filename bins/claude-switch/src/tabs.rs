@@ -568,7 +568,7 @@ pub fn draw(
                 t.attention.marked
                     || t.cli_rename_status.is_some()
                     || t.handover_waiting().is_some()
-                    || t.auto.background_status(t.resume_id.as_deref()).is_some()
+                    || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
             })
         {
             let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);

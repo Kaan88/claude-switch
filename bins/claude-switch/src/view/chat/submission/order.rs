@@ -12,7 +12,10 @@ enum Request {
 }
 
 enum Action {
-    Message(Intent),
+    /// A message sent while an effort was ahead. Released with the ordinary send's checks for
+    /// the screen at that time, never with the Send now or Send anyway judged on an earlier one
+    /// (review D3, 2026-12-03).
+    Message,
     Command,
     /// Return an interrupted submission to the empty box without sending it.
     Restore,
@@ -39,6 +42,49 @@ impl Outbox {
 
     pub(in crate::view::chat) fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Every draft and command in the queue, as the user's unsent drafts (effort choices are no
+    /// text): what the saved tab and a relaunch keep of the queue, each apart (`Draft::unsent`).
+    pub(in crate::view::chat) fn unsent(&self) -> Vec<crate::view::chat::Draft> {
+        let draft = |text: &str, chips: &[Chip], shell: bool| crate::view::chat::Draft {
+            text: text.to_owned(),
+            files: chips
+                .iter()
+                .filter_map(|chip| match chip {
+                    Chip::Path(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect(),
+            shell,
+            unsent: Vec::new(),
+        };
+        self.items
+            .iter()
+            .filter_map(|(_, request)| match request {
+                Request::Effort(_) => None,
+                Request::Shortcut(line) => Some(draft(line, &[], false)),
+                Request::Draft { text, chips, shell, .. } => Some(draft(text, chips, *shell)),
+            })
+            .filter(|d| !d.text.is_empty() || !d.files.is_empty() || d.shell)
+            .collect()
+    }
+
+    /// Saved drafts waiting apart, back at the end of the queue as unsent drafts: each comes into
+    /// the box once it is empty, never sent by itself.
+    pub(in crate::view::chat) fn restore_unsent(&mut self, drafts: Vec<crate::view::chat::Draft>) {
+        for draft in drafts {
+            let chips = draft.files.into_iter().map(Chip::Path).collect();
+            self.push(Request::Draft { text: draft.text, chips, shell: draft.shell, action: Action::Restore });
+        }
+    }
+
+    /// A queued draft holds a picture that lives in memory only (`Chat::holds_pictures`).
+    pub(in crate::view::chat) fn holds_pictures(&self) -> bool {
+        self.items.iter().any(|(_, request)| {
+            matches!(request, Request::Draft { chips, .. }
+                if chips.iter().any(|chip| matches!(chip, Chip::Clipboard(_) | Chip::Loading(_))))
+        })
     }
 
     pub(super) fn has_pending_send(&self) -> bool {
@@ -90,54 +136,49 @@ impl Outbox {
 }
 
 impl Chat {
-    /// Nothing will tick the outbox in the terminal layout. Return everything the user can
-    /// edit now, including cancelled drafts and commands picked from a menu.
+    /// Nothing will send from the outbox now (the effort failed, the queue was interrupted, the
+    /// terminal layout took over): everything the user can edit comes back unsent, each apart.
+    /// Drafts and commands picked from a menu or typed in the box stay separate unsent drafts in
+    /// queue order, never joined into one text (a `/model opus` joined to a draft would be sent
+    /// as one slash line, review D4, 2026-12-03). The first goes into the box now if the box is
+    /// empty; the rest wait, each with its own attachments and shell mode, and come into the box
+    /// one at a time as it empties, as a cancelled draft does. The box's own draft is not touched.
+    /// Effort choices are not kept: the caller's notice says the queue did not go.
     pub(super) fn restore_outbox(&mut self) {
-        let mut parts = Vec::new();
-        let mut attachments = Vec::new();
-        for (_, request) in self.outbox.items.drain(..) {
-            match request {
-                Request::Effort(_) => {}
-                Request::Shortcut(line) => parts.push((line, false)),
-                Request::Draft { text, chips, shell, .. } => {
-                    parts.push((text, shell));
-                    attachments.extend(chips);
-                }
-            }
-        }
+        let items = std::mem::take(&mut self.outbox.items);
         self.outbox.blocked_since = None;
         self.outbox.generation = None;
-        if parts.is_empty() {
-            return;
-        }
-        self.cancel_recall();
-        if self.has_draft() {
-            parts.push((self.editor.text.clone(), self.shell_mode));
-        }
-        self.shell_mode = matches!(parts.as_slice(), [(_, true)]);
-        let mut restored = String::new();
-        for (text, shell) in parts {
-            if text.is_empty() && !shell {
+        for (id, request) in items {
+            let (text, chips, shell) = match request {
+                Request::Effort(_) => continue,
+                Request::Shortcut(line) => (line, Vec::new(), false),
+                Request::Draft { text, chips, shell, .. } => (text, chips, shell),
+            };
+            if text.is_empty() && chips.is_empty() && !shell {
                 continue;
             }
-            if !restored.is_empty() {
-                restored.push_str("\n\n");
-            }
-            if shell && !self.shell_mode {
-                restored.push('!');
-            }
-            restored.push_str(&text);
+            self.outbox.items.push_back((id, Request::Draft { text, chips, shell, action: Action::Restore }));
         }
-        let end = restored.len();
-        self.editor.set(restored);
-        self.editor.move_to(end, false);
-        attachments.append(&mut self.chips);
-        self.chips = attachments;
+        if self.outbox.items.is_empty() {
+            return;
+        }
+        // A prompt history is previewing is not the user's draft: the one from before Up is.
+        self.cancel_recall();
+        if !self.has_draft()
+            && !self.locked()
+            && let Some((_, Request::Draft { text, chips, shell, .. })) = self.outbox.items.pop_front()
+        {
+            let end = text.len();
+            self.editor.set(text);
+            self.editor.move_to(end, false);
+            self.chips = chips;
+            self.shell_mode = shell;
+        }
     }
 
-    pub(super) fn enqueue_draft(&mut self, intent: Intent) {
+    pub(super) fn enqueue_draft(&mut self) {
         let text = std::mem::take(&mut self.editor.text);
-        self.enqueue_text(text, Action::Message(intent));
+        self.enqueue_text(text, Action::Message);
     }
 
     fn enqueue_text(&mut self, text: String, action: Action) {
@@ -226,7 +267,8 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             chat.chips = chips;
             chat.shell_mode = shell;
             match action {
-                Action::Message(intent) => queue_send(tab, now, intent, None),
+                // The checks for the screen now, as for any draft (D3).
+                Action::Message => queue_send(tab, now, Intent::Draft, None),
                 Action::Command => {
                     let line = chat.editor.text.clone();
                     AppState::submit_slash(tab, now, &line, true);

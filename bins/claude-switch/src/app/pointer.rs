@@ -164,7 +164,7 @@ impl AppState {
                                 if let Some(waiting) = tab.handover_waiting() {
                                     return Some(waiting.to_owned());
                                 }
-                                if let Some((status, why)) = tab.auto.background_status(tab.resume_id.as_deref()) {
+                                if let Some((status, why)) = tab.auto.waiting_status(tab.resume_id.as_deref()) {
                                     return Some(format!("{status} · {why}"));
                                 }
                                 let limit = self.config.chat.goal_nudges;

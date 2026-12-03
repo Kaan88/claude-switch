@@ -79,6 +79,30 @@ pub struct TabAuto {
     small_told: bool,
     /// Told that this tab still has Claude Code's own compaction ([`unwatched`]).
     unwatched_told: bool,
+    /// An automatic in-place handover of this session waits, before its summary is paid for,
+    /// for something only the tab shows (`AppState::in_place_blocker`): what, for the tab's mark,
+    /// said once per reason (review C1, 2026-12-03).
+    pub(crate) blocked: Option<(String, &'static str)>,
+    /// The last automatic in-place handover of this session stopped only because the tab showed
+    /// its terminal: the next one waits until the tab shows the Chat view again.
+    pub(crate) chat_off: Option<String>,
+    /// The summary of an automatic in-place handover that stopped before `/clear` only for what
+    /// its tab behind showed, saved: the next try continues with it while the session's transcript
+    /// is still as it saw it, instead of paying for another.
+    pub(crate) kept: Option<Kept>,
+}
+
+/// A saved automatic summary kept for the next try in its tab (`TabAuto::kept`).
+#[derive(Clone, Debug)]
+pub(crate) struct Kept {
+    pub session: String,
+    /// The session's transcript as the summary saw it.
+    pub file: PathBuf,
+    pub stamp: Stamp,
+    pub saved: PathBuf,
+    pub basis: u64,
+    /// The old session's name and the continuation's.
+    pub names: (String, String),
 }
 
 /// A report can close the last job before coverage is checked. Remember the journal from
@@ -766,6 +790,15 @@ impl TabAuto {
 
     fn floor(&self, session: &str) -> u64 {
         self.attachment.as_ref().filter(|at| at.session == session).map_or(0, |at| at.floor)
+    }
+
+    /// What the tab's mark says about an automatic handover of `session` that waits: for open
+    /// background work (`background_status`), or for something only the tab shows (`blocked`).
+    pub fn waiting_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
+        self.background_status(session).or_else(|| {
+            let (of, why) = self.blocked.as_ref()?;
+            session.is_some_and(|s| s.eq_ignore_ascii_case(of)).then_some(("Automatic handover waiting", *why))
+        })
     }
 
     pub fn background_status(&self, session: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -1743,6 +1776,11 @@ impl AppState {
         }
     }
 
+    /// An automatic summary of `session` is being made (or held for its tab).
+    pub(crate) fn auto_making_of(&self, session: &str) -> bool {
+        self.compact.auto.making.as_ref().is_some_and(|making| making.session.id.eq_ignore_ascii_case(session))
+    }
+
     /// An automatic handover for this tab is being written.
     pub(crate) fn auto_handover_making(&self, tab: u64) -> bool {
         self.compact.auto.making.as_ref().is_some_and(|making| making.tab == tab)
@@ -1919,6 +1957,8 @@ impl AppState {
                 if !sample.note_received || tab.auto.note.is_none() {
                     changed |= tab.auto.background.take().is_some();
                 }
+                // No longer due (a `/compact`, a higher threshold): nothing waits any more.
+                changed |= tab.auto.blocked.take().is_some();
                 if sample.sent_back {
                     // Read again at the next poll even if nothing is written: a turn that died
                     // after the hook's feedback ends the wait only by the clock (V1-N2).
@@ -1978,7 +2018,7 @@ impl AppState {
                 .is_some_and(|provider| self.config.compact.consents.contains(provider))
     }
 
-    fn auto_handover_due(&mut self, tab: u64, session: &str, percent: u8, in_place: bool) {
+    pub(crate) fn auto_handover_due(&mut self, tab: u64, session: &str, percent: u8, in_place: bool) {
         let wanted = self.wants_auto(tab);
         let automatic = self.auto_can_run(tab);
         let manual = self.compact.jobs.of(session).is_some()
@@ -1998,12 +2038,35 @@ impl AppState {
             t.auto.stamp = None;
             return;
         };
+        // Before a summary is paid for: an in-place handover would only wait at `/clear` for what
+        // the tab alone shows (a draft, a subagent's view, its terminal), and in a tab behind the
+        // user would not see why (review C1, 2026-12-03). It waits here instead, saying so.
+        if automatic
+            && in_place
+            && let Some(why) = self.in_place_blocker(tab, session)
+        {
+            self.auto_wait_blocked(tab, session, why);
+            return;
+        }
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        (t.auto.blocked, t.auto.chat_off) = (None, None);
         t.auto.done = Some(session.to_owned());
         t.auto.background = None;
         if let Source::Real(roots) = &self.source
             && let Some(dir) = crate::rollover_hook::state_dir(roots)
         {
             crate::rollover_hook::forget(&dir, session);
+        }
+        // A summary kept from a try that stopped only for what the tab showed: continued with,
+        // if the session is still as it saw it; a session that moved on gets a new one.
+        let kept = t.auto.kept.take().filter(|k| k.session.eq_ignore_ascii_case(session));
+        if automatic
+            && in_place
+            && let Some(kept) = kept.filter(|k| covers(&k.file, k.stamp))
+            && let Ok(text) = std::fs::read_to_string(&kept.saved)
+        {
+            t.auto.note = None;
+            return self.continue_kept(tab, &source, kept, &text);
         }
         if automatic {
             t.auto.chain.rolled(session, Instant::now());
@@ -2130,6 +2193,66 @@ impl AppState {
                 }
                 self.auto_failed(tab, &session.id, "Could not start the handover worker.");
             }
+        }
+    }
+
+    /// An automatic in-place handover of `session` waits for `why`, something only the tab shows:
+    /// nothing is paid for meanwhile, the sample is read again at the next poll, the tab's mark
+    /// says what it waits for, and a notice says so once per reason (a toast in the tab in front,
+    /// a notice naming the session for a tab behind).
+    fn auto_wait_blocked(&mut self, tab: u64, session: &str, why: &'static str) {
+        let behind = self.tabs.active != Some(tab);
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        t.auto.stamp = None;
+        let new = t.auto.blocked.as_ref().is_none_or(|(of, was)| !of.eq_ignore_ascii_case(session) || *was != why);
+        t.auto.blocked = Some((session.to_owned(), why));
+        if !new {
+            return;
+        }
+        let name = self.by_id.get(session).and_then(|&i| self.sessions.get(i)).map(|s| self.title_of(s).to_owned());
+        if behind {
+            let name = name.unwrap_or_else(|| "a tab".into());
+            self.warn(
+                "Rollover waiting",
+                format!("The rollover of \"{name}\" waits in its tab: {why}. Nothing is paid for until then."),
+            );
+        } else {
+            self.toast(format!("Rollover waiting: {why}."), Instant::now());
+        }
+    }
+
+    /// An automatic in-place handover stopped before `/clear` only for something its tab behind
+    /// showed (`blocked`): the tab is watched again, automatically, and the next one waits for
+    /// that before it is paid for, rather than asking with the dialog from then on (review C1).
+    pub(crate) fn auto_wait_after_blocker(&mut self, tab: u64, session: &str, why: &'static str, chat_off: bool) {
+        self.auto_retry(tab, session);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.auto.blocked = Some((session.to_owned(), why));
+            if chat_off {
+                t.auto.chat_off = Some(session.to_owned());
+            }
+        }
+    }
+
+    /// Continues in place with a summary kept from an earlier try (`Kept`), checked before
+    /// `/clear` against the transcript as that summary saw it, as a saved automatic one is.
+    fn continue_kept(&mut self, tab: u64, session: &Session, kept: Kept, text: &str) {
+        let Kept { file, stamp, saved, basis, names, .. } = kept;
+        match self.continue_in_place(tab, session, names, text, (saved, basis)) {
+            Ok(()) => {
+                if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+                    job.auto_basis = Some((file, stamp));
+                }
+                self.toast(
+                    "Rollover: continuing with the handover made before, nothing paid again.".into(),
+                    Instant::now(),
+                );
+            }
+            Err(why) => self.auto_failed(
+                tab,
+                &session.id,
+                &format!("The handover made before could not continue in its tab ({}).", why.trim_end_matches('.')),
+            ),
         }
     }
 
@@ -2356,6 +2479,8 @@ impl AppState {
             Some("the tab went on to another session")
         } else if t.in_place.is_some() {
             Some("another handover is continuing in that tab")
+        } else if self.handover_continuing(session).is_some() {
+            Some("a handover of this session is already continuing in its tab")
         } else {
             None
         }

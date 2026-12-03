@@ -111,9 +111,7 @@ impl AppState {
     pub(crate) fn progress_card(&self, tab: &crate::tabs::Tab) -> Option<Card> {
         if let Some(job) = &tab.in_place {
             let mut card = job.seen.progress.clone().unwrap_or_else(|| Card::for_job(job));
-            card.waiting = if job.seen.queued {
-                Some("Waiting for the other handover")
-            } else if job.seen.held.is_some() {
+            card.waiting = if job.seen.held.is_some() {
                 Some("Waiting for Chat to be available")
             } else if job.stage == Stage::Sending && tab.pane.as_ref().is_some_and(|p| p.chat.enter_only()) {
                 Some("Press Enter to send the first message")

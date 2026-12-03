@@ -1158,7 +1158,10 @@ fn a_queued_send_is_saved_as_its_draft_text_and_a_restored_draft_is_never_sent()
     assert!(chat.queue.is_some(), "held behind the uncertain prompt");
     // Saved as a draft: the text and the file, not the queue, not the picture in memory.
     let draft = chat.draft().unwrap();
-    assert_eq!(draft, Draft { text: "Keep this".into(), files: vec![PathBuf::from(r"C:\notes.md")], shell: false });
+    assert_eq!(
+        draft,
+        Draft { text: "Keep this".into(), files: vec![PathBuf::from(r"C:\notes.md")], shell: false, unsent: vec![] }
+    );
 
     // Reopened in another window: shown in the box, nothing queued, nothing written.
     let mut other = demo();
@@ -1175,7 +1178,7 @@ fn a_queued_send_is_saved_as_its_draft_text_and_a_restored_draft_is_never_sent()
     // A box that already holds something keeps it.
     let tab = other.tabs.shown_mut().unwrap();
     let chat = &mut tab.pane.as_mut().unwrap().chat;
-    chat.restore_draft(Draft { text: "Other".into(), files: vec![], shell: true });
+    chat.restore_draft(Draft { text: "Other".into(), files: vec![], shell: true, unsent: vec![] });
     assert_eq!(chat.editor.text, "Keep this");
     assert!(!chat.shell_mode);
 }

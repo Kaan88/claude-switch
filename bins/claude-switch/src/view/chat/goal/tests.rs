@@ -853,6 +853,26 @@ fn a_shell_first_seen_between_goal_paste_and_echo_prevents_enter() {
     assert!(f.chat().goal_withdrawing());
 }
 
+/// Review C4: the goal's first message goes while background work runs, but not before the tab's
+/// latest records are read: a turn a background report started since shows there first.
+#[test]
+fn the_first_message_waits_for_the_latest_records() {
+    let scratch = crate::testing::Scratch::new("cs-goal-first-records");
+    let file = scratch.join("transcript.jsonl");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(&file, "{\"type\":\"user\"}\n").unwrap();
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().verified_path = Some(file.clone());
+    set(&mut f);
+    assert!(goal(&mut f).first_due());
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "not before the records on disk are read");
+    // Read as they are on disk: it goes.
+    let meta = std::fs::metadata(&file).unwrap();
+    f.tab().pane.as_mut().unwrap().model.chat.sample = Some((meta.len(), meta.modified().unwrap()));
+    reminded(&mut f);
+}
+
 #[test]
 fn the_first_message_is_typed_and_entered_while_a_shell_runs_and_only_the_next_waits() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};

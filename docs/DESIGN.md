@@ -437,9 +437,15 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   keeps at most 8 KiB of text and at most 2 000 history entries are kept. A file that shrank or was
   replaced is read again from its tail. The first recognizable complete event identifies the
   format. For a large file the reader also checks complete opening records in the first 8 KiB.
-  Unknown records are skipped.
-  A conflict between recognized formats clears the output. Mixed and unrecognized streams show
-  **No readable output.** An empty log, a partial line or a known stream still waiting for its
+  Unknown records are skipped. A `system` record counts as Claude Code's only with its
+  `subtype`, a `result` only with its `subtype` or `is_error`. Once the format is known, a line
+  that reads as another format is skipped, not taken as the stream's (review C6, 2026-12-03: one
+  stray record, such as an `error` line shaped like Codex's, blanked a worker's whole output).
+  When lines of one other format come to outnumber those of the format first chosen (the first
+  line was the stray), the stream is read again from its start in that format, which is kept from
+  then on. Only then does a stream with more than eight lines of another format, and more of them
+  than of its own, count as mixed and clear the output. Mixed and
+  unrecognized streams show **No readable output.** An empty log, a partial line or a known stream still waiting for its
   first displayable event shows **No output yet.** once the reader catches up. While more bytes
   are waiting, an empty pane continues to show **Reading…**
   OpenCode's `run --format json` events (`text`, `reasoning`, `tool_use` with `part.state`, `error`) and Claude
@@ -1575,7 +1581,21 @@ it. It needs that provider's consent already recorded; otherwise it
 asks first and says so. Either way it happens once per session in a tab. If an automatic
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
-from then on instead of trying by itself. Before summarizing unattended, Switch checks for
+from then on instead of trying by itself. Before an automatic summary that would continue in
+place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
+C1, 2026-12-03): a draft, a picture or a send in its message box (a JSON tab: a draft), a
+subagent's conversation open in it, and, after a handover there stopped for it, the tab showing
+its terminal (Chat off alone is no reason: the handover turns Chat on in its tab). While one is
+there nothing is paid for: the transcript is read again at the next poll, the tab's mark says
+"Automatic handover waiting" and what for, and a notice says so once per reason (a toast in the
+tab in front, a notice naming the session for a tab behind). An automatic in-place handover that
+stops before `/clear` only for one of these in a tab behind (the user, in another tab, could not
+see it) does not turn the tab to asking first: the tab is watched again automatically, the
+notice says so, and the next one waits for that before it is paid for. Its summary, saved, is
+kept for that next try: once nothing holds it, the handover continues with it while the
+session's transcript is still as it saw it (checked before `/clear` as a saved automatic summary
+is), and only a session that changed since gets a new one, paid for. In the tab in front such a
+stop asks with the dialog from then on, as before. Before summarizing unattended, Switch checks for
 background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
 launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
 in the verified main transcript, including launches that have fallen out of the context tail.
@@ -1915,10 +1935,35 @@ A job held this way after `/clear` for more than five seconds says so until it g
 minimized and with no dialog or menu open; the tab shown in the Chat view; the message box
 clicked; Press Enter in its box), a mark on its tab saying the same, and a tray notice (a click
 shows the tab). If the reason changes while the notice is up, the bar and the mark say the new
-one at once; the tray says each reason once while the notice is up. Only the tab in the terminal
-view and Press Enter ask for the tab to be shown, since only there does showing it help. Handovers continue one at a time:
-one that starts while another is in progress in another tab waits; once the other has ended it
-starts in its own tab, wherever that tab is, and its clock starts then. Closing a tab or the window with a
+one at once; the tray says each reason once while the notice is up. The bar is one for the
+window: when the job it speaks of goes on while another is still held, it speaks of that one, and
+it goes only once none is held (review of C3, 2026-12-03). Only the tab in the terminal
+view and Press Enter ask for the tab to be shown, since only there does showing it help.
+
+**Decided (review C3, 2026-12-03): handovers in several tabs run side by side.** Until then a
+handover that started while another was in progress in another tab waited for it to end. That
+queue existed only so that no handover took the front from another (each was brought to the
+front then). Since none takes the front, it only made one tab's job wait on another's: a job held
+without limit (the tab in the terminal view, the drawer, Press Enter) held every other tab's, and
+a queued automatic rollover froze its tab (its session marked done, its goal waiting for the
+handover, its context growing with compaction off). Nothing else is shared between two jobs:
+each writes only to its own tab through that tab's gate, keeps its own deadline, notice reason
+and automatic Read, and the automatic summaries are made one at a time by the watcher anyway. So
+each job starts in its own tab at once, and its clock starts then. A second handover of the same
+session is refused instead (below).
+
+A handover of a session is refused while one of it is continuing in place in a tab (from its
+start until its first message was taken or it stopped), or while an automatic one is being made
+for it, or while the first message of one that stopped after its `/clear` waits in a tab's
+message box for one Send (`Offer`): from the dialog (it does not open; Make and Continue here
+are refused if one started since), from `compact --open` and `/switch-compact` through the pipe,
+and by the automatic watcher, each saying why; for an offer, the notice names the tab and says
+to send or clear the waiting message first (it has no time limit, so nothing waits silently),
+and the refusal ends once the box is cleared or the offer is withdrawn. An offer sent after its
+session was marked handed over elsewhere since it was made goes as an ordinary message and
+leaves that continuation as it is. Two would give the session two continuations: the old tab still gets
+its `/clear` and its own summary, and the second's link overwrites the first's (review C2,
+2026-12-03). Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;
 a paid automatic summary is kept on close if it still covers its source. A crash after the file
 is saved leaves its unopened mark for the next start. Up to 100,000 UTF-16 units the handover goes
@@ -2094,7 +2139,9 @@ check, hold it neither in the goal's rules (`Goal::first_due`) nor in the send (
 while its echo is awaited (the staged paste's `first`). Everything else still holds it: a turn on
 the screen (it is never typed into a turn), a card, a draft, a send of Chat's on its way, keys in
 the terminal, a subagent's conversation open, the window's first reading of a long transcript, and
-a shell or agent view that appears between the paste and its echo (a new turn's work). It is
+a shell or agent view that appears between the paste and its echo (a new turn's work), and, as
+for every reminder, records not yet read as they are on disk (a turn a background report started
+since the goal's step looked shows there before the screen does; review C4, 2026-12-03). It is
 counted when Enter went on its echo, or in a JSON tab when the message was written, and never goes
 twice: `Goal::sent` ends it, a withdrawn paste (a delivery won the input) leaves it due, a failed
 one pauses the goal. Only the reminders after it wait for background work as below. A goal read
@@ -3743,7 +3790,11 @@ with the last explicitly selected layout as the new-tab default in `window.ini`.
 draft is saved with the tab in `terminal-tabs.json` (`draft`: the text, the attached files' paths,
 and shell mode), through the same autosave as the tabs, and put back into the box of the reopened
 tab, only when that box is empty. It is never sent by itself, and a queued send is saved as its
-draft text, never as a send. Attached files that no longer exist are left out quietly; pictures
+draft text, never as a send. Drafts and commands waiting in the send queue, or returned unsent
+from it, are saved beside it, each apart (`draft.unsent`, in order, each with its text, files and
+shell mode; older builds ignore the key), and a relaunch of the tab (waking from sleep) carries
+them the same way: they come back as **Unsent draft** bubbles, never joined into the box's text
+(review of D4, 2026-12-03: kept only in memory, they were lost on sleep or exit). Attached files that no longer exist are left out quietly; pictures
 from the clipboard live in memory only and are not saved. Text is not cut to fit. When the
 encoded rows exceed 8 MiB, Switch writes them to one of two files beside the snapshot, then
 atomically replaces the small header that says which one to use. It never stages changes in
@@ -5005,13 +5056,21 @@ use the effort's ten-second wait. On expiry the notice gives the gate's reason. 
 is being driven, its progress takes precedence over an earlier refusal, sending is locked, and
 typing still edits the draft. Opening the panel does not close a picker or end history recall.
 A refusal that belongs to another send keeps its retry; submitting the user's own effort line
-clears its earlier refusal. Commands and further effort choices submitted from the list or box
+clears its earlier refusal. A message sent with Send now or Send anyway while an effort was ahead
+waits in the queue like any other; released, it goes through the ordinary send's checks for the
+screen then, never the override judged on the screen it was sent from (review D3, 2026-12-03): a
+turn that started meanwhile holds it until it ends, and a refusal asks again. Commands and further effort choices submitted from the list or box
 while the panel is open join the queue. If the effort fails or the queue is interrupted (including
-a switch to terminal layout), drafts and menu commands return to the box immediately, unsent.
-Their text is in queue order, then any text still being edited, separated by blank lines. When
-history is open, this uses the draft from before Up; the previewed prompt stays in history. All
-attachment chips are kept in queue order too. A lone shell draft keeps shell mode; in a combined
-draft each shell command has its `!` prefix instead. Restored text does not keep the tab awake.
+a switch to terminal layout), drafts and commands (picked from a menu or typed in the box) come
+back unsent, each apart: never joined into one text, since a command joined to a draft would be
+sent as one slash line (review D4, 2026-12-03). The first goes into the box at once if the box is
+empty; the others wait as **Unsent draft** bubbles in queue order and come into the box one at a
+time as it empties, each with its own attachments and shell mode. The box's own draft is left as
+it was; when history is open, the draft from before Up is the box's (the previewed prompt stays
+in history). Effort choices are not kept: the notice says the queue did not go. Restored text
+does not keep the tab awake: it is saved with the tab and carried over its sleep (see the saved
+draft under Chat over the terminal), except a picture from the clipboard, which lives in memory
+only and keeps the tab awake as one in the box does.
 Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
 one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the

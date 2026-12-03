@@ -1487,8 +1487,12 @@ impl AppState {
         // The goal's first message goes while background work runs (owner, 2026-12-02); only the
         // reminders after it wait for that work.
         let first = tab.goal.as_ref().is_some_and(Goal::first_due);
+        // Either way the latest records must have been read: a turn a background report started
+        // since the goal's step looked is seen there before the screen shows it (review C4).
+        let stale = tab.pane.as_ref().is_none_or(|pane| !current_sample(pane));
         if !matches_session(tab, &session)
             || hold.is_some()
+            || stale
             || !first && work_hold(tab).is_some()
             || tab.pane.as_ref().is_none_or(|p| {
                 p.model.agent.is_some()
