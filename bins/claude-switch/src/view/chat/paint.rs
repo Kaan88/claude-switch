@@ -45,6 +45,7 @@ impl AppState {
                 });
                 let rename = id.and_then(|id| self.marks.handover_rename(id));
                 let hidden = rename.and_then(|r| {
+                    let claude_switch_core::marks::HandoverRename::Terminal(r) = r else { return None };
                     let model = &tab.pane.as_ref()?.model;
                     (model.agent.is_none() && model.chat.first_rename_since(r.command) == Some(r))
                         .then_some([claude_switch_core::transcript::ItemId { offset: r.command, block: 0 }, r.reply])
@@ -53,7 +54,7 @@ impl AppState {
                     let at = percent.map_or_else(String::new, |p| format!(" at {p}%"));
                     crate::view::ui::Divider {
                         heading: format!("Handed over{at}"),
-                        name: rename.map(|r| r.name.to_owned()),
+                        name: rename.map(|r| r.name().to_owned()),
                         source: source.chars().take(8).collect(),
                         open: self.by_id.get(source).copied(),
                     }

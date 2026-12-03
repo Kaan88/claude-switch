@@ -144,6 +144,8 @@ pub enum Event {
     },
     /// The title changed.
     Title(String),
+    /// The destination accepted the host's in-place handover rename before its request expired.
+    HandoverRenamed(ConfirmedRename),
     /// Claude Code's guess at the next prompt, at rest after a turn (never while a message of the
     /// host's is on its way: it would be about the turn before). Shown, never sent by itself.
     Suggestion(String),
@@ -171,6 +173,13 @@ pub enum Event {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedRename {
+    pub session: String,
+    pub name: String,
+    pub request_id: String,
+}
+
 /// What a `get_settings` request is called in [`Event::Replied`] and [`Event::NoReply`].
 pub const SETTINGS: &str = "settings";
 
@@ -192,6 +201,7 @@ struct Pending {
     request_id: String,
     what: &'static str,
     deadline: Instant,
+    handover_rename: Option<(String, String)>,
     /// For a Stop: the messages it may cancel.
     cancels: bool,
     /// For a Stop: the texts of the messages it may cancel, by uuid, kept here because Claude
@@ -353,6 +363,7 @@ impl Session {
             what,
             // A recording is replayed without timeouts.
             deadline: now + Duration::from_secs(86_400),
+            handover_rename: None,
             cancels,
             texts,
             message,
@@ -659,6 +670,13 @@ impl Session {
         self.request_at(body, what, time, now)
     }
 
+    /// Keep the destination and requested name on this request alone. Title notifications have
+    /// no request id and can also come from the user or automatic naming.
+    pub fn rename_for_handover(&mut self, session: &str, name: &str, now: Instant) {
+        self.request(Request::RenameSession { title: name.to_owned() }, now);
+        self.pending.last_mut().expect("just requested").handover_rename = Some((session.to_owned(), name.to_owned()));
+    }
+
     fn request_at(&mut self, body: Request, what: &'static str, time: Duration, now: Instant) -> String {
         self.next_request += 1;
         let request_id = format!("cs-{}", self.next_request);
@@ -666,6 +684,7 @@ impl Session {
             request_id: request_id.clone(),
             what,
             deadline: now + time,
+            handover_rename: None,
             cancels: false,
             texts: Vec::new(),
             message: None,
@@ -963,7 +982,7 @@ impl Session {
                     events.push(Event::AskGone { request_id });
                 }
             }
-            Incoming::Reply(reply) => self.replied(reply, &mut events),
+            Incoming::Reply(reply) => self.replied(reply, now, &mut events),
             Incoming::Malformed { name, why } => {
                 if let Some(request_id) = name.strip_prefix("control_request/can_use_tool ") {
                     // A request Chat could not read: offered only Deny, never allowed.
@@ -1024,7 +1043,7 @@ impl Session {
         events.extend(main.into_iter().map(|a| Event::AskGone { request_id: a.request_id }));
     }
 
-    fn replied(&mut self, reply: crate::wire::Reply, events: &mut Vec<Event>) {
+    fn replied(&mut self, reply: crate::wire::Reply, now: Instant, events: &mut Vec<Event>) {
         // A reply after its time ran out is still the reply to that request.
         let p = if let Some(at) = self.pending.iter().position(|p| p.request_id == reply.request_id) {
             self.pending.remove(at)
@@ -1038,6 +1057,19 @@ impl Session {
             return;
         }
         let ok = reply.result.is_ok();
+        if let Some((session, name)) = p.handover_rename
+            && ok
+            && now < p.deadline
+            && !self.identity_lost
+            && self.phase != Phase::Resetting
+            && self.session() == Some(&session)
+        {
+            events.push(Event::HandoverRenamed(ConfirmedRename {
+                session,
+                name,
+                request_id: reply.request_id.clone(),
+            }));
+        }
         if p.what == AUTO_MODE {
             self.auto_mode_refused = !ok;
         }

@@ -4,6 +4,7 @@
 
 - Switch's own `/rename` after an in-place handover no longer shows as a command row in Chat;
   the confirmed session name is on the handover divider instead.
+  JSON tabs now show the name on the same divider when Claude Code confirms the handover rename.
   Renames you type yourself and unsuccessful rename commands stay in the conversation.
 
 - An in-place rollover now starts when the agent finishes its ready note or the fixed hard

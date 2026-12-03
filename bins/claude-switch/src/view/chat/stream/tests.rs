@@ -994,12 +994,104 @@ fn a_tab_rename_is_a_request_not_a_typed_command() {
     let id = t.id;
     let now = Instant::now();
     assert!(app.cli_rename_tick(now, true));
-    let asked = fake.take_sent().into_iter().find_map(|o| match o {
-        Outgoing::Request { body: Request::RenameSession { title }, .. } => Some(title),
-        _ => None,
-    });
-    assert_eq!(asked.as_deref(), Some("Parser work"));
+    take_rename_request(&fake, "Parser work");
     assert!(app.tabs.get(id).unwrap().cli_rename.is_none(), "done: the stream's title change follows");
+}
+
+fn take_rename_request(fake: &Fake, name: &str) -> String {
+    fake.take_sent()
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::Request { request_id, body: Request::RenameSession { title } } if title == name => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("rename request")
+}
+
+fn confirm_rename(fake: &Fake, id: &str) {
+    fake.push(
+        &serde_json::json!({"type":"control_response","response":{"subtype":"success","request_id":id}}).to_string(),
+    );
+}
+
+const HANDOVER_SOURCE: &str = "00000000-0000-4000-8000-0000000000bb";
+const HANDOVER_NAME: &str = "Class-Compass";
+
+fn handover_rename_app() -> (AppState, Arc<Fake>, Instant, String) {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    t.session = Some(SID.into());
+    t.pane.as_mut().unwrap().transcript_source = crate::view::model::Source::Predicted(format!("{SID}.jsonl").into());
+    app.marks.set_parent(SID, HANDOVER_SOURCE);
+    app.marks.complete_handover(SID, HANDOVER_SOURCE, Some(46));
+    let now = Instant::now();
+    tab(&mut app).cli_rename = Some(CliRename::after_handover(SID, HANDOVER_NAME));
+    assert!(app.cli_rename_tick(now, true));
+    let id = take_rename_request(&fake, HANDOVER_NAME);
+    (app, fake, now, id)
+}
+
+fn assert_divider_name(app: &mut AppState, expected: Option<&str>) {
+    app.layout_chat(mdshared_ui::gfx::Rect::new(0., 0., 900., 600.));
+    let cut = &tab(app).pane.as_ref().unwrap().ui.cut;
+    let divider = cut.divider.as_ref().unwrap();
+    assert_eq!(divider.heading, "Handed over at 46%");
+    assert_eq!(divider.name.as_deref(), expected);
+    assert!(cut.hidden.is_none(), "a JSON rename has no transcript rows");
+}
+
+#[test]
+fn only_the_handovers_rename_reply_saves_the_json_divider_name() {
+    let (mut app, fake, now, id) = handover_rename_app();
+    let scratch = crate::testing::Scratch::created("json-handover-rename");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    app.source = crate::source::Source::Real(roots.clone());
+    // A user's successful, same-name rename and uncorrelated title notifications arrive first.
+    tab(&mut app).cli_rename = Some(CliRename::new(SID, HANDOVER_NAME));
+    assert!(app.cli_rename_tick(now, true));
+    let user_id = take_rename_request(&fake, HANDOVER_NAME);
+    for (session, title) in [(SID, "Automatic title"), (HANDOVER_SOURCE, HANDOVER_NAME), (SID, HANDOVER_NAME)] {
+        fake.push(
+            &serde_json::json!({"type":"system","subtype":"session_title_changed","session_id":session,"title":title})
+                .to_string(),
+        );
+        app.drain_stream_tabs(now);
+        assert_divider_name(&mut app, None);
+    }
+    confirm_rename(&fake, &user_id);
+    app.drain_stream_tabs(now);
+    assert_divider_name(&mut app, None);
+    confirm_rename(&fake, &id);
+    app.drain_stream_tabs(now);
+    // Reload what the normal stream drain actually saved.
+    app.marks = Marks::load(&roots).unwrap();
+    assert_eq!(app.marks.handover_rename(SID), Some(HandoverRename::Stream { name: HANDOVER_NAME, request_id: &id }));
+    fake.push(r#"{"type":"system","subtype":"session_title_changed","title":"Later title"}"#);
+    app.drain_stream_tabs(now);
+    assert_divider_name(&mut app, Some(HANDOVER_NAME));
+}
+
+#[test]
+fn a_refusal_timeout_exit_or_identity_change_leaves_the_json_divider_unnamed() {
+    for failure in ["refused", "timeout", "exit", "identity"] {
+        let (mut app, fake, mut now, id) = handover_rename_app();
+        match failure {
+            "refused" => fake.push(&serde_json::json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"refused"}}).to_string()),
+            "timeout" => now += claude_switch_stream::session::REPLY_TIME,
+            "exit" => fake.end(Some(1)),
+            "identity" => fake.push(&serde_json::json!({"type":"system","subtype":"init","session_id":HANDOVER_SOURCE}).to_string()),
+            _ => unreachable!(),
+        }
+        app.drain_stream_tabs(now);
+        assert_divider_name(&mut app, None);
+        confirm_rename(&fake, &id);
+        app.drain_stream_tabs(now);
+        assert_divider_name(&mut app, None);
+        assert!(app.marks.handover_rename(SID).is_none(), "{failure}");
+    }
 }
 
 /// A turn running for `first`, then `texts` sent into it; their uuids.
@@ -1217,6 +1309,8 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
             assert_eq!(card.current, crate::handover_progress::Phase::Send);
             assert_eq!(card.done.last().unwrap().0, crate::handover_progress::Phase::Fresh);
             assert!(app.marks.completed_handover(new).is_none());
+            app.cli_rename_tick(Instant::now(), true);
+            assert!(tab(&mut app).cli_rename.is_some(), "the early link's rename stays queued");
         }
         // Claude Code answers `/effort ultracode off` at once, and `get_settings` after its turn.
         let (said, asked) = sent_split(&fake);
@@ -1245,6 +1339,12 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     }
     assert!(tab(&mut app).in_place.is_none(), "done");
     assert_eq!(app.marks.completed_handover(new), Some((SID, None)));
+    let now = Instant::now();
+    assert!(app.cli_rename_tick(now, true));
+    let request_id = take_rename_request(&fake, "Old · continued");
+    confirm_rename(&fake, &request_id);
+    app.drain_stream_tabs(now);
+    assert_eq!(app.marks.handover_rename(new).unwrap().name(), "Old · continued");
     let _ = std::fs::remove_dir_all(&config);
     first
 }

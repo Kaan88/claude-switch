@@ -8,6 +8,21 @@ use std::path::Path;
 
 const RETAIN_MS: u64 = 90 * 86_400_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoverRename<'a> {
+    Terminal(RenameConfirmation<'a>),
+    Stream { name: &'a str, request_id: &'a str },
+}
+
+impl<'a> HandoverRename<'a> {
+    pub fn name(self) -> &'a str {
+        match self {
+            Self::Terminal(r) => r.name,
+            Self::Stream { name, .. } => name,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Marks {
     data: Value,
@@ -230,25 +245,32 @@ impl Marks {
         }
     }
 
-    pub fn confirm_handover_rename(&mut self, id: &str, rename: RenameConfirmation<'_>) -> bool {
+    pub fn confirm_handover_rename(&mut self, id: &str, rename: HandoverRename<'_>) -> bool {
         if self.completed_handover(id).is_none() {
             return false;
         }
         let done = &mut self.data["sessions"][id]["completedHandover"];
-        done["rename"] = json!({"name": rename.name, "command": rename.command,
-            "output": rename.reply.offset, "block": rename.reply.block, "uuid": rename.uuid});
+        done["rename"] = match rename {
+            HandoverRename::Terminal(r) => json!({"name": r.name, "command": r.command,
+                "output": r.reply.offset, "block": r.reply.block, "uuid": r.uuid}),
+            HandoverRename::Stream { name, request_id } => json!({"name": name, "requestId": request_id}),
+        };
         true
     }
 
-    pub fn handover_rename(&self, id: &str) -> Option<RenameConfirmation<'_>> {
+    pub fn handover_rename(&self, id: &str) -> Option<HandoverRename<'_>> {
         self.completed_handover(id)?;
         let r = &self.data["sessions"][id]["completedHandover"]["rename"];
-        Some(RenameConfirmation {
-            name: r["name"].as_str()?,
+        let name = r["name"].as_str()?;
+        if let Some(request_id) = r["requestId"].as_str() {
+            return Some(HandoverRename::Stream { name, request_id });
+        }
+        Some(HandoverRename::Terminal(RenameConfirmation {
+            name,
             command: r["command"].as_u64()?,
             reply: ItemId { offset: r["output"].as_u64()?, block: r["block"].as_u64()?.try_into().ok()? },
             uuid: r["uuid"].as_str()?,
-        })
+        }))
     }
 
     pub fn handover_from(&self, id: &str) -> Option<&str> {

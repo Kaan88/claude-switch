@@ -2582,8 +2582,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - Safe misses that leave the row visible: input (a wheel, a goal reminder in the same pass) before the
   command record lands; a first Enter judged withdrawn and retried; a restart before the reply; the command
   and reply split across history pages after a restart. Say so in DESIGN.
-- JSON tabs never show "renamed X" on the divider though the stream reports the title change
-  (`crates/stream/src/wire.rs:60`); ask the owner.
 - `transcript.rs:1361` compares `command.0 == "/rename"` untrimmed; trim it.
 - Core tests missing: `local::rename_reply`, `rename_started`/`rename_confirmed`, the
   `{"type":"system","subtype":"local_command"}` record, an ANSI-coloured reply, a two-block record,

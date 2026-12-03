@@ -573,7 +573,11 @@ impl AppState {
             && tab.memory.asleep().is_none()
             && tab.stream.as_ref().is_some_and(|st| st.link.has_news())
         {
-            crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused, &self.cc_update);
+            let result =
+                crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused, &self.cc_update);
+            if result.record_rename(&mut self.marks) {
+                self.save_handover_rename();
+            }
             self.streams.mcp.clear_supported(&mut self.tabs.list);
         }
     }
@@ -837,6 +841,7 @@ impl AppState {
         }
         let attended = self.window_focused;
         let mut drained = Vec::new();
+        let mut renamed = false;
         // A tab going to sleep or moving is followed by `finish_leaving`, not read here: its end is
         // not "Claude Code ended".
         let live = |t: &&mut crate::tabs::Tab| {
@@ -864,8 +869,13 @@ impl AppState {
             }
             st.next_check = Some(now + Duration::from_secs(1));
             let shown = Some(tab.id) == active;
-            redraw |= crate::view::chat::stream::drain(tab, now, shown, attended && shown, &self.cc_update);
+            let result = crate::view::chat::stream::drain(tab, now, shown, attended && shown, &self.cc_update);
+            redraw |= result.redraw;
+            renamed |= result.record_rename(&mut self.marks);
             drained.push(tab.id);
+        }
+        if renamed {
+            self.save_handover_rename();
         }
         if !drained.is_empty() {
             redraw |= self.streams.mcp.clear_supported(&mut self.tabs.list);

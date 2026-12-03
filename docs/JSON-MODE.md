@@ -1064,8 +1064,11 @@ Not built yet: what Stages 4 to 7 list.
   `apply_flag_settings` with `effortLevel` sets it too, without a transcript record, but turns
   Ultracode off unless `"ultracode": true` goes with it (recorded 2026-12-02); not used. "Open the CLI's own /model menu…" and Ultracode are greyed out in a JSON
   tab ("not in JSON mode"): there is no CLI menu. Ultracode is offered (below, "Ultracode").
-- **Rename:** Rename tab (and every rename Switch sends a session) is a `rename_session` request;
-  the stream's own `session_title_changed` follows. No typed `/rename`.
+- **Rename:** Switch sends `rename_session`. The stream's `session_title_changed` updates the tab
+  title and can also come from a user rename or automatic naming. After an in-place handover,
+  only a timely, successful `control_response` with the handover request's ID in the destination
+  session adds the requested name to the divider. Switch saves the name and request ID in
+  `completedHandover.rename` in `marks.json`. A refusal or missing reply leaves the divider unnamed.
 - **The command picker** lists, once the first `init` came, only the commands the running version
   offers (`init.slash_commands`), less the ones it keeps for the terminal; a name the built-in
   table does not know is listed with no description. Before the first `init` the table is shown,

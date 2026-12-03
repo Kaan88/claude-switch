@@ -4,8 +4,9 @@
 
 use super::{Gate, Reason};
 use crate::cc_update::CcUpdate;
-use crate::tabs::Tab;
-use claude_switch_stream::session::{AUTO_MODE, Event, Hold, PERMISSION_MODE, SETTINGS, Session};
+use crate::tabs::{CliRename, Tab};
+use claude_switch_core::marks::{HandoverRename, Marks};
+use claude_switch_stream::session::{AUTO_MODE, ConfirmedRename, Event, Hold, PERMISSION_MODE, SETTINGS, Session};
 use claude_switch_stream::wire::{Content, Part, Request};
 use std::time::Instant;
 
@@ -107,16 +108,33 @@ fn new_uuid() -> String {
     })
 }
 
-/// What a stream tab's process wrote since the last call, and what it means for Chat. Whether
-/// the shown pane or the tab strip needs repainting.
-pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, updates: &CcUpdate) -> bool {
+#[derive(Default)]
+pub(crate) struct Drained {
+    pub redraw: bool,
+    rename: Option<ConfirmedRename>,
+}
+
+impl Drained {
+    pub fn record_rename(&self, marks: &mut Marks) -> bool {
+        self.rename.as_ref().is_some_and(|r| {
+            marks.confirm_handover_rename(
+                &r.session,
+                HandoverRename::Stream { name: &r.name, request_id: &r.request_id },
+            )
+        })
+    }
+}
+
+/// What a stream tab's process wrote since the last call, and what it means for Chat.
+pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, updates: &CcUpdate) -> Drained {
     let Tab { stream, pane, attention, term, session, resume_id, program_title, .. } = tab;
-    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
+    let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return Drained::default() };
     if st.waiting.is_some() {
-        return false;
+        return Drained::default();
     }
     let mut changed = false;
     let mut strip = false;
+    let mut rename = None;
     st.flush();
     let mut events = Vec::new();
     for line in st.link.drain() {
@@ -250,6 +268,11 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 strip |= *program_title != title;
                 *program_title = title;
             }
+            Event::HandoverRenamed(r) => {
+                if session.as_deref() == Some(&r.session) && pane.pinned_id() == Some(&r.session) {
+                    rename = Some(r);
+                }
+            }
             Event::Suggestion(_) | Event::AskGone { .. } | Event::TurnByItself | Event::Replied { .. } => {}
         }
     }
@@ -284,7 +307,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
     chat.last_gate = Some(gate);
     changed |= super::question::stream_card::sync(chat, &pane.model, &st.session);
     changed |= sync_queued(chat, &st.session);
-    strip || shown && changed
+    Drained { redraw: strip || shown && changed, rename }
 }
 
 /// Text Claude Code gave back (cancelled messages, a rewound prompt) goes into the box before
@@ -478,12 +501,19 @@ pub(super) fn mode_label(mode: Option<&str>) -> Option<&'static str> {
 
 /// The tab's rename (Rename tab, a handover's name): `rename_session` by request; the stream's
 /// own title change follows. `false` while the session cannot take it yet.
-pub(crate) fn rename(tab: &mut Tab, now: Instant, name: &str) -> bool {
+pub(crate) fn rename(tab: &mut Tab, now: Instant, rename: &CliRename) -> bool {
     let Some(st) = tab.stream.as_mut() else { return false };
-    if st.waiting.is_some() || st.session.hold().is_some_and(|h| h != Hold::Asked) {
+    if st.waiting.is_some()
+        || st.session.session() != Some(&rename.session)
+        || st.session.hold().is_some_and(|h| h != Hold::Asked)
+    {
         return false;
     }
-    st.session.request(Request::RenameSession { title: name.to_owned() }, now);
+    if rename.after_handover {
+        st.session.rename_for_handover(&rename.session, &rename.name, now);
+    } else {
+        st.session.request(Request::RenameSession { title: rename.name.clone() }, now);
+    }
     st.flush();
     true
 }

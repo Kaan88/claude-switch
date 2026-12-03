@@ -1,6 +1,6 @@
 //! A running process uses `/rename` through the slash gate, whether its tab is shown or not.
 //! A new handover process instead gets its name at launch (`compact_open`).
-use claude_switch_core::marks::Marks;
+use claude_switch_core::marks::{HandoverRename, Marks};
 use claude_switch_core::transcript::{ChatInfo, RenameConfirmation};
 use std::time::{Duration, Instant};
 
@@ -93,8 +93,10 @@ fn settle_handover_rename(tab: &mut Tab, marks: &mut Marks, now: Instant) -> boo
         return false; // The slash gate still owns the input.
     }
     let same = tab.session.as_deref() == Some(&wait.session) && pane.pinned_id() == Some(&wait.session);
-    let saved =
-        same && wait.confirmed(&pane.model.chat).is_some_and(|r| marks.confirm_handover_rename(&wait.session, r));
+    let saved = same
+        && wait
+            .confirmed(&pane.model.chat)
+            .is_some_and(|r| marks.confirm_handover_rename(&wait.session, HandoverRename::Terminal(r)));
     if !saved && same && now < wait.until && tab.term.ended.is_none() {
         return false;
     }
@@ -178,10 +180,14 @@ impl AppState {
             changed |= self.tabs.get(id).and_then(|t| t.cli_rename_status) != before;
         }
         if saved {
-            self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
-            self.save_marks();
+            self.save_handover_rename();
         }
         changed || saved
+    }
+
+    pub(crate) fn save_handover_rename(&mut self) {
+        self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
+        self.save_marks();
     }
 
     /// One step for a tab's rename. True when the command started.
@@ -217,7 +223,13 @@ impl AppState {
         }
         if tab.stream.is_some() {
             // JSON mode: a request, not a typed `/rename` (docs/JSON-MODE.md, "Rename").
-            if super::stream::rename(tab, now, &rename.name) {
+            // The early link queues the name before the first message. A JSON reply can arrive
+            // immediately, so send once the completed handover can keep its confirmation.
+            if rename.after_handover && tab.in_place.is_some() {
+                tab.cli_rename_status = Some("Waiting for the handover's first message.");
+                return false;
+            }
+            if super::stream::rename(tab, now, &rename) {
                 tab.finish_cli_rename(now, None);
                 return true;
             }
@@ -599,12 +611,16 @@ mod tests {
             );
             assert_eq!(cut.hidden.map(|ids| ids[0].offset), confirmed.then_some(start));
             if confirmed {
-                assert_eq!(f.app.marks.handover_rename(NEW).unwrap().uuid, CANDIDATE);
+                assert!(
+                    matches!(f.app.marks.handover_rename(NEW), Some(HandoverRename::Terminal(r)) if r.uuid == CANDIDATE)
+                );
                 assert!(f.tab().cli_rename_status.is_none());
                 let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
                 f.app.marks.save(&roots).unwrap();
                 f.app.marks = Marks::load(&roots).unwrap();
-                assert_eq!(f.app.marks.handover_rename(NEW).unwrap().uuid, CANDIDATE);
+                assert!(
+                    matches!(f.app.marks.handover_rename(NEW), Some(HandoverRename::Terminal(r)) if r.uuid == CANDIDATE)
+                );
                 // A replacement transcript can reuse the exact positions, names and replies.
                 // Its different record UUID keeps the command visible.
                 let replaced =

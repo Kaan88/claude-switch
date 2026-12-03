@@ -1113,10 +1113,11 @@ for the user's Enter have a stationary indicator.
   The early continuation link alone is insufficient after a crash. Older links without
   completion evidence produce no divider. **Open** selects the source in Sessions and shows its
   read-only conversation while it is still indexed.
-  A confirmed in-place terminal rename adds the name between the percentage and the source,
+  A confirmed in-place rename adds the name between the percentage and the source in both tab engines,
   for example **Handed over at 46% · renamed Class-Compass · from session 211e2301 · Open**.
-  The completion mark keeps the name at handover, the command and output positions, and the
-  output record's UUID. Later tab names do not change this history.
+  The completion mark keeps the name at handover. A terminal confirmation includes the command
+  and output positions and the output record's UUID. A JSON confirmation includes the request ID.
+  Later tab names do not change this history.
 * With **A new tab**, the source shows preparation. The destination gets its divider when
   the session scan finds the reserved ID at the expected transcript path.
 
@@ -3316,8 +3317,14 @@ can still show **Waiting for Claude Code's rename reply** while the transcript c
 A refusal stays visible. Missing or ambiguous evidence leaves the divider without a name.
 Chat skips only the identified command bubble and output card in the root conversation. Session
 details still show them, and search and exports read the original transcript as before. Message
-times, rewind, and goal tracking continue to use the original item IDs. JSON tabs set the name
-through the `rename_session` request, which produces no terminal command row.
+times, rewind, and goal tracking continue to use the original item IDs.
+
+In a JSON tab, Switch sends the handover's `rename_session` request once the first handover
+message has gone through. Claude Code confirms the requested name with a successful control
+reply carrying that request's ID before its deadline in the destination session.
+Switch saves the requested name and request ID in `completedHandover.rename`. A
+`session_title_changed` event updates the tab title independently. The request produces no
+command row to hide.
 
 Switch confirms a staged rename against the same verified session and newer output showing its
 exact line in the live input, not against the empty-input gate or a transcript prompt offset.
