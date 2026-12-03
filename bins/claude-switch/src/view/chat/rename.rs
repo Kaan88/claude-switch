@@ -1210,9 +1210,6 @@ mod tests {
     fn a_hidden_terminal_tab_renames_without_clearing_a_draft_or_waiting_on_a_notice() {
         let mut f = live();
         let id = f.tab().id;
-        // Live drives its own synthetic transcript snapshot; don't poll its placeholder path.
-        let next = f.now + SECOND * 60;
-        f.tab().pane.as_mut().unwrap().next = Some(next);
         f.app.tabs.active = None;
         f.chat().enabled = false;
         f.chat().error = Some("An earlier notice");

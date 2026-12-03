@@ -452,12 +452,9 @@ fn only_the_main_session_in_the_chat_view_gets_it_also_in_a_hidden_tab() {
     tick(&mut f, SECOND);
     assert_eq!((goal(&mut f).hold, f.writes().len()), (Some(WAIT_CHAT), 0));
     f.chat().enabled = true;
-    // Another tab is shown: the goal still runs in this one. (The test's transcript is the
-    // model's items: its placeholder file is not polled.)
+    // The goal still runs in this tab while another is shown.
     f.app.tabs.active = None;
     assert!(f.tab().goal_watches());
-    let later = f.now + SECOND * 60;
-    f.tab().pane.as_mut().unwrap().next = Some(later);
     idle(&mut f);
     reminded(&mut f);
 }

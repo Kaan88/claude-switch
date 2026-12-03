@@ -30,8 +30,10 @@ pub(in crate::view::chat) struct Live {
 impl Live {
     pub(in crate::view::chat) fn new() -> Self {
         let mut app = AppState::new(Source::Demo, Some(false), Default::default());
-        let root = std::env::temp_dir();
-        let mut pane = app.new_session_pane(crate::view::model::Source::File(root.join("ready.jsonl")), root);
+        // Tests supply the transcript in memory. Polling a missing predicted file yields no
+        // update, even when the hidden tab's reader finishes before the gate checks an echo.
+        let file = crate::testing::unique("cs-ready").join("ready.jsonl");
+        let mut pane = app.new_session_pane(crate::view::model::Source::Predicted(file), std::env::temp_dir());
         pane.chat.scripted = true;
         pane.chat.enabled = true;
         pane.chat.identity_unverified = false;
@@ -2139,29 +2141,14 @@ fn a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input() {
     typed_clear(&mut f);
     assert!(f.app.set_shown_tab_chat(false));
     f.app.tabs.active = None;
-    // Up to a few seconds, as `settle_with`: on a slow runner (the 0.1.11 release build) the Enter
-    // came a poll later than one second; it must still come exactly once. A hidden tab's
-    // transcript is read on a real thread, so each step also waits in real time for that read
-    // (the 0.1.12 release build missed it with fake time alone).
-    let mut writes = Vec::new();
-    'steps: for _ in 0..4 {
-        input_holds(&mut f, "/clear");
-        f.pass(SECOND);
-        let until = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            writes.extend(f.writes());
-            if !writes.is_empty() {
-                break 'steps;
-            }
-            if std::time::Instant::now() >= until {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            input_holds(&mut f, "/clear");
-            f.pass(Duration::ZERO);
-        }
-    }
-    assert_eq!(writes, [b"\r".to_vec()]);
+    f.pass(SECOND);
+    assert!(f.writes().is_empty(), "the hidden tab still needs the echo");
+    input_holds(&mut f, "/clear");
+    f.pass(SECOND);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    input_holds(&mut f, "");
+    f.pass(SECOND);
+    assert!(f.writes().is_empty(), "Enter goes only once");
 }
 
 #[test]

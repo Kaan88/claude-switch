@@ -427,8 +427,6 @@ fn effort_then_message_during_a_turn_run_in_order_even_after_switching_tabs() {
     assert!(f.writes().is_empty());
     assert!(f.chat().editor.text.is_empty());
     assert!(AppState::has_chat_work(f.tab()));
-    // Don't poll a real transcript for the fake terminal.
-    f.tab().pane.as_mut().unwrap().next = Some(now + second * 60);
     f.app.tabs.active = None;
     f.show(PLAIN_IDLE);
     f.pass(second);
