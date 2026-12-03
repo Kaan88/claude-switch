@@ -244,7 +244,7 @@ fn sync_background(card: &mut Card, model: &Model, session: &Session) -> bool {
         card.background_step = None;
     }
     let mut offers: Vec<super::background::AgentOffer> = Vec::new();
-    for s in model.shells.iter().filter(|s| model.shell_running(s)) {
+    for s in model.shells.iter().filter(|s| !s.is_monitor() && model.shell_running(s)) {
         offers.push(task_offer("Shell", super::screens::collapse(s.command.lines().next().unwrap_or_default()), &s.id));
     }
     for l in model.launched.iter().filter(|l| l.open && l.end.is_none() && l.kind == LaunchKind::Agent) {
@@ -821,6 +821,7 @@ mod tests {
         };
         pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
         pane.model.shells.push(claude_switch_core::transcript::BackgroundShell {
+            kind: claude_switch_core::transcript::ShellKind::Command,
             tool: ItemId { offset: 50, block: 0 },
             id: "bqjycrd4q".into(),
             command: "npm run dev".into(),

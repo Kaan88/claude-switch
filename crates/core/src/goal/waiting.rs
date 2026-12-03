@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MINUTES: u8 = 30;
 pub const MAX_MINUTES: u8 = 240;
 pub(super) const LIMIT: u8 = 6;
+const MONITOR_WAIT: i64 = 2 * 3600;
 const GRACE: Duration = Duration::from_secs(5 * 60);
 const BACKOFF_CAP: Duration = Duration::from_secs(2 * 60 * 60);
 const HEAD: &str = "[Claude Switch: at ";
@@ -58,11 +59,15 @@ pub(super) struct Waiting {
     fixed_delay: Option<Duration>,
     pub count: u8,
     staged_delay: Option<Duration>,
+    monitor_deadline: i64,
 }
 
 impl Waiting {
     pub fn new(reason: &str, now: Instant, wall: i64, said: Option<i64>, previous: Option<Self>) -> Self {
         let hint = duration(reason).map(|d| d + GRACE);
+        let said = said.unwrap_or(wall).min(wall);
+        let monitor_deadline =
+            previous.as_ref().map_or_else(|| said.saturating_add(MONITOR_WAIT), |w| w.monitor_deadline);
         let (count, last_delay) = previous.map_or((0, None), |w| (w.count, w.staged_delay));
         let fixed_delay = match last_delay {
             Some(delay) => Some(hint.unwrap_or(delay * 2).min(BACKOFF_CAP)),
@@ -72,7 +77,8 @@ impl Waiting {
             reason: super::clean(reason).unwrap_or_else(|| "a result".into()),
             observed: now,
             wall,
-            said: said.unwrap_or(wall).min(wall),
+            said,
+            monitor_deadline,
             fixed_delay,
             count,
             staged_delay: None,
@@ -91,8 +97,14 @@ impl Waiting {
         self.wall.saturating_add(now.saturating_duration_since(self.observed).as_secs() as i64)
     }
 
-    pub fn due(&self, minutes: u8, now: Instant) -> bool {
-        minutes != 0 && self.wall_at(now) >= self.deadline(minutes)
+    pub fn due(&self, minutes: u8, monitored: bool, now: Instant) -> bool {
+        let deadline = if monitored { self.monitor_deadline } else { self.deadline(minutes) };
+        minutes != 0 && self.wall_at(now) >= deadline
+    }
+
+    pub fn sent(&mut self, now: Instant) {
+        self.count += 1;
+        self.monitor_deadline = self.wall_at(now).saturating_add(MONITOR_WAIT);
     }
 
     pub fn prepare(&mut self, minutes: u8, now: Instant, clock: impl Fn(i64) -> String) -> String {
@@ -145,8 +157,8 @@ mod tests {
         let now = Instant::now();
         let waiting = Waiting::new("CI estimated 2h", now, 1000, Some(400), None);
         assert_eq!(waiting.deadline(1), 400 + 125 * 60);
-        assert!(!waiting.due(1, now + Duration::from_secs(115 * 60 - 1)));
-        assert!(waiting.due(1, now + Duration::from_secs(115 * 60)));
+        assert!(!waiting.due(1, false, now + Duration::from_secs(115 * 60 - 1)));
+        assert!(waiting.due(1, false, now + Duration::from_secs(115 * 60)));
         assert_eq!(Waiting::new("CI", now, 1000, None, None).deadline(240), 1000 + 240 * 60);
     }
 }

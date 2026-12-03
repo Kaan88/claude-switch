@@ -378,7 +378,7 @@ fn a_waiting_json_tab_sends_one_timed_check() {
     pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
     let end = pane.model.chat.latest.unwrap().0;
     let mut kept = Goal::new("Finish the release", SID, 0, 0).unwrap();
-    kept.sent(0, pane.model.chat.generation);
+    kept.sent(0, pane.model.chat.generation, now);
     let t = tab(&mut app);
     t.session = Some(SID.into());
     t.resume_id = Some(SID.into());
@@ -1458,6 +1458,7 @@ fn a_handover_in_place_clears_once_while_a_background_shell_runs() {
     t.resume_id = Some(SID.into());
     t.in_place = Some(handover_job(&std::env::temp_dir().join("jm-handover-bg.md")));
     t.pane.as_mut().unwrap().model.shells.push(claude_switch_core::transcript::BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: claude_switch_core::transcript::ItemId { offset: 5, block: 0 },
         id: "b1".into(),
         command: "npm run dev".into(),
@@ -1656,6 +1657,7 @@ fn a_rewind_waits_for_rest_and_background_work_and_says_why_claude_code_refused(
     drain(&mut app);
     // A background shell runs: refused.
     tab(&mut app).pane.as_mut().unwrap().model.shells.push(claude_switch_core::transcript::BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: claude_switch_core::transcript::ItemId { offset: 5, block: 0 },
         id: "b1".into(),
         command: "npm run dev".into(),

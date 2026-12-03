@@ -25,7 +25,7 @@ mod background;
 mod chat;
 pub use background::{
     BackgroundCarry, BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, LaunchKind, Launched,
-    McpStatus, McpTask, ResultDetails, ShellStatus, is_mcp_start_result,
+    McpStatus, McpTask, ResultDetails, ShellKind, ShellStatus, is_mcp_start_result,
 };
 mod decode;
 mod denial;
@@ -427,7 +427,12 @@ impl Reader {
     /// The session's background shells. One started in a turn a rewind replaced is left out once it
     /// is known to have ended; a rewind stops no process, so a running one stays (with Stop).
     pub fn background_shells(&self) -> Vec<BackgroundShell> {
-        let mut shells = self.view.background.shells();
+        self.background_shells_at(crate::usage::now_ms() as i64)
+    }
+
+    /// As of this wall time in Unix milliseconds, including any finite monitor expiry.
+    pub fn background_shells_at(&self, now_ms: i64) -> Vec<BackgroundShell> {
+        let mut shells = self.view.background.shells(now_ms);
         shells.retain(|s| s.status == ShellStatus::Running || !self.view.active.hides(s.tool.offset));
         shells
     }

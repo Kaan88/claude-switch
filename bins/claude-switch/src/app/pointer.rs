@@ -169,7 +169,12 @@ impl AppState {
                                 }
                                 let limit = self.config.chat.goal_nudges;
                                 let goal = tab.goal.as_ref().map(|goal| {
-                                    crate::view::chat::goal::tab_tip(goal, limit, self.config.chat.goal_wait_minutes)
+                                    crate::view::chat::goal::tab_tip(
+                                        goal,
+                                        limit,
+                                        self.config.chat.goal_wait_minutes,
+                                        tab.pane.as_ref().map_or(0, crate::view::chat::goal::running_monitors),
+                                    )
                                 });
                                 let status = tab.cli_rename_status.map(|status| {
                                     if tab.cli_rename.is_some() {

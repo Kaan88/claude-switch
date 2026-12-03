@@ -691,7 +691,7 @@ input line is visibly empty (text typed there lives only in that process; Chat's
 the tab), its session is verified and the tab has its account and folder, no goal may still send
 (an active goal, or the notice that a goal is over while it may still go alone), no handover is being written for the session,
 and the process never called a tool that starts a turn by itself later (`ScheduleWakeup` of a
-`/loop`, `CronCreate`, `Monitor`, `RemoteTrigger`; the transcript does not say when they end). The
+`/loop`, `CronCreate`, `Monitor`, `RemoteTrigger`; sleep conservatively remembers these calls for the life of the process). The
 tab shown never sleeps, behind a minimized window too.
 
 While it sleeps the tab holds its session as an open tab does: opening the session from the list
@@ -782,7 +782,7 @@ only while the session has a verified running Claude Code process. After exit or
 without a live process, those rows have a neutral mark and read **Last marked in progress**.
 Agents counts running and waiting
 agents, active MCP tasks and active Ultracode workflows, once per card. Shells counts running
-background shells. The counts update with the rows, including changes reported by the terminal
+background shells and monitors. The counts update with the rows, including changes reported by the terminal
 agent list or the parent process. Chat wraps its tabs to fit the panel. Session view keeps its
 proportional tab widths while the running badges fit their tabs. If a running badge would be
 clipped, it sizes the tabs to their contents and wraps only if they need another line. After the last
@@ -2102,10 +2102,11 @@ by a notification; the rest were cut off with their session. For an agent the te
 and the agent's own files are asked first: one the list shows running is held as a running
 subagent (above, with its pause), one that ended is over, and only an agent neither says
 anything about is held from the transcript. The terminal's list does not show a workflow, and
-cannot always be read. Monitors and wake-ups Claude scheduled hold nothing: a monitor may never
-end, and for a wake-up the reminder's WAITING is the answer. The goal's line then says "waiting
-for background tasks to report". A notice that an agent is waiting on its own work is not its
-completion, even if the envelope says `completed`.
+cannot always be read. While an ordinary reminder is held for background tasks, its line says
+“waiting for background tasks to report”. A notice that an agent is waiting on its own work is
+not its completion, even if the envelope says `completed`. Monitors and scheduled wake-ups hold
+neither ordinary reminders nor handovers. A monitor may never end. A reminder answered
+WAITING follows the timed-check rule below.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
@@ -2273,13 +2274,18 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
   reason names a duration.
   The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
-  waiting · nudges off”. While tracked work is open the usual waiting text remains.
+  waiting · nudges off”.
 
   A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
   remains open. If it finishes without waking Claude, an overdue check goes at the next quiet
-  opportunity. Scheduled wakes and monitors have no reliable next-run time in the journal.
-  Their deliveries wake the goal normally. The check quotes the WAITING reason, names the
-  original and current local times, and asks Claude to continue and give its goal status.
+  opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
+  (or “2 monitors running”). It can wake Claude on its next event, so Switch defers the timed
+  check for up to two hours from the WAITING answer, or from the last nudge if Claude answered
+  that nudge with another WAITING. At the ceiling the usual send gates still apply, including
+  the Off setting and other open work. If the last monitor ends first, the ordinary nudge
+  deadline applies again. Deliveries from monitors and scheduled wakes can start a new turn.
+  The check quotes the WAITING reason, names the original and current local times, and asks
+  Claude to continue and give its goal status.
   Both tab engines use their normal reminder gate and delivery path, including hidden tabs.
 
   If the check's own turn also ends WAITING, a fresh duration supplies the delay plus five
@@ -4671,9 +4677,9 @@ is inactive when those checks fail.
 
 The composer's notice (this one, Cancel, Send now, Stop, Press Enter, Try again) is the toolkit's InfoBar with its actions in the same order and with the same controls; its text wraps and the layout takes the bar's measured height (`Chat::notice_h`, measured in `draw_chat_with` at the box's width), where it was a fixed 30 px strip.
 
-**Shells** uses only `Bash` and `PowerShell` calls whose successful paired result names a task ID
-and output path: one that asked to run in the background ("Command running in background with
-ID: ..."), and one Claude Code moved there while it ran ("Command did not complete within its
+**Shells** lists background commands and monitors. A `Bash` or `PowerShell` command appears
+when its successful paired result identifies a background task. A command can request the
+background ("Command running in background with ID: ..."), or Claude Code can move it there while it runs ("Command did not complete within its
 120s timeout and was moved to the background (ID: ...)", "Command was moved to the background
 (ID: ...) so that a message ...", "Command was manually backgrounded by user with ID: ...";
 2.1.332). For a call that did not ask, the task ID must be the `backgroundTaskId` of the
@@ -4690,6 +4696,29 @@ binds confirmation to the tab, transcript generation and shell. Switch opens the
 and can send a single Down key only at a verified, unblocked, empty CLI prompt with the adjacent
 “↓ to manage” footer. Otherwise it explains the manual path; it never selects a menu entry or
 stops a process.
+
+**Monitors** share the shell rows and running badge in Chat and Session Details. Each row
+shows “Monitor”, the description (falling back to the first 240 characters of the command), its
+local start time and state. The assistant calls `Monitor` with a command, description and
+optional `timeout_ms` or `persistent`. The successful user `tool_result` names the call in
+`tool_use_id`. Claude Code records `toolUseResult: {taskId, timeoutMs, persistent}` and
+“Monitor started (task ID, expires in …)”. Text-only copies also occur.
+
+In the reported PR #210 session (Claude Code 2.1.334, 2026-12-03, UTC), task `bc518fvkd`
+started at 08:53:49 with a 30-minute lifetime. At 09:23:49 its task notification contained
+“[Monitor expired after 30m with no events delivered…” in `<event>` and omitted `<status>`.
+The replacement macOS watch `b317w1ef2` started at 09:24:06. At 09:28:12 it delivered
+`<status>completed</status>`, a summary ending in “stream ended”, and the event “ALL PASSED”.
+Ordinary “Monitor event” notifications carry output and keep the watch open. Notifications
+can be user records that start a turn, or `queued_command` attachments delivered during one.
+Both identify the watch by `<task-id>`.
+
+Other transcripts contain a successful `TaskStop` with matching `task_id` and
+`task_type: "local_bash"`, including a copy with that JSON only in the result text. A later
+session can also deliver `stopped` with “didn't finish before the previous session end”.
+Switch stops counting a finite watch at its confirmed expiry even if delivery is missing.
+An exited or replaced parent ends its watches. With an unverified parent, an open watch
+shows “Not reported” and contributes only to the total.
 
 **MCP tasks** have cards in Agents in both Session view and Chat. The chevron or detail line
 expands a card. A workers call shows its worker, effort and job label when supplied. The reader
@@ -4762,7 +4791,7 @@ Everything comes from files Claude Code already writes
   its newest 64 MB) is streamed once on the reader's thread for background work alone
   (`Reader::scan_head`), after the tail itself is shown (`open_tail_first`, then
   `scan_head_pending`; the conversation does not wait for it): the calls, results, notices,
-  stops and SendMessages that launch or end workflows, agents, shells and MCP tasks, parsed only
+  stops and SendMessages that launch or end workflows, agents, shells, monitors and MCP tasks, parsed only
   for records that can hold them, with no conversation item made. So a run, or an ordinary agent's
   end notice, keeps its place however far back it was launched, and paging history in finds the
   same records again (each is kept by its place in the file). Measured on the reported 11 MB

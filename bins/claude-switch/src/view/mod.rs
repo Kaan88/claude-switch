@@ -393,6 +393,19 @@ impl Pane {
         changed
     }
 
+    fn sync_parent(&mut self, term: &crate::term::Term) -> bool {
+        use agent_status::Parent;
+        let running = term.running();
+        let parent = if term.ended.is_some() || (term.pty.is_some() && !running) {
+            Parent::Exited
+        } else if self.verified_transcript().is_some() && running {
+            Parent::Running(term.started_ms)
+        } else {
+            Parent::Unverified
+        };
+        self.model.set_agent_parent(parent)
+    }
+
     /// See [`Pane::attached_at`]: `None` until the session is verified.
     pub(crate) fn attached_at(&self) -> Option<u64> {
         self.attached_at
@@ -700,16 +713,7 @@ impl AppState {
         if collected && let Some(st) = &tab.stream {
             chat::mcp_warning::on_model(pane, st, &mut tab.mcp_warned);
         }
-        use agent_status::Parent;
-        let running = tab.term.running();
-        let parent = if tab.term.ended.is_some() || (tab.term.pty.is_some() && !running) {
-            Parent::Exited
-        } else if pane.verified_transcript().is_some() && running {
-            Parent::Running(tab.term.started_ms)
-        } else {
-            Parent::Unverified
-        };
-        if pane.model.set_agent_parent(parent) || collected {
+        if pane.sync_parent(&tab.term) || collected {
             if pane.chat.enabled || pane.ui.overlay_open() || area.w <= 0.0 {
                 cx.request_redraw_all();
             } else {

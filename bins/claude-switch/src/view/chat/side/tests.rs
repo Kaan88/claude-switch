@@ -107,6 +107,7 @@ fn shell_actions_are_bound_to_the_expanded_row_and_refuse_stale_or_finished_stop
     let mut model = Model::new(Source::Demo(demo.path().into()), demo.cwd().into(), || {});
     let id = ItemId { offset: 2, block: 0 };
     model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: id,
         id: "b1".into(),
         command: "preview".into(),
@@ -195,6 +196,7 @@ fn a_shell_an_earlier_claude_code_started_is_not_running() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut m = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
     let shell = |offset, start_ms| BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset, block: 0 },
         id: format!("b{offset}"),
         command: "npm run dev".into(),

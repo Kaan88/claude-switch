@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use super::{header, start, status, stopped_id, valid_id, waiting_notice};
+use super::{delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id, waiting_notice};
 use crate::transcript::{LineKind, blocks, chat, flag, incoming, message_line_with_meta, tool_use};
 
 /// The most calls and launches kept: an agent's own file can be long.
@@ -19,6 +19,7 @@ enum Call {
     Launch {
         asked: bool,
     },
+    Monitor,
     Stop(String),
 }
 
@@ -59,7 +60,8 @@ impl Sidechain {
                         "Bash" | "PowerShell" | "Agent" | "Task" => {
                             Call::Launch { asked: input["run_in_background"] == true }
                         }
-                        "Monitor" | "Workflow" => Call::Launch { asked: true },
+                        "Monitor" => Call::Monitor,
+                        "Workflow" => Call::Launch { asked: true },
                         "TaskStop" | "KillShell" => {
                             match input["task_id"].as_str().or(input["shell_id"].as_str()).filter(|id| valid_id(id)) {
                                 Some(task) => Call::Stop(task.into()),
@@ -116,7 +118,7 @@ impl Sidechain {
     }
 
     fn notified(&mut self, payload: &str) {
-        let head = header(payload);
+        let head = delivery_header(payload);
         if waiting_notice(incoming::field(head, "summary"), incoming::field(head, "note")) {
             return;
         }
@@ -124,55 +126,44 @@ impl Sidechain {
             incoming::field(head, "task-id").zip(incoming::field(head, "status").and_then(|s| status(s, None)))
         {
             self.open.remove(id);
-        } else if let Some(id) = incoming::field(head, "task-id")
-            && incoming::field(head, "event").is_some_and(|event| event.trim_start().starts_with("[Monitor expired"))
-        {
+        } else if let Some(id) = expired_monitor(payload) {
             // A monitor that ran out writes no status, only this event (recorded in 2.1.332).
             self.open.remove(id);
         }
     }
 
     fn result(&mut self, call: &Call, content: &Value, structured: &Value) {
-        match call {
+        let launched = match call {
+            Call::Monitor => {
+                chat::result_text(content).find_map(|text| monitor_start(text, structured)).map(|(id, _)| id.to_owned())
+            }
             Call::Launch { asked } => {
-                let launched = start(content, structured)
-                    .filter(|start| start.sure || *asked)
-                    .map(|start| start.id)
-                    .or_else(|| monitor_task(content).map(str::to_owned))
-                    .or_else(|| {
-                        if structured["status"] != "async_launched" {
-                            return None;
-                        }
-                        match structured["taskType"].as_str() {
-                            Some("local_workflow") => structured["taskId"].as_str(),
-                            None => structured["agentId"].as_str(),
-                            Some(_) => None,
-                        }
-                        .map(str::to_owned)
-                    });
-                if let Some(id) = launched.filter(|id| valid_id(id)) {
-                    if self.open.len() >= KEEP {
-                        self.open.clear();
+                start(content, structured).filter(|start| start.sure || *asked).map(|start| start.id).or_else(|| {
+                    if structured["status"] != "async_launched" {
+                        return None;
                     }
-                    self.open.insert(id);
-                }
+                    match structured["taskType"].as_str() {
+                        Some("local_workflow") => structured["taskId"].as_str(),
+                        None => structured["agentId"].as_str(),
+                        Some(_) => None,
+                    }
+                    .map(str::to_owned)
+                })
             }
             Call::Stop(task) => {
                 if chat::result_text(content).any(|text| stopped_id(text, structured, task)) {
                     self.open.remove(task);
                 }
+                None
             }
+        };
+        if let Some(id) = launched.filter(|id| valid_id(id)) {
+            if self.open.len() >= KEEP {
+                self.open.clear();
+            }
+            self.open.insert(id);
         }
     }
-}
-
-/// `Monitor started (task X, expires in ...)`: the task X.
-fn monitor_task(content: &Value) -> Option<&str> {
-    chat::result_text(content).find_map(|text| {
-        let rest = text.trim_start().strip_prefix("Monitor started (task ")?;
-        let id = rest.split([',', ')']).next()?.trim();
-        valid_id(id).then_some(id)
-    })
 }
 
 #[cfg(test)]

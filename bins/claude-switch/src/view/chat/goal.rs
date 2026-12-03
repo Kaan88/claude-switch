@@ -67,8 +67,11 @@ fn local_hm(seconds: i64) -> String {
     format!("{:02}:{:02}", time.hour, time.minute)
 }
 
-pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8) -> Line {
-    let note = if matches!(goal.status, Status::Waiting(_)) && wait_minutes == 0 {
+pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) -> Line {
+    let note = if matches!(goal.status, Status::Waiting(_)) && monitors > 0 {
+        let noun = if monitors == 1 { "monitor" } else { "monitors" };
+        Some(format!("Claude is waiting · {monitors} {noun} running"))
+    } else if matches!(goal.status, Status::Waiting(_)) && wait_minutes == 0 {
         Some("Claude is waiting · nudges off".into())
     } else if let Some(at) = goal.waiting_deadline(wait_minutes) {
         Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
@@ -88,8 +91,8 @@ pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8) -> Line {
 }
 
 /// The tab's tooltip for its goal mark.
-pub(crate) fn tab_tip(goal: &Goal, limit: u8, wait_minutes: u8) -> String {
-    let line = line(goal, limit, wait_minutes);
+pub(crate) fn tab_tip(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) -> String {
+    let line = line(goal, limit, wait_minutes, monitors);
     format!("{} · {}", line.label, line.detail)
 }
 
@@ -686,8 +689,14 @@ pub(super) fn live_shells(
     pane: &crate::view::Pane,
 ) -> impl Iterator<Item = &claude_switch_core::transcript::BackgroundShell> {
     let from = pane.attached_at().unwrap_or(0);
-    let model = &pane.model;
-    model.shells.iter().filter(move |shell| model.shell_running(shell) && shell.tool.offset >= from)
+    pane.model.shells.iter().filter(move |s| !s.is_monitor() && s.tool.offset >= from && pane.model.shell_running(s))
+}
+
+pub(crate) fn running_monitors(pane: &crate::view::Pane) -> usize {
+    if pane.model.agent.is_some() {
+        return 0;
+    }
+    pane.model.running.monitors
 }
 
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
@@ -1101,6 +1110,9 @@ impl AppState {
             tab.goal_sending = None;
             return Step::Wait;
         };
+        if !shown {
+            pane.sync_parent(&tab.term);
+        }
         // A reminder is on the CLI's input and the gate waits to see it there before Enter.
         if let Some((end, generation)) = tab.goal_sending {
             let chat = &mut pane.chat;
@@ -1109,7 +1121,7 @@ impl AppState {
             }
             tab.goal_sending = None;
             match chat.take_goal_outcome() {
-                Some(GoalOutcome::Entered) => goal.sent(end, generation),
+                Some(GoalOutcome::Entered) => goal.sent(end, generation, now),
                 // A delivery won the input. The unsent reminder does not count, and the normal
                 // turn and gate checks decide when to stage it again.
                 Some(GoalOutcome::Recovered) => {}
@@ -1165,6 +1177,7 @@ impl AppState {
             facts.handover_started = pane.model.chat.prompt.is_some();
             facts.signal = read.signal;
             facts.wake = read.wake;
+            facts.monitored = running_monitors(pane) > 0;
             facts.reminder_answer = read.reminder_answer;
             facts.handover_turn = read.handover_turn;
             facts.earlier_signal = read.earlier_signal;
@@ -1491,7 +1504,7 @@ impl AppState {
             // JSON mode: the reminder is one message, written once, confirmed by its uuid; there is
             // no input line to see it on. The box (empty: `held` waits for a draft) is not used.
             if super::stream::say_text(tab, now, text) {
-                tab.goal.as_mut().unwrap().sent(end, generation);
+                tab.goal.as_mut().unwrap().sent(end, generation, now);
                 return true;
             }
             return false;
@@ -1506,7 +1519,7 @@ impl AppState {
         chat.echo_first = false;
         if chat.demo && chat.error.is_none() && chat.editor.text.is_empty() {
             // The demo has no CLI to show it.
-            tab.goal.as_mut().unwrap().sent(end, generation);
+            tab.goal.as_mut().unwrap().sent(end, generation, now);
             return true;
         }
         if chat.goal_echo_pending() {

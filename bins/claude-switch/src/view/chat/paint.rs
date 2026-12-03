@@ -33,11 +33,14 @@ impl AppState {
         let scale = self.metrics.map_or(1.0, |m| m.scale());
         // The goal Switch keeps for the session has its chip in the row the running shells' has.
         let limit = self.config.chat.goal_nudges;
-        let goal = self
-            .tabs
-            .shown()
-            .and_then(|t| t.goal.as_ref())
-            .map(|goal| super::goal::line(goal, limit, self.config.chat.goal_wait_minutes));
+        let goal = self.tabs.shown().and_then(|t| {
+            Some(super::goal::line(
+                t.goal.as_ref()?,
+                limit,
+                self.config.chat.goal_wait_minutes,
+                t.pane.as_ref().map_or(0, super::goal::running_monitors),
+            ))
+        });
         let cut = self
             .tabs
             .shown()
@@ -70,7 +73,7 @@ impl AppState {
         let chat = &mut pane.chat;
         pane.ui.set_cut(cut);
         chat.goal_line = goal;
-        chat.shell_count = pane.model.running.shells;
+        chat.shell_count = pane.model.running.commands();
         // The panel opens when it has a first section to show and closes when none is left,
         // unless the user opened or closed it. Its lists are brought up to date only while it
         // shows.

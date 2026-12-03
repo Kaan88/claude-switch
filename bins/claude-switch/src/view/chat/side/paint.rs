@@ -764,3 +764,45 @@ impl Details {
 fn first_line(text: &str) -> &str {
     text.trim().split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']).next().unwrap_or("")
 }
+
+#[cfg(test)]
+#[test]
+fn monitor_rows_and_shell_badge_follow_the_owning_process() {
+    use crate::view::{agent_status::Parent, model::Source};
+    use claude_switch_core::transcript::{BackgroundShell, ItemId, ShellKind, ShellStatus};
+    use mdshared_text::bitmap::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+
+    let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+    for offset in 1..=9 {
+        model.shells.push(BackgroundShell {
+            kind: if offset == 9 { ShellKind::Monitor { expires_ms: None } } else { ShellKind::Command },
+            tool: ItemId { offset, block: 0 },
+            id: format!("b{offset}"),
+            command: "CI check".into(),
+            output: String::new(),
+            status: if offset == 9 { ShellStatus::Running } else { ShellStatus::Finished(Some(0)) },
+            start_ms: Some(5000),
+            end_ms: None,
+        });
+    }
+    let mut bmp = Bitmap::new(400, 600);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    for (parent, active, badge, state) in [
+        (Parent::Running(4000), true, "1 / 9", "Running"),
+        (Parent::Exited, false, "9", "Ended"),
+        (Parent::Running(6000), false, "9", "Ended"),
+        (Parent::Unverified, false, "9", "Not reported"),
+    ] {
+        model.set_agent_parent(parent);
+        let frame = Frame::page(1, Rect::new(0.0, 0.0, 400.0, 600.0), Side::Shells, &model, Path::new("."), None);
+        let rows = Details::default().lines(&mut p, &frame, 400.0);
+        let mut lines = rows.lines.iter().map(|(_, _, _, line)| line);
+        assert!(lines.any(|line| matches!(line, Line::Header { label, active: mark, .. } if label == "Monitor · CI check" && *mark == active)));
+        assert!(
+            matches!(lines.next(), Some(Line::ShellMeta(meta)) if meta.starts_with(state) && meta.contains(" · Started "))
+        );
+        assert_eq!(Side::Shells.tab(&model, None).1.unwrap().text(), badge);
+    }
+}

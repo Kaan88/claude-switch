@@ -157,7 +157,7 @@ impl BackgroundWatch {
 impl Work {
     fn record(&mut self, kind: LineKind, record: &Value) {
         if let Some(payload) = incoming::task_payload(kind, record) {
-            let header = super::header(payload);
+            let header = super::delivery_header(payload);
             let field = |name| incoming::field(header, name);
             if !waiting_notice(field("summary"), field("note"))
                 && field("status").and_then(|s| status(s, None)).is_some()

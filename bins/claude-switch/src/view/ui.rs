@@ -515,7 +515,7 @@ impl Ui {
         }
         // The track must retain its length when paging or dragging toggles follow.
         let shell_count = if self.page == Page::Conversation && !self.chat && !self.embedded && m.agent.is_none() {
-            m.running.shells
+            m.running.commands()
         } else {
             0
         };

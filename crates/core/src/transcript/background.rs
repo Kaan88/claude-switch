@@ -17,6 +17,8 @@ use super::incoming::{field, result};
 use super::workflow::{WorkflowLaunch, WorkflowMeta};
 use super::{AgentEnd, EndSource, ItemId, ToolState, chat};
 
+#[cfg(test)]
+mod monitor_tests;
 mod sidechain;
 mod watch;
 pub(super) use sidechain::Sidechain;
@@ -31,6 +33,7 @@ pub enum ShellStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundShell {
+    pub kind: ShellKind,
     pub tool: ItemId,
     pub id: String,
     pub command: String,
@@ -38,6 +41,26 @@ pub struct BackgroundShell {
     pub status: ShellStatus,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    Command,
+    Monitor { expires_ms: Option<i64> },
+}
+
+impl BackgroundShell {
+    pub fn is_monitor(&self) -> bool {
+        matches!(self.kind, ShellKind::Monitor { .. })
+    }
+
+    /// The next time this row can change even without a transcript write.
+    pub fn monitor_expiry(&self) -> Option<i64> {
+        match (self.status, self.kind) {
+            (ShellStatus::Running, ShellKind::Monitor { expires_ms }) => expires_ms,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,9 +154,11 @@ pub(super) struct Background {
     /// the foreground.
     launches: BTreeMap<String, (ItemId, String, Option<i64>, bool)>,
     starts: BTreeMap<String, Start>,
+    monitor_calls: BTreeMap<String, (ItemId, String, Option<i64>)>,
+    monitor_starts: BTreeMap<String, (String, Option<i64>)>,
     status: BTreeMap<String, (ItemId, ShellStatus, Option<i64>)>,
     observers: BTreeMap<String, (String, bool)>,
-    observations: BTreeMap<String, (ItemId, ResultDetails, bool)>,
+    observations: BTreeMap<String, Observation>,
     /// MCP tool calls by tool use id: their row and start time.
     mcp_calls: BTreeMap<String, McpCall>,
     /// MCP tasks started, by task id: the call's row, start time, server task id and name.
@@ -191,6 +216,12 @@ struct McpStart {
     name: String,
 }
 
+struct Observation {
+    at: ItemId,
+    details: ResultDetails,
+    stopped: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct McpEnd {
     at: ItemId,
@@ -223,6 +254,7 @@ pub(super) fn bounded_text(content: &Value) -> String {
         let raw = &raw[..raw.floor_char_boundary(raw.len().min(cap - 1))];
         let start = raw.trim_start();
         if ![
+            "Monitor started (task ",
             "Command running in background",
             "Command was moved to the background",
             "Stopped task ",
@@ -233,6 +265,7 @@ pub(super) fn bounded_text(content: &Value) -> String {
         ]
         .iter()
         .any(|prefix| start.starts_with(prefix))
+            && !(start.starts_with('{') && start.contains("\"task_id\"") && start.contains("\"task_type\""))
             && ![b"https://".as_slice(), b"http://"]
                 .into_iter()
                 .any(|scheme| raw.as_bytes().windows(scheme.len()).any(|window| window.eq_ignore_ascii_case(scheme)))
@@ -278,6 +311,15 @@ impl Background {
                 }
             }
         }
+        if name == "Monitor" {
+            let label = input["description"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or(input["command"].as_str())
+                .unwrap_or("Monitor");
+            self.monitor_calls
+                .insert(tool.into(), (item, label.chars().take(240).collect(), timestamp.and_then(chat::clock_ms)));
+        }
         if matches!(name, "Bash" | "PowerShell")
             && let Some(command) = input["command"].as_str()
         {
@@ -315,6 +357,15 @@ impl Background {
         }
         if ok {
             self.mcp_started(tool, at, details);
+            if let Some((id, timeout)) = monitor_start(&details.text, structured) {
+                let expires = details
+                    .timestamp
+                    .as_deref()
+                    .and_then(chat::clock_ms)
+                    .zip(timeout)
+                    .and_then(|(start, ms)| start.checked_add(ms));
+                self.monitor_starts.insert(tool.into(), (id.into(), expires));
+            }
         }
         if ok && structured["status"] == "async_launched" {
             let task = match structured["taskType"].as_str() {
@@ -361,11 +412,19 @@ impl Background {
             self.note_notification(at, &id, Some("stopped"), details.timestamp.as_deref());
             self.status(at, &id, ShellStatus::Killed, details.timestamp.as_deref());
         }
-        if self.observers.contains_key(tool)
-            || details.text.starts_with("Stopped task ")
-            || ["<retrieval_status>", "<task_id>"].iter().any(|p| details.text.trim_start().starts_with(p))
+        let stopped = structured["task_id"].as_str().filter(|id| valid_id(id) && stopped_id("", structured, id));
+        if ok
+            && (self.observers.contains_key(tool)
+                || stopped.is_some()
+                || details.text.starts_with("Stopped task ")
+                || details.text.starts_with("Successfully stopped task: ")
+                || details.text.starts_with('{') && details.text.contains("\"task_type\"")
+                || ["<retrieval_status>", "<task_id>"].iter().any(|p| details.text.trim_start().starts_with(p)))
         {
-            self.observations.insert(tool.into(), (at, details.clone(), ok));
+            // A history page may find the observing call after its result. Keep the
+            // successful stop's id even when only the structured payload named it.
+            self.observations
+                .insert(tool.into(), Observation { at, details: details.clone(), stopped: stopped.map(str::to_owned) });
             self.observe_result(tool);
         }
     }
@@ -501,8 +560,8 @@ impl Background {
 
     fn observe_result(&mut self, tool: &str) {
         let Some((id, stop)) = self.observers.get(tool) else { return };
-        let Some((item, details, true)) = self.observations.get(tool) else { return };
-        let next = if *stop && stopped_task(&details.text, id) {
+        let Some(Observation { at: item, details, stopped }) = self.observations.get(tool) else { return };
+        let next = if *stop && (stopped.as_ref() == Some(id) || stopped_id(&details.text, &Value::Null, id)) {
             Some(ShellStatus::Killed)
         } else {
             status_xml(&details.text).filter(|(named, _)| named == id).map(|(_, status)| status)
@@ -540,7 +599,12 @@ impl Background {
         let time = value["timestamp"].as_str();
         let attachment = &value["attachment"];
         if let Some(raw) = task_payload {
-            let head = header(raw);
+            // Command output in an event can itself contain XML-looking text.
+            let head = delivery_header(raw);
+            if let Some(id) = expired_monitor(raw) {
+                self.status(at, id, ShellStatus::Finished(None), time);
+                return true;
+            }
             if waiting_notice(field(head, "summary"), field(head, "note")) {
                 self.note_wait(at, field(head, "task-id"));
                 return true;
@@ -663,24 +727,37 @@ impl Background {
         launched
     }
 
-    pub(super) fn shells(&self) -> Vec<BackgroundShell> {
+    pub(super) fn shells(&self, now_ms: i64) -> Vec<BackgroundShell> {
         let mut unique = BTreeMap::<&str, BackgroundShell>::new();
-        for (tool, (item, command, start_ms, asked)) in &self.launches {
-            // A call that did not ask for the background is there only by Claude Code's word.
-            let Some(start) = self.starts.get(tool).filter(|start| *asked || start.sure) else { continue };
+        let commands = self.launches.iter().filter_map(|(tool, (item, label, time, asked))| {
+            let start = self.starts.get(tool).filter(|start| *asked || start.sure)?;
+            Some((item, label, time, &start.id, start.output.as_str(), ShellKind::Command))
+        });
+        let monitors = self.monitor_calls.iter().filter_map(|(tool, (item, label, time))| {
+            let (id, expires_ms) = self.monitor_starts.get(tool)?;
+            Some((item, label, time, id, "", ShellKind::Monitor { expires_ms: *expires_ms }))
+        });
+        for (item, command, start_ms, id, output, kind) in commands.chain(monitors) {
             let (status, end_ms) = self
                 .status
-                .get(&start.id)
+                .get(id)
                 .filter(|(at, _, _)| at > item)
-                .map_or((ShellStatus::Running, None), |(_, status, time)| (*status, *time));
-            if unique.get(start.id.as_str()).is_none_or(|old| old.tool < *item) {
+                .map(|(_, status, time)| (*status, *time))
+                .unwrap_or_else(|| match kind {
+                    ShellKind::Monitor { expires_ms: Some(end) } if end <= now_ms => {
+                        (ShellStatus::Finished(None), Some(end))
+                    }
+                    _ => (ShellStatus::Running, None),
+                });
+            if unique.get(id.as_str()).is_none_or(|old| old.tool < *item) {
                 unique.insert(
-                    &start.id,
+                    id,
                     BackgroundShell {
+                        kind,
                         tool: *item,
-                        id: start.id.clone(),
+                        id: id.clone(),
                         command: command.clone(),
-                        output: start.output.clone(),
+                        output: output.into(),
                         status,
                         start_ms: *start_ms,
                         end_ms,
@@ -692,6 +769,39 @@ impl Background {
         shells.sort_unstable_by_key(|s| (s.status != ShellStatus::Running, std::cmp::Reverse(s.tool)));
         shells
     }
+}
+
+/// A Monitor result, including transcript copies without structured metadata.
+fn monitor_start<'a>(text: &'a str, structured: &'a Value) -> Option<(&'a str, Option<i64>)> {
+    let notice = text.trim_start().strip_prefix("Monitor started (task ");
+    let text_id = notice.and_then(|s| s.split_once([',', ')'])).map(|(id, _)| id);
+    let id = structured["taskId"].as_str().filter(|_| structured["persistent"].is_boolean()).or(text_id)?;
+    if !valid_id(id) || text_id.is_some_and(|other| other != id) {
+        return None;
+    }
+    let timeout = structured["timeoutMs"].as_i64().or_else(|| {
+        let duration = notice?.split_once(", expires in ")?.1.split_whitespace().next()?;
+        let (n, unit) = duration.split_at(duration.find(|c: char| !c.is_ascii_digit())?);
+        n.parse::<i64>().ok()?.checked_mul(match unit {
+            "s" => 1000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            _ => return None,
+        })
+    });
+    Some((id, timeout.filter(|&ms| ms > 0 && structured["persistent"] != true)))
+}
+
+fn delivery_header(payload: &str) -> &str {
+    let head = header(payload);
+    head.split_once("<event>").map_or(head, |(head, _)| head)
+}
+
+fn expired_monitor(payload: &str) -> Option<&str> {
+    let (head, event) = header(payload).split_once("<event>")?;
+    (field(head, "summary")?.starts_with("Monitor event:") && event.trim_start().starts_with("[Monitor expired after "))
+        .then(|| field(head, "task-id"))
+        .flatten()
 }
 
 fn valid_id(id: &str) -> bool {

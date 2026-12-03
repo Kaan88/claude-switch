@@ -33,7 +33,7 @@ impl Details {
             Part::Open => return model.shell_log(shell).is_some().then_some(Action::ShellFull(shell.tool)),
             _ => {}
         }
-        if !self.expanded.contains(&key) {
+        if shell.is_monitor() || !self.expanded.contains(&key) {
             return None;
         }
         match part {
@@ -77,25 +77,52 @@ impl Details {
             let running = f.model.shell_running(shell);
             let gone = shell.status == ShellStatus::Running && !running;
             if !running && !finished {
-                out.push(22.0, Line::Heading("Finished"));
+                let unknown = f.model.shells.iter().any(|s| {
+                    s.is_monitor()
+                        && s.status == ShellStatus::Running
+                        && !f.model.shell_running(s)
+                        && !f.model.shell_parent_ended(s)
+                });
+                out.push(22.0, Line::Heading(if unknown { "History" } else { "Finished" }));
                 finished = true;
             }
             let key = Key::Shell(shell.tool);
             let expanded = self.expanded.contains(&key);
             let command = shell.command.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = if shell.is_monitor() { format!("Monitor · {command}") } else { command };
             let log = f.model.shell_log(shell).is_some();
-            out.push(ROW, Line::Header { label: command, index, expanded, active: running, split: log, opens: log });
-            let status = if gone { "Not reported".to_owned() } else { status(shell, now) };
-            out.push(17.0, Line::ShellMeta(format!("{} · {status}", shell.id)));
+            out.push(ROW, Line::Header { label, index, expanded, active: running, split: log, opens: log });
+            let state = if gone && shell.is_monitor() && f.model.shell_parent_ended(shell) {
+                "Ended".to_owned()
+            } else if gone {
+                "Not reported".to_owned()
+            } else {
+                status(shell, now)
+            };
+            let meta = if shell.is_monitor()
+                && let Some(start) = shell.start_ms
+            {
+                let start = mdshared_app::fmt::date_time(
+                    start.div_euclid(1000),
+                    claude_switch_core::clock::local_offset_minutes(),
+                );
+                format!("{state} · Started {start}")
+            } else {
+                format!("{} · {state}", shell.id)
+            };
+            out.push(17.0, Line::ShellMeta(meta));
             if !expanded {
                 continue;
             }
             let top = out.height - 17.0;
             let mut actions = Vec::new();
-            if f.model.shell_log(shell).is_some() {
+            if shell.is_monitor() {
+                out.push(17.0, Line::ShellMeta(format!("Task {}", shell.id)));
+            }
+            if log {
                 actions.push(("Full output", Part::Full));
             }
-            if running {
+            if running && !shell.is_monitor() {
                 let (follow, snapshot) = self
                     .frozen
                     .get(&shell.tool)

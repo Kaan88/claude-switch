@@ -263,6 +263,14 @@ pub(super) struct RunningCounts {
     /// Agents, MCP tasks and workflow runs each have one card.
     pub agents: usize,
     pub shells: usize,
+    /// Included in the Shells badge, also shown separately on a waiting goal.
+    pub monitors: usize,
+}
+
+impl RunningCounts {
+    pub(super) fn commands(&self) -> usize {
+        self.shells - self.monitors
+    }
 }
 
 pub struct Model {
@@ -351,6 +359,7 @@ impl Model {
                 chat: Default::default(),
                 refs: Default::default(),
                 shells: Default::default(),
+                monitor_expiry: None,
                 mcp_tasks: Default::default(),
                 launched: Default::default(),
                 workflows: Default::default(),
@@ -729,8 +738,15 @@ impl Model {
             + self.workflows.iter().filter(|w| self.workflow_running(w)).count();
     }
 
-    fn refresh_running_shells(&mut self) {
-        self.running.shells = self.shells.iter().filter(|shell| self.shell_running(shell)).count();
+    pub(super) fn refresh_running_shells(&mut self) {
+        let mut total = 0;
+        let mut monitors = 0;
+        for shell in self.shells.iter().filter(|shell| self.shell_running(shell)) {
+            total += 1;
+            monitors += usize::from(shell.is_monitor());
+        }
+        self.running.shells = total;
+        self.running.monitors = monitors;
     }
 
     /// A shell with no end recorded runs only while the Claude Code that started it can still
@@ -740,18 +756,22 @@ impl Model {
     /// are many (review of f21d7a2).
     pub fn shell_running(&self, shell: &claude_switch_core::transcript::BackgroundShell) -> bool {
         use super::agent_status::Parent;
-        if shell.status != ShellStatus::Running {
-            return false;
-        }
-        match self.parent {
-            Parent::Exited => false,
-            Parent::Running(start) => shell.start_ms.is_none_or(|at| at >= start),
-            Parent::Unverified => true,
-        }
+        shell.status == ShellStatus::Running
+            && !self.shell_parent_ended(shell)
+            && (!shell.is_monitor() || shell.start_ms.is_some() && matches!(self.parent, Parent::Running(_)))
     }
 
     pub(super) fn shell_log(&self, shell: &BackgroundShell) -> Option<NamedFile> {
         self.shell_logs.named(&shell.id, &shell.output, self.session_id())
+    }
+
+    pub(super) fn shell_parent_ended(&self, shell: &BackgroundShell) -> bool {
+        use super::agent_status::Parent;
+        match self.parent {
+            Parent::Exited => true,
+            Parent::Running(start) => shell.start_ms.is_some_and(|at| at < start),
+            Parent::Unverified => false,
+        }
     }
 
     /// Ask for the agents of these runs to be read: the runs the panel shows expanded. Sent only
@@ -786,6 +806,7 @@ struct Worker {
     chat: claude_switch_core::transcript::ChatInfo,
     refs: file_refs::FileRefs,
     shells: Vec<BackgroundShell>,
+    monitor_expiry: Option<i64>,
     mcp_tasks: Vec<McpTask>,
     launched: Vec<Launched>,
     workflows: Vec<WorkflowRun>,
@@ -974,11 +995,14 @@ impl Worker {
                 Some((id, outputs::collect(id, reader.item(id)?, reader.result_details(id), self.refs.get(id))))
             })
             .collect();
+        let now_ms = claude_switch_core::usage::now_ms() as i64;
         if rebuild
             || change.background_changed
+            || self.monitor_expiry.is_some_and(|end| end <= now_ms)
             || u.items.iter().any(|(_, item)| matches!(&item.kind, ItemKind::Tool { .. }))
         {
-            let shells = reader.background_shells();
+            let shells = reader.background_shells_at(now_ms);
+            self.monitor_expiry = shells.iter().filter_map(BackgroundShell::monitor_expiry).min();
             if rebuild || self.shells != shells {
                 self.shells.clone_from(&shells);
                 u.shells = Some(shells);

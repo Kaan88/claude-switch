@@ -123,10 +123,10 @@ fn a_goal_reminds_through_the_composer_after_each_ended_turn_and_counts() {
     turn(&mut f, 100, "One test fixed, three to go.");
     reminded(&mut f);
     let limit = f.app.config.chat.goal_nudges;
-    let shown = line(&goal(&mut f), limit, 30);
+    let shown = line(&goal(&mut f), limit, 30, 0);
     assert_eq!((shown.label.as_str(), shown.toggle, shown.tone), ("Goal · 2 of 5", Some("Pause"), Tone::Running));
     assert_eq!(shown.detail, GOAL);
-    assert_eq!(tab_tip(&goal(&mut f), limit, 30), format!("Goal · 2 of 5 · {GOAL}"));
+    assert_eq!(tab_tip(&goal(&mut f), limit, 30, 0), format!("Goal · 2 of 5 · {GOAL}"));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).status, Status::Met);
     assert_eq!(f.app.marks.goal(OLD), None);
-    let shown = line(&goal(&mut f), 5, 30);
+    let shown = line(&goal(&mut f), 5, 30, 0);
     assert_eq!((shown.label.as_str(), shown.toggle, shown.tone), ("Goal met", None, Tone::Met));
     assert!(!tick(&mut f, SECOND * 30) && f.writes().is_empty(), "nothing more, and it is not read back");
 
@@ -158,7 +158,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     let why = "the fixture server needs a password".to_owned();
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Blocked(why)));
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "a blocked goal is kept: Resume takes it up");
-    let shown = line(&goal(&mut f), 5, 30);
+    let shown = line(&goal(&mut f), 5, 30, 0);
     assert_eq!((shown.label.as_str(), shown.toggle), ("Goal blocked", Some("Resume")));
     assert!(shown.detail.starts_with("Claude: the fixture server needs a password · "), "{}", shown.detail);
 }
@@ -175,7 +175,7 @@ fn the_limit_of_reminders_in_a_row_pauses_it_and_resume_starts_the_count_again()
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty(), "no third");
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Limit));
-    assert_eq!(line(&goal(&mut f), 2, 30).label, "Goal paused · 2 of 2");
+    assert_eq!(line(&goal(&mut f), 2, 30, 0).label, "Goal paused · 2 of 2");
     let id = f.tab().id;
     f.app.toggle_goal(id);
     reminded(&mut f);
@@ -213,7 +213,7 @@ fn a_message_of_the_users_own_leaves_it_running_and_a_stop_pauses_it_until_resum
     AppState::chat_stop(f.tab(), now);
     assert_eq!(f.writes(), [b"\x1b".to_vec()]);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
-    assert_eq!(line(&goal(&mut f), 5, 30).toggle, Some("Resume"));
+    assert_eq!(line(&goal(&mut f), 5, 30, 0).toggle, Some("Resume"));
     // A message does not take a paused goal up again; Resume does.
     prompt(&mut f, 450, "Now the loader.");
     answer(&mut f, 470, "Done.");
@@ -405,7 +405,7 @@ fn nothing_goes_while_a_card_a_draft_a_queued_send_or_terminal_typing_holds_the_
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).hold, Some(WAIT_ANSWER));
-    assert!(line(&goal(&mut f), 5, 30).detail.starts_with("waiting for your answer · "));
+    assert!(line(&goal(&mut f), 5, 30, 0).detail.starts_with("waiting for your answer · "));
     assert!(!tick(&mut f, SECOND * 600) && f.writes().is_empty(), "however long it waits");
     idle(&mut f);
     // A draft in the box is never replaced, and nothing is typed beside it.
@@ -838,6 +838,7 @@ fn a_shell_first_seen_between_goal_paste_and_echo_prevents_enter() {
     tick(&mut f, SECOND);
     assert_eq!(f.writes(), paste());
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset: 10, block: 0 },
         id: "build".into(),
         command: "build".into(),
@@ -857,6 +858,7 @@ fn the_first_message_is_typed_and_entered_while_a_shell_runs_and_only_the_next_w
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut f = live();
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset: 10, block: 0 },
         id: "server".into(),
         command: "server".into(),
@@ -882,6 +884,7 @@ fn a_shell_that_outlasts_the_goal_wait_pauses_the_goal_and_sends_nothing() {
     set(&mut f);
     first_went(&mut f);
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset: 10, block: 0 },
         id: "server".into(),
         command: "server".into(),
@@ -1076,8 +1079,8 @@ fn waiting_nudge_uses_the_goal_line_and_the_composers_echo_before_enter() {
     ends_with(&mut f, "GOAL STATUS: WAITING - CI on batch PR #210, about 40 minutes");
     let wait = goal(&mut f);
     let at = wait.waiting_deadline(30).unwrap();
-    assert_eq!(line(&wait, 5, 30).detail, format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at)));
-    assert_eq!(line(&wait, 5, 0).detail, format!("Claude is waiting · nudges off · {GOAL}"));
+    assert_eq!(line(&wait, 5, 30, 0).detail, format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at)));
+    assert_eq!(line(&wait, 5, 0, 0).detail, format!("Claude is waiting · nudges off · {GOAL}"));
     tick(&mut f, SECOND * (45 * 60 - 1));
     assert!(f.writes().is_empty());
     tick(&mut f, SECOND);
@@ -1098,6 +1101,75 @@ fn waiting_nudge_uses_the_goal_line_and_the_composers_echo_before_enter() {
     tick(&mut f, SECOND);
     assert_eq!(goal(&mut f).status, Status::Met);
     assert!(f.writes().is_empty());
+}
+
+fn add_monitor(f: &mut Live, n: u64) {
+    use claude_switch_core::transcript::{BackgroundShell, ShellKind, ShellStatus};
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: ShellKind::Monitor { expires_ms: None },
+        tool: ItemId { offset: n, block: 0 },
+        id: format!("b{n}"),
+        command: "CI".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: Some(10),
+        end_ms: None,
+    });
+    f.tab().pane.as_mut().unwrap().model.set_agent_parent(crate::view::agent_status::Parent::Running(0));
+    f.tab().pane.as_mut().unwrap().model.refresh_running_shells();
+}
+
+#[test]
+fn monitors_hold_only_the_waiting_check_and_the_echo_goes_at_two_hours() {
+    use claude_switch_core::transcript::ShellStatus;
+    let mut f = live();
+    set(&mut f);
+    first_went(&mut f);
+    add_monitor(&mut f, 1);
+    add_monitor(&mut f, 2);
+    ends_with(&mut f, "GOAL STATUS: WAITING - macOS check on batch PR #210 (monitor armed)");
+    let wait = goal(&mut f);
+    let pane = f.tab().pane.as_mut().unwrap();
+    assert_eq!(
+        line(&wait, 5, 30, running_monitors(pane)).detail,
+        format!("Claude is waiting · 2 monitors running · {GOAL}")
+    );
+    pane.model.shells[0].status = ShellStatus::Finished(None);
+    pane.model.refresh_running_shells();
+    assert_eq!(
+        line(&wait, 5, 30, running_monitors(pane)).detail,
+        format!("Claude is waiting · 1 monitor running · {GOAL}")
+    );
+    f.show(
+        &PLAIN_IDLE
+            .replace("Cooked for 1s · done 5:01 PM", "Cogitated for 12s · 1 monitor still running")
+            .replace("⏵⏵ auto mode on (shift+tab to cycle)", "1 monitor · ↓ to manage"),
+    );
+    tick(&mut f, SECOND * 7199);
+    assert!(f.writes().is_empty());
+    tick(&mut f, SECOND);
+    let writes = f.writes();
+    let check =
+        std::str::from_utf8(&writes[0]).unwrap().strip_prefix("\x1b[200~").unwrap().strip_suffix("\x1b[201~").unwrap();
+    assert!(goal(&mut f).matches_reminder(check));
+    input_holds(&mut f, check);
+    tick(&mut f, SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
+fn an_overdue_waiting_check_goes_when_the_monitor_ends_without_a_turn() {
+    let mut f = live();
+    set(&mut f);
+    ends_with(&mut f, "GOAL STATUS: WAITING - CI");
+    add_monitor(&mut f, 1);
+    tick(&mut f, SECOND * 1801);
+    assert!(f.writes().is_empty());
+    let model = &mut f.tab().pane.as_mut().unwrap().model;
+    model.shells[0].status = claude_switch_core::transcript::ShellStatus::Finished(None);
+    model.refresh_running_shells();
+    tick(&mut f, SECOND);
+    assert!(String::from_utf8(f.writes().remove(0)).unwrap().contains("you said you were waiting for: CI"));
 }
 
 #[test]
@@ -1122,7 +1194,7 @@ fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
     f.app.config.chat.goal_nudges = 1;
     set(&mut f);
     ends_with(&mut f, "GOAL STATUS: WAITING - the worker has not reported");
-    assert_eq!(line(&goal(&mut f), 1, 30).label, "Goal · waiting");
+    assert_eq!(line(&goal(&mut f), 1, 30, 0).label, "Goal · waiting");
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
     assert!(f.tab().goal_watches(), "a hidden waiting tab observes its deliveries");
     prompt(&mut f, 160, "/model");
@@ -1762,6 +1834,7 @@ fn review_active_shell_during_echo_cannot_receive_enter() {
     tick(&mut f, SECOND);
     assert_eq!(f.writes(), paste());
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset: 5, block: 0 },
         id: "b1".into(),
         command: "build".into(),
@@ -2875,14 +2948,14 @@ fn a_new_goal_cancels_the_notice_and_a_status_line_after_the_end_changes_nothing
     turn(&mut f, 100, "Done.\n\nGOAL STATUS: MET");
     assert!(tick(&mut f, SECOND));
     // A later reply that still ends with a status line: nothing restarts, nothing shows.
-    let before = (goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30).label);
+    let before = (goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30, 0).label);
     for (offset, text) in
         [(400, "GOAL STATUS: WAITING - for the build"), (600, "GOAL STATUS: BLOCKED - why"), (800, "GOAL STATUS: MET")]
     {
         user_turn(&mut f, offset, "and now?", text);
         tick(&mut f, SECOND * 5);
         assert!(f.writes().is_empty());
-        assert_eq!((goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30).label), before);
+        assert_eq!((goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30, 0).label), before);
     }
     // The same after the goal is cleared: no goal at all, and no tab state from the line.
     let id = f.tab().id;
@@ -3095,6 +3168,7 @@ fn a_turn_a_question_or_work_left_running_keeps_a_tab_from_resting_and_a_typed_l
 
     let mut f = live();
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset: 10, block: 0 },
         id: "server".into(),
         command: "server".into(),
@@ -3825,10 +3899,25 @@ fn the_rollover_ask_goes_in_a_tab_whose_goal_is_paused() {
 }
 
 #[test]
+fn a_monitor_allows_the_new_tab_handover_note_through_enter() {
+    let mut f = live();
+    add_monitor(&mut f, 1);
+    f.app.config.compact.new_tab = true;
+    ask_note(&mut f);
+    assert!(rollover_tick(&mut f, SECOND));
+    let ask = claude_switch_core::rollover::ask(95, true);
+    assert_eq!(f.writes(), [format!("\x1b[200~{ask}\x1b[201~").into_bytes()]);
+    input_holds(&mut f, &ask);
+    rollover_tick(&mut f, SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+}
+
+#[test]
 fn an_open_shell_allows_the_in_place_note_request_through_its_enter() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut f = live();
     f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset: 10, block: 0 },
         id: "server".into(),
         command: "server".into(),
@@ -3989,6 +4078,7 @@ fn a_shell_from_before_the_process_attached_holds_nothing() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut f = live();
     let shell = |offset| BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
         tool: ItemId { offset, block: 0 },
         id: "server".into(),
         command: "npm run dev".into(),

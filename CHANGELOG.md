@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Chat and Session Details show Claude Code monitors under Shells, with their start time,
+  state and running count. A waiting goal shows how many monitors can wake it. If none
+  wakes the goal within two hours, Switch can send its next nudge.
+
 ## 0.1.13 (2026-12-03)
 
 - Waiting goals now check back on external work such as CI. The goal line shows the local
