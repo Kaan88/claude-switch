@@ -168,7 +168,9 @@ impl AppState {
                                     return Some(format!("{status} · {why}"));
                                 }
                                 let limit = self.config.chat.goal_nudges;
-                                let goal = tab.goal.as_ref().map(|goal| crate::view::chat::goal::tab_tip(goal, limit));
+                                let goal = tab.goal.as_ref().map(|goal| {
+                                    crate::view::chat::goal::tab_tip(goal, limit, self.config.chat.goal_wait_minutes)
+                                });
                                 let status = tab.cli_rename_status.map(|status| {
                                     if tab.cli_rename.is_some() {
                                         format!("Claude Code name waiting · {status}")

@@ -2252,13 +2252,31 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   (which tells the new chat the protocol). Nothing overrules BLOCKED but the user: Resume, or a
   message of the user's own recorded after the BLOCKED turn ended, which is the answer and takes
   the reminders up again (below). A wrong match costs one click.
-- **Waiting** shows “Goal · waiting” and sends nothing until a new turn starts without a Switch
-  reminder, such as a task notification or message from another session. WAITING is read from
-  the reminder's turn; the wake is any turn Switch did not start, and what that turn says is not
-  read. The new turn must end before another reminder can go. A reminder answered with WAITING doesn't count toward the
-  streak, but it still counts toward the total cap. A message of the user's starts the count in a
-  row again and its turn wakes the goal like any turn Switch did not start; the user can still
-  stop a turn, pause, or edit the goal; a handover starts a new conversation.
+- **Waiting** (owner, 2026-12-03). A task notification, a peer's turn or a user message wakes
+  the goal. Its next reminder waits for that turn to end. An external dependency such as CI may
+  never start a turn, so Switch can also ask Claude to check on it. A WAITING reason's first
+  whole-number English duration sets the first delay, with five minutes added. For example,
+  “CI on batch PR #210, about 40 minutes” at 04:14 makes the nudge due at 04:59. Without a
+  duration, Settings › Chat › **Nudge a waiting goal after** supplies the delay (1–240 minutes,
+  default 30, or Off). Switch saves this for all accounts in `config.json` under
+  `chat.goalWaitMinutes`, with 0 for Off.
+  The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
+  waiting · nudges off”. While tracked work is open the usual waiting text remains.
+
+  A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
+  remains open. If it finishes without waking Claude, an overdue check goes at the next quiet
+  opportunity. Scheduled wakes and monitors have no reliable next-run time in the journal.
+  Their deliveries wake the goal normally. The check quotes the WAITING reason, names the
+  original and current local times, and asks Claude to continue and give its goal status.
+  Both tab engines use their normal reminder gate and delivery path, including hidden tabs.
+
+  If the check's own turn also ends WAITING, a fresh duration supplies the delay plus five
+  minutes. Otherwise the previous delay doubles. These repeat delays are capped at two hours.
+  After six consecutive checks answered WAITING the goal pauses with “Goal paused: still waiting
+  after 6 nudges”. Resume starts the counters again. An ordinary reminder answered WAITING and
+  each timed check count toward the total reminder cap and leave the streak alone.
+  A new non-Switch turn, a user message, another
+  status, an edit, pause, clear or handover ends this sequence.
 - **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
   `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
 - **The limit in all**: a handover starts the count in a row again, so a goal that is never met

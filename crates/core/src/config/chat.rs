@@ -5,7 +5,7 @@
 //! "chat": {"chips": ["model", "effort", "context", "mode", "compact", "clear", "commands"],
 //!          "commands": ["/review --strict", "", ""],
 //!          "compactChip": "handover", "answerMenus": true, "goalNudges": 5, "engine": "json",
-//!          "promptSuggestions": true}
+//!          "goalWaitMinutes": 30, "promptSuggestions": true}
 //! ```
 //!
 //! Every key is optional; a missing or wrong one gives its default. A chip key this version does
@@ -42,6 +42,8 @@ pub struct ChatPrefs {
     pub answer_menus: bool,
     /// How many reminders in a row a goal kept by Switch sends before it pauses (`goal`).
     pub goal_nudges: u8,
+    /// Delay for a WAITING goal without a duration. Zero means Off.
+    pub goal_wait_minutes: u8,
     /// How Chat talks to Claude Code, when the user chose (`engine`); `None` is the build's
     /// default, [`ChatEngine::Terminal`] until JSON mode is fully built (docs/JSON-MODE.md,
     /// "Settings"). Written only when chosen.
@@ -88,6 +90,7 @@ impl Default for ChatPrefs {
             compact_handover: true,
             answer_menus: true,
             goal_nudges: crate::goal::DEFAULT_NUDGES,
+            goal_wait_minutes: crate::goal::DEFAULT_WAIT_MINUTES,
             engine: None,
             trusted_folders: Vec::new(),
             prompt_suggestions: false,
@@ -131,6 +134,11 @@ impl ChatPrefs {
                 .and_then(Value::as_u64)
                 .filter(|n| (1..=u64::from(crate::goal::MAX_NUDGES)).contains(n))
                 .map_or(d.goal_nudges, |n| n as u8),
+            goal_wait_minutes: v
+                .get("goalWaitMinutes")
+                .and_then(Value::as_u64)
+                .filter(|n| *n <= u64::from(crate::goal::MAX_WAIT_MINUTES))
+                .map_or(d.goal_wait_minutes, |n| n as u8),
             engine: match v.get("engine").and_then(Value::as_str) {
                 Some("json") => Some(ChatEngine::Json),
                 Some("terminal") => Some(ChatEngine::Terminal),
@@ -153,7 +161,7 @@ impl ChatPrefs {
     pub(super) fn json(&self) -> Value {
         let compact = if self.compact_handover { "handover" } else { "cli" };
         let mut v = json!({"chips": self.chips, "commands": self.commands, "compactChip": compact,
-            "answerMenus": self.answer_menus, "goalNudges": self.goal_nudges});
+            "answerMenus": self.answer_menus, "goalNudges": self.goal_nudges, "goalWaitMinutes": self.goal_wait_minutes});
         if let Some(engine) = self.engine {
             v["engine"] = json!(match engine {
                 ChatEngine::Json => "json",
@@ -304,6 +312,19 @@ mod tests {
         assert_eq!(ChatPrefs::read(&p.json()), p);
         for wrong in [json!(0), json!(51), json!(-3), json!("8"), json!(2.5), json!(null)] {
             assert_eq!(ChatPrefs::read(&json!({"goalNudges": wrong})).goal_nudges, 5);
+        }
+    }
+
+    #[test]
+    fn old_chat_settings_enable_waiting_nudges_and_off_round_trips() {
+        assert_eq!(ChatPrefs::read(&json!({"goalNudges": 3})).goal_wait_minutes, 30);
+        for minutes in [0, 1, 17, 240] {
+            let prefs = ChatPrefs::read(&json!({"goalWaitMinutes": minutes}));
+            assert_eq!(prefs.goal_wait_minutes, minutes);
+            assert_eq!(ChatPrefs::read(&prefs.json()), prefs);
+        }
+        for bad in [json!(-1), json!(241), json!(3.5), json!("30"), json!(false)] {
+            assert_eq!(ChatPrefs::read(&json!({"goalWaitMinutes": bad})).goal_wait_minutes, 30);
         }
     }
 

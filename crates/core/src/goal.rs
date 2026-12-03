@@ -10,6 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod waiting;
+use waiting::Waiting;
+pub use waiting::{DEFAULT_MINUTES as DEFAULT_WAIT_MINUTES, MAX_MINUTES as MAX_WAIT_MINUTES};
+
 /// The longest goal kept, in characters. It is one line: the reminder is typed on the CLI's input.
 pub const MAX_CHARS: usize = 400;
 /// Reminders in a row before the goal pauses by itself (Settings › Chat).
@@ -93,6 +97,9 @@ fn squash(text: &str) -> String {
 /// handover leaves them out of the user's prompts).
 pub fn is_nudge(prompt: &str) -> bool {
     let text = squash(prompt);
+    if waiting::is_prompt(&text) {
+        return true;
+    }
     if !text.starts_with(NUDGE_HEAD) {
         return false;
     }
@@ -111,7 +118,7 @@ pub enum Signal {
     Met,
     /// With the reason given.
     Blocked(String),
-    Waiting,
+    Waiting(String),
 }
 
 /// The status line an answer (the turn's last text) ends with, if any. Only its last non-empty
@@ -145,7 +152,7 @@ pub fn signal(markdown: &str) -> Option<Signal> {
                 }
                 Signal::Blocked(why)
             } else {
-                Signal::Waiting
+                Signal::Waiting(reason.to_owned())
             }
         }
     };
@@ -251,6 +258,7 @@ pub enum Paused {
     Mcp,
     /// The limit of reminders in all, across handovers, was reached.
     Total,
+    StillWaiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +287,9 @@ pub enum Over {
 /// A goal kept for one session in one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Goal {
+    waiting: Option<Waiting>,
+    /// A timed reminder varies with its send time. Keep its exact wording for transcript matching.
+    check_prompt: Option<String>,
     pub text: String,
     /// The session it belongs to. It follows that session through Switch's own handover only.
     pub session: String,
@@ -344,6 +355,11 @@ pub struct Goal {
 /// What the window knows when it asks whether a reminder may go.
 #[derive(Clone, Debug, Default)]
 pub struct Facts<'a> {
+    /// Shared Chat setting. Zero disables waiting nudges.
+    pub wait_minutes: u8,
+    /// Unix seconds when observed, and the WAITING answer's own timestamp when available.
+    pub wall: i64,
+    pub signal_time: Option<i64>,
     /// The session the tab verifiably runs; `None` while that is not known.
     pub session: Option<&'a str>,
     /// Switch's own handover is taking this tab from the goal's session to a new one.
@@ -445,6 +461,8 @@ impl Goal {
     /// `mcp_from` (where the current process attached, or the running turn started) hold it.
     pub fn new(text: &str, session: &str, end: u64, mcp_from: u64) -> Option<Self> {
         Some(Self {
+            waiting: None,
+            check_prompt: None,
             text: clean(text)?,
             session: session.to_owned(),
             status: Status::Active,
@@ -483,6 +501,8 @@ impl Goal {
     pub fn carried(&self, session: &str, handover: Option<&Handover>) -> Option<Self> {
         let told = handover.filter(|h| h.goal.as_deref() == Some(self.text.as_str())).map(|h| h.prompt.clone());
         (self.status != Status::Met).then(|| Self {
+            waiting: None,
+            check_prompt: None,
             text: self.text.clone(),
             session: session.to_owned(),
             // The handover itself starts a new conversation; old offsets don't carry over.
@@ -554,6 +574,7 @@ impl Goal {
     pub fn pause(&mut self) -> bool {
         let active = self.active();
         if active {
+            self.waiting = None;
             self.status = Status::Paused(Paused::User);
             self.hold = None;
         }
@@ -563,6 +584,8 @@ impl Goal {
     /// The user's Resume: reminders start again from where the transcript ends now, with the
     /// counter at nought. Resume never declares an open task finished.
     pub fn resume(&mut self, end: u64, attached: Option<u64>) {
+        self.waiting = None;
+        self.check_prompt = None;
         if self.status == Status::Paused(Paused::Restored) {
             self.mcp_from = self.mcp_from.max(attached.unwrap_or(end).min(end));
         }
@@ -620,7 +643,17 @@ impl Goal {
             self.reply = None;
         }
         self.generation = Some(generation);
-        self.nudges = self.nudges.saturating_add(1);
+        if matches!(self.status, Status::Waiting(_)) {
+            self.floor = Some(end);
+            self.status = Status::Active;
+            if let Some(waiting) = &mut self.waiting {
+                waiting.count += 1;
+            }
+        } else {
+            self.waiting = None;
+            self.check_prompt = None;
+            self.nudges = self.nudges.saturating_add(1);
+        }
         self.total = self.total.saturating_add(1);
         self.exposed = true;
         self.told = true;
@@ -635,8 +668,41 @@ impl Goal {
 
     /// The reminder was typed and could not be entered.
     pub fn failed(&mut self) {
+        self.waiting = None;
         self.status = Status::Paused(Paused::Failed);
         self.hold = None;
+    }
+
+    /// The exact reminder that can own a turn. A timed check names the wait and its two local times.
+    pub fn matches_reminder(&self, text: &str) -> bool {
+        match &self.check_prompt {
+            Some(prompt) => same_prompt(text, prompt),
+            None => is_nudge_for(text, &self.text),
+        }
+    }
+
+    /// Called immediately before staging, after the send gate accepts the reminder.
+    pub fn prepare_reminder(&mut self, minutes: u8, now: Instant, clock: impl Fn(i64) -> String) -> String {
+        if matches!(self.status, Status::Waiting(_))
+            && let Some(waiting) = &mut self.waiting
+        {
+            let text = waiting.prepare(minutes, now, clock);
+            self.check_prompt = Some(text.clone());
+            return text;
+        }
+        nudge(&self.text)
+    }
+
+    pub fn waiting_deadline(&self, minutes: u8) -> Option<i64> {
+        self.waiting
+            .as_ref()
+            .filter(|_| minutes != 0 && self.hold.is_none() && matches!(self.status, Status::Waiting(_)))
+            .map(|w| w.deadline(minutes))
+    }
+
+    /// Rechecked while the terminal is waiting for the paste's echo, in case Settings changed.
+    pub fn waiting_due(&self, minutes: u8, now: Instant) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.due(minutes, now))
     }
 
     /// The goal's first message is still to go: it is due at the first turn end even while
@@ -690,6 +756,9 @@ impl Goal {
             Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
             Status::Paused(Paused::Mcp) => Some("a background task has not reported; resume after it finishes".into()),
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
+            Status::Paused(Paused::StillWaiting) => {
+                Some(format!("Goal paused: still waiting after {} nudges", waiting::LIMIT))
+            }
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
             Status::Paused(Paused::Unsettled(why)) => {
                 Some(format!("the turn's status could not be read, the screen did not settle: {why}"))
@@ -703,6 +772,9 @@ impl Goal {
     pub fn step(&mut self, facts: &Facts<'_>, now: Instant) -> Step {
         let before = (self.status.clone(), self.hold, self.nudges);
         let step = self.decide(facts, now);
+        if !self.active() {
+            self.waiting = None;
+        }
         if step == Step::Wait && before != (self.status.clone(), self.hold, self.nudges) { Step::Changed } else { step }
     }
 
@@ -757,6 +829,7 @@ impl Goal {
                 return Step::Wait;
             } else if self.active() {
                 self.nudges = 0;
+                self.waiting = None;
             }
             self.heard = Some(at);
         }
@@ -787,18 +860,33 @@ impl Goal {
             && self.answers_from().is_some_and(|from| *prompt >= from)
             && *prompt < *end
         {
-            self.accept_signal(signal, *end, true);
+            self.accept_signal(signal, *end, true, f, now);
             if !self.active() {
                 return Step::Wait;
             }
         }
         if let Status::Waiting(end) = self.status {
-            if f.wake.is_none_or(|at| at <= end) {
+            if f.wake.max(f.user_prompt).is_none_or(|at| at <= end) {
+                if f.background || f.agents || !mcp.is_empty() || f.work_hold.is_some() {
+                    self.hold = Some(WAIT_BACKGROUND);
+                    return Step::Wait;
+                }
+                if self.waiting_due(f.wait_minutes, now)
+                    && f.ended.is_some()
+                    && f.idle
+                    && f.hold.is_none()
+                    && f.hook_stop.is_none()
+                {
+                    if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
+                        self.status = Status::Paused(Paused::Total);
+                        return Step::Wait;
+                    }
+                    return Step::Send;
+                }
                 return Step::Wait;
             }
+            self.waiting = None;
             self.status = Status::Active;
-            // Never apply the answer that put us to sleep again, even after a local command.
-            self.floor = Some(end.saturating_add(1).max(self.floor.unwrap_or(0)));
         }
         // A Stop hook stopped Claude: the hook ended the work, so the goal pauses and says so
         // rather than sending Claude back to it.
@@ -898,9 +986,11 @@ impl Goal {
             self.handover = None;
         }
         if let Some(signal) = f.signal.as_ref().filter(|_| own || handover_turn) {
-            self.accept_signal(signal, end, f.reminder_answer);
+            self.accept_signal(signal, end, f.reminder_answer, f, now);
             return Step::Wait;
         }
+        // An ended turn without WAITING starts the next wait afresh.
+        self.waiting = None;
         if self.nudges >= f.limit.max(1) {
             self.status = Status::Paused(Paused::Limit);
             return Step::Wait;
@@ -982,7 +1072,7 @@ impl Goal {
         }
     }
 
-    fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool) {
+    fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool, f: &Facts<'_>, now: Instant) {
         self.status = match signal {
             Signal::Met => Status::Met,
             Signal::Blocked(why) => {
@@ -991,11 +1081,24 @@ impl Goal {
                 self.blocked_end = Some(end);
                 Status::Paused(Paused::Blocked(why.clone()))
             }
-            Signal::Waiting => {
-                if self.sent.take().is_some() && reminder_answer {
+            Signal::Waiting(reason) => {
+                let previous = self.waiting.take();
+                if self.sent.take().is_some() && reminder_answer && self.check_prompt.is_none() {
                     self.nudges = self.nudges.saturating_sub(1);
                 }
-                Status::Waiting(end)
+                // The reminder has its answer. Only records after it can wake this wait.
+                self.floor = Some(end.saturating_add(1).max(self.floor.unwrap_or(0)));
+                if f.wake.max(f.user_prompt).is_some_and(|at| at > end) {
+                    Status::Active
+                } else {
+                    let waiting = Waiting::new(reason, now, f.wall, f.signal_time, previous);
+                    if waiting.count >= waiting::LIMIT {
+                        Status::Paused(Paused::StillWaiting)
+                    } else {
+                        self.waiting = Some(waiting);
+                        Status::Waiting(end)
+                    }
+                }
             }
         }
     }
@@ -1201,7 +1304,7 @@ mod tests {
             "GOAL STATUS: WAITING - CI run 4812",
             "GOAL STATUS: BLOCKED - no key\n\nGOAL STATUS: WAITING - fetching it",
         ] {
-            assert_eq!(signal(text), Some(Signal::Waiting), "{text:?}");
+            assert_eq!(signal(text), Some(Signal::Waiting(text.rsplit_once(" - ").unwrap().1.into())), "{text:?}");
         }
     }
 
@@ -1367,7 +1470,7 @@ mod tests {
         let now = Instant::now();
         // Before the first reminder (a turn the user or a notification started), and after it
         // from a turn the reminder did not start: never a status, the next reminder goes.
-        for status in [Signal::Met, Signal::Blocked("x".into()), Signal::Waiting] {
+        for status in [Signal::Met, Signal::Blocked("x".into()), Signal::Waiting("the worker".into())] {
             let (mut g, mut f) = (goal(), facts());
             f.ended = Some(150);
             f.signal = Some(status.clone());
@@ -1774,7 +1877,7 @@ mod tests {
             assert_eq!(round(&mut g, &mut f, end, now), Step::Send);
             f.ended = Some(end + 10);
             f.wake = f.ended;
-            f.signal = Some(Signal::Waiting);
+            f.signal = Some(Signal::Waiting("the worker".into()));
             f.reminder_answer = true;
             assert_eq!(g.step(&f, now), Step::Changed);
             assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(end + 10), 0, i));
@@ -1785,6 +1888,119 @@ mod tests {
             assert_eq!(g.step(&f, now), Step::Changed, "the delivery is still running");
         }
         assert_eq!(round(&mut g, &mut f, 450, now), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Total));
+    }
+
+    fn waiting_goal(now: Instant, reason: &str) -> (Goal, Facts<'static>) {
+        let (mut g, mut f) = (goal(), facts());
+        f.wait_minutes = 30;
+        f.wall = 4 * 3600 + 14 * 60;
+        f.idle = true;
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(200);
+        f.signal = Some(Signal::Waiting(reason.into()));
+        f.reminder_answer = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        (g, f)
+    }
+
+    #[test]
+    fn a_waiting_check_has_its_own_prompt_deadline_and_gate() {
+        let now = Instant::now();
+        let (mut g, mut f) = waiting_goal(now, "CI on batch PR #210, about 40 minutes");
+        let due = now + Duration::from_secs(45 * 60);
+        assert_eq!(g.step(&f, due - Duration::from_millis(1)), Step::Wait);
+        f.wait_minutes = 0;
+        assert_eq!(g.step(&f, due), Step::Wait);
+        f.wait_minutes = 30;
+        f.hold = Some("a draft");
+        assert_eq!(g.step(&f, due), Step::Wait);
+        f.hold = None;
+        for work in 0..4 {
+            f.background = work == 0;
+            f.agents = work == 1;
+            f.mcp = if work == 2 { &[("workflow", 110)] } else { &[] };
+            f.work_hold = (work == 3).then_some("scanning");
+            assert_ne!(g.step(&f, due + BACKGROUND_WAIT), Step::Send);
+            assert_eq!(g.status, Status::Waiting(200));
+        }
+        f.work_hold = None;
+        assert_eq!(g.step(&f, due + BACKGROUND_WAIT), Step::Send);
+        let text = g.prepare_reminder(30, due + BACKGROUND_WAIT, |s| format!("{:02}:{:02}", s / 3600, s / 60 % 60));
+        assert_eq!(
+            text,
+            "[Claude Switch: at 04:14 you said you were waiting for: CI on batch PR #210, about 40 minutes. It is now 05:09. Check on it, carry on if it is done, and end with a GOAL STATUS line.]"
+        );
+        assert!(is_nudge(&text) && g.matches_reminder(&text));
+        assert!(!g.matches_reminder(&text.replace("05:09", "05:08")));
+        g.sent(201, 0);
+        assert_eq!((g.nudges, g.total), (0, 2));
+    }
+
+    #[test]
+    fn repeated_checks_use_the_new_estimate_or_double_then_pause_after_six() {
+        let mut now = Instant::now();
+        let (mut g, mut f) = waiting_goal(now, "CI");
+        for (index, delay) in [30, 60, 25, 50, 100, 120].into_iter().enumerate() {
+            now += Duration::from_secs(delay * 60);
+            assert_eq!(g.step(&f, now - Duration::from_secs(1)), Step::Wait);
+            assert_eq!(g.step(&f, now), Step::Send);
+            g.prepare_reminder(30, now, |s| s.to_string());
+            let at = f.ended.unwrap() + 1;
+            g.sent(at, 0);
+            f.wall += delay as i64 * 60;
+            f.nudge_prompt = Some(at);
+            f.ended = Some(at + 1);
+            f.signal = Some(Signal::Waiting(if index == 1 { "20 minutes" } else { "CI" }.into()));
+            assert_eq!(g.step(&f, now), Step::Changed);
+            assert_eq!((g.nudges, g.total), (0, index as u16 + 2));
+        }
+        assert_eq!(g.status, Status::Paused(Paused::StillWaiting));
+        assert_eq!(g.state_note().as_deref(), Some("Goal paused: still waiting after 6 nudges"));
+        g.resume(400, None);
+        assert_eq!(g.status, Status::Active);
+        assert_eq!((g.nudges, g.total), (0, 0));
+    }
+
+    #[test]
+    fn activity_and_a_new_conversation_forget_the_wait_and_its_backoff() {
+        let now = Instant::now();
+        let (mut g, mut f) = waiting_goal(now, "CI");
+        let due = now + Duration::from_secs(1800);
+        assert_eq!(g.step(&f, due), Step::Send);
+        g.prepare_reminder(30, due, |s| s.to_string());
+        g.sent(201, 0);
+        f.nudge_prompt = Some(201);
+        f.ended = Some(220);
+        g.step(&f, due);
+        assert_eq!(g.waiting_deadline(30), Some(f.wall + 3600));
+        for user in [true, false] {
+            let (mut resumed, mut activity) = (g.clone(), f.clone());
+            if user {
+                activity.user_prompt = Some(230);
+            } else {
+                activity.wake = Some(230);
+            }
+            activity.ended = None;
+            activity.idle = false;
+            resumed.step(&activity, due);
+            assert_eq!(resumed.status, Status::Active);
+            assert!(resumed.waiting.is_none());
+        }
+        let carried = g.carried(T, None).unwrap();
+        assert!(carried.waiting.is_none() && carried.check_prompt.is_none());
+        assert_eq!(carried.status, Status::Active);
+        assert!(Goal::new("edited", S, 221, 0).unwrap().replacing(&g).waiting.is_none());
+        assert!(g.pause() && g.waiting.is_none());
+    }
+
+    #[test]
+    fn the_total_limit_can_stop_waiting_checks_before_the_sixth() {
+        let now = Instant::now();
+        let (mut g, mut f) = waiting_goal(now, "CI");
+        f.limit = 1;
+        g.total = TOTAL_FACTOR;
+        assert_eq!(g.step(&f, now + Duration::from_secs(1800)), Step::Changed);
         assert_eq!(g.status, Status::Paused(Paused::Total));
     }
 
@@ -1871,7 +2087,7 @@ mod tests {
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.ended = Some(300);
-        f.signal = Some(Signal::Waiting);
+        f.signal = Some(Signal::Waiting("the worker".into()));
         f.reminder_answer = true;
         g.step(&f, now);
         assert_eq!(g.status, Status::Waiting(300));
@@ -1955,7 +2171,7 @@ mod tests {
         // WAITING: asleep at the reminder's end, woken at once by the delivery after it, and the
         // reminder in a row is refunded; the next reminder goes once the delivery's turn ends.
         let (mut g, mut f) = setup();
-        f.earlier_signal = Some((151, 200, Signal::Waiting));
+        f.earlier_signal = Some((151, 200, Signal::Waiting("the worker".into())));
         f.ended = Some(300);
         assert_eq!(g.step(&f, now), Step::Send);
         assert_eq!((g.nudges, g.answers_from()), (0, Some(201)));
@@ -2007,7 +2223,7 @@ mod tests {
         assert_eq!(g.status, Status::Active, "a reminder from before Resume");
         // Asleep in WAITING: the answer behind the floor is never applied again.
         let (mut g, mut f) = setup();
-        f.earlier_signal = Some((151, 200, Signal::Waiting));
+        f.earlier_signal = Some((151, 200, Signal::Waiting("the worker".into())));
         f.wake = None;
         g.step(&f, now);
         assert_eq!(g.status, Status::Waiting(200));
@@ -2152,7 +2368,7 @@ mod tests {
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.ended = Some(300);
-        f.signal = Some(Signal::Waiting);
+        f.signal = Some(Signal::Waiting("the worker".into()));
         f.reminder_answer = true;
         g.step(&f, now);
         assert_eq!(g.status, Status::Waiting(300));

@@ -62,8 +62,20 @@ pub(super) struct Line {
     pub tone: Tone,
 }
 
-pub(super) fn line(goal: &Goal, limit: u8) -> Line {
-    let detail = match goal.state_note() {
+fn local_hm(seconds: i64) -> String {
+    let time = crate::local_clock::at(seconds);
+    format!("{:02}:{:02}", time.hour, time.minute)
+}
+
+pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8) -> Line {
+    let note = if matches!(goal.status, Status::Waiting(_)) && wait_minutes == 0 {
+        Some("Claude is waiting · nudges off".into())
+    } else if let Some(at) = goal.waiting_deadline(wait_minutes) {
+        Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
+    } else {
+        goal.state_note()
+    };
+    let detail = match note {
         Some(note) => format!("{note} · {}", goal.text),
         None => goal.text.clone(),
     };
@@ -76,8 +88,8 @@ pub(super) fn line(goal: &Goal, limit: u8) -> Line {
 }
 
 /// The tab's tooltip for its goal mark.
-pub(crate) fn tab_tip(goal: &Goal, limit: u8) -> String {
-    let line = line(goal, limit);
+pub(crate) fn tab_tip(goal: &Goal, limit: u8, wait_minutes: u8) -> String {
+    let line = line(goal, limit, wait_minutes);
     format!("{} · {}", line.label, line.detail)
 }
 
@@ -294,6 +306,7 @@ struct Read {
     ended: Option<u64>,
     empty: bool,
     signal: Option<Signal>,
+    signal_time: Option<i64>,
     wake: Option<u64>,
     reminder_answer: bool,
     handover_turn: bool,
@@ -321,7 +334,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     if let Some(from) = goal.judged_from() {
         for (id, item) in items.range(ItemId { offset: from, block: 0 }..).rev() {
             let ItemKind::Prompt { text, synthetic: false, queued, .. } = &item.kind else { continue };
-            if goal::is_nudge_for(text, &goal.text) {
+            if goal.matches_reminder(text) {
                 // A queued reminder was handed to a turn something else started: it started none.
                 if *queued {
                     queued_nudge.get_or_insert(id.offset);
@@ -571,12 +584,21 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         });
     let empty = info.latest.is_none() && boundary.is_none() && items.is_empty() && !pane.chat.first_sent;
     let reminder_end = prior_end.or(rest_end).or_else(|| ended.filter(|_| reminder_answer));
+    let waiting_end = match (&earlier_signal, &signal) {
+        (Some((_, end, Signal::Waiting(_))), _) => Some(*end),
+        (_, Some(Signal::Waiting(_))) => handover_end.map(|(_, end)| end).or(rest_end).or(ended),
+        _ => None,
+    };
+    let signal_time = waiting_end.and_then(|end| {
+        range(end, end).find_map(|(_, item)| item.timestamp.as_deref().and_then(claude_switch_core::usage::timestamp))
+    });
     Read {
         user_prompt,
         nudge_prompt,
         ended,
         empty,
         signal,
+        signal_time,
         wake,
         reminder_answer,
         handover_turn,
@@ -1111,7 +1133,13 @@ impl AppState {
         let (Some(goal), Some(pane)) = (&tab.goal, &tab.pane) else { return Step::Wait };
         let carrying = tab.in_place.as_ref().is_some_and(|job| job.from_session.eq_ignore_ascii_case(&goal.session));
         let session = current_session(tab);
-        let mut facts = Facts { session: session.as_deref(), carrying, limit, ..Facts::default() };
+        let mut facts = Facts {
+            session: session.as_deref(),
+            carrying,
+            limit,
+            wait_minutes: self.config.chat.goal_wait_minutes,
+            ..Facts::default()
+        };
         // A subagent's conversation is open: the model holds that agent's records, not the
         // session's, and the box sends to the agent. Nothing is read or sent meanwhile.
         let agent_view = pane.model.agent.is_some();
@@ -1126,6 +1154,8 @@ impl AppState {
             facts.settled = settled(tab, now);
             facts.unsettled = (!facts.settled).then(|| unrest(tab, now));
             let read = read(pane, goal);
+            facts.wall = (crate::list::now_ms() / 1000) as i64;
+            facts.signal_time = read.signal_time;
             facts.user_prompt = read.user_prompt;
             facts.user_entered =
                 read.user_prompt.and_then(|at| pane.chat.entered_at(pane.pinned_id(), pane.model.chat.generation, at));
@@ -1431,7 +1461,6 @@ impl AppState {
         let Some(tab) = self.tabs.get(id) else { return false };
         let Some(goal) = &tab.goal else { return false };
         let session = goal.session.clone();
-        let text = goal::nudge(&goal.text);
         if tab.resume_id.is_some()
             && self.recheck_tab_identity(id).is_none_or(|live| !live.eq_ignore_ascii_case(&session))
         {
@@ -1455,6 +1484,7 @@ impl AppState {
         {
             return false;
         }
+        let text = tab.goal.as_mut().unwrap().prepare_reminder(self.config.chat.goal_wait_minutes, now, local_hm);
         let pane = tab.pane.as_mut().unwrap();
         let (end, generation) = transcript_mark(pane);
         if tab.stream.is_some() {

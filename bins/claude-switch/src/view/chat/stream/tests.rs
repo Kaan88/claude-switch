@@ -46,17 +46,19 @@ fn initialize_id(app: &mut AppState, fake: &Fake) -> String {
         .expect("initialize is the first line")
 }
 
-fn reply_initialize(app: &mut AppState, fake: &Fake, id: &str) {
+fn reply_initialize(app: &mut AppState, fake: &Fake, id: &str) -> Instant {
     fake.push(&format!(
         r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"claude_code_version":"2.1.333"}}}}}}"#
     ));
-    drain(app);
+    let now = Instant::now();
+    drain_at(app, now);
+    now
 }
 
 /// The initialize request the session wrote, answered as 2.1.333 answers it.
-fn answer_initialize(app: &mut AppState, fake: &Fake) {
+fn answer_initialize(app: &mut AppState, fake: &Fake) -> Instant {
     let id = initialize_id(app, fake);
-    reply_initialize(app, fake, &id);
+    reply_initialize(app, fake, &id)
 }
 
 fn says(fake: &Fake) -> Vec<(String, String)> {
@@ -350,6 +352,53 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
     assert_eq!((goal.nudges, goal.first_due()), (1, false));
     app.goal_tick(Instant::now(), true);
     assert!(says(&fake).is_empty(), "never twice");
+}
+
+#[test]
+fn a_waiting_json_tab_sends_one_timed_check() {
+    use claude_switch_core::goal::{Goal, Status, nudge};
+    use claude_switch_core::transcript::Reader;
+    use serde_json::json;
+    use std::time::Duration;
+
+    let (mut app, fake) = stream_app();
+    let now = answer_initialize(&mut app, &fake) + Duration::from_secs(3);
+    let root = crate::testing::Scratch::created("json-goal-wait");
+    let path = root.join("session.jsonl");
+    let prompt = json!({"type":"user","message":{"content":nudge("Finish the release")}});
+    let answer = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"GOAL STATUS: WAITING - CI"}]}});
+    std::fs::write(&path, format!("{prompt}\n{answer}\n")).unwrap();
+    let reader = Reader::open(&path, 64 * 1024).unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(path), root.to_path_buf());
+    pane.chat.scripted = true;
+    pane.chat.enabled = true;
+    pane.chat.identity_unverified = false;
+    pane.model.loaded = true;
+    pane.model.chat = reader.chat();
+    pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+    let end = pane.model.chat.latest.unwrap().0;
+    let mut kept = Goal::new("Finish the release", SID, 0, 0).unwrap();
+    kept.sent(0, pane.model.chat.generation);
+    let t = tab(&mut app);
+    t.session = Some(SID.into());
+    t.resume_id = Some(SID.into());
+    t.pane = Some(pane);
+    t.goal = Some(kept);
+    let id = t.id;
+    app.tabs.active = None;
+    app.config.chat.goal_wait_minutes = 1;
+    app.goal_tick(now, true);
+    assert_eq!(app.tabs.get(id).unwrap().goal.as_ref().unwrap().status, Status::Waiting(end));
+    app.goal_tick(now + Duration::from_secs(59), true);
+    assert!(says(&fake).is_empty());
+    app.goal_tick(now + Duration::from_secs(60), true);
+    let sent = says(&fake);
+    assert_eq!(sent.len(), 1, "{:?}", app.tabs.get(id).unwrap().goal);
+    assert!(sent[0].1.contains("you said you were waiting for: CI."));
+    app.goal_tick(now + Duration::from_secs(61), true);
+    assert!(says(&fake).is_empty());
+    let goal = app.tabs.get(id).unwrap().goal.as_ref().unwrap();
+    assert_eq!((goal.nudges, goal.total), (0, 2));
 }
 
 #[test]

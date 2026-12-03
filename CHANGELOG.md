@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Waiting goals now check back on external work such as CI. The goal line shows the local
+  nudge time. Settings › Chat lets you change the 30-minute default or turn nudges off.
+
 - Switch's own `/rename` after an in-place handover no longer shows as a command row in Chat;
   the confirmed session name is on the handover divider instead.
   JSON tabs now show the name on the same divider when Claude Code confirms the handover rename.

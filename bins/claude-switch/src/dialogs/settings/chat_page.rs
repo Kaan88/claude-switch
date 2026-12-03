@@ -20,6 +20,7 @@ pub(super) const SET_COMPACT_CHIP: u32 = 232;
 pub(super) const SET_GOAL_NUDGES: u32 = 233;
 pub(super) const SET_ENGINE: u32 = 234;
 pub(super) const SET_SUGGESTIONS: u32 = 235;
+pub(super) const SET_GOAL_WAIT: u32 = 236;
 /// How Chat talks to Claude Code, in the order of the choice: the terminal first (the default
 /// while JSON mode is being built; owner: default only once fully built).
 const ENGINE_CHOICES: [&str; 2] = ["Through the terminal", "Directly (JSON)"];
@@ -79,6 +80,8 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::choice(SET_GOAL_NUDGES, "Reminders in a row", &labels, value)
             .help("Then the goal pauses. Set a goal from a tab's menu."),
     );
+    let wait = if prefs.goal_wait_minutes == 0 { "Off".into() } else { prefs.goal_wait_minutes.to_string() };
+    rows.push(Row::text(SET_GOAL_WAIT, "Nudge a waiting goal after", wait).help("1 to 240 minutes, or Off."));
     rows.push(Row::header("How Chat talks to Claude Code"));
     rows.push(
         Row::choice(
@@ -106,7 +109,13 @@ pub(super) fn owns(id: u32) -> bool {
         || (OWN_COMMAND..OWN_COMMAND + OWN_COMMANDS as u32).contains(&id)
         || matches!(
             id,
-            RESET_CHIPS | SET_ANSWER_MENUS | SET_COMPACT_CHIP | SET_GOAL_NUDGES | SET_ENGINE | SET_SUGGESTIONS
+            RESET_CHIPS
+                | SET_ANSWER_MENUS
+                | SET_COMPACT_CHIP
+                | SET_GOAL_NUDGES
+                | SET_GOAL_WAIT
+                | SET_ENGINE
+                | SET_SUGGESTIONS
         )
 }
 
@@ -131,6 +140,16 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             st.config.chat.goal_nudges = limit;
             st.save_config();
             return true;
+        }
+        (SET_GOAL_WAIT, Some(Value::Text(value))) => {
+            prefs.goal_wait_minutes = if value.trim().eq_ignore_ascii_case("off") {
+                0
+            } else if let Ok(n @ 1..=claude_switch_core::goal::MAX_WAIT_MINUTES) = value.trim().parse::<u8>() {
+                n
+            } else {
+                return true;
+            };
+            false
         }
         (SET_COMPACT_CHIP, Some(Value::Choice(i))) if i < COMPACT_CHOICES.len() => {
             prefs.compact_handover = i == 0;
@@ -324,6 +343,16 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_goals_delay_accepts_off_and_whole_minutes() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.dialog = Some(settings(&mut st, Some(CHAT)));
+        for (input, saved) in [("Off", 0), ("1", 1), ("240", 240), ("241", 240), ("", 240), ("17", 17)] {
+            change(&mut st, SET_GOAL_WAIT, Value::Text(input.into()));
+            assert_eq!(st.config.chat.goal_wait_minutes, saved);
+        }
+    }
+
+    #[test]
     fn the_page_uses_one_control_per_kind_of_setting() {
         let st = AppState::new(Source::Demo, None, Default::default());
         let index = super::super::PAGES.iter().position(|(name, _)| *name == CHAT).unwrap();
@@ -342,7 +371,7 @@ mod tests {
                 Row::Choice { id, options, .. } => {
                     assert!(owns(*id) && *id < OWN_COMMAND && options.len() == QUICK_CHIPS.len() + 1)
                 }
-                Row::Text { id, .. } => assert!((OWN_COMMAND..RESET_CHIPS).contains(id)),
+                Row::Text { id, .. } => assert!(*id == SET_GOAL_WAIT || (OWN_COMMAND..RESET_CHIPS).contains(id)),
                 Row::Toggle { id, .. } => assert!(matches!(*id, SET_ANSWER_MENUS | SET_SUGGESTIONS)),
                 Row::Action { id, .. } => assert_eq!(*id, RESET_CHIPS),
                 Row::Header(_) => {}

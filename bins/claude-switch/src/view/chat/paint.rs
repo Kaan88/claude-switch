@@ -33,7 +33,11 @@ impl AppState {
         let scale = self.metrics.map_or(1.0, |m| m.scale());
         // The goal Switch keeps for the session has its chip in the row the running shells' has.
         let limit = self.config.chat.goal_nudges;
-        let goal = self.tabs.shown().and_then(|t| t.goal.as_ref()).map(|goal| super::goal::line(goal, limit));
+        let goal = self
+            .tabs
+            .shown()
+            .and_then(|t| t.goal.as_ref())
+            .map(|goal| super::goal::line(goal, limit, self.config.chat.goal_wait_minutes));
         let cut = self
             .tabs
             .shown()

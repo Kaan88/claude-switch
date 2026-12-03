@@ -390,6 +390,16 @@ impl AppState {
             }
             if let Some(pane) = &mut tab.pane {
                 pane.chat.menus_off = menus_off;
+                if tab.goal_sending.is_some()
+                    && pane.chat.goal_echo_pending()
+                    && tab.goal.as_ref().is_some_and(|g| {
+                        matches!(g.status, claude_switch_core::goal::Status::Waiting(_))
+                            && !g.waiting_due(self.config.chat.goal_wait_minutes, now)
+                    })
+                {
+                    pane.chat.cancel_goal_echo(now);
+                    tab.goal_sending = None;
+                }
             }
             let work = Self::has_chat_work(tab);
             let notice = tab.watches_rename_notice(now);
