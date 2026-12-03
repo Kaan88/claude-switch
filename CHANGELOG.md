@@ -9,6 +9,10 @@
 
 - The Workers tab shows Codex CLI messages, commands, exit codes, and file changes. Empty and unreadable logs now finish loading with an explanation.
 
+- The Workers tab shows Codex CLI messages, commands, exit codes, and file changes. Opening a job
+  after a long command shows its output preview. Empty and unreadable logs finish loading with an
+  explanation.
+
 ## 0.1.13 (2026-12-03)
 
 - Waiting goals now check back on external work such as CI. The goal line shows the local

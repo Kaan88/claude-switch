@@ -1,7 +1,7 @@
 //! A job's output: its `<id>.jsonl` event stream read from the tail, then incrementally as it
-//! grows, as the transcript reader does. Reads are bounded: the first read starts at most
-//! [`START`] bytes before the end, each later read takes at most [`STEP`] bytes, a line longer
-//! than [`MAX_LINE`] is skipped, and at most [`KEEP`] entries are kept.
+//! grows, as the transcript reader does. The initial window covers the last [`START`] bytes
+//! and backs up to whole records. Each read decodes at most [`STEP`] bytes, a line longer than
+//! [`MAX_LINE`] is skipped, and at most [`KEEP`] entries are kept.
 //!
 //! An OpenCode worker writes `opencode run --format json` events:
 //! `{type: "text"|"reasoning"|"tool_use"|"step_start"|"step_finish"|"error", part: {...}}`, a tool
@@ -21,9 +21,9 @@ use serde_json::Value;
 
 use crate::util::{squeeze, str_field};
 
-/// How far before the end the first read starts.
+/// The ordinary first window, before aligning to whole records.
 pub const START: u64 = 256 * 1024;
-/// The most one read takes.
+/// The most stream data decoded in one read.
 pub const STEP: usize = 1024 * 1024;
 /// A longer line is skipped.
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
@@ -31,6 +31,41 @@ pub const MAX_LINE: usize = 4 * 1024 * 1024;
 pub const KEEP: usize = 2_000;
 /// The longest text an entry keeps.
 const TEXT: usize = 8 * 1024;
+
+/// Find a record boundary at or before the ordinary window, including at least eight
+/// newline-terminated records if they fit. The bool means the first record is too long
+/// to align and its remaining bytes must be skipped.
+fn initial_offset(file: &mut File, len: u64) -> io::Result<(u64, bool)> {
+    const RECORDS: usize = 8;
+    let nominal = len - START;
+    // Include the delimiter preceding a line of exactly MAX_LINE bytes.
+    let floor = nominal.saturating_sub(MAX_LINE as u64 + 1);
+    let mut chunk = vec![0; 64 * 1024];
+    let mut end = len;
+    let mut complete = 0;
+    let mut aligned = None;
+    while end > floor {
+        let start = end.saturating_sub(chunk.len() as u64).max(floor);
+        let bytes = &mut chunk[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(bytes)?;
+        for (i, &byte) in bytes.iter().enumerate().rev() {
+            if byte == b'\n' {
+                let boundary = start + i as u64 + 1;
+                if boundary <= nominal {
+                    aligned = Some(boundary);
+                    if complete >= RECORDS {
+                        return Ok((boundary, false));
+                    }
+                }
+                complete += 1;
+            }
+        }
+        // A dense tail already has enough records. Seek straight to the alignment scan.
+        end = if complete >= RECORDS { start.min(nominal) } else { start };
+    }
+    if floor == 0 { Ok((0, false)) } else { Ok(aligned.map_or((nominal, true), |offset| (offset, false))) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -171,9 +206,8 @@ impl Tail {
                     self.line(line, false);
                 }
             }
-            self.offset = len - START;
-            self.skipping = true;
-            self.cut = true;
+            (self.offset, self.skipping) = initial_offset(&mut file, len)?;
+            self.cut = self.offset > 0;
         }
         if len == self.offset {
             return Ok(changed);

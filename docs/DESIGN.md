@@ -429,15 +429,19 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   created after the job, is **Owner gone** (the bridge's "lost"); its time stops at its last save.
   The folder and the shown output are read off the window's thread once a second while the tab
   shows, on the same feed timer as the Sessions details' conversation.
-- **The output** of the selected job is the tail of its `<id>.jsonl` (`bridge::log::Tail`): the
-  first read starts at most 256 KiB before the end, later reads take what was appended, at most
-  1 MiB at a time; a line over 4 MiB is skipped, an entry keeps at most 8 KiB of text and at most
-  2 000 entries are kept. A file that shrank or was replaced is read again from its tail. The first
-  recognizable complete event identifies the format. For a large file the reader also checks complete
-  opening records in the first 8 KiB before seeking to the tail. Unknown records are skipped.
+- **The output** of the selected job is the tail of its `<id>.jsonl` (`bridge::log::Tail`).
+  The initial window covers the last 256 KiB. The reader scans back to the start of the record
+  crossing that boundary and farther if it needs earlier records to show eight complete lines.
+  It looks back up to one more 4 MiB line and its delimiter, in 64 KiB chunks. It decodes the
+  window and subsequent appends at most 1 MiB at a time. A line over 4 MiB is skipped, an entry
+  keeps at most 8 KiB of text and at most 2 000 entries are kept. A file that shrank or was
+  replaced is read again from its tail. The first recognizable complete event identifies the
+  format. For a large file the reader also checks complete opening records in the first 8 KiB.
+  Unknown records are skipped.
   A conflict between recognized formats clears the output. Mixed and unrecognized streams show
   **No readable output.** An empty log, a partial line or a known stream still waiting for its
-  first displayable event shows **No output yet.** after the read.
+  first displayable event shows **No output yet.** once the reader catches up. While more bytes
+  are waiting, an empty pane continues to show **Reading…**
   OpenCode's `run --format json` events (`text`, `reasoning`, `tool_use` with `part.state`, `error`) and Claude
   Code's `stream-json` messages (`system` init and retries, `assistant` text, thinking and tool
   calls, failed `tool_result`s, `result`) are shown as answer text, quiet tool lines and warnings.
@@ -445,9 +449,7 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   exit codes, with up to 300 characters of output plus an ellipsis. Each file change gets an
   **Edited** line with its path and kind. Searches, to-do items, MCP calls and errors have their
   own lines. The repeated unrecognized-setting warning is skipped. Thread and turn boundaries
-  are quiet, like OpenCode's step boundaries. The MCP task card takes its worker and effort from
-  the launch call and its four-line result preview and reported status from the session transcript.
-  The Workers tab takes status, in-flight tool and last tool from the bridge's job-state JSON.
+  are quiet, like OpenCode's step boundaries.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
 - **Cancel** (after a confirm whose Enter is Cancel): reads the job's file again, and refuses

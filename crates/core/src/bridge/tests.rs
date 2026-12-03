@@ -332,7 +332,8 @@ fn a_large_log_checks_its_opening_format_before_rendering_its_tail() {
     let t = TempDir::new("bridge-codex-large");
     let path = t.0.join("job_a_1.jsonl");
     let head = "{\"type\":\"thread.started\",\"thread_id\":\"test\"}\n";
-    let padding = " ".repeat(log::START as usize);
+    // The opening record is outside even the extended window.
+    let padding = " ".repeat(log::MAX_LINE + log::START as usize);
     let message = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done\"}}\n";
     put(&path, &format!("{head}{padding}\n{message}"));
     let mut tail = Tail::new(&path);
@@ -343,6 +344,46 @@ fn a_large_log_checks_its_opening_format_before_rendering_its_tail() {
     tail.read().unwrap();
     assert!(tail.entries.is_empty());
     assert_eq!(tail.empty_message(), "No readable output.");
+}
+
+#[test]
+fn a_cold_codex_tail_shows_a_large_final_command_and_the_preceding_records() {
+    let t = TempDir::new("bridge-cold-codex");
+    let path = t.0.join("job_a_1.jsonl");
+    let mut stream = String::new();
+    for i in 0..12 {
+        let event = json!({"type":"item.completed","item":{"type":"agent_message","text":format!("message {i}")}});
+        stream.push_str(&format!("{event}\n"));
+    }
+    let command = json!({"type":"item.completed","item":{"type":"command_execution","command":"cargo test",
+        "aggregated_output":"x".repeat(400 * 1024),"exit_code":0,"status":"completed"}});
+    stream.push_str(&format!("{command}\n"));
+    put(&path, &stream);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert!(!tail.behind() && tail.cut);
+    assert_eq!(tail.entries.len(), 9, "seven agent messages and the two entries for the command");
+    assert_eq!(tail.entries[0].text, "message 5");
+    assert_eq!((&*tail.entries[7].title, &*tail.entries[7].text), ("Exit 0", "cargo test"));
+    assert_eq!(tail.entries[8].title, "Output");
+    assert_eq!(tail.entries[8].text, "x".repeat(300) + "…");
+}
+
+#[test]
+fn a_cold_tail_keeps_the_record_starting_at_or_straddling_the_nominal_offset() {
+    let t = TempDir::new("bridge-cold-boundary");
+    let path = t.0.join("job_a_1.jsonl");
+    for inside in [0, 13] {
+        let first = text_line("first");
+        let last = text_line("last").repeat(8);
+        let padding = " ".repeat(log::START as usize + inside - first.len() - last.len());
+        put(&path, &format!("{}{first}{padding}{last}", text_line("outside")));
+        let mut tail = Tail::new(&path);
+        assert!(tail.read().unwrap() && tail.cut);
+        assert_eq!(tail.entries.len(), 9, "nominal offset is {inside} bytes into the first record");
+        assert_eq!(tail.entries[0].text, "first");
+        assert_eq!(tail.entries.back().unwrap().text, "last");
+    }
 }
 
 #[test]

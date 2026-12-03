@@ -134,6 +134,7 @@ impl Output {
             return true;
         };
         let message = match &result {
+            Ok(_) if behind && tail.entries.is_empty() => "Reading…".into(),
             Ok(_) => tail.empty_message().to_owned(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => "No output yet.".into(),
             Err(e) => e.to_string(),

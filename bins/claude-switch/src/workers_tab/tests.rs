@@ -139,6 +139,30 @@ fn an_empty_read_finishes_and_the_next_poll_can_show_codex_output() {
 }
 
 #[test]
+fn a_cold_output_stays_reading_until_its_first_large_record_is_complete() {
+    let scratch = crate::testing::Scratch::created("cs-workers-large-log");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let event = serde_json::json!({"type":"item.completed","item":{"type":"command_execution","command":"build",
+        "aggregated_output":"x".repeat(log::STEP + 1),"exit_code":0,"status":"completed"}});
+    std::fs::write(scratch.join("job_k3x_5-lint.jsonl"), format!("{event}\n")).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_ref().unwrap();
+    assert!(output.entries.is_empty() && output.tail.as_ref().unwrap().behind());
+    assert_eq!(output.empty_message, "Reading…");
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_ref().unwrap();
+    assert_eq!(output.entries[0].title, "Exit 0");
+    assert_eq!(output.entries[1].title, "Output");
+    assert!(!output.cut && !output.tail.as_ref().unwrap().behind());
+}
+
+#[test]
 fn cancel_asks_first_refuses_a_queued_job_plainly_and_the_demo_ends_nothing() {
     let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     st.start_demo_workers();
