@@ -756,9 +756,7 @@ impl Goal {
             Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
             Status::Paused(Paused::Mcp) => Some("a background task has not reported; resume after it finishes".into()),
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
-            Status::Paused(Paused::StillWaiting) => {
-                Some(format!("still waiting after {} nudges", waiting::LIMIT))
-            }
+            Status::Paused(Paused::StillWaiting) => Some(format!("still waiting after {} nudges", waiting::LIMIT)),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
             Status::Paused(Paused::Unsettled(why)) => {
                 Some(format!("the turn's status could not be read, the screen did not settle: {why}"))
