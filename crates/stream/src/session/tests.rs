@@ -777,3 +777,30 @@ fn an_unreadable_request_or_turn_end_is_said() {
     assert!(s.turn().is_none());
     assert_eq!(s.phase(), Phase::Idle);
 }
+
+/// Switch's own messages (a goal's reminder, a handover's step) never come back into the user's
+/// box, by a Stop, a refused version or the end, and their bubbles offer no Cancel or Send now
+/// (review, 2026-12-03: Stop and Cancel still gave them back).
+#[test]
+fn switchs_own_messages_are_never_given_back() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("mine, queued".into()), t0()).unwrap();
+    s.say_own("g1".into(), Content::Text("a goal's reminder".into()), t0()).unwrap();
+    s.take_outbox();
+    assert!(!s.cancel_message("g1", t0()), "no Cancel for Switch's own");
+    assert!(s.take_outbox().is_empty());
+    assert!(s.queued().any(|m| m.uuid == "g1" && m.own), "it still shows as queued");
+    let stop = s.stop(t0()).unwrap();
+    let events = s.feed(parse(&reply(&stop, r#"{"still_queued":[],"cancelled":["u2","g1"]}"#)), t0());
+    assert!(events.contains(&Event::PutBack { texts: vec!["mine, queued".into()] }), "{events:?}");
+    assert!(s.sent().iter().all(|m| m.uuid == "u1"), "both cancelled ones are gone");
+    // Held while starting, then a version refused: only the user's text comes back.
+    let mut s = Session::new(Some("s1".into()));
+    s.take_outbox();
+    s.say_own("g2".into(), Content::Text("a goal's reminder".into()), t0()).unwrap();
+    s.say("u3".into(), Content::Text("typed".into()), t0()).unwrap();
+    assert_eq!(s.take_held(), ["typed"]);
+    assert!(s.sent().is_empty());
+}

@@ -51,6 +51,11 @@ pub trait Link: Send {
     }
     /// The newest part of stderr.
     fn stderr(&self) -> String;
+    /// The reader reached the end of stdout and handed over every line before it: once the
+    /// process is gone, a drain after this saw all it wrote.
+    fn closed(&self) -> bool {
+        true
+    }
     /// When the process last wrote any line, a quiet one too (a keep-alive is dropped in the
     /// reader, never handed over, but shows the process is alive).
     fn heard(&self) -> Option<std::time::Instant> {
@@ -259,6 +264,10 @@ impl Link for Child {
 
     fn heard(&self) -> Option<std::time::Instant> {
         *self.shared.heard.lock().expect("heard lock")
+    }
+
+    fn closed(&self) -> bool {
+        self.shared.stdout_closed.load(Ordering::SeqCst)
     }
 
     fn stderr(&self) -> String {

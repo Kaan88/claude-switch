@@ -793,7 +793,9 @@ fn cancel_or_choosing_chat_again_forgets_the_switch() {
 fn stop_then_switch_waits_for_both_the_turn_and_the_text_stop_returns() {
     let (mut app, fake, _) = switch_during_turn();
     let now = Instant::now();
-    assert!(say_text(tab(&mut app), now, "queued text".into()));
+    // A message the user typed into the running turn (Switch's own are never given back).
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("queued text");
+    AppState::chat_send(tab(&mut app), now, false);
     let queued = says(&fake).remove(0).0;
     crate::dialogs::click(&mut app, now, crate::dialogs::STOP_AND_SWITCH, 0.0);
     let request = fake
@@ -2105,4 +2107,61 @@ fn the_protocol_log_counts_incoming_bytes() {
     let st = tab(&mut app).stream.as_ref().unwrap();
     let reply = st.log.entries().find(|e| !e.outgoing).expect("the initialize reply");
     assert!(reply.bytes > 50, "{reply:?}");
+}
+
+/// The process's end wakes the window as soon as it is gone, possibly before the reader handed
+/// over its last lines: a message Claude Code had taken (its `init` named it) went back into the
+/// box (review, 2026-12-03). The end waits for the end of stdout, and for at most
+/// `EXIT_DRAIN` when a program the process started holds it open.
+#[test]
+fn the_end_waits_for_the_last_lines_before_giving_anything_back() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let now = Instant::now();
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("taken");
+    AppState::chat_send(tab(&mut app), now, false);
+    let uuid = says(&fake)[0].0.clone();
+    fake.hold_stdout(true);
+    fake.end(Some(1));
+    drain_at(&mut app, now);
+    assert!(!tab(&mut app).stream.as_ref().unwrap().ended, "its last lines may still come");
+    // The line naming the message arrives, then the end of stdout.
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{uuid}"]}}"#));
+    fake.hold_stdout(false);
+    drain_at(&mut app, now);
+    let t = tab(&mut app);
+    assert!(t.stream.as_ref().unwrap().ended);
+    assert_eq!(t.pane.as_ref().unwrap().chat.editor.text, "", "it was taken: nothing comes back");
+    // A program holding stdout for ever: the end is taken after the wait, and the text back.
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("not taken");
+    AppState::chat_send(tab(&mut app), now, false);
+    fake.hold_stdout(true);
+    fake.end(Some(1));
+    drain_at(&mut app, now);
+    assert!(!tab(&mut app).stream.as_ref().unwrap().ended);
+    drain_at(&mut app, now + crate::stream_tab::EXIT_DRAIN);
+    let t = tab(&mut app);
+    assert!(t.stream.as_ref().unwrap().ended);
+    assert_eq!(t.pane.as_ref().unwrap().chat.editor.text, "not taken");
+}
+
+/// Past the leave wait the hang rule's kill is asked once, not again on every drain while the
+/// process is still going (review, 2026-12-03).
+#[test]
+fn the_hang_rules_kill_is_asked_once() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    fake.hang();
+    let now = Instant::now();
+    let st = tab(&mut app).stream.as_mut().unwrap();
+    st.leave(now);
+    let late = now + crate::stream_tab::LEAVE_WAIT;
+    st.poll_leave(now);
+    assert_eq!(fake.kills(), 0);
+    for k in 0..3 {
+        st.poll_leave(late + std::time::Duration::from_secs(k));
+    }
+    assert_eq!(fake.kills(), 1);
 }

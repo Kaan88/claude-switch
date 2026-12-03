@@ -439,7 +439,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let texts = self.sent.iter().filter(|s| uuids.contains(&s.uuid)).map(|s| s.text.clone()).collect();
+        let texts = self.sent.iter().filter(|s| uuids.contains(&s.uuid) && !s.own).map(|s| s.text.clone()).collect();
         self.sent.retain(|s| !uuids.contains(&s.uuid));
         texts
     }
@@ -537,8 +537,11 @@ impl Session {
             return None;
         }
         let turn = self.turn.is_some();
+        // Switch's own messages are not the user's to take back or hurry: their bubbles offer
+        // neither (review, 2026-12-03).
         self.sent.iter_mut().find(|s| {
             s.uuid.eq_ignore_ascii_case(uuid)
+                && !s.own
                 && !s.asked
                 && (s.state == SentState::Queued || s.state == SentState::Written && turn)
         })
@@ -665,7 +668,8 @@ impl Session {
             STOP_REPLY_TIME,
             now,
         );
-        let texts = self.sent.iter().map(|s| (s.uuid.clone(), s.text.clone())).collect();
+        // Only the user's own texts come back into the box; Switch's are cancelled, not given back.
+        let texts = self.sent.iter().filter(|s| !s.own).map(|s| (s.uuid.clone(), s.text.clone())).collect();
         let asks = self.asks.iter().filter(|a| a.agent_id.is_none()).map(|a| a.request_id.clone()).collect();
         if let Some(p) = self.pending.last_mut() {
             p.cancels = true;
@@ -1201,7 +1205,7 @@ impl Session {
                     p.texts
                         .iter()
                         .map(|(uuid, text)| (uuid, text))
-                        .chain(self.sent.iter().map(|s| (&s.uuid, &s.text)))
+                        .chain(self.sent.iter().filter(|s| !s.own).map(|s| (&s.uuid, &s.text)))
                         .find(|(uuid, _)| uuid.eq_ignore_ascii_case(id))
                         .map(|(_, text)| text.clone())
                 })

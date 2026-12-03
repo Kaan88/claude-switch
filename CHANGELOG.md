@@ -24,7 +24,8 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   its window and ends those as it does for a closed tab, which can take up to 12 seconds.
 - **A message is never lost when Claude Code ends.** If Claude Code ends before it takes a message
   (one sent while it started, or one waiting behind a running turn), the text goes back into the
-  message box, before anything you typed since.
+  message box, before anything you typed since. A message Claude Code had already taken does not
+  come back, and Switch's own messages (a goal's reminder) never go into your box.
 - If Claude Code does not answer when it starts, Send now keeps your message in the box and says
   why. Before, the message waited with no notice.
 - When Claude Code ends by itself, the tab now says so at once. Before, the next message could go

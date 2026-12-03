@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 
 /// How long a clean end may take before what is left is ended (docs/JSON-MODE.md, "Ending").
 pub const LEAVE_WAIT: Duration = Duration::from_secs(8);
+/// After the process is gone, how long the window waits for the reader to hand over the last
+/// lines it wrote before taking the end (a program it started can hold stdout open for ever).
+pub const EXIT_DRAIN: Duration = Duration::from_secs(2);
 /// How long Switch, its window closed, waits at quit for its JSON tabs' processes to be gone:
 /// the clean end's wait, then the hang rule (docs/JSON-MODE.md, "Ending").
 pub const QUIT_WAIT: Duration = Duration::from_secs(12);
@@ -161,6 +164,12 @@ pub struct StreamTab {
     pub ended: bool,
     /// The thread that ends the process (a closed tab's, or every tab's at quit) was started.
     end_started: bool,
+    /// The hang rule's kill was asked for: once per tab (review, 2026-12-03: a kill that does not
+    /// wait left the process running a moment, and each drain asked again, each time with a
+    /// thread that lists and ends windowless programs).
+    kill_sent: bool,
+    /// When the process was first seen gone while its stdout had not reached its end.
+    pub exit_seen: Option<Instant>,
     /// stdin was closed at this moment: past [`LEAVE_WAIT`] the rest is ended.
     pub leaving: Option<Instant>,
     /// When the session's timers are next looked at without news from the process.
@@ -218,6 +227,8 @@ impl StreamTab {
             first,
             ended: false,
             end_started: false,
+            kill_sent: false,
+            exit_seen: None,
             leaving: None,
             next_check: None,
             waiting: None,
@@ -240,6 +251,8 @@ impl StreamTab {
             first,
             ended: false,
             end_started: false,
+            kill_sent: false,
+            exit_seen: None,
             leaving: None,
             next_check: None,
             waiting: Some(Box::new(Waiting { spawn, folder, asked: false })),
@@ -299,9 +312,23 @@ impl StreamTab {
     /// Ends what is left once the clean end took too long: Claude Code, then what it started
     /// that has no window.
     pub fn poll_leave(&mut self, now: Instant) {
-        if self.leaving.is_some_and(|at| now.duration_since(at) >= LEAVE_WAIT) && self.link.running() {
+        if !self.kill_sent && self.leaving.is_some_and(|at| now.duration_since(at) >= LEAVE_WAIT) && self.link.running()
+        {
+            self.kill_sent = true;
             self.link.kill();
         }
+    }
+
+    /// The process is gone and every line it wrote was read: its end can be taken. A gone
+    /// process whose stdout has not reached its end yet gets [`EXIT_DRAIN`] for its last lines
+    /// (review, 2026-12-03: the process's own wake came first, and a message it had already
+    /// taken went back into the box). `closed` is read before the drain that precedes this call.
+    pub fn gone(&mut self, closed: bool, now: Instant) -> bool {
+        if self.link.running() {
+            return false;
+        }
+        let since = *self.exit_seen.get_or_insert(now);
+        closed || now.duration_since(since) >= EXIT_DRAIN
     }
 }
 
@@ -1005,7 +1032,11 @@ impl AppState {
             .filter(|st| {
                 st.waiting.is_none()
                     && !st.ended
-                    && (!st.session.at_rest() || st.switch_when_idle || st.derived.is_some() || st.leaving.is_some())
+                    && (!st.session.at_rest()
+                        || st.switch_when_idle
+                        || st.derived.is_some()
+                        || st.leaving.is_some()
+                        || st.exit_seen.is_some())
             })
             .filter_map(|st| st.next_check)
             .min()

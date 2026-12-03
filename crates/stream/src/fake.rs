@@ -17,6 +17,12 @@ struct FakeState {
     ended: Option<Option<i32>>,
     left: bool,
     killed: bool,
+    kills: usize,
+    /// Its stdout is still open (a program it started holds it): lines may still come.
+    open: bool,
+    /// Neither stdin's close nor a kill ends it at once (a hung process; a real kill is asked,
+    /// not waited for).
+    hangs: bool,
 }
 
 impl Fake {
@@ -57,6 +63,21 @@ impl Fake {
     pub fn was_killed(&self) -> bool {
         self.state.lock().expect("state").killed
     }
+
+    /// How many times it was asked to end.
+    pub fn kills(&self) -> usize {
+        self.state.lock().expect("state").kills
+    }
+
+    /// Its stdout stays open (`true`) or reaches its end (`false`).
+    pub fn hold_stdout(&self, open: bool) {
+        self.state.lock().expect("state").open = open;
+    }
+
+    /// It hangs: closing stdin does not end it, and a kill takes a while.
+    pub fn hang(&self) {
+        self.state.lock().expect("state").hangs = true;
+    }
 }
 
 impl Link for Fake {
@@ -91,13 +112,22 @@ impl Link for Fake {
     fn leave(&self) {
         let mut s = self.state.lock().expect("state");
         s.left = true;
-        s.ended.get_or_insert(Some(0));
+        if !s.hangs {
+            s.ended.get_or_insert(Some(0));
+        }
     }
 
     fn kill(&self) {
         let mut s = self.state.lock().expect("state");
         s.killed = true;
-        s.ended.get_or_insert(Some(1));
+        s.kills += 1;
+        if !s.hangs {
+            s.ended.get_or_insert(Some(1));
+        }
+    }
+
+    fn closed(&self) -> bool {
+        !self.state.lock().expect("state").open
     }
 
     fn stderr(&self) -> String {

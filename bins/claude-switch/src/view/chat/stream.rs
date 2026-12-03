@@ -145,6 +145,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
     let mut rename = None;
     st.flush();
     let mut events = Vec::new();
+    // Read before the drain: the reader marks the end of stdout only after its last line, so a
+    // drain after that saw every line the process wrote before it was gone.
+    let closed = st.link.closed();
     for (line, bytes) in st.link.drain_sized() {
         st.log.incoming(&line, bytes);
         events.extend(st.session.feed(line, now));
@@ -156,7 +159,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
     }
     events.extend(st.session.tick(now));
     st.poll_leave(now);
-    if !st.ended && !st.link.running() {
+    if !st.ended && st.gone(closed, now) {
         st.ended = true;
         let code = st.link.exit_code();
         events.extend(st.session.ended(code));
@@ -343,7 +346,8 @@ pub(super) fn sync_queued(chat: &mut super::Chat, session: &Session) -> bool {
             uuid: s.uuid.clone(),
             text: s.text.clone(),
             picture: s.picture,
-            asked: s.asked,
+            // Switch's own message (a goal's reminder) shows, but offers no Cancel or Send now.
+            asked: s.asked || s.own,
         })
         .collect();
     let send_now = session.can_send_now();

@@ -529,7 +529,12 @@ Rules it holds:
   messages held while starting, and those written but not started by a turn (queued, or not
   confirmed yet), go back into the box before any draft, as a Stop's cancelled ones do. A message a
   turn started with is in the conversation already; Switch's own (a goal's reminder, a handover's
-  step) are not the user's. Their bubbles go.
+  step) are not the user's. Their bubbles go. The end is taken only once the reader reached the end
+  of stdout, so the lines written just before the exit (an `init` naming the message, its
+  `result`) are read first; a program the process started can hold stdout open, so after 2 s the
+  end is taken anyway (second review, 2026-12-03: a message Claude Code had taken came back).
+- **Switch's own messages are never given back**, by a Stop, a refused version or the end, and
+  their bubbles offer no Cancel or Send now (second review, 2026-12-03).
 - **After `initialize` got no answer in its time** a Send is refused with its reason and the text
   stays in the box (before, later Sends were held with no word). A late answer still starts the
   tab.
@@ -552,7 +557,8 @@ Rules it holds:
   only until it is answered.
 - `leave()` closes stdin; `kill()` follows the hang rule of section 2. `kill()` never waits on the
   window's thread: it asks the process to end and leaves the rest (waiting for it, the windowless
-  programs) to a thread of its own; the thread that ends a closed tab waits (`kill_and_wait`).
+  programs) to a thread of its own; the thread that ends a closed tab waits (`kill_and_wait`). The
+  hang rule asks it once per tab, not on every look while the process is still going.
 - A thread waits on the process itself and wakes the window when it ends (review, 2026-12-03): the
   end of stdout can come before the process is gone, or never (a program it started holds the
   pipe), and a tab at rest looked at nothing by itself, so a Send went to a dead pipe.
@@ -1215,7 +1221,8 @@ not record it). **Never tried in the running app.**
   without an error (`Allowed`); `permission-deny` and `plan` need every denial's result to be an
   error carrying its words, a plain No to have stopped its turn and one with a reason to have let
   the model go on (`Denied`); `question` needs each call's result to name every answer
-  (`Answered`); `picture` needs a turn's result to say "red", the picture's colour (`Says`). Each
+  (`Answered`); `picture` needs a turn's result to say "red", the picture's colour, as a word of
+  its own and with nothing saying the picture could not be seen (`Says`; "shared" passed at first). Each
   is read from the recording by the call's `tool_use_id` (`compat::answers`), and a fixture
   changed to show the feature failing fails (`a_recording_where_the_feature_failed_fails_its_
   expectations`).
