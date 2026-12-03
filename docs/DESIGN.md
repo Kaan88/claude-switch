@@ -776,6 +776,12 @@ not yet routed, marked seen or restored.
 
 Session view has six pages over the incremental transcript reader: Conversation, Tasks, Agents,
 Shells, Files and Outputs. Agents is the same list of cards as in Chat's panel.
+In both views, a tab with active work shows an accent-filled badge with the running count and
+the total, such as **3 / 12**. Tasks counts in-progress rows. Agents counts running and waiting
+agents, active MCP tasks and active Ultracode workflows, once per card. Shells counts running
+background shells. The counts update with the rows, including changes reported by the terminal
+agent list or the parent process. The tabs wrap when the badges need more room. After the last
+item ends, the usual total returns. Files and Outputs always use their ordinary totals.
 In Chat's panel the first tab with something in it shows until the user picks one, and a panel asked
 for by the Shells chip below 900 px stays while another tab is shown. Chat shows the same five beside the conversation in its Details panel. Conversation
 opens on the newest messages and follows appends until the user scrolls back; Jump to latest resumes

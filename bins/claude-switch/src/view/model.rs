@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use claude_switch_core::transcript::{
-    Changes, Item, ItemId, ItemKind, NoticeKind, Picture, Reader, Subagent, Task, ToolState,
+    Changes, Item, ItemId, ItemKind, NoticeKind, Picture, Reader, Subagent, Task, TaskStatus, ToolState,
 };
 use mdshared_text::image::Image;
 use mdshared_ui::thumbs::MemoryCache;
@@ -237,7 +237,16 @@ enum Event {
     Error(Option<String>),
 }
 
+#[derive(Default)]
+pub(super) struct RunningCounts {
+    pub tasks: usize,
+    /// Agents, MCP tasks and workflow runs each have one card.
+    pub agents: usize,
+    pub shells: usize,
+}
+
 pub struct Model {
+    pub(super) running: RunningCounts,
     pub items: BTreeMap<ItemId, Item>,
     pub groups: Vec<Group>,
     pub agents: Vec<Subagent>,
@@ -366,6 +375,7 @@ impl Model {
         });
         Self {
             items: Default::default(),
+            running: RunningCounts::default(),
             groups: vec![],
             agents: vec![],
             agent_roster: 0,
@@ -438,6 +448,7 @@ impl Model {
                         }
                         self.output_list = outputs::latest(&self.outputs);
                     }
+                    let agents_changed = u.agents.is_some() || u.mcp_tasks.is_some() || u.workflows.is_some();
                     if let Some(tasks) = u.mcp_tasks {
                         self.mcp_knowledge.learn(&tasks);
                         self.mcp_tasks = tasks;
@@ -453,6 +464,7 @@ impl Model {
                     }
                     if let Some(shells) = u.shells {
                         self.shells = shells;
+                        self.refresh_running_shells();
                         self.shell_tails.retain(|id, _| self.shells.iter().any(|s| s.tool == *id));
                     }
                     for (id, files) in u.files {
@@ -478,7 +490,11 @@ impl Model {
                     if let Some(agents) = u.agents {
                         self.replace_agents(agents);
                     }
+                    if agents_changed {
+                        self.refresh_running_agents();
+                    }
                     if let Some(tasks) = u.tasks {
+                        self.running.tasks = tasks.iter().filter(|task| task.status == TaskStatus::InProgress).count();
                         self.tasks = tasks;
                     }
                     self.has_earlier = u.earlier;
@@ -570,6 +586,8 @@ impl Model {
             return false;
         }
         self.parent = parent;
+        self.refresh_running_agents();
+        self.refresh_running_shells();
         self.revision += 1;
         true
     }
@@ -584,6 +602,7 @@ impl Model {
             return false;
         }
         self.listed = listed;
+        self.refresh_running_agents();
         self.revision += 1;
         true
     }
@@ -660,9 +679,14 @@ impl Model {
         self.markdown.take()
     }
 
-    /// The background shells running now ([`shell_running`](Self::shell_running)).
-    pub(super) fn running_shells(&self) -> usize {
-        self.shells.iter().filter(|shell| self.shell_running(shell)).count()
+    fn refresh_running_agents(&mut self) {
+        self.running.agents = self.agents.iter().filter(|a| self.agent_status(a).active()).count()
+            + self.mcp_tasks.iter().filter(|t| self.mcp_running(t)).count()
+            + self.workflows.iter().filter(|w| self.workflow_running(w)).count();
+    }
+
+    fn refresh_running_shells(&mut self) {
+        self.running.shells = self.shells.iter().filter(|shell| self.shell_running(shell)).count();
     }
 
     /// A shell with no end recorded runs only while the Claude Code that started it can still

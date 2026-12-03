@@ -5,7 +5,6 @@ use std::time::Instant;
 use claude_switch_core::transcript::TaskStatus;
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap, mix};
 use mdshared_ui::glyph;
-use mdshared_ui::layout::{Flex, Item};
 use mdshared_ui::theme::Palette;
 
 use super::{Details, Hit, Key, Model, Part, Side, plan_update, task_key, task_status};
@@ -14,7 +13,7 @@ use crate::view::agent_card::{self, Card, Entry};
 use crate::view::chat::Control;
 use crate::view::look;
 use crate::view::scroll::{GUTTER, Scrollbar};
-use crate::view::segment::{Segment, State};
+use crate::view::segment::{Segment, State, wrapped_rects};
 use crate::view::text::TextLayout;
 
 pub(super) const ROW: f32 = 26.0;
@@ -171,23 +170,13 @@ impl Details {
         hits: &mut Vec<(Rect, Target)>,
     ) {
         let m = f.model;
-        let tabs = [
-            (Side::Tasks, "Tasks", Some(m.tasks.len())),
-            (Side::Agents, "Agents", Some(m.agents.len() + m.mcp_tasks.len() + m.workflows.len())),
-            (Side::Shells, "Shells", Some(m.shells.len())),
-            (Side::Files, "Files", self.file_count(m)),
-            (Side::Outputs, "Outputs", Some(m.output_list.len())),
-        ]
-        .map(|(side, label, count)| (side, Segment::new(p, label, count)));
-        let row = f.area.inset(8.0);
-        let wants = tabs.each_ref().map(|(_, tab)| tab.width() + 6.0);
-        // Wrap five tabs as three and two when there is room.
-        let fits = wants.iter().sum::<f32>() + 2.0 * (tabs.len() - 1) as f32 <= row.w;
-        let items = wants.map(|want| {
-            let width = if fits { want } else { want.max(row.w / 4.0) };
-            Item::fixed(width).grow(width).shrink(1.0).cross(29.0)
+        let files = self.file_count(m);
+        let tabs = [Side::Tasks, Side::Agents, Side::Shells, Side::Files, Side::Outputs].map(|side| {
+            let (label, count) = side.tab(m, files);
+            (side, Segment::new(p, label, count))
         });
-        let rects = Flex::row().gap(2.0).line_gap(2.0).wrap(true).snap(p.px()).layout(row, &items);
+        let row = f.area.inset(8.0);
+        let rects = wrapped_rects(row, p.px(), &tabs);
         let extra = rects.last().map_or(0.0, |r| r.y - row.y);
         for ((side, tab), r) in tabs.into_iter().zip(rects) {
             let target = Target::Chat(Control::SideTab(side));
@@ -598,10 +587,7 @@ impl Details {
                 self.side_lines(&mut out, p, f, width, Side::Tasks);
             }
         }
-        let running = m.agents.iter().filter(|a| m.agent_status(a).active()).count()
-            + m.running_shells()
-            + m.mcp_tasks.iter().filter(|t| m.mcp_running(t)).count()
-            + m.workflows.iter().filter(|w| m.workflow_running(w)).count();
+        let running = m.running.agents + m.running.shells;
         let background = m.agents.len() + m.shells.len() + m.mcp_tasks.len() + m.workflows.len();
         if background > 0 {
             let note = if running > 0 { format!("{running} running") } else { background.to_string() };

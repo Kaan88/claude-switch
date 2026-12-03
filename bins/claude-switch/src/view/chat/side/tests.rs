@@ -198,13 +198,15 @@ fn a_shell_an_earlier_claude_code_started_is_not_running() {
         end_ms: None,
     };
     m.shells = vec![shell(20, 5_000), shell(10, 1_000)];
+    m.set_agent_parent(Parent::Running(0));
+    assert_eq!(m.running.shells, 2, "both shells started under this process");
     m.set_agent_parent(Parent::Unverified);
-    assert_eq!(m.running_shells(), 2, "nothing says the process changed");
+    assert_eq!(m.running.shells, 2, "nothing says the process changed");
     m.set_agent_parent(Parent::Running(4_000));
-    assert_eq!(m.running_shells(), 1, "the dev server of the Claude Code before");
+    assert_eq!(m.running.shells, 1, "the dev server of the Claude Code before");
     assert!(m.shell_running(&m.shells[0]) && !m.shell_running(&m.shells[1]));
     m.set_agent_parent(Parent::Exited);
-    assert_eq!(m.running_shells(), 0);
+    assert_eq!(m.running.shells, 0);
     m.set_agent_parent(Parent::Running(4_000));
     m.revision += 1;
     let mut details = Details::default();

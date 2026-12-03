@@ -22,7 +22,7 @@ use super::links::NamedFile;
 use super::model::{Follow, Group, Model};
 use super::outputs::{Destination, Output};
 use super::scroll;
-use super::segment::{Segment, State};
+use super::segment::{Segment, State, wrapped_rects};
 use super::working::{Footer, Turn};
 pub use markdown::{Panel, Reading};
 use rows::{HEAD, Id, Row, Rows, Style, Tone};
@@ -73,6 +73,8 @@ enum Action {
 pub struct Ui {
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
+    /// Extra height of the Session tab strip when running badges wrap.
+    pub(super) session_tabs_extra: f32,
     pub(super) cut: Cut,
     cut_top: f32,
     cut_bottom: f32,
@@ -462,32 +464,7 @@ impl Ui {
         }
         let tabs_y = area.y + 44.0;
         if !self.chat && !self.embedded {
-            let mut bx = x;
-            use super::chat::Side;
-            let tabs = [
-                (Page::Conversation, "Conversation", None),
-                (Page::Tasks, "Tasks", (width >= 365.0).then_some(m.tasks.len())),
-                (
-                    Page::Details(Side::Agents),
-                    "Agents",
-                    (width >= 365.0).then_some(m.agents.len() + m.mcp_tasks.len() + m.workflows.len()),
-                ),
-                (Page::Details(Side::Shells), "Shells", Some(m.shells.len())),
-                (Page::Details(Side::Files), "Files", self.file_count.filter(|_| width >= 365.0)),
-                (Page::Details(Side::Outputs), "Outputs", (width >= 365.0).then_some(m.output_list.len())),
-            ];
-            let needs = tabs.map(|(_, label, count)| {
-                p.measure(Face::Semibold, 12.0, label) + if count.is_some() { 29.0 } else { 4.0 }
-            });
-            let need = needs.iter().sum::<f32>();
-            for ((page, label, count), want) in tabs.into_iter().zip(needs) {
-                let w = width * want / need;
-                let r = Rect::new(bx, tabs_y, (w - 2.0).max(1.0), 29.0);
-                let segment = Segment::new(p, label, count.filter(|_| width >= need - 5.0));
-                let state = self.button_state(r, Action::Page(page), page == self.page);
-                segment.draw(p, pal, r, state);
-                bx += w;
-            }
+            self.draw_session_tabs(p, pal, Rect::new(x, tabs_y, width, 29.0), m);
         }
         if self.detail_side().is_some() {
             self.scrollbar = None;
@@ -500,7 +477,7 @@ impl Ui {
         } else if self.embedded {
             area.y + 4.0
         } else {
-            tabs_y + 38.0
+            tabs_y + self.session_tabs_extra + 38.0
         };
         // Lines above and below the conversation start where its text does.
         self.column = self.text_column(x, width);
@@ -537,7 +514,7 @@ impl Ui {
         }
         // The track must retain its length when paging or dragging toggles follow.
         let shell_count = if self.page == Page::Conversation && !self.chat && !self.embedded && m.agent.is_none() {
-            m.running_shells()
+            m.running.shells
         } else {
             0
         };
@@ -932,6 +909,54 @@ impl Ui {
     fn button(&mut self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, act: Action, selected: bool) {
         self.button_state(r, act, selected).background(p, pal, r);
         p.text_center(Face::Semibold, 12.0, r, label, if selected { pal.accent } else { pal.text });
+    }
+
+    fn draw_session_tabs(&mut self, p: &mut Painter, pal: &Palette, row: Rect, m: &Model) {
+        use super::chat::Side;
+        use Page::{Conversation, Details, Tasks};
+        let tabs = [
+            Conversation,
+            Tasks,
+            Details(Side::Agents),
+            Details(Side::Shells),
+            Details(Side::Files),
+            Details(Side::Outputs),
+        ]
+        .map(|page| {
+            let side = match page {
+                Conversation => return (page, "Conversation", None),
+                Tasks => Side::Tasks,
+                Details(side) => side,
+            };
+            let (name, count) = side.tab(m, self.file_count);
+            (page, name, count.filter(|c| c.running > 0 || side == Side::Shells || row.w >= 365.0))
+        });
+        let mut draw = |p: &mut Painter, page, segment: Segment<'_>, r: Rect| {
+            let state = self.button_state(r, Action::Page(page), page == self.page);
+            segment.draw(p, pal, r, state);
+        };
+        if tabs.iter().any(|(_, _, count)| count.is_some_and(|c| c.running > 0)) {
+            let tabs = tabs.map(|(page, label, count)| (page, Segment::new(p, label, count)));
+            let rects = wrapped_rects(row, p.px(), &tabs);
+            let extra = rects.last().unwrap().y - row.y;
+            for ((page, segment), r) in tabs.into_iter().zip(rects) {
+                draw(p, page, segment, r);
+            }
+            self.session_tabs_extra = extra;
+        } else {
+            let needs = tabs.map(|(_, label, count)| {
+                p.measure(Face::Semibold, 12.0, label) + if count.is_some() { 29.0 } else { 4.0 }
+            });
+            let need = needs.iter().sum::<f32>();
+            let mut x = row.x;
+            for ((page, label, count), want) in tabs.into_iter().zip(needs) {
+                let width = row.w * want / need;
+                let segment = Segment::new(p, label, count.filter(|_| row.w >= need - 5.0));
+                draw(p, page, segment, Rect::new(x, row.y, (width - 2.0).max(1.0), row.h));
+                x += width;
+            }
+            self.session_tabs_extra = 0.0;
+        }
     }
 
     fn button_state(&mut self, r: Rect, act: Action, selected: bool) -> State {

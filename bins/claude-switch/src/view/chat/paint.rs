@@ -70,7 +70,7 @@ impl AppState {
         let chat = &mut pane.chat;
         pane.ui.set_cut(cut);
         chat.goal_line = goal;
-        chat.shell_count = pane.model.running_shells();
+        chat.shell_count = pane.model.running.shells;
         // The panel opens when it has a first section to show and closes when none is left,
         // unless the user opened or closed it. Its lists are brought up to date only while it
         // shows.

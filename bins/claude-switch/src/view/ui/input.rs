@@ -547,6 +547,59 @@ mod tests {
     use mdshared_ui::gfx::Gfx;
 
     #[test]
+    fn both_tab_strips_highlight_running_and_waiting_agents_until_the_last_one_ends() {
+        use crate::state::Target;
+        use crate::view::agent_status::{Listed, Parent};
+        use crate::view::chat::{
+            Control, Side,
+            side::{Details, Frame},
+        };
+        use crate::view::model::Source;
+        use claude_switch_core::transcript::Subagent;
+        use mdshared_ui::theme::{DARK, LIGHT};
+
+        let demo = crate::demo::Transcript::new_empty().unwrap();
+        let mut model = Model::new(Source::File(demo.path().into()), demo.cwd().into(), || {});
+        model.agents = (0..12).map(|i| Subagent { id: i.to_string(), waiting: i == 2, ..Default::default() }).collect();
+        model.set_listed([("0".into(), Listed::Running), ("1".into(), Listed::Running)].into());
+        let area = Rect::new(0.0, 0.0, 330.0, 400.0);
+        let details = Details::default();
+        let mut ui = Ui::default();
+        let mut gfx = Gfx::new();
+        for (parent, expected) in [(Parent::Running(0), "3 / 12"), (Parent::Exited, "12")] {
+            model.set_agent_parent(parent);
+            assert_eq!(Side::Agents.tab(&model, None).1.unwrap().text(), expected);
+            let running = model.running.agents > 0;
+            for pal in [&DARK, &LIGHT] {
+                for chat in [true, false] {
+                    let mut bmp = Bitmap::new(330, 400);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    let hit = if chat {
+                        let mut frame = Frame::page(7, area, Side::Tasks, &model, demo.cwd(), None);
+                        let mut hits = Vec::new();
+                        details.draw_tabs(&mut p, pal, &mut frame, None, &mut hits);
+                        hits.into_iter().find(|(_, t)| *t == Target::Chat(Control::SideTab(Side::Agents))).unwrap().0
+                    } else {
+                        ui.draw(&mut p, pal, area, &mut model, (-1.0, -1.0), Instant::now(), false);
+                        assert_eq!(ui.session_tabs_extra > 0.0, running, "narrow Session view wraps the running badge");
+                        ui.hits.iter().find(|(_, a)| *a == Action::Page(Page::Details(Side::Agents))).unwrap().0
+                    };
+                    // A filled badge leaves a band of accent pixels inside the unselected tab.
+                    let [r, g, b] = pal.accent;
+                    let y = (hit.cy() - 5.0) as usize;
+                    let accent = (hit.x.ceil() as usize..hit.right() as usize)
+                        .filter(|x| {
+                            let i = 4 * (y * bmp.width as usize + x);
+                            bmp.pixels[i..i + 3] == [b, g, r]
+                        })
+                        .count();
+                    assert_eq!(accent > 15, running, "{expected}, chat={chat}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_lost_pointer_ends_the_divider_thumb_and_selection_drags_and_keeps_the_divider() {
         use mdshared_ui::splitter::Axis;
         let mut ui = Ui::default();

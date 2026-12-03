@@ -478,6 +478,8 @@ fn running_cards_sort_first_then_newest_start() {
     let demo = demo();
     let mut model = model_of(&demo);
     settle(&mut model, |m| m.workflows.len() == 3);
+    let agents_badge = |m: &Model| Side::Agents.tab(m, None).1.unwrap().text();
+    assert_eq!(agents_badge(&model), "1 / 3", "one card per workflow, including its nested agents");
     model.agents = vec![
         Subagent {
             id: "busy".into(),
@@ -498,6 +500,7 @@ fn running_cards_sort_first_then_newest_start() {
     task.start_ms = Some(now_ms() - 800_000);
     model.mcp_tasks.push(task);
     model.set_listed([("busy".into(), crate::view::agent_status::Listed::Running)].into());
+    assert_eq!(agents_badge(&model), "3 / 6", "the running agent, workflow and MCP cards");
     model.revision += 1;
     let mut details = Details::default();
     let hits = draw(&mut details, &model, Side::Agents, false, 1200);
@@ -517,4 +520,30 @@ fn running_cards_sort_first_then_newest_start() {
     assert!(matches!(order[..3], [Entry::Agent(0), Entry::Flow { .. }, Entry::Mcp(0)]));
     model.mcp_tasks[0].status = McpStatus::Reported;
     assert_eq!(crate::view::agent_card::mcp_status(&model.mcp_tasks[0], false).mark(), "?");
+}
+
+#[test]
+fn task_and_shell_badges_follow_transcript_updates_while_files_and_outputs_only_show_totals() {
+    let demo = crate::demo::Transcript::new_details().unwrap();
+    let mut model = model_of(&demo);
+    let mut details = Details::default();
+    details.refresh_all(&model, demo.cwd());
+    let files = details.file_count(&model);
+    let badge = |side: Side, m: &Model| side.tab(m, files).1.unwrap().text();
+    assert_eq!(badge(Side::Tasks, &model), "1 / 3");
+    assert_eq!(badge(Side::Shells, &model), "1 / 3");
+    assert!(files.unwrap() > 0 && !model.output_list.is_empty());
+    assert_eq!(badge(Side::Files, &model), files.unwrap().to_string());
+    assert_eq!(badge(Side::Outputs, &model), model.output_list.len().to_string());
+
+    let mut file = fs::OpenOptions::new().append(true).open(demo.path()).unwrap();
+    let todos: Vec<_> = model.tasks.iter().map(|t| json!({"content":t.content,"status":"completed"})).collect();
+    let done = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"done","name":"TodoWrite","input":{"todos":todos}}]}});
+    let exit = json!({"type":"user","message":{"content":"<task-notification><task-id>b7watch</task-id><status>completed</status><exit-code>0</exit-code></task-notification>"}});
+    writeln!(file, "{done}\n{exit}").unwrap();
+    settle(&mut model, |m| {
+        m.tasks.iter().all(|t| t.status == TaskStatus::Completed) && m.shells.iter().all(|s| !m.shell_running(s))
+    });
+    assert_eq!(badge(Side::Tasks, &model), "3");
+    assert_eq!(badge(Side::Shells, &model), "3");
 }

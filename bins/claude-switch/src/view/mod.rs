@@ -666,7 +666,7 @@ impl AppState {
                 for &id in pane.chat.details.visible_shells.iter().take(6) {
                     pane.model.request_shell_tail(id);
                 }
-                if pane.model.running_shells() > 0 {
+                if pane.model.running.shells > 0 {
                     if pane.chat.enabled {
                         cx.request_redraw_all();
                     } else {
@@ -747,8 +747,13 @@ impl AppState {
                 cx.wake_at(deadline);
             }
             if let Some(side) = pane.ui.detail_side() {
-                let area =
-                    mdshared_ui::gfx::Rect::new(rects.2.x, rects.2.y + 31.0, rects.2.w, (rects.2.h - 31.0).max(0.0));
+                let offset = 31.0 + pane.ui.session_tabs_extra;
+                let area = mdshared_ui::gfx::Rect::new(
+                    rects.2.x,
+                    rects.2.y + offset,
+                    rects.2.w,
+                    (rects.2.h - offset).max(0.0),
+                );
                 hits = pane.chat.details.draw(
                     p,
                     pal,

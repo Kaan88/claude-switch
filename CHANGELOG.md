@@ -4,6 +4,8 @@
 
 - Waiting goals now check back on external work such as CI. The goal line shows the local
   nudge time. Settings › Chat lets you change the 30-minute default or turn nudges off.
+- Chat and Session view now highlight the Tasks, Agents and Shells badges while work is running.
+  An Agents badge of **3 / 12** means three of the twelve cards are running or waiting.
 
 - Switch's own `/rename` after an in-place handover no longer shows as a command row in Chat;
   the confirmed session name is on the handover divider instead.
