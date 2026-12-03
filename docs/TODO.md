@@ -2540,8 +2540,29 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   before any rename; `a_split_tab_is_saved_with_its_panes…` moved onto `after_update` (add a new test
   instead).
 - `docs/DESIGN.md` still says the Claude Code lookup runs while sessions are scanned; it now starts after
-  the app check. `action-gh-release` publishes before its uploads end, so `latest/download/` can briefly
-  404 or name an exe not yet there: publish a draft, then release it.
+  the app check. (Done 2026-12-03, review B3: a release is published not as the newest and made the
+  newest after its carry, so `latest/download/` never names an exe still uploading.)
+
+## Left from the updaters review (2026-12-03, section B)
+
+Fixed on `fable-fix-updaters` (DESIGN.md, "Claude Code updates at the start" and "At the start"): B1
+(the compatibility check publishes only a check of the newest release's tag), B2 and B8 (every action
+pinned by commit), B3 (the release becomes the newest after its carry), B4 (a failed install is
+remembered for a day), B5 (a window that takes over can check), B6 (handover requests wait for Claude
+Code's update), B7 in part (a request of another protocol version is refused with a clear message),
+B8 (the mirror reads the update manifest as Switch does, redirects over https only), B9 (the restart
+keeps `--theme`). Not run: any workflow (the compatibility check, a release, the mirror on Forgejo).
+Left:
+- B1: the check of a release tag runs that tag's recorder and scripts with main's workflow; a change
+  to how the workflow calls them must be released before the daily run can use it. If that hurts, give
+  the check job a second checkout of main for the tools.
+- B5: a window that takes over the channel does not run the automatic check; it waits for Check for
+  updates or the next start.
+- B7: a newer `claude-switch.exe` still runs the old window's rollover hooks and, on the same request
+  version, its handovers; that is by design (the contracts are versioned, DESIGN.md "A window older than
+  its file"). Not seen in the running app: the refusal notice of another version.
+- B4: the failure is remembered per version, not per cause: an unwritable folder fixed by hand still
+  waits a day unless Check for updates is used.
 - `crates/stream/tests/child.rs` `quiet_lines_wake_nothing_and_wakes_are_coalesced` sleeps a fixed 2.5 s for a
   2,000-line flood with a 5 MB request; on a loaded PC (the 0.1.12 combined check) the big line had not
   arrived yet. Wait for the flood's end (the fake's exit or a last marker line) instead of a fixed sleep.
