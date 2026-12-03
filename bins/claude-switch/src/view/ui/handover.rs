@@ -9,9 +9,29 @@ use std::time::{Duration, Instant};
 const DIVIDER: f32 = 34.0;
 const ROW: f32 = 24.0;
 
+pub(in crate::view) struct Divider {
+    pub heading: String,
+    pub name: Option<String>,
+    pub source: String,
+    pub open: Option<usize>,
+}
+
+impl Divider {
+    /// Give a long continuation name the space left by the source and its Open button.
+    fn label(&self, p: &mut Painter, width: f32) -> String {
+        let suffix = format!(" · from session {}{}", self.source, if self.open.is_some() { " ·" } else { "" });
+        let Some(name) = &self.name else { return format!("{}{suffix}", self.heading) };
+        let prefix = format!("{} · renamed ", self.heading);
+        let room = width - p.measure(Face::Ui, 12.0, &prefix) - p.measure(Face::Ui, 12.0, &suffix);
+        let name = p.elide(Face::Ui, 12.0, name, room.max(0.0));
+        format!("{prefix}{name}{suffix}")
+    }
+}
+
 #[derive(Default)]
 pub(in crate::view) struct Cut {
-    pub divider: Option<(String, Option<usize>)>,
+    pub divider: Option<Divider>,
+    pub hidden: Option<[super::ItemId; 2]>,
     pub card: Option<Card>,
     pub before: bool,
     pub in_place: bool,
@@ -28,6 +48,13 @@ impl Cut {
 }
 
 impl Ui {
+    pub(in crate::view) fn set_cut(&mut self, cut: Cut) {
+        if self.cut.hidden != cut.hidden {
+            self.cache = None;
+        }
+        self.cut = cut;
+    }
+
     pub(super) fn measure_cut(&mut self, p: &mut Painter, m: &Model) {
         let show = self.chat && self.page == Page::Conversation && m.agent.is_none();
         let divider = show && !m.has_earlier && self.cut.divider.is_some();
@@ -55,11 +82,13 @@ impl Ui {
         let clip = p.clip(body);
         let mut divider_h = 0.0;
         if self.cut_top >= DIVIDER
-            && let Some((label, index)) = &self.cut.divider
+            && let Some(divider) = &self.cut.divider
         {
             divider_h = DIVIDER;
-            let w = index.map_or(0.0, |_| 44.0);
-            let text = (p.measure(Face::Ui, 12.0, label) + 2.0).min((body.w - w - 12.0).max(0.0));
+            let w = divider.open.map_or(0.0, |_| 44.0);
+            let room = (body.w - w - 12.0).max(0.0);
+            let label = divider.label(p, room - 2.0);
+            let text = (p.measure(Face::Ui, 12.0, &label) + 2.0).min(room);
             let x = body.cx() - (text + w) / 2.0;
             let cy = y + DIVIDER / 2.0;
             for (left, right) in [(body.x, x - 8.0), (x + text + w + 8.0, body.right())] {
@@ -67,12 +96,12 @@ impl Ui {
                     p.fill(Rect::new(left, cy, right - left, p.px()), pal.line);
                 }
             }
-            p.text(Face::Ui, 12.0, x, cy, label, pal.muted, text);
-            if let Some(index) = index {
+            p.text(Face::Ui, 12.0, x, cy, &label, pal.muted, text);
+            if let Some(index) = divider.open {
                 let r = Rect::new(x + text, cy - 13.0, w, 26.0);
                 p.text_center(Face::Semibold, 12.0, r, "Open", pal.accent);
                 if let Some(hit) = intersection(r, body) {
-                    self.cut_hits.push((hit, Control::OpenHandover(*index)));
+                    self.cut_hits.push((hit, Control::OpenHandover(index)));
                 }
             }
         }
@@ -184,7 +213,12 @@ mod tests {
         assert_eq!(ui.cut_deadline, None);
         assert_eq!(ui.cut_hits[0].1, Control::DismissHandover(now));
         ui.cut.card = None;
-        ui.cut.divider = Some(("Handed over at 46% · from session 211e2301".into(), Some(7)));
+        ui.cut.divider = Some(Divider {
+            heading: "Handed over at 46%".into(),
+            name: Some("Class-Compass".into()),
+            source: "211e2301".into(),
+            open: Some(7),
+        });
         draw(&mut ui, &mut model);
         assert_eq!(ui.cut_deadline, None);
         assert!(ui.cut_bottom == 0.0 && ui.cut_top == DIVIDER);
@@ -192,5 +226,10 @@ mod tests {
         model.has_earlier = true;
         draw(&mut ui, &mut model);
         assert!(ui.cut_hits.is_empty() && ui.cut_top == 0.0);
+        let divider = ui.cut.divider.as_ref().unwrap();
+        assert_eq!(
+            divider.label(&mut p, 800.0),
+            "Handed over at 46% · renamed Class-Compass · from session 211e2301 ·"
+        );
     }
 }

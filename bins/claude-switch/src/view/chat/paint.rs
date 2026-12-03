@@ -43,19 +43,27 @@ impl AppState {
                 let before = card.as_ref().is_some_and(|c| {
                     Some(c.source.as_str()) != id && c.destination.as_deref().is_some_and(|s| Some(s) == id)
                 });
+                let rename = id.and_then(|id| self.marks.handover_rename(id));
+                let hidden = rename.and_then(|r| {
+                    let model = &tab.pane.as_ref()?.model;
+                    (model.agent.is_none() && model.chat.first_rename_since(r.command) == Some(r))
+                        .then_some([claude_switch_core::transcript::ItemId { offset: r.command, block: 0 }, r.reply])
+                });
                 let divider = id.and_then(|id| self.marks.completed_handover(id)).map(|(source, percent)| {
                     let at = percent.map_or_else(String::new, |p| format!(" at {p}%"));
-                    let short: String = source.chars().take(8).collect();
-                    let open = self.by_id.get(source).copied();
-                    let separator = if open.is_some() { " ·" } else { "" };
-                    (format!("Handed over{at} · from session {short}{separator}"), open)
+                    crate::view::ui::Divider {
+                        heading: format!("Handed over{at}"),
+                        name: rename.map(|r| r.name.to_owned()),
+                        source: source.chars().take(8).collect(),
+                        open: self.by_id.get(source).copied(),
+                    }
                 });
-                crate::view::ui::Cut { card, before, divider, in_place: tab.in_place.is_some() }
+                crate::view::ui::Cut { card, before, divider, hidden, in_place: tab.in_place.is_some() }
             })
             .unwrap_or_default();
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return Rect::default() };
         let chat = &mut pane.chat;
-        pane.ui.cut = cut;
+        pane.ui.set_cut(cut);
         chat.goal_line = goal;
         chat.shell_count = pane.model.running_shells();
         // The panel opens when it has a first section to show and closes when none is left,

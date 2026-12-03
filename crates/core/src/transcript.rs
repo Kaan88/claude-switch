@@ -35,7 +35,9 @@ mod local;
 pub use local::escape_len;
 mod native_tasks;
 mod notices;
-pub use chat::{ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, ToolCard};
+pub use chat::{
+    ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, RenameConfirmation, ToolCard,
+};
 mod tail;
 mod workflow;
 mod workflow_reader;
@@ -880,7 +882,7 @@ struct View {
     /// How foreground Agent calls ended, by tool use id: from their results.
     agent_results: HashMap<String, (ItemId, AgentEnd)>,
     /// The newest slash command, for the output record that follows it.
-    last_command: Option<String>,
+    last_command: Option<(u64, String)>,
     /// The newest shell-mode row, which its output record fills.
     last_shell: Option<ItemId>,
 }
@@ -1050,7 +1052,7 @@ impl View {
             {
                 self.chat.command_started(offset);
             }
-            if self.local_record(offset, timestamp, &texts, changes) {
+            if self.local_record(offset, timestamp, value["uuid"].as_str(), &texts, changes) {
                 return;
             }
         }
@@ -1339,7 +1341,14 @@ impl View {
 
     /// Command output and shell mode as finished rows; true when the record was one of them. The CLI
     /// may write a shell command and its output as two text blocks of one record, so every block is read.
-    fn local_record(&mut self, offset: u64, timestamp: Option<&str>, texts: &[&str], changes: &mut Changes) -> bool {
+    fn local_record(
+        &mut self,
+        offset: u64,
+        timestamp: Option<&str>,
+        uuid: Option<&str>,
+        texts: &[&str],
+        changes: &mut Changes,
+    ) -> bool {
         let mut found = false;
         for (block, text) in texts.iter().enumerate() {
             let id = ItemId { offset, block };
@@ -1349,7 +1358,10 @@ impl View {
                 let args = text.split_once("<command-args>").and_then(|(_, s)| s.split_once("</command-args>"));
                 let args = args.map_or("", |(a, _)| a.trim());
                 let line = [command.0.trim(), args].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-                self.last_command = Some(one_line(&line));
+                if command.0 == "/rename" {
+                    self.chat.rename_started(offset);
+                }
+                self.last_command = Some((offset, line));
                 return false;
             }
             let Some(record) = local::parse(text) else {
@@ -1364,7 +1376,18 @@ impl View {
             let key = format!("local:{offset}:{block}");
             match record {
                 local::Local::Output { text, ansi, failed } => {
-                    let name = self.last_command.take().unwrap_or_else(|| "Command output".to_owned());
+                    let command = self.last_command.take();
+                    if let Some((at, line)) = &command
+                        && let Some(name) = line.strip_prefix("/rename ")
+                        && let Some(uuid) = uuid.filter(|u| crate::launch::validate_session_id(u).is_ok())
+                        && *at < offset
+                        && !failed
+                        && texts.len() == 1
+                        && local::rename_reply(texts[block], name)
+                    {
+                        self.chat.rename_confirmed(*at, id, name, uuid);
+                    }
+                    let name = command.map_or_else(|| "Command output".to_owned(), |(_, line)| one_line(&line));
                     let item = local::item(key, &name, String::new(), text, ansi, failed);
                     self.add(id, timestamp, item, changes);
                 }

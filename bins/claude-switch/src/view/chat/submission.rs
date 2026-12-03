@@ -2514,6 +2514,14 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
             // A command that may start a model turn counts as the new chat's first send.
             chat.first_sent |= chat.awaiting_transcript && !local_command(&line);
             if rename {
+                if let Some(request) = tab.cli_rename.as_ref().filter(|r| r.after_handover)
+                    && session.as_deref() == Some(&request.session)
+                    && line == super::rename::line(&request.name)
+                    && let Some(start) = chat.input_floor.filter(|&at| at != u64::MAX)
+                {
+                    // watermark_input measured the verified transcript immediately BEFORE this Enter.
+                    chat.handover_rename = Some(super::rename::AwaitReply::new(request, generation, start));
+                }
                 // Managed renames report only on the tab. Their owned stage guards other sends.
                 return true;
             }

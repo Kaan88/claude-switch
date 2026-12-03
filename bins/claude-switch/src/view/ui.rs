@@ -1,7 +1,7 @@
 //! The read-only session pane. Worker updates change its content; they never give it keyboard focus.
 pub(in crate::view) mod grid;
 mod handover;
-pub(super) use handover::Cut;
+pub(super) use handover::{Cut, Divider};
 mod input;
 mod markdown;
 mod paint;
@@ -686,7 +686,7 @@ impl Ui {
             };
             match self.page {
                 Page::Conversation => {
-                    r.conversation(m, &self.expanded, &self.tool_expanded);
+                    r.conversation(m, &self.expanded, &self.tool_expanded, self.cut.hidden);
                     if r.list.is_empty() && !self.chat && !self.embedded {
                         r.empty(
                             "Waiting for messages",

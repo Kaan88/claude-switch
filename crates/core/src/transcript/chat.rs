@@ -1,6 +1,8 @@
 //! Bounded Chat metadata taken from decoded transcript records, not the terminal screen.
+use super::ItemId;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Keep enough recent boundaries to distinguish a reminder's answer from a delivery that races
 /// the next Chat poll. No extra transcript read is needed.
@@ -62,9 +64,46 @@ pub struct ChatInfo {
     compacted_at: Option<u64>,
     /// A slash command typed while the CLI was at rest: its record's offset, until its output.
     command_at: Option<u64>,
+    /// Indexed by the command record, including attempts with no successful reply. A root
+    /// snapshot is also available while the reader displays a subagent. Polls share the index.
+    renames: Arc<BTreeMap<u64, Option<RenameReply>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenameReply {
+    id: ItemId,
+    name: String,
+    uuid: String,
+}
+
+/// A local rename command and its successful stdout, whoever entered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenameConfirmation<'a> {
+    pub name: &'a str,
+    pub command: u64,
+    pub reply: ItemId,
+    pub uuid: &'a str,
 }
 
 impl ChatInfo {
+    pub(super) fn rename_started(&mut self, at: u64) {
+        Arc::make_mut(&mut self.renames).entry(at).or_default();
+    }
+
+    pub(super) fn rename_confirmed(&mut self, at: u64, id: ItemId, name: &str, uuid: &str) {
+        if let Some(reply) = Arc::make_mut(&mut self.renames).get_mut(&at) {
+            *reply = Some(RenameReply { id, name: name.to_owned(), uuid: uuid.to_owned() });
+        }
+    }
+
+    /// Only the first rename from this byte onward can answer a particular Enter. An attempt
+    /// without its exact reply must never borrow a later successful command.
+    pub fn first_rename_since(&self, start: u64) -> Option<RenameConfirmation<'_>> {
+        let (&command, reply) = self.renames.range(start..).next()?;
+        let reply = reply.as_ref()?;
+        Some(RenameConfirmation { command, reply: reply.id, name: &reply.name, uuid: &reply.uuid })
+    }
+
     /// The last end record after a prompt but before the next delivery or the given turn start.
     /// Claude Code can put `end_turn` on both the thinking and the text of one response.
     pub fn turn_end_before(&self, prompt: u64, next: u64) -> PriorTurn {

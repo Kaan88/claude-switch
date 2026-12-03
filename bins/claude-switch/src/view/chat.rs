@@ -456,6 +456,7 @@ pub struct Chat {
     /// The `/rename` line a composer notice says is left on Claude Code's input (`rename`): the
     /// notice goes once the input at rest no longer shows it.
     rename_left: Option<String>,
+    handover_rename: Option<rename::AwaitReply>,
     /// When this tab last saved a screen report (`screen_report`).
     last_report: Option<Instant>,
     /// A message or command Chat submitted: the output it was written after, and when.
@@ -696,6 +697,9 @@ impl Chat {
     }
 
     pub(super) fn watermark_input(&mut self, info: &ChatInfo, end: Option<u64>) {
+        if let Some(wait) = &mut self.handover_rename {
+            wait.close_before_input(end);
+        }
         self.invalidate(info);
         self.input_floor = Some(end.unwrap_or(u64::MAX));
         self.last_input = Some(Instant::now());

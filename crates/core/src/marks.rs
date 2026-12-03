@@ -1,5 +1,6 @@
 //! App-owned metadata. A damaged file is never replaced with empty defaults.
 
+use crate::transcript::{ItemId, RenameConfirmation};
 use crate::util::{io_refusal, json_bytes, lock_beside, write_atomic};
 use crate::{Refusal, Roots};
 use serde_json::{Value, json};
@@ -227,6 +228,27 @@ impl Marks {
         if self.parent(id).is_some_and(|p| p.eq_ignore_ascii_case(from)) {
             self.set("sessions", id, "completedHandover", json!({"from": from, "percent": percent}));
         }
+    }
+
+    pub fn confirm_handover_rename(&mut self, id: &str, rename: RenameConfirmation<'_>) -> bool {
+        if self.completed_handover(id).is_none() {
+            return false;
+        }
+        let done = &mut self.data["sessions"][id]["completedHandover"];
+        done["rename"] = json!({"name": rename.name, "command": rename.command,
+            "output": rename.reply.offset, "block": rename.reply.block, "uuid": rename.uuid});
+        true
+    }
+
+    pub fn handover_rename(&self, id: &str) -> Option<RenameConfirmation<'_>> {
+        self.completed_handover(id)?;
+        let r = &self.data["sessions"][id]["completedHandover"]["rename"];
+        Some(RenameConfirmation {
+            name: r["name"].as_str()?,
+            command: r["command"].as_u64()?,
+            reply: ItemId { offset: r["output"].as_u64()?, block: r["block"].as_u64()?.try_into().ok()? },
+            uuid: r["uuid"].as_str()?,
+        })
     }
 
     pub fn handover_from(&self, id: &str) -> Option<&str> {

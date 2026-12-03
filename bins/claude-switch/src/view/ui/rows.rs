@@ -804,7 +804,14 @@ impl Rows<'_> {
         self.put(row);
     }
 
-    pub fn conversation(&mut self, m: &Model, expanded: &BTreeSet<ItemId>, tool_expanded: &BTreeSet<ItemId>) {
+    pub fn conversation(
+        &mut self,
+        m: &Model,
+        expanded: &BTreeSet<ItemId>,
+        tool_expanded: &BTreeSet<ItemId>,
+        hidden: Option<[ItemId; 2]>,
+    ) {
+        let hidden = hidden.filter(|_| self.chat && m.agent.is_none());
         let mut writes = TurnFiles::default();
         let backgrounds = m.shells.iter().map(|shell| shell.tool).collect::<BTreeSet<_>>();
         let mut cards = output_cards(&m.items, &m.outputs);
@@ -824,12 +831,19 @@ impl Rows<'_> {
             match group {
                 Group::One(id) => {
                     if let Some(item) = m.items.get(id) {
-                        let line = Line { open: tool_expanded.contains(id), ..line };
-                        self.item(*id, item, line, m.files.get(id));
+                        let hide_prompt = hidden.is_some_and(|pair| pair[0] == *id)
+                            && matches!(&item.kind, ItemKind::Prompt { text, pictures, .. } if text == "/rename" && pictures.is_empty());
+                        if !hide_prompt {
+                            let line = Line { open: tool_expanded.contains(id), ..line };
+                            self.item(*id, item, line, m.files.get(id));
+                        }
                     }
                 }
                 Group::Tools(ids) => {
                     for part in parts(&m.items, ids) {
+                        if matches!(part, Part::Solo([id]) if hidden.is_some_and(|pair| pair[1] == *id)) {
+                            continue;
+                        }
                         let (run, alone) = match part {
                             Part::Solo(one) => (one, true),
                             Part::Run(run) => (run, run.len() == 1),

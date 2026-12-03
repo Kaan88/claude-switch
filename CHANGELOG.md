@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- After an in-place handover, Chat shows the confirmed session name on the handover divider.
+  Renames you type yourself and unsuccessful rename commands stay in the conversation.
+
 - An in-place rollover now starts when the agent finishes its ready note or the fixed hard
   point is reached at turn end. Background jobs keep running through `/clear`. Rollover notes
   now request each job's purpose and ID. A new-tab rollover shows **Waiting for background work**

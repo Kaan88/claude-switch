@@ -16,6 +16,16 @@ const MAX_LINES: usize = 60;
 /// character (`/context` colours each cell of its grid), so this is well above [`MAX_TEXT`].
 const MAX_ANSI: usize = 64 * 1024;
 
+/// Compare the complete stdout, before the conversation's display limits are applied.
+pub(super) fn rename_reply(raw: &str, name: &str) -> bool {
+    let Some(stdout) =
+        raw.trim().strip_prefix("<local-command-stdout>").and_then(|s| s.strip_suffix("</local-command-stdout>"))
+    else {
+        return false;
+    };
+    super::chat::strip_escapes(stdout).trim().strip_prefix("Session renamed to: ") == Some(name)
+}
+
 /// What one record holds.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Local {

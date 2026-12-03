@@ -158,6 +158,7 @@ fn both_views_say_runs_in_words_show_edits_as_rows_and_put_only_successful_named
             &model,
             &if open { [id(4), id(8)].into() } else { BTreeSet::new() },
             &if open { [id(2), id(4)].into() } else { BTreeSet::new() },
+            None,
         );
         rows.list
     };
@@ -303,7 +304,7 @@ fn a_run_reads_in_words_by_kind_and_a_call_a_card_asks_about_waits() {
             actions: Default::default(),
             cells: cells(),
         };
-        rows.conversation(&model, &BTreeSet::new(), &if open { [id(1)].into() } else { BTreeSet::new() });
+        rows.conversation(&model, &BTreeSet::new(), &if open { [id(1)].into() } else { BTreeSet::new() }, None);
         rows.list
     };
     // A single call reads as itself, at the column's edge.
@@ -362,7 +363,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
             actions: Default::default(),
             cells: cells(),
         };
-        rows.conversation(&model, &open, &tools);
+        rows.conversation(&model, &open, &tools, None);
         rows.list
     };
     let closed = project(BTreeSet::new(), BTreeSet::new());
@@ -428,7 +429,7 @@ fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() 
                 cells: cells(),
             };
             let expanded = if open { [id(2)].into() } else { BTreeSet::new() };
-            rows.conversation(&model, &BTreeSet::new(), &expanded);
+            rows.conversation(&model, &BTreeSet::new(), &expanded, None);
             let notice = rows.list.iter().find(|r| r.id == Id::Tool(id(2))).unwrap();
             assert_eq!(
                 (notice.style, notice.title.as_str(), notice.target.as_str()),
@@ -439,6 +440,64 @@ fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() 
             let files: Vec<_> = rows.list.iter().filter(|r| matches!(r.id, Id::Files(_))).collect();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].files.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn hiding_a_confirmed_rename_keeps_message_times_rewind_and_card_bodies_on_their_ids() {
+    let mut model = Model::new(crate::view::model::Source::File("fixture.jsonl".into()), ".".into(), || {});
+    let prompt = |text: &str, second| Item {
+        timestamp: Some(format!("2026-12-03T10:15:{second:02}Z")),
+        kind: ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued: false },
+    };
+    let output = |name: &str, text: &str| {
+        let mut row = tool(name, ToolState::Ok, Some(ToolCard::Output { text: text.into(), ansi: None }));
+        if let ItemKind::Tool { summary, .. } = &mut row.kind {
+            summary.clear();
+        }
+        row
+    };
+    model.items = BTreeMap::from([
+        (id(8), prompt("first", 12)),
+        (id(14), prompt("/rename", 14)),
+        (id(20), output("/rename Class-Compass", "Session renamed to: Class-Compass")),
+        (id(22), output("Shell", "neighbour's output")),
+        (id(29), prompt("next", 28)),
+        (id(31), prompt("/rename", 30)),
+        (id(34), output("/rename Class-Compass", "Session renamed to: Class-Compass")),
+    ]);
+    model.groups = crate::view::model::group(&model.items);
+    for chat in [true, false] {
+        let mut rows = Rows {
+            previous: Default::default(),
+            list: vec![],
+            end: 0.,
+            width: 720.,
+            scale: 1.,
+            pal: &mdshared_ui::theme::DARK,
+            chat,
+            offer: None,
+            awaiting: None,
+            actions: MessageActions::of(&model, chat),
+            cells: cells(),
+        };
+        rows.conversation(&model, &BTreeSet::new(), &[id(22), id(34)].into(), Some([id(14), id(20)]));
+        let row = |key: Id| rows.list.iter().find(|r| r.id == key);
+        assert_eq!(row(Id::Message(id(14))).is_none(), chat);
+        assert_eq!(row(Id::Tool(id(20))).is_none(), chat);
+        assert!(row(Id::Message(id(31))).is_some());
+        assert_eq!(row(Id::Tool(id(34))).unwrap().body.as_ref().unwrap().text(), "Session renamed to: Class-Compass");
+        assert_eq!(row(Id::Tool(id(22))).unwrap().body.as_ref().unwrap().text(), "neighbour's output");
+        if chat {
+            for key in [id(8), id(29)] {
+                let message = row(Id::Message(key)).unwrap();
+                assert_eq!(
+                    message.message_time,
+                    Some(timestamp_ms(model.items[&key].timestamp.as_deref().unwrap()).unwrap() / 1000)
+                );
+                assert!(message.actions.unwrap().rewind);
+            }
         }
     }
 }
@@ -491,7 +550,7 @@ fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
             actions: Default::default(),
             cells: cells(),
         };
-        rows.conversation(&model, &BTreeSet::new(), &tools);
+        rows.conversation(&model, &BTreeSet::new(), &tools, None);
         rows.list
     };
     let rows = project(BTreeSet::new());
@@ -571,7 +630,7 @@ fn coloured_command_output_is_a_terminal_grid_that_reads_and_copies_as_plain_tex
         actions: Default::default(),
         cells: cells(),
     };
-    rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new());
+    rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new(), None);
     let body = |i| rows.list.iter().find(|r| r.id == Id::Tool(id(i))).unwrap().body.as_ref().unwrap();
     let (coloured, uncoloured) = (body(1), body(2));
     assert!(matches!(coloured.layout, Layout::Grid(_)) && matches!(uncoloured.layout, Layout::Grid(_)));
@@ -653,7 +712,7 @@ fn a_denied_call_says_who_refused_it_instead_of_failed() {
         actions: Default::default(),
         cells: cells(),
     };
-    rows.conversation(&model, &[id(1)].into(), &[id(1)].into());
+    rows.conversation(&model, &[id(1)].into(), &[id(1)].into(), None);
     let row = |i| rows.list.iter().find(|r| r.id == Id::Tool(id(i))).unwrap();
     let group = rows.list.iter().find(|r| r.style == Style::Group).expect("four calls are one run");
     assert_eq!(group.stamp, "2 denied · 1 failed", "a denied call did not fail: it never ran");
@@ -715,7 +774,7 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
             actions: MessageActions::of(&model, chat),
             cells: cells(),
         };
-        rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new());
+        rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new(), None);
         let row = |i| rows.list.iter().find(|r| r.id == Id::Message(id(i))).unwrap();
         let actions = |i| row(i).actions;
         let recorded = chat.then_some(1_796_080_065);

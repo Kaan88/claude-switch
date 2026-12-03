@@ -1113,6 +1113,10 @@ for the user's Enter have a stationary indicator.
   The early continuation link alone is insufficient after a crash. Older links without
   completion evidence produce no divider. **Open** selects the source in Sessions and shows its
   read-only conversation while it is still indexed.
+  A confirmed in-place terminal rename adds the name between the percentage and the source,
+  for example **Handed over at 46% · renamed Class-Compass · from session 211e2301 · Open**.
+  The completion mark keeps the name at handover, the command and output positions, and the
+  output record's UUID. Later tab names do not change this history.
 * With **A new tab**, the source shows preparation. The destination gets its divider when
   the session scan finds the reserved ID at the expected transcript path.
 
@@ -3303,6 +3307,17 @@ session is not that prompt: with only it recorded, the handover's turn has yet t
 name typed then could stay on the input (it neither starts nor counts toward that stretch). Either
 way the ordinary idle checks follow. A handover
 that starts a new process uses Claude Code's `--name` instead and needs no idle prompt.
+
+For the in-place handover, Switch notes the verified transcript's length just before its own
+Enter on the exact rename line. The next input to that terminal (including a Chat send) bounds
+which command record can belong to it. Chat looks for the exact command and its successful
+local stdout `Session renamed to: <name>` in that session. Once the input clears, the tab
+can still show **Waiting for Claude Code's rename reply** while the transcript catches up.
+A refusal stays visible. Missing or ambiguous evidence leaves the divider without a name.
+Chat skips only the identified command bubble and output card in the root conversation. Session
+details still show them, and search and exports read the original transcript as before. Message
+times, rewind, and goal tracking continue to use the original item IDs. JSON tabs set the name
+through the `rename_session` request, which produces no terminal command row.
 
 Switch confirms a staged rename against the same verified session and newer output showing its
 exact line in the live input, not against the empty-input gate or a transcript prompt offset.

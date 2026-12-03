@@ -1,5 +1,7 @@
 //! A running process uses `/rename` through the slash gate, whether its tab is shown or not.
 //! A new handover process instead gets its name at launch (`compact_open`).
+use claude_switch_core::marks::Marks;
+use claude_switch_core::transcript::{ChatInfo, RenameConfirmation};
 use std::time::{Duration, Instant};
 
 use super::submission::{self, CommandResult, Intent};
@@ -42,9 +44,65 @@ const WAIT_INPUT: &str = "Waiting for the terminal input to be empty.";
 const TYPING: &str = "Waiting until you stop typing in the terminal.";
 const WITHDRAWING: &str = "Waiting to take back the rename that Claude Code did not enter.";
 const SENDING: &str = "Waiting for Claude Code to take the rename.";
+const WAIT_REPLY: &str = "Waiting for Claude Code's rename reply.";
+const NO_REPLY: &str = "Claude Code did not confirm the handover name in the transcript.";
+
+/// One successful managed Enter. Never search past another input for a matching user command.
+pub(super) struct AwaitReply {
+    session: String,
+    name: String,
+    generation: u64,
+    start: u64,
+    end: Option<u64>,
+    until: Instant,
+}
+
+impl AwaitReply {
+    pub(super) fn new(request: &CliRename, generation: u64, start: u64) -> Self {
+        Self {
+            session: request.session.clone(),
+            name: request.name.trim().to_owned(),
+            generation,
+            start,
+            end: None,
+            until: Instant::now() + NOTICE_WATCH,
+        }
+    }
+
+    pub(super) fn close_before_input(&mut self, end: Option<u64>) {
+        self.end.get_or_insert(end.unwrap_or(self.start));
+    }
+
+    fn confirmed<'a>(&self, chat: &'a ChatInfo) -> Option<RenameConfirmation<'a>> {
+        if chat.generation != self.generation {
+            return None;
+        }
+        let r = chat.first_rename_since(self.start)?;
+        (r.name == self.name && self.end.is_none_or(|end| r.command < end)).then_some(r)
+    }
+}
 
 pub(super) fn line(name: &str) -> String {
     format!("/rename {}", name.trim())
+}
+
+fn settle_handover_rename(tab: &mut Tab, marks: &mut Marks, now: Instant) -> bool {
+    let Some(pane) = &mut tab.pane else { return false };
+    let Some(wait) = &pane.chat.handover_rename else { return false };
+    if tab.cli_rename.is_some() {
+        return false; // The slash gate still owns the input.
+    }
+    let same = tab.session.as_deref() == Some(&wait.session) && pane.pinned_id() == Some(&wait.session);
+    let saved =
+        same && wait.confirmed(&pane.model.chat).is_some_and(|r| marks.confirm_handover_rename(&wait.session, r));
+    if !saved && same && now < wait.until && tab.term.ended.is_none() {
+        return false;
+    }
+    pane.chat.handover_rename = None;
+    if tab.cli_rename_status == Some(WAIT_REPLY) || saved {
+        tab.finish_cli_rename(now, (!saved && same).then_some(NO_REPLY));
+    }
+    saved
 }
 
 impl Tab {
@@ -67,7 +125,7 @@ impl Tab {
     }
 
     pub(super) fn expire_rename_notice(&mut self) -> bool {
-        if self.cli_rename.is_some() {
+        if self.cli_rename.is_some() || self.pane.as_ref().is_some_and(|p| p.chat.handover_rename.is_some()) {
             return false;
         }
         let Some((generation, floor, _)) = self.cli_rename_notice_floor else { return false };
@@ -89,14 +147,41 @@ impl Tab {
 
 impl AppState {
     pub(super) fn cli_rename_tick(&mut self, now: Instant, may_write: bool) -> bool {
-        let ids: Vec<_> = self.tabs.list.iter().filter(|t| t.cli_rename.is_some()).map(|t| t.id).collect();
+        let ids: Vec<_> = self
+            .tabs
+            .list
+            .iter()
+            .filter(|t| t.cli_rename.is_some() || t.pane.as_ref().is_some_and(|p| p.chat.handover_rename.is_some()))
+            .map(|t| t.id)
+            .collect();
         let mut changed = false;
+        let mut saved = false;
         for id in ids {
             let before = self.tabs.get(id).and_then(|t| t.cli_rename_status);
             changed |= self.step_rename(id, now, may_write);
+            if let Some(wait) = self.tabs.get(id).and_then(|t| t.pane.as_ref()?.chat.handover_rename.as_ref())
+                && (self.running.iter().filter(|r| r.session_id.eq_ignore_ascii_case(&wait.session)).nth(1).is_some()
+                    || self.tabs.list.iter().any(|t| {
+                        t.id != id
+                            && t.term.ended.is_none()
+                            && t.session.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&wait.session))
+                    }))
+            {
+                // Two writers share one transcript. Its records do not identify the PTY.
+                let tab = self.tabs.get_mut(id).unwrap();
+                tab.pane.as_mut().unwrap().chat.handover_rename = None;
+                if tab.cli_rename_status == Some(WAIT_REPLY) {
+                    tab.finish_cli_rename(now, Some(NO_REPLY));
+                }
+            }
+            saved |= settle_handover_rename(self.tabs.get_mut(id).unwrap(), &mut self.marks, now);
             changed |= self.tabs.get(id).and_then(|t| t.cli_rename_status) != before;
         }
-        changed
+        if saved {
+            self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
+            self.save_marks();
+        }
+        changed || saved
     }
 
     /// One step for a tab's rename. True when the command started.
@@ -159,8 +244,19 @@ impl AppState {
                 });
                 return false;
             }
-            let (next, status) = match chat.staging.result.take() {
-                Some(CommandResult::Taken) => (None, None),
+            let result = chat.staging.result.take();
+            if !matches!(result, Some(CommandResult::Taken | CommandResult::Unknown)) {
+                chat.handover_rename = None;
+            }
+            let (next, status) = match result {
+                Some(CommandResult::Taken) => {
+                    let status = rename.after_handover.then_some(if chat.handover_rename.is_some() {
+                        WAIT_REPLY
+                    } else {
+                        NO_REPLY
+                    });
+                    (None, status)
+                }
                 Some(CommandResult::Unknown) => (None, Some("Could not confirm the new name after terminal input.")),
                 None => (Some(rename), Some(CHECKING)),
                 Some(CommandResult::Withdrawn) if rename.tries + 1 < TRIES => {
@@ -427,6 +523,102 @@ mod tests {
 
     use super::super::submission::ready_tests::Live;
     const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn only_the_handovers_own_enter_and_reply_move_to_the_divider() {
+        use claude_switch_core::transcript::Reader;
+        use serde_json::json;
+        use std::io::Write;
+
+        const OLD: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const NEW: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        const NAME: &str = "Class-Compass";
+        const CANDIDATE: &str = "cccccccc-0000-4000-8000-000000000003";
+        const OK: &str = "<local-command-stdout>Session renamed to: Class-Compass</local-command-stdout>";
+        let command = json!({"type":"user","message":{"content":"<command-name>/rename</command-name><command-args>Class-Compass</command-args>"}});
+        let pair = |reply: &str, uuid: &str| {
+            format!("{}\n{}\n", command, json!({"type":"user","uuid":uuid,"message":{"content":reply}}))
+        };
+        for (reply, user_first, confirmed) in [
+            (OK, false, true),
+            (OK, true, false),
+            ("<local-command-stdout>Rename refused</local-command-stdout>", false, false),
+            ("<local-command-stderr>Session renamed to: Class-Compass</local-command-stderr>", false, false),
+            ("<local-command-stdout>Session renamed to: Class-Compass II</local-command-stdout>", false, false),
+            ("", false, false),
+        ] {
+            let scratch = crate::testing::Scratch::created("handover-rename");
+            let path = scratch.join(format!("{NEW}.jsonl"));
+            std::fs::write(&path, pair(OK, "dddddddd-0000-4000-8000-000000000004")).unwrap();
+            let mut f = live();
+            let tab = f.tab();
+            tab.session = Some(NEW.into());
+            tab.resume_id = tab.session.clone();
+            let pane = tab.pane.as_mut().unwrap();
+            pane.transcript_source = crate::view::model::Source::File(path.clone());
+            pane.verified_path = Some(path.clone());
+            f.app.marks.set_parent(NEW, OLD);
+            f.app.marks.complete_handover(NEW, OLD, Some(46));
+            f.app.by_id.insert(OLD.into(), 7);
+            f.tab().cli_rename = Some(CliRename::after_handover(NEW, NAME));
+            assert!(tick(&mut f, SECOND));
+            assert_eq!(f.writes(), [line(NAME).into_bytes()]);
+            input_holds(&mut f, &line(NAME));
+            tick(&mut f, SECOND / 10);
+            assert_eq!(f.writes(), [b"\r".to_vec()]);
+            input_holds(&mut f, "");
+            tick(&mut f, SECOND);
+            assert_eq!(f.tab().cli_rename_status, Some(WAIT_REPLY));
+            let start = std::fs::metadata(&path).unwrap().len();
+            let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            if user_first {
+                // No managed reply: the next identical command was typed in the terminal.
+                f.tab().pane.as_mut().unwrap().note_terminal_input();
+            }
+            if reply.is_empty() {
+                writeln!(log, "{command}").unwrap();
+            } else {
+                write!(log, "{}", pair(reply, CANDIDATE)).unwrap();
+            }
+            // A Chat send before the reader polls must leave its own identical pair visible.
+            f.tab().pane.as_mut().unwrap().note_composer_input();
+            write!(log, "{}", pair(OK, "eeeeeeee-0000-4000-8000-000000000005")).unwrap();
+            let reader = Reader::open(&path, 65536).unwrap();
+            let pane = f.tab().pane.as_mut().unwrap();
+            pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+            pane.model.chat = reader.chat();
+            let now = f.now;
+            f.app.cli_rename_tick(now, true);
+            f.app.layout_chat(mdshared_ui::gfx::Rect::new(0., 0., 900., 600.));
+            let cut = &f.tab().pane.as_ref().unwrap().ui.cut;
+            let divider = cut.divider.as_ref().unwrap();
+            assert_eq!(divider.name.as_deref(), confirmed.then_some(NAME));
+            assert_eq!(
+                (divider.heading.as_str(), divider.source.as_str(), divider.open),
+                ("Handed over at 46%", "aaaaaaaa", Some(7))
+            );
+            assert_eq!(cut.hidden.map(|ids| ids[0].offset), confirmed.then_some(start));
+            if confirmed {
+                assert_eq!(f.app.marks.handover_rename(NEW).unwrap().uuid, CANDIDATE);
+                assert!(f.tab().cli_rename_status.is_none());
+                let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+                f.app.marks.save(&roots).unwrap();
+                f.app.marks = Marks::load(&roots).unwrap();
+                assert_eq!(f.app.marks.handover_rename(NEW).unwrap().uuid, CANDIDATE);
+                // A replacement transcript can reuse the exact positions, names and replies.
+                // Its different record UUID keeps the command visible.
+                let replaced =
+                    std::fs::read_to_string(&path).unwrap().replace(CANDIDATE, "ffffffff-0000-4000-8000-000000000006");
+                std::fs::write(&path, replaced).unwrap();
+                f.tab().pane.as_mut().unwrap().model.chat = Reader::open(&path, 65536).unwrap().chat();
+                f.app.layout_chat(mdshared_ui::gfx::Rect::new(0., 0., 900., 600.));
+                assert!(f.tab().pane.as_ref().unwrap().ui.cut.hidden.is_none());
+            } else {
+                f.app.cli_rename_tick(now + NOTICE_WATCH, true);
+                assert_eq!(f.tab().cli_rename_status, Some(NO_REPLY));
+            }
+        }
+    }
     // The live input and adjacent status rows from screen reports 1795901921359, 1795902032054,
     // 1795909444877 and 1795913699040. Cursor, width, wraps and SGR are unchanged.
     const MDPLAY: &str = include_str!("question/fixtures/rename_mdplay_agents.ansi");
