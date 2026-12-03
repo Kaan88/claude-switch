@@ -17,6 +17,13 @@ name: Claude Code compatibility
 # that works. The token reaches `claude` alone (as CLAUDE_CODE_OAUTH_TOKEN in a scratch config
 # folder, with no ANTHROPIC_API_KEY beside it), never cargo or the check, and the recorder
 # replaces any copy of it in what it writes before the upload (`record::scrub`).
+#
+# A pass is published for released copies of Switch (job `publish`), so the run that may publish
+# checks what they run: a run on main (the daily one, or one started by hand from main) checks out
+# the newest release's tag, and its steps run that tag's tools. A run started with `ref`, or from
+# another branch, checks that code instead and publishes nothing and marks nothing: that is how a
+# fix on main is tried before it is released. After releasing a fix, start the workflow by hand
+# from main to check (and publish) the version again.
 
 'on':
   schedule:
@@ -25,6 +32,10 @@ name: Claude Code compatibility
     inputs:
       only:
         description: 'Record only these scripts (comma-separated, e.g. working,permission). A partial run opens no issue and marks nothing as checked.'
+        required: false
+        default: ''
+      ref:
+        description: 'Check this branch, tag or commit instead of the newest release (e.g. main). Such a run publishes nothing and marks nothing as checked.'
         required: false
         default: ''
 
@@ -43,6 +54,11 @@ jobs:
     outputs:
       version: ${{ steps.find.outputs.version }}
       run: ${{ steps.decide.outputs.run }}
+      # The code the check checks out, and whether its pass may be published (the newest
+      # release's tag, from main only), with that tag.
+      ref: ${{ steps.target.outputs.ref }}
+      publish: ${{ steps.target.outputs.publish }}
+      tag: ${{ steps.target.outputs.tag }}
     steps:
       - name: Find the newest version
         id: find
@@ -84,6 +100,33 @@ jobs:
             run=false
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Which Switch to check
+        id: target
+        if: steps.decide.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          if [ -n "$REF" ]; then
+            # The whole value (a line-wise match would let a second line through).
+            if ! [[ "$REF" =~ ^[0-9A-Za-z._/-]{1,200}$ ]]; then
+              echo "::error::The input ref must be a branch, tag or commit (letters, digits and . _ / - only)."
+              exit 1
+            fi
+            echo "::notice::Checking $REF as asked: a pass is not published and the version is not marked as checked."
+            { echo "ref=$REF"; echo "publish=false"; echo "tag="; } >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::notice::Started from $GITHUB_REF, not main: this code is checked, a pass is not published and the version is not marked as checked."
+            { echo "ref=$GITHUB_SHA"; echo "publish=false"; echo "tag="; } >> "$GITHUB_OUTPUT"
+          else
+            tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+            if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::The newest release could not be found (read: \"$tag\")."
+              exit 1
+            fi
+            echo "Checking the newest release, $tag."
+            { echo "ref=refs/tags/$tag"; echo "publish=true"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+          fi
 
   check:
     name: Record and check
@@ -107,6 +150,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.ref }}
           persist-credentials: false
       - name: Install Claude Code as a user does
         run: |
@@ -452,11 +496,14 @@ jobs:
           "::error::A check did not finish (it timed out, was cancelled or was skipped): nothing was found either way, so no issue was opened; the version is not marked as checked and is checked again on the next run."
           exit 1
 
+  # Only a run that checked the newest release marks a version: a run of other code (`ref`, a
+  # branch) says nothing about what released copies read.
   remember:
     name: Remember the checked version
-    needs: [check, publish]
+    needs: [version, check, publish]
     if: >-
-      !cancelled() && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && inputs.only == '' &&
+      !cancelled() && needs.version.outputs.publish == 'true' &&
+      needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && inputs.only == '' &&
       ((needs.check.outputs.overall == 'ok' && needs.publish.result == 'success') ||
        (needs.check.outputs.overall == 'mismatch' && needs.publish.result == 'skipped'))
     runs-on: ubuntu-latest
@@ -487,11 +534,14 @@ jobs:
   # https://github.com/<owner>/claude-switch/releases/latest/download/ : so the file is an asset
   # of the newest release, readable without credentials, and the release workflow carries it on
   # to each new release. Only a whole run that passed (`ok`) publishes; a mismatch, an error, a
-  # skipped or a partial run (`only`) publishes nothing.
+  # skipped or a partial run (`only`) publishes nothing. Only a run that checked the newest
+  # release's own code (from main, no `ref`) publishes, and only onto that release: when another
+  # release became the newest while the check ran, the step fails, no marker is written, and the
+  # next run checks the version again on the new release.
   publish:
     name: Publish the passed version
-    needs: check
-    if: needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.overall == 'ok' && inputs.only == ''
+    needs: [version, check]
+    if: needs.version.outputs.publish == 'true' && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.overall == 'ok' && inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -508,11 +558,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check.outputs.installed }}
           RESULT: ${{ needs.check.outputs.overall }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           if ($env:RESULT -ne 'ok') { "::notice::Claude Code $env:VERSION did not pass whole ($env:RESULT): nothing is published."; exit 0 }
+          $latest = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or !$latest) { throw 'The newest release could not be found.' }
+          if (!$env:TAG -or $latest -cne $env:TAG) {
+            "::error::Claude Code $env:VERSION passed with $env:TAG, but the newest release is now ${latest}: nothing is published, and the next run checks it with $latest."
+            exit 1
+          }
           # The newest release's list joined with those of the five releases before it (a release
           # made meanwhile may not have received it yet), this version added, and the withdrawals
           # of tools/claude-code-withdrawn.txt (main) applied. A list a release has that
           # cannot be downloaded fails the job: it is never taken for a missing one.
-          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION -Tag $env:TAG
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published.' }

@@ -16,7 +16,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: '2'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Rust stable
@@ -73,9 +73,16 @@ jobs:
       - name: Smoke-test the staged installer
         timeout-minutes: 5
         run: .\tools\test-release-installer.ps1 -AppVersion $env:GITHUB_REF_NAME.Substring(1)
+      # Published, but not yet the newest release: Switch, Hub and the mirror read the files at
+      # releases/latest/download/, which stays on the release before until every asset is
+      # uploaded and the job `carry` has put claude-code-ok.txt beside them; `carry` then makes
+      # this release the newest. Until then nothing can read a manifest whose exe is not there
+      # yet, or find no claude-code-ok.txt (each start would warn, and a missing Claude Code
+      # would get no "Put back").
       - name: Publish installer, executable, notices and update manifests
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          make_latest: false
           fail_on_unmatched_files: true
           body_path: dist/notes.md
           files: |
@@ -112,3 +119,11 @@ jobs:
         run: |
           pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Tag $env:GITHUB_REF_NAME
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not carried on to this release.' }
+      # Only now, with every file in place, does releases/latest/download/ move to this release.
+      # When the step above failed this one does not run: the release before stays the newest
+      # (Switch is offered nothing new) until the job is run again.
+      - name: Make this release the newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --latest
