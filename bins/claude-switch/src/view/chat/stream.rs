@@ -559,7 +559,10 @@ pub(super) fn stop(tab: &mut Tab, now: Instant) -> bool {
 }
 
 /// A slash command, sent as message text (Claude Code runs it). One the running version keeps
-/// for the terminal is refused with its reason.
+/// for the terminal is refused with its reason. One not typed in the box (a chip's Clear or
+/// Compact, the effort menu's `/effort <level>`, a menu's command) is Switch's own: a Stop or the
+/// process's end never puts it into the box, where it went before the draft and made the two one
+/// slash line (review 2, 2026-12-03).
 pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
     if not_started(tab) {
         return;
@@ -574,7 +577,13 @@ pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) 
     if NOT_HEADLESS.contains(&name) || st.session.terminal_slash_commands.iter().any(|c| c == name) {
         return chat.refused(TERMINAL_ONLY, None);
     }
-    match st.session.say(new_uuid(), Content::Text(line.to_owned()), now) {
+    let content = Content::Text(line.to_owned());
+    let said = if from_editor {
+        st.session.say(new_uuid(), content, now)
+    } else {
+        st.session.say_own(new_uuid(), content, now)
+    };
+    match said {
         Ok(()) => {
             if from_editor {
                 chat.submitted();

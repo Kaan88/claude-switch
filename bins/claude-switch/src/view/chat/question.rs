@@ -138,6 +138,14 @@ pub(super) fn card_call<'a>(card: &Card, model: &'a Model) -> Option<Pending<'a>
     }
 }
 
+/// The call whose line says it waits for the card: the card's own call ([`card_call`]) when the
+/// card can answer it. In a JSON tab two calls of one message share their line's offset, so the
+/// newest pending call would mark the other one (review 2, 2026-12-03).
+pub(super) fn awaited(card: &Card, model: &Model) -> Option<ItemId> {
+    let answerable = card.answerable?;
+    card_call(card, model).map(|p| p.item).filter(|item| item.offset == answerable)
+}
+
 pub(super) fn pending(model: &Model) -> Option<Pending<'_>> {
     let at = model.chat.pending.filter(|_| model.agent.is_none())?;
     let running = |item: &claude_switch_core::transcript::Item| {

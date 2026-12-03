@@ -84,8 +84,11 @@ pub(in crate::view::chat) struct Json {
     /// The chosen prompt's uuid, and its item.
     target: String,
     item: ItemId,
-    /// The newest prompt Chat shows.
+    /// The newest prompt Chat shows: its uuid, and where it stands (its item, in the transcript
+    /// read then), so that a click asks only whether that is still the newest, without reading
+    /// the record again (review 2, 2026-12-03: up to 64 MiB on the window's thread each time).
     last_seen: String,
+    last_seen_at: Option<(ItemId, std::path::PathBuf)>,
     /// The request on its way, and which.
     request: Option<(String, &'static str)>,
     /// The files are offered: the preview named some, and Claude Code can restore them.
@@ -159,9 +162,8 @@ fn moved_on(pane: &crate::view::Pane, json: &Json) -> Option<&'static str> {
     if behind_compaction(items, json.item) {
         return Some(BEHIND_COMPACTION);
     }
-    let path = pane.transcript_source.find_file();
-    let seen = newest_prompt(items).zip(path).and_then(|(newest, path)| uuid_at(&path, newest.offset));
-    (seen.as_deref() != Some(json.last_seen.as_str())).then_some(MOVED_ON)
+    let now = newest_prompt(items).zip(pane.transcript_source.find_file());
+    (json.last_seen_at.is_none() || now != json.last_seen_at).then_some(MOVED_ON)
 }
 
 /// What a preview says that a click acts on: whether Claude Code can restore, which files, how
@@ -211,6 +213,7 @@ pub(super) fn start(tab: &mut Tab, now: Instant, item: ItemId) {
         let seen = if newest.offset == item.offset { target.clone() } else { uuid_at(path, newest.offset)? };
         Some((target, seen))
     });
+    let last_seen_at = newest.zip(path.clone());
     let mut rewind = Rewind {
         prompt: prompt.map(str::to_owned).unwrap_or_default(),
         later: Vec::new(),
@@ -240,6 +243,7 @@ pub(super) fn start(tab: &mut Tab, now: Instant, item: ItemId) {
                     target,
                     item,
                     last_seen,
+                    last_seen_at,
                     request: Some((id, REWIND_PREVIEW)),
                     code: false,
                     then_conversation: false,
@@ -258,6 +262,7 @@ pub(super) fn start(tab: &mut Tab, now: Instant, item: ItemId) {
             target: String::new(),
             item,
             last_seen: String::new(),
+            last_seen_at: None,
             request: None,
             code: false,
             then_conversation: false,

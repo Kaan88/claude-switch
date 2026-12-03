@@ -298,12 +298,21 @@ impl AppState {
         self.poll_workers();
     }
 
-    /// Closes a tab, asking first while its program runs.
+    /// Closes a tab, asking first while its program runs, or while a JSON tab holds messages the
+    /// user sent that Claude Code has not taken yet (held while starting, queued): closing cancels
+    /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
-        if tab.any_running() {
+        let untaken = tab.stream.as_ref().map_or(0, |st| st.session.untaken().len());
+        if tab.any_running() || untaken > 0 {
+            let ends = tab.any_running().then(|| "The session ends.".to_owned());
+            let lost = match untaken {
+                0 => None,
+                1 => Some("Your message Claude Code has not taken yet is not sent.".to_owned()),
+                n => Some(format!("Your {n} messages Claude Code has not taken yet are not sent.")),
+            };
             // A handover continuing in this tab ends with it: say what becomes of it.
-            let text = std::iter::once("The session ends.".to_owned()).chain(self.in_place_close_notes(Some(id)));
+            let text = ends.into_iter().chain(lost).chain(self.in_place_close_notes(Some(id)));
             self.dialog = Some(Dialog::Confirm {
                 title: "Close this tab?".into(),
                 text: text.collect::<Vec<_>>().join(" "),

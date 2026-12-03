@@ -436,13 +436,25 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
 /// there to send as the new session's first message is Switch's own, not a draft: a crash then
 /// must not reopen a session with it waiting in the box (the handover's file is kept and offered
 /// by its own mark).
+///
+/// A JSON tab's messages the user sent that Claude Code has not taken yet (held while starting,
+/// queued behind a turn) are kept too, as drafts waiting apart before the box's own: quitting ends
+/// the process with a Stop that cancels them, and its reply is never read (review 2, 2026-12-03).
+/// They come back as unsent drafts, never sent by themselves. Not one a turn took, nor Switch's
+/// own (`Session::untaken`).
 fn draft_of_tab(t: &crate::tabs::Tab) -> Option<Draft> {
-    let mut draft = t.pane.as_ref()?.chat.draft()?;
+    let untaken = t.stream.as_ref().map(|st| st.session.untaken()).unwrap_or_default();
+    let mut draft = match t.pane.as_ref()?.chat.draft() {
+        Some(draft) => draft,
+        None if !untaken.is_empty() => Draft::default(),
+        None => return None,
+    };
+    let waiting = untaken.into_iter().map(|text| Draft { text, ..Draft::default() });
+    draft.unsent.splice(0..0, waiting);
     if t.in_place.as_ref().is_some_and(|job| job.is_prompt(&draft.text)) {
         draft.text.clear();
-        return (!draft.files.is_empty() || draft.shell).then_some(draft);
     }
-    Some(draft)
+    (!draft.text.is_empty() || !draft.files.is_empty() || draft.shell || !draft.unsent.is_empty()).then_some(draft)
 }
 
 /// The id a tab is saved under: its verified id, else in a save while the window runs
@@ -1807,5 +1819,44 @@ mod tests {
         let rename = t.cli_rename.as_ref().unwrap();
         assert_eq!((rename.session.as_str(), rename.name.as_str(), rename.after_handover), (A, "Notes", true));
         assert!(!rename.sent);
+    }
+
+    /// A JSON tab's messages Claude Code has not taken yet are saved as drafts waiting apart,
+    /// before the box's own, so that quitting (whose Stop cancels them) loses none; Switch's own
+    /// are not saved, nor one a turn took; the box empty, they are still saved, and they come back
+    /// unsent (review 2, 2026-12-03).
+    #[test]
+    fn a_json_tabs_untaken_messages_are_saved_as_unsent_drafts() {
+        use claude_switch_stream::child::Link;
+        use claude_switch_stream::wire::Content;
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.start_demo_session();
+        let id = app.tabs.active.unwrap();
+        let fake = std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        let link: std::sync::Arc<dyn Link + Sync> = fake;
+        let now = std::time::Instant::now();
+        let t = app.tabs.get_mut(id).unwrap();
+        t.stream = Some(crate::stream_tab::StreamTab::new(link, Some(A.into()), None));
+        let session = &mut t.stream.as_mut().unwrap().session;
+        session.say("u1".into(), Content::Text("held while starting".into()), now).unwrap();
+        session.say_own("g1".into(), Content::Text("a goal's reminder".into()), now).unwrap();
+        session.say("u2".into(), Content::Text("second".into()), now).unwrap();
+        let untaken = |d: &Draft| d.unsent.iter().map(|u| u.text.clone()).collect::<Vec<_>>();
+        let draft = draft_of_tab(t).expect("the box is empty, the messages are kept");
+        assert_eq!((draft.text.as_str(), untaken(&draft)), ("", vec!["held while starting".into(), "second".into()]));
+        assert!(t.pane.as_mut().unwrap().chat.restore_draft(Draft { text: "typed since".into(), ..Draft::default() }));
+        let draft = draft_of_tab(t).unwrap();
+        assert_eq!(draft.text, "typed since");
+        assert_eq!(untaken(&draft), ["held while starting", "second"]);
+        // Back in a tab: the box's text in the box, the messages waiting apart, nothing sent.
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.start_demo_session();
+        let next = app.tabs.active.unwrap();
+        let row = Entry { draft: Some(draft), ..entry(A) };
+        app.restore_tab_extras(next, &row);
+        let back = app.tabs.get(next).unwrap().pane.as_ref().unwrap().chat.draft().unwrap();
+        assert_eq!(back.text, "typed since");
+        assert_eq!(untaken(&back), ["held while starting", "second"]);
+        assert_eq!(decode(&encode([row.clone()]))[0], row, "kept in the saved tabs");
     }
 }

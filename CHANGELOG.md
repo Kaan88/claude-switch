@@ -67,7 +67,12 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
 - **A message is never lost when Claude Code ends.** If Claude Code ends before it takes a message
   (one sent while it started, or one waiting behind a running turn), the text goes back into the
   message box, before anything you typed since. A message Claude Code had already taken does not
-  come back, and Switch's own messages (a goal's reminder) never go into your box.
+  come back, and Switch's own messages (a goal's reminder) never go into your box. Quitting Switch
+  keeps such messages too: they come back as unsent drafts when the tab is reopened, never sent by
+  themselves. Closing a tab that holds one now asks first and says it is not sent.
+- A command from a chip or a menu (Clear, Compact, an effort level) no longer comes back into the
+  message box when Claude Code ends before running it, where it went before your draft and turned
+  the two into one command.
 - If Claude Code does not answer when it starts, Send now keeps your message in the box and says
   why. Before, the message waited with no notice.
 - When Claude Code ends by itself, the tab now says so at once. Before, the next message could go
@@ -77,12 +82,18 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   answers its own call. Before, the card could show the second command under the first title, or
   answer the first question with the second question's text.
 - A request Chat cannot read, even a very large one, now shows a card or a notice. Before, the
-  turn could wait with nothing on screen.
-- Stopping a turn no longer drops the next turn's request without answering it.
+  turn could wait with nothing on screen. For a very large request, the card answers only the
+  request's own id, never one found inside the call's input; when that cannot be told, the notice
+  is shown instead.
+- After a turn's end Chat could not read, the tab can rest again (sleep, move to the terminal,
+  goals and automatic handover had waited until it was closed), and Stop can be pressed again.
+- Stopping a turn no longer drops the next turn's request without answering it, also when an
+  earlier Stop's answer comes late.
+- With two calls in one message, the "waits" mark is on the call the card asks about.
 - After `/clear`, a first message sent more than 10 seconds later no longer stops the tab with
   "Claude Code named another session".
 - "Rewind to here…" on a prompt with large pictures reads that prompt faster and with less
-  memory.
+  memory, and the card's choices no longer read the transcript again.
 - **A goal no longer pauses for long background work.** While a background task, shell or
   subagent runs, the goal waits; after 20 minutes it nudges Claude once, naming what still runs,
   to check on it, go on with other work, or say it is waiting. Further nudges for the same work
