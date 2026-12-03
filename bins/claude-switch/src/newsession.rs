@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use claude_switch_core::App;
+use claude_switch_core::config::ChatEngine;
 use claude_switch_core::sessions::folder_key;
+use mdshared_ui::check::{TICK, Tick, draw_tick};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
@@ -25,11 +27,14 @@ const PREVIOUS: u32 = 20;
 const NEXT: u32 = 21;
 const BROWSE: u32 = 22;
 const BROWSE_W: f32 = 84.0;
+/// "Open in JSON mode".
+const JSON_BOX: u32 = 23;
 /// The dialog's keyboard stops. The folder list is entered with the arrows, not with Tab.
 const FOLDER: u8 = 0;
 const ACCOUNT: u8 = 1;
 const APP: u8 = 2;
 const LIST: u8 = 3;
+const JSON: u8 = 4;
 
 pub struct NewSession {
     field: TextField,
@@ -46,6 +51,13 @@ pub struct NewSession {
     /// Start found this folder missing and offered to create it: Start again with the same text
     /// creates it. Any edit of the field withdraws the offer.
     create: Option<PathBuf>,
+    /// "Open in JSON mode" is offered: Settings › Chat talks to Claude Code through the terminal
+    /// (on JSON a new session opens in JSON mode anyway), and this is not the OpenCode picker.
+    json_offered: bool,
+    /// "Open in JSON mode" is ticked: Start opens the new session as a one-off JSON tab
+    /// (`AppState::open_json`'s path; owner, 2026-12-03). Off each time the dialog opens, never
+    /// saved, and for the CLI only.
+    json: bool,
 }
 
 impl AppState {
@@ -160,13 +172,15 @@ impl NewSession {
             error: None,
             opencode: false,
             create: None,
+            json_offered: st.config.chat.engine() == ChatEngine::Terminal,
+            json: false,
         };
         picker.sync_defaults(st);
         picker
     }
 
     pub(crate) fn for_opencode(st: &AppState) -> Self {
-        Self { opencode: true, ..Self::new(st) }
+        Self { opencode: true, json_offered: false, ..Self::new(st) }
     }
 
     fn sync_defaults(&mut self, st: &AppState) {
@@ -238,7 +252,47 @@ impl NewSession {
         if self.focus == APP {
             mdshared_ui::focus::draw_ring(p, &pal, r, 5.0);
         }
-        d.footer(p, footer, &[("Start", true, OK), ("Cancel", false, CANCEL)]);
+        let buttons = [("Start", true, OK), ("Cancel", false, CANCEL)];
+        d.footer(p, footer, &buttons);
+        if self.json_offered {
+            // On the footer's left, beside Start: it changes how Start starts, and it costs the
+            // list no row in a low window.
+            let layout = super::footer_layout(p, footer, &buttons, &[]);
+            let start = layout.right.iter().map(|&(x, _)| x).fold(footer.right(), f32::min);
+            let row = Rect::new(x, footer.y + (DIALOG_FOOTER - 32.0) / 2.0, (start - 24.0 - x).max(0.0), 32.0);
+            self.draw_json_box(d, p, row);
+        }
+    }
+
+    /// The tick can be changed: offered, and the app is the CLI (JSON mode is Claude Code's CLI).
+    fn json_enabled(&self) -> bool {
+        self.json_offered && self.app == App::Cli
+    }
+
+    /// Start opens the new session in JSON mode.
+    fn json_wanted(&self) -> bool {
+        self.json && self.json_enabled()
+    }
+
+    /// "Open in JSON mode", in the footer; quiet and out of the hits and the Tab order while the app
+    /// is Desktop.
+    fn draw_json_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
+        let pal = d.pal;
+        let enabled = self.json_enabled();
+        let tick = if enabled { Tick::new(self.json) } else { Tick::disabled(self.json) };
+        let tick = if self.focus == JSON { tick.with_focus() } else { tick };
+        draw_tick(p, &pal, Rect::new(row.x, row.cy() - TICK / 2.0, TICK, TICK), tick);
+        let label = "Open in JSON mode";
+        let note = if enabled { "for this opening only" } else { "CLI only" };
+        let room = row.w - TICK - 8.0;
+        let w = p.measure(Face::Ui, 13.0, label).min(room);
+        let text_x = row.x + TICK + 8.0;
+        p.text(Face::Ui, 13.0, text_x, row.cy(), label, if enabled { pal.text } else { pal.muted }, room);
+        let note_x = text_x + w + 10.0;
+        p.text(Face::Ui, 12.0, note_x, row.cy(), note, pal.muted, (row.right() - note_x).max(0.0));
+        if enabled {
+            d.hits.push((Rect::new(row.x, row.y, TICK + 8.0 + w, row.h), Target::Dialog(JSON_BOX)));
+        }
     }
 
     fn step_account(&mut self, forward: bool) {
@@ -276,7 +330,7 @@ impl NewSession {
                     }
                     Ok(cwd) => {
                         if let Some((slug, _)) = self.accounts.get(self.account) {
-                            st.new_session_now(now, self.app, slug, &cwd);
+                            st.new_session_now(now, self.app, slug, &cwd, self.json_wanted());
                         }
                         return false;
                     }
@@ -304,6 +358,10 @@ impl NewSession {
                 self.focus = APP;
                 self.app = if id == CLI { App::Cli } else { App::Desktop };
             }
+            JSON_BOX if self.json_enabled() => {
+                self.focus = JSON;
+                self.json = !self.json;
+            }
             id if id >= ROW => self.pick(st, (id - ROW) as usize),
             _ => {}
         }
@@ -330,12 +388,18 @@ impl NewSession {
         self.sync_defaults(st);
     }
 
+    /// The stops in order: the folder (with its list), the account, the app, and "Open in JSON
+    /// mode" while it can be changed.
     fn tab(&mut self, back: bool) {
+        let json = self.json_enabled();
         self.focus = match (self.focus, back) {
             _ if self.opencode => FOLDER,
             (LIST, true) => FOLDER,
             (FOLDER | LIST, false) | (APP, true) => ACCOUNT,
-            (ACCOUNT, false) | (FOLDER, true) => APP,
+            (ACCOUNT, false) | (JSON, true) => APP,
+            (FOLDER, true) if json => JSON,
+            (FOLDER, true) => APP,
+            (APP, false) if json => JSON,
             _ => FOLDER,
         };
     }
@@ -355,6 +419,7 @@ impl NewSession {
             KeyName::Right | KeyName::Down if self.focus == ACCOUNT => self.step_account(true),
             KeyName::Left | KeyName::Up if self.focus == APP => self.app = App::Cli,
             KeyName::Right | KeyName::Down if self.focus == APP => self.app = App::Desktop,
+            KeyName::Space if self.focus == JSON && self.json_enabled() => self.json = !self.json,
             KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown if listing => {
                 if self.list.step(key) {
                     self.focus = LIST;

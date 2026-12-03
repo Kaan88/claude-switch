@@ -196,7 +196,7 @@ impl AppState {
             NEW_DESKTOP => {
                 let folder = self.start_folder();
                 let account = self.folder_open(&folder, App::Desktop).0.to_owned();
-                self.new_session_now(now, App::Desktop, &account, &folder);
+                self.new_session_now(now, App::Desktop, &account, &folder, false);
             }
             crate::delete::DELETE_ROW | crate::delete::COPY_DELETE => self.delete_action(id),
             ARCHIVE_OLD | ARCHIVE_ROW | ARCHIVE_FOLDER | UNARCHIVE_ROW | UNARCHIVE_SELECTED | UNARCHIVE_ALL
@@ -414,17 +414,32 @@ impl AppState {
             None => format!("Opened \u{201c}{title}\u{201d} in JSON mode as {name}"),
             Some(why) => format!("{} (not in JSON mode: {why})", resume_status(App::Cli, &title, &name)),
         };
-        self.streams.json_once = refused.is_none().then_some(crate::stream_tab::JsonOnce::Asked);
         // Not remembered as the folder's default either: a plain double-click goes on as before.
-        self.start_with_result(now, &launch, Some((id, account)), Some(account), done, None);
+        self.start_json_once(now, refused, |st| {
+            st.start_with_result(now, &launch, Some((id, account)), Some(account), done, None)
+        });
+    }
+
+    /// Runs `start` as a one-off JSON opening (`stream_tab::JsonOnce`): when nothing refused it
+    /// (`refused`, [`Self::json_once_refused`]), the next tab opened is a JSON tab in the Chat
+    /// layout; a launch that still opened through the terminal says why. Gives `start`'s answer.
+    fn start_json_once(
+        &mut self,
+        now: Instant,
+        refused: Option<&'static str>,
+        start: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        self.streams.json_once = refused.is_none().then_some(crate::stream_tab::JsonOnce::Asked);
+        let started = start(self);
         if let Some(crate::stream_tab::JsonOnce::Terminal(why)) = self.streams.json_once.take() {
             self.toast(format!("Not in JSON mode after all: {why}. It runs through the terminal."), now);
         }
+        started
     }
 
     /// Why a one-off JSON opening cannot be one before anything starts; `None` when it can (the
     /// demo pretends, as it does for every launch).
-    fn json_once_refused(&self) -> Option<&'static str> {
+    pub(crate) fn json_once_refused(&self) -> Option<&'static str> {
         if self.source.is_demo() {
             None
         } else if !self.config.embedded_terminal {
@@ -748,7 +763,11 @@ impl AppState {
             .unwrap_or_else(|| self.source.home())
     }
 
-    pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path) {
+    /// Starts a new session in `cwd` as `account` in `app`. `json`: the New session dialog's "Open
+    /// in JSON mode" (CLI only): a one-off JSON opening as [`Self::open_json_now`]'s, whatever
+    /// Settings › Chat says, and not remembered; the folder default keeps only account and app.
+    pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path, json: bool) {
+        let json = json && app == App::Cli;
         match self.source.new_session(&self.config, account, app, cwd) {
             Ok(mut l) => {
                 if app == App::Cli && !self.config.embedded_terminal && !self.source.is_demo() {
@@ -759,8 +778,21 @@ impl AppState {
                 }
                 let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into());
                 let where_ = crate::folder_defaults::app_label(app);
-                let done = format!("Started a new session in {folder} as {} in {where_}", self.account_name(account));
-                if self.start_with_result(now, &l, None, Some(account), done, Some((cwd, app))) {
+                let name = self.account_name(account);
+                let done = format!("Started a new session in {folder} as {name} in {where_}");
+                let started = if json {
+                    let refused = self.json_once_refused();
+                    let done = match refused {
+                        None => format!("Started a new session in {folder} as {name} in JSON mode"),
+                        Some(why) => format!("{done} (not in JSON mode: {why})"),
+                    };
+                    self.start_json_once(now, refused, |st| {
+                        st.start_with_result(now, &l, None, Some(account), done, Some((cwd, app)))
+                    })
+                } else {
+                    self.start_with_result(now, &l, None, Some(account), done, Some((cwd, app)))
+                };
+                if started {
                     self.remember_folder_open(cwd, account, app);
                 }
             }

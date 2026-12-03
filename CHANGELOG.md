@@ -98,6 +98,9 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   talking to Claude Code directly, whatever Settings › Chat says. It is for that opening only:
   when the tab is reopened later (a restart, waking after sleep), it follows the setting again.
   A plain double-click opens as before, and a session already open in a tab shows that tab.
+  The New session dialog has the same as a tick box, **Open in JSON mode**, beside Start: off
+  each time the dialog opens, shown only while Chat talks to Claude Code through the terminal,
+  and for the CLI only.
 
 ## 0.1.14 (2026-12-03)
 

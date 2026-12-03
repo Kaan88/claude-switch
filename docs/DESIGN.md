@@ -370,7 +370,9 @@ document, image and URL opens use OS associations; Switch does not control their
 
 **New session.** The toolbar button asks for a folder and account first. It starts with the selected
 session's folder (or home when none is selected) and the current account. Start or Enter checks that
-the folder exists; Cancel or Escape closes the dialog without starting anything.
+the folder exists; Cancel or Escape closes the dialog without starting anything. While Settings ›
+Chat talks to Claude Code through the terminal, the footer's left holds **Open in JSON mode** (for
+this opening only), a tick box off each time the dialog opens; see "Open in JSON mode, once".
 
 **Recent folders.** A scrolling list under the folder field (8 rows, fewer in a low window) whose rows
 fill the field: the folder's last component, the path above it muted, and its last activity; the
@@ -3650,6 +3652,18 @@ cold-cache and desktop-record question is asked first. Not remembered: the folde
 changed, the saved tab has no `engine`, and a restart with tabs, a wake or a relaunch opens it in
 whatever the setting says. Where JSON mode cannot run (CLI sessions open outside the window, the
 marks file cannot be written) it opens through the terminal and the status says why.
+
+The New session dialog has the same for a new session: **Open in JSON mode** on the footer's left,
+beside Start and Cancel (so a low window keeps its folder rows), with the muted note "for this
+opening only". It is shown only while Settings › Chat says "Through the terminal" (on JSON a new
+session opens in JSON mode anyway) and never in the New OpenCode tab picker. Off each time the
+dialog opens, whether it was cancelled or started, and never saved. It is the last Tab stop (after
+App) and Space ticks it; with the app on Desktop it is quiet, out of the Tab order and ignored by
+Start (JSON mode is the CLI), and back on CLI it is as it was. Start with it ticked starts the new
+session in the folder and as the account chosen, as a JSON tab in the Chat layout, exactly as the
+one-off path above: not remembered (the folder default keeps the account and app as for any start,
+never JSON), the same checks and the same fallback to the terminal with its reason; the status says
+"… in JSON mode".
 
 Archive is independent of Hide and of the Desktop app’s archive flag (`isArchived`). The UI keeps
 the two apart by name: "Archived" alone always means Switch's archive (the **Archived here** chip,
