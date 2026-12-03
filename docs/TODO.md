@@ -2586,3 +2586,18 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - Core tests missing: `local::rename_reply`, `rename_started`/`rename_confirmed`, the
   `{"type":"system","subtype":"local_command"}` record, an ANSI-coloured reply, a two-block record,
   `Marks::handover_rename` with missing or mistyped fields; the rows test named for rewind checks only the flag.
+
+## Left from the JSON handover rename review
+
+- `view/chat/rename.rs:228` waits while any in-place job holds the tab (`tab.in_place.is_some()`), not the
+  one for this rename: when another handover's job is put back (`in_place.rs` ~546), the rename for `new`
+  waits behind it and is dropped when that job moves the session on. Wait only while the job targets
+  `rename.session`.
+- No stream test for `rename_for_handover` with a success reply during `Resetting` or after
+  `conversation_reset` + `init(C)` (only the `identity_lost` guard is covered).
+- Unchecked: whether Claude Code answers `rename_session` during a turn; the only recording
+  (`crates/stream/fixtures/2.1.333/commands.jsonl:85`) is at rest. If it waits for the turn end, the 5 s
+  `REPLY_TIME` runs out on most JSON handovers. Record one sent during a turn.
+- `stream.rs:507`: an ordinary Rename tab whose session differs from the process's now stays on "Checking"
+  instead of finishing with a reason; call `finish_cli_rename` with a status.
+- `stream.rs:112`: mark `Drained` `#[must_use]`.
