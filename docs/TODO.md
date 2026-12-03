@@ -964,6 +964,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   go quiet while Shift is held; decide which by what each one opens. Remove "Open in JSON mode
   as…". Shift+double-click on a row and the New session dialog's box stay as they are. Still one-off
   and not remembered, with the same checks and fallback as now.
+- **The same "Open in JSON mode" box on the Compact and open dialog** (`compact_dialog`), as on
+  New session (08c40acf): shown only while Chat talks to Claude Code through the terminal, off each
+  time the dialog opens, never saved, footer left. It applies only when the handover opens a new
+  tab; with in place chosen it is quiet ("new tab only"), and In OpenCode ignores it. With it on,
+  the handover's new tab is a one-off JSON tab, not remembered. Check whether the Review handover
+  window that opens after a background handover shares the same Open path and should get it too.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
