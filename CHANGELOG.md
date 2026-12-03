@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.13 (2026-12-03)
 
 - Waiting goals now check back on external work such as CI. The goal line shows the local
   nudge time. Settings › Chat lets you change the 30-minute default or turn nudges off.
