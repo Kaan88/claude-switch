@@ -365,14 +365,25 @@ fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
 /// A line over [`LINE_CAP`], read from its kept ends: a request of the CLI's whose id can be found
 /// is still one that waits for an answer (a permission request can only be denied, any other is
 /// refused); a request without one is reported as unreadable (review, 2026-12-03: the turn waited
-/// for an answer with no card and no word).
+/// for an answer with no card and no word). Only the line's own keys count, by their depth: the
+/// head is read from the line's start and the tail back from its end, so a `request_id` inside a
+/// tool's input is never taken for the request's (review 2, 2026-12-03). Two different ids, or an
+/// end that is not the line's, is no id: the request is said, never answered by a guess.
 fn too_large_line(head: &[u8], tail: &[u8]) -> Incoming {
-    let has = |what: &str| find(head, what).is_some() || find(tail, what).is_some();
-    if !has(r#""control_request""#) {
+    let keys: Vec<Key> = keys_forward(head).into_iter().chain(keys_backward(tail)).collect();
+    // The one value of a key at `depth`: `None` when it is missing or the ends disagree.
+    let value = |name: &[u8], depth: usize| {
+        let mut found = keys.iter().filter(|k| k.depth == depth && k.name == name).filter_map(|k| k.value);
+        let first = found.next()?;
+        found.all(|v| v == first).then(|| String::from_utf8_lossy(first).into_owned())
+    };
+    if value(b"type", 1).as_deref() != Some("control_request") {
         return Incoming::Malformed { name: "(line)".into(), why: "too large" };
     }
-    match string_after(head, r#""request_id""#).or_else(|| string_after(tail, r#""request_id""#)) {
-        Some(request_id) if has(r#""can_use_tool""#) => {
+    // `request` is the request's only object, so its `subtype` is the one key of that name at
+    // depth 2.
+    match value(b"request_id", 1).filter(|id| !id.is_empty()) {
+        Some(request_id) if value(b"subtype", 2).as_deref() == Some("can_use_tool") => {
             Incoming::Malformed { name: format!("control_request/can_use_tool {request_id}"), why: "too large" }
         }
         Some(request_id) => Incoming::Request { request_id, subtype: "(too large)".into(), server: None },
@@ -380,25 +391,112 @@ fn too_large_line(head: &[u8], tail: &[u8]) -> Incoming {
     }
 }
 
-/// Where `what` stands in `bytes` as JSON text of its own (not inside a string, where its quotes
-/// would be escaped).
-fn find(bytes: &[u8], what: &str) -> Option<usize> {
-    let what = what.as_bytes();
-    (0..bytes.len().saturating_sub(what.len() - 1))
-        .find(|&i| bytes[i..].starts_with(what) && (i == 0 || bytes[i - 1] != b'\\'))
+/// A key of a JSON object as found in a kept end of a line: its depth (1 for the line's own
+/// object), its name as written, and its value when that is a string without escapes.
+struct Key<'a> {
+    depth: usize,
+    name: &'a [u8],
+    value: Option<&'a [u8]>,
 }
 
-/// The string value of the first key `key` (quoted) in `bytes`: `"key" : "value"`. A value with
-/// an escape is not read (an id has none).
-fn string_after(bytes: &[u8], key: &str) -> Option<String> {
-    let skip = |r: &[u8]| r.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(r.len());
-    let rest = &bytes[find(bytes, key)? + key.len()..];
-    let rest = &rest[skip(rest)..];
-    let rest = rest.strip_prefix(b":")?;
-    let rest = &rest[skip(rest)..];
-    let rest = rest.strip_prefix(b"\"")?;
-    let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
-    (rest.get(end) == Some(&b'"') && end > 0).then(|| String::from_utf8_lossy(&rest[..end]).into_owned())
+/// The end of the string whose opening quote is at `open`: the index of its closing quote.
+fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// After the string that ends at `close`: a key's value, when the string is a key (`: "value"`).
+/// `None` when it is no key; `Some(None)` for a key whose value is not a plain string.
+fn key_value(bytes: &[u8], close: usize) -> Option<Option<&[u8]>> {
+    let skip = |from: usize| (from..bytes.len()).find(|&i| !bytes[i].is_ascii_whitespace());
+    let colon = skip(close + 1)?;
+    if bytes[colon] != b':' {
+        return None;
+    }
+    let Some(open) = skip(colon + 1).filter(|&i| bytes[i] == b'"') else { return Some(None) };
+    let end = string_end(bytes, open);
+    Some(end.map(|end| &bytes[open + 1..end]).filter(|v| !v.contains(&b'\\')))
+}
+
+/// The keys of a line's head, read from the line's first byte, until the head is cut.
+fn keys_forward(bytes: &[u8]) -> Vec<Key<'_>> {
+    let (mut keys, mut depth, mut i) = (Vec::new(), 0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                let Some(close) = string_end(bytes, i) else { break };
+                if let Some(value) = key_value(bytes, close) {
+                    keys.push(Key { depth, name: &bytes[i + 1..close], value });
+                }
+                i = close;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    keys
+}
+
+/// Whether the quote at `at` closes or opens a string, not an escaped one, read backwards: an
+/// even run of backslashes before it. `None` when the run reaches the cut start of the tail.
+fn real_quote(bytes: &[u8], at: usize) -> Option<bool> {
+    let run = bytes[..at].iter().rev().take_while(|&&b| b == b'\\').count();
+    (run < at).then_some(run % 2 == 0)
+}
+
+/// The keys of a line's tail, read back from the line's end (its depth counted from there), until
+/// the cut start. Nothing when the tail is not the end of an object (a line cut by the process's
+/// end).
+fn keys_backward(bytes: &[u8]) -> Vec<Key<'_>> {
+    let mut keys = Vec::new();
+    let Some(last) = bytes.iter().rposition(|b| !b.is_ascii_whitespace()) else { return keys };
+    if bytes[last] != b'}' {
+        return keys;
+    }
+    let (mut depth, mut i) = (0usize, last + 1);
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' | b']' => depth += 1,
+            b'{' | b'[' => depth = depth.saturating_sub(1),
+            b'"' => {
+                if !real_quote(bytes, i).unwrap_or(false) {
+                    // An escaped quote outside a string cannot be; the cut start is not read.
+                    break;
+                }
+                // The string's opening quote, back from its closing one.
+                let close = i;
+                let open = loop {
+                    if i == 0 {
+                        break None;
+                    }
+                    i -= 1;
+                    if bytes[i] == b'"' {
+                        match real_quote(bytes, i) {
+                            Some(true) => break Some(i),
+                            Some(false) => {}
+                            None => break None,
+                        }
+                    }
+                };
+                let Some(open) = open else { break };
+                if let Some(value) = key_value(bytes, close) {
+                    keys.push(Key { depth, name: &bytes[open + 1..close], value });
+                }
+            }
+            _ => {}
+        }
+    }
+    keys
 }
 
 fn read_stderr(mut stderr: impl std::io::Read, shared: &Shared) {
@@ -769,6 +867,37 @@ mod tests {
         assert_eq!(
             too_large_line(br#"{"type":"assistant","message":"#, b"}"),
             Incoming::Malformed { name: "(line)".into(), why: "too large" }
+        );
+    }
+
+    /// Only the line's own `request_id` is its id: one inside a tool's input is never taken for
+    /// it, and when the line's own is in the dropped middle, or the ends disagree, or the tail is
+    /// not the line's end, no id is guessed and the request is said (review 2, 2026-12-03).
+    #[test]
+    fn a_line_too_large_takes_only_its_own_request_id() {
+        let unreadable = Incoming::Malformed { name: "control_request".into(), why: "too large" };
+        let head = br#"{"type":"control_request","request":{"subtype":"can_use_tool","tool_name":"mcp__x__y","input":{"request_id":"inner","data":"xx"#;
+        assert_eq!(
+            too_large_line(head, br#"xx"}},"request_id":"outer"}"#).name(),
+            "control_request/can_use_tool outer",
+            "the nested key in the head is not the request's"
+        );
+        assert_eq!(too_large_line(head, b"xx\"}}}\n"), unreadable, "the line's own id was in the dropped middle");
+        let tail = br#"x","request_id":"inner"},"tool_use_id":"t1"}}"#;
+        assert_eq!(too_large_line(head, tail), unreadable, "a nested key in the tail is not the request's either");
+        let head = br#"{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","input":{"c":"#;
+        assert_eq!(too_large_line(head, br#"x"}},"request_id":"b"}"#), unreadable, "two ids: none is guessed");
+        assert_eq!(too_large_line(head, br#"x"}},"request_id":"a"}"#).name(), "control_request/can_use_tool a");
+        let head = br#"{"type":"control_request","request":{"subtype":"can_use_tool","input":{"c":"#;
+        assert_eq!(too_large_line(head, br#"x"}},"request_id":"r"#), unreadable, "a tail that is not the line's end");
+        // Escaped quotes in the tail's cut string are read as text, not keys.
+        let tail = br#"a \"request_id\":\"no\" b"}},"request_id":"r"}"#;
+        assert_eq!(too_large_line(head, tail).name(), "control_request/can_use_tool r");
+        // A subtype inside the request's message is not the request's.
+        let head = br#"{"type":"control_request","request_id":"m","request":{"subtype":"mcp_message","message":{"subtype":"can_use_tool","x":"#;
+        assert_eq!(
+            too_large_line(head, b"x\"}}}"),
+            Incoming::Request { request_id: "m".into(), subtype: "(too large)".into(), server: None }
         );
     }
 

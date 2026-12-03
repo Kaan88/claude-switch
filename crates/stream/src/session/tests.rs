@@ -776,6 +776,73 @@ fn an_unreadable_request_or_turn_end_is_said() {
     assert!(events.contains(&Event::Unreadable { name: "result".into() }));
     assert!(s.turn().is_none());
     assert_eq!(s.phase(), Phase::Idle);
+    assert!(s.at_rest(), "the turn's own message is closed: {:?}", s.sent());
+}
+
+/// After a turn's end Chat could not read, the messages that turn took are closed and the tab can
+/// rest again; one still queued stays until a turn takes it, and Stop can be pressed again
+/// (review 2, 2026-12-03: sleep, moves, goals and handovers waited for ever).
+#[test]
+fn an_unreadable_turn_end_closes_the_turns_own_messages_only() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("go".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("also this".into()), t0()).unwrap();
+    s.feed(parse(&lifecycle("u2", "started")), t0());
+    s.say("u3".into(), Content::Text("queued".into()), t0()).unwrap();
+    assert!(s.stop(t0()).is_some());
+    assert!(s.stopping());
+    s.feed(parse(r#"{"type":"result","session_id":"s1"}"#), t0());
+    let left: Vec<&str> = s.sent().iter().map(|m| m.uuid.as_str()).collect();
+    assert_eq!(left, ["u3"], "the turn's own (named and started) are closed, the queued one waits");
+    assert!(!s.stopping());
+    assert_eq!(s.untaken(), ["queued"]);
+    s.feed(parse(&init("s1", &["u3"])), t0());
+    s.feed(parse(&result("s1", &["u3"])), t0());
+    assert!(s.at_rest(), "{:?}", s.sent());
+}
+
+/// A request that came while a Stop is on its way is named only on the newest Stop: an older one
+/// whose time ran out stopped an earlier turn, and its late reply leaves the request asked
+/// (review 2, 2026-12-03).
+#[test]
+fn a_stale_stop_never_takes_a_later_request() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    let old = s.stop(t0()).unwrap();
+    s.tick(t0() + STOP_REPLY_TIME);
+    s.feed(parse(&result("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("next".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u2"])), t0());
+    let new = s.stop(t0()).unwrap();
+    s.feed(parse(ASK), t0());
+    let events = s.feed(parse(&reply(&old, r#"{"still_queued":[],"cancelled":[]}"#)), t0());
+    assert!(!events.iter().any(|e| matches!(e, Event::AskGone { .. })), "{events:?}");
+    assert!(s.ask("r1").is_some());
+    let events = s.feed(parse(&reply(&new, r#"{"still_queued":[],"cancelled":[]}"#)), t0());
+    assert!(events.contains(&Event::AskGone { request_id: "r1".into() }), "{events:?}");
+}
+
+/// What a saved tab keeps of the messages on their way: the user's, not taken by a turn, oldest
+/// first; never Switch's own or one a turn took (review 2, 2026-12-03).
+#[test]
+fn the_untaken_messages_are_the_users_not_taken_by_a_turn() {
+    let mut s = Session::new(Some("s1".into()));
+    s.take_outbox();
+    s.say("h1".into(), Content::Text("typed while starting".into()), t0()).unwrap();
+    s.say_own("g0".into(), Content::Text("a handover's step".into()), t0()).unwrap();
+    assert_eq!(s.untaken(), ["typed while starting"]);
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("queued".into()), t0()).unwrap();
+    s.say_own("g1".into(), Content::Text("a goal's reminder".into()), t0()).unwrap();
+    s.say("u3".into(), Content::Text("confirmed queued".into()), t0()).unwrap();
+    s.feed(parse(&lifecycle("u3", "queued")), t0());
+    assert_eq!(s.untaken(), ["queued", "confirmed queued"]);
+    s.feed(parse(&lifecycle("u2", "started")), t0());
+    assert_eq!(s.untaken(), ["confirmed queued"]);
 }
 
 /// Switch's own messages (a goal's reminder, a handover's step) never come back into the user's

@@ -808,16 +808,26 @@ impl Session {
         self.pending.clear();
         self.late.clear();
         self.held.clear();
-        let texts: Vec<String> = std::mem::take(&mut self.sent)
-            .into_iter()
-            .filter(|s| !s.own && s.state != SentState::Started && !s.text.trim().is_empty())
-            .map(|s| s.text)
-            .collect();
+        let texts = self.untaken();
+        self.sent.clear();
         if !texts.is_empty() && !was_ended {
             events.push(Event::PutBack { texts });
         }
         events.push(Event::Ended { code });
         events
+    }
+
+    /// The texts of the user's messages Claude Code has not taken yet, oldest first: held while
+    /// starting, written and not started, or queued. What the box gets back when the process ends,
+    /// and what a saved tab keeps of them before its end cancels them (review 2, 2026-12-03: quitting
+    /// lost them). Not one a turn took (it is in the conversation), not Switch's own, not an empty
+    /// text (a picture alone).
+    pub fn untaken(&self) -> Vec<String> {
+        self.sent
+            .iter()
+            .filter(|s| !s.own && s.state != SentState::Started && !s.text.trim().is_empty())
+            .map(|s| s.text.clone())
+            .collect()
     }
 
     /// Timeouts: requests without a reply, a reset without its init, messages not confirmed.
@@ -1058,9 +1068,15 @@ impl Session {
                     events.push(Event::Asked { request_id: request_id.to_owned() });
                 } else if name == "result" {
                     // A turn's end Chat could not read is still its end, as an error: the turn
-                    // would otherwise run for ever. Its messages are not closed by it (their names
-                    // were not read): they wait for their confirmation as any other.
-                    self.turn = None;
+                    // would otherwise run for ever. Its names were not read, so the messages the
+                    // turn itself took are closed (they are in the conversation); one still
+                    // queued waits for its confirmation as any other. Left open, they kept the
+                    // tab from ever being at rest (review 2, 2026-12-03).
+                    if let Some(turn) = self.turn.take() {
+                        self.sent.retain(|s| {
+                            s.state != SentState::Started && !turn.uuids.iter().any(|u| u.eq_ignore_ascii_case(&s.uuid))
+                        });
+                    }
                     self.stopping = false;
                     self.retry = None;
                     self.compacting = false;
@@ -1118,12 +1134,12 @@ impl Session {
     }
 
     /// A request of the main conversation that came while a Stop is on its way: its turn is the
-    /// one stopped, so the Stop's reply drops it.
+    /// one stopped, so the Stop's reply drops it. Only the newest Stop on its way: an older one,
+    /// timed out and kept for a late reply, stopped an earlier turn, and its reply must not drop
+    /// this one (review 2, 2026-12-03).
     fn note_stopped_ask(&mut self, request_id: &str) {
-        for p in self.pending.iter_mut().chain(&mut self.late).filter(|p| p.cancels) {
-            if let Some(asks) = &mut p.asks {
-                asks.push(request_id.to_owned());
-            }
+        if let Some(asks) = self.pending.iter_mut().rev().find(|p| p.cancels).and_then(|p| p.asks.as_mut()) {
+            asks.push(request_id.to_owned());
         }
     }
 
