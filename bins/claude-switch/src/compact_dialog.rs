@@ -286,6 +286,12 @@ impl AppState {
         if !history && self.background_handover_of(&session.id, Instant::now()) {
             return;
         }
+        // Nor while one is continuing in its tab, or an automatic one is being made: a second
+        // would give the session two continuations (review C2, 2026-12-03).
+        if !history && let Some(why) = self.handover_continuing(&session.id) {
+            self.warn("Handover not started", why.into());
+            return;
+        }
         if let Source::Real(roots) = &self.source {
             // A different window may have saved the default since this window opened.
             self.config.compact = claude_switch_core::config::load(roots).compact;
@@ -586,6 +592,10 @@ impl Compact {
             st.toast(notice.clone(), now);
         }
         let Some((account, _)) = self.accounts.get(self.account) else { return Err("Choose an account.".into()) };
+        // Checked again here: one may have started in its tab since the dialog opened (C2).
+        if let Some(why) = st.handover_continuing(&self.session.id) {
+            return Err(why.into());
+        }
         let name = if self.new_name.text() == self.suggested_name {
             names::suggest(&self.name)
         } else {
@@ -656,6 +666,9 @@ impl Compact {
     /// The handover as the first prompt of a new OpenCode tab in the session's folder, kept as
     /// for a Claude handover (the long-text rule names that file).
     fn open_in_opencode(&mut self, st: &mut AppState) -> Result<(), String> {
+        if let Some(why) = st.handover_continuing(&self.session.id) {
+            return Err(why.into());
+        }
         compact_open::validate_prompt(&self.preview.text)?;
         let saved = match &st.source {
             Source::Real(roots) => {

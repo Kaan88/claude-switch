@@ -1575,7 +1575,18 @@ it. It needs that provider's consent already recorded; otherwise it
 asks first and says so. Either way it happens once per session in a tab. If an automatic
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
-from then on instead of trying by itself. Before summarizing unattended, Switch checks for
+from then on instead of trying by itself. Before an automatic summary that would continue in
+place is paid for, Switch checks what only that tab shows and would hold its `/clear` (review
+C1, 2026-12-03): a draft, a picture or a send in its message box (a JSON tab: a draft), a
+subagent's conversation open in it, and, after a handover there stopped for it, the tab showing
+its terminal (Chat off alone is no reason: the handover turns Chat on in its tab). While one is
+there nothing is paid for: the transcript is read again at the next poll, the tab's mark says
+"Automatic handover waiting" and what for, and a notice says so once per reason (a toast in the
+tab in front, a notice naming the session for a tab behind). An automatic in-place handover that
+stops before `/clear` only for one of these in a tab behind (the user, in another tab, could not
+see it) does not turn the tab to asking first: the tab is watched again automatically, the
+notice says so, and the next one waits for that before it is paid for. In the tab in front such a
+stop asks with the dialog from then on, as before. Before summarizing unattended, Switch checks for
 background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
 launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
 in the verified main transcript, including launches that have fallen out of the context tail.
@@ -1916,9 +1927,27 @@ minimized and with no dialog or menu open; the tab shown in the Chat view; the m
 clicked; Press Enter in its box), a mark on its tab saying the same, and a tray notice (a click
 shows the tab). If the reason changes while the notice is up, the bar and the mark say the new
 one at once; the tray says each reason once while the notice is up. Only the tab in the terminal
-view and Press Enter ask for the tab to be shown, since only there does showing it help. Handovers continue one at a time:
-one that starts while another is in progress in another tab waits; once the other has ended it
-starts in its own tab, wherever that tab is, and its clock starts then. Closing a tab or the window with a
+view and Press Enter ask for the tab to be shown, since only there does showing it help.
+
+**Decided (review C3, 2026-12-03): handovers in several tabs run side by side.** Until then a
+handover that started while another was in progress in another tab waited for it to end. That
+queue existed only so that no handover took the front from another (each was brought to the
+front then). Since none takes the front, it only made one tab's job wait on another's: a job held
+without limit (the tab in the terminal view, the drawer, Press Enter) held every other tab's, and
+a queued automatic rollover froze its tab (its session marked done, its goal waiting for the
+handover, its context growing with compaction off). Nothing else is shared between two jobs:
+each writes only to its own tab through that tab's gate, keeps its own deadline, notice reason
+and automatic Read, and the automatic summaries are made one at a time by the watcher anyway. So
+each job starts in its own tab at once, and its clock starts then. A second handover of the same
+session is refused instead (below).
+
+A handover of a session is refused while one of it is continuing in place in a tab (from its
+start until its first message was taken or it stopped), or while an automatic one is being made
+for it: from the dialog (it does not open; Make and Continue here are refused if one started
+since), from `compact --open` and `/switch-compact` through the pipe, and by the automatic
+watcher, each saying why. Two would give the session two continuations: the old tab still gets
+its `/clear` and its own summary, and the second's link overwrites the first's (review C2,
+2026-12-03). Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;
 a paid automatic summary is kept on close if it still covers its source. A crash after the file
 is saved leaves its unopened mark for the next start. Up to 100,000 UTF-16 units the handover goes

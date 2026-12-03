@@ -58,6 +58,12 @@ const AGENT_OPEN: &str = "a subagent's conversation stayed open in the tab, so /
 /// check that nothing was sent after the handover was made needs them, so `/clear` was never sent.
 const RECORDS_UNREAD: &str = "the tab's latest records could not be read, so /clear was not sent";
 
+/// What only the tab shows and would hold an automatic in-place handover before `/clear`, said
+/// on its mark and in its notice (`AppState::in_place_blocker`, review C1).
+const WAITS_BOX: &str = "its message box holds a draft, a picture or a send; it starts once the box is empty";
+const WAITS_AGENT: &str = "a subagent's conversation is open in the tab; it starts once the main conversation is shown";
+const WAITS_TERMINAL: &str = "the tab shows its terminal; it starts once the tab shows the Chat view";
+
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
@@ -89,6 +95,18 @@ pub(super) fn own_first_message(tab: &Tab) -> bool {
     let text = pane.chat.editor.text.as_str();
     tab.in_place.as_ref().is_some_and(|job| job.is_prompt(text))
         || tab.handover_offer.as_ref().is_some_and(|offer| offer.is_prompt(text, pane.pinned_id()))
+}
+
+/// A handover stopped before `/clear` only for something its tab showed and the user, in another
+/// tab, may not have seen (`in_place_failed`): what the next automatic one waits for (its mark's
+/// text), and whether that was the terminal view. Not the drawer: it holds only the tab in front.
+pub(crate) fn visible_blocker(reason: &str) -> Option<(&'static str, bool)> {
+    match reason {
+        BOX_BUSY => Some((WAITS_BOX, false)),
+        AGENT_OPEN => Some((WAITS_AGENT, false)),
+        CHAT_OFF => Some((WAITS_TERMINAL, true)),
+        _ => None,
+    }
 }
 
 /// The reason a handover stopped for says that its `/clear` may have run (`in_place_failed`).
@@ -334,6 +352,29 @@ impl AppState {
         changed
     }
 
+    /// What only tab `tab` shows and would hold an in-place handover of `session` before its
+    /// `/clear` (a draft, a picture or a send in its box, a subagent's conversation open in it,
+    /// or, after one stopped for it, its terminal view), if anything: checked before an automatic
+    /// summary is paid for (review C1, 2026-12-03). Chat off alone is no reason: the handover
+    /// turns Chat on in its tab.
+    pub(crate) fn in_place_blocker(&self, tab: u64, session: &str) -> Option<&'static str> {
+        let t = self.tabs.get(tab)?;
+        let pane = t.pane.as_ref()?;
+        let chat = &pane.chat;
+        if t.stream.is_some() {
+            // A JSON tab writes to its process: only a draft in its box holds it.
+            return chat.has_draft().then_some(WAITS_BOX);
+        }
+        if pane.model.agent.is_some() || chat.question.cli_agent.is_some() {
+            return Some(WAITS_AGENT);
+        }
+        if chat.has_draft() || chat.locked() || !chat.outbox.is_empty() {
+            return Some(WAITS_BOX);
+        }
+        let stopped_for_it = t.auto.chat_off.as_deref().is_some_and(|of| of.eq_ignore_ascii_case(session));
+        (!chat.enabled && stopped_for_it).then_some(WAITS_TERMINAL)
+    }
+
     /// As `in_place_tick_in`, in a window that takes writes.
     #[cfg(test)]
     pub(super) fn in_place_tick(&mut self, now: Instant) -> bool {
@@ -354,9 +395,6 @@ impl AppState {
         let mut changed = false;
         let mut held = Vec::new();
         for id in ids {
-            if self.in_place_queued(id, now) {
-                continue;
-            }
             self.in_place_front(id);
             if let Some(why) = self.in_place_held(id, now, may_write) {
                 changed |= self.in_place_note_held(id, now, why);
@@ -545,29 +583,6 @@ impl AppState {
             self.warn(&title, text);
         }
         changed
-    }
-
-    /// A handover that started while another was in progress waits its turn (`Seen::queued`):
-    /// true while it does. First in line, it starts in its tab, wherever that tab is (the tab in
-    /// front stays in front), and its clock starts.
-    fn in_place_queued(&mut self, id: u64, now: Instant) -> bool {
-        let demo = self.source.is_demo();
-        let Some(tab) = self.tabs.get(id) else { return false };
-        let Some(job) = tab.in_place.as_ref().filter(|job| job.seen.queued) else { return false };
-        let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
-        if !tab.term.running() && !simulated {
-            return false; // Its step stops it at once.
-        }
-        let token = job.token;
-        let ahead = |other: &crate::handover_in_place::InPlace| !other.seen.queued || other.token < token;
-        let waits = self.tabs.list.iter().any(|t| t.id != id && t.in_place.as_ref().is_some_and(ahead));
-        let Some(job) = self.tabs.get_mut(id).and_then(|tab| tab.in_place.as_mut()) else { return false };
-        job.hold(waits, now);
-        if !waits {
-            job.seen.queued = false;
-            self.ready_in_place_tab(id);
-        }
-        waits
     }
 
     /// The user came back to the tab of a running job (it was behind at the last tick): the
@@ -2898,9 +2913,10 @@ mod tests {
     }
 
     #[test]
-    fn handovers_go_one_at_a_time_and_none_takes_the_front_from_the_tab_in_use() {
+    fn handovers_in_two_tabs_run_side_by_side_and_none_takes_the_front_from_the_tab_in_use() {
         // Starting: neither takes the front from the tab the user is in (owner, 2026-12-03: a
-        // handover moved the user from the tab they were working in); the second waits its turn.
+        // handover moved the user from the tab they were working in), and neither waits for the
+        // other (review C3, 2026-12-03: a job held without limit no longer holds every other tab).
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
         st.apply_scan(crate::demo::scan(&st.config));
         let sessions = [st.sessions[0].clone(), st.sessions[1].clone()];
@@ -2919,13 +2935,11 @@ mod tests {
         assert!(st.toasts.find(|t| t.contains("Continuing in its tab")).is_some());
         st.continue_in_place(tabs[1], &sessions[1], names(), "## Goal", saved()).unwrap();
         assert_eq!(st.tabs.active, front, "and stays there for the second");
-        let queued = |st: &AppState, tab| st.tabs.get(tab).unwrap().in_place.as_ref().unwrap().seen.queued;
-        assert!(!queued(&st, tabs[0]) && queued(&st, tabs[1]));
-        assert!(st.toasts.find(|t| t.contains("follows in its own tab")).is_some());
+        assert!(st.toasts.find(|t| t.contains("follows in its own tab")).is_none(), "nothing waits");
 
-        // Waiting: the first is past /clear and waits on the gate; the second neither starts,
-        // takes the front, nor uses up its own time.
-        let mut r = Real::new("queue");
+        // One job is past /clear and held by its gate; the other goes on in its own tab all the
+        // same, behind the one in front, and writes only there.
+        let mut r = Real::new("side-by-side");
         let now = Instant::now();
         r.tab().apply_live_identity(Some(NEW));
         let mut first = job(Stage::Prompt, now);
@@ -2935,27 +2949,16 @@ mod tests {
         let (a, b) = (r.id, r.second(OTHER));
         let mut next = job(Stage::Clear, now);
         next.from_session = OTHER.into();
-        next.seen.queued = true;
         r.st.tabs.get_mut(b).unwrap().in_place = Some(next);
-        let wait = Duration::from_secs(30);
-        for at in [now, now + wait] {
-            assert!(!r.st.in_place_tick(at));
-            assert_eq!(r.st.tabs.active, Some(a));
-            let tab = r.st.tabs.get(b).unwrap();
-            assert!(tab.in_place.as_ref().is_some_and(|job| job.seen.queued && job.stage == Stage::Clear));
-            assert!(tab.pane.as_ref().unwrap().chat.writes.is_empty());
-        }
-        // The first has ended: the second starts in its tab, behind the one in front, with its
-        // whole time ahead of it.
-        r.tab().in_place = None;
-        let later = now + wait;
-        r.st.tabs.get_mut(b).unwrap().pane.as_mut().unwrap().chat.last_output = Some(later - super::super::QUIET);
+        r.st.tabs.get_mut(b).unwrap().pane.as_mut().unwrap().chat.last_output = Some(now - super::super::QUIET);
         catch_up(&mut r.st, b);
-        r.st.in_place_tick(later);
-        assert_eq!(r.st.tabs.active, Some(a), "its turn: it starts behind, and the front stays");
+        r.chat().writes.clear();
+        r.st.in_place_tick(now);
+        assert_eq!(r.st.tabs.active, Some(a), "the front stays");
+        assert_eq!(r.stage(), Some(Stage::Prompt), "the first still waits on its gate");
+        assert!(r.chat().writes.is_empty(), "nothing typed in the first job's tab for the second");
         let tab = r.st.tabs.get(b).unwrap();
-        let job = tab.in_place.as_ref().unwrap();
-        assert!(!job.seen.queued && job.stage == Stage::Follow, "and its /clear goes: {:?}", job.stage);
+        assert_eq!(tab.in_place.as_ref().map(|job| job.stage), Some(Stage::Follow), "the second's /clear went");
         assert_eq!(tab.pane.as_ref().unwrap().chat.writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
     }
 
@@ -3450,5 +3453,149 @@ Stale.",
         assert!(r.notice().contains(Held::Window.remedy()), "{}", r.notice());
         assert_eq!(seen(&mut r), (Some(Held::Window), false), "the tray said this one already");
         assert!(!r.st.in_place_tick_in(at, false), "said once");
+    }
+
+    /// The watcher's settings for an automatic rollover with a recorded consent.
+    fn automatic(st: &mut AppState) {
+        st.config.compact.auto = claude_switch_core::compact::AutoHandover::Automatic;
+        st.config.compact.model = "fake/model".into();
+        st.config.compact.consents.insert("fake".into());
+    }
+
+    /// Review C1: an automatic rollover in a tab behind would have paid for its summary and then
+    /// waited at `/clear` for a draft only that tab shows. It waits before the summary instead,
+    /// says so once (naming the session, since the tab is behind) and on the tab's mark, and goes
+    /// on once the box is empty.
+    #[test]
+    fn an_automatic_rollover_waits_for_a_draft_in_its_tab_before_paying_for_a_summary() {
+        let mut r = Real::new("auto-draft-first");
+        list_old(&mut r);
+        let other = r.second(OTHER);
+        r.st.tabs.active = Some(other);
+        r.tab().account = Some("main".into());
+        automatic(&mut r.st);
+        r.chat().editor.set("half a thought".into());
+        r.st.auto_handover_due(r.id, OLD, 96, true);
+        assert!(r.tab().auto.done.is_none() && !r.tab().auto.ask, "nothing started, nothing given up");
+        let (status, why) = r.tab().auto.waiting_status(Some(OLD)).expect("the tab's mark says it waits");
+        assert!(status.contains("waiting") && why.contains("draft"), "{why}");
+        let notice = r.notice();
+        assert!(notice.contains("waits in its tab") && notice.contains("draft"), "{notice}");
+        r.st.info = None;
+        r.st.auto_handover_due(r.id, OLD, 96, true);
+        assert!(r.st.info.is_none(), "said once per reason");
+        // A subagent's conversation open in the tab is another reason, said too.
+        r.chat().editor.set(String::new());
+        r.tab().pane.as_mut().unwrap().model.agent = Some(Default::default());
+        r.st.auto_handover_due(r.id, OLD, 96, true);
+        assert!(r.notice().contains("subagent"), "{}", r.notice());
+        // Nothing holds it any more: it goes on, and the mark goes.
+        r.tab().pane.as_mut().unwrap().model.agent = None;
+        r.st.info = None;
+        r.st.auto_handover_due(r.id, OLD, 96, true);
+        assert!(r.tab().auto.waiting_status(Some(OLD)).is_none());
+        assert!(r.st.info.is_none());
+    }
+
+    /// Review C1: an automatic handover that stopped before `/clear` only for a draft in its tab
+    /// behind does not turn the tab to asking first for good: it is watched again, says so, and
+    /// the next waits for the box before it is paid for. In the tab in front it asks, as before.
+    #[test]
+    fn an_automatic_handover_stopped_by_a_draft_in_a_tab_behind_is_tried_again_not_asked() {
+        use crate::handover_in_place::CLEAR_WAIT;
+        for front in [false, true] {
+            let now = Instant::now();
+            let (mut r, _) = Real::auto(&format!("auto-draft-behind-{front}"), now);
+            let other = r.second(OTHER);
+            r.st.tabs.active = Some(if front { r.id } else { other });
+            catch_up(&mut r.st, r.id);
+            r.chat().editor.set("half a thought".into());
+            assert!(r.st.in_place_tick(now + CLEAR_WAIT));
+            assert!(r.tab().in_place.is_none());
+            assert!(r.chat().writes.is_empty(), "no /clear under the draft");
+            let auto = &r.tab().auto;
+            if front {
+                assert!(auto.ask, "the tab in front asks first, as before");
+                continue;
+            }
+            assert!(!auto.ask && auto.done.is_none(), "watched again, automatically");
+            let (_, why) = auto.waiting_status(Some(OLD)).expect("the mark names it");
+            assert!(why.contains("draft"), "{why}");
+            let notice = r.notice();
+            assert!(notice.contains("by itself again") && notice.contains("draft"), "{notice}");
+        }
+    }
+
+    /// Review C1: stopped only because the tab behind showed its terminal, the next automatic
+    /// handover waits until the tab shows Chat again (a tab merely in the terminal view does not).
+    #[test]
+    fn a_tab_that_stopped_a_handover_with_its_terminal_view_is_waited_for_until_it_shows_chat() {
+        use crate::handover_in_place::CLEAR_WAIT;
+        let now = Instant::now();
+        let (mut r, _) = Real::auto("auto-terminal-behind", now);
+        list_old(&mut r);
+        let other = r.second(OTHER);
+        r.st.tabs.active = Some(other);
+        r.tab().account = Some("main".into());
+        automatic(&mut r.st);
+        assert!(r.st.in_place_blocker(r.id, OLD).is_none());
+        r.chat().enabled = false;
+        assert!(r.st.in_place_blocker(r.id, OLD).is_none(), "the handover turns Chat on itself");
+        assert!(r.st.in_place_tick(now + CLEAR_WAIT));
+        assert!(!r.tab().auto.ask);
+        assert!(r.st.in_place_blocker(r.id, OLD).is_some_and(|why| why.contains("terminal")));
+        r.st.info = None;
+        r.st.auto_handover_due(r.id, OLD, 96, true);
+        assert!(r.tab().auto.done.is_none(), "nothing paid for while it shows its terminal");
+        r.chat().enabled = true;
+        r.st.auto_handover_due(r.id, OLD, 96, true);
+        assert!(r.tab().auto.waiting_status(Some(OLD)).is_none(), "it goes on");
+        assert!(r.st.in_place_blocker(r.id, OLD).is_none());
+    }
+
+    /// Review C5: with a stopped handover's offer in the box and another handover started in the
+    /// tab meanwhile, the user's Send of the offer finishes the offer, never counts for the other.
+    #[test]
+    fn sending_an_offer_while_another_handover_waits_in_the_tab_finishes_the_offer_only() {
+        let mut r = Real::new("offer-beside-job");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        r.st.in_place_tick(now + FOLLOW_WAIT);
+        assert!(r.st.in_place_tick(now + FOLLOW_WAIT * 2));
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        assert_eq!(r.chat().editor.text, "## Goal\n\nContinue.");
+        let mut other = job(Stage::Clear, now);
+        other.from_session = NEW.into();
+        other.prompt = "## Goal\n\nAnother.".into();
+        r.tab().in_place = Some(other);
+        user_sends(&mut r, now);
+        assert!(r.tab().handover_offer.as_ref().is_some_and(|offer| offer.entered), "the offer's own Send");
+        assert!(r.tab().in_place.as_ref().is_some_and(|job| !job.seen.entered), "never the other job's");
+    }
+
+    /// Review C2: a second handover of a session whose handover is still continuing in its tab
+    /// is refused, whichever way it comes, with the reason.
+    #[test]
+    fn a_second_handover_of_a_session_continuing_in_its_tab_is_refused() {
+        let mut r = Real::new("second-handover");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Clear, now);
+        assert!(r.st.handover_continuing(OLD).is_some_and(|why| why.contains("already continuing")));
+        assert!(r.st.handover_continuing(OTHER).is_none());
+        let other = r.second(OTHER);
+        let mut session = crate::demo::scan(&r.st.config).sessions[0].clone();
+        session.id = OLD.into();
+        r.tab().in_place = None;
+        let saved = (PathBuf::from("C:/handover/old-2.md"), 0);
+        let names = ("Old".to_owned(), "Old".to_owned());
+        cleared(&mut r, Stage::Clear, now);
+        let refused = r.st.continue_in_place(other, &session, names, "## Goal", saved).unwrap_err();
+        assert!(refused.contains("already continuing"), "{refused}");
+        assert!(r.st.tabs.get(other).unwrap().in_place.is_none());
+        // The dialog does not open for it either, and says why.
+        r.st.ask_compact_for(session, None, false);
+        assert!(r.st.dialog.is_none());
+        assert!(r.notice().contains("already continuing"), "{}", r.notice());
     }
 }

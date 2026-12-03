@@ -37,7 +37,7 @@ mod welcome;
 
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;
-pub(crate) use in_place::clear_may_have_run;
+pub(crate) use in_place::{clear_may_have_run, visible_blocker};
 pub use input::Control;
 pub use input::layout_shortcut;
 pub use layout::Layout;

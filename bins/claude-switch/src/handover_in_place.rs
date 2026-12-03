@@ -107,9 +107,6 @@ pub(crate) struct Seen {
     pub typed: Option<Instant>,
     /// That last refusal was the gate's own check of the session right before writing.
     pub unchecked: bool,
-    /// Another handover was in progress in another tab when this one started. Handovers go one
-    /// at a time: this one starts in its tab, and its clock starts, once it is first in line.
-    pub queued: bool,
     /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on, and the
     /// reason it names: a new reason while it is up puts up its own text.
     pub noted: Option<Held>,
@@ -372,6 +369,29 @@ impl AppState {
             .map(|tab| tab.id)
     }
 
+    /// Why a second handover of `session` must not start now, if it must not: one is already
+    /// continuing in place in a tab (its `/clear` still to come or done, its first message on its
+    /// way), or an automatic one is being made for it. Two would give the session two
+    /// continuations, the second's link overwriting the first's (review C2, 2026-12-03).
+    pub(crate) fn handover_continuing(&self, session: &str) -> Option<&'static str> {
+        let of = |id: &str| id.eq_ignore_ascii_case(session);
+        let in_place = self.tabs.list.iter().any(|t| {
+            t.in_place.as_ref().is_some_and(|job| of(&job.from_session))
+                || t.in_place.is_some() && t.resume_id.as_deref().is_some_and(of)
+        });
+        if in_place {
+            return Some(
+                "A handover of this session is already continuing in its tab. Wait until it has finished or stopped.",
+            );
+        }
+        if self.auto_making_of(session) {
+            return Some(
+                "An automatic rollover of this session is being made and continues by itself. Wait until it has finished or stopped.",
+            );
+        }
+        None
+    }
+
     /// Starts a handover in `tab`, which must still run `session`.
     pub fn continue_in_place(
         &mut self,
@@ -424,12 +444,15 @@ impl AppState {
         if self.marks_read_only {
             return Err("Repair marks.json before starting a handover session.".into());
         }
+        if let Some(why) = self.handover_continuing(&session.id) {
+            return Err(why.into());
+        }
         if self.recheck_tab_identity(tab).as_deref() != Some(session.id.as_str()) {
             return Err("The tab no longer runs this session, or it could not be verified.".into());
         }
-        // One at a time: a handover in another tab keeps the front until it has ended (taking
-        // it from one whose `/clear` already ran would leave that session cleared and waiting).
-        let queued = self.tabs.list.iter().any(|t| t.id != tab && t.in_place.is_some());
+        // Each tab's handover runs by itself, side by side with any in another tab: none takes the
+        // front, and each writes only to its own tab through that tab's gate (see DESIGN.md,
+        // "Decided: handovers in several tabs run side by side").
         let Some(t) = self.tabs.get_mut(tab) else { return Err("The tab was closed.".into()) };
         if t.in_place.is_some() {
             return Err("Another handover is already continuing in this tab.".into());
@@ -470,14 +493,9 @@ impl AppState {
             delete_original: false,
             goal: claude_switch_core::goal::handover_goal(text),
             token: token(),
-            seen: Seen { queued, progress: Some(card), ..Seen::default() },
+            seen: Seen { progress: Some(card), ..Seen::default() },
             linked: None,
         });
-        if queued {
-            let text = "Another handover is continuing in its tab. This one follows in its own tab right after.";
-            self.toast(text.into(), Instant::now());
-            return Ok(());
-        }
         self.ready_in_place_tab(tab);
         let text = if self.tabs.active == Some(tab) {
             "Continuing here: Claude Code clears the conversation, then gets the handover."
@@ -568,8 +586,17 @@ impl AppState {
             }
             self.rebuild_view();
         }
-        // An automatic handover that stopped here asks next time (compaction is still off).
-        self.auto_ask_again(tab, &job.from_session);
+        // An automatic handover that stopped here asks next time (compaction is still off). One
+        // that stopped before `/clear` only for something its tab behind showed (a draft, a
+        // subagent's view, its terminal) is watched again instead, and the next waits for that
+        // before a summary is paid for: the user, in another tab, could not see it (review C1).
+        let automatic = job.pending_auto.is_some() || job.auto_basis.is_some();
+        let behind = self.tabs.active != Some(tab);
+        let blocker = crate::view::chat::visible_blocker(given).filter(|_| automatic && behind);
+        match blocker {
+            Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
+            None => self.auto_ask_again(tab, &job.from_session),
+        }
         let mut reason = reason.to_owned();
         // A summary still in memory was paid for: keep it while it still covers the session.
         if let Some(pending) = &job.pending_auto {
@@ -603,6 +630,11 @@ impl AppState {
                 ),
                 Offered::No => {}
             }
+        }
+        if blocker.is_some() {
+            text.push_str(
+                " Switch rolls this tab over by itself again once that is gone, and pays for no summary before.",
+            );
         }
         card.destination = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.pinned_id()).map(str::to_owned);
         card.stop(&text);

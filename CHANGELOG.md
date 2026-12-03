@@ -8,12 +8,22 @@
   of view.
 
 - **A handover no longer moves you to another tab.** A handover that continues in place now runs
-  in its own tab while you keep working in the tab you are in; a queued handover also starts
-  behind. Switch only asks you to show that tab when that is the only fix: you switched it to the
-  terminal view, or Claude Code missed an Enter and you need to choose **Press Enter**.
+  in its own tab while you keep working in the tab you are in. Switch only asks you to show that
+  tab when that is the only fix: you switched it to the terminal view, or Claude Code missed an
+  Enter and you need to choose **Press Enter**.
 - In-place handovers in terminal and JSON tabs now keep Ultracode as you set it. The handover
   goes straight into the cleared session as its first message. A handover into a new tab still
   starts with Ultracode off.
+- **Handovers in several tabs no longer wait for each other.** Each runs in its own tab at once,
+  so one held up in one tab (waiting for you to show it, say) no longer holds every other tab's.
+  A second handover of a session whose handover is still continuing in its tab is refused, with
+  the reason, instead of starting a second continuation.
+- **An automatic rollover no longer gives up for something you could not see.** Before it pays
+  for a summary, it checks the tab for a draft or picture in the message box, a subagent's
+  conversation left open, or (after a rollover there stopped for it) the terminal view. While one
+  is there it waits, and the tab's mark and a notice say what for. If a rollover in a tab behind
+  still stops for one of these, Switch tries again by itself once it is gone, instead of asking
+  with the dialog from then on.
 
 ## 0.1.14 (2026-12-03)
 
