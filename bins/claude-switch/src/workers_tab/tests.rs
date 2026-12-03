@@ -130,8 +130,16 @@ fn an_empty_read_finishes_and_the_next_poll_can_show_codex_output() {
     assert_eq!(w.output.as_ref().unwrap().empty_message, "No output yet.");
     settle(&mut w);
     assert_eq!(w.output.as_ref().unwrap().entries[0].text, "Done.");
+    // One line of another format is skipped and leaves what was shown (review C6); a stream that
+    // turns out to be mostly another format shows nothing.
     let other = r#"{"type":"text","part":{"text":"another format"}}"#;
     writeln!(file, "{other}").unwrap();
+    w.poll(|| {});
+    settle(&mut w);
+    assert_eq!(w.output.as_ref().unwrap().entries[0].text, "Done.");
+    for _ in 0..9 {
+        writeln!(file, "{other}").unwrap();
+    }
     w.poll(|| {});
     settle(&mut w);
     assert!(w.output.as_ref().unwrap().entries.is_empty());
