@@ -57,6 +57,11 @@ pub enum Pending {
         account: String,
         app: App,
     },
+    /// Open a session in JSON mode for this opening, as an account (`AppState::open_json`).
+    OpenJson {
+        id: String,
+        account: String,
+    },
     /// Open a copy (a fork) of a session as an account.
     Copy {
         id: String,
@@ -122,6 +127,7 @@ impl Pending {
         matches!(
             self,
             Pending::Open { .. }
+                | Pending::OpenJson { .. }
                 | Pending::Copy { delete: false, .. }
                 | Pending::RestoreTab
                 | Pending::SwitchTerminal { .. }
@@ -655,6 +661,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
             (OK, Pending::Open { id, account, app }) => st.open_now(now, &id, &account, app),
+            (OK, Pending::OpenJson { id, account }) => st.open_json_now(now, &id, &account),
             (OK, Pending::Copy { id, account, delete }) => st.copy_now_then(now, &id, &account, delete),
             (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),

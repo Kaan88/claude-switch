@@ -706,6 +706,11 @@ and the owner has used it as the default for a release.
   the new field (check `B/resume_tabs_disk.rs`).
 - Changing the setting never restarts a running process. It applies to new tabs and to a tab's
   next start or wake.
+- **One session in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a Sessions row,
+  or the row menu's "Open in JSON mode as…" (an account), opens that session as a JSON tab in the
+  Chat layout whatever the setting and the default layout say. Only for that opening: the tab is
+  saved without `engine`, and a restart with tabs, a wake after sleep or a relaunch follows the
+  setting ("no remember, always what the setting is set to"). See "Decided while building".
 - With "Directly (JSON)": the Terminal layout of a tab is the per-tab way to the terminal
   (section 2). "Answer menus from the chat" is hidden. "Classic terminal view" applies to
   terminal tabs only.
@@ -1636,6 +1641,25 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   readable one is, but the phase stays `Resetting`, so the reset's 10-second wait and its
   identity check go on and the next `init` is taken as the reset's new session. Once that `init`
   came, what was asked meanwhile is asked.
+- **A one-off JSON opening (owner, 2026-12-03).** Shift+double-click on a Sessions row (the
+  folder's default account) or "Open in JSON mode as…" (right after "Open as…" in the row menu)
+  sets `Streams::json_once` around the launch; `try_open_stream_tab` takes it and opens a stream
+  tab without asking the setting or the default layout (`stream_refused` with `once`), forces the
+  Chat layout and marks the tab `StreamTab::once`. Everything else is a new JSON tab's: the
+  version gate (an unrecorded version ends the tab with its notice), the trust question, the
+  launch reservation, the marks. A session open in a tab already shows that tab unchanged, a
+  terminal one stays a terminal. Not remembered: `SavedEngine::of` writes no `engine` for a `once`
+  tab, the folder default is not changed, and a wake builds a new `StreamTab` (not `once`) only
+  when the setting asks for JSON (`try_relaunch_stream_tab`), so with the setting on the terminal
+  the tab restarts, wakes and relaunches through the terminal (in the Chat layout it was left in).
+  The general per-tab memory already followed the same rule and is unchanged: a saved `json`
+  never overrides the setting on the terminal (above), and `terminal` is never written. Where it
+  cannot be a JSON tab (CLI sessions open outside the window, a marks file that cannot be written,
+  a launch without account or folder) it opens through the terminal and the status says why.
+  Tested: the double-click choice, Shift+double-click as the folder's account, the menu entry with
+  another account through the cold-cache question, a session open in a terminal tab, the JSON tab
+  with the setting on the terminal (Chat layout, started, saved without engine), restore and wake
+  following the setting both ways, the marks fallback. **Never tried in the running app.**
 - **Stop keeps the texts of the messages it may cancel with its request** (review, 2026-12-02):
   the recorded order is the same as for a cancel (`stop.jsonl` lines 54-55: the queued message's
   `cancelled` frame, then the Stop's reply listing it), so looking the text up in the session's

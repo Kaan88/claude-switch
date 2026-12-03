@@ -3476,6 +3476,18 @@ Open action uses the session’s last app when there is no folder preference; Ne
 CLI in that case. A removed account falls back to the selected account without changing the
 preferred app. Defaults do not change the global account selection.
 
+**Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
+JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever
+Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say. The row menu's
+**Open in JSON mode as…**, right after **Open as…**, lists the accounts (one row each, no app
+choice: JSON mode is the CLI). A plain double-click and Enter open as before; there is no key for
+it. The checks are those of Open in CLI: a session open in a tab of this window shows that tab
+unchanged, whatever its engine ("Already open in a tab"); one running elsewhere is refused; the
+cold-cache and desktop-record question is asked first. Not remembered: the folder default is not
+changed, the saved tab has no `engine`, and a restart with tabs, a wake or a relaunch opens it in
+whatever the setting says. Where JSON mode cannot run (CLI sessions open outside the window, the
+marks file cannot be written) it opens through the terminal and the status says why.
+
 Archive is independent of Hide and of the Desktop app’s archive flag (`isArchived`). The UI keeps
 the two apart by name: "Archived" alone always means Switch's archive (the **Archived here** chip,
 the row's Archived mark); the desktop app's flag is **Show sessions archived in the desktop app**

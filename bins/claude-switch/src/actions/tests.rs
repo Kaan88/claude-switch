@@ -200,3 +200,91 @@ fn open_as_has_one_heading_per_account_over_short_cli_and_desktop_rows() {
         assert!(!menu.is_heading(at + 1) && !menu.is_heading(at + 2));
     }
 }
+
+/// A demo window and a free session last used in the CLI as Main, its folder's default Main (owner, 2026-12-03: one-off JSON
+/// openings).
+fn json_once_app() -> (AppState, String) {
+    let mut s = AppState::new(crate::source::Source::Demo, Some(false), crate::winfile::WindowFile::default());
+    s.apply_scan(crate::demo::scan(&s.config));
+    let running: Vec<String> = s.running.iter().map(|r| r.session_id.clone()).collect();
+    let id = s
+        .sessions
+        .iter()
+        .find(|x| {
+            x.last_app == App::Cli
+                && x.desktop_id.is_none()
+                && !running.contains(&x.id)
+                && crate::demo::last_account(x) == "main"
+                && s.folder_open(&x.cwd, x.last_app).0 == "main"
+        })
+        .map(|x| x.id.clone())
+        .unwrap();
+    s.select(&id);
+    (s, id)
+}
+
+#[test]
+fn a_double_click_opens_as_before_and_with_shift_in_json_mode() {
+    assert_eq!(row_double_click(false), OPEN_LAST, "a plain double-click is unchanged");
+    assert_eq!(row_double_click(true), OPEN_JSON);
+}
+
+#[test]
+fn shift_double_click_opens_in_json_mode_as_the_folders_account_and_remembers_nothing() {
+    let (mut s, id) = json_once_app();
+    let cwd = s.sessions[s.by_id[&id]].cwd.clone();
+    let before = s.folder_open(&cwd, App::Cli);
+    let before = (before.0.to_owned(), before.1);
+    s.command(Instant::now(), row_double_click(true), None);
+    assert!(s.dialog.is_none() && s.info.is_none());
+    assert!(s.toasts.find(|t| t.contains("in JSON mode as Main")).is_some());
+    assert_eq!(s.streams.json_once, None, "the one-off ends with its launch");
+    assert_eq!(s.config.chat.engine, None, "Settings › Chat is not touched");
+    let after = s.folder_open(&cwd, App::Cli);
+    assert_eq!((after.0.to_owned(), after.1), before, "nor the folder's default open");
+}
+
+#[test]
+fn the_row_menu_offers_json_mode_after_open_as_and_opens_as_the_account_chosen() {
+    let (mut s, id) = json_once_app();
+    s.row_menu(s.entry_of(&id).unwrap(), Rect::new(0.0, 0.0, 0.0, 0.0));
+    let (_, menu) = s.menu.take().unwrap();
+    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    let at = labels.iter().position(|&l| l == "Open as…").unwrap();
+    assert_eq!(labels[at + 1], "Open in JSON mode as…");
+    s.command(Instant::now(), OPEN_JSON_AS, None);
+    let (_, menu) = s.menu.take().unwrap();
+    let work = menu.items.iter().find(|i| i.label == "Work").map(|i| i.id).unwrap();
+    s.command(Instant::now(), work, None);
+    // Main's session as Work: the same cold-cache question as "Open as…", then JSON mode.
+    match &s.dialog {
+        Some(Dialog::Confirm { text, then: Pending::OpenJson { id: target, account }, .. }) => {
+            assert_eq!((target, account.as_str()), (&id, "work"));
+            assert!(text.contains("full price"));
+        }
+        _ => panic!("expected the cold-cache question"),
+    }
+    crate::dialogs::click(&mut s, Instant::now(), crate::dialogs::OK, 0.0);
+    assert!(s.toasts.find(|t| t.contains("in JSON mode as Work")).is_some());
+}
+
+#[test]
+fn shift_double_click_on_a_session_open_in_a_tab_shows_that_tab_unchanged() {
+    let (mut s, id) = json_once_app();
+    let tab = s.tabs.open(
+        crate::tabs::NewTab {
+            label: "Open".into(),
+            color: s.account_color("main"),
+            session: Some(id.clone()),
+            account: Some("main".into()),
+        },
+        crate::term::Term::empty((80, 24)),
+    );
+    s.show_sessions();
+    s.select(&id);
+    s.command(Instant::now(), row_double_click(true), None);
+    assert_eq!(s.tabs.active, Some(tab));
+    assert!(s.tabs.get(tab).unwrap().stream.is_none(), "a terminal tab stays a terminal");
+    assert!(s.toasts.find(|t| t.contains("Already open in a tab")).is_some());
+    assert!(s.toasts.find(|t| t.contains("JSON mode")).is_none());
+}

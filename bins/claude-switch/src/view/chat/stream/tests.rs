@@ -1996,3 +1996,84 @@ fn ultracode_is_read_from_get_settings_and_switched_with_claude_codes_effort_com
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.cli_report.effort, Some("high"));
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.error.is_none());
 }
+
+/// A demo window reading a scratch home as if real, its stream tabs over a fake, with Settings ›
+/// Chat on the terminal and new tabs in the Terminal layout; a listed session and the launch that
+/// resumes it in a trusted folder (owner, 2026-12-03: one-off JSON openings).
+fn one_off_app(scratch: &std::path::Path) -> (AppState, Arc<Fake>, claude_switch_core::Launch, String) {
+    let mut app = super::super::tests::demo();
+    app.apply_scan(crate::demo::scan(&app.config));
+    let fake = Arc::new(Fake::new());
+    app.streams.fake = Some(fake.clone());
+    app.source = crate::source::Source::Real(claude_switch_core::Roots {
+        home: scratch.to_owned(),
+        appdata: scratch.to_owned(),
+    });
+    app.config.chat.trust(scratch);
+    app.win_file.chat_default = false;
+    assert_eq!(app.config.chat.engine(), claude_switch_core::config::ChatEngine::Terminal);
+    let session = app.sessions[0].id.clone();
+    let l = claude_switch_core::Launch {
+        program: "claude".into(),
+        args: vec!["--resume".into(), session.clone()],
+        cwd: Some(scratch.to_owned()),
+        env: Default::default(),
+        env_remove: Vec::new(),
+        place: claude_switch_core::Place::Terminal,
+        label: "One-off".into(),
+    };
+    (app, fake, l, session)
+}
+
+#[test]
+fn a_one_off_json_opening_is_a_json_chat_tab_with_the_setting_on_the_terminal_and_is_saved_without_its_engine() {
+    use crate::stream_tab::{JsonOnce, SavedEngine};
+    let scratch = crate::testing::Scratch::created("cs-json-once");
+    let (mut app, fake, l, session) = one_off_app(&scratch);
+    assert!(!app.stream_wanted(&l, Some("main"), None), "the setting alone opens it through the terminal");
+    app.streams.json_once = Some(JsonOnce::Asked);
+    let id = app.open_tab(&l, Some(&session), Some("main")).unwrap();
+    assert_eq!(app.streams.json_once, Some(JsonOnce::Opened));
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.stream.as_ref().is_some_and(|st| st.once && st.waiting.is_none()), "a JSON tab, started at once");
+    assert!(t.pane.as_ref().unwrap().chat.enabled, "in the Chat layout though new tabs open as terminals");
+    assert!(started(&fake), "initialize went out");
+    assert_eq!(app.streams.spawned.as_ref().map(|s| s.args.iter().any(|a| a == "stream-json")), Some(true));
+    assert_eq!(SavedEngine::of(t), None, "not remembered: the saved tab follows the setting");
+    assert_eq!(app.config.chat.engine, None, "the setting is not touched");
+    assert!(!app.win_file.chat_default, "nor is the layout new tabs open in");
+}
+
+#[test]
+fn a_one_off_json_tab_restored_or_woken_follows_the_setting() {
+    use crate::stream_tab::{JsonOnce, Restoring, SavedEngine};
+    use claude_switch_core::config::ChatEngine;
+    let scratch = crate::testing::Scratch::created("cs-json-once-wake");
+    let (mut app, _fake, l, session) = one_off_app(&scratch);
+    app.streams.json_once = Some(JsonOnce::Asked);
+    let id = app.open_tab(&l, Some(&session), Some("main")).unwrap();
+    // A restart restores the row as saved: no engine, the Chat layout.
+    let saved = Restoring { chat: Some(true), engine: SavedEngine::of(app.tabs.get(id).unwrap()) };
+    assert!(!app.stream_wanted(&l, Some("main"), Some(saved)), "restored through the terminal");
+    // A wake (after sleep, a relaunch) asks the setting too: the terminal.
+    assert!(app.try_relaunch_stream_tab(id, &l, &session, "main").is_none());
+    // With the setting on JSON the same tab is an ordinary JSON tab, remembered as one.
+    app.config.chat.engine = Some(ChatEngine::Json);
+    assert!(app.stream_wanted(&l, Some("main"), Some(saved)));
+    assert!(app.try_relaunch_stream_tab(id, &l, &session, "main").is_some_and(|r| r.is_ok()));
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.stream.as_ref().is_some_and(|st| !st.once));
+    assert_eq!(SavedEngine::of(t), Some(SavedEngine::Json));
+}
+
+#[test]
+fn a_one_off_json_opening_that_cannot_be_one_opens_through_the_terminal_and_says_why() {
+    use crate::stream_tab::{JsonOnce, MARKS_READ_ONLY};
+    let scratch = crate::testing::Scratch::created("cs-json-once-marks");
+    let (mut app, _fake, l, session) = one_off_app(&scratch);
+    app.marks_read_only = true;
+    app.streams.json_once = Some(JsonOnce::Asked);
+    // `try_open_stream_tab` alone: `open_tab` would go on to start a terminal.
+    assert!(app.try_open_stream_tab(&l, Some(&session), Some("main")).is_none());
+    assert_eq!(app.streams.json_once, Some(JsonOnce::Terminal(MARKS_READ_ONLY)));
+}

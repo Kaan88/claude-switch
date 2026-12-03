@@ -47,6 +47,11 @@ const COPY_PATH: u32 = 28;
 const REVEAL: u32 = 29;
 const OPEN_FOLDER: u32 = 32;
 const MOVE_FOLDER: u32 = 33;
+/// Opens the selected session in JSON mode for this opening, as its folder's account
+/// (Shift+double-click on a row; owner, 2026-12-03).
+pub const OPEN_JSON: u32 = 34;
+/// "Open in JSON mode as…": the accounts, each opening the selected session in JSON mode.
+pub const OPEN_JSON_AS: u32 = 35;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
 const MEANING_INDEX: u32 = 240;
@@ -67,6 +72,8 @@ const ACCOUNT_BASE: u32 = 50_000;
 const SESSION_BASE: u32 = 100_000;
 /// Menu ids of "Open as…": `OPEN_AS_BASE + account index * 2 + (0 CLI, 1 Desktop)`.
 const OPEN_AS_BASE: u32 = 1_000;
+/// Menu ids of "Open in JSON mode as…": `OPEN_JSON_AS_BASE + account index`.
+const OPEN_JSON_AS_BASE: u32 = 1_200;
 
 /// The commands that act on the selected session (or its row or folder) of the Sessions list.
 pub fn on_selected_session(id: u32) -> bool {
@@ -75,6 +82,8 @@ pub fn on_selected_session(id: u32) -> bool {
         OPEN_CLI,
         OPEN_DESKTOP,
         OPEN_AS,
+        OPEN_JSON,
+        OPEN_JSON_AS,
         OPEN_COPY,
         OPEN_LAST,
         MOVE_FOLDER,
@@ -97,6 +106,13 @@ pub fn on_selected_session(id: u32) -> bool {
     ]
     .contains(&id)
         || (OPEN_AS_BASE..OPEN_AS_BASE + 200).contains(&id)
+        || (OPEN_JSON_AS_BASE..OPEN_JSON_AS_BASE + 200).contains(&id)
+}
+
+/// What a double-click on a session row runs: the folder's default open, or with Shift held a
+/// one-off JSON opening (owner, 2026-12-03).
+pub fn row_double_click(shift: bool) -> u32 {
+    if shift { OPEN_JSON } else { OPEN_LAST }
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -270,6 +286,30 @@ impl AppState {
                     ));
                 }
             }
+            OPEN_JSON => {
+                if let Some(s) = self.selected_session() {
+                    let id = s.id.clone();
+                    let account = self.folder_open(&s.cwd, s.last_app).0.to_owned();
+                    self.open_json(now, &id, account);
+                }
+            }
+            OPEN_JSON_AS => {
+                if self.selected.is_some() {
+                    let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
+                    self.menu = Some((
+                        MenuKind::OpenAs,
+                        Menu::new_marked(self.open_json_as_items(), 0.0, 0.0, false).around(anchor),
+                    ));
+                }
+            }
+            x if (OPEN_JSON_AS_BASE..OPEN_JSON_AS_BASE + 200).contains(&x) => {
+                if let (Some(a), Some(s)) =
+                    (self.config.accounts.get((x - OPEN_JSON_AS_BASE) as usize), self.selected.clone())
+                {
+                    let slug = a.slug.clone();
+                    self.open_json(now, &s, slug);
+                }
+            }
             x if (OPEN_AS_BASE..OPEN_AS_BASE + 200).contains(&x) => {
                 let k = ((x - OPEN_AS_BASE) / 2) as usize;
                 let app = if (x - OPEN_AS_BASE).is_multiple_of(2) { App::Cli } else { App::Desktop };
@@ -317,6 +357,83 @@ impl AppState {
         }
         items.push(Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL).sep().into());
         items
+    }
+
+    /// The items of "Open in JSON mode as…": every account, independent of the folder default.
+    fn open_json_as_items(&self) -> Vec<MarkedItem<u32>> {
+        let mut items: Vec<MarkedItem<u32>> = (self.config.accounts.iter().enumerate())
+            .map(|(k, a)| Item::new(OPEN_JSON_AS_BASE + k as u32, a.name.clone()).into())
+            .collect();
+        if items.is_empty() {
+            items.push(Item::new(0, "There is no account").enabled(false).into());
+        }
+        items
+    }
+
+    /// Opens a session in JSON mode for this opening only, whatever Settings › Chat says
+    /// (owner, 2026-12-03): Claude Code over stream-json in a Chat tab, as `account`. Not
+    /// remembered: the saved tab and the folder default do not keep it, and a restart, a wake or
+    /// a relaunch follows the setting. A session open in a tab already shows that tab, whatever
+    /// its engine. The checks are "Open in CLI"'s (running, cold cache, the desktop app's record).
+    pub fn open_json(&mut self, now: Instant, id: &str, account: String) {
+        let Some(&i) = self.by_id.get(id) else { return };
+        let session = self.sessions[i].clone();
+        if self.focus_tab_of(now, id) {
+            return;
+        }
+        if let Some(r) = self.running_of(id) {
+            let text = Refusal::AlreadyRunning(r.clone()).to_string();
+            self.warn("Already open", text);
+            return;
+        }
+        match self.resume_warning(&session, &account, App::Cli) {
+            Some((title, text)) => {
+                let then = Pending::OpenJson { id: id.to_string(), account };
+                self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
+            }
+            None => self.open_json_now(now, id, &account),
+        }
+    }
+
+    /// [`Self::open_now`] in JSON mode for this opening: the next tab opened is a JSON tab
+    /// (`stream_tab::JsonOnce`). Where it cannot be, it opens through the terminal and says why.
+    pub fn open_json_now(&mut self, now: Instant, id: &str, account: &str) {
+        let Some(&i) = self.by_id.get(id) else { return };
+        let session = self.sessions[i].clone();
+        if self.focus_tab_of(now, id) {
+            return;
+        }
+        let refused = self.json_once_refused();
+        let launch = match self.prepare_resume(&session, account, App::Cli) {
+            Err(r @ Refusal::AlreadyRunning(_)) => return self.warn("Already open", r.to_string()),
+            Err(r) => return self.error("Not opened", r.to_string()),
+            Ok(l) => l,
+        };
+        let (title, name) = (self.title_of(&session).to_owned(), self.account_name(account));
+        let done = match refused {
+            None => format!("Opened \u{201c}{title}\u{201d} in JSON mode as {name}"),
+            Some(why) => format!("{} (not in JSON mode: {why})", resume_status(App::Cli, &title, &name)),
+        };
+        self.streams.json_once = refused.is_none().then_some(crate::stream_tab::JsonOnce::Asked);
+        // Not remembered as the folder's default either: a plain double-click goes on as before.
+        self.start_with_result(now, &launch, Some((id, account)), Some(account), done, None);
+        if let Some(crate::stream_tab::JsonOnce::Terminal(why)) = self.streams.json_once.take() {
+            self.toast(format!("Not in JSON mode after all: {why}. It runs through the terminal."), now);
+        }
+    }
+
+    /// Why a one-off JSON opening cannot be one before anything starts; `None` when it can (the
+    /// demo pretends, as it does for every launch).
+    fn json_once_refused(&self) -> Option<&'static str> {
+        if self.source.is_demo() {
+            None
+        } else if !self.config.embedded_terminal {
+            Some("it runs only in a tab of this window (Settings: Open CLI sessions in a tab of this window)")
+        } else if self.marks_read_only {
+            Some(crate::stream_tab::MARKS_READ_ONLY)
+        } else {
+            None
+        }
     }
 
     /// Opens a session: asks first for a cold cache or a Desktop record when opening in the CLI.
@@ -738,6 +855,7 @@ impl AppState {
             Item::new(OPEN_CLI, "Open in CLI"),
             Item::new(OPEN_DESKTOP, "Open in Desktop"),
             Item::new(OPEN_AS, "Open as…"),
+            Item::new(OPEN_JSON_AS, "Open in JSON mode as…"),
             Item::new(OPEN_COPY, "Open a copy"),
             crate::delete::copy_item(self.delete_block(&s.id)),
             Item::new(MOVE_FOLDER, "Continue in another folder…"),

@@ -1,7 +1,8 @@
 //! Stream tabs: a Claude tab whose Chat speaks Claude Code's JSON mode over pipes instead of
 //! typing into a terminal (docs/JSON-MODE.md). Opt-in: only with Settings › Chat › "Chat talks to
-//! Claude Code" on "Directly (JSON)", in the Chat layout. With the setting off nothing here runs
-//! and every tab is as before.
+//! Claude Code" on "Directly (JSON)", in the Chat layout, or for one opening the user asked for
+//! (Shift+double-click, "Open in JSON mode as…": [`JsonOnce`]). With the setting off and no such
+//! opening nothing here runs and every tab is as before.
 //!
 //! The tab's `term` is empty; `Term::program` is the stream process, so every "the tab's program
 //! runs" check holds. What Chat shows and may do comes from [`Session`]; the conversation stays
@@ -35,6 +36,7 @@ pub const DERIVED_WAIT: Duration = Duration::from_secs(10);
 const DERIVED_HEAD: u64 = 256 * 1024;
 
 pub(crate) const TRUST_TITLE: &str = "Start Claude Code in this folder?";
+pub(crate) const MARKS_READ_ONLY: &str = "the marks file cannot be written";
 pub(crate) const NOT_STARTED: &str =
     "Claude Code has not started in this folder. Press Send to be asked again; the message stays here.";
 
@@ -64,9 +66,11 @@ impl SavedEngine {
 
     /// What a saved row says about the tab's engine: JSON for a stream tab, nothing for any other,
     /// so that the saved tabs of a window with JSON mode off are written as before. A row without
-    /// it follows the setting and its saved layout (a terminal-layout row stays a terminal).
+    /// it follows the setting and its saved layout (a terminal-layout row stays a terminal). A tab
+    /// opened in JSON mode for one opening only ([`StreamTab::once`]) is saved without it: it
+    /// reopens in whatever the setting says (owner, 2026-12-03).
     pub fn of(tab: &crate::tabs::Tab) -> Option<SavedEngine> {
-        tab.stream.as_ref().map(|_| SavedEngine::Json)
+        tab.stream.as_ref().filter(|st| !st.once).map(|_| SavedEngine::Json)
     }
 }
 
@@ -78,6 +82,18 @@ pub struct Restoring {
     pub engine: Option<SavedEngine>,
 }
 
+/// A session opened in JSON mode for this opening only, whatever Settings › Chat says
+/// (Shift+double-click, "Open in JSON mode as…"; owner, 2026-12-03): how far it got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonOnce {
+    /// Asked for; the next tab opened is to be a JSON tab.
+    Asked,
+    /// It opened as a JSON tab.
+    Opened,
+    /// It opened through the terminal, for this reason.
+    Terminal(&'static str),
+}
+
 /// The window's stream-tab state that is not a tab's.
 #[derive(Default)]
 pub struct Streams {
@@ -85,6 +101,9 @@ pub struct Streams {
     /// Set by the tab restore around its launch: the next stream tab opens asleep, to start when
     /// first shown, and follows the saved row's engine.
     pub restoring: Option<Restoring>,
+    /// Set around the launch of a one-off JSON opening: the next tab opened is a JSON tab in the
+    /// Chat layout, whatever the setting and the default layout say.
+    pub json_once: Option<JsonOnce>,
     /// Tests start stream tabs over this instead of a process.
     #[cfg(test)]
     pub fake: Option<Arc<claude_switch_stream::fake::Fake>>,
@@ -151,6 +170,10 @@ pub struct StreamTab {
     /// Claude Code's next-prompt suggestions are shown (Settings › Chat; the process was started
     /// with them on, and the setting is still on).
     pub suggestions: bool,
+    /// Opened in JSON mode for this opening only ([`JsonOnce`]): the saved tab does not say
+    /// `json`, so a restart, a wake or a relaunch follows the setting. A wake builds a new
+    /// `StreamTab`, which is not one.
+    pub once: bool,
 }
 
 /// The link of a tab whose process has not started: nothing runs, nothing arrives.
@@ -199,6 +222,7 @@ impl StreamTab {
             owner_recorded: None,
             offered: Vec::new(),
             suggestions: false,
+            once: false,
         }
     }
 
@@ -220,6 +244,7 @@ impl StreamTab {
             owner_recorded: None,
             offered: Vec::new(),
             suggestions: false,
+            once: false,
         }
     }
 
@@ -373,19 +398,39 @@ impl AppState {
     /// tab that opens in the Chat layout, a restored row did not run in the terminal, and the marks
     /// file can be written (the mark keeps a JSON-born session in the list).
     pub(crate) fn stream_wanted(&self, l: &Launch, account: Option<&str>, restoring: Option<Restoring>) -> bool {
-        if self.source.is_demo()
-            || self.config.chat.engine() != ChatEngine::Json
-            || !session_launch(l)
-            || self.marks_read_only
-        {
-            return false;
+        self.stream_refused(l, account, restoring, false).is_none()
+    }
+
+    /// Why `l` does not open as a stream tab; `None` when it does. `once`: a one-off JSON opening
+    /// ([`JsonOnce`]), which needs neither the setting on JSON nor the Chat layout as default.
+    fn stream_refused(
+        &self,
+        l: &Launch,
+        account: Option<&str>,
+        restoring: Option<Restoring>,
+        once: bool,
+    ) -> Option<&'static str> {
+        let crate::source::Source::Real(_) = &self.source else { return Some("the demo runs no Claude Code") };
+        if !once && self.config.chat.engine() != ChatEngine::Json {
+            return Some("Settings › Chat talks to Claude Code through the terminal");
+        }
+        if !session_launch(l) {
+            return Some("this launch is not a Claude Code session");
+        }
+        if self.marks_read_only {
+            return Some(MARKS_READ_ONLY);
         }
         let restoring = restoring.unwrap_or_default();
-        if restoring.engine == Some(SavedEngine::Terminal) || !restoring.chat.unwrap_or(self.win_file.chat_default) {
-            return false;
+        if !once
+            && (restoring.engine == Some(SavedEngine::Terminal)
+                || !restoring.chat.unwrap_or(self.win_file.chat_default))
+        {
+            return Some("the tab opens in the Terminal layout");
         }
-        let crate::source::Source::Real(_) = &self.source else { return false };
-        account.is_some() && l.cwd.is_some()
+        if account.is_none() || l.cwd.is_none() {
+            return Some("the session has no account or folder");
+        }
+        None
     }
 
     /// Claude Code does not trust `folder` for `account`, and the user has not answered Switch's
@@ -409,10 +454,17 @@ impl AppState {
         account: Option<&str>,
     ) -> Option<io::Result<u64>> {
         let restoring = self.streams.restoring.take();
-        if !self.stream_wanted(l, account, restoring) {
+        let once = restoring.is_none() && self.streams.json_once == Some(JsonOnce::Asked);
+        if let Some(why) = self.stream_refused(l, account, restoring, once) {
+            if once {
+                self.streams.json_once = Some(JsonOnce::Terminal(why));
+            }
             return None;
         }
-        Some(self.open_stream_tab(l, session, account, restoring.is_some()))
+        if once {
+            self.streams.json_once = Some(JsonOnce::Opened);
+        }
+        Some(self.open_stream_tab(l, session, account, restoring.is_some(), once))
     }
 
     fn open_stream_tab(
@@ -421,8 +473,15 @@ impl AppState {
         session: Option<&str>,
         account: Option<&str>,
         restored: bool,
+        once: bool,
     ) -> io::Result<u64> {
-        let built = self.build_stream(l, session, account)?;
+        let mut built = self.build_stream(l, session, account)?;
+        if once {
+            // A one-off JSON tab is a Chat tab whatever layout new tabs open in: the layout decides
+            // the engine.
+            built.pane.restore_chat_layout(true);
+            built.stream.once = true;
+        }
         let color = account.map_or(self.pal().muted, |a| self.account_color(a));
         let new = NewTab {
             label: built.label.clone(),
@@ -527,6 +586,14 @@ impl AppState {
         pane.launched_at(&id, offset);
         pane.chat.set_starting_effort(crate::view::chat::effort::starting(&stream, &self.source.home()));
         pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&stream, &self.source.home()));
+        // Tests over `fake` start no program, and need no Claude Code on the PATH.
+        #[cfg(test)]
+        let program = if self.streams.fake.is_some() {
+            stream.program.clone()
+        } else {
+            crate::run::native_program(&stream.program)?
+        };
+        #[cfg(not(test))]
         let program = crate::run::native_program(&stream.program)?;
         let spawn = Spawn {
             program,
