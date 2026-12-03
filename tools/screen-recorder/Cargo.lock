@@ -134,7 +134,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "claude-switch-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "pulldown-cmark",
  "same-file",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch-stream"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "claude-switch-core",
  "serde_json",

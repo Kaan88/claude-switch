@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.14 (2026-12-03)
 
 - Chat and Session Details show Claude Code monitors under Shells, with their start time,
   state and running count, including across a same-process session change or handover.
