@@ -335,11 +335,33 @@ pub enum Expect {
     Denied,
     /// Each question's answers reached the model: its call's result names every answer.
     Answered,
-    /// A turn's result says this word (any case): the picture was seen.
+    /// A turn's result says this word (any case, a whole word) and does not say it could not see
+    /// the picture: the picture was seen.
     Says(&'static str),
 }
 
 const QUESTION: &str = "AskUserQuestion";
+
+/// What a reply says when the picture did not reach the model.
+const NOT_SEEN: [&str; 10] = [
+    "can't see",
+    "cannot see",
+    "can not see",
+    "unable to see",
+    "don't see",
+    "do not see",
+    "no image",
+    "no picture",
+    "not able to see",
+    "didn't receive",
+];
+
+/// `text` names `word` as a word of its own (any case), and says nothing of not seeing a picture
+/// (review, 2026-12-03: "shared" or "required" passed for "red").
+fn says(text: &str, word: &str) -> bool {
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| w == word) && !NOT_SEEN.iter().any(|n| text.contains(n))
+}
 
 /// The expectations of each stream script the check records (`tools/screen-recorder/stream`).
 /// A script not listed is recorded for the artifact and checked only for unreadable lines and
@@ -422,7 +444,7 @@ pub fn check(script: &str, r: &Replay) -> Vec<String> {
                             && matches!(&a.result, Some((false, text)) if a.answers.iter().all(|x| text.contains(x.as_str())))
                     })
             }
-            Expect::Says(word) => r.said.iter().any(|t| t.to_lowercase().contains(word)),
+            Expect::Says(word) => r.said.iter().any(|t| says(t, word)),
             Expect::Rewound => {
                 let did = |what: &str| r.rewinds.iter().any(|(s, done)| s == what && *done);
                 r.rewinds.iter().all(|(_, done)| *done) && did("rewind_files") && did("rewind_conversation")
@@ -539,6 +561,12 @@ mod tests {
         assert_eq!(lost, ["expected Answered"]);
         let unseen = wrong("picture", &[(r#""result":"Red""#, r#""result":"I cannot see any picture.""#)]);
         assert_eq!(unseen, ["expected Says(\"red\")"]);
+        // "red" inside another word, or next to a refusal, is not the picture seen.
+        for reply in ["Shared.", "Rendered as required", "I can’t see an image, but red is a guess."] {
+            let to = format!(r#""result":"{reply}""#);
+            assert_eq!(wrong("picture", &[(r#""result":"Red""#, &to)]), ["expected Says(\"red\")"], "{reply}");
+        }
+        assert!(says("Red.", "red") && says("It is red", "red") && !says("bored", "red"));
         // What each answer came to, as read from the recording.
         let (out, stdin) = fixture("permission-deny");
         let r = replay(&out, &stdin, None);
