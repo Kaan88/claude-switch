@@ -257,6 +257,7 @@ fn codex_exec_items_render_in_order_without_config_warnings_or_turn_markers() {
     put(&path, include_str!("fixtures/codex.jsonl"));
     let mut tail = Tail::new(&path);
     assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty(), "all starts in the fixture were completed");
     let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
     assert_eq!(
         shown,
@@ -271,7 +272,6 @@ fn codex_exec_items_render_in_order_without_config_warnings_or_turn_markers() {
             (Kind::Tool, "Web search", "Rust documentation"),
             (Kind::Note, "Done", "Check the build"),
             (Kind::Note, "To do", "Publish"),
-            (Kind::Tool, "MCP call", "demo/check"),
             (Kind::Error, "demo/check", "Unavailable"),
             (Kind::Error, "Error", "Connection closed."),
             (Kind::Tool, "MCP finished", "demo/check"),
@@ -308,6 +308,42 @@ fn codex_messages_and_command_previews_strip_terminal_sequences_before_display_l
             "aggregated_output":format!("{prefix}{text}\r\n  {}\t", "z".repeat(291))}});
         assert_eq!(parse_line(event.to_string().as_bytes())[1].text, format!("{marker}{end}"));
     }
+    let event = json!({"type":"item.completed","item":{"type":"command_execution",
+        "aggregated_output":format!("old {}", "z".repeat(299))}});
+    assert_eq!(parse_line(event.to_string().as_bytes())[1].text, format!("…{}", "z".repeat(299)));
+}
+
+#[test]
+fn pending_codex_items_are_isolated_to_one_log_format_and_file() {
+    use std::io::Write;
+    let t = TempDir::new("bridge-pending-reset");
+    let path = t.0.join("job_a_1.jsonl");
+    let start =
+        "{\"type\":\"item.started\",\"item\":{\"id\":\"1\",\"type\":\"command_execution\",\"command\":\"check\"}}\n";
+    put(&path, start);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.pending.rows(true).len(), 1);
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(text_line("mixed").as_bytes()).unwrap();
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(false).is_empty());
+    put(&path, start);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.pending.rows(true).len(), 1);
+    put(&path, &text_line("replacement"));
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(false).is_empty());
+    assert_eq!(tail.entries[0].text, "replacement");
+}
+
+#[test]
+fn codex_reports_keep_paragraphs_and_list_indentation() {
+    let report = "First paragraph.\r\n\r\nSecond \u{1b}[31mparagraph\u{1b}[0m.\r- one\n  - two\u{7}items";
+    let event = json!({"type":"item.completed","item":{"type":"agent_message","text":report}});
+    assert_eq!(
+        parse_line(event.to_string().as_bytes())[0].text,
+        "First paragraph.\n\nSecond paragraph.\n- one\n  - two items"
+    );
 }
 
 #[test]

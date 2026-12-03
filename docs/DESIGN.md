@@ -434,7 +434,7 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   crossing that boundary and farther if it needs earlier records to show eight complete lines.
   It looks back up to one more 4 MiB line and its delimiter, in 64 KiB chunks. It decodes the
   window and subsequent appends at most 1 MiB at a time. A line over 4 MiB is skipped, an entry
-  keeps at most 8 KiB of text and at most 2 000 entries are kept. A file that shrank or was
+  keeps at most 8 KiB of text and at most 2 000 history entries are kept. A file that shrank or was
   replaced is read again from its tail. The first recognizable complete event identifies the
   format. For a large file the reader also checks complete opening records in the first 8 KiB.
   Unknown records are skipped.
@@ -448,10 +448,15 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   Codex's `exec --json` items show agent messages and reasoning summaries. A command appears once
   on completion, with the shell wrapper removed and the exit code or **Declined** status. The
   preview keeps the last 300 characters of output after collapsing whitespace. A leading ellipsis
-  marks omitted text. Agent messages and previews strip terminal escapes and replace control
-  characters with spaces. The job's in-flight tool shows the command while it runs. Each file
-  change gets an **Edited** line with its path and kind. Searches, final to-do list items, MCP
-  calls and errors have their own lines. Warnings about ignored unrecognized configuration
+  marks omitted text. Messages and previews strip terminal escapes. Messages preserve paragraphs
+  and list indentation, normalize CRLF and CR to LF, and map other controls to spaces.
+  Command and MCP call starts seen in the tail are tracked by item ID. Below the history, each
+  pending call shows **Running** while the job is live and **Did not finish** when it ends or
+  loses its owner. The latest pending plan follows, with each step's current state and an
+  unfinished marker if the job stops. A matching completion replaces the pending rows with
+  the result in the history. The reader keeps up to 2 000 pending calls and 2 000 plan steps.
+  Each file change gets an **Edited** line with its path and kind. Searches and errors have
+  their own lines. Warnings about ignored unrecognized configuration
   settings are skipped. Thread and turn boundaries are quiet, like OpenCode's step boundaries.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.

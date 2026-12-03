@@ -13,6 +13,11 @@
   after a long command shows its output preview. Empty and unreadable logs finish loading with an
   explanation.
 
+- The Workers tab shows Codex CLI reports with their paragraph breaks, file changes, and commands.
+  Each completed command appears once without its shell wrapper, with its exit code or **Declined**
+  status and a preview of the end of its output. Unfinished commands, MCP calls, and the current
+  plan stay visible after a job stops. Empty and unreadable logs finish loading with an explanation.
+
 ## 0.1.13 (2026-12-03)
 
 - Waiting goals now check back on external work such as CI. The goal line shows the local

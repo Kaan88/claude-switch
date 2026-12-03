@@ -11,6 +11,7 @@
 //! `codex exec --json` thread, turn and item events. The format belongs to the file.
 
 mod codex;
+pub use codex::Pending;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -143,9 +144,10 @@ pub struct Tail {
     /// The file's creation time, to tell a replaced file from a grown one.
     created: Option<std::time::SystemTime>,
     pub entries: VecDeque<Entry>,
+    pub pending: Pending,
     /// Entries before these were not read (the first read started inside the file) or were let go.
     pub cut: bool,
-    /// Bumped whenever `entries` change.
+    /// Bumped whenever history or pending items change.
     pub revision: u64,
     /// Entries pushed since the last reset: `entries` are the last of them, so a reader that
     /// measured some can tell which are new.
@@ -164,6 +166,7 @@ impl Tail {
             skipping: false,
             created: None,
             entries: VecDeque::new(),
+            pending: Pending::default(),
             cut: false,
             revision: 0,
             pushed: 0,
@@ -186,7 +189,7 @@ impl Tail {
     /// Reads what was appended since the last read (at most [`STEP`] bytes). True when entries
     /// changed. A file that shrank or was replaced is read again from its tail.
     pub fn read(&mut self) -> io::Result<bool> {
-        let mut file = File::open(&self.path)?;
+        let file = File::open(&self.path)?;
         let meta = file.metadata()?;
         let created = meta.created().ok();
         let len = meta.len();
@@ -196,28 +199,40 @@ impl Tail {
             changed = true;
         }
         self.created = created;
+        Ok(self.read_available(file, len)? || changed)
+    }
+
+    fn read_available(&mut self, mut file: File, len: u64) -> io::Result<bool> {
         if self.offset == 0 && len > START {
+            let (offset, skipping) = match initial_offset(&mut file, len) {
+                Ok(start) => start,
+                // Truncated after metadata(). Leave the tail untouched and retry on the next poll.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(e),
+            };
             // Check complete opening records even when the tail begins halfway through another
             // format. Only the tail produces entries; never scan the intervening bytes.
             let mut head = Vec::new();
+            file.rewind()?;
             (&mut file).take(8192).read_to_end(&mut head)?;
             for line in head.split_inclusive(|&b| b == b'\n') {
                 if line.ends_with(b"\n") {
                     self.line(line, false);
                 }
             }
-            (self.offset, self.skipping) = initial_offset(&mut file, len)?;
+            self.offset = offset;
+            self.skipping = skipping;
             self.cut = self.offset > 0;
         }
         if len == self.offset {
-            return Ok(changed);
+            return Ok(false);
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let want = (len - self.offset).min(STEP as u64);
         let mut bytes = Vec::with_capacity(want as usize);
         file.take(want).read_to_end(&mut bytes)?;
         self.offset += bytes.len() as u64;
-        Ok(self.feed(&bytes) || changed)
+        Ok(self.feed(&bytes))
     }
 
     /// More than [`STEP`] bytes are waiting: read again soon.
@@ -231,6 +246,7 @@ impl Tail {
         self.carry.clear();
         self.skipping = false;
         self.entries.clear();
+        self.pending = Pending::default();
         self.cut = false;
         self.revision += 1;
         self.pushed = 0;
@@ -276,6 +292,7 @@ impl Tail {
             (_, Format::Unknown) => return,
             (known, other) if known != other => {
                 self.entries.clear();
+                self.pending = Pending::default();
                 self.format = Format::Mixed;
                 self.revision += 1;
                 return;
@@ -283,6 +300,9 @@ impl Tail {
             _ => {}
         }
         if show && let Some(v) = event {
+            if format == Format::Codex && self.pending.observe(&v) {
+                self.revision += 1;
+            }
             for entry in entries(&v, format) {
                 self.push(entry);
             }
@@ -443,5 +463,23 @@ pub fn duration(secs: u64) -> String {
         s if s < 60 => format!("{s}s"),
         s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
         s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::testing::{TempDir, put};
+
+    #[test]
+    fn truncation_during_alignment_retries_from_fresh_metadata() {
+        let dir = TempDir::new("bridge-alignment-race");
+        let path = dir.0.join("job_a_1.jsonl");
+        put(&path, "{\"type\":\"text\",\"part\":{\"text\":\"replacement\"}}\n");
+        let mut tail = Tail::new(&path);
+        assert!(!tail.read_available(File::open(&path).unwrap(), START * 2).unwrap());
+        assert!(tail.entries.is_empty() && tail.behind());
+        assert!(tail.read().unwrap());
+        assert_eq!(tail.entries[0].text, "replacement");
     }
 }

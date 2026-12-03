@@ -163,6 +163,86 @@ fn a_cold_output_stays_reading_until_its_first_large_record_is_complete() {
 }
 
 #[test]
+fn pending_codex_rows_follow_completions_plan_updates_and_job_state_alone() {
+    use log::Kind;
+    use serde_json::json;
+    use std::io::Write;
+    let scratch = crate::testing::Scratch::created("cs-workers-pending");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let id = "job_k3x_4-tile-cache";
+    let mut file = std::fs::File::create(scratch.join(format!("{id}.jsonl"))).unwrap();
+    let short = json!({"id":"1","type":"command_execution","command":"sh -c 'check'"});
+    let long = json!({"id":"2","type":"command_execution","command":"sh -c 'pc.sh test'"});
+    let mcp = json!({"id":"3","type":"mcp_tool_call","server":"demo","tool":"lookup"});
+    let plan = |done| json!({"id":"4","type":"todo_list","items":[{"text":"Check","completed":done},{"text":"Test","completed":false}]});
+    let mut write = |phase, item| writeln!(file, "{}", json!({"type":phase,"item":item})).unwrap();
+    for item in [short.clone(), long, mcp.clone(), plan(false)] {
+        write("item.started", item);
+    }
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    let poll = |w: &mut WorkersTab| {
+        w.poll(|| {});
+        settle(w);
+    };
+    poll(&mut w);
+    w.select(id);
+    poll(&mut w);
+    fn rows(w: &WorkersTab) -> Vec<(Kind, &str, &str)> {
+        w.output.as_ref().unwrap().entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect()
+    }
+    assert_eq!(
+        rows(&w),
+        [
+            (Kind::Tool, "Running", "check"),
+            (Kind::Tool, "Running", "pc.sh test"),
+            (Kind::Tool, "Running", "demo/lookup"),
+            (Kind::Note, "Current plan", ""),
+            (Kind::Note, "To do", "Check"),
+            (Kind::Note, "To do", "Test"),
+        ]
+    );
+    let mut finished = short;
+    finished["exit_code"] = json!(0);
+    write("item.completed", finished);
+    write("item.updated", plan(true));
+    poll(&mut w);
+    assert_eq!(rows(&w)[0], (Kind::Tool, "Exit 0", "check"));
+    assert_eq!(rows(&w)[4], (Kind::Note, "Done", "Check"));
+    // Only the state file changes when the worker is cancelled.
+    let state = scratch.join(format!("{id}.json"));
+    let mut job: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    job["status"] = json!("cancelled");
+    job["inFlight"] = serde_json::Value::Null;
+    std::fs::write(state, job.to_string()).unwrap();
+    poll(&mut w);
+    assert_eq!(
+        rows(&w),
+        [
+            (Kind::Tool, "Exit 0", "check"),
+            (Kind::Error, "Did not finish", "pc.sh test"),
+            (Kind::Error, "Did not finish", "demo/lookup"),
+            (Kind::Error, "Plan did not finish", ""),
+            (Kind::Note, "Done", "Check"),
+            (Kind::Note, "To do", "Test"),
+        ]
+    );
+    write("item.completed", mcp);
+    write("item.completed", plan(true));
+    poll(&mut w);
+    assert_eq!(
+        rows(&w),
+        [
+            (Kind::Tool, "Exit 0", "check"),
+            (Kind::Tool, "MCP finished", "demo/lookup"),
+            (Kind::Note, "Done", "Check"),
+            (Kind::Note, "To do", "Test"),
+            (Kind::Error, "Did not finish", "pc.sh test"),
+        ]
+    );
+}
+
+#[test]
 fn polling_recovers_after_a_panicked_read_and_replaces_the_old_rows() {
     let scratch = crate::testing::Scratch::created("cs-workers-retry");
     demo_jobs(&scratch, now_ms()).unwrap();

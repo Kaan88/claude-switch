@@ -3,6 +3,81 @@
 use super::{Entry, Kind, Value, squeeze, str_field};
 use std::collections::VecDeque;
 
+/// Codex items seen in the tail that have yet to deliver a completion. Keep calls in start
+/// order, and only the latest snapshot of the plan. Neither belongs to the permanent history.
+#[derive(Clone, Default)]
+pub struct Pending {
+    calls: VecDeque<(String, String)>,
+    plan: Option<(String, Vec<Entry>)>,
+}
+
+impl Pending {
+    pub(super) fn observe(&mut self, event: &Value) -> bool {
+        let item = &event["item"];
+        let Some(id) = str_field(item, "id").filter(|s| !s.is_empty() && s.len() <= super::TEXT) else { return false };
+        let kind = str_field(item, "type");
+        match (str_field(event, "type"), kind) {
+            (Some("item.completed"), Some("todo_list")) => self.plan.take_if(|(plan, _)| plan == id).is_some(),
+            (Some("item.completed"), Some("command_execution" | "mcp_tool_call")) => {
+                let Some(i) = self.calls.iter().position(|(key, _)| key == id) else { return false };
+                self.calls.remove(i);
+                true
+            }
+            (Some("item.started" | "item.updated"), Some("todo_list")) => {
+                self.plan = Some((id.to_owned(), plan_entries(item)));
+                true
+            }
+            (Some("item.started" | "item.updated"), Some("command_execution" | "mcp_tool_call")) => {
+                let label = if kind == Some("command_execution") { command_line(item) } else { mcp_name(item) };
+                if let Some((_, old)) = self.calls.iter_mut().find(|(key, _)| key == id) {
+                    *old = label;
+                } else {
+                    if self.calls.len() == super::KEEP {
+                        self.calls.pop_front();
+                    }
+                    self.calls.push_back((id.to_owned(), label));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn rows(&self, live: bool) -> Vec<Entry> {
+        let (kind, title) = if live { (Kind::Tool, "Running") } else { (Kind::Error, "Did not finish") };
+        let mut rows: Vec<_> = self.calls.iter().map(|(_, label)| Entry::new(kind, title, label)).collect();
+        if let Some((_, steps)) = &self.plan {
+            let (kind, title) = if live { (Kind::Note, "Current plan") } else { (Kind::Error, "Plan did not finish") };
+            rows.push(Entry::new(kind, title, ""));
+            rows.extend_from_slice(steps);
+        }
+        rows
+    }
+}
+
+fn command_line(item: &Value) -> String {
+    line(command_body(str_field(item, "command").unwrap_or("")), 400)
+}
+
+fn mcp_name(item: &Value) -> String {
+    let field = |key| squeeze(str_field(item, key).unwrap_or(""), 100);
+    format!("{}/{}", field("server"), field("tool"))
+}
+
+fn plan_entries(item: &Value) -> Vec<Entry> {
+    item["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|todo| {
+            let task = str_field(todo, "text")?;
+            let title = if todo["completed"].as_bool() == Some(true) { "Done" } else { "To do" };
+            Some(Entry::new(Kind::Note, title, &squeeze(task, 300)))
+        })
+        .take(super::KEEP)
+        .collect()
+}
+
 pub(super) fn entries(event: &Value) -> Vec<Entry> {
     let phase = str_field(event, "type").unwrap_or("");
     let item = &event["item"];
@@ -19,7 +94,7 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
     let failed = text("status") == "failed";
     match text("type") {
         "agent_message" if completed => {
-            let body = line(text("text"), super::TEXT + 1);
+            let body: String = display_chars(text("text"), true).take(super::TEXT + 1).collect();
             if !body.trim().is_empty() {
                 out.push(Entry::new(Kind::Text, "", &body));
             }
@@ -42,7 +117,7 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
                     code.map_or_else(|| fallback.to_owned(), |n| format!("Exit {n}")),
                 )
             };
-            out.push(Entry::new(kind, title, &line(command_body(text("command")), 400)));
+            out.push(Entry::new(kind, title, &command_line(item)));
             let preview = output_tail(text("aggregated_output"));
             if !preview.is_empty() {
                 out.push(Entry::new(Kind::Note, "Output", &preview));
@@ -66,21 +141,14 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
             out.push(Entry::new(Kind::Tool, "Web search", &squeeze(text("query"), 300)));
         }
         "error" if completed => return error(item),
-        "todo_list" if completed => {
-            for todo in item["items"].as_array().into_iter().flatten() {
-                if let Some(task) = str_field(todo, "text") {
-                    let title = if todo["completed"].as_bool() == Some(true) { "Done" } else { "To do" };
-                    out.push(Entry::new(Kind::Note, title, &squeeze(task, 300)));
-                }
-            }
-        }
-        "mcp_tool_call" if phase != "item.updated" => {
-            let name = format!("{}/{}", squeeze(text("server"), 100), squeeze(text("tool"), 100));
+        "todo_list" if completed => return plan_entries(item),
+        "mcp_tool_call" if completed => {
+            let name = mcp_name(item);
             if failed {
                 let why = str_field(&item["error"], "message").map(|s| squeeze(s, 300)).unwrap_or_default();
                 out.push(Entry::new(Kind::Error, name, &why));
             } else {
-                out.push(Entry::new(Kind::Tool, if completed { "MCP finished" } else { "MCP call" }, &name));
+                out.push(Entry::new(Kind::Tool, "MCP finished", &name));
             }
         }
         _ => {}
@@ -124,20 +192,26 @@ fn command_body(command: &str) -> &str {
     body
 }
 
-fn display_chars(mut value: &str) -> impl Iterator<Item = char> {
+fn display_chars(mut value: &str, multiline: bool) -> impl Iterator<Item = char> {
     std::iter::from_fn(move || {
         while value.starts_with('\u{1b}') {
             value = &value[crate::transcript::escape_len(value)..];
         }
         let c = value.chars().next()?;
         value = &value[c.len_utf8()..];
+        if multiline && matches!(c, '\r' | '\n') {
+            if c == '\r' {
+                value = value.strip_prefix('\n').unwrap_or(value);
+            }
+            return Some('\n');
+        }
         Some(if c.is_control() { ' ' } else { c })
     })
 }
 
 /// Preserve spaces inside quoted arguments and file names while keeping the row on one line.
 fn line(value: &str, limit: usize) -> String {
-    display_chars(value).take(limit).collect()
+    display_chars(value, false).take(limit).collect()
 }
 
 /// Keep the final 300 characters after squeezing whitespace, even for multi-MiB output.
@@ -146,7 +220,7 @@ fn output_tail(value: &str) -> String {
     let mut tail = VecDeque::with_capacity(LIMIT);
     let mut space = false;
     let mut truncated = false;
-    for c in display_chars(value) {
+    for c in display_chars(value, false) {
         if c.is_whitespace() {
             space = !tail.is_empty();
             continue;
@@ -159,6 +233,9 @@ fn output_tail(value: &str) -> String {
             tail.push_back(visible);
         }
         space = false;
+    }
+    if truncated && tail.front() == Some(&' ') {
+        tail.pop_front();
     }
     truncated.then_some('…').into_iter().chain(tail).collect()
 }

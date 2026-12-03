@@ -81,6 +81,10 @@ struct Output {
     empty_message: String,
     /// What is drawn: a copy of the tail's entries, and their height at `width`, by push number.
     entries: VecDeque<log::Entry>,
+    /// Pending rows follow the numbered history and can change without a new log event.
+    history_len: usize,
+    pending: log::Pending,
+    live: bool,
     heights: VecDeque<f32>,
     first: u64,
     resets: u64,
@@ -101,6 +105,9 @@ impl Output {
             reading: None,
             empty_message: "Reading…".into(),
             entries: VecDeque::new(),
+            history_len: 0,
+            pending: log::Pending::default(),
+            live: job.live(),
             heights: VecDeque::new(),
             first: 0,
             resets: 0,
@@ -130,6 +137,8 @@ impl Output {
     fn restart(&mut self, message: String) {
         self.tail = Some(log::Tail::new(&self.path));
         self.entries.clear();
+        self.history_len = 0;
+        self.pending = log::Pending::default();
         self.heights.clear();
         self.first = 0;
         self.resets = 0;
@@ -163,6 +172,7 @@ impl Output {
 
     /// Copies the tail's entries; keeps the heights of those already measured.
     fn sync(&mut self, tail: &log::Tail) {
+        self.trim_pending();
         let first = tail.pushed - tail.entries.len() as u64;
         if tail.resets != self.resets {
             self.resets = tail.resets;
@@ -178,7 +188,23 @@ impl Output {
         self.first = first;
         let have = self.entries.len();
         self.entries.extend(tail.entries.iter().skip(have).cloned());
+        self.history_len = self.entries.len();
+        self.pending.clone_from(&tail.pending);
+        self.entries.extend(self.pending.rows(self.live));
         self.cut = tail.cut;
+    }
+
+    fn trim_pending(&mut self) {
+        self.entries.truncate(self.history_len);
+        self.heights.truncate(self.history_len);
+    }
+
+    fn set_live(&mut self, live: bool) {
+        if self.live != live {
+            self.live = live;
+            self.trim_pending();
+            self.entries.extend(self.pending.rows(live));
+        }
     }
 
     fn wheel(&mut self, dy: f32) -> bool {
@@ -276,8 +302,11 @@ impl WorkersTab {
             self.output = None;
             return;
         };
+        let live = job.live();
         if self.output.as_ref().is_none_or(|o| o.id != job.id) {
             self.output = Some(Output::new(job));
+        } else if let Some(output) = &mut self.output {
+            output.set_live(live);
         }
     }
 
