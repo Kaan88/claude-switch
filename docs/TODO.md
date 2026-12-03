@@ -953,6 +953,18 @@ as the second account, Windows Terminal, the desktop hand-over.
   docs/JSON-MODE.md, "Left after this build".
   Never tried in the running app with real Claude Code (only the demo over fake-claude, for typing).
 
+## Reported after 0.1.15 (owner, 2026-12-04)
+
+- **The row menu's JSON entry is not what was asked.** 0.1.15 added a separate "Open in JSON mode
+  as…" entry after "Open as…" (c706c24b). The owner wanted no extra entry: while Shift is held
+  with the session's menu open, its existing open entries switch to JSON mode in place ("Open in
+  CLI" opens in JSON mode, "Open as…" offers the accounts and opens in JSON mode; the labels say
+  so while Shift is down, and go back when it is released). Entries with no JSON meaning ("Open in
+  Desktop", "Continue in another folder…", "Compact and open…" and the like) stay as they are or
+  go quiet while Shift is held; decide which by what each one opens. Remove "Open in JSON mode
+  as…". Shift+double-click on a row and the New session dialog's box stay as they are. Still one-off
+  and not remembered, with the same checks and fallback as now.
+
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
 - **Terminal Chat's session-only effort panel (review of `b6fbef18`):**
