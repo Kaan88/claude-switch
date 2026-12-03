@@ -142,12 +142,76 @@ fn record_version(files: &Files, version: &Version) {
 #[cfg(not(windows))]
 fn record_version(_: &Files, _: &Version) {}
 
+/// The command that starts the updated executable: the toolkit's restart, with the look the
+/// command line forced on this window (`--theme`) carried over.
+pub(crate) fn restart_command(target: &std::path::Path, forced_dark: Option<bool>) -> std::process::Command {
+    let mut command = relaunch::command(target);
+    if let Some(dark) = forced_dark {
+        command.args(["--theme", if dark { "dark" } else { "light" }]);
+    }
+    command
+}
+
+/// Beside Switch's settings: the version whose install failed last, why and when, so the next
+/// automatic checks do not download it and fail the same way again.
+const FAILED_FILE: &str = "claude-switch-update-failed.json";
+/// How long an automatic check leaves a version whose install failed alone.
+const RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// Why an install stopped because the executable is no longer the one this window started from:
+/// nothing to remember (the next start runs the new file).
+const CHANGED: &str = "The executable changed. Reopen Claude Switch and try again.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Failed {
+    version: Version,
+    why: String,
+    at_ms: u64,
+}
+
+impl Failed {
+    fn read(path: &std::path::Path) -> Option<Failed> {
+        let bytes = claude_switch_core::read_bounded(path, 16 * 1024).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Some(Failed {
+            version: v["version"].as_str()?.parse().ok()?,
+            why: v["why"].as_str()?.chars().take(500).collect(),
+            at_ms: v["atMs"].as_u64()?,
+        })
+    }
+
+    fn write(&self, path: &std::path::Path) -> Result<(), String> {
+        let value = serde_json::json!({ "version": self.version.to_string(), "why": self.why, "atMs": self.at_ms });
+        let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+        claude_switch_core::write_app_file(path, &bytes).map_err(|e| e.to_string())
+    }
+
+    /// Whether an automatic check leaves `offered` alone: the same version failed less than
+    /// [`RETRY_AFTER`] ago (a time in the future, a clock set back, counts as long ago).
+    fn holds(&self, offered: &Version, now_ms: u64) -> bool {
+        self.version == *offered && now_ms >= self.at_ms && now_ms - self.at_ms < RETRY_AFTER.as_millis() as u64
+    }
+
+    /// What Settings and About say while the version is left alone.
+    fn told(&self) -> String {
+        format!("{} {}", self.why.trim_end(), retry_note(&self.version))
+    }
+}
+
+fn retry_note(version: &Version) -> String {
+    format!(
+        "Claude Switch tries version {version} again a day after that, or takes a newer one; Check for updates tries \
+         now."
+    )
+}
+
 #[derive(Default)]
 pub struct SwitchUpdate {
     installation: Option<Arc<Installation>>,
     phase: Phase,
     pub(crate) restarting: bool,
     pub(crate) feedback: Option<String>,
+    /// Where a failed install is remembered ([`FAILED_FILE`]); none in the demo.
+    failed_file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -213,9 +277,12 @@ fn restart_blocker(second_window: bool, busy: bool, save_blocked: bool) -> Resul
 }
 
 impl AppState {
-    /// Only the window that claimed the handover pipe at launch may replace this executable.
+    /// Only the window that holds the handover pipe may replace this executable. Every real window
+    /// notes its executable at the start, so a second window that takes over later (its first
+    /// window closed) can check on demand, and sees a file replaced meanwhile as changed.
     pub(crate) fn start_switch_update(&mut self) {
-        if !self.source.is_demo() && !self.restore.second_window {
+        if let crate::source::Source::Real(roots) = &self.source {
+            self.switch_update.failed_file = Some(roots.config_file().with_file_name(FAILED_FILE));
             self.switch_update.installation = Installation::identify().map(Arc::new);
         }
         self.check_switch_update(true);
@@ -282,11 +349,35 @@ impl AppState {
                 updater::clean_up(&installation.files);
                 check(&address, &APP.current_version(), &fetch)
             } else {
-                Err("The executable changed. Reopen Claude Switch and try again.".into())
+                Err(CHANGED.into())
             }
         }) {
             Ok(job) => self.switch_update.phase = Phase::Checking { startup, base, job },
             Err(e) => self.switch_update_notice(format!("Could not start the update check ({e}).")),
+        }
+    }
+
+    /// The remembered failed install that holds `offered` back: only for an automatic check.
+    fn failed_install(&self, automatic: bool, offered: &Version) -> Option<Failed> {
+        let failed = Failed::read(self.switch_update.failed_file.as_deref()?)?;
+        (automatic && failed.holds(offered, claude_switch_core::usage::now_ms())).then_some(failed)
+    }
+
+    /// After an install: a failure is remembered (not one because the executable changed), a
+    /// success forgets an earlier one. Best effort: a file that cannot be written only means the
+    /// next start tries again.
+    fn remember_install(&self, version: &Version, failed: Option<&String>) {
+        let Some(path) = self.switch_update.failed_file.as_deref() else { return };
+        match failed {
+            Some(why) if why == CHANGED => {}
+            Some(why) => {
+                let failed =
+                    Failed { version: version.clone(), why: why.clone(), at_ms: claude_switch_core::usage::now_ms() };
+                let _ = failed.write(path);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -304,7 +395,11 @@ impl AppState {
                 self.switch_update.phase = Phase::Idle;
                 if !self.quit && source_is_current(&self.config.updates, self.restore.second_window, startup, &base) {
                     match result {
-                        Ok(Some(offer)) => self.download_switch_update(startup, base, offer),
+                        // An automatic check leaves alone a version whose install failed lately.
+                        Ok(Some(offer)) => match self.failed_install(startup, &offer.version) {
+                            Some(failed) => self.switch_update.feedback = Some(failed.told()),
+                            None => self.download_switch_update(startup, base, offer),
+                        },
                         Ok(None) if !startup => {
                             let text = "Claude Switch is up to date.";
                             self.switch_update.feedback = Some(text.into());
@@ -341,6 +436,7 @@ impl AppState {
                 let Phase::Applying { offer, .. } = std::mem::take(&mut self.switch_update.phase) else {
                     unreachable!()
                 };
+                self.remember_install(&offer.version, result.as_ref().err());
                 match result {
                     Ok(()) => {
                         let files = self.switch_update.installation.as_ref().map(|i| &i.files);
@@ -358,7 +454,8 @@ impl AppState {
                             self.switch_update_notice("The updated executable could not be found.".into());
                         }
                     }
-                    Err(why) => self.switch_update_notice(why),
+                    Err(why) if why == CHANGED => self.switch_update_notice(why),
+                    Err(why) => self.switch_update_notice(format!("{why} {}", retry_note(&offer.version))),
                 }
             }
             Phase::Idle | Phase::Ready { .. } => return false,
@@ -381,7 +478,7 @@ impl AppState {
         let download = offer.clone();
         match Job::start(self.wake_fn(), move |_, _| {
             if !installation.unchanged() {
-                return Err("The executable changed. Reopen Claude Switch and try again.".into());
+                return Err(CHANGED.into());
             }
             install(&download, &installation.files, bytes)
                 .map_err(|why| format!("Could not install the update ({why})."))?;
@@ -403,6 +500,7 @@ mod tests {
 
     const BASE: &str = "https://mirror.example/raw/branch/main";
     const FIXTURE: &str = include_str!("../../../tools/fixtures/claude-switch-update.txt");
+    const VECTORS: &str = include_str!("../../../tools/fixtures/claude-switch-update-vectors.txt");
     const URL: &str = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe";
     const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -551,5 +649,170 @@ mod tests {
         drop(installation);
         updater::clean_up(&files);
         assert!(!retired.exists());
+    }
+
+    /// Runs the job a phase waits for to its end and hands its result to the state.
+    fn settle(state: &mut AppState) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !state.take_switch_update(Instant::now()) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn applying(state: &mut AppState, version: &str, result: Result<(), String>) {
+        let offer = look("0.1.0", version).unwrap();
+        let job = Job::start(|| {}, move |_, _| result).unwrap();
+        state.switch_update.phase = Phase::Applying { offer, job };
+        settle(state);
+    }
+
+    #[test]
+    fn a_failed_install_is_remembered_and_an_automatic_check_leaves_that_version_alone_for_a_day() {
+        let dir = Scratch::created("cs-switch-update-failed");
+        let file = dir.join(FAILED_FILE);
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        state.switch_update.failed_file = Some(file.clone());
+
+        // An install that failed: remembered with its version and reason, and said with the retry.
+        applying(&mut state, "0.2.0", Err("Could not install the update (Access is denied).".into()));
+        let failed = Failed::read(&file).expect("remembered");
+        assert_eq!(failed.version.to_string(), "0.2.0");
+        assert_eq!(failed.why, "Could not install the update (Access is denied).");
+        let feedback = state.switch_update.feedback.clone().unwrap();
+        assert!(feedback.contains("Access is denied") && feedback.contains("again a day after"), "{feedback}");
+
+        // The next automatic check offers 0.2.0 again: nothing is downloaded, Settings says why.
+        let now = claude_switch_core::usage::now_ms();
+        let offered: Version = "0.2.0".parse().unwrap();
+        assert!(state.failed_install(true, &offered).is_some());
+        let base = state.config.updates.base.clone();
+        let offer = look("0.1.0", "0.2.0").unwrap();
+        let job = Job::start(|| {}, move |_, _| Ok(Some(offer))).unwrap();
+        state.switch_update.phase = Phase::Checking { startup: true, base, job };
+        settle(&mut state);
+        assert!(matches!(state.switch_update.phase, Phase::Idle), "no download");
+        let feedback = state.switch_update.feedback.clone().unwrap();
+        assert!(feedback.starts_with("Could not install the update (Access is denied).") && feedback.contains("0.2.0"));
+        // Check for updates tries now; a newer version, or a day later, is taken again.
+        assert!(state.failed_install(false, &offered).is_none());
+        assert!(state.failed_install(true, &"0.2.1".parse().unwrap()).is_none());
+        let day = RETRY_AFTER.as_millis() as u64;
+        assert!(failed.holds(&offered, failed.at_ms + day - 1) && !failed.holds(&offered, failed.at_ms + day));
+        assert!(!failed.holds(&offered, failed.at_ms - 1), "a clock set back does not hold it forever");
+        assert!(now >= failed.at_ms);
+
+        // A swap stopped because the executable changed is not a failure of the version.
+        std::fs::remove_file(&file).unwrap();
+        applying(&mut state, "0.2.0", Err(CHANGED.into()));
+        assert!(!file.exists());
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(CHANGED));
+
+        // An install that worked forgets an earlier failure.
+        applying(&mut state, "0.2.0", Err("Could not install the update (disk full).".into()));
+        assert!(file.exists());
+        applying(&mut state, "0.2.0", Ok(()));
+        assert!(!file.exists());
+
+        // An unreadable record holds nothing back.
+        std::fs::write(&file, "not json").unwrap();
+        assert!(state.failed_install(true, &offered).is_none());
+    }
+
+    #[test]
+    fn the_restart_keeps_a_theme_forced_at_launch() {
+        let target = std::path::Path::new(r"C:\Programs\Claude Switch\claude-switch.exe");
+        let args = |forced| -> Vec<String> {
+            restart_command(target, forced).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(args(None), [relaunch::FLAG]);
+        assert_eq!(args(Some(true)), [relaunch::FLAG, "--theme", "dark"]);
+        assert_eq!(args(Some(false)), [relaunch::FLAG, "--theme", "light"]);
+        let parsed = crate::cli_args::parse(args(Some(true)), false).unwrap();
+        assert!(parsed.restarted && parsed.forced_dark == Some(true), "the new process reads them");
+        assert_eq!(restart_command(target, None).get_program(), target.as_os_str());
+    }
+
+    /// A second window notes its executable at the start too: once it takes over (its first
+    /// window closed) it may check, and a file replaced since its start reads as changed.
+    #[test]
+    fn a_window_that_takes_over_checks_its_own_executable() {
+        let dir = Scratch::created("cs-switch-update-takeover");
+        let app = dir.join(EXE);
+        fs::write(&app, "old").unwrap();
+        let installation = Installation {
+            original: same_file::Handle::from_path(&app).unwrap(),
+            files: Files { app: app.clone(), engine: None, extras: Vec::new() },
+        };
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        state.switch_update.installation = Some(Arc::new(installation));
+        state.restore.second_window = true;
+        state.check_switch_update(false);
+        assert!(matches!(state.switch_update.phase, Phase::Idle));
+        assert_eq!(state.switch_update.feedback.as_deref(), Some("Use the main Claude Switch window."));
+        // The first window swapped a new file in and closed; this one took over.
+        fs::rename(&app, selfupdate::retired(&app)).unwrap();
+        fs::write(&app, "new").unwrap();
+        state.restore.second_window = false;
+        state.check_switch_update(false);
+        assert!(matches!(state.switch_update.phase, Phase::Checking { .. }));
+        settle(&mut state);
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(CHANGED));
+    }
+
+    /// The cases of tools/fixtures/claude-switch-update-vectors.txt, decoded as the Forgejo
+    /// mirror's test decodes them: whether Switch reads it, why, and the bytes.
+    fn vectors() -> Vec<(bool, String, Vec<u8>)> {
+        let mut cases: Vec<(bool, String, Vec<u8>)> = Vec::new();
+        for line in VECTORS.lines() {
+            if let Some(rest) = line.strip_prefix("== ") {
+                let (kind, why) = rest.split_once(' ').expect("== ok|bad WHY");
+                assert!(matches!(kind, "ok" | "bad"), "{line}");
+                cases.push((kind == "ok", why.to_owned(), Vec::new()));
+                continue;
+            }
+            let Some((_, _, bytes)) = cases.last_mut() else { continue };
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    bytes.extend(c.to_string().as_bytes());
+                    continue;
+                }
+                match chars.next() {
+                    Some('r') => bytes.push(b'\r'),
+                    Some('t') => bytes.push(b'\t'),
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        bytes.push(u8::from_str_radix(&hex, 16).expect("a byte"));
+                    }
+                    Some('u') => {
+                        let hex: String = chars.by_ref().skip(1).take_while(|&c| c != '}').collect();
+                        let c = char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap();
+                        bytes.extend(c.to_string().as_bytes());
+                    }
+                    other => panic!("an unknown escape: {other:?}"),
+                }
+            }
+            bytes.push(b'\n');
+        }
+        cases
+    }
+
+    /// The Forgejo mirror is tested against the same cases: it mirrors exactly what this reads.
+    #[test]
+    fn the_shared_update_manifest_vectors_read_as_they_say() {
+        let cases = vectors();
+        assert!(cases.len() >= 30, "{}", cases.len());
+        let version = "0.1.0".parse().unwrap();
+        for (reads, why, bytes) in cases {
+            let result = check(BASE, &version, &|_, _, _| Ok(bytes.clone()));
+            if reads {
+                assert!(matches!(result, Ok(Some(_))), "{why}: {result:?}");
+            } else {
+                assert!(result.is_err(), "{why}: {result:?}");
+            }
+        }
+        // The release's own file is the first case.
+        assert_eq!(vectors()[0].2, FIXTURE.as_bytes());
     }
 }

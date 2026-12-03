@@ -9,7 +9,13 @@ waits, and needs no token on GitHub and no opening of Forgejo to the internet.
 
 `mirror.yml` is a Forgejo Actions workflow for a small repository of its own. Every 15 minutes, and
 when started by hand, it downloads and checks all three files from GitHub, and commits only
-what changed. The Switch manifest can be up to 8 KiB. The other files can be up to 16 KiB.
+what changed, each checked as Switch reads it. The Switch manifest can be up to 8 KiB and is
+taken exactly when Switch would read it: as the toolkit's reader takes it (UTF-8, an optional
+`notes:` line, comments, each platform whole, an engine or further files of format 2 with both
+keys, keys of platforms it does not know), naming Switch's executable at its tagged GitHub URL,
+with a size. Both are tested against the same cases (`tools/fixtures/claude-switch-update-vectors.txt`).
+The other files can be up to 16 KiB. Downloads follow redirects over https only, and the checkout
+action is pinned by its commit.
 A file
 that cannot be downloaded or does not read is left as it was, with a warning, so Switch keeps
 reading the last good copy. Away from home the mirror cannot be reached; Switch then opens the tabs

@@ -14,8 +14,8 @@ pub(super) const JOB_FLAG: &str = "--background-job";
 const PREFIX: &str = "cs-handover-job-";
 const MAX_JOB: u64 = 256 * 1024;
 const MAX_ARGS: usize = 16;
-const FAILED_VERSION: &str = "claude-switch-handover-failed-1";
-const NOTE_VERSION: &str = "claude-switch-handover-note-1";
+pub(super) const FAILED_VERSION: &str = "claude-switch-handover-failed-1";
+pub(super) const NOTE_VERSION: &str = "claude-switch-handover-note-1";
 /// The notice's text, in bytes (the request stays under `handover_pipe::MAX_REQUEST`).
 const MAX_NOTICE: usize = 1500;
 

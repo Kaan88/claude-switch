@@ -2841,12 +2841,37 @@ base address, `https://github.com/<owner>/claude-switch/releases/latest/download
 without credentials (the repository is public). The workflow's job `publish` runs only for a
 whole, recorded `ok`. Only after it succeeds can `remember` save the `ok` marker, so a failed
 publish cannot make the next check skip that version. A whole mismatch is remembered without
-publishing; a partial run (`only`) does neither. The compatibility publisher,
+publishing; a partial run (`only`) does neither.
+
+**What is checked is what released copies run** (decided 2026-12-03, review B1). The list is read
+by every released Switch, so a run that may publish checks out the newest release's tag (the first
+job reads `releases/latest`): the daily run and one started by hand from `main`. Its steps then run
+that tag's recorder and scripts, so a change to how the workflow calls them reaches the daily run
+once it is released. A run started with the input `ref` (a branch, tag or commit, e.g. `main` to
+try a fix before releasing it), or from another branch, checks that code, publishes nothing and
+writes no marker. `publish` adds the version to the checked tag's list (`-Tag`), and only while
+that tag is still the newest release, looked at before the upload and again after it: a release
+that became the newest meanwhile fails the step, no marker is written, and the next run checks the
+version with the new release (review round 2: its carry may have read the lists before this
+upload). After releasing a fix for a
+version marked as a mismatch, start the workflow by hand from `main` (the daily run skips a marked
+version).
+
+The compatibility publisher,
 the release workflow's carry job (onto the new release) and the withdrawals workflow all
 run `tools/publish-claude-code-ok.ps1`: it lists the assets of the target release and of the five
 releases before it (GitHub's release API), downloads the file from each that has it,
 joins their versions with the passed one (newest 20), applies the withdrawals file and uploads the
-result to the target (`--clobber`). A release that lists the file but whose download fails stops
+result to the target (`--clobber`). The release workflow publishes a new release as not the newest
+(`make_latest: false`) and makes it the newest (`gh release edit --latest`) only after its carry
+job has put the list on it (review B3): until then `releases/latest/download/` stays on the release
+before, so it never names an exe still uploading, nor lacks `claude-code-ok.txt`. A carry that
+fails leaves the release before as the newest (Switch is offered nothing new) until the job is run
+again. The newest moves only forwards: a run of the job for an older release (run again later)
+leaves a release with a greater version the newest. Right after the change the job carries the
+lists on once more, so a compatibility pass published on the release before while the first carry
+ran is on the new one too; a publish that finds the new release the newest after its own upload
+fails instead (above), so between them no pass is lost with its version marked as checked. A release that lists the file but whose download fails stops
 the publish with nothing uploaded (the job fails visibly): a list is never taken for a missing
 one. A downloaded file that does not read as the grammar is left out of the join, with a warning.
 
@@ -2874,7 +2899,11 @@ its own (then not beside `hub.txt`). For the owner's Forgejo a workflow there mi
 ### At the start (`switch_update.rs`, `cc_update.rs`)
 
 Switch checks its own version first, then checks Claude Code, then reopens tabs. Only the window
-that holds the handover channel at launch can update Switch. The app check is on by default.
+that holds the handover channel can update Switch. Every window notes its executable (the file and
+its identity) at its start, so a second window that takes over the channel later (its first window
+closed) can check on demand (Settings, About; the automatic check runs at a start), and one whose
+file was replaced meanwhile says the executable changed instead of installing over it. The app
+check is on by default.
 Settings › Claude Code › Updates and About can check on demand.
 
 Switch reads `<base>/claude-switch-update.txt` over HTTPS with a five-second limit. The release
@@ -2889,15 +2918,45 @@ Once the app check returns, the executable downloads in the background and Claud
 can start. The toolkit keeps the download in memory under the size limit, checks its exact size
 and SHA-256, and syncs the verified file to `claude-switch.exe.new` before swapping it in.
 The running executable moves to `claude-switch.exe.old` and keeps running. The toolkit cleans
-up the stage on failure and removes the retired file when no process uses it. A failure shows
-a notice and the next automatic check tries again. The installer registers a fixed display name.
+up the stage on failure and removes the retired file when no process uses it. A failed install
+(an unwritable folder, a `.old` copy still running in another window) shows a notice and is
+remembered beside Switch's settings (`claude-switch-update-failed.json`: the version, the reason
+and the time; review B4): for a day the automatic check at the start does not download that
+version again, and Settings › Claude Code › Updates and About say why and when it is tried again;
+a newer version, Check for updates, or a day later tries again, and a later install that works
+forgets it. An install stopped because the executable changed is not remembered. A failed check
+or download is not remembered either (the next start tries again). The installer registers a fixed display name.
 The swap keeps the uninstall entry and shortcuts in place and updates the matching entry's
 display version.
 
 The next launch uses the new executable. **Restart to update** is also available once it is
 ready. The restart waits for running tabs and background work to finish and requires the usual
 safe saves of the tabs, drafts and window layout. The new process waits for the old window's
-handover channel to close and reopens the saved tabs once using the normal restore flow.
+handover channel to close and reopens the saved tabs once using the normal restore flow. It is
+started with `--restarted` and, when this window was started with `--theme light|dark`, the same
+`--theme` (review B9).
+
+**A window older than its file** (review B7). After the swap the window runs on as the old version
+while `claude-switch.exe` is the new one, and Claude Code runs the installed file for
+`/switch-compact` and for the rollover hooks. Decided (2026-12-03), the least risky way:
+- A handover request over the channel starts with its protocol version (`REQUEST_VERSION`,
+  `compact_cli.rs`; the notices of a background handover have their own); the window acts only on
+  its own version and refuses any other `claude-switch-handover-*` with a notice that says which
+  way: a newer one (Switch was updated while the window was open: reopen it) or an older one (a
+  command or background handover started before the update: run it again); a kind of request the
+  window does not know counts as newer. A handover the command saved is offered at the next
+  start. The version is raised whenever the request, or what the window reads of what
+  the command wrote, changes meaning; an unchanged protocol means the two versions agree, so a
+  window is not made useless by a newer file it has not restarted into.
+- The rollover hooks stay on the installed path: the hooks file is shared by every window's tabs,
+  and a path to the running `.old` copy would break the hooks of the newer window's tabs and
+  vanish when the old window ends. Their contract is the hint files (`rollover_hook.rs`), kept
+  readable both ways across versions (a hook already reads a plain percentage from an older
+  release); a change of their meaning takes a new file extension, which an older or newer hook
+  then ignores.
+- Rejected: refusing every request from a different app version (after each background update,
+  `/switch-compact` would fail in every open window until it restarts), and the old window giving
+  its tabs the `.old` path.
 
 1. The Claude Code lookup runs on a job while the sessions are scanned. It reads
    `<base>/claude-code-ok.txt`, one GET through the toolkit's
@@ -2930,7 +2989,18 @@ handover channel to close and reopens the saved tabs once using the normal resto
    over the window (a dialog, the palette, a menu, a picture), and opens once, then. No timer polls
    for it: it is looked at after each input event and finished job, where a dialog closes. A
    bar where the tabs appear says "Checking for a checked Claude Code update… 4 s" and what opens
-   after it. Opening a session from the list is not held (it is not a start-up action).
+   after it. Opening a session from the list is not held (it is not a start-up action). A
+   handover request from another process (`claude-switch compact --open`, `/switch-compact`) is
+   not held by the lookup, nor while the install waits for a dialog to close (`Ready`, which lasts
+   as long as the dialog): only while the installer, with the checks right around it, or the
+   put-back of a kept version changes the program (`CcUpdate::changes_program`; review B6: a new
+   tab would start `claude.exe` under it). It is held without taking its ticket
+   (`handover_pipe::Held`, which marks the ticket held) and opened once the installer has ended;
+   when the caller's wait (30 s) runs out first, the caller is told that Claude Code is being
+   updated, that the handover was not opened and that the saved handover is kept, and the window
+   drops it. A held request keeps the channel's one instance busy meanwhile. A tab opened from a
+   request while the install waits for its dialog makes the install's last running check skip
+   the install (said in a notice).
 4. The newest passed version is taken only when it is newer than the installed one (never a
    downgrade; an installed version newer than every passed one stays, and Settings says so). It
    is installed only into the native install: when the `claude.exe` first on the PATH is not the

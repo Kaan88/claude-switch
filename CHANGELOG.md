@@ -15,6 +15,24 @@
   goes straight into the cleared session as its first message. A handover into a new tab still
   starts with Ultracode off.
 
+- **Updates.** A Claude Switch update that could not be installed (a folder Switch cannot write
+  to, an older copy still running in another window) is no longer downloaded and failed again at
+  every start: the automatic check leaves that version alone for a day, Settings › Claude Code ›
+  Updates and About say why, and **Check for updates** tries it at once. A newer version is taken
+  as usual.
+- A second Switch window that becomes the main one (its first window closed) can now check for
+  Switch updates.
+- **Restart to update** keeps a `--theme light|dark` the window was started with.
+- A handover from `/switch-compact` or `claude-switch compact --open` that arrives while Claude
+  Code's installer runs at the start now waits for it (up to 30 seconds; after that you are told
+  Claude Code is being updated and the handover was not opened, and the saved handover is kept)
+  instead of starting Claude Code under the installer.
+- After Switch updated itself, a handover request whose version does not match the window says
+  so plainly: from a newer Switch, reopen Switch; from an older one (started before the update),
+  run it again.
+- Claude Code versions are now marked as checked only by checking the released Switch, and a new
+  Switch release is offered only once all its files, including that list, are in place.
+
 ## 0.1.14 (2026-12-03)
 
 - Chat and Session Details show Claude Code monitors under Shells, with their start time,

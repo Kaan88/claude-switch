@@ -330,7 +330,33 @@ pub struct Handoff {
     basis: Option<u64>,
 }
 
+/// The request's first line. After an update the command line (Claude Code runs the installed
+/// `claude-switch.exe`) can be a newer version than a window still open: a request is acted on
+/// only when its version is this one, so raise it whenever the request, or anything the window
+/// reads of what the command wrote, changes meaning (`version_refused` says why another is not).
 const REQUEST_VERSION: &str = "claude-switch-handover-3";
+/// What every version of the request and of the notices starts with (`background.rs`).
+const PROTOCOL: &str = "claude-switch-handover-";
+/// A request of a newer version: the window is the older one.
+pub(crate) const NEWER_VERSION: &str = "This came from a newer version of Claude Switch: it was updated while this \
+     window was open. Close and reopen Claude Switch (or choose Restart to update), then try again; a handover it \
+     saved is offered when Claude Switch starts again.";
+/// A request of an older version: a command, or a background handover, started before the update.
+pub(crate) const OLDER_VERSION: &str = "This came from an older version of Claude Switch, such as a handover started \
+     before Claude Switch was updated. Run it again; a handover it saved is offered when Claude Switch starts again.";
+
+/// Why a first line of the protocol that is not one this window reads is refused: by whether it
+/// is older or newer than this window's version of the same kind (a kind it does not know is
+/// newer).
+fn version_refused(first: &str) -> &'static str {
+    let known = [REQUEST_VERSION, background::FAILED_VERSION, background::NOTE_VERSION];
+    let number =
+        |line: &str| line.rsplit_once('-').and_then(|(kind, n)| Some((kind.to_owned(), n.parse::<u32>().ok()?)));
+    let older = number(first).is_some_and(|(kind, theirs)| {
+        known.iter().filter_map(|line| number(line)).any(|(own_kind, own)| own_kind == kind && theirs < own)
+    });
+    if older { OLDER_VERSION } else { NEWER_VERSION }
+}
 
 /// The running window's request: the same validated words as the window arguments, one a line.
 pub fn encode_request(request: &Handoff) -> Result<Vec<u8>, String> {
@@ -358,6 +384,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<Handoff, String> {
     let invalid = "Invalid handover request.";
     let text = std::str::from_utf8(bytes).map_err(|_| invalid)?;
     let lines: Vec<&str> = text.split('\n').collect();
+    if lines[0] != REQUEST_VERSION && lines[0].starts_with(PROTOCOL) && lines[0].len() <= 64 {
+        return Err(version_refused(lines[0]).into());
+    }
     let [version, id, account, file, agent, name, explicit, basis] = lines[..] else { return Err(invalid.into()) };
     if version != REQUEST_VERSION || !matches!(explicit, "as" | "-") {
         return Err(invalid.into());
@@ -577,6 +606,28 @@ mod tests {
             assert!(decode_request(bad.as_bytes()).is_err(), "{bad:?}");
         }
         assert!(decode_request(b"\xff").is_err());
+        // A request or notice of another version is refused and says which way: newer (the command
+        // line updated while this window stayed open) or older (started before the update); a
+        // kind this window does not know is newer. Anything else that is not one is only invalid.
+        for (other, why) in [
+            (good.replacen(REQUEST_VERSION, "claude-switch-handover-4", 1), NEWER_VERSION),
+            (good.replacen(REQUEST_VERSION, "claude-switch-handover-2", 1), OLDER_VERSION),
+            (format!("{good}\nextra").replacen(REQUEST_VERSION, "claude-switch-handover-4", 1), NEWER_VERSION),
+            ("claude-switch-handover-failed-2\nIt did not work.".to_owned(), NEWER_VERSION),
+            ("claude-switch-handover-note-0\nOpened.".to_owned(), OLDER_VERSION),
+            ("claude-switch-handover-later-1\nx".to_owned(), NEWER_VERSION),
+            ("claude-switch-handover-x\nx".to_owned(), NEWER_VERSION),
+        ] {
+            assert_eq!(decode_request(other.as_bytes()).err().as_deref(), Some(why), "{other:?}");
+        }
+        assert!(OLDER_VERSION.contains("older") && NEWER_VERSION.contains("newer"));
+        for invalid in [good.replacen(REQUEST_VERSION, "other-protocol-3", 1), "claude-switch-handover".to_owned()] {
+            assert_eq!(
+                decode_request(invalid.as_bytes()).err().as_deref(),
+                Some("Invalid handover request."),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

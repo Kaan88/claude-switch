@@ -327,6 +327,8 @@ fn the_install_after_a_dialog_refuses_a_withdrawn_version_or_an_unreadable_list(
     for (label, why) in [("withdrawn", "no longer a version"), ("offline", "could not be read now")] {
         let dir = Scratch::created(&format!("cs-cc-ready-{label}"));
         let mut app = ready_window(&dir);
+        // Waiting for the dialog holds the tabs, but not handover requests (only the installer does).
+        assert!(app.cc_update.holds() && !app.cc_update.changes_program());
         if label == "withdrawn" {
             served_text(&dir, "claude-code-ok: 1\nok: 2.1.335\nwithdrawn: 2.1.335\n");
         } else {
@@ -495,8 +497,10 @@ fn skip_this_time_ends_the_installer_and_opens_the_tabs_on_the_installed_version
         assert!(matches!(app.dialog, Some(Dialog::CcUpdate)));
         assert!(matches!(app.cc_update.phase, Phase::Installing { skipping: false, .. }));
     }
+    assert!(app.cc_update.changes_program(), "handover requests wait for the installer");
     app.cc_update_click(SKIP);
     until_released(&mut app);
+    assert!(!app.cc_update.changes_program());
     assert_eq!(std::fs::read_to_string(dir.join("version.txt")).unwrap().trim(), "2.1.333 (Claude Code)");
     assert_eq!(app.cc_update.installed, Some(v("2.1.333")));
     assert!(app.dialog.is_none() && !app.tabs.list.is_empty());

@@ -1,0 +1,374 @@
+# Claude Switch update manifests (claude-switch-update.txt) and whether Switch reads them as an
+# update from 0.1.0: the toolkit's `UpdateManifest::parse`, then `switch_update::check`. Switch's
+# test (switch_update.rs) and the Forgejo mirror's (tools/screen-recorder, compat.rs) read every
+# case, so the mirror takes exactly what Switch takes. A case starts with `== ok WHY` or
+# `== bad WHY`; its lines follow, each written with a line feed after it. Escapes: `\r`, `\t`,
+# `\xHH` (a byte) and `\u{HEX}` (a character).
+
+== ok the lines the release writes
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== ok notes
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+notes: Faster start; fixes a crash.
+== ok a comment, a blank line and CRLF
+# written by release.yml
+
+manifest: 1\r
+version: 0.2.0\r
+windows-x86_64.asset: claude-switch.exe\r
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe\r
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\r
+windows-x86_64.size: 3\r
+== ok a platform the reader does not know
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+linux-aarch64.url: https://example.org/x
+== ok no space after the colon
+manifest: 1
+version:0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== ok format 2
+manifest: 2
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== ok an upper-case hash
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: BA7816BF8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== ok 1 KiB of notes
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+notes: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé
+== ok an engine with both keys
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.engine.url: https://example.org/e.exe
+windows-x86_64.engine.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== ok another known platform, whole
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+linux-x86_64.asset: claude-switch
+linux-x86_64.url: https://example.org/l
+linux-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+linux-x86_64.size: 9
+== ok format 2 with four further files
+manifest: 2
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.extra-0.url: https://example.org/0.exe
+windows-x86_64.extra-0.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-1.url: https://example.org/1.exe
+windows-x86_64.extra-1.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-2.url: https://example.org/2.exe
+windows-x86_64.extra-2.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-3.url: https://example.org/3.exe
+windows-x86_64.extra-3.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad an unknown key
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+channel: beta
+== bad a key twice
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+version: 0.2.0
+== bad a control character in notes
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+notes: a\tb
+== bad a C1 control character in notes
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+notes: a\u{85}b
+== bad notes over 1 KiB
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+notes: ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé
+== bad over 128 MiB
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 134217729
+== bad no size
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad a size with a leading zero
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 03
+== bad another release's executable
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.1/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== bad another executable
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: other.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== bad an unknown format
+manifest: 3
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== bad a line without a colon
+manifest: 1
+version 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== bad a byte-order mark
+\u{feff}manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== bad more than 64 lines
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+== bad a known platform's plain http
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+linux-x86_64.asset: claude-switch
+linux-x86_64.url: http://example.org/l
+linux-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad invalid UTF-8 in notes
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+notes: caf\xe9
+== bad invalid UTF-8 in a comment
+# \xff
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+== bad an engine URL without its hash
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.engine.url: https://example.org/e.exe
+== bad an engine hash without its URL
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.engine.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad a known platform with only some of its keys
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+linux-x86_64.asset: claude-switch
+linux-x86_64.url: https://example.org/l
+== bad a known platform with only a size
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+macos-aarch64.size: 9
+== bad a further file in format 1
+manifest: 1
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.extra-0.url: https://example.org/0.exe
+windows-x86_64.extra-0.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad a further file without its hash
+manifest: 2
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.mdedit-ai.url: https://example.org/a.exe
+== bad five further files
+manifest: 2
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.extra-0.url: https://example.org/0.exe
+windows-x86_64.extra-0.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-1.url: https://example.org/1.exe
+windows-x86_64.extra-1.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-2.url: https://example.org/2.exe
+windows-x86_64.extra-2.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-3.url: https://example.org/3.exe
+windows-x86_64.extra-3.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.extra-4.url: https://example.org/4.exe
+windows-x86_64.extra-4.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad a further file with an upper-case stem
+manifest: 2
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.Extra-0.url: https://example.org/0.exe
+windows-x86_64.Extra-0.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+== bad a further field of the engine
+manifest: 2
+version: 0.2.0
+windows-x86_64.asset: claude-switch.exe
+windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe
+windows-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+windows-x86_64.size: 3
+windows-x86_64.engine.size: 3

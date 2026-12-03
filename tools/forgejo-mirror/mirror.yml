@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: https://data.forgejo.org/actions/checkout@v4
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The workflow's own token pushes the commit: it needs write access to this repository's
           # code. MIRROR_TOKEN, when set, is used instead (README.md, "If the push is refused").
@@ -93,6 +93,124 @@ jobs:
             echo "grammar: $count vectors"
             exit "$wrong"
           fi
+          # field_ok <field> <value>: a platform's field as the update manifest's reader takes it.
+          field_ok() {
+            case "$1" in
+              asset) printf '%s\n' "$2" | grep -qEx '[0-9A-Za-z_-][0-9A-Za-z._-]{0,127}' ;;
+              url | engine.url | *.url)
+                # https, printable ASCII only, at most 512 bytes, a host without `@` or a leading dot.
+                [ "${#2}" -le 512 ] &&
+                  printf '%s\n' "$2" | LC_ALL=C grep -qEx 'https://[!-~]+' &&
+                  printf '%s\n' "$2" | grep -qEx 'https://[^/?#@.][^/?#@]*([/?#].*)?'
+                ;;
+              sha256 | engine.sha256 | *.sha256) printf '%s\n' "$2" | grep -qEx '[0-9A-Fa-f]{64}' ;;
+              size) printf '%s\n' "$2" | grep -qEx '[1-9][0-9]{0,14}' ;;
+              *) return 1 ;;
+            esac
+          }
+          # update_reads <file>: whether Switch reads claude-switch-update.txt as an update of
+          # itself: as the toolkit reads the manifest (`mdshared_app::update::UpdateManifest::parse`
+          # at the pinned commit), then Switch's own checks (`switch_update.rs`, `check`).
+          # The toolkit: UTF-8, at most 64 lines; `key: value` split at the first colon, both sides
+          # trimmed, each key once; `manifest: 1` or `2` first; `version`, the optional `notes`;
+          # per platform `asset`, `url` and `sha256` (all three, or none of the platform's keys),
+          # `size`, `engine.url` with `engine.sha256`, and with format 2 up to four further files,
+          # `<stem>.url` with `<stem>.sha256`; the keys of a platform it does not know are skipped.
+          # Switch: Windows x64's executable is claude-switch.exe at the release's versioned URL,
+          # with a size of at most 128 MiB.
+          update_reads() {
+            [ "$(awk 'END { print NR }' "$1")" -le 64 ] || return 1
+            iconv -f UTF-8 -t UTF-8 "$1" > /dev/null 2>&1 || return 1
+            # The toolkit takes no byte-order mark before the header.
+            [ "$(head -c 3 "$1" | od -An -tx1 | tr -d ' \n')" != efbbbf ] || return 1
+            header=""
+            seen=" "
+            extras=" "
+            version=""
+            asset=""
+            url=""
+            sha=""
+            size=""
+            while IFS= read -r l || [ -n "$l" ]; do
+              case "$l" in *:*) ;; *) return 1 ;; esac
+              key="$(printf '%s' "${l%%:*}" | sed 's/[[:space:]]*$//')"
+              value="$(printf '%s' "${l#*:}" | sed 's/^[[:space:]]*//')"
+              if [ -z "$header" ]; then
+                [ "$key" = manifest ] || return 1
+                case "$value" in 1 | 2) header="$value" ;; *) return 1 ;; esac
+                continue
+              fi
+              case "$seen" in *" $key "*) return 1 ;; esac
+              seen="$seen$key "
+              case "$key" in
+                version) is_version "$value" && version="$value" || return 1 ;;
+                notes)
+                  # At most 1 KiB, and no control character (C0, DEL or C1).
+                  [ "$(printf '%s' "$value" | wc -c)" -le 1024 ] || return 1
+                  if printf '%s' "$value" | LC_ALL=C grep -q '[[:cntrl:]]' ||
+                    printf '%s' "$value" | LC_ALL=C grep -q "$(printf '\302')[$(printf '\200')-$(printf '\237')]"; then
+                    return 1
+                  fi
+                  ;;
+                windows-x86_64.* | linux-x86_64.* | macos-aarch64.* | macos-x86_64.*)
+                  platform="${key%%.*}"
+                  field="${key#*.}"
+                  case "$field" in
+                    asset | url | sha256 | size | engine.url | engine.sha256) ;;
+                    *.url | *.sha256)
+                      # A further file: format 2 only, a stem of lower-case letters, digits and `-`.
+                      stem="${field%.*}"
+                      [ "$header" = 2 ] && [ "${#stem}" -le 40 ] || return 1
+                      printf '%s\n' "$stem" | grep -qEx '[a-z0-9-]+' || return 1
+                      case "$stem" in asset | url | sha256 | engine) return 1 ;; esac
+                      case "$extras" in
+                        *" $platform.$stem "*) ;;
+                        *)
+                          [ "$(printf '%s' "$extras" | tr ' ' '\n' | grep -c "^$platform\.")" -lt 4 ] || return 1
+                          extras="$extras$platform.$stem "
+                          ;;
+                      esac
+                      ;;
+                    *) return 1 ;;
+                  esac
+                  field_ok "$field" "$value" || return 1
+                  if [ "$platform" = windows-x86_64 ]; then
+                    case "$field" in
+                      asset) asset="$value" ;;
+                      url) url="$value" ;;
+                      sha256) sha="$value" ;;
+                      size) size="$value" ;;
+                    esac
+                  fi
+                  ;;
+                *)
+                  # A platform this reader does not know (`os-arch.field`) is skipped.
+                  printf '%s\n' "$key" | grep -qEx '[a-z0-9]+-[a-z0-9_]+\..+' || return 1
+                  ;;
+              esac
+            done < "$1.lines"
+            [ -n "$header" ] && [ -n "$version" ] || return 1
+            has() { case "$seen" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+            # Each known platform: all three of its file's keys or none of its keys; an engine's two
+            # keys together; each further file's two keys together.
+            for platform in windows-x86_64 linux-x86_64 macos-aarch64 macos-x86_64; do
+              case "$seen" in
+                *" $platform."*)
+                  has "$platform.asset" && has "$platform.url" && has "$platform.sha256" || return 1
+                  ;;
+              esac
+              if has "$platform.engine.url" || has "$platform.engine.sha256"; then
+                has "$platform.engine.url" && has "$platform.engine.sha256" || return 1
+              fi
+            done
+            for extra in $extras; do
+              has "$extra.url" && has "$extra.sha256" || return 1
+            done
+            [ -n "$sha" ] && [ -n "$size" ] &&
+              [ "$asset" = claude-switch.exe ] &&
+              [ "$url" = "https://github.com/Kaan88/claude-switch/releases/download/v$version/claude-switch.exe" ] &&
+              [ "$size" -le 134217728 ]
+          }
           # reads <file> <name>: whether Switch (or Hub) would read the file.
           reads() {
             # Without carriage returns, a byte-order mark and blank or comment lines.
@@ -105,16 +223,7 @@ jobs:
                   grep -qEx "version: $num\.$num\.$num(-[0-9A-Za-z.-]+)?" "$1.lines"
                 ;;
               claude-switch-update.txt)
-                # Check the six lines this repository writes, including the versioned asset URL.
-                [ "$(wc -l < "$1.lines")" -eq 6 ] &&
-                  [ "$(sed -n '1p' "$1.lines")" = 'manifest: 1' ] || return 1
-                update_version="$(sed -n '2s/^version: //p' "$1.lines")"
-                is_version "$update_version" &&
-                  [ "$(sed -n '3p' "$1.lines")" = 'windows-x86_64.asset: claude-switch.exe' ] &&
-                  [ "$(sed -n '4p' "$1.lines")" = "windows-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v$update_version/claude-switch.exe" ] &&
-                  sed -n '5p' "$1.lines" | grep -qEx 'windows-x86_64\.sha256: [0-9a-f]{64}' || return 1
-                size="$(sed -n '6s/^windows-x86_64\.size: //p' "$1.lines")"
-                printf '%s\n' "$size" | grep -qEx '[1-9][0-9]{0,8}' && [ "$size" -le 134217728 ]
+                update_reads "$1"
                 ;;
               claude-code-ok.txt)
                 [ "$(head -n 1 "$1.lines")" = 'claude-code-ok: 1' ] || return 1
@@ -134,7 +243,8 @@ jobs:
           # mirror <file>
           mirror() {
             name="$1"
-            if ! curl -fsSL --max-time 60 --retry 2 -o "$tmp/$name" "$SOURCE/$name"; then
+            # Redirected (GitHub sends the asset from its download host) only over https.
+            if ! curl -fsSL --proto-redir =https --max-time 60 --retry 2 -o "$tmp/$name" "$SOURCE/$name"; then
               echo "::warning::$name could not be downloaded; the mirror keeps its copy."
               return 0
             fi

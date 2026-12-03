@@ -1940,13 +1940,20 @@ mod tests {
             "needs.check.outputs.recorded == 'true'",
             "needs.check.outputs.overall == 'ok'",
             "inputs.only == ''",
+            "needs.version.outputs.publish == 'true'",
         ] {
             assert!(condition.contains(part), "{part}: {condition}");
         }
-        assert!(publish.lines().any(|line| line.trim() == "needs: check"));
+        assert!(publish.lines().any(|line| line.trim() == "needs: [version, check]"));
+        assert!(publish.contains("TAG: ${{ needs.version.outputs.tag }}"));
         let remember = &text[at("\n  remember:")..at("\n  publish:")];
         assert!(remember.contains("needs.check.outputs.recorded == 'true' && inputs.only == ''"));
-        assert!(remember.contains("needs: [check, publish]") && remember.contains("!cancelled()"));
+        assert!(remember.contains("needs: [version, check, publish]") && remember.contains("!cancelled()"));
+        assert!(remember.contains("needs.version.outputs.publish == 'true'"), "only a run of the newest release marks");
+        // The check checks out what the first job chose.
+        let check = &text[at("\n  check:")..at("\n  remember:")];
+        let checkout = steps(check).into_iter().find(|s| s.contains("actions/checkout@")).expect("a checkout");
+        assert!(checkout.contains("ref: ${{ needs.version.outputs.ref }}"), "{checkout}");
         assert!(remember.contains("needs.check.outputs.overall == 'ok' && needs.publish.result == 'success'"));
         assert!(remember.contains("needs.check.outputs.overall == 'mismatch' && needs.publish.result == 'skipped'"));
         assert!(publish.contains("VERSION: ${{ needs.check.outputs.installed }}"));
@@ -1965,7 +1972,87 @@ mod tests {
         let text = workflow();
         let job = &text[text.find("\n  publish:").expect("the publish job")..];
         let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
-        on_releases(&script(step), &[("RESULT", result), ("VERSION", version)], tag, published, "")
+        on_releases(&script(step), &[("RESULT", result), ("VERSION", version), ("TAG", tag)], tag, published, "")
+    }
+
+    /// What the first job's choice of code says for a run (`GITHUB_REF`, the `ref` input), with a
+    /// stand-in `gh` that names `latest` as the newest release: its outputs, or None when it failed.
+    fn target(github_ref: &str, input: &str, latest: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        let text = workflow();
+        let step = steps(&text).into_iter().find(|s| s.contains("name: Which Switch to check")).expect("the step");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-target-{}-{nonce}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("gh"), "#!/bin/sh\n[ \"$1 $2\" = \"api repos/o/claude-switch/releases/latest\" ] || exit 2\nprintf '%s\\n' \"$FAKE_LATEST\"\n").unwrap();
+        let file = dir.join("step.sh");
+        // As the runner runs it: bash with -e, here with the stand-in first on the PATH.
+        std::fs::write(&file, "set -e\nexport PATH=\"$PWD/bin:$PATH\"\n".to_owned() + &script(step) + "\n").unwrap();
+        let output = dir.join("output");
+        let out = Command::new(git_bash())
+            .arg(&file)
+            .current_dir(&dir)
+            .env("GITHUB_OUTPUT", output.display().to_string().replace('\\', "/"))
+            .env("GITHUB_REPOSITORY", "o/claude-switch")
+            .env("GITHUB_REF", github_ref)
+            .env("GITHUB_SHA", "0123abc")
+            .env("REF", input)
+            .env("FAKE_LATEST", latest)
+            .output()
+            .expect("bash runs the step");
+        let written = std::fs::read_to_string(&output).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        out.status.success().then(|| {
+            written.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+        })
+    }
+
+    /// Released copies read the list of the newest release, so only a run of that release's own
+    /// code publishes: the daily run (and one started by hand) on main checks out its tag; a run
+    /// of other code (the `ref` input, another branch) checks that and publishes nothing.
+    #[test]
+    fn only_the_newest_releases_code_is_checked_for_publishing() {
+        let main = target("refs/heads/main", "", "v0.1.14").expect("a run on main");
+        assert_eq!(main["ref"], "refs/tags/v0.1.14");
+        assert_eq!((main["publish"].as_str(), main["tag"].as_str()), ("true", "v0.1.14"));
+        let asked = target("refs/heads/main", "main", "v0.1.14").expect("a run of main asked for");
+        assert_eq!((asked["ref"].as_str(), asked["publish"].as_str(), asked["tag"].as_str()), ("main", "false", ""));
+        let branch = target("refs/heads/fix", "", "v0.1.14").expect("a run from a branch");
+        assert_eq!((branch["ref"].as_str(), branch["publish"].as_str()), ("0123abc", "false"));
+        // No newest release, or an input that is no ref: the run stops.
+        assert!(target("refs/heads/main", "", "").is_none());
+        assert!(target("refs/heads/main", "", "not-a-tag").is_none());
+        assert!(target("refs/heads/main", "main\n::warning::x", "v0.1.14").is_none());
+        assert!(target("refs/heads/main", "a b", "v0.1.14").is_none());
+        // Only when the run would check anything.
+        let text = workflow();
+        let step = steps(&text).into_iter().find(|s| s.contains("name: Which Switch to check")).unwrap();
+        assert!(step.contains("if: steps.decide.outputs.run == 'true'"));
+    }
+
+    /// A release made while the check ran is not what was checked: nothing is published on it, or
+    /// on the release that was checked, and the step fails, so no marker is written and the next
+    /// run checks the version with the new release.
+    #[test]
+    fn a_pass_is_published_only_while_the_checked_release_is_the_newest() {
+        let text = workflow();
+        let job = &text[text.find("\n  publish:").expect("the publish job")..];
+        let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
+        let env = [("RESULT", "ok"), ("VERSION", "2.1.335"), ("TAG", "v0.1.11")];
+        let (ok, up, log) = on_releases(&script(step), &env, "v0.1.12", &[], "");
+        assert!(!ok && up.is_none(), "{log}");
+        assert!(!log.contains("release upload"), "{log}");
+        let (ok, up, log) = on_releases(&script(step), &[("RESULT", "ok"), ("VERSION", "2.1.335")], "v0.1.12", &[], "");
+        assert!(!ok && up.is_none(), "no tag checked: {log}");
+        // A release made the newest while the version was being published (its carry may have
+        // read the lists before this upload): the step fails, so no marker is written.
+        let env = [("RESULT", "ok"), ("VERSION", "2.1.335"), ("TAG", "v0.1.12"), ("FAKE_LATEST_AFTER", "v0.1.13")];
+        let (ok, up, log) = on_releases(&script(step), &env, "v0.1.12", &[], "");
+        assert!(!ok && up.is_some(), "uploaded, then found moved: {log}");
+        assert!(log.contains("the newest release is now v0.1.13"), "{log}");
+        let env = [("RESULT", "ok"), ("VERSION", "2.1.335"), ("TAG", "v0.1.12"), ("FAKE_LATEST_AFTER", "v0.1.12")];
+        let (ok, _, log) = on_releases(&script(step), &env, "v0.1.12", &[], "");
+        assert!(ok, "still the newest: {log}");
     }
 
     /// Runs `body` in PowerShell as the runner does (`$ErrorActionPreference` set first, the last
@@ -2031,8 +2118,11 @@ if ($args[0] -eq 'api') {
 }
 switch ($args[1]) {
   'view' {
+    # FAKE_LATEST_AFTER: the newest release once something was uploaded (a release made meanwhile).
+    if ($env:FAKE_LATEST_AFTER -and (Test-Path $env:FAKE_UPLOADED)) { $env:FAKE_LATEST_AFTER; exit 0 }
     if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 }
   }
+  'edit' { exit 0 }
   'list' { $env:FAKE_TAGS -split ',' | Where-Object { $_ }; exit 0 }
   'download' {
     $out = $args[$args.IndexOf('--output') + 1]
@@ -2306,8 +2396,122 @@ exit 2
         assert!(ok, "{said}");
         assert_eq!(commits(), 5, "all withdrawn is mirrored: {said}");
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../forgejo-mirror/mirror.yml"));
-        assert!(text.unwrap().contains("runs-on: ubuntu-latest"), "the owner's runner's label");
+        let text = text.unwrap();
+        assert!(text.contains("runs-on: ubuntu-latest"), "the owner's runner's label");
+        assert!(text.contains("curl -fsSL --proto-redir =https "), "redirects only over https");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cases of tools/fixtures/claude-switch-update-vectors.txt: whether Switch reads it, why,
+    /// and the file's bytes (its escapes decoded; Switch's test reads the same file).
+    fn update_vectors(text: &str) -> Vec<(bool, String, Vec<u8>)> {
+        let mut cases: Vec<(bool, String, Vec<u8>)> = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("== ") {
+                let (kind, why) = rest.split_once(' ').expect("== ok|bad WHY");
+                assert!(matches!(kind, "ok" | "bad"), "{line}");
+                cases.push((kind == "ok", why.to_owned(), Vec::new()));
+                continue;
+            }
+            let Some((_, _, bytes)) = cases.last_mut() else { continue };
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    bytes.extend(c.to_string().as_bytes());
+                    continue;
+                }
+                match chars.next() {
+                    Some('r') => bytes.push(b'\r'),
+                    Some('t') => bytes.push(b'\t'),
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        bytes.push(u8::from_str_radix(&hex, 16).expect("a byte"));
+                    }
+                    Some('u') => {
+                        let hex: String = chars.by_ref().skip(1).take_while(|&c| c != '}').collect();
+                        let c = char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap();
+                        bytes.extend(c.to_string().as_bytes());
+                    }
+                    other => panic!("an unknown escape: {other:?}"),
+                }
+            }
+            bytes.push(b'\n');
+        }
+        cases
+    }
+
+    /// Switch's update manifest is mirrored exactly when Switch reads it: every case of the shared
+    /// vectors, which Switch's own test (`switch_update.rs`) reads the same way.
+    #[test]
+    fn the_forgejo_mirror_takes_the_update_manifest_as_switch_reads_it() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-mirror-update-{}-{nonce}", std::process::id()));
+        let (source, remote, work) = (dir.join("github"), dir.join("remote.git"), dir.join("work"));
+        for d in [&source, &remote, &work] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(
+            &work,
+            &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", "start"],
+        );
+        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&work, &["push", "-q", "-u", "origin", "main"]);
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/claude-switch-update-vectors.txt"),
+        )
+        .unwrap();
+        let cases = update_vectors(&text);
+        assert!(cases.len() >= 30 && cases[0].0, "{}", cases.len());
+        let mirrored = |bytes: &[u8]| {
+            std::fs::write(source.join("claude-switch-update.txt"), bytes).unwrap();
+            let (ok, said) = mirror(&work, &source);
+            assert!(ok, "{said}");
+            std::fs::read(work.join("claude-switch-update.txt")).ok().as_deref() == Some(bytes)
+        };
+        let mut kept: Option<Vec<u8>> = None;
+        for (reads, why, bytes) in &cases {
+            assert_eq!(mirrored(bytes), *reads, "{why}");
+            if *reads {
+                kept = Some(bytes.clone());
+            } else {
+                assert_eq!(std::fs::read(work.join("claude-switch-update.txt")).ok(), kept, "{why}: the copy is kept");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every action a workflow here uses (and the Forgejo mirror's) is pinned by its full commit,
+    /// with the version beside it: a tag moved on the action's side cannot change what a release,
+    /// a publish or the mirror runs.
+    #[test]
+    fn every_action_is_pinned_by_its_commit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(".github/workflows"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "yml"))
+            .collect();
+        files.push(root.join("tools/forgejo-mirror/mirror.yml"));
+        assert!(files.len() >= 5, "{files:?}");
+        let mut seen = 0;
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            for line in text.lines().map(str::trim).filter(|l| l.starts_with("uses:") || l.starts_with("- uses:")) {
+                let used = line.split_once("uses:").unwrap().1.trim();
+                let (action, rest) = used.split_once('@').unwrap_or_else(|| panic!("{}: {line}", file.display()));
+                let (sha, comment) = rest.split_once(" # v").unwrap_or_else(|| panic!("{}: {line}", file.display()));
+                assert!(
+                    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                    "{}: {action} is not pinned by a commit: {line}",
+                    file.display()
+                );
+                assert!(comment.split('.').count() == 3, "{}: the full version beside it: {line}", file.display());
+                seen += 1;
+            }
+        }
+        assert!(seen >= 10, "{seen}");
     }
 
     /// A version withdrawn on the newest release never comes back from the lists of the releases
@@ -2527,8 +2731,13 @@ exit 2
         let text = workflow();
         let job = &text[text.find("\n  publish:").expect("the publish job")..];
         let step = steps(job).into_iter().find(|s| s.contains("claude-code-ok.txt on the newest release")).unwrap();
-        let (ok, up, mut log) =
-            on_releases(&script(step), &[("RESULT", "ok"), ("VERSION", "2.1.335")], "v0.1.12", lists, broken);
+        let (ok, up, mut log) = on_releases(
+            &script(step),
+            &[("RESULT", "ok"), ("VERSION", "2.1.335"), ("TAG", "v0.1.12")],
+            "v0.1.12",
+            lists,
+            broken,
+        );
         if !ok {
             log.push_str("(failed)");
         }
@@ -2546,6 +2755,34 @@ exit 2
         assert!(!release.contains("group: claude-code-ok"));
         let carry = steps(job).into_iter().find(|s| s.contains("Carry on the passed")).unwrap().to_owned();
         assert!(!carry.contains("continue-on-error"), "a carry that fails is seen");
+        // The release is not the newest until the list is on it: its own job publishes it so, and
+        // the carry's job makes it the newest after the carry.
+        let (built, _) = release.split_once("\n  carry:").unwrap();
+        let upload = steps(built).into_iter().find(|s| s.contains("softprops/action-gh-release@")).unwrap();
+        assert!(upload.contains("make_latest: false"), "{upload}");
+        let at = |what: &str| job.find(what).unwrap_or_else(|| panic!("{what}"));
+        let latest = at("name: Make this release the newest");
+        assert!(at("Carry on the passed") < latest && latest < at("name: Carry on what was published meanwhile"));
+        let newest = steps(job).into_iter().find(|s| s.contains("name: Make this release the newest")).unwrap();
+        assert!(!newest.contains("if:") && !newest.contains("continue-on-error"), "only after a carry that worked");
+        // Never backwards: a run for an older release leaves a newer one the newest.
+        let flip = |mine: &str, newest_now: &str| {
+            on_releases(&script(newest), &[("GITHUB_REF_NAME", mine)], newest_now, &[], "")
+        };
+        let (ok, _, log) = flip("v0.1.15", "v0.1.14");
+        assert!(ok && log.contains("release edit v0.1.15 --latest"), "{log}");
+        let (ok, _, log) = flip("v0.2.0", "v0.1.14");
+        assert!(ok && log.contains("release edit v0.2.0 --latest"), "{log}");
+        for older in ["v0.1.16", "v0.1.15"] {
+            let (ok, _, log) = flip("v0.1.15", older);
+            assert!(ok && !log.contains("release edit"), "{older}: {log}");
+        }
+        let (ok, _, log) = flip("v0.1.15", "");
+        assert!(!ok && !log.contains("release edit"), "no newest release read: {log}");
+        // Then the carry runs again: what was published on the release before meanwhile comes on.
+        let again = steps(job).into_iter().find(|s| s.contains("Carry on what was published meanwhile")).unwrap();
+        assert!(script(again).contains("tools/publish-claude-code-ok.ps1 -Tag $env:GITHUB_REF_NAME"));
+        assert!(!again.contains("if:") && !again.contains("continue-on-error"));
         let lists = [("v0.1.11", "claude-code-ok: 1\nok: 2.1.333\nok: 2.1.334\n")];
         let (ok, up, log) = on_releases(&script(&carry), &[("GITHUB_REF_NAME", "v0.1.12")], "v0.1.12", &lists, "");
         assert!(ok, "{log}");

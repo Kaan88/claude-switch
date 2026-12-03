@@ -174,6 +174,14 @@ impl CcUpdate {
         self.putting_back.is_some()
     }
 
+    /// True while the installer (with the checks right before and after it) or the put-back of a
+    /// kept version changes the program: a tab started now would run `claude.exe` under it.
+    /// Handover requests from another process wait for this alone (not for the lookup, nor for a
+    /// dialog the install waits on), so they rarely outlast the caller's wait.
+    pub fn changes_program(&self) -> bool {
+        matches!(self.phase, Phase::Installing { .. }) || self.putting_back.is_some()
+    }
+
     /// The newest version the check passed, as far as known.
     pub fn newest(&self) -> Option<&Version> {
         self.checked.passed.iter().max()
