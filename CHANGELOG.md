@@ -24,11 +24,12 @@
   Switch updates.
 - **Restart to update** keeps a `--theme light|dark` the window was started with.
 - A handover from `/switch-compact` or `claude-switch compact --open` that arrives while Claude
-  Code is being checked or updated at the start now waits for it (up to 30 seconds; after that
-  you are told it was not opened, and the saved handover is kept) instead of starting Claude Code
-  under its installer.
-- After Switch updated itself, a window still open on the old version says so plainly when a
-  handover request from the new version does not match it, and asks you to reopen Switch.
+  Code's installer runs at the start now waits for it (up to 30 seconds; after that you are told
+  Claude Code is being updated and the handover was not opened, and the saved handover is kept)
+  instead of starting Claude Code under the installer.
+- After Switch updated itself, a handover request whose version does not match the window says
+  so plainly: from a newer Switch, reopen Switch; from an older one (started before the update),
+  run it again.
 - Claude Code versions are now marked as checked only by checking the released Switch, and a new
   Switch release is offered only once all its files, including that list, are in place.
 

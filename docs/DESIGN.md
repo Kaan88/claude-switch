@@ -2850,8 +2850,10 @@ that tag's recorder and scripts, so a change to how the workflow calls them reac
 once it is released. A run started with the input `ref` (a branch, tag or commit, e.g. `main` to
 try a fix before releasing it), or from another branch, checks that code, publishes nothing and
 writes no marker. `publish` adds the version to the checked tag's list (`-Tag`), and only while
-that tag is still the newest release: a release made while the check ran fails the step, no marker
-is written, and the next run checks the version with the new release. After releasing a fix for a
+that tag is still the newest release, looked at before the upload and again after it: a release
+that became the newest meanwhile fails the step, no marker is written, and the next run checks the
+version with the new release (review round 2: its carry may have read the lists before this
+upload). After releasing a fix for a
 version marked as a mismatch, start the workflow by hand from `main` (the daily run skips a marked
 version).
 
@@ -2865,7 +2867,11 @@ result to the target (`--clobber`). The release workflow publishes a new release
 job has put the list on it (review B3): until then `releases/latest/download/` stays on the release
 before, so it never names an exe still uploading, nor lacks `claude-code-ok.txt`. A carry that
 fails leaves the release before as the newest (Switch is offered nothing new) until the job is run
-again. A release that lists the file but whose download fails stops
+again. The newest moves only forwards: a run of the job for an older release (run again later)
+leaves a release with a greater version the newest. Right after the change the job carries the
+lists on once more, so a compatibility pass published on the release before while the first carry
+ran is on the new one too; a publish that finds the new release the newest after its own upload
+fails instead (above), so between them no pass is lost with its version marked as checked. A release that lists the file but whose download fails stops
 the publish with nothing uploaded (the job fails visibly): a list is never taken for a missing
 one. A downloaded file that does not read as the grammar is left out of the join, with a warning.
 
@@ -2935,9 +2941,11 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
 `/switch-compact` and for the rollover hooks. Decided (2026-12-03), the least risky way:
 - A handover request over the channel starts with its protocol version (`REQUEST_VERSION`,
   `compact_cli.rs`; the notices of a background handover have their own); the window acts only on
-  its own version and refuses any other `claude-switch-handover-*` with a notice that says Switch
-  was updated while the window was open and to reopen it (a handover the command saved is offered
-  at the next start). The version is raised whenever the request, or what the window reads of what
+  its own version and refuses any other `claude-switch-handover-*` with a notice that says which
+  way: a newer one (Switch was updated while the window was open: reopen it) or an older one (a
+  command or background handover started before the update: run it again); a kind of request the
+  window does not know counts as newer. A handover the command saved is offered at the next
+  start. The version is raised whenever the request, or what the window reads of what
   the command wrote, changes meaning; an unchanged protocol means the two versions agree, so a
   window is not made useless by a newer file it has not restarted into.
 - The rollover hooks stay on the installed path: the hooks file is shared by every window's tabs,
@@ -2982,11 +2990,17 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
    for it: it is looked at after each input event and finished job, where a dialog closes. A
    bar where the tabs appear says "Checking for a checked Claude Code update… 4 s" and what opens
    after it. Opening a session from the list is not held (it is not a start-up action). A
-   handover request from another process (`claude-switch compact --open`, `/switch-compact`)
-   waits the same way, also while the installer runs (review B6: a new tab would start
-   `claude.exe` under it): it is held without taking its ticket (`handover_pipe::Held`) and
-   opened once nothing holds; when the caller's wait (30 s) runs out first, the caller is told it
-   was not opened and the saved handover is kept, and the window drops it.
+   handover request from another process (`claude-switch compact --open`, `/switch-compact`) is
+   not held by the lookup, nor while the install waits for a dialog to close (`Ready`, which lasts
+   as long as the dialog): only while the installer, with the checks right around it, or the
+   put-back of a kept version changes the program (`CcUpdate::changes_program`; review B6: a new
+   tab would start `claude.exe` under it). It is held without taking its ticket
+   (`handover_pipe::Held`, which marks the ticket held) and opened once the installer has ended;
+   when the caller's wait (30 s) runs out first, the caller is told that Claude Code is being
+   updated, that the handover was not opened and that the saved handover is kept, and the window
+   drops it. A held request keeps the channel's one instance busy meanwhile. A tab opened from a
+   request while the install waits for its dialog makes the install's last running check skip
+   the install (said in a notice).
 4. The newest passed version is taken only when it is newer than the installed one (never a
    downgrade; an installed version newer than every passed one stays, and Settings says so). It
    is installed only into the native install: when the `claude.exe` first on the PATH is not the

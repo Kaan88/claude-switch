@@ -2563,6 +2563,12 @@ Left:
   its file"). Not seen in the running app: the refusal notice of another version.
 - B4: the failure is remembered per version, not per cause: an unwritable folder fixed by hand still
   waits a day unless Check for updates is used.
+- Second review (2026-12-03, fixed on the same branch): a pass published while a release's carry ran
+  is carried again after the release becomes the newest, and a publish that sees another newest
+  release after its upload fails without a marker; the newest release never moves backwards; the
+  mirror and Switch read the update manifest from one set of cases; handover requests wait only for
+  the installer and say so when they time out; the version notice says older or newer. Left: a held
+  request keeps the channel's one instance busy while the installer runs.
 - `crates/stream/tests/child.rs` `quiet_lines_wake_nothing_and_wakes_are_coalesced` sleeps a fixed 2.5 s for a
   2,000-line flood with a 5 MB request; on a loaded PC (the 0.1.12 combined check) the big line had not
   arrived yet. Wait for the flood's end (the fake's exit or a last marker line) instead of a fixed sleep.
