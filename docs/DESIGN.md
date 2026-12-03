@@ -4334,8 +4334,11 @@ time); the next prompt starts over, and a subagent's own denials are not counted
 transcript). A denial that happens while the tab is open opens the card; ones already there when
 the tab opens show as a one-line strip with the count and Show; Hide folds it back to that strip.
 It takes the card's place only when no question, prompt, menu or background card wants it, and it
-never blocks a send. Its buttons do the least: **Review blocked calls…** (or **Open /permissions**
-for a rule) runs `/permissions` as any slash command, under that command's checks; **Ask Claude to
+never blocks a send. A count of none is never drawn, on the strip, the open list or the line over
+another card, and a card laid out for something that is gone by the time it is drawn draws
+nothing (owner, 2026-12-03: momentary permission cards while an agent worked were distracting; one
+read "✗ 0 permissions denied"). Its buttons do the least: **Review blocked calls…** (or **Open
+/permissions** for a rule) runs `/permissions` as any slash command, under that command's checks; **Ask Claude to
 retry** puts one sentence naming the calls that were not auto mode's in the message box when it is
 empty (else once it is) and sends nothing.
 What Claude Code offers for a call auto mode blocked, recorded (`blocked_*`): `/permissions` opens
@@ -4429,6 +4432,14 @@ soon as the menu is gone. Stop keeps its own rule: Escape at most once per fresh
 **Background controls.** While the only pending call is a shell command (Bash or PowerShell), no
 prompt or menu shows, and the CLI's "(ctrl+b to run in background)" row closes that call's own block
 (its `Bash(command)` row above it, the input box a few rows below), a card offers Run in background.
+The offer stands on the command's own line in the conversation while that line is drawn; the card
+offers it only after a frame found the line could not show it (scrolled away, folded into a group).
+A new offer is taken to be on its line until then. It used to be laid out as a card in the frame
+before its line drew it, and that frame's card, left with nothing to show, fell through to the
+denied permissions' strip: for every shell command that ran a few seconds, a card flashed reading
+"✗ 0 permissions denied since your last message" (owner, 2026-12-03: momentary permission cards
+while an agent worked were distracting). Permission and question cards read from the screen are
+not delayed: nothing showed that Claude Code put a prompt on screen for a moment in auto mode.
 A click re-checks all of that and writes one Ctrl+B; it is done once the call ended or newer output
 shows the call's row followed by "Running in the background", and stops with a notice after two
 seconds otherwise. Stop agent goes through the CLI's agent list, the rows it draws under the input

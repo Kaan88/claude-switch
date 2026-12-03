@@ -1573,27 +1573,44 @@ mod tests {
     }
 
     /// "Run in background" stands on the command's line in the conversation; scrolled out of
-    /// view, it had no place at all. The card offers it then.
+    /// view, it had no place at all. The card offers it then. A new offer was laid out as a card
+    /// in the frame before its line drew it, and that card, left with nothing to show, read "✗ 0
+    /// permissions denied" for a frame, for each command that ran a few seconds (owner,
+    /// 2026-12-03). No frame draws such a card now, nor the card whose offer went back to its line.
     #[test]
     fn run_in_background_falls_back_to_the_card_when_its_line_is_out_of_view() {
         use crate::view::chat::shots::{WORKING, WORKING_LINE};
         let (_demo, mut st, id, later) = window(BENCH, WORKING);
         shots::running(&mut st, id, WORKING_LINE);
         let mut anim = mdshared_ui::anim::Animator::new();
-        shots::frame_at(&mut st, &mut anim, later, WINDOW);
-        shots::frame_at(&mut st, &mut anim, later, WINDOW);
         let background = |st: &crate::state::AppState| card_hits(st).into_iter().any(|(_, h)| h == Hit::Background);
-        assert!(chat(&mut st, id).question.offer_inline, "on the command's line");
+        let denials =
+            |st: &crate::state::AppState| card_hits(st).into_iter().any(|(_, h)| matches!(h, Hit::Denials(_)));
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert!(!chat(&mut st, id).question.visible(), "no card in the offer's first frame");
+        assert!(background(&st) && !denials(&st));
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert!(!chat(&mut st, id).question.offer_off_line, "on the command's line");
         assert!(!chat(&mut st, id).question.visible(), "no card for it");
-        assert!(background(&st));
+        assert!(background(&st) && !denials(&st));
         // Scrolled back to the top: the line is out of view, and the card offers it.
         let area = chat(&mut st, id).layout.conversation;
         shots::tab(&mut st, id).pane.as_mut().unwrap().ui.wheel(area.cx(), area.cy(), 5000.0);
         shots::frame_at(&mut st, &mut anim, later, WINDOW);
         shots::frame_at(&mut st, &mut anim, later, WINDOW);
         let card = chat(&mut st, id).question.rect;
-        assert!(!chat(&mut st, id).question.offer_inline && card.h > 0.0);
+        assert!(chat(&mut st, id).question.offer_off_line && card.h > 0.0);
         assert!(card_hits(&st).iter().any(|(r, h)| *h == Hit::Background && inside(*r, card)));
+        // Down again: the frame laid out with the card finds the offer back on its line and draws
+        // no card at all, then the card goes.
+        let area = chat(&mut st, id).layout.conversation;
+        shots::tab(&mut st, id).pane.as_mut().unwrap().ui.wheel(area.cx(), area.cy(), -5000.0);
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        let card = chat(&mut st, id).question.rect;
+        assert!(!denials(&st), "no count of nothing");
+        assert!(!card_hits(&st).iter().any(|(r, _)| card.h > 0.0 && inside(*r, card)), "nothing drawn in the card");
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert!(!chat(&mut st, id).question.visible() && background(&st));
     }
 
     /// A long question was cut at four lines without a word, measured at scale 1. It is

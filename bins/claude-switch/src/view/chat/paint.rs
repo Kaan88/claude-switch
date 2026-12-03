@@ -359,10 +359,11 @@ impl AppState {
             frame.1 = Some(l.conversation);
         }
         // Where the command's line could not show "Run in background", the card offers it: laid
-        // out in the next frame, which is asked for at once.
-        let inline = pane.ui.offer_drawn();
-        if chat.question.offer_inline != inline {
-            chat.question.offer_inline = inline;
+        // out in the next frame, which is asked for at once. Without an offer the flag rests at
+        // "on its line", so that the next offer lays out no card before its line is drawn.
+        let off_line = chat.question.background_inline().is_some() && !pane.ui.offer_drawn();
+        if chat.question.offer_off_line != off_line {
+            chat.question.offer_off_line = off_line;
             frame.1 = Some(area);
         }
         let mut detail_hits = Vec::new();

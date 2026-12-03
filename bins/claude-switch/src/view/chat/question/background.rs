@@ -340,7 +340,7 @@ impl Card {
 pub(super) fn height(card: &Card) -> Option<f32> {
     // The offer alone is on the command's line in the conversation, not in a card; while that
     // line is out of view (scrolled away, folded into a group) the card offers it.
-    let inline = card.background_inline().is_some() && card.offer_inline;
+    let inline = card.background_inline().is_some() && !card.offer_off_line;
     let offered = card.background.is_some() && !inline;
     let shell = if offered { LINE + 8.0 } else { 0.0 };
     let agents = card.agents.len() as f32 * (CHOICE + 4.0);

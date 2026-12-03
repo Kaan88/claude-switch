@@ -252,3 +252,33 @@ fn the_denials_count_stays_on_the_card_that_holds_the_place() {
         assert!(card.only_denials() && card.denied_row == 0.0);
     }
 }
+
+/// "✗ 0 permissions denied since your last message" was seen on a card (owner, 2026-12-03): a
+/// count of none has no line, and a card laid out for denials that are gone by the time it is
+/// drawn draws nothing.
+#[test]
+fn a_count_of_none_is_never_drawn() {
+    assert_eq!(count_line(0), None);
+    assert_eq!(count_line(1).as_deref(), Some("✗ 1 permission denied since your last message"));
+    assert_eq!(count_line(3).as_deref(), Some("✗ 3 permissions denied since your last message"));
+
+    let mut f = Live::new();
+    f.denied(20, "Bash", "mkdir probe_d4", DenialKind::Rule);
+    f.show(BLOCKED_IDLE);
+    f.pass(QUIET * 2);
+    assert_eq!(f.paint(1000.0, 800.0), [Hit::Denials(true)]);
+    // Laid out with the strip, then the list empties before the card is drawn.
+    f.app.layout_chat(mdshared_ui::gfx::Rect::new(0.0, 0.0, 1000.0, 800.0));
+    assert!(f.card().rect.h > 0.0);
+    f.chat().question.denials.clear();
+    let (now, mut hits) = (f.now, Vec::new());
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(1000, 800);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let pal = mdshared_ui::theme::DARK;
+    let pane = f.tab().pane.as_mut().unwrap();
+    let draw =
+        Draw { pal: &pal, scheme: mdshared_ui::termview::Scheme::from_palette(&pal), hover: None, focused: true, now };
+    draw.card(&mut p, &mut pane.chat, &pane.model, &mut hits);
+    assert!(hits.is_empty(), "no strip, no Show, for no denials");
+}

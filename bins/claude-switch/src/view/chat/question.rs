@@ -549,8 +549,12 @@ pub(super) struct Card {
     pub(super) relayout: bool,
     /// The line over another card that keeps the current turn's denials counted (0 without).
     denied_row: f32,
-    /// The conversation drew "Run in background" on the command's own line in the last frame.
-    pub(super) offer_inline: bool,
+    /// "Run in background" was offered in the last frame and the command's own line could not
+    /// show it (scrolled away, folded into a group): the card offers it. False until a frame
+    /// found so, so a new offer is taken to be on its line and lays out no card first, which
+    /// the conversation then drew over (owner, 2026-12-03: a card flashed for each command that
+    /// ran a few seconds).
+    pub(super) offer_off_line: bool,
     /// A Ctrl+B in flight: for which call, until when, and the output it was written after.
     background_step: Option<(background::Shell, Instant, u64)>,
     /// The background agents the CLI's list shows running, which Chat can stop.
@@ -2435,6 +2439,16 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     prompt::fit(&mut chat.question);
 }
 
+/// The card has something to draw, by the same tests `Draw::card` picks its content with.
+fn has_content(card: &Card, model: &Model) -> bool {
+    rewind_shown(card, model)
+        || card.prompt.is_some()
+        || card.blocked.is_some()
+        || card.laid.is_some()
+        || background::height(card).is_some()
+        || !card.denials.is_empty()
+}
+
 pub(super) struct Draw<'a> {
     pub pal: &'a Palette,
     /// The terminal theme's colours: a preview is drawn in them.
@@ -2453,7 +2467,11 @@ impl Draw<'_> {
         chat.question.painted_revision = Some((chat.question.revision, chat.question.form.page));
         chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
         let r = chat.question.rect;
-        if r.h <= 0.0 {
+        // What was laid out can have nothing left to show by the time it is drawn: "Run in
+        // background" went onto the command's own line while the conversation was drawn in this
+        // frame. No card is drawn then; before, it fell through to the denials' strip and read
+        // "✗ 0 permissions denied" for a frame (owner, 2026-12-03).
+        if r.h <= 0.0 || !has_content(&chat.question, model) {
             return;
         }
         let pal = self.pal;

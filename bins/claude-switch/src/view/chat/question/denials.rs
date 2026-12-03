@@ -114,10 +114,11 @@ pub(super) fn current(model: &Model) -> Vec<Denied> {
     denied
 }
 
-/// "2 permissions denied since your last message".
-fn count_line(count: usize) -> String {
+/// "2 permissions denied since your last message"; nothing for none: a count of 0 is never drawn
+/// (owner, 2026-12-03: "0 permissions denied" showed on a card that had nothing to say).
+fn count_line(count: usize) -> Option<String> {
     let noun = if count == 1 { "permission" } else { "permissions" };
-    format!("✗ {count} {noun} denied since your last message")
+    (count > 0).then(|| format!("✗ {count} {noun} denied since your last message"))
 }
 
 /// The sentence "Ask Claude to retry" puts in the message box: the calls auto mode did not
@@ -218,26 +219,28 @@ impl Draw<'_> {
     /// The count of the current turn's denials over another card, which holds the card's place:
     /// the list waits for that card to go (the conversation marks each denied call meanwhile).
     pub(super) fn denied_line(&self, p: &mut Painter, chat: &Chat, card: Rect) {
+        let Some(line) = count_line(chat.question.denials.len()) else { return };
         let (x, w) = (card.x + cards::INSET, (card.w - 2.0 * cards::INSET).max(1.0));
         let cy = card.y + ROW / 2.0 + 4.0;
-        p.text(Face::Semibold, 12.0, x, cy, &count_line(chat.question.denials.len()), self.pal.warn, w);
+        p.text(Face::Semibold, 12.0, x, cy, &line, self.pal.warn, w);
     }
 
     /// The current turn's denied permissions: the count, and the list when open.
     pub(super) fn denials(&self, p: &mut Painter, chat: &mut Chat, card: Rect, hits: &mut Vec<(Rect, Target)>) {
         let pal = self.pal;
         let denied = chat.question.denials.clone();
+        let Some(line) = count_line(denied.len()) else { return };
         let (x, w) = (card.x + cards::INSET, (card.w - 2.0 * cards::INSET).max(1.0));
         if !chat.question.denials_watch.open {
             let cy = card.cy();
             let show = self.plain(p, hits, card.right() - cards::INSET + 8.0, cy, "Show", Hit::Denials(true), true);
-            p.text(Face::Semibold, 12.0, x, cy, &count_line(denied.len()), pal.warn, (w - show - 8.0).max(0.0));
+            p.text(Face::Semibold, 12.0, x, cy, &line, pal.warn, (w - show - 8.0).max(0.0));
             return;
         }
         let mut y = card.y + cards::INSET;
         let cy = y + cards::HEAD / 2.0;
         let hide = self.plain(p, hits, x + w + 8.0, cy, "Hide", Hit::Denials(false), false);
-        p.text(Face::Semibold, 12.0, x, cy, &count_line(denied.len()), pal.warn, (w - hide - 8.0).max(0.0));
+        p.text(Face::Semibold, 12.0, x, cy, &line, pal.warn, (w - hide - 8.0).max(0.0));
         y += cards::HEAD + 8.0;
         // The newest ones: the conversation's rows above have them all.
         let skipped = denied.len().saturating_sub(LISTED);

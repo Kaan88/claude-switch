@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **No more flashing cards while Claude works.** A card that said "✗ 0 permissions denied" no
+  longer flashes over the message box each time a shell command runs for a few seconds. Run in
+  background stays on the command's own line, and the card offers it only when that line is out
+  of view.
+
 - **A handover no longer moves you to another tab.** A handover that continues in place now runs
   in its own tab while you keep working in the tab you are in; a queued handover also starts
   behind. Switch only asks you to show that tab when that is the only fix: you switched it to the
