@@ -392,8 +392,16 @@ fn the_tail_detects_a_format_across_appends_and_forgets_it_on_truncation() {
     append(&text_line("other format"));
     assert!(!tail.read().unwrap());
     assert_eq!(tail.entries[0].text, "Done");
-    // A stream that turns out to be mostly another format is mixed: nothing of it is shown.
+    // A stream that turns out to be mostly another format is read again from its start in that.
     append(&text_line("other format").repeat(9));
+    assert!(tail.read().unwrap());
+    while tail.behind() {
+        tail.read().unwrap();
+    }
+    assert_eq!(tail.entries.len(), 10);
+    assert!(tail.entries.iter().all(|e| e.text == "other format"));
+    // Chosen by its count, it stays; more lines of another kind than its own make it mixed.
+    append(&"{\"type\":\"turn.started\"}\n".repeat(11));
     assert!(tail.read().unwrap());
     assert!(tail.entries.is_empty());
     assert_eq!(tail.empty_message(), "No readable output.");
@@ -543,4 +551,26 @@ fn the_tail_starts_near_the_end_of_a_long_stream_reads_in_steps_and_skips_huge_l
     assert_eq!(tail.entries.back().unwrap().text, "after");
     assert!(tail.entries.iter().all(|e| e.text.len() < 10_000));
     assert!(tail.entries.len() <= log::KEEP);
+}
+
+#[test]
+fn a_stray_record_first_does_not_decide_the_format_against_the_stream() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-leading-stray");
+    let path = t.0.join("job_a_1.jsonl");
+    // A Codex-shaped error first, then an OpenCode stream: once OpenCode's lines outnumber it, the
+    // stream is read again from its start as OpenCode, and nothing of it is lost (review of C6).
+    let stray = "{\"type\":\"error\",\"message\":\"stray\"}\n";
+    put(&path, &format!("{stray}{}{}{}", text_line("one"), text_line("two"), text_line("three")));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    while tail.behind() {
+        tail.read().unwrap();
+    }
+    let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+    // Chosen by its count, it stays: more strays of the first kind are only skipped.
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(stray.as_bytes()).unwrap();
+    tail.read().unwrap();
+    assert_eq!(tail.entries.len(), 3);
 }

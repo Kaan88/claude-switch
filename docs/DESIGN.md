@@ -438,10 +438,13 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   replaced is read again from its tail. The first recognizable complete event identifies the
   format. For a large file the reader also checks complete opening records in the first 8 KiB.
   Unknown records are skipped. A `system` record counts as Claude Code's only with its
-  `subtype`, a `result` only with its `subtype` or `is_error`. Once the format is known, a line that reads as another format is skipped, not
-  taken as the stream's (review C6, 2026-12-03: one stray record, such as an `error` line shaped
-  like Codex's, blanked a worker's whole output); only a stream with more than eight such lines,
-  and more of them than of its own format, counts as mixed and clears the output. Mixed and
+  `subtype`, a `result` only with its `subtype` or `is_error`. Once the format is known, a line
+  that reads as another format is skipped, not taken as the stream's (review C6, 2026-12-03: one
+  stray record, such as an `error` line shaped like Codex's, blanked a worker's whole output).
+  When lines of one other format come to outnumber those of the format first chosen (the first
+  line was the stray), the stream is read again from its start in that format, which is kept from
+  then on. Only then does a stream with more than eight lines of another format, and more of them
+  than of its own, count as mixed and clear the output. Mixed and
   unrecognized streams show **No readable output.** An empty log, a partial line or a known stream still waiting for its
   first displayable event shows **No output yet.** once the reader catches up. While more bytes
   are waiting, an empty pane continues to show **Reading…**

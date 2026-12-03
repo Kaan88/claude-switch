@@ -164,6 +164,12 @@ pub struct Tail {
     /// Lines read in the stream's own format, and lines that read as another one (skipped).
     kept: u64,
     strays: u64,
+    /// The last other format seen, and how many of the strays were it.
+    other: Option<(Format, u64)>,
+    /// The format was chosen over an earlier one by its count: it is kept from then on.
+    chosen: bool,
+    /// The stream turned out to be this format: read again from the start in it.
+    switch: Option<Format>,
 }
 
 impl Tail {
@@ -183,6 +189,9 @@ impl Tail {
             resets: 0,
             kept: 0,
             strays: 0,
+            other: None,
+            chosen: false,
+            switch: None,
         }
     }
 
@@ -244,7 +253,14 @@ impl Tail {
         let mut bytes = Vec::with_capacity(want as usize);
         file.take(want).read_to_end(&mut bytes)?;
         self.offset += bytes.len() as u64;
-        Ok(self.feed(&bytes))
+        let changed = self.feed(&bytes);
+        if let Some(format) = self.switch.take() {
+            // Read again from the start (the next read), now in the format it turned out to be.
+            self.reset();
+            (self.format, self.chosen) = (format, true);
+            return Ok(true);
+        }
+        Ok(changed)
     }
 
     /// More than [`STEP`] bytes are waiting: read again soon.
@@ -263,7 +279,7 @@ impl Tail {
         self.revision += 1;
         self.pushed = 0;
         self.resets += 1;
-        (self.kept, self.strays) = (0, 0);
+        (self.kept, self.strays, self.other, self.chosen, self.switch) = (0, 0, None, false, None);
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> bool {
@@ -279,6 +295,9 @@ impl Tail {
                 }
                 break;
             };
+            if self.switch.is_some() {
+                break;
+            }
             if self.skipping {
                 self.skipping = false;
             } else {
@@ -311,8 +330,19 @@ impl Tail {
             // shaped like Codex's) used to blank everything already shown and everything after
             // it (review C6, 2026-12-03). Only a stream that is mostly another format is mixed.
             (known, other) if known != other => {
+                // Counted for one other format: a line of yet another one starts the count again.
+                self.other = match self.other {
+                    Some((format, n)) if format == other => Some((format, n + 1)),
+                    _ => Some((other, 1)),
+                };
                 self.strays += 1;
-                if self.strays > STRAYS && self.strays > self.kept {
+                let (_, theirs) = self.other.unwrap_or((other, 0));
+                if !self.chosen && theirs > self.kept {
+                    // The first line was the stray: the stream is the other format. It is read
+                    // again from the start in that one (`read_available`), which is never chosen
+                    // again (review of C6: a leading stray blanked the output).
+                    self.switch = Some(other);
+                } else if self.strays > STRAYS && self.strays > self.kept {
                     self.entries.clear();
                     self.pending = Pending::default();
                     self.format = Format::Mixed;
