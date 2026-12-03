@@ -2644,3 +2644,14 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   has an unverified parent (`side/extra.rs:80`), undocumented.
 - The text fallback in `monitor_start` (`background.rs:775`) reads only a simple duration ("10m"), not
   "1h30m"; structured `timeoutMs` is preferred.
+
+## Left from the Codex worker output reviews
+
+- A read that panics every time rebuilds the tail and repeats the whole cold read each 1 s poll
+  (`workers_tab.rs:129`); stop after about three failures with a Retry, or back off.
+- Catch-up after a cold open runs at the 1 s feed timer, so a window that backed up to its limit shows
+  "Reading…" or a partial view for up to about 5 s; re-poll at once while `behind`. When eight records
+  already fit, a multi-MiB record crossing the window start still pulls the start back (`log.rs:64`).
+- `output_tail` cuts by `char` and can split a grapheme (cosmetic).
+- `command_body` mirrors the bridge's `codexCommand` and its weak spots (`pwsh -Command 'a' ; 'b'`, doubled
+  `''`, `bash -x script.sh`); change both together.
