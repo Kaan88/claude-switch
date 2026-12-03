@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- After an in-place handover, Chat shows the confirmed session name on the handover divider.
+- Switch's own `/rename` after an in-place handover no longer shows as a command row in Chat;
+  the confirmed session name is on the handover divider instead.
   Renames you type yourself and unsuccessful rename commands stay in the conversation.
 
 - An in-place rollover now starts when the agent finishes its ready note or the fixed hard

@@ -2568,3 +2568,23 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   routing, the carry and the hooks' Line/Ask suppression are not exercised.
 - `goal.rs:186` `held()` gained a stream branch that changes goal-reminder gating in every JSON tab; no
   test covers goal reminders under it.
+
+## Left from the quiet handover rename review
+
+- `AwaitReply::new` (`view/chat/rename.rs:68`) takes `Instant::now()` while `settle_handover_rename` compares
+  with the tick's `now`; the `NO_REPLY` tests pass only while simulated time runs ahead of real time, so a
+  slow CI runner may fail them. Pass the tick's time down to `submit_enter_kind`.
+- A rename restored from `terminal-tabs.json` after a crash between `/clear` and the first message has no
+  `completedHandover`, so a confirmed reply still ends in "Claude Code did not confirm the handover name"
+  (`rename.rs:89`); finish with no status then.
+- A tab rename during the 30 s wait clears the handover's `AwaitReply` (`rename.rs:248`); clear it only for
+  an `after_handover` request's result.
+- Safe misses that leave the row visible: input (a wheel, a goal reminder in the same pass) before the
+  command record lands; a first Enter judged withdrawn and retried; a restart before the reply; the command
+  and reply split across history pages after a restart. Say so in DESIGN.
+- JSON tabs never show "renamed X" on the divider though the stream reports the title change
+  (`crates/stream/src/wire.rs:60`); ask the owner.
+- `transcript.rs:1361` compares `command.0 == "/rename"` untrimmed; trim it.
+- Core tests missing: `local::rename_reply`, `rename_started`/`rename_confirmed`, the
+  `{"type":"system","subtype":"local_command"}` record, an ANSI-coloured reply, a two-block record,
+  `Marks::handover_rename` with missing or mistyped fields; the rows test named for rewind checks only the flag.
