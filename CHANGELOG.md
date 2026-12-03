@@ -103,6 +103,15 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   If Claude answers that it is waiting while the work still runs, the nudges go on by the same
   schedule instead of falling silent. Settings › Chat › Nudge a waiting goal after: **Off** turns
   these nudges off too; the goal then waits quietly without pausing.
+- **`/plan` works in JSON tabs.** Claude Code answered "/plan isn't available in this
+  environment." Switch now turns plan mode on itself, as the mode chip does. `/plan <text>` turns
+  it on and then sends the text as your message once Claude Code has accepted plan mode; if
+  Claude Code refuses or does not answer, the line goes back into the box.
+- Commands Claude Code refuses in JSON tabs are no longer sent. The line stays in the box with
+  what to use instead: `/rewind` points to "Rewind to here…" on the message, `/resume` opens the
+  Sessions list, `/theme` opens Settings › Appearance, and `/vim` says the box has no Vim mode.
+  Other built-in commands that the running Claude Code does not offer in JSON mode say they need
+  the terminal. The command menu lists `/plan` and leaves these out.
 
 - **Open one session in JSON mode.** Shift+double-click a session in the list, or choose
   **Open in JSON mode as…** in its right-click menu and pick an account, to open it with Chat

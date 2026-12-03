@@ -109,6 +109,62 @@ pub(super) fn is_cli_command(name: &str) -> bool {
     CLI_COMMANDS.iter().any(|c| name.eq_ignore_ascii_case(c))
 }
 
+/// Aliases of Claude Code's own commands in [`CLI_COMMANDS`] (2.1.335's command table): its
+/// `init.slash_commands` lists names only, so an alias runs where its command is listed.
+const ALIASES: &[(&str, &str)] = &[
+    ("reset", "clear"),
+    ("new", "clear"),
+    ("settings", "config"),
+    ("quit", "exit"),
+    ("cost", "usage"),
+    ("stats", "usage"),
+    ("allowed-tools", "permissions"),
+    ("checkpoint", "rewind"),
+    ("undo", "rewind"),
+    ("continue", "resume"),
+];
+
+/// Claude Code's own commands it answers "/<name> isn't available in this environment." for under
+/// stream-json without listing them (Stage 0: `/rewind`, `/resume`, `/theme`, `/vim`; `/login`
+/// and `/logout` are not listed either and were not typed). Hidden from a JSON tab's picker
+/// before the version's own list came.
+const NOT_HEADLESS: [&str; 6] = ["rewind", "resume", "theme", "vim", "login", "logout"];
+
+/// What a JSON tab does with a typed command instead of sending it as text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JsonCommand {
+    /// `/plan`: Switch asks for plan mode itself (`set_permission_mode`), as the mode chip does.
+    Plan,
+    /// Claude Code refuses it in JSON mode; `rewind`, `resume`, `theme` and `vim` have their own
+    /// words or a Switch equivalent, the rest "needs the terminal".
+    Refused(&'static str),
+}
+
+/// The command `name` stands for in a JSON tab when Chat does not send it as text. `offered` is
+/// the running version's `init.slash_commands`, once it came: a built-in of Claude Code's (or its
+/// alias) that it does not list is refused, as Claude Code refuses it ("isn't available in this
+/// environment", `cmd_unavailable_headless`); a listed one runs as text. `terminal_slash_commands`
+/// is not this list: it marks commands whose look belongs to a terminal (`/doctor` ran as a prompt).
+pub(super) fn json_command(name: &str, offered: Option<&[String]>) -> Option<JsonCommand> {
+    let name = name.to_ascii_lowercase();
+    let command = ALIASES.iter().find(|(alias, _)| *alias == name).map_or(name.as_str(), |(_, c)| *c);
+    let fixed = |c: &str| NOT_HEADLESS.iter().copied().find(|n| *n == c);
+    match command {
+        "plan" => return Some(JsonCommand::Plan),
+        // Switch's own rewind, sessions and theme stand in for these even if a version listed them.
+        "rewind" | "resume" | "theme" => return fixed(command).map(JsonCommand::Refused),
+        _ => {}
+    }
+    let listed = |o: &[String]| o.iter().any(|c| c.eq_ignore_ascii_case(command) || c.eq_ignore_ascii_case(&name));
+    match offered {
+        Some(o) if listed(o) => None,
+        Some(_) if is_cli_command(command) => {
+            Some(JsonCommand::Refused(CLI_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(command))?))
+        }
+        _ => fixed(command).map(JsonCommand::Refused),
+    }
+}
+
 pub(super) fn confirm_name(line: &str) -> Option<&'static str> {
     let name = line.strip_prefix('/')?.split_ascii_whitespace().next()?;
     if name.eq_ignore_ascii_case("compact") {
@@ -140,6 +196,9 @@ pub(super) struct Picker {
     /// ones it keeps for the terminal; only these are listed. `None` before the first `init` and
     /// in a terminal tab (docs/JSON-MODE.md, "Slash commands").
     offered: Option<Vec<String>>,
+    /// A JSON tab's picker: before the version's list came, the commands Claude Code is known to
+    /// refuse there are not listed either.
+    json: bool,
 }
 
 impl Default for Picker {
@@ -149,7 +208,16 @@ impl Default for Picker {
             .filter_map(|line| line.split_once('|'))
             .map(|(name, description)| Command { name: name.into(), description: description.into() })
             .collect();
-        Self { open: false, selected: 0, moved: false, catalog, loading: None, requested: false, offered: None }
+        Self {
+            open: false,
+            selected: 0,
+            moved: false,
+            catalog,
+            loading: None,
+            requested: false,
+            offered: None,
+            json: false,
+        }
     }
 }
 
@@ -198,10 +266,19 @@ impl Picker {
         self.loading.is_some()
     }
 
-    /// JSON mode: list what the running version offers (`names`), not `terminal`; a name the
-    /// catalog does not know is listed with no description.
+    /// A JSON tab's picker (`stream::drain`): see [`Picker::json`].
+    pub fn json_tab(&mut self) {
+        self.json = true;
+    }
+
+    /// JSON mode: list what the running version offers (`names`), not `terminal`, and `/plan`,
+    /// which Switch runs itself; a name the catalog does not know is listed with no description.
     pub fn offer(&mut self, names: &[String], terminal: &[String]) {
-        let names: Vec<String> = names.iter().filter(|n| !terminal.contains(n)).cloned().collect();
+        self.json = true;
+        let mut names: Vec<String> = names.iter().filter(|n| !terminal.contains(n)).cloned().collect();
+        if !names.iter().any(|n| n == "plan") {
+            names.push("plan".into());
+        }
         for name in &names {
             if !self.catalog.iter().any(|c| &c.name == name) {
                 self.catalog.push(Command { name: name.clone(), description: String::new() });
@@ -215,7 +292,10 @@ impl Picker {
 
     pub fn matches(&self, draft: &str, pins: &[String]) -> Vec<usize> {
         let query = query(draft).to_ascii_lowercase();
-        let offered = |name: &String| self.offered.as_ref().is_none_or(|o| o.contains(name));
+        let offered = |name: &String| match &self.offered {
+            Some(o) => o.contains(name),
+            None => !self.json || json_command(name, None).is_none_or(|c| c == JsonCommand::Plan),
+        };
         let mut list: Vec<_> = self
             .catalog
             .iter()
@@ -586,7 +666,34 @@ mod tests {
         let names: Vec<String> = ["clear", "doctor", "my-skill"].map(String::from).to_vec();
         p.offer(&names, &["doctor".to_owned()]);
         let listed: Vec<&str> = p.matches("/", &[]).into_iter().map(|i| p.catalog[i].name.as_str()).collect();
-        assert_eq!(listed, ["clear", "my-skill"], "not /rewind (not offered), not /doctor (terminal only)");
+        assert_eq!(
+            listed,
+            ["clear", "my-skill", "plan"],
+            "not /rewind (not offered), not /doctor (terminal only); /plan is Switch's own"
+        );
+    }
+
+    #[test]
+    fn json_commands_follow_the_versions_list_and_aliases() {
+        let offered: Vec<String> = ["clear", "usage", "theme-skill"].map(String::from).to_vec();
+        let o = Some(offered.as_slice());
+        assert_eq!(json_command("plan", o), Some(JsonCommand::Plan));
+        assert_eq!(json_command("Plan", None), Some(JsonCommand::Plan));
+        assert_eq!(json_command("checkpoint", o), Some(JsonCommand::Refused("rewind")));
+        assert_eq!(json_command("vim", None), Some(JsonCommand::Refused("vim")));
+        assert_eq!(json_command("help", None), None, "unknown before the list: sent, Claude Code answers");
+        assert_eq!(json_command("help", o), Some(JsonCommand::Refused("help")));
+        for sent in ["reset", "new", "clear", "cost", "theme-skill", "my-skill", "compact"] {
+            assert_eq!(json_command(sent, o), None, "{sent}");
+        }
+        let mut terminal = Picker::default();
+        let all: Vec<&str> =
+            terminal.matches("/", &[]).into_iter().map(|i| terminal.catalog[i].name.as_str()).collect();
+        assert!(["plan", "rewind", "vim"].iter().all(|n| all.contains(n)), "a terminal tab's menu is unchanged");
+        terminal.json_tab();
+        let json: Vec<&str> =
+            terminal.matches("/", &[]).into_iter().map(|i| terminal.catalog[i].name.as_str()).collect();
+        assert!(json.contains(&"plan") && !json.contains(&"rewind") && !json.contains(&"vim"));
     }
 
     #[test]
