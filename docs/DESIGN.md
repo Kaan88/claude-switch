@@ -1451,7 +1451,12 @@ the tab in front (`Chat::drawer_focus`; the gate writes nothing to that tab then
 the tab in front takes the keyboard from the drawer when it starts (`ready_in_place_tab`; the
 skill is typed there, in a tab that already shows Chat) and does not type `/clear` while the
 drawer has it again (its deadline names that reason). A tab behind has no keyboard to take: its
-drawer is left as it was, and the gate writes to it as to any tab behind. Once `/clear` is typed the session is untouched until its Enter, so that wait is
+drawer is left as it was, and the gate writes to it as to any tab behind. When the user comes
+back to that tab while the job runs (it was behind at the job's last tick), the keyboard leaves
+its drawer then (`in_place_front`): it may have stayed there since the skill was typed, and the
+gate would otherwise stop writing to the tab now in front and the job stop for no reason of the
+user's (review of 3d0bbf0f). A click into the drawer after that is the user's own: before
+`/clear` it stops the job at the deadline as above; after `/clear` it holds the job (below). Once `/clear` is typed the session is untouched until its Enter, so that wait is
 bounded: if the gate has not entered it within `ENTER_WAIT` (20 s, held time not counted) the
 handover stops and the notice names the saved file. Only the gate's exact line can be taken
 back (Ctrl+U); other text is left alone. That withdrawal does not move keyboard focus. A split
@@ -1892,18 +1897,26 @@ pass the prompt's check and be refused by the gate's paste after `/clear`).
 
 Time during which Switch cannot act does not count against a step's deadline: while the window
 takes no writes (minimized, a dialog or menu over it), in every step; once `/clear` has run,
-while the user has switched the tab to its terminal (every write goes through Chat); and while
-the first message's Enter could not be written and the box offering Press Enter is in a tab not
-in front (`handover_in_place::Held`). The handover then goes on once that is over, rather than
+while the user has switched the tab to its terminal (every write goes through Chat) or put the
+keyboard in the terminal drawer of the tab in front; and while the first message's Enter could
+not be written and the box offering Press Enter is in a tab not in front
+(`handover_in_place::Held`). The handover then goes on once that is over, rather than
 leaving the session cleared without it. Before `/clear` a tab showing its terminal still stops
 at the deadline (the session is untouched), and the notice says so. A tab merely behind another
-holds nothing. An ended program stops the job at once in every case.
+holds nothing. An ended program stops the job at once in every case. Since the user may not see
+a tab behind, a job that stops before `/clear` names what it waited for: a subagent's
+conversation left open in the tab, the tab's records not read as they are on disk, a draft or a
+send in its box, Chat switched off, the drawer, or (otherwise) a prompt that never became idle.
+Its notice names the session ("The handover of … did not continue in its tab") unless the tab is
+in front, and a handover finished in a tab behind says "… continues from the summary in its tab".
 
 A job held this way after `/clear` for more than five seconds says so until it goes on: a
-"Handover waiting" bar that names the saved file and what lets it go on (the window restored
-with no dialog or menu open; the tab shown in the Chat view; Press Enter in its box), a mark on
-its tab saying the same, and one tray notice (a click shows the tab). Only the last two ask for
-the tab to be shown, since only there does showing it help. Handovers continue one at a time:
+"Handover waiting" bar that names the saved file and what lets it go on (the window not
+minimized and with no dialog or menu open; the tab shown in the Chat view; the message box
+clicked; Press Enter in its box), a mark on its tab saying the same, and a tray notice (a click
+shows the tab). If the reason changes while the notice is up, the bar and the mark say the new
+one at once; the tray says each reason once while the notice is up. Only the tab in the terminal
+view and Press Enter ask for the tab to be shown, since only there does showing it help. Handovers continue one at a time:
 one that starts while another is in progress in another tab waits; once the other has ended it
 starts in its own tab, wherever that tab is, and its clock starts then. Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;

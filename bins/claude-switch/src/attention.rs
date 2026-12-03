@@ -290,7 +290,7 @@ impl AppState {
     pub(crate) fn alert_waiting_handovers(&mut self, cx: &mut Cx<'_, Msg>) {
         let waiting = |t: &mut Tab| {
             let seen = &mut t.in_place.as_mut()?.seen;
-            std::mem::take(&mut seen.alert).then_some((t.id, seen.held_for))
+            std::mem::take(&mut seen.alert).then_some((t.id, seen.noted))
         };
         let ids: Vec<_> = self.tabs.list.iter_mut().filter_map(waiting).collect();
         if self.config.notifications.attention == Attention::Off {

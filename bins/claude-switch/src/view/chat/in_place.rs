@@ -50,6 +50,14 @@ const HELD_NOTE: Duration = Duration::from_secs(5);
 /// through Chat, so `/clear` was never sent. (A tab merely behind another is written to as it is.)
 const CHAT_OFF: &str = "the tab showed its terminal instead of the Chat view, so /clear was not sent";
 
+/// A subagent's conversation stayed open in the tab until the deadline: `/clear` belongs in the
+/// main conversation, so it was never sent. Named, since the tab may not be in front.
+const AGENT_OPEN: &str = "a subagent's conversation stayed open in the tab, so /clear was not sent";
+
+/// The records of a tab behind could not be read as they are on disk until the deadline: the
+/// check that nothing was sent after the handover was made needs them, so `/clear` was never sent.
+const RECORDS_UNREAD: &str = "the tab's latest records could not be read, so /clear was not sent";
+
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
@@ -417,6 +425,7 @@ impl AppState {
             if self.in_place_queued(id, now) {
                 continue;
             }
+            self.in_place_front(id);
             if let Some(why) = self.in_place_held(id, now, may_write) {
                 changed |= self.in_place_note_held(id, now, why);
                 held.push(id);
@@ -535,10 +544,11 @@ impl AppState {
                 // deleted (verification round 2, W1-N1, 2026-12-01).
                 let job = tab.handover_offer.take().unwrap().job;
                 self.in_place_settled(&job);
-                notices.push(format!(
+                let text = format!(
                     "\"{}\" changed after the handover was offered, so the summary was sent as an ordinary message: the original is kept as it is, with its pin and goal.",
                     job.from_name
-                ));
+                );
+                notices.push((id, job.from_name.clone(), text));
                 changed = true;
                 continue;
             }
@@ -580,11 +590,12 @@ impl AppState {
                             card.destination = Some(new.clone());
                         }
                         offer.put = Some(new);
-                        notices.push(format!(
+                        let text = format!(
                             "The conversation of \"{}\" was cleared without its handover. The handover is in the message box: press Send to continue from it, as the handover. It is saved at {}.",
                             offer.job.from_name,
                             offer.job.saved.display()
-                        ));
+                        );
+                        notices.push((id, offer.job.from_name.clone(), text));
                         changed = true;
                         continue;
                     }
@@ -597,8 +608,9 @@ impl AppState {
                 changed = true;
             }
         }
-        for text in notices {
-            self.warn("The handover did not continue here", text);
+        for (id, name, text) in notices {
+            let title = self.not_continued_title(id, &name);
+            self.warn(&title, text);
         }
         changed
     }
@@ -626,17 +638,43 @@ impl AppState {
         waits
     }
 
+    /// The user came back to the tab of a running job (it was behind at the last tick): the
+    /// keyboard leaves its terminal drawer, where it may have stayed since the handover's skill
+    /// was typed there, so the gate, which writes nothing to the tab in front while its drawer
+    /// has the keyboard, goes on. A click into the drawer after that is the user's, and holds the
+    /// job as before (`DRAWER`, `Held::Drawer`).
+    fn in_place_front(&mut self, id: u64) {
+        let shown = self.tabs.active == Some(id);
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if tab.stream.is_some() {
+            return;
+        }
+        let Some(job) = tab.in_place.as_mut() else { return };
+        let back = shown && job.seen.front == Some(false);
+        if job.seen.front.is_some() {
+            job.seen.front = Some(shown);
+        }
+        if back && let Some(pane) = tab.pane.as_mut() {
+            pane.chat.release_drawer_focus();
+        }
+    }
+
     /// A job held after its `/clear` for more than a moment says so, lastingly: the session is
     /// cleared and nothing goes on until what holds it is gone (in the bar, on the tab's mark,
-    /// and once through the tray), and the notice says what that is. True when the notice went
-    /// up now.
+    /// and through the tray), and the notice says what that is. A new reason while the notice is
+    /// up puts up its own text; the tray says each reason once. True when the notice went up or
+    /// changed now.
     fn in_place_note_held(&mut self, id: u64, now: Instant, why: crate::handover_in_place::Held) -> bool {
         let Some(job) = self.tabs.get_mut(id).and_then(|tab| tab.in_place.as_mut()) else { return false };
         let long = job.seen.held.is_some_and(|since| now.saturating_duration_since(since) >= HELD_NOTE);
-        if job.stage == Stage::Clear || job.seen.noted || !long {
+        if job.stage == Stage::Clear || job.seen.noted == Some(why) || !long {
             return false;
         }
-        (job.seen.noted, job.seen.alert) = (true, true);
+        job.seen.noted = Some(why);
+        if !job.seen.told.contains(&why) {
+            job.seen.told.push(why);
+            job.seen.alert = true;
+        }
         let state = if job.stage == Stage::Follow { "is waiting for /clear" } else { "was cleared" };
         let text = format!(
             "The conversation of \"{}\" {state} and its handover has not been sent yet. {} The handover is saved at {}.",
@@ -652,10 +690,11 @@ impl AppState {
     fn in_place_clear_held_notice(&mut self, held: &[u64]) -> bool {
         let mut changed = false;
         for tab in &mut self.tabs.list {
-            if let Some(job) = tab.in_place.as_mut().filter(|job| job.seen.noted)
+            if let Some(job) = tab.in_place.as_mut().filter(|job| job.seen.noted.is_some())
                 && !held.contains(&tab.id)
             {
-                (job.seen.noted, job.seen.alert) = (false, false);
+                (job.seen.noted, job.seen.alert) = (None, false);
+                job.seen.told.clear();
                 changed = true;
             }
         }
@@ -685,6 +724,7 @@ impl AppState {
         let chat = tab.pane.as_ref().map(|pane| &pane.chat);
         let simulated = demo || chat.is_some_and(|chat| chat.demo);
         let terminal = chat.is_some_and(|chat| !chat.enabled);
+        let drawer = shown && chat.is_some_and(Chat::drawer_has_keyboard);
         let asks_enter = !shown && chat.is_some_and(Chat::enter_only);
         let running = tab.term.running() || simulated;
         // A JSON tab writes to its process, not to a screen: neither the window nor its view
@@ -697,13 +737,15 @@ impl AppState {
             Some(Held::Window)
         } else if job.stage == Stage::Prompt && terminal {
             Some(Held::Terminal)
+        } else if job.stage == Stage::Prompt && drawer {
+            // After `/clear` the user's click into the drawer must not run the clock out.
+            Some(Held::Drawer)
         } else if job.stage == Stage::Sending && !job.seen.entered && asks_enter {
             Some(Held::Enter)
         } else {
             None
         };
         job.hold(held.is_some(), now);
-        job.seen.held_for = held;
         held
     }
 
@@ -756,6 +798,8 @@ impl AppState {
             // What this job itself last met, never a notice someone else left in the box.
             let busy = chat.is_some_and(|chat| chat.has_draft() || chat.locked());
             let drawer = shown && chat.is_some_and(|chat| chat.drawer_has_keyboard());
+            let agent = tab.pane.as_ref().is_some_and(|pane| pane.model.agent.is_some());
+            let unread = !shown && tab.pane.as_ref().is_some_and(|pane| !super::goal::current_sample(pane));
             // Its own Enter went (done below), or the user is asked to press it: no deadline.
             let sending = job.stage == Stage::Sending;
             let waits_enter = sending && (job.seen.entered || chat.is_some_and(Chat::enter_only));
@@ -780,9 +824,11 @@ impl AppState {
             if !waits_enter {
                 return Step::Fail(match job.stage {
                     Stage::Clear if unverified || job.seen.unchecked => UNVERIFIED,
+                    Stage::Clear if agent => AGENT_OPEN,
                     Stage::Clear if terminal => CHAT_OFF,
                     Stage::Clear if busy => BOX_BUSY,
                     Stage::Clear if drawer => DRAWER,
+                    Stage::Clear if unread => RECORDS_UNREAD,
                     _ => job.timeout_reason(),
                 });
             }
@@ -2998,7 +3044,7 @@ mod tests {
             assert!(notice.contains("old-1.md"), "it names the saved file: {notice}");
             assert_eq!(r.tab().handover_waiting(), Some(why.tip()), "and the tab is marked");
             assert!(r.tab().in_place.as_ref().unwrap().seen.alert, "the tray says it once, too");
-            assert_eq!(r.tab().in_place.as_ref().unwrap().seen.held_for, Some(why), "with the same reason");
+            assert_eq!(r.tab().in_place.as_ref().unwrap().seen.noted, Some(why), "with the same reason");
             // Said once; an hour later it still waits, with the notice up and nothing typed.
             let back = now + PROMPT_WAIT * 60;
             assert!(!r.st.in_place_tick_in(back, terminal));
@@ -3422,6 +3468,7 @@ Stale.",
         let pastes = r.chat().writes.iter().filter(|w| String::from_utf8_lossy(w).contains("## Goal")).count();
         assert_eq!(pastes, 1, "sent once");
         assert_eq!(r.st.tabs.active, Some(other), "and the user is where they were");
+        assert!(r.st.toasts.find(|t| t.contains("\"Old\" continues from the summary in its tab")).is_some());
         let shown = r.st.tabs.get(other).unwrap().pane.as_ref().unwrap();
         assert!(shown.chat.writes.is_empty(), "nothing typed in the tab in front");
     }
@@ -3463,5 +3510,130 @@ Stale.",
         assert_eq!(r.st.marks.handed_over_to(OLD), Some(NEW));
         let pastes = r.chat().writes.iter().filter(|w| String::from_utf8_lossy(w).contains("## Goal")).count();
         assert_eq!(pastes, 1, "never pasted again");
+    }
+
+    /// The skill was typed in this tab's drawer, then the user went to another tab, and came
+    /// back while the job ran: the keyboard leaves the drawer, so the gate goes on rather than
+    /// the job stopping (review of 3d0bbf0f). After `/clear`, a click into the drawer holds the
+    /// job without running its clock out, and the notice says what lets it go on.
+    #[test]
+    fn coming_back_to_a_running_handovers_tab_takes_the_keyboard_out_of_its_drawer() {
+        use crate::handover_in_place::{Held, PROMPT_WAIT};
+        let mut r = Real::new("drawer-back");
+        let now = Instant::now();
+        let other = r.second(OTHER);
+        r.chat().drawer_focus = true;
+        r.st.tabs.active = Some(other);
+        let mut first = job(Stage::Clear, now);
+        first.from_session = OLD.into();
+        first.cwd = r.root.clone();
+        r.tab().in_place = Some(first);
+        r.st.ready_in_place_tab(r.id);
+        assert!(r.chat().drawer_has_keyboard(), "a tab behind keeps its drawer as the user left it");
+        catch_up(&mut r.st, r.id);
+        r.st.in_place_tick(now);
+        let id = r.id;
+        r.st.tabs.active = Some(id);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert!(!r.chat().drawer_has_keyboard(), "back in front: the keyboard leaves the drawer");
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
+        assert_eq!(r.stage(), Some(Stage::Follow));
+        r.settle(now);
+        assert!(r.chat().writes.iter().any(|w| w == b"\r"), "entered");
+
+        // After /clear the user clicks into the drawer of the tab in front: held, not stopped.
+        let mut r = Real::new("drawer-after-clear");
+        r.tab().apply_live_identity(Some(NEW));
+        let mut second = job(Stage::Prompt, now);
+        second.from_session = OLD.into();
+        r.tab().in_place = Some(second);
+        r.st.ready_in_place_tab(r.id);
+        r.chat().drawer_focus = true;
+        assert!(!r.st.in_place_tick(now));
+        let late = now + PROMPT_WAIT * 3;
+        assert!(r.st.in_place_tick(late), "the notice goes up");
+        assert_eq!(r.stage(), Some(Stage::Prompt), "no deadline ran out");
+        assert!(r.notice().contains(Held::Drawer.remedy()), "{}", r.notice());
+        assert!(r.chat().writes.is_empty());
+        r.chat().drawer_focus = false;
+        r.chat().last_output = Some(late - super::super::QUIET);
+        assert!(r.st.in_place_tick(late));
+        assert_eq!(r.stage(), Some(Stage::Sending));
+        assert!(r.st.info.is_none());
+    }
+
+    /// A tab behind that cannot get its `/clear` says why at the deadline, since the user cannot
+    /// see it: a subagent's conversation left open, records never read, a draft in its box. The
+    /// notice names the session, not "here".
+    #[test]
+    fn a_tab_behind_that_cannot_clear_says_why_at_the_deadline() {
+        use crate::handover_in_place::CLEAR_WAIT;
+        for case in ["agent", "records", "draft"] {
+            let mut r = Real::new(case);
+            let now = Instant::now();
+            let other = r.second(OTHER);
+            r.st.tabs.active = Some(other);
+            let mut first = job(Stage::Clear, now);
+            first.from_session = OLD.into();
+            r.tab().in_place = Some(first);
+            r.st.ready_in_place_tab(r.id);
+            r.chat().last_output = Some(now - super::super::QUIET);
+            match case {
+                "agent" => {
+                    catch_up(&mut r.st, r.id);
+                    r.tab().pane.as_mut().unwrap().model.agent = Some("helper".into());
+                }
+                "records" => {}
+                _ => {
+                    catch_up(&mut r.st, r.id);
+                    r.chat().editor.set("A draft of mine".into());
+                }
+            }
+            assert!(!r.st.in_place_tick(now), "{case}");
+            assert!(r.st.in_place_tick(now + CLEAR_WAIT), "{case}");
+            assert!(r.tab().in_place.is_none() && r.chat().writes.is_empty(), "{case}: uncleared");
+            let want = match case {
+                "agent" => "a subagent's conversation stayed open",
+                "records" => "latest records could not be read",
+                _ => "held a draft",
+            };
+            assert!(r.notice().contains(want), "{case}: {}", r.notice());
+            let title = r.st.info.as_ref().unwrap().title().to_owned();
+            assert_eq!(title, "The handover of \"Old\" did not continue in its tab", "{case}");
+        }
+    }
+
+    /// The window took no writes, then the user switched the tab to its terminal, then back: the
+    /// bar names the reason that holds the job now, and the tray says each reason once.
+    #[test]
+    fn a_held_notice_follows_a_change_of_reason_and_the_tray_says_each_once() {
+        use crate::handover_in_place::Held;
+        let mut r = Real::new("held-change");
+        let now = Instant::now();
+        r.tab().apply_live_identity(Some(NEW));
+        let mut job = job(Stage::Prompt, now);
+        job.from_session = OLD.into();
+        r.tab().in_place = Some(job);
+        let seen = |r: &mut Real| {
+            (r.tab().in_place.as_ref().unwrap().seen.noted, r.tab().in_place.as_ref().unwrap().seen.alert)
+        };
+        let at = now + HELD_NOTE;
+        assert!(!r.st.in_place_tick_in(now, false));
+        assert!(r.st.in_place_tick_in(at, false));
+        assert!(r.notice().contains(Held::Window.remedy()), "{}", r.notice());
+        assert_eq!(seen(&mut r), (Some(Held::Window), true));
+        r.tab().in_place.as_mut().unwrap().seen.alert = false; // The tray took it.
+        r.chat().enabled = false;
+        assert!(r.st.in_place_tick_in(at, true), "a new reason: its own text at once");
+        assert!(r.notice().contains(Held::Terminal.remedy()), "{}", r.notice());
+        assert_eq!(r.tab().handover_waiting(), Some(Held::Terminal.tip()));
+        assert_eq!(seen(&mut r), (Some(Held::Terminal), true));
+        r.tab().in_place.as_mut().unwrap().seen.alert = false;
+        r.chat().enabled = true;
+        assert!(r.st.in_place_tick_in(at, false));
+        assert!(r.notice().contains(Held::Window.remedy()), "{}", r.notice());
+        assert_eq!(seen(&mut r), (Some(Held::Window), false), "the tray said this one already");
+        assert!(!r.st.in_place_tick_in(at, false), "said once");
     }
 }

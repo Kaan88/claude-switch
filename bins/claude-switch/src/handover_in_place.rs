@@ -99,13 +99,13 @@ pub(crate) struct Seen {
     /// The gate wrote the Enter of the handover's own first message: only that ends the job as
     /// handed over, never a box that is merely empty again (a cancelled send, text removed).
     pub entered: bool,
-    /// Since when the step has not been able to run: the window took no writes (minimized, a
-    /// dialog or menu over it) or, once `/clear` ran, the tab showed its terminal, or its Enter
-    /// waits for Press Enter in a tab not in front. That time does not count against the step's
-    /// deadline.
+    /// Since when the step has not been able to run (`Held`, for whichever reason, also when
+    /// the reason changes). That time does not count against the step's deadline.
     pub held: Option<Instant>,
-    /// Why, as the last tick found it (`None` while the step runs).
-    pub held_for: Option<Held>,
+    /// Whether the tab was in front at the job's last tick (`None` until the job was readied in
+    /// its tab): a tab the user comes back to while the job runs gets the keyboard out of its
+    /// drawer (`in_place_front`), where it may have stayed since the handover's skill was typed.
+    pub front: Option<bool>,
     /// When the gate last refused this job's `/clear` with a notice it does not retry by itself
     /// (the session could not be checked): the step tries again, but not every tick.
     pub refused: Option<Instant>,
@@ -117,10 +117,14 @@ pub(crate) struct Seen {
     /// Another handover was in progress in another tab when this one started. Handovers go one
     /// at a time: this one starts in its tab, and its clock starts, once it is first in line.
     pub queued: bool,
-    /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on.
-    pub noted: bool,
-    /// The same is still to be said through the tray, once (the window may be minimized).
+    /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on, and the
+    /// reason it names: a new reason while it is up puts up its own text.
+    pub noted: Option<Held>,
+    /// The notice is still to be said through the tray (the window may be minimized): once per
+    /// reason while it is up (`told`).
     pub alert: bool,
+    /// The reasons already said through the tray while the notice is up.
+    pub told: Vec<Held>,
     /// The step that sends the first message after `/clear` ran out of time once and was given
     /// its time again: a cleared session is not left empty for one slow moment.
     pub prompt_retried: bool,
@@ -200,6 +204,9 @@ pub(crate) enum Held {
     Window,
     /// The tab shows its terminal instead of the Chat view, through which every write goes.
     Terminal,
+    /// After `/clear`, the keyboard is in Claude Code's terminal drawer of the tab in front (the
+    /// user clicked there): the gate writes nothing to that tab meanwhile.
+    Drawer,
     /// The handover is on Claude Code's input and only its Enter could not be written: the
     /// message box of its tab, not in front, offers Press Enter.
     Enter,
@@ -213,6 +220,7 @@ impl Held {
                 "It goes on by itself once Switch's window is not minimized and has no dialog or menu open."
             }
             Held::Terminal => "Show its tab in the Chat view to continue.",
+            Held::Drawer => "The keyboard is in Claude Code's terminal: click the message box of its tab to continue.",
             Held::Enter => "Its Enter could not be written: show its tab and use Press Enter in the message box.",
         }
     }
@@ -222,6 +230,7 @@ impl Held {
         match self {
             Held::Window => "Handover waiting · It goes on once the window has no dialog or menu open",
             Held::Terminal => "Handover waiting · Show this tab in the Chat view to continue",
+            Held::Drawer => "Handover waiting · Click the message box to continue",
             Held::Enter => "Handover waiting · Use Press Enter in this tab's message box",
         }
     }
@@ -502,10 +511,24 @@ impl AppState {
         // changed nothing): the gate writes nothing to that tab, not even the Enter of `/clear`,
         // while the drawer has it. A tab behind has no keyboard to take: the gate writes to it
         // whatever its drawer last had, and the user finds that drawer as they left it.
-        if self.tabs.active == Some(tab)
-            && let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.pane.as_mut())
-        {
+        // A tab behind gets the same once the user comes back to it while the job runs.
+        let shown = self.tabs.active == Some(tab);
+        let Some(t) = self.tabs.get_mut(tab) else { return };
+        if let Some(job) = t.in_place.as_mut() {
+            job.seen.front = Some(shown);
+        }
+        if shown && let Some(pane) = t.pane.as_mut() {
             pane.chat.release_drawer_focus();
+        }
+    }
+
+    /// The notice title of a handover in tab `tab` that did not continue: "here" in the tab in
+    /// front, its session's name otherwise (the user is in another tab).
+    pub(crate) fn not_continued_title(&self, tab: u64, from_name: &str) -> String {
+        if self.tabs.active == Some(tab) {
+            "The handover did not continue here".into()
+        } else {
+            format!("The handover of \"{from_name}\" did not continue in its tab")
         }
     }
 
@@ -526,6 +549,7 @@ impl AppState {
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
         let mut card = job.seen.progress.clone().unwrap_or_else(|| Card::for_job(&job));
+        let job_name = job.from_name.clone();
         let given = reason;
         // The gate can withdraw its own exact /clear without moving the user's keyboard focus.
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
@@ -592,7 +616,8 @@ impl AppState {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = Some(card);
         }
-        self.warn("The handover did not continue here", text);
+        let title = self.not_continued_title(tab, &job_name);
+        self.warn(&title, text);
     }
 
     /// The tab followed Claude Code to the new session after `/clear`: the new session is linked
@@ -692,7 +717,12 @@ impl AppState {
         self.carry_goal(&job.from_session, new, tab, Some(&told));
         self.in_place_settled(&job);
         self.rebuild_view();
-        self.toast("Handed over: this tab continues from the summary.".into(), Instant::now());
+        let text = if self.tabs.active == Some(tab) {
+            "Handed over: this tab continues from the summary.".to_owned()
+        } else {
+            format!("Handed over: \"{}\" continues from the summary in its tab.", job.from_name)
+        };
+        self.toast(text, Instant::now());
         if job.delete_original {
             self.delete_after_in_place(tab, (&job.from_session, job.seen.original), &job.from_name, new);
         }
