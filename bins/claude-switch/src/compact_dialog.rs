@@ -58,7 +58,7 @@ pub struct Cache {
     pub listener: Option<crate::handover_pipe::Listener>,
     /// Why the channel could not be claimed, shown once the window runs.
     pub listen_failed: Option<String>,
-    /// Requests from the channel waiting for Claude Code's update at the start to end.
+    /// Requests from the channel waiting for Claude Code's installer to end.
     pub held: crate::handover_pipe::Held<(Box<crate::compact_cli::Loaded>, PipeReply)>,
     pub demo: Option<bool>,
     pub demo_long: bool,

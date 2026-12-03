@@ -505,9 +505,9 @@ impl AppState {
             }
             // The ticket claims the request (`Held::arrive`); a request the pipe thread already
             // gave up on, having told the caller it was not opened, is not acted on. While Claude
-            // Code's update at the start runs, it waits, as New session does.
+            // Code's installer changes the program, it waits.
             Msg::Handover(request, reply, ticket) => {
-                let holding = self.updates_hold_start();
+                let holding = self.cc_update.changes_program();
                 if let Some((request, reply)) = self.compact.held.arrive((request, reply), ticket, holding) {
                     self.answer_handover(cx, request, reply);
                 }
@@ -743,12 +743,12 @@ impl AppState {
         self.timers(cx);
     }
 
-    /// The requests held while Claude Code's update at the start ran, once it has ended.
+    /// The requests held while Claude Code's installer ran, once it has ended.
     fn release_held_handovers(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.compact.held.is_empty() {
             return;
         }
-        let holding = self.updates_hold_start();
+        let holding = self.cc_update.changes_program();
         for (request, reply) in self.compact.held.release(holding) {
             self.answer_handover(cx, request, reply);
         }

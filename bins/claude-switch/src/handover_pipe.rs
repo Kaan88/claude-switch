@@ -97,10 +97,30 @@ pub struct Ticket(std::sync::Arc<std::sync::atomic::AtomicU8>);
 impl Ticket {
     const TAKEN: u8 = 1;
     const CANCELLED: u8 = 2;
+    /// Beside the state: the window held it for Claude Code's installer (`Held`).
+    const HELD: u8 = 4;
 
     fn settle(&self, to: u8) -> bool {
-        use std::sync::atomic::Ordering::AcqRel;
-        self.0.compare_exchange(0, to, AcqRel, std::sync::atomic::Ordering::Acquire).is_ok()
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut now = self.0.load(Acquire);
+        loop {
+            if now & (Self::TAKEN | Self::CANCELLED) != 0 {
+                return false;
+            }
+            match self.0.compare_exchange(now, now | to, AcqRel, Acquire) {
+                Ok(_) => return true,
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    fn hold(&self) {
+        self.0.fetch_or(Self::HELD, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Whether the window held it while Claude Code was being installed.
+    pub fn held(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) & Self::HELD != 0
     }
 
     /// The window's side: false when the request was cancelled and must not be acted on.
@@ -114,10 +134,10 @@ impl Ticket {
     }
 }
 
-/// Requests that wait while Claude Code's update at the start holds new tabs back (a tab opened
-/// meanwhile would start `claude.exe` under its installer), as New session does. Held without
-/// taking their ticket: the pipe thread may still give up on one ([`REPLY_WAIT`]) and tell its
-/// caller it was not opened; once nothing holds, the others are taken, oldest first.
+/// Requests that wait while Claude Code's installer runs (a tab opened meanwhile would start
+/// `claude.exe` under it). Held without taking their ticket, which is marked held: the pipe thread
+/// may still give up on one ([`REPLY_WAIT`]) and tell its caller that the update is running and
+/// it was not opened; once nothing holds, the others are taken, oldest first.
 pub struct Held<T>(Vec<(T, Ticket)>);
 
 impl<T> Default for Held<T> {
@@ -131,6 +151,7 @@ impl<T> Held<T> {
     /// pipe thread already gave up on it.
     pub fn arrive(&mut self, request: T, ticket: Ticket, holding: bool) -> Option<T> {
         if holding {
+            ticket.hold();
             self.0.push((request, ticket));
             None
         } else {
@@ -176,11 +197,15 @@ pub fn await_window(
             );
         }
         Err(Timeout) if ticket.cancel() => {
-            return Answer::Failed(
+            return Answer::Failed(if ticket.held() {
+                "Claude Code is being updated, so the handover was not opened. The saved handover is kept; try \
+                 again when the update has finished."
+                    .into()
+            } else {
                 "Timed out waiting for the window, so the handover was not opened. The saved handover is kept; \
                  try again."
-                    .into(),
-            );
+                    .into()
+            });
         }
         Err(_) => match rx.recv_timeout(taken_wait) {
             Ok(result) => result,
@@ -715,6 +740,7 @@ mod tests {
         assert!(held.release(true).is_empty() && !held.is_empty(), "still held");
         assert_eq!(held.release(false), [2, 4], "oldest first, without the one given up on");
         assert!(held.is_empty() && !kept.cancel() && !later.cancel());
+        assert!(kept.held() && !now.held(), "a held one says so to the pipe thread");
         // One the pipe thread gave up on before it arrived is not acted on either.
         let late = Ticket::default();
         assert!(late.cancel());
@@ -749,6 +775,13 @@ mod tests {
         // Taken and never answered: unknown, and the text says the tab may still open.
         let Answer::Failed(e) = await_window(&rx, &ticket, short, short) else { panic!() };
         assert!(e.contains("unknown") && e.contains("may still open"), "{e}");
+        // Held for Claude Code's installer until the wait ran out: cancelled, and the text says why.
+        let ticket = Ticket::default();
+        let mut held = Held::default();
+        assert!(held.arrive((), ticket.clone(), true).is_none());
+        let Answer::Failed(e) = await_window(&rx, &ticket, short, short) else { panic!() };
+        assert!(e.contains("Claude Code is being updated") && e.contains("not opened"), "{e}");
+        assert!(held.release(false).is_empty(), "given up on: dropped");
         // The window went away without handling it.
         drop(tx);
         let Answer::Failed(e) = await_window(&rx, &Ticket::default(), short, short) else { panic!() };
