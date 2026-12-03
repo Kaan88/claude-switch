@@ -663,7 +663,7 @@ stream tab, with what the user loses.
 | Plan approval | Replaced | Expected as an `Ask` for `ExitPlanMode` (to record). Approve, or keep planning with text. Approving with "clear context" resets the conversation and changes the session id (schema): the reset rule of section 2 follows it. How that choice is given in the answer: to record. |
 | Denied calls | Kept | Transcript `toolDenialKind` if stream runs write it (to record), else the stream's `permission_denied` and `tool_result_meta`. |
 | `/permissions` "Recently blocked", retry of a blocked call | Dropped | No equivalent found. The user loses allowing a blocked auto-mode call from Chat; it needs the terminal. |
-| Slash commands | Replaced | Sent as message text; they run in the CLI (seen: `/context`, `/model`, `/compact`, `/clear`). The picker lists `init.slash_commands` of the running version instead of the fixed table (`VC/commands.rs`, `builtins.txt`). "Needs the terminal", with the move offered, comes from the CLI's lists: a name in `terminal_slash_commands` (seen: doctor, color, focus, reload-plugins), or a built-in that this version does not list at all (seen missing: `/rewind`, `/login`, `/resume`, `/theme`, `/vim`). What the CLI does with those when typed anyway is to record. Switch's own `/config` page is unaffected. |
+| Slash commands | Replaced | Sent as message text; they run in the CLI (seen: `/context`, `/model`, `/compact`, `/clear`). The picker lists `init.slash_commands` of the running version instead of the fixed table (`VC/commands.rs`, `builtins.txt`). "Needs the terminal", with the move offered, comes from the CLI's lists: a name in `terminal_slash_commands` (seen: doctor, color, focus, reload-plugins), or a built-in that this version does not list at all (seen missing: `/rewind`, `/login`, `/resume`, `/theme`, `/vim`, `/plan`); typed anyway, the CLI answers "isn't available in this environment". Since 2026-12-03 Switch handles those itself: `/plan` by request, the others refused with what to use instead (section "Decided while building", slash commands). Switch's own `/config` page is unaffected. |
 | `!` shell mode | Unknown | To record. If absent: dropped; the user loses "the output goes into the conversation" and uses a shell pane. |
 | Model chip | Replaced | `set_model` (seen), choices from `list_models` (seen). Chat's own menu replaces the CLI's picker. The model shown comes from the reply and `init`. |
 | Effort chip | Replaced | `/effort <level>` as text (marked headless-capable; to record), levels from `list_models`. Starting effort (`VC/effort.rs`) kept. |
@@ -1728,6 +1728,45 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   another account through the cold-cache question, a session open in a terminal tab, the JSON tab
   with the setting on the terminal (Chat layout, started, saved without engine), restore and wake
   following the setting both ways, the marks fallback. **Never tried in the running app.**
+- **Slash commands Claude Code refuses in JSON mode are Switch's (owner, 2026-12-03).** The owner
+  reported `/plan` answering "/plan isn't available in this environment." Checked in Claude Code
+  2.1.335's own code (the installed binary): a typed name that is one of its built-ins but not in
+  the non-interactive command set is answered that way (`cmd_unavailable_headless`), and
+  `init.slash_commands` is exactly that set (user-invocable names; aliases are not listed but run
+  where their command is listed). So after the first `init` a built-in of `commands::CLI_COMMANDS`,
+  alias resolved (`commands::ALIASES`, from 2.1.335's table), that the list leaves out is refused
+  in the composer and not sent; before it, only the recorded ones (`/rewind`, `/resume`,
+  `/theme`, `/vim`) and `/login`, `/logout`. `terminal_slash_commands` is not this list: its
+  schema calls it the commands whose look belongs to the local terminal, for remote menus to
+  hide, and `/doctor` from it ran as a prompt; Switch still refuses those as before. What each
+  does (`stream::slash`, `commands::json_command`; the line stays in the box):
+  - **`/plan`** asks for plan mode by `set_permission_mode` with the chip's checks (a hold refuses
+    it with its reason); nothing is typed, and the box clears as after a send. In plan mode
+    already it says "Already in plan mode." (the CLI's words). **`/plan <text>`**: the CLI's
+    `/plan` (`argumentHint: "[open|<description>]"`) turns plan mode on and then queries with the
+    description; for a remote session it waits for the mode switch to be confirmed and then sends
+    the description as a normal message. Switch does the same: the text goes as an ordinary user
+    message only after the `set_permission_mode` reply says success (`StreamTab::plan_then`; the
+    reply, not the later `status`, because the reply comes once the mode is set), at once when the
+    stream already reports plan mode. A refusal, no answer or the process's end puts the whole
+    line back into the box with the reason and sends nothing. `/plan open` and `/plan share` (the
+    plan file in the terminal's editor, sharing) are refused; `/plan` with attachments is refused
+    (send `/plan`, then the message with them), so nothing attached is dropped.
+  - **`/rewind`** (and `/checkpoint`, `/undo`): rewind from the message, as before.
+  - **`/resume`** (and `/continue`): the Sessions list is shown (`AppState::json_instead`), with
+    a line saying to open the session from there.
+  - **`/theme`**: Settings › Appearance opens (Chat follows Switch's theme; Claude Code's own has
+    nothing to colour in a JSON tab).
+  - **`/vim`**: Chat's box has no Vim mode. **Others**: "This command needs the terminal".
+  The picker in a JSON tab lists `/plan` (with the version's list or before it) and leaves out
+  the refused ones (before the list: the fixed ones). Terminal tabs are unchanged. Goals, nudges
+  and handovers write their text directly (`say_text`, a launch's first message), never through
+  this path. Tested (`view/chat/stream/tests.rs`, `commands.rs`): `/plan` writes only the mode
+  request; `/plan <text>` writes the text once after the success reply, at once in plan mode, and
+  puts the line back on a refusal or no answer; the refused ones send nothing and keep the line;
+  `/resume` shows the Sessions list and `/theme` opens Appearance; aliases and listed commands
+  still go as text; a terminal tab's menu and commands are untouched; the JSON menu's marks.
+  **Never tried in the running app.**
 - **Stop keeps the texts of the messages it may cancel with its request** (review, 2026-12-02):
   the recorded order is the same as for a cancel (`stop.jsonl` lines 54-55: the queued message's
   `cancelled` frame, then the Stop's reply listing it), so looking the text up in the session's

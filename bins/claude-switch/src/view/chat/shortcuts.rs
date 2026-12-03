@@ -303,11 +303,46 @@ impl AppState {
             self.end_chat_recall();
         }
         self.term_woke(cx);
+        if self.json_instead(&line, from_editor) {
+            return self.arm_chat_tick(cx);
+        }
         let Some(tab) = self.tabs.shown_mut() else { return };
         if let Some(confirm) = Self::prepare_slash(tab, cx.now(), &line, from_editor) {
             self.dialog = Some(confirm);
         }
         self.arm_chat_tick(cx);
+    }
+
+    /// A JSON tab's `/resume` or `/theme`, which Claude Code refuses there: Switch's own Sessions
+    /// list or theme setting opens instead, nothing is sent, and the line stays in the box with a
+    /// word on what to use. Whether it was one.
+    pub(super) fn json_instead(&mut self, line: &str, from_editor: bool) -> bool {
+        let Some(tab) = self.tabs.shown_mut() else { return false };
+        let Some(instead) = super::stream::instead(tab, line) else { return false };
+        if let Some(pane) = tab.pane.as_mut() {
+            let chat = &mut pane.chat;
+            chat.commands.open = false;
+            let line = line.trim_matches(' ');
+            if from_editor && !chat.editor_locked() && chat.editor.text != line {
+                chat.recall.end();
+                chat.editor.set(line.to_owned());
+                chat.editor.move_to(line.len(), false);
+            }
+            chat.refused(
+                match instead {
+                    super::stream::Instead::Sessions => super::stream::RESUME_FROM_LIST,
+                    super::stream::Instead::Appearance => super::stream::THEME_IN_SETTINGS,
+                },
+                None,
+            );
+        }
+        match instead {
+            super::stream::Instead::Sessions => self.show_sessions(),
+            super::stream::Instead::Appearance => {
+                self.dialog = Some(crate::dialogs::settings(self, Some("Appearance")))
+            }
+        }
+        true
     }
 
     pub(super) fn prepare_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) -> Option<Dialog> {

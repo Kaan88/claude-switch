@@ -432,6 +432,8 @@ fn a_terminal_only_command_is_refused_and_others_go_as_text() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
     AppState::submit_slash(tab(&mut app), Instant::now(), "/vim", false);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(VIM_NONE));
+    AppState::submit_slash(tab(&mut app), Instant::now(), "/logout", false);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(TERMINAL_ONLY));
     AppState::submit_slash(tab(&mut app), Instant::now(), "/rewind", false);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(REWIND_FROM_MESSAGE));
@@ -2245,4 +2247,216 @@ fn a_one_off_json_opening_that_cannot_be_one_opens_through_the_terminal_and_says
     // `try_open_stream_tab` alone: `open_tab` would go on to start a terminal.
     assert!(app.try_open_stream_tab(&l, Some(&session), Some("main")).is_none());
     assert_eq!(app.streams.json_once, Some(JsonOnce::Terminal(MARKS_READ_ONLY)));
+}
+
+/// The version's command list as 2.1.333 gives it (in part), then the turn its `init` opened ends.
+fn offer_commands(app: &mut AppState, fake: &Fake) {
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["first"],"slash_commands":["clear","context","doctor","effort","usage","probe-skill"],"terminal_slash_commands":["doctor"]}}"#
+    ));
+    end_turn(fake);
+    drain(app);
+}
+
+/// The permission mode requests written since the last look, by id.
+fn mode_requests(fake: &Fake) -> (Vec<(String, String)>, Vec<String>) {
+    let mut modes = Vec::new();
+    let mut said = Vec::new();
+    for o in fake.take_sent() {
+        match o {
+            Outgoing::Request { request_id, body: Request::SetPermissionMode { mode } } => {
+                modes.push((request_id, mode))
+            }
+            Outgoing::Say { content: Content::Text(t), .. } => said.push(t),
+            _ => {}
+        }
+    }
+    (modes, said)
+}
+
+/// What the user typed, as Enter hands it on: in the box, then the command.
+fn type_slash(app: &mut AppState, line: &str) {
+    let chat = &mut tab(app).pane.as_mut().unwrap().chat;
+    chat.editor.set(line.to_owned());
+    AppState::submit_slash(tab(app), Instant::now(), line, true);
+}
+
+#[test]
+fn plan_asks_for_plan_mode_like_the_chip_and_sends_no_message() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    report_mode(&mut app, &fake, "default");
+    type_slash(&mut app, "/plan");
+    let (modes, said) = mode_requests(&fake);
+    assert_eq!(modes.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["plan"]);
+    assert!(said.is_empty(), "nothing typed reaches Claude Code: it refuses /plan as text");
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("", None), "the box is free, as after a send");
+    reply(&mut app, &fake, &modes[0].0, r#"{"mode":"plan"}"#);
+    report_mode(&mut app, &fake, "plan");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Plan");
+    assert!(mode_requests(&fake).1.is_empty(), "the reply sends nothing either");
+    type_slash(&mut app, "/plan");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(PLAN_ALREADY));
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
+    // Held as the chip is: while the main conversation asks, nothing goes.
+    fake.push(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#);
+    drain(&mut app);
+    report_mode(&mut app, &fake, "default");
+    type_slash(&mut app, "/plan");
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/plan", Some(Reason::Approval.label())));
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn plan_with_text_sends_the_text_once_plan_mode_was_accepted_and_gives_it_back_otherwise() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    report_mode(&mut app, &fake, "default");
+    type_slash(&mut app, "/plan fix the login bug");
+    let (modes, said) = mode_requests(&fake);
+    assert_eq!(modes.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["plan"]);
+    assert!(said.is_empty(), "the text waits for Claude Code's answer");
+    type_slash(&mut app, "/plan again");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(PLAN_WAITING));
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.set(String::new());
+    reply(&mut app, &fake, &modes[0].0, r#"{"mode":"plan"}"#);
+    assert_eq!(mode_requests(&fake), (Vec::new(), vec!["fix the login bug".to_owned()]), "once, as plain text");
+    drain(&mut app);
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
+
+    // Already in plan mode: the text goes at once, with no request.
+    report_mode(&mut app, &fake, "plan");
+    type_slash(&mut app, "/plan and the tests");
+    assert_eq!(mode_requests(&fake), (Vec::new(), vec!["and the tests".to_owned()]));
+
+    // Refused: nothing is sent and the line is back in the box with the reason.
+    report_mode(&mut app, &fake, "default");
+    type_slash(&mut app, "/plan refactor it");
+    let id = mode_requests(&fake).0.remove(0).0;
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"mode unavailable"}}}}"#
+    ));
+    drain(&mut app);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/plan refactor it", Some(MODE_REFUSED)));
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
+
+    // `/plan open` stays in the box.
+    type_slash(&mut app, "/plan open");
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/plan open", Some(PLAN_OPEN)));
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
+    // Attachments are kept, with the line.
+    tab(&mut app).pane.as_mut().unwrap().chat.chips.push(super::super::Chip::Path("C:/notes.txt".into()));
+    type_slash(&mut app, "/plan");
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error, chat.chips.len()), ("/plan", Some(PLAN_ATTACHMENTS), 1));
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn commands_claude_code_refuses_in_json_mode_are_not_sent_and_stay_in_the_box() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    // Before the version's list: the recorded ones and their aliases.
+    for (line, why) in [
+        ("/vim", VIM_NONE),
+        ("/rewind", REWIND_FROM_MESSAGE),
+        ("/undo", REWIND_FROM_MESSAGE),
+        ("/resume abc", RESUME_FROM_LIST),
+        ("/continue", RESUME_FROM_LIST),
+        ("/theme", THEME_IN_SETTINGS),
+        ("/login", TERMINAL_ONLY),
+    ] {
+        type_slash(&mut app, line);
+        let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+        assert_eq!((chat.editor.text.as_str(), chat.error), (line, Some(why)), "{line}");
+    }
+    assert!(says(&fake).is_empty());
+    // After it: a built-in it does not list is refused as Claude Code refuses it; a listed one,
+    // an alias of a listed one and a skill go as text.
+    offer_commands(&mut app, &fake);
+    fake.take_sent();
+    for line in ["/help", "/status", "/doctor"] {
+        type_slash(&mut app, line);
+        let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+        assert_eq!((chat.editor.text.as_str(), chat.error), (line, Some(TERMINAL_ONLY)), "{line}");
+    }
+    assert!(says(&fake).is_empty());
+    for line in ["/context", "/cost", "/probe-skill x", "/effort low"] {
+        AppState::submit_slash(tab(&mut app), Instant::now(), line, false);
+    }
+    let sent: Vec<String> = says(&fake).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(sent, ["/context", "/cost", "/probe-skill x", "/effort low"]);
+}
+
+#[test]
+fn resume_and_theme_open_switchs_own_list_and_setting_and_send_nothing() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let id = tab(&mut app).id;
+    type_slash(&mut app, "/theme");
+    tab(&mut app).pane.as_mut().unwrap().chat.error = None;
+    assert!(app.json_instead("/theme", true));
+    assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Settings(_))), "Settings opens");
+    assert_eq!(app.settings_category, Some("Appearance"));
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/theme", Some(THEME_IN_SETTINGS)));
+    app.dialog = None;
+    assert!(app.json_instead("/resume", true));
+    assert!(app.tabs.active.is_none() && !app.tabs.workers, "the Sessions list is shown");
+    let chat = &app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/resume", Some(RESUME_FROM_LIST)));
+    app.tabs.active = Some(id);
+    assert!(!app.json_instead("/context", true));
+    assert!(!app.json_instead("/plan", true), "Switch's /plan is the mode request, not a view");
+    assert!(says(&fake).is_empty());
+}
+
+#[test]
+fn a_terminal_tab_keeps_its_commands_and_its_menu() {
+    let mut app = super::super::tests::demo();
+    assert!(tab(&mut app).stream.is_none());
+    for line in ["/plan", "/resume", "/theme", "/vim"] {
+        assert!(!app.json_instead(line, true), "{line}");
+        assert_eq!(super::instead(tab(&mut app), line), None);
+    }
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    let listed: Vec<&str> =
+        chat.commands.matches("/", &[]).into_iter().map(|i| chat.commands.catalog[i].name.as_str()).collect();
+    for name in ["plan", "resume", "theme", "vim", "rewind"] {
+        assert!(listed.contains(&name), "{name} in a terminal tab's menu");
+    }
+}
+
+#[test]
+fn a_json_tabs_menu_lists_plan_and_not_what_claude_code_refuses() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let listed = |app: &mut AppState| -> Vec<String> {
+        let chat = &tab(app).pane.as_ref().unwrap().chat;
+        chat.commands.matches("/", &[]).into_iter().map(|i| chat.commands.catalog[i].name.clone()).collect()
+    };
+    let before = listed(&mut app);
+    assert!(before.iter().any(|n| n == "plan"), "before the version's list");
+    for name in ["rewind", "resume", "theme", "vim", "login", "logout"] {
+        assert!(!before.iter().any(|n| n == name), "{name} is hidden before the version's list");
+    }
+    offer_commands(&mut app, &fake);
+    assert_eq!(listed(&mut app), ["clear", "context", "effort", "plan", "probe-skill", "usage"]);
+}
+
+#[test]
+fn plan_with_text_and_no_answer_gives_the_line_back_and_sends_nothing() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    report_mode(&mut app, &fake, "default");
+    type_slash(&mut app, "/plan later");
+    assert_eq!(mode_requests(&fake).0.len(), 1);
+    drain_at(&mut app, Instant::now() + std::time::Duration::from_secs(600));
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/plan later", Some(NO_REPLY)));
+    assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
 }

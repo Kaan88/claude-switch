@@ -2,6 +2,7 @@
 //! gate and the notices, from the stream's [`Session`] instead of the terminal's screen. Stream
 //! tabs branch off here, before any terminal code; the terminal-driven path is not touched.
 
+use super::commands::JsonCommand;
 use super::{Gate, Reason};
 use crate::cc_update::CcUpdate;
 use crate::tabs::{CliRename, Tab};
@@ -37,13 +38,21 @@ const TERMINAL_ONLY: &str = "This command needs the terminal; it is not availabl
 /// `/rewind` typed: JSON mode rewinds from the message itself (`question::rewind::stream`).
 const REWIND_FROM_MESSAGE: &str =
     "In JSON mode, rewind from the message itself: Rewind under it, or \"Rewind to here…\" in its right-click menu.";
+/// `/resume` typed: Switch opens the Sessions list instead (`AppState::json_instead`).
+pub(super) const RESUME_FROM_LIST: &str =
+    "In JSON mode, open another session from the Sessions list; /resume is not available here.";
+/// `/theme` typed: Switch opens its own theme setting instead (`AppState::json_instead`).
+pub(super) const THEME_IN_SETTINGS: &str =
+    "Chat follows Switch's own theme: Settings › Appearance › Theme. /theme is not available in JSON mode.";
+const VIM_NONE: &str = "Chat's box has no Vim mode; /vim is not available in JSON mode.";
+/// `/plan open` and `/plan share` show the plan file in the terminal's editor or share it.
+const PLAN_OPEN: &str = "Opening or sharing the plan needs the terminal; /plan alone turns plan mode on.";
+const PLAN_ALREADY: &str = "Already in plan mode.";
+const PLAN_ATTACHMENTS: &str = "/plan takes no attachments in JSON mode: send /plan, then your message with them.";
+const PLAN_WAITING: &str = "Plan mode is being turned on; send again once Claude Code answers.";
 const ENDED: &str = "Claude Code ended.";
 const STARTING: &str = "Starting Claude Code…";
 const CONTROL: &str = "The message has a control character Claude Code cannot take.";
-
-/// The built-in commands 2.1.333 does not offer in JSON mode (Stage 0: "isn't available in this
-/// environment"), besides the ones it lists as `terminal_slash_commands`.
-const NOT_HEADLESS: [&str; 6] = ["rewind", "login", "logout", "resume", "theme", "vim"];
 
 impl super::Chat {
     /// A line in the composer's notice from the stream tab's window side (`stream_tab`).
@@ -137,6 +146,7 @@ impl Drained {
 pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, updates: &CcUpdate) -> Drained {
     let Tab { stream, pane, attention, term, session, resume_id, program_title, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return Drained::default() };
+    pane.chat.commands.json_tab();
     if st.waiting.is_some() {
         return Drained::default();
     }
@@ -250,6 +260,13 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 }
                 pane.chat.refused(NOT_STARTED_IN_TIME, None);
             }
+            Event::NoReply { what: PERMISSION_MODE } if st.plan_then.is_some() => {
+                // `/plan <text>`'s mode got no answer: its line goes back, nothing is sent.
+                if let Some((_, line, _)) = st.plan_then.take() {
+                    put_back(&mut pane.chat, line);
+                }
+                pane.chat.refused(NO_REPLY, None);
+            }
             Event::NoReply { what: "stop" } => pane.chat.refused(NO_STOP_REPLY, None),
             // Asked by Switch alone: no answer leaves the Ultracode entry as it was.
             Event::NoReply { what: SETTINGS } | Event::Replied { what: SETTINGS, .. } => {}
@@ -260,6 +277,17 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
             Event::Rewound { request_id, what, result } => {
                 super::question::rewind::stream_reply(st, pane, now, &request_id, what, result);
                 pane.model.poll();
+            }
+            Event::Replied { request_id, what: PERMISSION_MODE, ok }
+                if st.plan_then.as_ref().is_some_and(|(id, ..)| *id == request_id) =>
+            {
+                let Some((_, line, text)) = st.plan_then.take() else { continue };
+                if ok {
+                    plan_text(st, pane, text, now);
+                } else {
+                    put_back(&mut pane.chat, line);
+                    pane.chat.refused(MODE_REFUSED, None);
+                }
             }
             Event::Replied { what: AUTO_MODE, ok: false, .. } => pane.chat.refused(AUTO_REFUSED, None),
             Event::Replied { what: PERMISSION_MODE, ok: false, .. } => pane.chat.refused(MODE_REFUSED, None),
@@ -274,6 +302,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 put_back(&mut pane.chat, texts.join("\n\n"))
             }
             Event::Ended { .. } => {
+                if let Some((_, line, _)) = st.plan_then.take() {
+                    put_back(&mut pane.chat, line);
+                }
                 if pane.chat.json_refusal.is_none() {
                     pane.chat.refused(ENDED, None);
                 }
@@ -558,8 +589,9 @@ pub(super) fn stop(tab: &mut Tab, now: Instant) -> bool {
     false
 }
 
-/// A slash command, sent as message text (Claude Code runs it). One the running version keeps
-/// for the terminal is refused with its reason.
+/// A slash command, sent as message text (Claude Code runs it). One Claude Code refuses in JSON
+/// mode is not sent: `/plan` asks for plan mode as the mode chip does, the others are refused with
+/// what to use instead, and the line stays in the box (docs/JSON-MODE.md, "Slash commands").
 pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
     if not_started(tab) {
         return;
@@ -568,10 +600,13 @@ pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) 
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
     let chat = &mut pane.chat;
     let name = line.trim_start_matches('/').split_whitespace().next().unwrap_or("");
-    if name == "rewind" {
-        return chat.refused(REWIND_FROM_MESSAGE, None);
+    let offered = (!st.session.slash_commands.is_empty()).then_some(st.session.slash_commands.as_slice());
+    match super::commands::json_command(name, offered) {
+        Some(JsonCommand::Plan) => return plan(st, pane, now, line, from_editor),
+        Some(JsonCommand::Refused(command)) => return chat.refused(refused_text(command), None),
+        None => {}
     }
-    if NOT_HEADLESS.contains(&name) || st.session.terminal_slash_commands.iter().any(|c| c == name) {
+    if st.session.terminal_slash_commands.iter().any(|c| c == name) {
         return chat.refused(TERMINAL_ONLY, None);
     }
     match st.session.say(new_uuid(), Content::Text(line.to_owned()), now) {
@@ -582,6 +617,106 @@ pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) 
             st.flush();
         }
         Err(hold) => chat.refused(refusal(&st.session, hold), None),
+    }
+}
+
+/// What the composer says for a command Claude Code refuses in JSON mode.
+fn refused_text(command: &str) -> &'static str {
+    match command {
+        "rewind" => REWIND_FROM_MESSAGE,
+        "resume" => RESUME_FROM_LIST,
+        "theme" => THEME_IN_SETTINGS,
+        "vim" => VIM_NONE,
+        _ => TERMINAL_ONLY,
+    }
+}
+
+/// The Switch window's own stand-in for a typed command in a JSON tab: the Sessions list for
+/// `/resume`, the theme setting for `/theme`. Nothing is sent and nothing else changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Instead {
+    Sessions,
+    Appearance,
+}
+
+/// Whether `line` in this tab is a command Switch answers with one of its own views.
+pub(super) fn instead(tab: &Tab, line: &str) -> Option<Instead> {
+    let st = tab.stream.as_ref()?;
+    let name = line.trim().strip_prefix('/')?.split_whitespace().next()?;
+    let offered = (!st.session.slash_commands.is_empty()).then_some(st.session.slash_commands.as_slice());
+    match super::commands::json_command(name, offered)? {
+        JsonCommand::Refused("resume") => Some(Instead::Sessions),
+        JsonCommand::Refused("theme") => Some(Instead::Appearance),
+        _ => None,
+    }
+}
+
+/// `/plan` in a JSON tab: Claude Code answers "/plan isn't available in this environment." to the
+/// text, so Switch asks for plan mode by `set_permission_mode`, with the mode chip's checks. As in
+/// the terminal (2.1.335's `/plan`: `[open|<description>]`), text after it is a message asked in
+/// plan mode: it goes as an ordinary message once Claude Code accepted the mode (its reply), as
+/// Claude Code's own `/plan` does for a remote session; a refusal or no answer puts the line back.
+fn plan(
+    st: &mut crate::stream_tab::StreamTab,
+    pane: &mut crate::view::Pane,
+    now: Instant,
+    line: &str,
+    from_editor: bool,
+) {
+    let chat = &mut pane.chat;
+    if let Some(hold) = st.session.hold() {
+        return chat.refused(refusal(&st.session, hold), None);
+    }
+    let text = line.trim().trim_start_matches('/').split_once(char::is_whitespace).map_or("", |(_, t)| t.trim());
+    if matches!(text, "open" | "share") {
+        return chat.refused(PLAN_OPEN, None);
+    }
+    // Attachments are not dropped: Send clears them with the box.
+    if !chat.chips.is_empty() {
+        return chat.refused(PLAN_ATTACHMENTS, None);
+    }
+    if st.plan_then.is_some() {
+        return chat.refused(PLAN_WAITING, None);
+    }
+    let text = text.to_owned();
+    if st.session.mode.as_deref() == Some("plan") {
+        if text.is_empty() {
+            return chat.refused(PLAN_ALREADY, None);
+        }
+        if from_editor {
+            chat.submitted();
+        }
+        return plan_text(st, pane, text, now);
+    }
+    let id = st.session.request(Request::SetPermissionMode { mode: "plan".into() }, now);
+    if !text.is_empty() {
+        st.plan_then = Some((id, line.trim().to_owned(), text));
+    }
+    if from_editor {
+        chat.submitted();
+    }
+    st.flush();
+}
+
+/// `/plan <text>`'s text, once plan mode is on: an ordinary message of the user's, as Send writes
+/// it. Refused (an identity loss, the end) it goes back into the box.
+fn plan_text(st: &mut crate::stream_tab::StreamTab, pane: &mut crate::view::Pane, text: String, now: Instant) {
+    let session = pane.pinned_id().map(str::to_owned);
+    let entered =
+        (!st.session.at_rest()).then(|| (text.clone(), pane.model.chat.generation, super::goal::transcript_end(pane)));
+    let chat = &mut pane.chat;
+    match st.session.say(new_uuid(), Content::Text(text.clone()), now) {
+        Ok(()) => {
+            if let Some((text, generation, at)) = entered {
+                chat.note_entered(&text, session.as_deref(), generation, at);
+            }
+            st.flush();
+            sync_queued(chat, &st.session);
+        }
+        Err(hold) => {
+            put_back(chat, text);
+            chat.refused(refusal(&st.session, hold), None);
+        }
     }
 }
 

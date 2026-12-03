@@ -201,6 +201,9 @@ pub struct StreamTab {
     pub owner_recorded: Option<String>,
     /// The command list last given to Chat's picker (`init.slash_commands`).
     pub offered: Vec<String>,
+    /// `/plan <text>` asked for plan mode: the request's id, the line as typed (back into the box
+    /// on a refusal) and the text, sent once Claude Code accepted the mode.
+    pub plan_then: Option<(String, String, String)>,
     /// Claude Code's next-prompt suggestions are shown (Settings › Chat; the process was started
     /// with them on, and the setting is still on).
     pub suggestions: bool,
@@ -258,6 +261,7 @@ impl StreamTab {
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
+            plan_then: None,
             suggestions: false,
             once: false,
         }
@@ -283,6 +287,7 @@ impl StreamTab {
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
+            plan_then: None,
             suggestions: false,
             once: false,
         }
