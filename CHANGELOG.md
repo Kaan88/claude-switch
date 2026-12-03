@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.15 (2026-12-03)
 
 - **No more flashing cards while Claude works.** A card that said "✗ 0 permissions denied" no
   longer flashes over the message box each time a shell command runs for a few seconds. Run in
