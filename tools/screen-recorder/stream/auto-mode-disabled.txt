@@ -1,6 +1,6 @@
 # Disable Auto for this process only. The chip's request is refused in Plan.
 #: args --settings {"permissions":{"disableAutoMode":"disable"}}
-request initialize {}
+requestx initialize {}
 need control_response/success 30000
 request get_settings {}
 need control_response 10000

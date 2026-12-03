@@ -1,7 +1,7 @@
 # Stop from a client that declared no per-task stops, without spare_background_tasks: does it
 # end a background shell? Against the terminal's Esc. Two or three requests.
 #: args --model haiku --allowedTools Bash(sleep:*)
-request initialize {}
+requestx initialize {}
 need control_response 30000
 say m1 Run the Bash command "sleep 301" with run_in_background set to true, then reply with exactly the word started and stop.
 expect result 120000

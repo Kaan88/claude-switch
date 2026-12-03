@@ -123,10 +123,13 @@ enum Op {
         file: String,
         text: String,
     },
-    /// A control request: `request SUBTYPE {fields}`; its id is kept as `$req`.
+    /// A control request: `request SUBTYPE {fields}`; its id is kept as `$req`. One the app sends
+    /// goes as the app writes it, and fields the app writes otherwise end the run; `requestx`
+    /// sends it as the script has it, on purpose (an exploration), and notes that.
     Request {
         subtype: String,
         fields: String,
+        own: bool,
     },
     /// A raw line, with `$label` replaced by the label's uuid.
     Raw(String),
@@ -208,10 +211,11 @@ fn parse_script(text: &str) -> Result<Vec<Op>, String> {
                 let (file, text) = rest.split_once(' ').unwrap_or((&rest, ""));
                 Op::Picture { label, file: file.to_owned(), text: unescape(text) }
             }
-            "request" => {
+            "request" | "requestx" => {
                 let subtype = word();
                 let fields = word();
-                Op::Request { subtype, fields: if fields.is_empty() { "{}".into() } else { fields } }
+                let fields = if fields.is_empty() { "{}".into() } else { fields };
+                Op::Request { subtype, fields, own: op == "requestx" }
             }
             "raw" => Op::Raw(rest.to_owned()),
             "expect" | "need" => {
@@ -473,7 +477,7 @@ impl Run {
                     ]);
                     self.say(label, content, None)?
                 }
-                Op::Request { subtype, fields } => {
+                Op::Request { subtype, fields, own } => {
                     self.request_n += 1;
                     let id = format!("req_{}_{}", self.request_n, &uuid()[..8]);
                     self.labels.insert("req".into(), id.clone());
@@ -482,15 +486,32 @@ impl Run {
                         _ => return Err(format!("request {subtype}: fields are not a JSON object")),
                     };
                     request.insert("subtype".into(), Value::String(subtype.clone()));
-                    // As the app writes it when the app has this request with these fields;
-                    // otherwise (an exploratory request) as the script says, and noted.
-                    let line = match app_request(&request) {
-                        Some(body) => wire::encode(&Outgoing::Request { request_id: id, body }),
-                        None => {
+                    // As the app writes it. One the app never sends, or one the script sends in
+                    // its own form on purpose (`requestx`), as the script says, and noted. A
+                    // request the app sends, written otherwise by mistake, ends the run: the
+                    // recording would pass for a line the app does not send (review 2,
+                    // 2026-12-03).
+                    let script_form = |request: Map<String, Value>| {
+                        json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+                    };
+                    let line = match (app_request(&request), own) {
+                        (_, true) => {
+                            self.note(&format!("request {subtype}: written as the script has it (requestx)"));
+                            script_form(request)
+                        }
+                        (AppForm::App(body), false) => {
+                            wire::encode(&Outgoing::Request { request_id: id.clone(), body })
+                        }
+                        (AppForm::NotSent, false) => {
                             self.note(&format!(
                                 "request {subtype}: not one the app sends; written as the script has it"
                             ));
-                            json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+                            script_form(request)
+                        }
+                        (AppForm::Differs, false) => {
+                            return Err(format!(
+                                "request {subtype}: the app writes it with other fields; use requestx to send it as the script has it"
+                            ));
                         }
                     };
                     self.write(&line)?
@@ -968,9 +989,43 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
+/// What the app makes of a script's `request` object.
+#[derive(Debug, PartialEq)]
+enum AppForm {
+    /// The app's request that writes exactly these fields (checked by encoding it and comparing).
+    App(Request),
+    /// A subtype the app never sends.
+    NotSent,
+    /// A subtype the app sends, but never with these fields.
+    Differs,
+}
+
+fn app_request(request: &Map<String, Value>) -> AppForm {
+    match request.get("subtype").and_then(Value::as_str) {
+        Some(subtype) if APP_SUBTYPES.contains(&subtype) => app_body(request).map_or(AppForm::Differs, AppForm::App),
+        _ => AppForm::NotSent,
+    }
+}
+
+/// The subtypes of the requests the app sends (`wire::Request`; Send now is an `interrupt`).
+const APP_SUBTYPES: [&str; 12] = [
+    "initialize",
+    "interrupt",
+    "cancel_async_message",
+    "stop_task",
+    "background_tasks",
+    "set_permission_mode",
+    "set_model",
+    "rename_session",
+    "mcp_status",
+    "get_settings",
+    "rewind_files",
+    "rewind_conversation",
+];
+
 /// The app's request for a script's `request` object, when the app has one that writes exactly
-/// these fields (checked by encoding it and comparing); `None` for one the app never sends.
-fn app_request(request: &Map<String, Value>) -> Option<Request> {
+/// these fields; `None` otherwise.
+fn app_body(request: &Map<String, Value>) -> Option<Request> {
     let text = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_owned);
     let texts = |key: &str| -> Option<Vec<String>> {
         request.get(key)?.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
@@ -1027,16 +1082,55 @@ mod tests {
         };
         assert_eq!(
             app_request(&map(r#"{"perTaskStopAffordance":true,"subtype":"initialize"}"#)),
-            Some(Request::Initialize)
+            AppForm::App(Request::Initialize)
         );
         assert_eq!(
             app_request(&map(
                 r#"{"for_user_message_uuids":["u1"],"cancel_queued":true,"spare_background_tasks":true,"subtype":"interrupt"}"#
             )),
-            Some(Request::Interrupt { turn: vec!["u1".into()], spare_background: true, cancel_queued: true })
+            AppForm::App(Request::Interrupt { turn: vec!["u1".into()], spare_background: true, cancel_queued: true })
         );
-        assert_eq!(app_request(&map(r#"{"subtype":"get_context_usage"}"#)), None, "not one the app sends");
-        assert_eq!(app_request(&map(r#"{"subtype":"initialize","hooks":{}}"#)), None, "not with these fields");
+        assert_eq!(app_request(&map(r#"{"subtype":"get_context_usage"}"#)), AppForm::NotSent, "not one the app sends");
+        // One the app sends, with fields it never writes: a mistake, unless the script says so.
+        assert_eq!(app_request(&map(r#"{"subtype":"initialize","hooks":{}}"#)), AppForm::Differs);
+        assert_eq!(app_request(&map(r#"{"subtype":"initialize"}"#)), AppForm::Differs);
+        assert_eq!(app_request(&map(r#"{"subtype":"stop_task"}"#)), AppForm::Differs, "a field missing");
+    }
+
+    /// Every `request` in the stream scripts is one the app never sends or is in the app's own
+    /// form; one sent otherwise on purpose says so (`requestx`). A script that would fail its run
+    /// for a mistaken form fails here first (review 2, 2026-12-03).
+    #[test]
+    fn every_scripts_request_is_the_apps_or_marked_as_its_own() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("stream");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "txt") {
+                continue;
+            }
+            let ops = parse_script(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for op in ops {
+                let Op::Request { subtype, fields, own: false } = op else { continue };
+                // `$label` stands for a uuid or an id the run fills in.
+                let fields = fields.split('$').enumerate().fold(String::new(), |mut out, (n, part)| {
+                    if n == 0 {
+                        out.push_str(part);
+                    } else {
+                        out.push('x');
+                        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_alphanumeric()));
+                    }
+                    out
+                });
+                let Ok(Value::Object(mut request)) = serde_json::from_str::<Value>(&fields) else {
+                    panic!("{}: {subtype}: {fields}", path.display())
+                };
+                request.insert("subtype".into(), Value::String(subtype.clone()));
+                assert_ne!(app_request(&request), AppForm::Differs, "{}: request {subtype} {fields}", path.display());
+                checked += 1;
+            }
+        }
+        assert!(checked > 30, "the scripts were read: {checked}");
     }
 
     #[test]
