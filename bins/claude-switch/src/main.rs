@@ -226,7 +226,11 @@ fn main() {
         .min_size(760.0, 480.0)
         .app_id("claude-switch")
         .dark(state.pal().dark);
-    if let Err(e) = host::run(config, state) {
+    let result = host::run(config, state);
+    // The window is gone; JSON tabs' processes are still being ended (a clean end, then the hang
+    // rule): wait for that, bounded, so none is left running unseen (docs/JSON-MODE.md, "Ending").
+    claude_switch_stream::child::ending::wait(stream_tab::QUIT_WAIT);
+    if let Err(e) = result {
         eprintln!("claude-switch: {e}");
         std::process::exit(1);
     }

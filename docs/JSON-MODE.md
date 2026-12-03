@@ -234,7 +234,13 @@ no identity for rename, goals and handover (`B/resume_tabs.rs:612`).
   - The next `system/init` gives the session id. If it differs from the old one, Switch checks
     the new transcript's `derived-from` record names the old id (seen for `clear`), then follows:
     the tab's id, the mark, the parent link and the saved tab are updated.
-  - No `init` within 10 s, or a `derived-from` that names another session: `Reason::Identity`.
+  - No `init` within 10 s, or a `derived-from` that names another session, or a new transcript
+    that has had lines for 10 s without the record: `Reason::Identity`. (Review, 2026-12-03: that
+    10 s counted from the reset, so a first message sent more than 10 s after `/clear` found the
+    file just made and stopped the tab.)
+  - A reset moves only a running session (idle, in a turn, asked, compacting). Starting, leaving
+    or ended, the phase stays; a new id that follows is then another session's (review,
+    2026-12-03: a leaving tab turned into one that lost its identity 10 s later).
   - This replaces following the live record (`B/view/mod.rs:261-292`, `B/resume_tabs.rs:482-520`)
     and is built in Stage 2, because a typed `/clear` already resets.
 - `identify_tabs` (`B/resume_tabs.rs:482`) does two more things that the stream path keeps: it
@@ -285,7 +291,14 @@ needed before the first JSON tab ships:
     Claude Code's process and then the job's remaining processes that have no window. It never
     ends one with a window, nor a tree that holds one (as built: "Decided while building", "What
     a hang's end may take, made safe").
-  - If Switch itself dies, the pipes close and Claude Code leaves by the clean end. To record.
+  - **Quitting Switch** ends every JSON tab as a closed tab's (Stop, deny what is asked, close
+    stdin, the hang rule after 8 s). The window closes first; Switch's process then waits for
+    those ends, at most 12 s, before it goes (review, 2026-12-03: the end threads died with Switch,
+    so a Claude Code held by a background shell or an unanswered request stayed running unseen,
+    its session still "running"). The job still has no kill-on-close: a program with its own
+    window outlives Switch as it outlives a closed tab.
+  - If Switch itself dies, the pipes close and Claude Code leaves by the clean end, except with a
+    background shell or an unanswered request (Stage 0, item 12). Nothing ends those then.
   - To record first: what each kind of end leaves running in both engines, so the two can be
     compared.
 - **Closing a tab** asks while a turn or background work runs, as today (`ask_close_tab`). On
@@ -497,7 +510,9 @@ Rules it holds:
 - An `Ask` moves the phase to `Asking` until it is answered or cancelled. No answer means the
   tool does not run.
 - **No stale asks.** A `result`, a Stop's reply and a reset drop the asks of the main
-  conversation. An ask from a background agent (`agent_id`) stays until answered or cancelled.
+  conversation. A Stop's reply drops only the asks of the turn it stopped: those asked when it was
+  sent and those that came while that turn ran (review, 2026-12-03: a reply that came late, after
+  the next turn had asked something, dropped that request unanswered). An ask from a background agent (`agent_id`) stays until answered or cancelled.
   The process ending drops all. A click on a dropped ask sends nothing. To record: whether the
   CLI sends `control_cancel_request` in these cases itself.
 - A reset follows "Identity" in section 2.
@@ -505,7 +520,21 @@ Rules it holds:
   is not repeated by itself. A reply that comes later is still matched to it (as built:
   "Decided while building").
 - `Malformed` on a `can_use_tool`: with a `request_id` the card offers only Deny and "Open in
-  terminal"; without one the notice says Claude Code asked something Chat could not read.
+  terminal"; without one the notice says Claude Code asked something Chat could not read. A line
+  over the cap keeps its first and last 64 KiB, so a request's id is still found there (a
+  permission request is then denied-only, another request refused). A `result` Chat cannot read
+  still ends the turn, as an error, with the notice (review, 2026-12-03: these had no card and no
+  word, and the turn waited).
+- **The process's end gives back what Claude Code had not taken** (review, 2026-12-03): the
+  messages held while starting, and those written but not started by a turn (queued, or not
+  confirmed yet), go back into the box before any draft, as a Stop's cancelled ones do. A message a
+  turn started with is in the conversation already; Switch's own (a goal's reminder, a handover's
+  step) are not the user's. Their bubbles go.
+- **After `initialize` got no answer in its time** a Send is refused with its reason and the text
+  stays in the box (before, later Sends were held with no word). A late answer still starts the
+  tab.
+- **A launch's first message (a handover's) goes first**, then what the user typed while the
+  process started.
 
 ### The child
 
@@ -521,7 +550,14 @@ Rules it holds:
 - Line cap: 64 MiB (a `Write` request holds the whole file). A longer line is skipped to its end
   and reported as `Malformed { why: "too large" }`. After parsing, only `Ask.input` is kept, and
   only until it is answered.
-- `leave()` closes stdin; `kill()` follows the hang rule of section 2.
+- `leave()` closes stdin; `kill()` follows the hang rule of section 2. `kill()` never waits on the
+  window's thread: it asks the process to end and leaves the rest (waiting for it, the windowless
+  programs) to a thread of its own; the thread that ends a closed tab waits (`kill_and_wait`).
+- A thread waits on the process itself and wakes the window when it ends (review, 2026-12-03): the
+  end of stdout can come before the process is gone, or never (a program it started holds the
+  pipe), and a tab at rest looked at nothing by itself, so a Send went to a dead pipe.
+- The reader gives its line buffer back after a line over 1 MiB, and hands each line over with
+  its size for the protocol log.
 
 ```rust
 pub trait Link {                 // what a tab holds; Child and Fake implement it
@@ -1527,7 +1563,8 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   tests use it).
 - **After a reset, a new transcript not written yet proves nothing**: sending goes on (the `init`
   named the new id), and the `derived-from` check runs once the file has lines. Only a record
-  naming another session, or a file with lines and no record 10 s after the reset, stops sending.
+  naming another session, or a file that has had lines for 10 s with no record, stops sending
+  (review, 2026-12-03: counted from the reset before).
 - **The saved `engine` never overrides the setting**: with the setting on "Through the terminal"
   every tab reopens through the terminal, as before JSON mode (the setting off must change
   nothing). With JSON on, a row saved as `terminal` stays a terminal, and a row saved in the

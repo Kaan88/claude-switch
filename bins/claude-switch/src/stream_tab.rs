@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 
 /// How long a clean end may take before what is left is ended (docs/JSON-MODE.md, "Ending").
 pub const LEAVE_WAIT: Duration = Duration::from_secs(8);
+/// How long Switch, its window closed, waits at quit for its JSON tabs' processes to be gone:
+/// the clean end's wait, then the hang rule (docs/JSON-MODE.md, "Ending").
+pub const QUIT_WAIT: Duration = Duration::from_secs(12);
 /// After a reset, how long the new transcript may exist without naming the old session in its
 /// `derived-from` record before the tab stops sending.
 pub const DERIVED_WAIT: Duration = Duration::from_secs(10);
@@ -122,6 +125,26 @@ pub struct Derived {
     pub old: String,
     pub new: String,
     pub since: Instant,
+    /// When the new transcript was first seen with lines: the wait for its record counts from
+    /// then, not from the reset (review, 2026-12-03: a first message sent more than 10 s after
+    /// `/clear` found the file just made and stopped the tab at once).
+    pub lines_since: Option<Instant>,
+}
+
+impl Derived {
+    /// What the new transcript says of the old session: `Some(true)` when its `derived-from`
+    /// names it, `Some(false)` when it names another, or the file has had lines for
+    /// [`DERIVED_WAIT`] without the record; `None` while it cannot tell yet.
+    pub fn verdict(&mut self, record: Option<Vec<String>>, has_lines: bool, now: Instant) -> Option<bool> {
+        match record {
+            Some(ids) => Some(ids.iter().any(|id| id.eq_ignore_ascii_case(&self.old))),
+            None if has_lines => {
+                let since = *self.lines_since.get_or_insert(now);
+                (now.duration_since(since) >= DERIVED_WAIT).then_some(false)
+            }
+            None => None,
+        }
+    }
 }
 
 pub struct StreamTab {
@@ -136,6 +159,8 @@ pub struct StreamTab {
     pub first: Option<String>,
     /// The process's end was seen and handled.
     pub ended: bool,
+    /// The thread that ends the process (a closed tab's, or every tab's at quit) was started.
+    end_started: bool,
     /// stdin was closed at this moment: past [`LEAVE_WAIT`] the rest is ended.
     pub leaving: Option<Instant>,
     /// When the session's timers are next looked at without news from the process.
@@ -192,6 +217,7 @@ impl StreamTab {
             closed_requests: None,
             first,
             ended: false,
+            end_started: false,
             leaving: None,
             next_check: None,
             waiting: None,
@@ -213,6 +239,7 @@ impl StreamTab {
             closed_requests: None,
             first,
             ended: false,
+            end_started: false,
             leaving: None,
             next_check: None,
             waiting: Some(Box::new(Waiting { spawn, folder, asked: false })),
@@ -278,26 +305,36 @@ impl StreamTab {
     }
 }
 
-impl Drop for StreamTab {
-    /// The tab was closed (closing asks first while a turn runs, as for any running tab): Stop,
-    /// deny what is asked, close stdin, and end what is left after [`LEAVE_WAIT`] (a background
-    /// shell keeps Claude Code from leaving; Stage 0). If the window itself is closing, the pipes
-    /// close and Claude Code leaves by itself (Stage 0: 0.9 s at rest).
-    fn drop(&mut self) {
-        if self.ended || self.waiting.is_some() {
+impl StreamTab {
+    /// Ends the process as a closed tab's: Stop, deny what is asked, close stdin, and end what is
+    /// left after [`LEAVE_WAIT`] (a background shell or an unanswered request keeps Claude Code
+    /// from leaving; Stage 0), on a thread that quitting Switch waits for
+    /// (`claude_switch_stream::child::ending`), so that quitting never leaves Claude Code and its
+    /// shells running unseen (review, 2026-12-03). Once.
+    pub fn end(&mut self) {
+        if self.ended || self.waiting.is_some() || self.end_started {
             return;
         }
+        self.end_started = true;
         self.leave(Instant::now());
         let link = self.link.clone();
-        let _ = std::thread::Builder::new().name("claude stream end".into()).spawn(move || {
+        claude_switch_stream::child::ending::spawn("claude stream end", move || {
             let end = Instant::now() + LEAVE_WAIT;
             while Instant::now() < end && link.running() {
                 std::thread::sleep(Duration::from_millis(100));
             }
             if link.running() {
-                link.kill();
+                link.kill_and_wait();
             }
         });
+    }
+}
+
+impl Drop for StreamTab {
+    /// The tab was closed (closing asks first while a turn runs, as for any running tab), or the
+    /// window is going: [`StreamTab::end`].
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -1004,16 +1041,13 @@ impl AppState {
                 st.owner_recorded = Some(named.clone());
                 let _ = claude_switch_core::launch::record_verified_owner(&roots, &named, &account);
             }
-            let Some(derived) = st.derived.clone() else { continue };
+            let Some(derived) = st.derived.as_mut() else { continue };
             let Ok(acct) = claude_switch_core::account(&self.config, &account) else { continue };
             let path = crate::view::handover_transcript(&acct.cli_dir, &cwd, &derived.new);
-            let verdict = match derived_from(&path) {
-                Some(ids) => Some(ids.iter().any(|id| id.eq_ignore_ascii_case(&derived.old))),
-                // A transcript with lines but no record past the wait does not come from the old
-                // session; no transcript yet proves nothing either way.
-                None if has_lines(&path) && now.duration_since(derived.since) >= DERIVED_WAIT => Some(false),
-                None => None,
-            };
+            // A transcript with lines but no record past the wait does not come from the old
+            // session; no transcript yet proves nothing either way.
+            let verdict = derived.verdict(derived_from(&path), has_lines(&path), now);
+            let derived = derived.clone();
             match verdict {
                 Some(true) => {
                     st.derived = None;
@@ -1174,6 +1208,40 @@ mod tests {
         .unwrap();
         assert_eq!(derived_from(&path), Some(vec!["a".to_owned(), "b".to_owned()]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wait for the new transcript's `derived-from` record counts from when it first has
+    /// lines, not from the reset: a first message sent long after `/clear` found the file just
+    /// made, before its record, and stopped the tab for good (review, 2026-12-03).
+    #[test]
+    fn the_derived_from_wait_counts_from_the_first_lines() {
+        let reset = Instant::now();
+        let mut d = Derived { old: "old".into(), new: "new".into(), since: reset, lines_since: None };
+        assert_eq!(d.verdict(None, false, reset + Duration::from_secs(60)), None, "no lines yet: nothing to tell");
+        let first = reset + Duration::from_secs(60);
+        assert_eq!(d.verdict(None, true, first), None, "lines, the record may still come");
+        assert_eq!(d.verdict(None, true, first + DERIVED_WAIT / 2), None);
+        assert_eq!(d.verdict(Some(vec!["OLD".into()]), true, first + DERIVED_WAIT / 2), Some(true));
+        assert_eq!(d.verdict(None, true, first + DERIVED_WAIT), Some(false), "lines and no record past the wait");
+        assert_eq!(d.verdict(Some(vec!["other".into()]), true, first), Some(false));
+    }
+
+    /// Ending a tab (closed, or every tab at quit) closes stdin on a thread that quitting waits
+    /// for, and only once (review, 2026-12-03: at quit the thread died with Switch, and a Claude
+    /// Code that did not leave by itself stayed running unseen).
+    #[test]
+    fn ending_a_tab_is_waited_for_at_quit_and_happens_once() {
+        let fake = Arc::new(claude_switch_stream::fake::Fake::new());
+        let link: Arc<dyn Link + Sync> = fake.clone();
+        let mut st = StreamTab::new(link, Some("s1".into()), None);
+        st.end();
+        assert!(fake.was_left(), "stdin closed");
+        assert!(claude_switch_stream::child::ending::wait(Duration::from_secs(5)), "the end thread is done");
+        assert!(!fake.was_killed(), "it left by itself: nothing is ended");
+        fake.take_sent();
+        st.end();
+        drop(st);
+        assert!(fake.take_sent().is_empty(), "once");
     }
 
     #[test]

@@ -20,6 +20,9 @@ const NO_STOP_REPLY: &str = "Claude Code did not answer Stop in time; press Stop
 /// unless the user sends it again (a late answer still starts the tab).
 const NOT_STARTED_IN_TIME: &str = "Claude Code has not answered since it was started, so nothing was sent; your message is back in the box. Wait, or close the tab and open the session again.";
 const UNCONFIRMED: &str = "Claude Code did not confirm a message.";
+/// After the `initialize` timeout a Send is not held with no word: it stays in the box.
+const NOT_ANSWERED: &str = "Claude Code has not answered since it was started, so nothing was sent; your message stays in the box. Wait, or close the tab and open the session again.";
+const UNREADABLE: &str = "Claude Code wrote something Chat could not read. If it seems to wait, Stop, or close the tab and open the session again.";
 const CANNOT_ANSWER: &str =
     "Claude Code asked something Chat cannot answer; it was declined. Stop, or use the terminal.";
 const ELICITATION: &str =
@@ -90,6 +93,11 @@ pub(super) fn gate(session: &Session) -> (Gate, Option<Reason>) {
     }
 }
 
+/// Why a message was refused, in the composer's words.
+fn refusal(session: &Session, hold: Hold) -> &'static str {
+    if hold == Hold::Starting && session.start_overdue() { NOT_ANSWERED } else { hold_text(hold) }
+}
+
 fn hold_text(hold: Hold) -> &'static str {
     match hold {
         Hold::Starting | Hold::Resetting => STARTING,
@@ -137,8 +145,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
     let mut rename = None;
     st.flush();
     let mut events = Vec::new();
-    for line in st.link.drain() {
-        st.log.incoming(&line, 0);
+    for (line, bytes) in st.link.drain_sized() {
+        st.log.incoming(&line, bytes);
         events.extend(st.session.feed(line, now));
         changed = true;
     }
@@ -169,14 +177,13 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                     st.leave(now);
                 } else {
                     super::mcp_warning::on_model(pane, st, &mut tab.mcp_warned);
-                    // The version is taken: what was said while starting goes now, after it.
-                    st.session.accept(now);
+                    // The version is taken: a launch's first message (a handover's) goes now, then
+                    // what the user said while starting.
+                    let first = st.first.take().map(|first| (new_uuid(), Content::Text(first)));
+                    st.session.accept_with(now, first);
                     // Claude Code's own Ultracode, for the effort menu and chip (asked again after
                     // each turn: `/effort ultracode` ends as one).
                     st.session.request(Request::GetSettings, now);
-                    if let Some(first) = st.first.take() {
-                        let _ = st.session.say(new_uuid(), Content::Text(first), now);
-                    }
                 }
             }
             Event::Asked { request_id } => {
@@ -206,7 +213,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 program_title.clear();
                 // The new transcript's `derived-from` must name the old session (`stream_tab`).
                 if let Some(old) = old {
-                    st.derived = Some(crate::stream_tab::Derived { old, new: new.clone(), since: now });
+                    st.derived =
+                        Some(crate::stream_tab::Derived { old, new: new.clone(), since: now, lines_since: None });
                 }
                 if pane.follow_reset(&new) {
                     // Same child, fresh transcript. A job can report before identity verification
@@ -221,6 +229,10 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 }
             }
             Event::IdentityLost { .. } => pane.chat.refused(IDENTITY, None),
+            Event::Unreadable { .. } => {
+                pane.chat.refused(UNREADABLE, None);
+                attention.signal(attended);
+            }
             Event::Refused { subtype, .. } => {
                 pane.chat.refused(if subtype == "elicitation" { ELICITATION } else { CANNOT_ANSWER }, None);
                 attention.signal(attended);
@@ -466,7 +478,7 @@ pub(super) fn send(tab: &mut Tab, now: Instant) {
             st.flush();
             sync_queued(chat, &st.session);
         }
-        Err(hold) => chat.refused(hold_text(hold), None),
+        Err(hold) => chat.refused(refusal(&st.session, hold), None),
     }
 }
 
@@ -523,7 +535,7 @@ pub(crate) fn rename(tab: &mut Tab, now: Instant, rename: &CliRename) -> bool {
 /// A message of Switch's own (a goal's reminder), written as it is. Whether it went.
 pub(crate) fn say_text(tab: &mut Tab, now: Instant, text: String) -> bool {
     let Some(st) = tab.stream.as_mut() else { return false };
-    if st.waiting.is_some() || st.session.say(new_uuid(), Content::Text(text), now).is_err() {
+    if st.waiting.is_some() || st.session.say_own(new_uuid(), Content::Text(text), now).is_err() {
         return false;
     }
     st.flush();
@@ -565,7 +577,7 @@ pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) 
             }
             st.flush();
         }
-        Err(hold) => chat.refused(hold_text(hold), None),
+        Err(hold) => chat.refused(refusal(&st.session, hold), None),
     }
 }
 

@@ -124,10 +124,49 @@ fn a_hung_child_is_killed_with_what_it_started_without_a_window() {
     child.leave();
     std::thread::sleep(Duration::from_millis(500));
     assert!(child.running(), "it does not leave by itself");
-    child.kill();
+    // The end thread's kill: done when it returns, what it started without a window too.
+    child.kill_and_wait();
     assert!(!child.running());
-    let gone = wait_for(|| !alive(grandchild.unwrap()), 5);
-    assert!(gone, "the windowless program it started is ended too");
+    assert!(!alive(grandchild.unwrap()), "the windowless program it started is ended too");
+}
+
+/// A process that ends while a program it started holds its stdout gives no end of stream, and a
+/// tab at rest looked at nothing by itself: the next Send went to a dead pipe (review,
+/// 2026-12-03). The process's end wakes the window by itself.
+#[test]
+fn the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let child = Child::spawn(
+        &fake(&["spawn", "nowindow"]),
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .expect("starts");
+    // The sleeper it started, which inherited its stdout (not the console's host).
+    let mut grandchild = None;
+    assert!(wait_for(
+        || {
+            grandchild = grandchild.or_else(|| {
+                child
+                    .tree()
+                    .into_iter()
+                    .find(|p| Some(*p) != child.pid() && image(*p).eq_ignore_ascii_case("fake-claude.exe"))
+            });
+            grandchild.is_some()
+        },
+        10
+    ));
+    child.drain();
+    let before = wakes.load(Ordering::SeqCst);
+    let pid = child.pid().unwrap().to_string();
+    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+    assert!(wait_for(|| wakes.load(Ordering::SeqCst) > before, 5), "the end wakes the window");
+    assert!(child.has_news() && !child.running());
+    assert!(alive(grandchild.unwrap()), "its program still holds the pipe");
+    child.kill_and_wait();
+    assert!(!alive(grandchild.unwrap()));
 }
 
 #[test]
@@ -146,8 +185,9 @@ fn a_hung_childs_windowless_orphan_whose_shell_exited_is_ended_too() {
         10,
     );
     assert!(found, "the shell exited and left its program running");
+    // The window's kill: asked, not waited for; its end and the orphan's follow.
     child.kill();
-    assert!(!child.running());
+    assert!(wait_for(|| !child.running(), 5));
     let gone = wait_for(|| !alive(orphan.unwrap()), 5);
     if !gone {
         let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &orphan.unwrap().to_string()]).output();

@@ -6,6 +6,8 @@
   longer flashes over the message box each time a shell command runs for a few seconds. Run in
   background stays on the command's own line, and the card offers it only when that line is out
   of view.
+- The denied-permissions count no longer shows twice for a moment under the Run in background
+  card.
 
 - **A handover no longer moves you to another tab.** A handover that continues in place now runs
   in its own tab while you keep working in the tab you are in; a queued handover also starts
@@ -14,6 +16,30 @@
 - In-place handovers in terminal and JSON tabs now keep Ultracode as you set it. The handover
   goes straight into the cleared session as its first message. A handover into a new tab still
   starts with Ultracode off.
+
+In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON)", off by default):
+
+- **Quitting Switch ends Claude Code in JSON tabs.** Before, Claude Code could keep running out of
+  sight after Switch closed, with a background shell or an unanswered request. Switch now closes
+  its window and ends those as it does for a closed tab, which can take up to 12 seconds.
+- **A message is never lost when Claude Code ends.** If Claude Code ends before it takes a message
+  (one sent while it started, or one waiting behind a running turn), the text goes back into the
+  message box, before anything you typed since.
+- If Claude Code does not answer when it starts, Send now keeps your message in the box and says
+  why. Before, the message waited with no notice.
+- When Claude Code ends by itself, the tab now says so at once. Before, the next message could go
+  to a program that had already ended.
+- A handover's first message now goes before anything you typed while the new tab started.
+- When Claude asks two questions or makes two calls in one message, each card now shows and
+  answers its own call. Before, the card could show the second command under the first title, or
+  answer the first question with the second question's text.
+- A request Chat cannot read, even a very large one, now shows a card or a notice. Before, the
+  turn could wait with nothing on screen.
+- Stopping a turn no longer drops the next turn's request without answering it.
+- After `/clear`, a first message sent more than 10 seconds later no longer stops the tab with
+  "Claude Code named another session".
+- "Rewind to here…" on a prompt with large pictures reads that prompt faster and with less
+  memory.
 
 ## 0.1.14 (2026-12-03)
 

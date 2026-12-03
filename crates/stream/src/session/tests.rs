@@ -653,3 +653,127 @@ fn get_settings_says_whether_ultracode_is_on_and_can_be() {
     assert!(events.iter().filter(|e| matches!(e, Event::TurnEnded { error: false, .. })).count() >= 2);
     assert!(s.at_rest());
 }
+
+/// A message the user sent is never lost with the process (review, 2026-12-03): held while
+/// starting, or written and not taken by a turn yet, it comes back for the box when the process
+/// ends; one a turn started with is in the conversation, and Switch's own are not the user's.
+#[test]
+fn the_end_gives_back_what_claude_code_had_not_taken() {
+    // Ended while starting: the held message comes back.
+    let mut s = Session::new(Some("s1".into()));
+    s.take_outbox();
+    s.say("u1".into(), Content::Text("typed while starting".into()), t0()).unwrap();
+    let events = s.ended(Some(1));
+    assert_eq!(events, [Event::PutBack { texts: vec!["typed while starting".into()] }, Event::Ended { code: Some(1) }]);
+    assert!(s.sent().is_empty() && s.queued().next().is_none(), "no bubble is left with a dead Cancel");
+    // Ended in a turn: the queued messages come back, the started one and Switch's own do not.
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.say("u2".into(), Content::Text("queued".into()), t0()).unwrap();
+    s.say_own("u3".into(), Content::Text("a goal's reminder".into()), t0()).unwrap();
+    s.say("u4".into(), Content::Text("confirmed queued".into()), t0()).unwrap();
+    s.feed(parse(&lifecycle("u4", "queued")), t0());
+    let events = s.ended(None);
+    assert_eq!(events[0], Event::PutBack { texts: vec!["queued".into(), "confirmed queued".into()] });
+    assert!(s.sent().is_empty());
+    // Ended at rest with nothing on its way: nothing to give back.
+    let mut s = ready("s1");
+    assert_eq!(s.ended(Some(0)), [Event::Ended { code: Some(0) }]);
+}
+
+/// After `initialize` got no answer in time, a message is not held with no word: it is refused,
+/// so it stays in the box (review, 2026-12-03). A late answer still starts the session.
+#[test]
+fn a_start_with_no_answer_holds_nothing_new() {
+    let mut s = Session::new(Some("s1".into()));
+    let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+    s.say("u1".into(), Content::Text("before".into()), t0()).unwrap();
+    assert!(!s.start_overdue());
+    s.tick(t0() + REPLY_TIME * 7);
+    assert!(s.start_overdue());
+    assert_eq!(s.say("u2".into(), Content::Text("after".into()), t0()), Err(Hold::Starting));
+    assert_eq!(s.take_held(), ["before"]);
+    s.feed(parse(&reply(&request_id, r#"{"claude_code_version":"2.1.333"}"#)), t0());
+    assert!(!s.start_overdue());
+    s.accept(t0());
+    assert!(s.say("u3".into(), Content::Text("now".into()), t0()).is_ok());
+}
+
+/// A handover's first message opens the conversation: what the user typed while starting goes
+/// after it (review, 2026-12-03).
+#[test]
+fn a_launchs_first_message_goes_before_what_was_typed_while_starting() {
+    let mut s = Session::new(Some("s1".into()));
+    let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+    s.say("typed".into(), Content::Text("typed while starting".into()), t0()).unwrap();
+    s.feed(parse(&reply(&request_id, r#"{"claude_code_version":"2.1.333"}"#)), t0());
+    s.accept_with(t0(), Some(("first".into(), Content::Text("read the handover".into()))));
+    let order: Vec<String> = s
+        .take_outbox()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Say { uuid, .. } => Some(uuid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["first", "typed"]);
+    let sent: Vec<(&str, bool)> = s.sent().iter().map(|m| (m.uuid.as_str(), m.own)).collect();
+    assert_eq!(sent, [("first", true), ("typed", false)]);
+}
+
+/// A Stop's reply drops the requests of the turn it stopped, never one the next turn asked: a
+/// late reply came after that and dropped it unanswered (review, 2026-12-03).
+#[test]
+fn a_late_stop_reply_leaves_the_next_turns_request_asked() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    s.feed(parse(ASK), t0());
+    let stop = s.stop(t0()).unwrap();
+    s.tick(t0() + STOP_REPLY_TIME);
+    s.feed(parse(&result("s1", &["u1"])), t0());
+    assert!(s.ask("r1").is_none(), "the result dropped the stopped turn's request");
+    s.say("u2".into(), Content::Text("next".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u2"])), t0());
+    s.feed(parse(&ASK.replace("r1", "r3")), t0());
+    let events = s.feed(parse(&reply(&stop, r#"{"still_queued":[],"cancelled":[]}"#)), t0());
+    assert!(!events.iter().any(|e| matches!(e, Event::AskGone { .. })), "{events:?}");
+    assert!(s.ask("r3").is_some());
+    assert_eq!(s.hold(), Some(Hold::Asked));
+    // A request that came while the Stop was on its way is the stopped turn's: dropped.
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("first".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    let stop = s.stop(t0()).unwrap();
+    s.feed(parse(ASK), t0());
+    let events = s.feed(parse(&reply(&stop, r#"{"still_queued":[],"cancelled":[]}"#)), t0());
+    assert!(events.contains(&Event::AskGone { request_id: "r1".into() }), "{events:?}");
+}
+
+/// A reset only moves a running session: a leaving one stays leaving (review, 2026-12-03).
+#[test]
+fn a_reset_while_leaving_keeps_the_tab_leaving() {
+    let mut s = ready("s1");
+    s.leave();
+    s.feed(parse(r#"{"type":"conversation_reset","session_id":"s1","trigger":"clear"}"#), t0());
+    assert_eq!(s.phase(), Phase::Leaving);
+    assert!(s.tick(t0() + RESET_TIME * 2).is_empty());
+    assert_eq!(s.hold(), Some(Hold::Leaving));
+}
+
+/// A request Chat could not read and cannot answer by its id, and a turn's end it could not
+/// read, are said, and the turn does not run for ever (review, 2026-12-03).
+#[test]
+fn an_unreadable_request_or_turn_end_is_said() {
+    let mut s = ready("s1");
+    s.say("u1".into(), Content::Text("go".into()), t0()).unwrap();
+    s.feed(parse(&init("s1", &["u1"])), t0());
+    let events = s.feed(parse(r#"{"type":"control_request","request":{"subtype":"can_use_tool"}}"#), t0());
+    assert_eq!(events, [Event::Unreadable { name: "control_request".into() }]);
+    let events = s.feed(parse(r#"{"type":"result","session_id":"s1"}"#), t0());
+    assert!(events.contains(&Event::TurnEnded { error: true, reason: Some("unreadable".into()) }), "{events:?}");
+    assert!(events.contains(&Event::Unreadable { name: "result".into() }));
+    assert!(s.turn().is_none());
+    assert_eq!(s.phase(), Phase::Idle);
+}

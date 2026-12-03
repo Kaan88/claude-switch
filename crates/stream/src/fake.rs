@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 pub struct Fake {
-    lines: Mutex<Vec<Incoming>>,
+    lines: Mutex<Vec<(Incoming, usize)>>,
     sent: Mutex<Vec<Outgoing>>,
     state: Mutex<FakeState>,
 }
@@ -26,7 +26,7 @@ impl Fake {
 
     /// A line as the CLI would write it.
     pub fn push(&self, line: &str) {
-        self.lines.lock().expect("lines").push(parse(line));
+        self.lines.lock().expect("lines").push((parse(line), line.len()));
     }
 
     /// Every line of a fixture (`fixtures/<version>/<name>.jsonl`).
@@ -65,6 +65,10 @@ impl Link for Fake {
     }
 
     fn drain(&self) -> Vec<Incoming> {
+        self.drain_sized().into_iter().map(|(l, _)| l).collect()
+    }
+
+    fn drain_sized(&self) -> Vec<(Incoming, usize)> {
         std::mem::take(&mut *self.lines.lock().expect("lines"))
     }
 
