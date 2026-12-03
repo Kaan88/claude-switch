@@ -289,7 +289,7 @@ impl AppState {
         // Nor while one is continuing in its tab, or an automatic one is being made: a second
         // would give the session two continuations (review C2, 2026-12-03).
         if !history && let Some(why) = self.handover_continuing(&session.id) {
-            self.warn("Handover not started", why.into());
+            self.warn("Handover not started", why);
             return;
         }
         if let Source::Real(roots) = &self.source {
@@ -594,7 +594,7 @@ impl Compact {
         let Some((account, _)) = self.accounts.get(self.account) else { return Err("Choose an account.".into()) };
         // Checked again here: one may have started in its tab since the dialog opened (C2).
         if let Some(why) = st.handover_continuing(&self.session.id) {
-            return Err(why.into());
+            return Err(why);
         }
         let name = if self.new_name.text() == self.suggested_name {
             names::suggest(&self.name)
@@ -667,7 +667,7 @@ impl Compact {
     /// for a Claude handover (the long-text rule names that file).
     fn open_in_opencode(&mut self, st: &mut AppState) -> Result<(), String> {
         if let Some(why) = st.handover_continuing(&self.session.id) {
-            return Err(why.into());
+            return Err(why);
         }
         compact_open::validate_prompt(&self.preview.text)?;
         let saved = match &st.source {

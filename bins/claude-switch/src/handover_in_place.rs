@@ -144,6 +144,9 @@ pub struct Offer {
     pub(crate) put: Option<String>,
     /// The gate entered exactly this text, in that session (`submit_enter_kind`).
     pub(crate) entered: bool,
+    /// The old session's continuation as marked when the offer was made: one marked since (it was
+    /// handed over elsewhere) is not overwritten by this offer's Send.
+    pub(crate) handed_over: Option<String>,
 }
 
 impl Offer {
@@ -371,9 +374,10 @@ impl AppState {
 
     /// Why a second handover of `session` must not start now, if it must not: one is already
     /// continuing in place in a tab (its `/clear` still to come or done, its first message on its
-    /// way), or an automatic one is being made for it. Two would give the session two
-    /// continuations, the second's link overwriting the first's (review C2, 2026-12-03).
-    pub(crate) fn handover_continuing(&self, session: &str) -> Option<&'static str> {
+    /// way), its first message is offered in a tab's message box after it stopped (`Offer`), or
+    /// an automatic one is being made for it. Two would give the session two continuations, the
+    /// second's link overwriting the first's (review C2, 2026-12-03).
+    pub(crate) fn handover_continuing(&self, session: &str) -> Option<String> {
         let of = |id: &str| id.eq_ignore_ascii_case(session);
         let in_place = self.tabs.list.iter().any(|t| {
             t.in_place.as_ref().is_some_and(|job| of(&job.from_session))
@@ -381,12 +385,23 @@ impl AppState {
         });
         if in_place {
             return Some(
-                "A handover of this session is already continuing in its tab. Wait until it has finished or stopped.",
+                "A handover of this session is already continuing in its tab. Wait until it has finished or stopped."
+                    .into(),
             );
+        }
+        // The offer has no time limit while its text stays in the box: say where it is.
+        if let Some(t) =
+            self.tabs.list.iter().find(|t| t.handover_offer.as_ref().is_some_and(|o| of(&o.job.from_session)))
+        {
+            let name = crate::attention::tab_name(self, t);
+            return Some(format!(
+                "A handover of this session is waiting in the message box of the tab \"{name}\". Send it, or clear the box, first."
+            ));
         }
         if self.auto_making_of(session) {
             return Some(
-                "An automatic rollover of this session is being made and continues by itself. Wait until it has finished or stopped.",
+                "An automatic rollover of this session is being made and continues by itself. Wait until it has finished or stopped."
+                    .into(),
             );
         }
         None
@@ -445,7 +460,7 @@ impl AppState {
             return Err("Repair marks.json before starting a handover session.".into());
         }
         if let Some(why) = self.handover_continuing(&session.id) {
-            return Err(why.into());
+            return Err(why);
         }
         if self.recheck_tab_identity(tab).as_deref() != Some(session.id.as_str()) {
             return Err("The tab no longer runs this session, or it could not be verified.".into());
@@ -614,6 +629,21 @@ impl AppState {
             }
         }
         self.in_place_settled(&job);
+        // Stopped only for what its tab behind showed: the summary just saved is the next try's,
+        // as long as the session stays as it saw it (review of C1: no second summary paid for).
+        let kept = blocker.is_some() && !job.saved.as_os_str().is_empty();
+        if let Some((file, stamp)) = job.auto_basis.clone().filter(|_| kept)
+            && let Some(t) = self.tabs.get_mut(tab)
+        {
+            t.auto.kept = Some(crate::auto_handover::Kept {
+                session: job.from_session.clone(),
+                file,
+                stamp,
+                saved: job.saved.clone(),
+                basis: job.basis,
+                names: (job.from_name.clone(), job.name.clone()),
+            });
+        }
         let mut text = failure_text(&reason, &job.saved);
         // `/clear` ran, or may have: an empty session is no use, so the handover's first message
         // waits in the new session's message box for one Send (never sent by itself), now when
@@ -632,9 +662,11 @@ impl AppState {
             }
         }
         if blocker.is_some() {
-            text.push_str(
-                " Switch rolls this tab over by itself again once that is gone, and pays for no summary before.",
-            );
+            text.push_str(if kept {
+                " Switch rolls this tab over by itself again once that is gone, with this handover while the session has not changed since; only then is a new summary made."
+            } else {
+                " Switch rolls this tab over by itself again once that is gone, and pays for no summary before."
+            });
         }
         card.destination = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.pinned_id()).map(str::to_owned);
         card.stop(&text);

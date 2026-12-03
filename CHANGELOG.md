@@ -16,14 +16,17 @@
   starts with Ultracode off.
 - **Handovers in several tabs no longer wait for each other.** Each runs in its own tab at once,
   so one held up in one tab (waiting for you to show it, say) no longer holds every other tab's.
-  A second handover of a session whose handover is still continuing in its tab is refused, with
-  the reason, instead of starting a second continuation.
+  A second handover of a session whose handover is still continuing in its tab, or still waiting
+  in a message box for you to send it, is refused, with the reason, instead of starting a second
+  continuation. When several handovers wait at once, the "Handover waiting" bar always speaks of
+  one that still waits.
 - **An automatic rollover no longer gives up for something you could not see.** Before it pays
   for a summary, it checks the tab for a draft or picture in the message box, a subagent's
   conversation left open, or (after a rollover there stopped for it) the terminal view. While one
   is there it waits, and the tab's mark and a notice say what for. If a rollover in a tab behind
-  still stops for one of these, Switch tries again by itself once it is gone, instead of asking
-  with the dialog from then on.
+  still stops for one of these, Switch tries again by itself once it is gone, with the summary it
+  already made as long as the conversation has not moved on, instead of asking with the dialog
+  from then on.
 - A goal's first message now also waits until the tab's latest records are read, so it cannot go
   into a turn that a background report started a moment earlier.
 - A message sent with **Send now** or **Send anyway** while an effort change was ahead is checked

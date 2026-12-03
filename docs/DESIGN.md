@@ -1588,7 +1588,10 @@ there nothing is paid for: the transcript is read again at the next poll, the ta
 tab in front, a notice naming the session for a tab behind). An automatic in-place handover that
 stops before `/clear` only for one of these in a tab behind (the user, in another tab, could not
 see it) does not turn the tab to asking first: the tab is watched again automatically, the
-notice says so, and the next one waits for that before it is paid for. In the tab in front such a
+notice says so, and the next one waits for that before it is paid for. Its summary, saved, is
+kept for that next try: once nothing holds it, the handover continues with it while the
+session's transcript is still as it saw it (checked before `/clear` as a saved automatic summary
+is), and only a session that changed since gets a new one, paid for. In the tab in front such a
 stop asks with the dialog from then on, as before. Before summarizing unattended, Switch checks for
 background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
 launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
@@ -1929,7 +1932,9 @@ A job held this way after `/clear` for more than five seconds says so until it g
 minimized and with no dialog or menu open; the tab shown in the Chat view; the message box
 clicked; Press Enter in its box), a mark on its tab saying the same, and a tray notice (a click
 shows the tab). If the reason changes while the notice is up, the bar and the mark say the new
-one at once; the tray says each reason once while the notice is up. Only the tab in the terminal
+one at once; the tray says each reason once while the notice is up. The bar is one for the
+window: when the job it speaks of goes on while another is still held, it speaks of that one, and
+it goes only once none is held (review of C3, 2026-12-03). Only the tab in the terminal
 view and Press Enter ask for the tab to be shown, since only there does showing it help.
 
 **Decided (review C3, 2026-12-03): handovers in several tabs run side by side.** Until then a
@@ -1946,9 +1951,14 @@ session is refused instead (below).
 
 A handover of a session is refused while one of it is continuing in place in a tab (from its
 start until its first message was taken or it stopped), or while an automatic one is being made
-for it: from the dialog (it does not open; Make and Continue here are refused if one started
-since), from `compact --open` and `/switch-compact` through the pipe, and by the automatic
-watcher, each saying why. Two would give the session two continuations: the old tab still gets
+for it, or while the first message of one that stopped after its `/clear` waits in a tab's
+message box for one Send (`Offer`): from the dialog (it does not open; Make and Continue here
+are refused if one started since), from `compact --open` and `/switch-compact` through the pipe,
+and by the automatic watcher, each saying why; for an offer, the notice names the tab and says
+to send or clear the waiting message first (it has no time limit, so nothing waits silently),
+and the refusal ends once the box is cleared or the offer is withdrawn. An offer sent after its
+session was marked handed over elsewhere since it was made goes as an ordinary message and
+leaves that continuation as it is. Two would give the session two continuations: the old tab still gets
 its `/clear` and its own summary, and the second's link overwrites the first's (review C2,
 2026-12-03). Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;

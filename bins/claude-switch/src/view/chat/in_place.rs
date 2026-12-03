@@ -458,6 +458,8 @@ impl AppState {
         use crate::handover_in_place::{Offer, Offered};
         let demo = self.source.is_demo();
         let original = self.original_stamp(&job.from_session);
+        // The links were taken back: what the old session is marked handed over to now.
+        let handed_over = self.marks.handed_over_to(&job.from_session).map(str::to_owned);
         let Some(tab) = self.tabs.get_mut(id) else { return Offered::No };
         let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
         if !tab.term.running() && !simulated {
@@ -469,7 +471,7 @@ impl AppState {
         (job.linked, job.seen.entered) = (None, false);
         // What the Send may delete, when that was asked for: the original as it is now (V2-N1).
         job.seen.original = job.seen.original.or(original);
-        let mut offer = Offer { job, since: Instant::now(), expected, put: None, entered: false };
+        let mut offer = Offer { job, since: Instant::now(), expected, put: None, entered: false, handed_over };
         let put = tab.pane.as_mut().and_then(|pane| {
             let pin = pane.pinned_id().filter(|pin| !pin.eq_ignore_ascii_case(&offer.job.from_session))?.to_owned();
             if offer.expected.as_deref().is_some_and(|new| !new.eq_ignore_ascii_case(&pin)) {
@@ -495,7 +497,18 @@ impl AppState {
         let ids: Vec<u64> = self.tabs.list.iter().filter(|t| t.handover_offer.is_some()).map(|t| t.id).collect();
         let mut changed = false;
         let mut notices = Vec::new();
+        if !ids.is_empty() && self.tabs.list.iter().any(|t| t.handover_offer.as_ref().is_some_and(|o| o.entered)) {
+            // Handed over elsewhere since, by another window too: the file is read first.
+            if let Err(e) = self.refresh_marks() {
+                self.error("Could not read session marks", e);
+            }
+        }
         for id in ids {
+            // Handed over elsewhere after the offer was made: its Send must not overwrite that
+            // continuation (a second one, `handedOverTo` replaced; review C2, 2026-12-03).
+            let elsewhere = self.tabs.get(id).and_then(|t| t.handover_offer.as_ref()).is_some_and(|o| {
+                o.entered && self.marks.handed_over_to(&o.job.from_session).map(str::to_owned) != o.handed_over
+            });
             // The original went on after the offer was made: the summary no longer covers it.
             let went_on = self
                 .tabs
@@ -508,6 +521,17 @@ impl AppState {
             let current = tab.resume_id.clone();
             let (Some(pane), Some(offer)) = (tab.pane.as_mut(), tab.handover_offer.as_mut()) else { continue };
             let from = offer.job.from_session.clone();
+            if offer.entered && elsewhere {
+                let job = tab.handover_offer.take().unwrap().job;
+                self.in_place_settled(&job);
+                let text = format!(
+                    "\"{}\" was handed over elsewhere after this handover was offered, so the summary was sent as an ordinary message: the original's continuation stays as it is.",
+                    job.from_name
+                );
+                notices.push((id, job.from_name.clone(), text));
+                changed = true;
+                continue;
+            }
             if offer.entered && went_on {
                 // Sent late, after the original went on elsewhere: it went as an ordinary message.
                 // The original is not marked handed over, keeps its pin and its goal, and is not
@@ -622,13 +646,7 @@ impl AppState {
             job.seen.told.push(why);
             job.seen.alert = true;
         }
-        let state = if job.stage == Stage::Follow { "is waiting for /clear" } else { "was cleared" };
-        let text = format!(
-            "The conversation of \"{}\" {state} and its handover has not been sent yet. {} The handover is saved at {}.",
-            job.from_name,
-            why.remedy(),
-            job.saved.display()
-        );
+        let text = held_text(job, why);
         self.warn(crate::handover_in_place::HELD_TITLE, text);
         true
     }
@@ -645,12 +663,26 @@ impl AppState {
                 changed = true;
             }
         }
-        let noted = self.tabs.list.iter().any(|tab| tab.handover_waiting().is_some());
-        if !noted && self.info.as_ref().is_some_and(|bar| bar.title() == crate::handover_in_place::HELD_TITLE) {
-            self.info = None;
-            changed = true;
+        // The bar is one for every tab: once the job it may describe goes on, it says the next
+        // one still held, if any, so it never speaks of a job that is no longer held (review C3).
+        let Some(bar) = self.info.as_ref().filter(|bar| bar.title() == crate::handover_in_place::HELD_TITLE) else {
+            return changed;
+        };
+        let texts: Vec<String> = self
+            .tabs
+            .list
+            .iter()
+            .filter_map(|tab| tab.in_place.as_ref())
+            .filter_map(|job| Some(held_text(job, job.seen.noted?)))
+            .collect();
+        if texts.iter().any(|text| text == bar.message()) {
+            return changed;
         }
-        changed
+        match texts.into_iter().next() {
+            Some(text) => self.warn(crate::handover_in_place::HELD_TITLE, text),
+            None => self.info = None,
+        }
+        true
     }
 
     /// Why the job's step cannot run now, for a reason that is not Claude Code's: the window
@@ -1045,6 +1077,17 @@ impl AppState {
             }
         }
     }
+}
+
+/// What the "Handover waiting" bar says for a job held for `why`.
+fn held_text(job: &crate::handover_in_place::InPlace, why: crate::handover_in_place::Held) -> String {
+    let state = if job.stage == Stage::Follow { "is waiting for /clear" } else { "was cleared" };
+    format!(
+        "The conversation of \"{}\" {state} and its handover has not been sent yet. {} The handover is saved at {}.",
+        job.from_name,
+        why.remedy(),
+        job.saved.display()
+    )
 }
 
 /// The session the tab followed the CLI to after `/clear`: the pane's pinned ID once it differs
@@ -3597,5 +3640,113 @@ Stale.",
         r.st.ask_compact_for(session, None, false);
         assert!(r.st.dialog.is_none());
         assert!(r.notice().contains("already continuing"), "{}", r.notice());
+    }
+
+    /// Review of C3: two jobs held at once share one bar. Once the one it speaks of goes on, it
+    /// speaks of the other, still held; once none is held, it goes.
+    #[test]
+    fn the_held_bar_always_speaks_of_a_job_that_is_still_held() {
+        use crate::handover_in_place::HELD_TITLE;
+        let mut r = Real::new("two-held");
+        let now = Instant::now();
+        r.tab().apply_live_identity(Some(NEW));
+        let b = r.second(OTHER);
+        for (id, name) in [(r.id, "Alpha"), (b, "Bravo")] {
+            let mut job = job(Stage::Prompt, now);
+            job.from_name = name.into();
+            let tab = r.st.tabs.get_mut(id).unwrap();
+            tab.in_place = Some(job);
+            tab.pane.as_mut().unwrap().chat.enabled = false;
+        }
+        r.st.in_place_tick(now);
+        assert!(r.st.in_place_tick(now + HELD_NOTE));
+        assert!(r.notice().contains("Bravo"), "{}", r.notice());
+        // Bravo's handover is over: the bar speaks of Alpha's, which still waits.
+        r.st.tabs.get_mut(b).unwrap().in_place = None;
+        assert!(r.st.in_place_tick(now + HELD_NOTE));
+        assert_eq!(r.st.info.as_ref().map(|bar| bar.title()), Some(HELD_TITLE));
+        assert!(r.notice().contains("Alpha"), "{}", r.notice());
+        assert!(!r.st.in_place_tick(now + HELD_NOTE), "said once");
+        // Alpha's too: the bar goes.
+        r.tab().in_place = None;
+        r.st.in_place_tick(now + HELD_NOTE);
+        assert!(r.st.info.as_ref().is_none_or(|bar| bar.title() != HELD_TITLE));
+    }
+
+    /// Review of C1: the summary of a rollover that stopped only for a draft in its tab behind is
+    /// kept, and the next try continues with it while the session has not moved past it; only a
+    /// session that changed since gets a new (paid) summary.
+    #[test]
+    fn a_rollover_stopped_by_a_draft_behind_goes_on_later_with_the_summary_it_paid_for() {
+        use crate::handover_in_place::CLEAR_WAIT;
+        for changed in [false, true] {
+            let now = Instant::now();
+            let (mut r, file) = Real::auto(&format!("kept-summary-{changed}"), now);
+            list_old(&mut r);
+            let other = r.second(OTHER);
+            r.st.tabs.active = Some(other);
+            r.tab().account = Some("main".into());
+            automatic(&mut r.st);
+            catch_up(&mut r.st, r.id);
+            r.chat().editor.set("half a thought".into());
+            assert!(r.st.in_place_tick(now + CLEAR_WAIT));
+            let saved = r.saved();
+            assert_eq!(saved.len(), 1, "the paid summary is saved");
+            assert!(r.notice().contains("with this handover"), "{}", r.notice());
+            assert!(r.tab().auto.kept.is_some());
+            r.chat().editor.set(String::new());
+            if changed {
+                append(&file);
+            }
+            r.st.source = Source::Demo; // The tab's identity is checked as in the demo.
+            r.st.auto_handover_due(r.id, OLD, 96, true);
+            let job = r.tab().in_place.as_ref();
+            if changed {
+                assert!(job.is_none(), "a new summary is made instead (none in the demo)");
+                assert!(r.tab().auto.kept.is_none());
+                continue;
+            }
+            let job = job.expect("it continues with the kept summary");
+            assert_eq!(job.saved, saved[0]);
+            assert!(job.pending_auto.is_none() && job.auto_basis.is_some(), "checked as a saved automatic one");
+            assert!(r.st.toasts.find(|t| t.contains("nothing paid again")).is_some());
+        }
+    }
+
+    /// Review of C2: a stopped handover's first message waiting in a box blocks a second
+    /// handover of its session, saying which tab holds it; once the box is cleared it does not.
+    /// And its Send, after the session was handed over elsewhere, leaves that continuation alone.
+    #[test]
+    fn an_offer_waiting_in_a_box_blocks_a_second_handover_and_never_overwrites_one() {
+        let mut r = Real::new("offer-blocks");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        r.st.in_place_tick(now + FOLLOW_WAIT);
+        assert!(r.st.in_place_tick(now + FOLLOW_WAIT * 2));
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        assert_eq!(r.chat().editor.text, "## Goal\n\nContinue.");
+        let why = r.st.handover_continuing(OLD).expect("refused while the offer waits");
+        assert!(why.contains("message box of the tab") && why.contains("clear the box"), "{why}");
+        // Handed over elsewhere meanwhile (another tab, another window): its Send is a message.
+        r.st.marks.set_handed_over_to(OLD, OTHER);
+        user_sends(&mut r, now);
+        r.st.in_place_tick(now);
+        assert_eq!(r.st.marks.handed_over_to(OLD), Some(OTHER), "not overwritten");
+        assert!(r.st.marks.parent(NEW).is_none());
+        assert!(r.notice().contains("handed over elsewhere"), "{}", r.notice());
+        assert!(r.st.handover_continuing(OLD).is_none(), "the offer is over");
+
+        // Cleared from the box: the refusal ends with it.
+        let mut r = Real::new("offer-cleared");
+        cleared(&mut r, Stage::Follow, now);
+        r.st.in_place_tick(now + FOLLOW_WAIT);
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        assert!(r.st.handover_continuing(OLD).is_some());
+        r.chat().editor.set(String::new());
+        r.st.in_place_tick(now + FOLLOW_WAIT * 2);
+        assert!(r.st.handover_continuing(OLD).is_none());
     }
 }

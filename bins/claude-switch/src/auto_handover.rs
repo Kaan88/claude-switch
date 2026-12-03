@@ -86,6 +86,23 @@ pub struct TabAuto {
     /// The last automatic in-place handover of this session stopped only because the tab showed
     /// its terminal: the next one waits until the tab shows the Chat view again.
     pub(crate) chat_off: Option<String>,
+    /// The summary of an automatic in-place handover that stopped before `/clear` only for what
+    /// its tab behind showed, saved: the next try continues with it while the session's transcript
+    /// is still as it saw it, instead of paying for another.
+    pub(crate) kept: Option<Kept>,
+}
+
+/// A saved automatic summary kept for the next try in its tab (`TabAuto::kept`).
+#[derive(Clone, Debug)]
+pub(crate) struct Kept {
+    pub session: String,
+    /// The session's transcript as the summary saw it.
+    pub file: PathBuf,
+    pub stamp: Stamp,
+    pub saved: PathBuf,
+    pub basis: u64,
+    /// The old session's name and the continuation's.
+    pub names: (String, String),
 }
 
 /// A report can close the last job before coverage is checked. Remember the journal from
@@ -2040,6 +2057,17 @@ impl AppState {
         {
             crate::rollover_hook::forget(&dir, session);
         }
+        // A summary kept from a try that stopped only for what the tab showed: continued with,
+        // if the session is still as it saw it; a session that moved on gets a new one.
+        let kept = t.auto.kept.take().filter(|k| k.session.eq_ignore_ascii_case(session));
+        if automatic
+            && in_place
+            && let Some(kept) = kept.filter(|k| covers(&k.file, k.stamp))
+            && let Ok(text) = std::fs::read_to_string(&kept.saved)
+        {
+            t.auto.note = None;
+            return self.continue_kept(tab, &source, kept, &text);
+        }
         if automatic {
             t.auto.chain.rolled(session, Instant::now());
             let Some(sampled) = t.auto.stamp else { return self.auto_retry(tab, session) };
@@ -2203,6 +2231,28 @@ impl AppState {
             if chat_off {
                 t.auto.chat_off = Some(session.to_owned());
             }
+        }
+    }
+
+    /// Continues in place with a summary kept from an earlier try (`Kept`), checked before
+    /// `/clear` against the transcript as that summary saw it, as a saved automatic one is.
+    fn continue_kept(&mut self, tab: u64, session: &Session, kept: Kept, text: &str) {
+        let Kept { file, stamp, saved, basis, names, .. } = kept;
+        match self.continue_in_place(tab, session, names, text, (saved, basis)) {
+            Ok(()) => {
+                if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+                    job.auto_basis = Some((file, stamp));
+                }
+                self.toast(
+                    "Rollover: continuing with the handover made before, nothing paid again.".into(),
+                    Instant::now(),
+                );
+            }
+            Err(why) => self.auto_failed(
+                tab,
+                &session.id,
+                &format!("The handover made before could not continue in its tab ({}).", why.trim_end_matches('.')),
+            ),
         }
     }
 

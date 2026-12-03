@@ -520,8 +520,8 @@ impl AppState {
         // A second handover of a session whose handover is still continuing in its tab (or being
         // made automatically) would give it two continuations (review C2, 2026-12-03).
         if let Some(why) = self.handover_continuing(&source_id) {
-            self.warn("Handover not started", why.into());
-            return Err(why.into());
+            self.warn("Handover not started", why.clone());
+            return Err(why);
         }
         let account = request.explicit_account.then_some(request.account.as_str());
         let target = request.basis.and_then(|basis| Some((self.in_place_target(&request.session.id, account)?, basis)));

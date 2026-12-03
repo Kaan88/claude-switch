@@ -216,7 +216,7 @@ pub struct Notifications {
     watched_bells: Vec<u64>,
 }
 
-fn tab_name(st: &AppState, tab: &Tab) -> String {
+pub(crate) fn tab_name(st: &AppState, tab: &Tab) -> String {
     tab.rename
         .as_deref()
         .or_else(|| tab.session.as_deref().and_then(|id| st.marks.name(id)))
