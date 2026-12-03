@@ -330,7 +330,16 @@ pub struct Handoff {
     basis: Option<u64>,
 }
 
+/// The request's first line. After an update the command line (Claude Code runs the installed
+/// `claude-switch.exe`) can be a newer version than a window still open: a request is acted on
+/// only when its version is this one, so raise it whenever the request, or anything the window
+/// reads of what the command wrote, changes meaning (`OTHER_VERSION` is said for any other).
 const REQUEST_VERSION: &str = "claude-switch-handover-3";
+/// What every version of the request and of the notices starts with (`background.rs`).
+const PROTOCOL: &str = "claude-switch-handover-";
+pub(crate) const OTHER_VERSION: &str = "This came from another version of Claude Switch: it was updated while this \
+     window was open. Close and reopen Claude Switch (or choose Restart to update), then try again; a handover it \
+     saved is offered when Claude Switch starts again.";
 
 /// The running window's request: the same validated words as the window arguments, one a line.
 pub fn encode_request(request: &Handoff) -> Result<Vec<u8>, String> {
@@ -358,6 +367,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<Handoff, String> {
     let invalid = "Invalid handover request.";
     let text = std::str::from_utf8(bytes).map_err(|_| invalid)?;
     let lines: Vec<&str> = text.split('\n').collect();
+    if lines[0] != REQUEST_VERSION && lines[0].starts_with(PROTOCOL) && lines[0].len() <= 64 {
+        return Err(OTHER_VERSION.into());
+    }
     let [version, id, account, file, agent, name, explicit, basis] = lines[..] else { return Err(invalid.into()) };
     if version != REQUEST_VERSION || !matches!(explicit, "as" | "-") {
         return Err(invalid.into());
@@ -577,6 +589,23 @@ mod tests {
             assert!(decode_request(bad.as_bytes()).is_err(), "{bad:?}");
         }
         assert!(decode_request(b"\xff").is_err());
+        // A request or notice of another version (a newer command line than this window, after an
+        // update) is refused and says why; anything else that is not one is only invalid.
+        for other in [
+            good.replacen(REQUEST_VERSION, "claude-switch-handover-4", 1),
+            good.replacen(REQUEST_VERSION, "claude-switch-handover-2", 1),
+            format!("{good}\nextra").replacen(REQUEST_VERSION, "claude-switch-handover-4", 1),
+            "claude-switch-handover-failed-2\nIt did not work.".to_owned(),
+        ] {
+            assert_eq!(decode_request(other.as_bytes()).err().as_deref(), Some(OTHER_VERSION), "{other:?}");
+        }
+        for invalid in [good.replacen(REQUEST_VERSION, "other-protocol-3", 1), "claude-switch-handover".to_owned()] {
+            assert_eq!(
+                decode_request(invalid.as_bytes()).err().as_deref(),
+                Some("Invalid handover request."),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

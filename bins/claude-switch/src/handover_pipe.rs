@@ -114,6 +114,47 @@ impl Ticket {
     }
 }
 
+/// Requests that wait while Claude Code's update at the start holds new tabs back (a tab opened
+/// meanwhile would start `claude.exe` under its installer), as New session does. Held without
+/// taking their ticket: the pipe thread may still give up on one ([`REPLY_WAIT`]) and tell its
+/// caller it was not opened; once nothing holds, the others are taken, oldest first.
+pub struct Held<T>(Vec<(T, Ticket)>);
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Held(Vec::new())
+    }
+}
+
+impl<T> Held<T> {
+    /// The request to act on now, its ticket taken; None when it is held (`holding`) or the
+    /// pipe thread already gave up on it.
+    pub fn arrive(&mut self, request: T, ticket: Ticket, holding: bool) -> Option<T> {
+        if holding {
+            self.0.push((request, ticket));
+            None
+        } else {
+            ticket.take().then_some(request)
+        }
+    }
+
+    /// Once nothing holds (`holding` false): the held requests still waited for, their tickets
+    /// taken, oldest first; those given up on are dropped.
+    pub fn release(&mut self, holding: bool) -> Vec<T> {
+        if holding {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .filter_map(|(request, ticket)| ticket.take().then_some(request))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// How long the pipe thread still waits once the window has taken a request it gave up on
 /// (inside the caller's own five spare seconds).
 pub const TAKEN_WAIT: Duration = Duration::from_secs(3);
@@ -656,6 +697,28 @@ mod tests {
         let ticket = Ticket::default();
         assert!(ticket.take());
         assert!(!ticket.cancel() && !ticket.take());
+    }
+
+    #[test]
+    fn requests_wait_while_claude_codes_update_holds_and_the_given_up_ones_are_dropped() {
+        let mut held = Held::default();
+        // Nothing holds: acted on at once, its ticket taken (the pipe thread can no longer cancel it).
+        let now = Ticket::default();
+        assert_eq!(held.arrive(1, now.clone(), false), Some(1));
+        assert!(!now.cancel());
+        // The update holds: kept, untaken, so the pipe thread can still give up on one.
+        let (kept, given_up, later) = (Ticket::default(), Ticket::default(), Ticket::default());
+        assert_eq!(held.arrive(2, kept.clone(), true), None);
+        assert_eq!(held.arrive(3, given_up.clone(), true), None);
+        assert_eq!(held.arrive(4, later.clone(), true), None);
+        assert!(given_up.cancel(), "its wait ran out");
+        assert!(held.release(true).is_empty() && !held.is_empty(), "still held");
+        assert_eq!(held.release(false), [2, 4], "oldest first, without the one given up on");
+        assert!(held.is_empty() && !kept.cancel() && !later.cancel());
+        // One the pipe thread gave up on before it arrived is not acted on either.
+        let late = Ticket::default();
+        assert!(late.cancel());
+        assert_eq!(held.arrive(5, late, false), None);
     }
 
     #[test]

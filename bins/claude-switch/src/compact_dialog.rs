@@ -40,6 +40,9 @@ const MORE: u32 = 23;
 const OPTION: u32 = 100;
 const PAGE: usize = 7;
 
+/// Where the window answers a request from the handover channel.
+pub type PipeReply = std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcome, String>>;
+
 #[derive(Default)]
 pub struct Cache {
     pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
@@ -55,6 +58,8 @@ pub struct Cache {
     pub listener: Option<crate::handover_pipe::Listener>,
     /// Why the channel could not be claimed, shown once the window runs.
     pub listen_failed: Option<String>,
+    /// Requests from the channel waiting for Claude Code's update at the start to end.
+    pub held: crate::handover_pipe::Held<(Box<crate::compact_cli::Loaded>, PipeReply)>,
     pub demo: Option<bool>,
     pub demo_long: bool,
     /// Handovers left unopened by an earlier run were looked for (once, after the first scan).

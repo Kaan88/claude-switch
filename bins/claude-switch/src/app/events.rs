@@ -310,6 +310,7 @@ impl AppState {
                 if self.tip.tick(now) | self.toasts.tick(now) | self.field_tick(now) | self.cc_update_tick(now) {
                     cx.request_redraw_all();
                 }
+                self.release_held_handovers(cx);
                 if self.usage_hover_due(now) {
                     cx.request_redraw_all();
                 }
@@ -379,6 +380,7 @@ impl AppState {
         time("restore", || self.restore_tabs_if_always(cx.now()));
         // A New session asked for during Claude Code's update check, once nothing is over the window.
         self.cc_after_event(cx.now());
+        self.release_held_handovers(cx);
         // A sleeping tab this event showed wakes before the frame (`tab_memory`).
         time("wake_wanted", || self.wake_wanted(cx.now()));
         // A key that only typed text is saved by the check below, on its own thread: since 0.1.10
@@ -467,6 +469,7 @@ impl AppState {
                     | self.cc_update_tick(cx.now())
                     | self.cc_after_event(cx.now());
                 let changed = changed | self.open_finished_handover(cx.now());
+                self.release_held_handovers(cx);
                 self.handover_attention(cx);
                 let changed = changed | self.restore_tabs_if_always(cx.now()) | self.wake_wanted(cx.now());
                 let changed = changed | self.offer_unopened_handovers(cx.now());
@@ -500,21 +503,14 @@ impl AppState {
                 self.theme_file(result);
                 cx.request_redraw_all();
             }
-            // `take` claims the request; false when the pipe thread already told the caller it
-            // was not opened, so it is not acted on.
-            Msg::Handover(_, _, ticket) if !ticket.take() => {}
-            Msg::Handover(request, reply, _) => {
-                let result = self.handover_requested(*request);
-                match &result {
-                    Ok(crate::handover_pipe::Outcome::NewTab) => {
-                        self.external_handover_attention(cx, "A handover opened in a new tab.");
-                    }
-                    Ok(_) => self.external_handover_attention(cx, "A handover started in its tab."),
-                    Err(e) => self.external_handover_attention(cx, e),
+            // The ticket claims the request (`Held::arrive`); a request the pipe thread already
+            // gave up on, having told the caller it was not opened, is not acted on. While Claude
+            // Code's update at the start runs, it waits, as New session does.
+            Msg::Handover(request, reply, ticket) => {
+                let holding = self.updates_hold_start();
+                if let Some((request, reply)) = self.compact.held.arrive((request, reply), ticket, holding) {
+                    self.answer_handover(cx, request, reply);
                 }
-                let _ = reply.send(result);
-                cx.request_redraw_all();
-                self.timers(cx);
             }
             Msg::HandoverNotice(notice) => {
                 let text = match notice {
@@ -725,5 +721,36 @@ impl AppState {
             claude_switch_core::compact::release_owner(roots);
         }
         cx.exit();
+    }
+
+    /// Opens a request from the handover channel, its ticket taken, and answers the caller.
+    fn answer_handover(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        request: Box<crate::compact_cli::Loaded>,
+        reply: crate::compact_dialog::PipeReply,
+    ) {
+        let result = self.handover_requested(*request);
+        match &result {
+            Ok(crate::handover_pipe::Outcome::NewTab) => {
+                self.external_handover_attention(cx, "A handover opened in a new tab.");
+            }
+            Ok(_) => self.external_handover_attention(cx, "A handover started in its tab."),
+            Err(e) => self.external_handover_attention(cx, e),
+        }
+        let _ = reply.send(result);
+        cx.request_redraw_all();
+        self.timers(cx);
+    }
+
+    /// The requests held while Claude Code's update at the start ran, once it has ended.
+    fn release_held_handovers(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.compact.held.is_empty() {
+            return;
+        }
+        let holding = self.updates_hold_start();
+        for (request, reply) in self.compact.held.release(holding) {
+            self.answer_handover(cx, request, reply);
+        }
     }
 }
