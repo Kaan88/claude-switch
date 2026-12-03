@@ -1233,7 +1233,9 @@ Built:
   rest: no turn, nothing asked, sent or queued, no handover or goal on its way, and no background
   work (a subagent, a background shell, a task that has not reported); each refusal says which.
 - **The preview first:** `rewind_files` with `dry_run` for the prompt's uuid (read from its
-  transcript line). The card then offers Claude Code's own choices, worded as its rewind screen:
+  transcript line: only the record's `type` and `uuid` are taken, without building the record,
+  which a prompt with pictures makes tens of megabytes, and the chosen prompt's line is read once
+  when it is the newest; review, 2026-12-03). The card then offers Claude Code's own choices, worded as its rewind screen:
   "Restore code and conversation", "Restore conversation", "Restore code" (the code ones only when
   the preview names files Claude Code can restore) and "Never mind", with what changes (+/- and the
   files) and Claude Code's warning. Nothing goes without a click.
@@ -1539,7 +1541,11 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   permission request is drawn so with its Yes (second review, 2026-12-02: a question's Yes
   allowed it with no answers): a question or a plan (`AskUserQuestion`, `ExitPlanMode`), the
   conversation's or a subagent's, is answered only on its own card, the form or the plan, so
-  until that card shows the prompt card says so and offers only No, which declines it. A background row's
+  until that card shows the prompt card says so and offers only No, which declines it. What the
+  card shows (the command, the plan, the questions) and what a click answers with (a question's
+  answers, keyed by its text) come from that same call (review, 2026-12-03: they came from the
+  call pending last, so with two calls in one message the card showed the second call's command
+  under the first's title, and a question was answered with the other one's text). A background row's
   Stop names the task the row was painted for (the painter notes each row's task id), and a
   click painted before the list changed sends nothing.
 - **A subagent's request waits behind the conversation's own card**: the prompt card shows it

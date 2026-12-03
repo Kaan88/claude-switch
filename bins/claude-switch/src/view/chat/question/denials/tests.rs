@@ -282,3 +282,45 @@ fn a_count_of_none_is_never_drawn() {
     draw.card(&mut p, &mut pane.chat, &pane.model, &mut hits);
     assert!(hits.is_empty(), "no strip, no Show, for no denials");
 }
+
+/// Laid out as "Run in background" with the denials' count on its own line over it, then the
+/// offer went onto its command's line in the same frame: the card fell through to the denials'
+/// strip under the line already drawn, "✗ 1 permission denied" twice with a live Show for a frame
+/// (review, 2026-12-03). The card draws what layout chose, or nothing.
+#[test]
+fn the_count_and_the_strip_are_never_drawn_in_one_frame() {
+    let mut f = Live::new();
+    f.denied(20, "Bash", "mkdir probe_d4", DenialKind::Rule);
+    f.call(21, "Bash", "sleep 30", ToolState::Running, None);
+    f.show(BLOCKED_IDLE);
+    f.pass(QUIET * 2);
+    let card = &mut f.chat().question;
+    card.background = Some(super::super::background::Shell {
+        item: ItemId { offset: 21, block: 0 },
+        tool: "Bash".into(),
+        command: "sleep 30".into(),
+    });
+    card.offer_off_line = true;
+    f.app.layout_chat(mdshared_ui::gfx::Rect::new(0.0, 0.0, 1000.0, 800.0));
+    let card = f.card();
+    assert!(card.rect.h > 0.0 && card.denied_row > 0.0 && !card.denials_only, "the count over the offer's card");
+    // The conversation drew the offer on its line in this frame.
+    f.chat().question.offer_off_line = false;
+    let pane = f.tab().pane.as_ref().unwrap();
+    assert_eq!(super::super::body(&pane.chat.question, &pane.model), None);
+    let (now, mut hits) = (f.now, Vec::new());
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(1000, 800);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let pal = mdshared_ui::theme::DARK;
+    let pane = f.tab().pane.as_mut().unwrap();
+    let draw =
+        Draw { pal: &pal, scheme: mdshared_ui::termview::Scheme::from_palette(&pal), hover: None, focused: true, now };
+    draw.card(&mut p, &mut pane.chat, &pane.model, &mut hits);
+    assert!(hits.is_empty(), "no strip under the count's line: {hits:?}");
+    // Laid out again: the strip alone, with its Show.
+    assert_eq!(f.paint(1000.0, 800.0), [Hit::Denials(true)]);
+    let pane = f.tab().pane.as_ref().unwrap();
+    assert_eq!(super::super::body(&pane.chat.question, &pane.model), Some(super::super::Body::Denials));
+    assert_eq!(f.card().denied_row, 0.0);
+}

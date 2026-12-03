@@ -178,15 +178,18 @@ fn preview_key(result: &Result<Value, String>) -> String {
     }
 }
 
-/// The `uuid` of the transcript record at `offset` (an item's id is its line's offset).
+/// The `uuid` of the transcript record at `offset` (an item's id is its line's offset). Read on
+/// the window's thread at a click, so only the record's `type` and `uuid` are taken from it: a
+/// prompt with pictures can be tens of megabytes, which were built into a whole JSON tree for two
+/// strings, twice per click (review, 2026-12-03).
 fn uuid_at(path: &std::path::Path, offset: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(std::io::SeekFrom::Start(offset)).ok()?;
     let mut line = Vec::new();
     // A prompt with pictures can be long; a record past this is not read.
-    std::io::BufReader::new(file.take(64 << 20)).read_until(b'\n', &mut line).ok()?;
-    let value: Value = serde_json::from_slice(&line).ok()?;
-    (value["type"] == "user").then(|| value["uuid"].as_str().map(str::to_owned)).flatten()
+    std::io::BufReader::with_capacity(1 << 16, file.take(64 << 20)).read_until(b'\n', &mut line).ok()?;
+    let (kind, uuid) = claude_switch_core::transcript::record_head(&line)?;
+    (kind == "user").then_some(uuid).flatten()
 }
 
 /// "Rewind to here…" on the prompt at `item` in a JSON tab: the dry run, at rest only.
@@ -201,7 +204,13 @@ pub(super) fn start(tab: &mut Tab, now: Instant, item: ItemId) {
     let newest = newest_prompt(items);
     let behind = behind_compaction(items, item);
     let path = pane.transcript_source.find_file();
-    let ids = path.as_deref().and_then(|path| Some((uuid_at(path, item.offset)?, uuid_at(path, newest?.offset)?)));
+    // The chosen prompt is often the newest: its record is read once.
+    let ids = path.as_deref().and_then(|path| {
+        let target = uuid_at(path, item.offset)?;
+        let newest = newest?;
+        let seen = if newest.offset == item.offset { target.clone() } else { uuid_at(path, newest.offset)? };
+        Some((target, seen))
+    });
     let mut rewind = Rewind {
         prompt: prompt.map(str::to_owned).unwrap_or_default(),
         later: Vec::new(),
