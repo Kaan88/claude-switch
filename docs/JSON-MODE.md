@@ -1174,6 +1174,24 @@ not record it). **Never tried in the running app.**
   know, or a lost identity). The recorder's requests are noted as the session's own under their
   ids, so their replies are read as the app reads them (a Stop's, a cancel's, a Send now's). Every recorded fixture passes (`every_recorded_script_passes_its_
   expectations`), and a recording that lost its request or its lines fails.
+  Since the review of 2026-12-03 the expectations fail when the feature failed, not only when a
+  request was missing: `permission-allow` and `plan` need every call the host allowed to have run
+  without an error (`Allowed`); `permission-deny` and `plan` need every denial's result to be an
+  error carrying its words, a plain No to have stopped its turn and one with a reason to have let
+  the model go on (`Denied`); `question` needs each call's result to name every answer
+  (`Answered`); `picture` needs a turn's result to say "red", the picture's colour (`Says`). Each
+  is read from the recording by the call's `tool_use_id` (`compat::answers`), and a fixture
+  changed to show the feature failing fails (`a_recording_where_the_feature_failed_fails_its_
+  expectations`).
+- **The recorder writes what the app writes** (review, 2026-12-03). Messages, pictures, Allow and
+  Deny, and every request the app sends with those fields go through `wire::encode`; a picture is
+  the text, then the image block, as Chat sends it (the recorder sent the image first). A request
+  the app never sends (`get_context_usage`, `bogus_request`) and the `raw`, `error` and `sayx`
+  forms stay the script's own, and the recorder notes such a request. **Not re-recorded:** the
+  fixtures were made by the older recorder. `picture` is the one whose content differs (its parts'
+  order); every other script's lines differ only in key order. Re-recording `picture`,
+  `permission-allow`, `permission-deny`, `question` and `plan` with the next version would confirm
+  the new expectations against what the app now sends.
 - `recorder names` and `recorder stream-check` (the recorder now depends on the stream crate, as
   the design said).
 - `.github/workflows/cli-compat.yml`: after the screen check, the names (no key; the SDK package

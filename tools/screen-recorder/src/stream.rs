@@ -6,6 +6,7 @@
 //! recorder stream <script> <workdir> <outdir> [claude args...]
 
 use claude_switch_core::{Launch, Place};
+use claude_switch_stream::wire::{self, Answer, Content, Outgoing, Part, Raw, Request};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -435,19 +436,17 @@ impl Run {
         text
     }
 
-    fn say(&mut self, label: &str, content: Value, extra: Option<Value>) -> Result<(), String> {
+    /// A user message, written as the app writes it (`wire::encode`). With `extra` fields (a
+    /// script's `sayx`, which the app never sends) the app's line gets them added at its end.
+    fn say(&mut self, label: &str, content: Content, extra: Option<Value>) -> Result<(), String> {
         let id = uuid();
         if label != "-" {
             self.labels.insert(label.to_owned(), id.clone());
         }
-        let mut message = json!({
-            "type": "user",
-            "message": {"role": "user", "content": content},
-            "parent_tool_use_id": null,
-            "session_id": "",
-            "uuid": id,
-        });
-        if let (Some(Value::Object(extra)), Value::Object(m)) = (extra, &mut message) {
+        let line = wire::encode(&Outgoing::Say { uuid: id, content });
+        let Some(Value::Object(extra)) = extra else { return self.write(&line) };
+        let mut message: Value = serde_json::from_str(&line).map_err(|e| format!("say: {e}"))?;
+        if let Value::Object(m) = &mut message {
             m.extend(extra);
         }
         self.write(&message.to_string())
@@ -457,19 +456,20 @@ impl Run {
         for op in ops {
             self.pump(Duration::from_millis(1));
             match op {
-                Op::Say { label, text } => self.say(label, Value::String(text.clone()), None)?,
+                Op::Say { label, text } => self.say(label, Content::Text(text.clone()), None)?,
                 Op::SayWith { label, extra, text } => {
                     let extra: Value = serde_json::from_str(&self.fill(extra)).map_err(|e| format!("sayx: {e}"))?;
-                    self.say(label, Value::String(text.clone()), Some(extra))?
+                    self.say(label, Content::Text(text.clone()), Some(extra))?
                 }
                 Op::Picture { label, file, text } => {
                     let path = self.workdir.join(file);
                     let bytes =
                         std::fs::read(&path).map_err(|e| format!("picture: could not read {}: {e}", path.display()))?;
                     let media = if file.ends_with(".png") { "image/png" } else { "image/jpeg" };
-                    let content = json!([
-                        {"type": "image", "source": {"type": "base64", "media_type": media, "data": base64(&bytes)}},
-                        {"type": "text", "text": text},
+                    // As the app sends a picture: the text first, then the image block.
+                    let content = Content::Parts(vec![
+                        Part::Text(text.clone()),
+                        Part::Image { media_type: media.into(), data: wire::base64(&bytes) },
                     ]);
                     self.say(label, content, None)?
                 }
@@ -482,8 +482,18 @@ impl Run {
                         _ => return Err(format!("request {subtype}: fields are not a JSON object")),
                     };
                     request.insert("subtype".into(), Value::String(subtype.clone()));
-                    let line = json!({"type": "control_request", "request_id": id, "request": request});
-                    self.write(&line.to_string())?
+                    // As the app writes it when the app has this request with these fields;
+                    // otherwise (an exploratory request) as the script says, and noted.
+                    let line = match app_request(&request) {
+                        Some(body) => wire::encode(&Outgoing::Request { request_id: id, body }),
+                        None => {
+                            self.note(&format!(
+                                "request {subtype}: not one the app sends; written as the script has it"
+                            ));
+                            json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+                        }
+                    };
+                    self.write(&line)?
                 }
                 Op::Raw(text) => {
                     let line = self.fill(text);
@@ -587,37 +597,44 @@ impl Run {
         let ask = self.asks.remove(at);
         let id = ask["request_id"].clone();
         let input = ask["request"]["input"].clone();
-        let body = match how {
-            "allow" => json!({"behavior": "allow", "updatedInput": input}),
+        let raw = |v: &Value| Raw::from_text(&v.to_string()).ok_or_else(|| format!("answer {how}: not JSON"));
+        // Allow and Deny as the app writes them (`wire::encode`); `raw` and `error` are the
+        // script's own, for what the app never sends.
+        let answer = match how {
+            "allow" => Answer::Allow { input: raw(&input)?, grant: Vec::new() },
             "allow-input" => {
                 let input: Value = serde_json::from_str(&self.fill(rest)).map_err(|e| format!("allow-input: {e}"))?;
-                json!({"behavior": "allow", "updatedInput": input})
+                Answer::Allow { input: raw(&input)?, grant: Vec::new() }
             }
+            // A question's answers: the request's input with `answers` added, as the app's card does.
             "allow-merge" => {
                 let extra: Value = serde_json::from_str(&self.fill(rest)).map_err(|e| format!("allow-merge: {e}"))?;
                 let mut input = input;
                 if let (Value::Object(m), Value::Object(extra)) = (&mut input, extra) {
                     m.extend(extra);
                 }
-                json!({"behavior": "allow", "updatedInput": input})
+                Answer::Allow { input: raw(&input)?, grant: Vec::new() }
             }
             "allow-grant" => {
                 let n: usize = rest.trim().parse().map_err(|_| "allow-grant N")?;
-                let grant = ask["request"]["permission_suggestions"][n].clone();
-                json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": [grant]})
+                let grant = raw(&ask["request"]["permission_suggestions"][n])?;
+                Answer::Allow { input: raw(&input)?, grant: vec![grant] }
             }
-            "deny" => json!({"behavior": "deny", "message": unescape(rest)}),
-            "deny!" => json!({"behavior": "deny", "message": unescape(rest), "interrupt": true}),
-            "raw" => serde_json::from_str(&self.fill(rest)).map_err(|e| format!("raw: {e}"))?,
+            "deny" => Answer::Deny { message: unescape(rest), interrupt: false },
+            "deny!" => Answer::Deny { message: unescape(rest), interrupt: true },
+            "raw" => {
+                let body: Value = serde_json::from_str(&self.fill(rest)).map_err(|e| format!("raw: {e}"))?;
+                let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": body}});
+                return self.write(&line.to_string());
+            }
             "error" => {
                 let line = json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": rest}});
                 return self.write(&line.to_string());
             }
             _ => return Err(format!("answer: unknown {how}")),
         };
-        let line =
-            json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": body}});
-        self.write(&line.to_string())
+        let request_id = id.as_str().ok_or("answer: the request has no id")?.to_owned();
+        self.write(&wire::encode(&Outgoing::Answer { request_id, answer }))
     }
 
     fn close(&mut self, wait: Duration) {
@@ -951,18 +968,40 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n =
-            (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
+/// The app's request for a script's `request` object, when the app has one that writes exactly
+/// these fields (checked by encoding it and comparing); `None` for one the app never sends.
+fn app_request(request: &Map<String, Value>) -> Option<Request> {
+    let text = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_owned);
+    let texts = |key: &str| -> Option<Vec<String>> {
+        request.get(key)?.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+    };
+    let flag = |key: &str| request.get(key) == Some(&Value::Bool(true));
+    let body = match request.get("subtype")?.as_str()? {
+        "initialize" => Request::Initialize,
+        "interrupt" if flag("send_now") => Request::SendNow { message_uuid: text("message_uuid")? },
+        "interrupt" => Request::Interrupt {
+            turn: texts("for_user_message_uuids").unwrap_or_default(),
+            spare_background: flag("spare_background_tasks"),
+            cancel_queued: flag("cancel_queued"),
+        },
+        "cancel_async_message" => Request::CancelMessage { message_uuid: text("message_uuid")? },
+        "stop_task" => Request::StopTask { task_id: text("task_id")? },
+        "background_tasks" => Request::BackgroundTasks { tool_use_id: text("tool_use_id") },
+        "set_permission_mode" => Request::SetPermissionMode { mode: text("mode")? },
+        "set_model" => Request::SetModel { model: text("model") },
+        "rename_session" => Request::RenameSession { title: text("title")? },
+        "mcp_status" => Request::McpStatus,
+        "get_settings" => Request::GetSettings,
+        "rewind_files" => Request::RewindFiles { user_message_id: text("user_message_id")?, dry_run: flag("dry_run") },
+        "rewind_conversation" => Request::RewindConversation {
+            target: text("target_message_uuid")?,
+            last_seen: text("last_seen_user_message_uuid")?,
+        },
+        _ => return None,
+    };
+    let line = wire::encode(&Outgoing::Request { request_id: String::new(), body: body.clone() });
+    let written: Value = serde_json::from_str(&line).ok()?;
+    (written["request"].as_object() == Some(request)).then_some(body)
 }
 
 #[cfg(test)]
@@ -977,11 +1016,27 @@ mod tests {
         assert_eq!(&a[14..15], "4");
     }
 
+    /// A script's request goes as the app writes it when the app has it with those fields, and
+    /// an exploratory one as the script has it (review, 2026-12-03: the recorder wrote its own
+    /// JSON, so a recording could pass for a line the app does not send).
     #[test]
-    fn base64_matches_known_values() {
-        assert_eq!(base64(b"Man"), "TWFu");
-        assert_eq!(base64(b"Ma"), "TWE=");
-        assert_eq!(base64(b"M"), "TQ==");
+    fn requests_the_app_sends_are_written_by_the_apps_own_encoder() {
+        let map = |text: &str| match serde_json::from_str::<Value>(text).unwrap() {
+            Value::Object(m) => m,
+            _ => panic!(),
+        };
+        assert_eq!(
+            app_request(&map(r#"{"perTaskStopAffordance":true,"subtype":"initialize"}"#)),
+            Some(Request::Initialize)
+        );
+        assert_eq!(
+            app_request(&map(
+                r#"{"for_user_message_uuids":["u1"],"cancel_queued":true,"spare_background_tasks":true,"subtype":"interrupt"}"#
+            )),
+            Some(Request::Interrupt { turn: vec!["u1".into()], spare_background: true, cancel_queued: true })
+        );
+        assert_eq!(app_request(&map(r#"{"subtype":"get_context_usage"}"#)), None, "not one the app sends");
+        assert_eq!(app_request(&map(r#"{"subtype":"initialize","hooks":{}}"#)), None, "not with these fields");
     }
 
     #[test]
