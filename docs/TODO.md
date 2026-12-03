@@ -2569,6 +2569,13 @@ Left:
   mirror and Switch read the update manifest from one set of cases; handover requests wait only for
   the installer and say so when they time out; the version notice says older or newer. Left: a held
   request keeps the channel's one instance busy while the installer runs.
+- Review round 2 (2026-12-03, `fix2-rest`): the test fixtures are `-text` (a CRLF checkout on the
+  Windows runners failed the manifest-vector test, CI on e50eab69); a mismatch is marked only while
+  the checked release is the newest; an unchanged `claude-code-ok.txt` is not uploaded again; a
+  re-run of the release job sends `make_latest` only for a new release; a request version that is
+  not a number says neither newer nor older. Left (U5, accepted): a download whose size or SHA-256
+  does not match is also held for a day as a failed install (Check for updates tries it at once).
+  Not run: any workflow.
 - `crates/stream/tests/child.rs` `quiet_lines_wake_nothing_and_wakes_are_coalesced` sleeps a fixed 2.5 s for a
   2,000-line flood with a 5 MB request; on a loaded PC (the 0.1.12 combined check) the big line had not
   arrived yet. Wait for the flood's end (the fake's exit or a last marker line) instead of a fixed sleep.

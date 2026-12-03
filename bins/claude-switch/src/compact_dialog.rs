@@ -601,6 +601,7 @@ impl Compact {
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
+        st.auto_give_way(&self.session.id);
         let name = if self.new_name.text() == self.suggested_name {
             names::suggest(&self.name)
         } else {
@@ -674,6 +675,7 @@ impl Compact {
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
+        st.auto_give_way(&self.session.id);
         compact_open::validate_prompt(&self.preview.text)?;
         let saved = match &st.source {
             Source::Real(roots) => {

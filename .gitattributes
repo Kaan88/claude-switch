@@ -1,2 +1,9 @@
 # Recorded screens are compared byte for byte by the tests: keep them as recorded.
 bins/claude-switch/src/view/chat/question/fixtures/** -text
+# Test inputs read as written (include_str!, read by tests): a checkout with core.autocrlf=true,
+# the default on GitHub's Windows runners, must not give them CRLF. The update manifest and its
+# shared vectors are compared byte for byte (switch_update.rs, the recorder's mirror test).
+tools/fixtures/** -text
+crates/core/src/bridge/fixtures/** -text
+crates/core/src/transcript/fixtures/** -text
+crates/stream/fixtures/** -text

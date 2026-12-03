@@ -1433,6 +1433,7 @@ fn the_text_an_in_place_handover_stages_is_not_the_tabs_draft() {
         basis: 0,
         pending_auto: None,
         auto_basis: None,
+        reused: false,
         stage,
         since: Instant::now(),
         delete_original: false,
@@ -1454,6 +1455,19 @@ fn the_text_an_in_place_handover_stages_is_not_the_tabs_draft() {
     assert!(draft(&app).is_some());
     app.tabs.get_mut(tab).unwrap().in_place = Some(job(crate::handover_in_place::Stage::Clear, text));
     assert!(draft(&app).is_some(), "before the message is staged it is the user's");
+    // The user's unsent drafts waiting apart beside the staged message are kept (review round 2,
+    // H5): only the staged text is left out.
+    let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+    let tab = new_conversation(&mut app);
+    app.tabs.get_mut(tab).unwrap().resume_id = Some(A.into());
+    let mine = crate::view::chat::Draft { text: "Mine, not sent.".into(), files: vec![], shell: false, unsent: vec![] };
+    let staged =
+        crate::view::chat::Draft { text: text.into(), files: vec![], shell: false, unsent: vec![mine.clone()] };
+    assert!(app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.restore_draft(staged));
+    app.tabs.get_mut(tab).unwrap().in_place = Some(job(crate::handover_in_place::Stage::Sending, text));
+    let kept = draft(&app).expect("the unsent draft is kept");
+    assert!(kept.text.is_empty() && kept.files.is_empty() && !kept.shell, "{kept:?}");
+    assert_eq!(kept.unsent, [mine]);
 }
 
 #[test]

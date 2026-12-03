@@ -441,12 +441,14 @@ fn one_stray_record_of_another_shape_does_not_blank_a_workers_output() {
     let append =
         |s: &str| std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(s.as_bytes()).unwrap();
     // A bare `system` or `result` line is no Claude Code record; an `error` with a string message
-    // reads as Codex's, but one such line in an OpenCode stream is skipped, not taken as its format.
+    // reads as Codex's, but one such line in an OpenCode stream is not taken as its format: it is
+    // shown as the error it is, as Codex's reader reads it (review round 2, H4).
     append("{\"type\":\"system\"}\n{\"type\":\"result\"}\n{\"type\":\"error\",\"message\":\"stray\"}\n");
     append(&text_line("second"));
     assert!(tail.read().unwrap());
     let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
-    assert_eq!(texts, ["first", "second"]);
+    assert_eq!(texts, ["first", "stray", "second"]);
+    assert_eq!(tail.entries[1].kind, Kind::Error);
     assert_eq!(tail.empty_message(), "No output yet.");
 }
 
@@ -568,9 +570,69 @@ fn a_stray_record_first_does_not_decide_the_format_against_the_stream() {
         tail.read().unwrap();
     }
     let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
-    assert_eq!(texts, ["one", "two", "three"]);
-    // Chosen by its count, it stays: more strays of the first kind are only skipped.
-    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(stray.as_bytes()).unwrap();
+    // The stray error itself is shown, as Codex's reader reads it (review round 2, H4).
+    assert_eq!(texts, ["stray", "one", "two", "three"]);
+    assert_eq!(tail.entries[0].kind, Kind::Error);
+    // Chosen by its count, it stays: more strays of the first kind are not taken for the format.
+    let more = stray.repeat(3) + &text_line("four");
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(more.as_bytes()).unwrap();
     tail.read().unwrap();
-    assert_eq!(tail.entries.len(), 3);
+    assert_eq!(tail.entries.back().unwrap().text, "four");
+    assert_eq!(tail.entries.iter().filter(|e| e.kind == Kind::Text).count(), 4);
+}
+
+/// A few lines of another format early in a stream do not take it over: its own lines go on being
+/// shown, and the others are skipped (review round 2, H4: two Codex lines after one OpenCode line
+/// made the stream Codex for good, and its own lines then counted as strays until it was mixed).
+#[test]
+fn a_few_early_strays_do_not_take_a_stream_over() {
+    let t = TempDir::new("bridge-early-strays");
+    let path = t.0.join("job_a_1.jsonl");
+    let codex = |text: &str| {
+        format!(
+            "{}
+",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":text}})
+        )
+    };
+    let mut stream = text_line("one");
+    stream.push_str(&codex("stray 1"));
+    stream.push_str(&codex("stray 2"));
+    for n in 2..=20 {
+        stream.push_str(&text_line(&format!("line {n}")));
+    }
+    put(&path, &stream);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    while tail.behind() {
+        tail.read().unwrap();
+    }
+    let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts.len(), 20, "{texts:?}");
+    assert_eq!(texts[0], "one");
+    assert!(!texts.iter().any(|t| t.starts_with("stray")), "{texts:?}");
+    assert_eq!(tail.empty_message(), "No output yet.");
+    // More strays in a row than its own lines, but not more than twice as many: still skipped.
+    let mut stream = text_line("one");
+    stream.push_str(&text_line("two"));
+    for n in 1..=4 {
+        stream.push_str(&codex(&format!("stray {n}")));
+    }
+    stream.push_str(&text_line("three"));
+    put(&path, &stream);
+    let mut tail = Tail::new(&path);
+    tail.read().unwrap();
+    let texts: Vec<_> = tail.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+}
+
+/// An OpenCode error with a top-level `message` beside its `error` object reads as OpenCode's.
+#[test]
+fn an_opencode_error_with_a_top_level_message_reads_as_opencode() {
+    let line = json!({"type":"error","message":"outer","error":{"message":"inner"}}).to_string();
+    let shown = parse_line(line.as_bytes());
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].kind, shown[0].text.as_str()), (Kind::Error, "inner"));
+    let codex = json!({"type":"error","message":"codex said"}).to_string();
+    assert_eq!(parse_line(codex.as_bytes())[0].text, "codex said");
 }

@@ -1776,9 +1776,36 @@ impl AppState {
         }
     }
 
-    /// An automatic summary of `session` is being made (or held for its tab).
+    /// An automatic summary of `session` is being made (or held for its tab) that still covers
+    /// the session. One the session has moved past (a record of the conversation came after its
+    /// sample: a skill run in that session that asked for a handover wrote one) is dropped when
+    /// it finishes: it holds back no handover asked for meanwhile, which drops it at once
+    /// (`auto_give_way`) rather than being refused and paid for a third time (review round 2, H1).
     pub(crate) fn auto_making_of(&self, session: &str) -> bool {
-        self.compact.auto.making.as_ref().is_some_and(|making| making.session.id.eq_ignore_ascii_case(session))
+        self.compact.auto.making.as_ref().is_some_and(|making| {
+            making.session.id.eq_ignore_ascii_case(session) && covers(&making.session.file, making.stamp)
+        })
+    }
+
+    /// A handover of `session` asked for (the dialog, `/switch-compact`, `compact --open`) goes
+    /// on: an automatic summary of it still being made, which the session has moved past
+    /// (`auto_making_of` let the request through), is cancelled, its card says why, and its tab
+    /// samples again. One that still covers the session is left alone.
+    pub(crate) fn auto_give_way(&mut self, session: &str) {
+        let moved_past =
+            |m: &mut Making| m.session.id.eq_ignore_ascii_case(session) && !covers(&m.session.file, m.stamp);
+        let Some(Making { tab, job, card, session: of, .. }) = self.compact.auto.making.take_if(moved_past) else {
+            return;
+        };
+        job.cancel();
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.handover_card = Some(card);
+        }
+        self.stop_handover_card(
+            tab,
+            "The session changed while its automatic summary was made, and a handover was asked for: that one goes on instead.",
+        );
+        self.auto_retry(tab, &of.id);
     }
 
     /// An automatic handover for this tab is being written.
@@ -2023,7 +2050,13 @@ impl AppState {
         let automatic = self.auto_can_run(tab);
         let manual = self.compact.jobs.of(session).is_some()
             || matches!(&self.dialog, Some(crate::dialogs::Dialog::Compact(d)) if d.session_id() == session);
-        if self.compact.auto.making.is_some() || manual || !automatic && (self.dialog.is_some() || !self.nothing_over())
+        // A handover of the session continuing in a tab, or offered in a message box, would
+        // refuse this one once its summary is paid for (`auto_blocked`): it waits instead, and is
+        // not paid for meanwhile (review round 2, H2).
+        if self.compact.auto.making.is_some()
+            || manual
+            || !automatic && (self.dialog.is_some() || !self.nothing_over())
+            || self.handover_continuing(session).is_some()
         {
             // Read it again at the next poll, even if the transcript does not change meanwhile.
             if let Some(t) = self.tabs.get_mut(tab) {
@@ -2242,6 +2275,7 @@ impl AppState {
             Ok(()) => {
                 if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
                     job.auto_basis = Some((file, stamp));
+                    job.reused = true;
                 }
                 self.toast(
                     "Rollover: continuing with the handover made before, nothing paid again.".into(),
@@ -2421,6 +2455,37 @@ impl AppState {
             tab,
             in_place: !self.config.compact.new_tab
                 && self.tabs.get(tab).is_some_and(|t| t.can_continue_in_place(&session.id)),
+            session,
+            from,
+            account,
+            stamp: sampled,
+            job,
+            held: None,
+            partial: None,
+            note: None,
+        });
+    }
+
+    /// An automatic summary of `session` (as at `sampled`) for `tab` still being made: its worker
+    /// waits until it is cancelled. For tests.
+    #[cfg(test)]
+    pub(crate) fn making_auto_summary(&mut self, tab: u64, session: Session, sampled: Stamp) {
+        let job = Job::start(
+            || {},
+            move |cancel, _| {
+                while !cancel.cancelled() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(None)
+            },
+        )
+        .unwrap();
+        let card = Card::new(&session.id, HandoverPhase::Summary, Instant::now());
+        let (from, account) = (session.title.clone(), "main".to_owned());
+        self.compact.auto.making = Some(Making {
+            card,
+            tab,
+            in_place: true,
             session,
             from,
             account,
@@ -3818,6 +3883,56 @@ ROLLOVER: READY",
         assert!(st.tabs.get(tab).unwrap().auto.stamp.is_none(), "recheck unchanged transcripts too");
         assert!(st.tabs.get(tab).unwrap().auto.done.is_none());
         assert!(st.compact.auto.making.is_none(), "never started a worker");
+    }
+
+    /// Review round 2, H2: a handover of the session continuing in a tab would refuse an automatic
+    /// one once its summary was paid for (`auto_blocked`): none is started meanwhile, and the
+    /// trigger is read again at the next poll.
+    #[test]
+    fn an_automatic_handover_is_not_paid_for_while_one_of_its_session_continues() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        let elsewhere =
+            NewTab { label: "u".into(), color: [0; 3], session: Some("other".into()), account: Some("main".into()) };
+        let other = st.tabs.open(elsewhere, Term::empty((8, 4)));
+        st.tabs.get_mut(other).unwrap().in_place = Some(crate::handover_in_place::InPlace {
+            from_session: session.clone(),
+            from_name: "Old".into(),
+            name: "Old".into(),
+            prompt: "## Goal".into(),
+            saved: PathBuf::from("h.md"),
+            file_prompt: false,
+            cwd: PathBuf::from("."),
+            basis: 0,
+            pending_auto: None,
+            auto_basis: None,
+            reused: false,
+            stage: crate::handover_in_place::Stage::Clear,
+            since: Instant::now(),
+            delete_original: false,
+            goal: None,
+            token: crate::handover_in_place::token(),
+            seen: Default::default(),
+            linked: None,
+        });
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.model = "fake/model".into();
+        st.config.compact.consents.insert("fake".into());
+        st.tabs.get_mut(tab).unwrap().auto.stamp = Some(Stamp(std::time::UNIX_EPOCH, 1));
+        st.auto_handover_due(tab, &session, 96, false);
+        let auto = &st.tabs.get(tab).unwrap().auto;
+        assert!(auto.done.is_none() && auto.stamp.is_none() && !auto.ask, "waits, read again next poll");
+        assert!(st.compact.auto.making.is_none());
+        // Once that one has finished, the rollover goes on.
+        st.tabs.get_mut(other).unwrap().in_place = None;
+        st.tabs.get_mut(tab).unwrap().auto.stamp = Some(Stamp(std::time::UNIX_EPOCH, 1));
+        st.auto_handover_due(tab, &session, 96, false);
+        assert_eq!(st.tabs.get(tab).unwrap().auto.done.as_deref(), Some(session.as_str()));
     }
 
     #[test]

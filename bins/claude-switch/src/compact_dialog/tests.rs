@@ -203,6 +203,7 @@ fn opening_a_handover_in_place_leaves_its_mark_to_the_tab_until_it_is_delivered(
         basis: 0,
         pending_auto: None,
         auto_basis: None,
+        reused: false,
         stage: crate::handover_in_place::Stage::Clear,
         since: Instant::now(),
         delete_original: false,

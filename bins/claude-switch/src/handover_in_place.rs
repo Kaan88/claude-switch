@@ -57,6 +57,10 @@ pub struct InPlace {
     /// An automatic summary once saved: the session's transcript as the summary saw it. Every
     /// try of `/clear` checks it, since a refused one leaves the job waiting for the gate.
     pub(crate) auto_basis: Option<(PathBuf, crate::auto_handover::Stamp)>,
+    /// The summary was kept from an earlier automatic try (`Kept`), nothing paid for it again: one
+    /// gone stale before `/clear` is sampled again, as a summary not yet saved is (review round 2,
+    /// H3), rather than stopping and asking with the dialog from then on.
+    pub(crate) reused: bool,
     pub stage: Stage,
     pub since: Instant,
     /// The handover dialog's "Delete the original session afterwards": once the first message
@@ -375,8 +379,9 @@ impl AppState {
     /// Why a second handover of `session` must not start now, if it must not: one is already
     /// continuing in place in a tab (its `/clear` still to come or done, its first message on its
     /// way), its first message is offered in a tab's message box after it stopped (`Offer`), or
-    /// an automatic one is being made for it. Two would give the session two continuations, the
-    /// second's link overwriting the first's (review C2, 2026-12-03).
+    /// an automatic one is being made for it that still covers it (`auto_making_of`; one the
+    /// session moved past gives way, `auto_give_way`). Two would give the session two
+    /// continuations, the second's link overwriting the first's (review C2, 2026-12-03).
     pub(crate) fn handover_continuing(&self, session: &str) -> Option<String> {
         let of = |id: &str| id.eq_ignore_ascii_case(session);
         let in_place = self.tabs.list.iter().any(|t| {
@@ -503,6 +508,7 @@ impl AppState {
             basis,
             pending_auto,
             auto_basis: None,
+            reused: false,
             stage: Stage::Clear,
             since: Instant::now(),
             delete_original: false,
@@ -909,6 +915,7 @@ mod tests {
                 text: text.clone(),
             }),
             auto_basis: None,
+            reused: false,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
@@ -943,6 +950,7 @@ mod tests {
             basis: 0,
             pending_auto: None,
             auto_basis: None,
+            reused: false,
             stage: Stage::Clear,
             since: now,
             delete_original: false,
@@ -1016,6 +1024,7 @@ mod tests {
             basis: 0,
             pending_auto: None,
             auto_basis: None,
+            reused: false,
             stage: Stage::Sending,
             since: now,
             delete_original: false,
@@ -1072,6 +1081,7 @@ mod tests {
                 basis: 0,
                 pending_auto: None,
                 auto_basis: None,
+                reused: false,
                 stage: Stage::Sending,
                 since: Instant::now(),
                 delete_original: false,

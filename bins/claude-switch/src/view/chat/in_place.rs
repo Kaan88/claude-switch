@@ -416,6 +416,10 @@ impl AppState {
                 Step::RetryAuto => {
                     const RETRY: &str = "Automatic handover will retry: the old session changed before /clear.";
                     if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
+                        // A saved one is not offered at the next start: a new one is made.
+                        if !job.saved.as_os_str().is_empty() {
+                            self.in_place_settled(&job);
+                        }
                         if let Some(t) = self.tabs.get_mut(id) {
                             let mut card = job
                                 .seen
@@ -841,7 +845,10 @@ impl AppState {
                 }
                 match job.auto_basis.as_ref().map(|(file, stamp)| crate::auto_handover::coverage(file, *stamp)) {
                     // Saved, but /clear was refused and the session has moved on since (a task
-                    // result the model answered, say): clearing now would lose that.
+                    // result the model answered, say): clearing now would lose that. A summary
+                    // kept from an earlier try that went stale is sampled again, as one not saved
+                    // yet is, never asked about from then on (review round 2, H3).
+                    Some(Cover::Changed) if job.reused => return Step::RetryAuto,
                     Some(Cover::Changed) => return Step::Fail(SAVED_CHANGED),
                     Some(Cover::Unsettled) => return Step::Wait,
                     _ => {}
@@ -1128,6 +1135,7 @@ mod tests {
             basis: u64::MAX,
             pending_auto: None,
             auto_basis: None,
+            reused: false,
             stage,
             since,
             delete_original: false,
@@ -3709,8 +3717,61 @@ Stale.",
             let job = job.expect("it continues with the kept summary");
             assert_eq!(job.saved, saved[0]);
             assert!(job.pending_auto.is_none() && job.auto_basis.is_some(), "checked as a saved automatic one");
+            assert!(job.reused);
             assert!(r.st.toasts.find(|t| t.contains("nothing paid again")).is_some());
+            // Review round 2, H3: the session moves on before its `/clear`. The kept summary is
+            // dropped and the tab sampled again, as for a summary not yet saved: never asked
+            // about with the dialog from then on.
+            append(&file);
+            r.st.in_place_tick(Instant::now());
+            assert!(r.tab().in_place.is_none(), "{}", r.notice());
+            assert!(r.chat().writes.is_empty(), "never /clear");
+            let auto = &r.tab().auto;
+            assert!(!auto.ask && auto.done.is_none() && auto.kept.is_none(), "watched again, automatically");
+            assert_eq!(r.st.auto_retries(r.id), 1, "counted as a changed summary");
         }
+    }
+
+    /// Review round 2, H1: a handover asked for while an automatic summary of its session is
+    /// being made. While the session is as the automatic one saw it, the request is refused (that
+    /// one goes on). Once it moved past it (the skill that asked wrote to the transcript), the
+    /// automatic one would be dropped when it finishes: it gives way, and the request goes on.
+    #[test]
+    fn a_handover_asked_for_goes_before_an_automatic_one_the_session_moved_past() {
+        let now = Instant::now();
+        let (mut r, file) = Real::auto("auto-gives-way", now);
+        r.tab().in_place = None;
+        let session = session_of(&mut r, &file);
+        let sampled = crate::auto_handover::stamp(&file).unwrap();
+        let id = r.id;
+        r.st.making_auto_summary(id, session.clone(), sampled);
+        let why = r.st.handover_continuing(OLD).expect("refused while the automatic one covers it");
+        assert!(why.contains("automatic rollover"), "{why}");
+        r.st.auto_give_way(OLD);
+        assert!(r.st.auto_summary_pending(), "a request refused takes nothing away");
+        // The skill's call is in the transcript now.
+        append(&file);
+        assert!(r.st.handover_continuing(OLD).is_none());
+        r.st.auto_give_way(OLD);
+        assert!(!r.st.auto_summary_pending(), "the automatic one is dropped");
+        let card = r.tab().handover_card.as_ref().expect("its card says why");
+        assert!(card.failure.as_deref().is_some_and(|f| f.contains("a handover was asked for")), "{card:?}");
+        assert!(r.tab().auto.done.is_none() && !r.tab().auto.ask, "the tab is watched again");
+        // The asked-for one continues in the tab.
+        r.st.source = Source::Demo; // The tab's identity is checked as in the demo.
+        let names = ("Old".to_owned(), "Old".to_owned());
+        let saved = (PathBuf::from("C:/handover/old-2.md"), 0);
+        r.st.continue_in_place(
+            id,
+            &session,
+            names,
+            "## Goal
+
+Asked for.",
+            saved,
+        )
+        .unwrap();
+        assert!(r.tab().in_place.is_some());
     }
 
     /// Review of C2: a stopped handover's first message waiting in a box blocks a second

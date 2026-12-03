@@ -443,9 +443,13 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   `subtype`, a `result` only with its `subtype` or `is_error`. Once the format is known, a line
   that reads as another format is skipped, not taken as the stream's (review C6, 2026-12-03: one
   stray record, such as an `error` line shaped like Codex's, blanked a worker's whole output).
-  When lines of one other format come to outnumber those of the format first chosen (the first
-  line was the stray), the stream is read again from its start in that format, which is kept from
-  then on. Only then does a stream with more than eight lines of another format, and more of them
+  When lines of one other format, at least three and more than twice those of the format first
+  chosen, follow its lines with none of its own between (the first line was the stray), the
+  stream is read again from its start in that format, which is kept from then on; a few strays
+  early on, or strays between its own lines, never take a stream over (review round 2, H4: one
+  OpenCode line and then two Codex-shaped ones made it Codex for good). A skipped line that reads
+  as an error in its own format is still shown, as that format reads it. An `error` record with
+  an `error` object is OpenCode's even with a top-level `message` beside it. Only then does a stream with more than eight lines of another format, and more of them
   than of its own, count as mixed and clear the output. Mixed and
   unrecognized streams show **No readable output.** An empty log, a partial line or a known stream still waiting for its
   first displayable event shows **No output yet.** once the reader catches up. While more bytes
@@ -1596,7 +1600,10 @@ see it) does not turn the tab to asking first: the tab is watched again automati
 notice says so, and the next one waits for that before it is paid for. Its summary, saved, is
 kept for that next try: once nothing holds it, the handover continues with it while the
 session's transcript is still as it saw it (checked before `/clear` as a saved automatic summary
-is), and only a session that changed since gets a new one, paid for. In the tab in front such a
+is), and only a session that changed since gets a new one, paid for. One that goes stale after it
+was taken up, before its `/clear`, is dropped and the tab sampled again, as a summary not yet
+saved is (it counts as a changed summary), never asked about with the dialog from then on
+(review round 2, H3). In the tab in front such a
 stop asks with the dialog from then on, as before. Before summarizing unattended, Switch checks for
 background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
 launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
@@ -1956,7 +1963,7 @@ session is refused instead (below).
 
 A handover of a session is refused while one of it is continuing in place in a tab (from its
 start until its first message was taken or it stopped), or while an automatic one is being made
-for it, or while the first message of one that stopped after its `/clear` waits in a tab's
+for it that still covers it, or while the first message of one that stopped after its `/clear` waits in a tab's
 message box for one Send (`Offer`): from the dialog (it does not open; Make and Continue here
 are refused if one started since), from `compact --open` and `/switch-compact` through the pipe,
 and by the automatic watcher, each saying why; for an offer, the notice names the tab and says
@@ -1965,7 +1972,12 @@ and the refusal ends once the box is cleared or the offer is withdrawn. An offer
 session was marked handed over elsewhere since it was made goes as an ordinary message and
 leaves that continuation as it is. Two would give the session two continuations: the old tab still gets
 its `/clear` and its own summary, and the second's link overwrites the first's (review C2,
-2026-12-03). Closing a tab or the window with a
+2026-12-03). An automatic summary the session has moved past since its sample (a skill run in that
+session that asks for a handover writes to it first) would be dropped when it finishes: it holds
+back no handover asked for from the dialog or through the pipe, which cancels it and goes on
+(review round 2, H1; refusing would drop both paid summaries and pay a third). The automatic
+watcher looks for a handover continuing or offered before it pays for a summary, and waits while
+there is one (H2). Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;
 a paid automatic summary is kept on close if it still covers its source. A crash after the file
 is saved leaves its unopened mark for the next start. Up to 100,000 UTF-16 units the handover goes
@@ -2936,7 +2948,9 @@ base address, `https://github.com/<owner>/claude-switch/releases/latest/download
 without credentials (the repository is public). The workflow's job `publish` runs only for a
 whole, recorded `ok`. Only after it succeeds can `remember` save the `ok` marker, so a failed
 publish cannot make the next check skip that version. A whole mismatch is remembered without
-publishing; a partial run (`only`) does neither.
+publishing, and only while the release checked is still the newest (review round 2): a mismatch
+found with the release before, whose reader the new release may have fixed, is checked again on
+the next run. A partial run (`only`) does neither.
 
 **What is checked is what released copies run** (decided 2026-12-03, review B1). The list is read
 by every released Switch, so a run that may publish checks out the newest release's tag (the first
@@ -2957,12 +2971,18 @@ the release workflow's carry job (onto the new release) and the withdrawals work
 run `tools/publish-claude-code-ok.ps1`: it lists the assets of the target release and of the five
 releases before it (GitHub's release API), downloads the file from each that has it,
 joins their versions with the passed one (newest 20), applies the withdrawals file and uploads the
-result to the target (`--clobber`). The release workflow publishes a new release as not the newest
-(`make_latest: false`) and makes it the newest (`gh release edit --latest`) only after its carry
+result to the target (`--clobber`). When the target's list already says the same (its `updated:`
+date aside) nothing is uploaded: an upload with `--clobber` deletes the file before it uploads it
+again, and for that moment `releases/latest/download/` has none (the second carry below, right
+after the release became the newest, usually has nothing new). The release workflow publishes a
+new release as not the newest (`make_latest: false`) and makes it the newest (`gh release edit --latest`) only after its carry
 job has put the list on it (review B3): until then `releases/latest/download/` stays on the release
 before, so it never names an exe still uploading, nor lacks `claude-code-ok.txt`. A carry that
 fails leaves the release before as the newest (Switch is offered nothing new) until the job is run
-again. The newest moves only forwards: a run of the job for an older release (run again later)
+again. `make_latest: false` goes only with a release not published yet: when the job `release`
+is run again (after `carry` made the release the newest) it sends no `make_latest`, so the action's
+update leaves the release the newest; a release that cannot be looked up stops that job before
+anything is published. The newest moves only forwards: a run of the job for an older release (run again later)
 leaves a release with a greater version the newest. Right after the change the job carries the
 lists on once more, so a compatibility pass published on the release before while the first carry
 ran is on the new one too; a publish that finds the new release the newest after its own upload
@@ -3039,7 +3059,8 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
   its own version and refuses any other `claude-switch-handover-*` with a notice that says which
   way: a newer one (Switch was updated while the window was open: reopen it) or an older one (a
   command or background handover started before the update: run it again); a kind of request the
-  window does not know counts as newer. A handover the command saved is offered at the next
+  window does not know counts as newer, and one whose version is not a number says neither (it
+  asks to run it again, and to reopen Switch if it is refused again). A handover the command saved is offered at the next
   start. The version is raised whenever the request, or what the window reads of what
   the command wrote, changes meaning; an unchanged protocol means the two versions agree, so a
   window is not made useless by a newer file it has not restarted into.
@@ -3419,7 +3440,8 @@ Reopening resumes that session with the draft in its box; if the session is gone
 kept as a new conversation in its folder (below). It is never turned into a new-conversation row
 at the exit itself, which would reopen as another conversation. The text an
 in-place handover has staged in the box to send as the new session's first message is Switch's
-own, not a draft (it is kept as a handover marked unopened) and is left out of the saved draft.
+own, not a draft (it is kept as a handover marked unopened) and is left out of the saved draft;
+the user's unsent drafts waiting apart beside it are kept.
 
 Typed text is never dropped silently when a row does not reopen. A row with a draft that could not
 be reopened (the session is gone, the user cancelled the question, it runs elsewhere, a new

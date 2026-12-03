@@ -509,7 +509,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Only while the release checked is still the newest: a version checked with the release
+      # before (a mismatch its reader had, which the new release may fix) is checked again on the
+      # next run, with the new release. A pass checks the same in `publish`.
+      - name: Is the checked release still the newest?
+        id: newest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.installed }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          $latest = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or !$latest) { throw 'The newest release could not be found.' }
+          if (!$env:TAG -or $latest -cne $env:TAG) {
+            "::notice::Claude Code $env:VERSION was checked with $env:TAG, but the newest release is now ${latest}: the version is not marked as checked, and the next run checks it with $latest."
+            'mark=false' >> $env:GITHUB_OUTPUT
+          } else {
+            'mark=true' >> $env:GITHUB_OUTPUT
+          }
       - name: Write the marker
+        if: steps.newest.outputs.mark == 'true'
         env:
           VERSION: ${{ needs.check.outputs.installed }}
           RESULT: ${{ needs.check.outputs.overall }}
@@ -519,6 +540,7 @@ jobs:
           case "$RESULT" in ok|mismatch) ;; *) echo "::error::No overall result ($RESULT)."; exit 1 ;; esac
           printf '%s %s\n' "$VERSION" "$RESULT" > cli-compat-marker
       - name: Keep it
+        if: steps.newest.outputs.mark == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: cli-compat-marker

@@ -35,6 +35,10 @@ const TEXT: usize = 8 * 1024;
 /// Lines of another format a stream may carry before it counts as mixed, as long as they are
 /// fewer than its own.
 const STRAYS: u64 = 8;
+/// Lines of another format, in a row after the stream's own first lines, that make the stream
+/// that format (read again from its start), when they are also more than twice its own: a stray
+/// first record gives way to the stream, and two strays early on do not take it over.
+const SWITCH: u64 = 3;
 
 /// Find a record boundary at or before the ordinary window, including at least eight
 /// newline-terminated records if they fit. The bool means the first record is too long
@@ -86,8 +90,10 @@ impl Format {
         match str_field(v, "type").unwrap_or("") {
             "thread.started" | "turn.started" | "turn.completed" | "turn.failed" => Self::Codex,
             "item.started" | "item.updated" | "item.completed" if v["item"].is_object() => Self::Codex,
-            "error" if v["message"].is_string() => Self::Codex,
+            // OpenCode's carries an `error` object (a top-level `message` beside it does not make
+            // it Codex's, which has only the message).
             "error" if !v["error"].is_null() => Self::OpenCode,
+            "error" if v["message"].is_string() => Self::Codex,
             "text" | "reasoning" | "tool_use" | "step_start" | "step_finish" if v["part"].is_object() => Self::OpenCode,
             "assistant" | "user" if v["message"].is_object() => Self::ClaudeCode,
             // Claude Code's `system` records name their subtype, and its `result` a subtype or
@@ -166,6 +172,9 @@ pub struct Tail {
     strays: u64,
     /// The last other format seen, and how many of the strays were it.
     other: Option<(Format, u64)>,
+    /// A line of the stream's own format came after the first of `other`: its own lines do not
+    /// all lead, so `other` is strays in it, not the stream's format.
+    interleaved: bool,
     /// The format was chosen over an earlier one by its count: it is kept from then on.
     chosen: bool,
     /// The stream turned out to be this format: read again from the start in it.
@@ -190,6 +199,7 @@ impl Tail {
             kept: 0,
             strays: 0,
             other: None,
+            interleaved: false,
             chosen: false,
             switch: None,
         }
@@ -280,6 +290,7 @@ impl Tail {
         self.pushed = 0;
         self.resets += 1;
         (self.kept, self.strays, self.other, self.chosen, self.switch) = (0, 0, None, false, None);
+        self.interleaved = false;
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> bool {
@@ -333,24 +344,41 @@ impl Tail {
                 // Counted for one other format: a line of yet another one starts the count again.
                 self.other = match self.other {
                     Some((format, n)) if format == other => Some((format, n + 1)),
-                    _ => Some((other, 1)),
+                    _ => {
+                        self.interleaved = false;
+                        Some((other, 1))
+                    }
                 };
                 self.strays += 1;
                 let (_, theirs) = self.other.unwrap_or((other, 0));
-                if !self.chosen && theirs > self.kept {
-                    // The first line was the stray: the stream is the other format. It is read
+                if !self.chosen && !self.interleaved && theirs >= SWITCH && theirs > 2 * self.kept {
+                    // The first lines were the strays: the stream is the other format. It is read
                     // again from the start in that one (`read_available`), which is never chosen
-                    // again (review of C6: a leading stray blanked the output).
+                    // again (review of C6: a leading stray blanked the output). Only while the
+                    // stream's own lines all came first, and clearly fewer: a few strays early on
+                    // never take a stream over (review round 2, H4).
                     self.switch = Some(other);
                 } else if self.strays > STRAYS && self.strays > self.kept {
                     self.entries.clear();
                     self.pending = Pending::default();
                     self.format = Format::Mixed;
                     self.revision += 1;
+                } else if show && let Some(v) = &event {
+                    // A skipped error record is still shown, as its own format reads it: a
+                    // wrapper's failure must not go unseen for being shaped otherwise.
+                    let errors = entries(v, other);
+                    if !errors.is_empty() && errors.iter().all(|e| e.kind == Kind::Error) {
+                        for entry in errors {
+                            self.push(entry);
+                        }
+                    }
                 }
                 return;
             }
-            _ => self.kept += 1,
+            _ => {
+                self.kept += 1;
+                self.interleaved |= self.other.is_some();
+            }
         }
         if show && let Some(v) = event {
             if format == Format::Codex && self.pending.observe(&v) {
