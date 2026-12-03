@@ -121,9 +121,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not carried on to this release.' }
       # Only now, with every file in place, does releases/latest/download/ move to this release.
       # When the step above failed this one does not run: the release before stays the newest
-      # (Switch is offered nothing new) until the job is run again.
+      # (Switch is offered nothing new) until the job is run again. Never backwards: a run of
+      # this job for an older release (run again later) leaves a newer one the newest.
       - name: Make this release the newest
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --latest
+        run: |
+          $mine = [semver]$env:GITHUB_REF_NAME.Substring(1)
+          $latest = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or !$latest) { throw 'The newest release could not be read.' }
+          if ($latest -ceq $env:GITHUB_REF_NAME) { "$env:GITHUB_REF_NAME is the newest release already."; exit 0 }
+          $parsed = $null
+          if ($latest -cmatch '^v(.+)$' -and [semver]::TryParse($Matches[1], [ref]$parsed) -and $parsed -gt $mine) {
+            "The newest release is $latest, newer than ${env:GITHUB_REF_NAME}: it stays the newest."
+            exit 0
+          }
+          gh release edit $env:GITHUB_REF_NAME --latest
+          if ($LASTEXITCODE -ne 0) { throw "$env:GITHUB_REF_NAME could not be made the newest release." }
+      # A compatibility pass published on the release before while the step `carry` ran is in the
+      # releases before this one: carried on again now that this one is the newest (a publish
+      # that sees this release newest after its upload fails instead, cli-compat.yml).
+      - name: Carry on what was published meanwhile
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Tag $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not carried on again to this release.' }

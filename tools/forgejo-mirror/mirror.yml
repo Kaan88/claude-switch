@@ -97,29 +97,35 @@ jobs:
           field_ok() {
             case "$1" in
               asset) printf '%s\n' "$2" | grep -qEx '[0-9A-Za-z_-][0-9A-Za-z._-]{0,127}' ;;
-              url | engine.url)
+              url | engine.url | *.url)
                 # https, printable ASCII only, at most 512 bytes, a host without `@` or a leading dot.
                 [ "${#2}" -le 512 ] &&
                   printf '%s\n' "$2" | LC_ALL=C grep -qEx 'https://[!-~]+' &&
                   printf '%s\n' "$2" | grep -qEx 'https://[^/?#@.][^/?#@]*([/?#].*)?'
                 ;;
-              sha256 | engine.sha256) printf '%s\n' "$2" | grep -qEx '[0-9A-Fa-f]{64}' ;;
+              sha256 | engine.sha256 | *.sha256) printf '%s\n' "$2" | grep -qEx '[0-9A-Fa-f]{64}' ;;
               size) printf '%s\n' "$2" | grep -qEx '[1-9][0-9]{0,14}' ;;
               *) return 1 ;;
             esac
           }
           # update_reads <file>: whether Switch reads claude-switch-update.txt as an update of
-          # itself. The manifest as the toolkit reads it (`key: value` split at the first colon,
-          # both sides trimmed, each key once, at most 64 lines; `manifest: 1` or `2` first;
-          # `version`, the optional `notes`, the fields of each platform, keys of a platform the
-          # reader does not know skipped), then Switch's own checks: Windows x64's executable is
-          # claude-switch.exe at the release's versioned URL, with a size of at most 128 MiB.
+          # itself: as the toolkit reads the manifest (`mdshared_app::update::UpdateManifest::parse`
+          # at the pinned commit), then Switch's own checks (`switch_update.rs`, `check`).
+          # The toolkit: UTF-8, at most 64 lines; `key: value` split at the first colon, both sides
+          # trimmed, each key once; `manifest: 1` or `2` first; `version`, the optional `notes`;
+          # per platform `asset`, `url` and `sha256` (all three, or none of the platform's keys),
+          # `size`, `engine.url` with `engine.sha256`, and with format 2 up to four further files,
+          # `<stem>.url` with `<stem>.sha256`; the keys of a platform it does not know are skipped.
+          # Switch: Windows x64's executable is claude-switch.exe at the release's versioned URL,
+          # with a size of at most 128 MiB.
           update_reads() {
             [ "$(awk 'END { print NR }' "$1")" -le 64 ] || return 1
+            iconv -f UTF-8 -t UTF-8 "$1" > /dev/null 2>&1 || return 1
             # The toolkit takes no byte-order mark before the header.
             [ "$(head -c 3 "$1" | od -An -tx1 | tr -d ' \n')" != efbbbf ] || return 1
             header=""
             seen=" "
+            extras=" "
             version=""
             asset=""
             url=""
@@ -146,24 +152,61 @@ jobs:
                     return 1
                   fi
                   ;;
-                windows-x86_64.*)
-                  field="${key#windows-x86_64.}"
-                  field_ok "$field" "$value" || return 1
+                windows-x86_64.* | linux-x86_64.* | macos-aarch64.* | macos-x86_64.*)
+                  platform="${key%%.*}"
+                  field="${key#*.}"
                   case "$field" in
-                    asset) asset="$value" ;;
-                    url) url="$value" ;;
-                    sha256) sha="$value" ;;
-                    size) size="$value" ;;
+                    asset | url | sha256 | size | engine.url | engine.sha256) ;;
+                    *.url | *.sha256)
+                      # A further file: format 2 only, a stem of lower-case letters, digits and `-`.
+                      stem="${field%.*}"
+                      [ "$header" = 2 ] && [ "${#stem}" -le 40 ] || return 1
+                      printf '%s\n' "$stem" | grep -qEx '[a-z0-9-]+' || return 1
+                      case "$stem" in asset | url | sha256 | engine) return 1 ;; esac
+                      case "$extras" in
+                        *" $platform.$stem "*) ;;
+                        *)
+                          [ "$(printf '%s' "$extras" | tr ' ' '\n' | grep -c "^$platform\.")" -lt 4 ] || return 1
+                          extras="$extras$platform.$stem "
+                          ;;
+                      esac
+                      ;;
+                    *) return 1 ;;
                   esac
+                  field_ok "$field" "$value" || return 1
+                  if [ "$platform" = windows-x86_64 ]; then
+                    case "$field" in
+                      asset) asset="$value" ;;
+                      url) url="$value" ;;
+                      sha256) sha="$value" ;;
+                      size) size="$value" ;;
+                    esac
+                  fi
                   ;;
-                linux-x86_64.* | macos-aarch64.* | macos-x86_64.*) field_ok "${key#*.}" "$value" || return 1 ;;
                 *)
                   # A platform this reader does not know (`os-arch.field`) is skipped.
                   printf '%s\n' "$key" | grep -qEx '[a-z0-9]+-[a-z0-9_]+\..+' || return 1
                   ;;
               esac
             done < "$1.lines"
-            [ -n "$version" ] && [ -n "$sha" ] && [ -n "$size" ] &&
+            [ -n "$header" ] && [ -n "$version" ] || return 1
+            has() { case "$seen" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+            # Each known platform: all three of its file's keys or none of its keys; an engine's two
+            # keys together; each further file's two keys together.
+            for platform in windows-x86_64 linux-x86_64 macos-aarch64 macos-x86_64; do
+              case "$seen" in
+                *" $platform."*)
+                  has "$platform.asset" && has "$platform.url" && has "$platform.sha256" || return 1
+                  ;;
+              esac
+              if has "$platform.engine.url" || has "$platform.engine.sha256"; then
+                has "$platform.engine.url" && has "$platform.engine.sha256" || return 1
+              fi
+            done
+            for extra in $extras; do
+              has "$extra.url" && has "$extra.sha256" || return 1
+            done
+            [ -n "$sha" ] && [ -n "$size" ] &&
               [ "$asset" = claude-switch.exe ] &&
               [ "$url" = "https://github.com/Kaan88/claude-switch/releases/download/v$version/claude-switch.exe" ] &&
               [ "$size" -le 134217728 ]

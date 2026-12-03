@@ -500,6 +500,7 @@ mod tests {
 
     const BASE: &str = "https://mirror.example/raw/branch/main";
     const FIXTURE: &str = include_str!("../../../tools/fixtures/claude-switch-update.txt");
+    const VECTORS: &str = include_str!("../../../tools/fixtures/claude-switch-update-vectors.txt");
     const URL: &str = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe";
     const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -757,5 +758,61 @@ mod tests {
         assert!(matches!(state.switch_update.phase, Phase::Checking { .. }));
         settle(&mut state);
         assert_eq!(state.switch_update.feedback.as_deref(), Some(CHANGED));
+    }
+
+    /// The cases of tools/fixtures/claude-switch-update-vectors.txt, decoded as the Forgejo
+    /// mirror's test decodes them: whether Switch reads it, why, and the bytes.
+    fn vectors() -> Vec<(bool, String, Vec<u8>)> {
+        let mut cases: Vec<(bool, String, Vec<u8>)> = Vec::new();
+        for line in VECTORS.lines() {
+            if let Some(rest) = line.strip_prefix("== ") {
+                let (kind, why) = rest.split_once(' ').expect("== ok|bad WHY");
+                assert!(matches!(kind, "ok" | "bad"), "{line}");
+                cases.push((kind == "ok", why.to_owned(), Vec::new()));
+                continue;
+            }
+            let Some((_, _, bytes)) = cases.last_mut() else { continue };
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    bytes.extend(c.to_string().as_bytes());
+                    continue;
+                }
+                match chars.next() {
+                    Some('r') => bytes.push(b'\r'),
+                    Some('t') => bytes.push(b'\t'),
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        bytes.push(u8::from_str_radix(&hex, 16).expect("a byte"));
+                    }
+                    Some('u') => {
+                        let hex: String = chars.by_ref().skip(1).take_while(|&c| c != '}').collect();
+                        let c = char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap();
+                        bytes.extend(c.to_string().as_bytes());
+                    }
+                    other => panic!("an unknown escape: {other:?}"),
+                }
+            }
+            bytes.push(b'\n');
+        }
+        cases
+    }
+
+    /// The Forgejo mirror is tested against the same cases: it mirrors exactly what this reads.
+    #[test]
+    fn the_shared_update_manifest_vectors_read_as_they_say() {
+        let cases = vectors();
+        assert!(cases.len() >= 30, "{}", cases.len());
+        let version = "0.1.0".parse().unwrap();
+        for (reads, why, bytes) in cases {
+            let result = check(BASE, &version, &|_, _, _| Ok(bytes.clone()));
+            if reads {
+                assert!(matches!(result, Ok(Some(_))), "{why}: {result:?}");
+            } else {
+                assert!(result.is_err(), "{why}: {result:?}");
+            }
+        }
+        // The release's own file is the first case.
+        assert_eq!(vectors()[0].2, FIXTURE.as_bytes());
     }
 }
