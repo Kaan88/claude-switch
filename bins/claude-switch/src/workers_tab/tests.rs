@@ -97,7 +97,45 @@ fn the_jobs_list_pending_first_and_the_selected_one_streams_its_output() {
     w.select("job_k3x_5-lint");
     w.poll(|| {});
     settle(&mut w);
-    assert_eq!(w.output.as_ref().unwrap().error.as_deref(), Some("No output yet."));
+    assert_eq!(w.output.as_ref().unwrap().empty_message, "No output yet.");
+}
+
+#[test]
+fn an_empty_read_finishes_and_the_next_poll_can_show_codex_output() {
+    use std::io::Write as _;
+    let scratch = crate::testing::Scratch::created("cs-workers-empty-log");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let path = scratch.join("job_k3x_5-lint.jsonl");
+    let mut file = std::fs::File::create(path).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    assert_eq!(w.output.as_ref().unwrap().empty_message, "Reading…");
+    for (line, message) in [
+        ("", "No output yet."),
+        (r#"{"type":"unknown"}"#, "No readable output."),
+        (r#"{"type":"turn.started"}"#, "No output yet."),
+    ] {
+        writeln!(file, "{line}").unwrap();
+        w.poll(|| {});
+        settle(&mut w);
+        let output = w.output.as_ref().unwrap();
+        assert!(output.entries.is_empty());
+        assert_eq!(output.empty_message, message);
+    }
+    let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done."}}"#;
+    writeln!(file, "{message}").unwrap();
+    w.poll(|| {});
+    assert_eq!(w.output.as_ref().unwrap().empty_message, "No output yet.");
+    settle(&mut w);
+    assert_eq!(w.output.as_ref().unwrap().entries[0].text, "Done.");
+    let other = r#"{"type":"text","part":{"text":"another format"}}"#;
+    writeln!(file, "{other}").unwrap();
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.output.as_ref().unwrap().entries.is_empty());
+    assert_eq!(w.output.as_ref().unwrap().empty_message, "No readable output.");
 }
 
 #[test]

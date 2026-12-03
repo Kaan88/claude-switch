@@ -75,8 +75,9 @@ struct Output {
     id: String,
     /// The tail, while no read holds it.
     tail: Option<log::Tail>,
-    reading: Option<Job<(log::Tail, io::Result<bool>)>>,
-    error: Option<String>,
+    reading: Option<Job<(log::Tail, io::Result<bool>, bool)>>,
+    /// Shown until entries arrive. Polling keeps the last completed read's message visible.
+    empty_message: String,
     /// What is drawn: a copy of the tail's entries, and their height at `width`, by push number.
     entries: VecDeque<log::Entry>,
     heights: VecDeque<f32>,
@@ -96,7 +97,7 @@ impl Output {
             id: job.id.clone(),
             tail: Some(log::Tail::new(&job.log)),
             reading: None,
-            error: None,
+            empty_message: "Reading…".into(),
             entries: VecDeque::new(),
             heights: VecDeque::new(),
             first: 0,
@@ -115,28 +116,33 @@ impl Output {
         let Some(mut tail) = self.tail.take() else { return };
         match Job::start(wake, move |_, _| {
             let result = tail.read();
-            (tail, result)
+            let behind = result.is_ok() && tail.behind();
+            (tail, result, behind)
         }) {
             Ok(job) => self.reading = Some(job),
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.empty_message = e.to_string(),
         }
     }
 
     /// Takes a finished read: true when what is drawn changed.
     fn take(&mut self) -> bool {
         let Some(job) = self.reading.as_ref().filter(|j| !j.running()) else { return false };
-        let Some((tail, result)) = job.take() else { return false };
+        let read = job.take();
         self.reading = None;
-        let error = result
-            .as_ref()
-            .err()
-            .map(|e| if e.kind() == io::ErrorKind::NotFound { "No output yet.".to_owned() } else { e.to_string() });
-        let changed = matches!(result, Ok(true)) || error != self.error;
-        self.error = error;
+        let Some((tail, result, behind)) = read else {
+            self.empty_message = "The output read did not finish.".into();
+            return true;
+        };
+        let message = match &result {
+            Ok(_) => tail.empty_message().to_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "No output yet.".into(),
+            Err(e) => e.to_string(),
+        };
+        let changed = matches!(result, Ok(true)) || message != self.empty_message;
+        self.empty_message = message;
         if matches!(result, Ok(true)) {
             self.sync(&tail);
         }
-        let behind = tail.behind();
         self.tail = Some(tail);
         changed || behind
     }
@@ -773,21 +779,16 @@ fn draw_output(p: &mut Painter, pal: &Palette, area: Rect, view: Rect, o: &mut O
         let h = entry_height(p, &o.entries[o.heights.len()], width);
         o.heights.push_back(h);
     }
-    let lead = if o.cut { 24.0 } else { 0.0 };
+    let lead = if o.cut && !o.entries.is_empty() { 24.0 } else { 0.0 };
     let content = lead + o.heights.iter().sum::<f32>();
     o.max = (content - area.h).max(0.0);
     o.offset = if o.follow { o.max } else { o.offset.clamp(0.0, o.max) };
     let clip = p.clip(area);
     if o.entries.is_empty() {
-        let text = match &o.error {
-            Some(e) => e.as_str(),
-            None if o.reading.is_some() || o.tail.as_ref().is_some_and(|t| t.revision == 0) => "Reading\u{2026}",
-            None => "No output yet.",
-        };
-        p.text(Face::Ui, 13.0, area.x, area.y + 10.0, text, pal.muted, area.w);
+        p.text(Face::Ui, 13.0, area.x, area.y + 10.0, &o.empty_message, pal.muted, area.w);
     }
     let mut y = area.y - o.offset;
-    if o.cut {
+    if lead > 0.0 {
         p.text(Face::Ui, 11.5, area.x, y + 10.0, "Earlier output is not shown.", pal.faint, width);
         y += lead;
     }

@@ -251,6 +251,101 @@ fn text_line(text: &str) -> String {
 }
 
 #[test]
+fn codex_exec_items_render_in_order_without_config_warnings_or_turn_markers() {
+    let t = TempDir::new("bridge-codex");
+    let path = t.0.join("job_a_1.jsonl");
+    put(&path, include_str!("fixtures/codex.jsonl"));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    let command = "pwsh -Command 'Get-Content -Raw AGENTS.md'";
+    let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Text, "", "I’ll read AGENTS.md and the existing UI TODO first."),
+            (Kind::Tool, "Running", command),
+            (Kind::Tool, "Exit 0", command),
+            (Kind::Note, "Output", "Build instructions Run tests."),
+            (Kind::Thought, "", "Check the paths."),
+            (Kind::Tool, "Edited", "README.md (update)"),
+            (Kind::Tool, "Edited", "new.rs (add)"),
+            (Kind::Tool, "Edited", "old.rs (delete)"),
+            (Kind::Tool, "Web search", "Rust documentation"),
+            (Kind::Note, "To do", "Check the build"),
+            (Kind::Note, "Done", "Check the build"),
+            (Kind::Tool, "MCP call", "demo/check"),
+            (Kind::Error, "demo/check", "Unavailable"),
+            (Kind::Error, "Error", "Connection closed."),
+            (Kind::Tool, "MCP finished", "demo/check"),
+            (Kind::Error, "Edit failed", "a  b.txt (delete)"),
+        ]
+    );
+}
+
+#[test]
+fn codex_command_previews_are_bounded_and_failures_remain_readable() {
+    let event = json!({"type":"item.completed","item":{"type":"command_execution","command":"build",
+        "aggregated_output":"界".repeat(8192),"exit_code":1,"status":"failed"}});
+    let shown = parse_line(event.to_string().as_bytes());
+    assert_eq!((shown[0].kind, shown[0].title.as_str(), shown[0].text.as_str()), (Kind::Error, "Exit 1", "build"));
+    assert_eq!(shown[1].text, "界".repeat(300) + "…");
+    for event in [
+        json!({"type":"error","message":"Disconnected"}),
+        json!({"type":"turn.failed","error":{"message":"Disconnected"}}),
+    ] {
+        let shown = parse_line(event.to_string().as_bytes());
+        assert_eq!((shown[0].kind, shown[0].text.as_str()), (Kind::Error, "Disconnected"));
+    }
+}
+
+#[test]
+fn the_tail_detects_a_format_across_appends_and_forgets_it_on_truncation() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-formats");
+    let path = t.0.join("job_a_1.jsonl");
+    put(&path, " \nnot an event\n{}\n");
+    let mut tail = Tail::new(&path);
+    tail.read().unwrap();
+    assert_eq!(tail.empty_message(), "No readable output.");
+    let append =
+        |s: &str| std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(s.as_bytes()).unwrap();
+    append(
+        "{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Do",
+    );
+    tail.read().unwrap();
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.empty_message(), "No output yet.");
+    append("ne\"}}\r\n");
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.entries[0].text, "Done");
+    append(&text_line("other format"));
+    assert!(tail.read().unwrap());
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.empty_message(), "No readable output.");
+    put(&path, &text_line("new file"));
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.entries[0].text, "new file");
+}
+
+#[test]
+fn a_large_log_checks_its_opening_format_before_rendering_its_tail() {
+    let t = TempDir::new("bridge-codex-large");
+    let path = t.0.join("job_a_1.jsonl");
+    let head = "{\"type\":\"thread.started\",\"thread_id\":\"test\"}\n";
+    let padding = " ".repeat(log::START as usize);
+    let message = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done\"}}\n";
+    put(&path, &format!("{head}{padding}\n{message}"));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap() && tail.cut);
+    assert_eq!(tail.entries[0].text, "Done");
+    put(&path, &format!("{head}{padding}\n{}", text_line("other format")));
+    let mut tail = Tail::new(&path);
+    tail.read().unwrap();
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.empty_message(), "No readable output.");
+}
+
+#[test]
 fn the_tail_reads_appends_and_waits_for_a_line_to_end() {
     let t = TempDir::new("bridge-tail");
     let path = t.0.join("job_a_1.jsonl");

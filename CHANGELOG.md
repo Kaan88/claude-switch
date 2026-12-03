@@ -7,6 +7,8 @@
   A waiting goal shows how many monitors can wake it. While one runs, its nudge waits
   until both the ordinary deadline and two hours after the latest WAITING answer have passed.
 
+- The Workers tab shows Codex CLI messages, commands, exit codes, and file changes. Empty and unreadable logs now finish loading with an explanation.
+
 ## 0.1.13 (2026-12-03)
 
 - Waiting goals now check back on external work such as CI. The goal line shows the local

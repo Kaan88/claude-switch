@@ -1,0 +1,22 @@
+{"type":"thread.started","thread_id":"example"}
+{"type":"item.completed","item":{"id":"0","type":"error","message":"Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (config.toml): example is ignored."}}
+{"type":"item.completed","item":{"id":"1","type":"error","message":"Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (config.toml): example is ignored."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"I’ll read AGENTS.md and the existing UI TODO first."}}
+{"type":"item.started","item":{"id":"3","type":"command_execution","command":"pwsh -Command 'Get-Content -Raw AGENTS.md'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"3","type":"command_execution","command":"pwsh -Command 'Get-Content -Raw AGENTS.md'","aggregated_output":"Build instructions\nRun tests.\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"4","type":"reasoning","text":"Check the paths."}}
+{"type":"item.started","item":{"id":"5","type":"file_change","changes":[{"path":"README.md","kind":"update"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"5","type":"file_change","changes":[{"path":"README.md","kind":"update"},{"path":"new.rs","kind":"add"},{"path":"old.rs","kind":"delete"}],"status":"completed"}}
+{"type":"item.started","item":{"id":"6","type":"web_search","query":"","action":{"type":"other"}}}
+{"type":"item.completed","item":{"id":"6","type":"web_search","query":"Rust documentation"}}
+{"type":"item.started","item":{"id":"7","type":"todo_list","items":[{"text":"Check the build","completed":false}]}}
+{"type":"item.updated","item":{"id":"7","type":"todo_list","items":[{"text":"Check the build","completed":true}]}}
+{"type":"item.started","item":{"id":"8","type":"mcp_tool_call","server":"demo","tool":"check","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"8","type":"mcp_tool_call","server":"demo","tool":"check","status":"failed","error":{"message":"Unavailable"}}}
+{"type":"item.completed","item":{"id":"9","type":"error","message":"Connection closed."}}
+{"type":"item.completed","item":{"id":"10","type":"mcp_tool_call","server":"demo","tool":"check","status":"completed"}}
+{"type":"item.completed","item":{"id":"11","type":"file_change","changes":[{"path":"a  b.txt","kind":"delete"}],"status":"failed"}}
+{"type":"future.event","message":"skip me"}
+{"type":"item.completed","item":{"type":"future_item","text":"skip me too"}}
+{"type":"turn.completed","usage":{"input_tokens":32,"output_tokens":8}}

@@ -3,11 +3,14 @@
 //! [`START`] bytes before the end, each later read takes at most [`STEP`] bytes, a line longer
 //! than [`MAX_LINE`] is skipped, and at most [`KEEP`] entries are kept.
 //!
-//! Two event shapes are read. An OpenCode worker writes `opencode run --format json` events:
+//! An OpenCode worker writes `opencode run --format json` events:
 //! `{type: "text"|"reasoning"|"tool_use"|"step_start"|"step_finish"|"error", part: {...}}`, a tool
 //! call's `part` carrying `tool` and `state: {status, title, input}`. A Claude Code worker writes
 //! `claude -p --output-format stream-json` messages: `system` (`init`, `api_retry`), `assistant`
-//! and `user` with `message.content` blocks, and the closing `result`. Anything else is skipped.
+//! and `user` with `message.content` blocks, and the closing `result`. Codex writes
+//! `codex exec --json` thread, turn and item events. The format belongs to the file.
+
+mod codex;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -28,6 +31,31 @@ pub const MAX_LINE: usize = 4 * 1024 * 1024;
 pub const KEEP: usize = 2_000;
 /// The longest text an entry keeps.
 const TEXT: usize = 8 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Empty,
+    Unknown,
+    OpenCode,
+    ClaudeCode,
+    Codex,
+    Mixed,
+}
+
+impl Format {
+    fn event(v: &Value) -> Self {
+        match str_field(v, "type").unwrap_or("") {
+            "thread.started" | "turn.started" | "turn.completed" | "turn.failed" => Self::Codex,
+            "item.started" | "item.updated" | "item.completed" if v["item"].is_object() => Self::Codex,
+            "error" if v["message"].is_string() => Self::Codex,
+            "error" if !v["error"].is_null() => Self::OpenCode,
+            "text" | "reasoning" | "tool_use" | "step_start" | "step_finish" if v["part"].is_object() => Self::OpenCode,
+            "assistant" | "user" if v["message"].is_object() => Self::ClaudeCode,
+            "system" | "result" => Self::ClaudeCode,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -70,6 +98,7 @@ impl Entry {
 /// The tail of one job's event stream.
 pub struct Tail {
     path: PathBuf,
+    format: Format,
     /// Where the next read starts.
     offset: u64,
     /// The start of a line not yet ended.
@@ -94,6 +123,7 @@ impl Tail {
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
+            format: Format::Empty,
             offset: 0,
             carry: Vec::new(),
             skipping: false,
@@ -110,6 +140,14 @@ impl Tail {
         &self.path
     }
 
+    /// The message to show after a successful read with no entries.
+    pub fn empty_message(&self) -> &'static str {
+        match self.format {
+            Format::Unknown | Format::Mixed => "No readable output.",
+            _ => "No output yet.",
+        }
+    }
+
     /// Reads what was appended since the last read (at most [`STEP`] bytes). True when entries
     /// changed. A file that shrank or was replaced is read again from its tail.
     pub fn read(&mut self) -> io::Result<bool> {
@@ -124,6 +162,15 @@ impl Tail {
         }
         self.created = created;
         if self.offset == 0 && len > START {
+            // Check complete opening records even when the tail begins halfway through another
+            // format. Only the tail produces entries; never scan the intervening bytes.
+            let mut head = Vec::new();
+            (&mut file).take(8192).read_to_end(&mut head)?;
+            for line in head.split_inclusive(|&b| b == b'\n') {
+                if line.ends_with(b"\n") {
+                    self.line(line, false);
+                }
+            }
             self.offset = len - START;
             self.skipping = true;
             self.cut = true;
@@ -145,6 +192,7 @@ impl Tail {
     }
 
     fn reset(&mut self) {
+        self.format = Format::Empty;
         self.offset = 0;
         self.carry.clear();
         self.skipping = false;
@@ -174,15 +222,37 @@ impl Tail {
                 self.carry.extend_from_slice(&bytes[..end]);
                 if self.carry.len() <= MAX_LINE {
                     let line = std::mem::take(&mut self.carry);
-                    for entry in parse_line(&line) {
-                        self.push(entry);
-                    }
+                    self.line(&line, true);
                 }
                 self.carry.clear();
             }
             bytes = &bytes[end + 1..];
         }
         self.revision != before
+    }
+
+    fn line(&mut self, line: &[u8], show: bool) {
+        if self.format == Format::Mixed || line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let event = serde_json::from_slice::<Value>(line).ok();
+        let format = event.as_ref().map_or(Format::Unknown, Format::event);
+        match (self.format, format) {
+            (Format::Empty | Format::Unknown, _) => self.format = format,
+            (_, Format::Unknown) => return,
+            (known, other) if known != other => {
+                self.entries.clear();
+                self.format = Format::Mixed;
+                self.revision += 1;
+                return;
+            }
+            _ => {}
+        }
+        if show && let Some(v) = event {
+            for entry in entries(&v, format) {
+                self.push(entry);
+            }
+        }
     }
 
     fn push(&mut self, entry: Entry) {
@@ -199,8 +269,17 @@ impl Tail {
 /// The entries of one line of the stream; none for a line that is not an event shown here.
 pub fn parse_line(line: &[u8]) -> Vec<Entry> {
     let Ok(v) = serde_json::from_slice::<Value>(line) else { return Vec::new() };
+    entries(&v, Format::event(&v))
+}
+
+fn entries(v: &Value, format: Format) -> Vec<Entry> {
+    match format {
+        Format::Codex => return codex::entries(v),
+        Format::ClaudeCode | Format::OpenCode => {}
+        _ => return Vec::new(),
+    }
     let mut out = Vec::new();
-    let kind = str_field(&v, "type").unwrap_or("");
+    let kind = str_field(v, "type").unwrap_or("");
     let part = v.get("part");
     match kind {
         // OpenCode.
@@ -239,9 +318,9 @@ pub fn parse_line(line: &[u8]) -> Vec<Entry> {
             out.push(Entry::new(Kind::Error, "Error", &text));
         }
         // Claude Code.
-        "system" => match str_field(&v, "subtype") {
+        "system" => match str_field(v, "subtype") {
             Some("init") => {
-                let model = str_field(&v, "model").unwrap_or("Claude Code");
+                let model = str_field(v, "model").unwrap_or("Claude Code");
                 out.push(Entry::new(Kind::Note, "Started", model));
             }
             Some("api_retry") => {
@@ -251,7 +330,7 @@ pub fn parse_line(line: &[u8]) -> Vec<Entry> {
             _ => {}
         },
         "assistant" => {
-            for block in blocks(&v) {
+            for block in blocks(v) {
                 match str_field(block, "type") {
                     Some("text") => {
                         let text = str_field(block, "text").unwrap_or("");
@@ -275,7 +354,7 @@ pub fn parse_line(line: &[u8]) -> Vec<Entry> {
             }
         }
         "user" => {
-            for block in blocks(&v) {
+            for block in blocks(v) {
                 if str_field(block, "type") == Some("tool_result")
                     && block.get("is_error").and_then(Value::as_bool) == Some(true)
                 {
