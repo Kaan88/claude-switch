@@ -637,7 +637,7 @@ stream tab, with what the user loses.
 | Compact chip, Clear chip | Kept | `/compact` and `/clear` as text, with today's confirm dialogs. Compacting is shown from `system/status`. `/clear` resets (section 2). |
 | Handover into a new tab | Kept | Summary building and the pipe (`B/handover_pipe.rs`, `B/compact_open.rs`) unchanged. The first message goes to stdin instead of argv. `--allowedTools=Read(<file>)` and `--agent` stay flags. |
 | Handover in place | Replaced | `/clear` with a uuid; the reset that names that uuid; the next `init` gives the new session and its transcript confirms the parent; then the first message. The Clear, Follow, Prompt, Sending stages of `B/handover_in_place.rs` shrink to these exact steps. The one authorized Read of the handover file is answered by the same authorization as today: the `Ask` must be `Read` of exactly that file, once, in that turn; anything else is shown to the user. The handover skill as text (`/switch-handover:switch-compact`): to record. |
-| Auto handover | Kept, from Stage 5 | The watcher only sees `term.running()` tabs today (`B/auto_handover.rs:1272`). Until Stage 5 a stream tab is started without `DISABLE_AUTO_COMPACT`, so Claude Code compacts by itself and the tab cannot run into the context limit; the setting's page says auto handover does not cover JSON tabs yet. From Stage 5: the variable, the transcript sample, the threshold and the rollover hint files as now. It never starts while background work runs. Whether hooks from `--settings` run under `-p`: to record (`--include-hook-events` shows it). |
+| Auto handover | Kept, from Stage 5 | The watcher only sees `term.running()` tabs today (`B/auto_handover.rs:1272`). Until Stage 5 a stream tab is started without `DISABLE_AUTO_COMPACT`, so Claude Code compacts by itself and the tab cannot run into the context limit; the setting's page says auto handover does not cover JSON tabs yet. From Stage 5: the variable, the transcript sample, the threshold and the rollover hint files as now. A new-process handover waits for background work. In-place handover follows the 2026-12-03 decision in DESIGN.md. Whether hooks from `--settings` run under `-p`: to record (`--include-hook-events` shows it). |
 | Usage popup and warnings | Kept | Separate OAuth read. `rate_limit_event` and `result.usage` are ignored. |
 | Context chip | Kept | From the transcript as now; `/context` as text for the table. |
 | Working line | Replaced | "Working" with time counted from the turn's start, "Retrying (n)" from `api_retry`, "Compacting". Lost: the CLI's own word and its token count. |
@@ -1127,12 +1127,12 @@ Not built yet in Stage 4: nothing.
 - **Handover in place in a JSON tab** (`view/chat/in_place/stream.rs`): `in_place_target` takes a
   JSON tab whose process has started. Its steps are those of the terminal path with nothing typed:
   `/clear` is written as a message only when the session is at rest (no turn, nothing asked or
-  queued), the box holds no draft and no background shell or agent runs; the reset the stream
+  queued) and the box holds no draft. Background jobs continue in the same child. The reset the stream
   reports is followed to the new session (`stream::drain`, the `derived-from` check as for a typed
   `/clear`), and once the new transcript is read the handover goes once as its first message. The
   automatic summary's checks are the same (`pending_auto`, `auto_basis`, the saved file). Deadlines,
-  the one retry of a step and the reasons are the terminal path's, with two reasons of its own (not
-  at rest; background work).
+  the one retry of a step and the reasons are the terminal path's, with a separate reason when
+  the stream has yet to come to rest.
 - **No focus taken:** a JSON tab's handover runs in the tab where it is, shown or not; it is never
   brought to the front (`show_in_place_tab` does nothing for it), and nothing holds it for the window
   being minimized or the tab being behind.
@@ -1144,13 +1144,12 @@ Not built yet in Stage 4: nothing.
 - **Automatic handover watches JSON tabs** as terminal ones: with the setting on, a JSON tab starts
   with `DISABLE_AUTO_COMPACT=1` and, in the agent mode, the rollover hooks (Stage 0: hooks from
   `--settings` run under `-p`), and `tab.auto` is managed and attached at the launch's transcript
-  length. The watcher, its points (soft and hard, as % of the model's window), its "never while
-  background work runs" and its focus rule are unchanged; it continues in place where Settings say
-  so, else in a new JSON tab.
+  length. The watcher uses the same soft and hard points and focus rules as for a terminal tab.
+  A handover into a new process waits for background work.
 
 Tested (`view/chat/stream/tests.rs`): a handover in place that waits for a turn to end, then
-`/clear`, the reset followed, the first message once, done, in a tab not shown; no `/clear` while
-a background shell runs; the one Read allowed once by id, another file and a second Read shown.
+`/clear`, the reset followed, the first message once, done, in a tab not shown. A running
+background shell allows `/clear`. The one Read is allowed once by id, another file and a second Read shown.
 **Not tested:** the automatic handover's start in a JSON tab (the watcher's tests drive terminal
 tabs; the launch env needs a real account); `DISABLE_AUTO_COMPACT` itself under `-p` (Stage 0 did
 not record it). **Never tried in the running app.**
@@ -1567,9 +1566,9 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   both requests name one message, and "Chat never sends more than the user asked" (owner). The
   terminal path's single Send now stays as it is. Send now keeps its name though it ends the
   running step (Stage 0); the bubble's note does not warn of it, as the terminal's does not.
-- **A JSON tab's in-place handover waits for background work to end before `/clear`**, manual or
-  automatic: clearing would leave a background agent's report to a session that no longer exists.
-  The terminal path leaves that to the watcher's own background check.
+- **Background jobs continue through an in-place handover** (owner, 2026-12-03). The same
+  stream child receives `/clear` and reports into the new conversation. A handover into a new
+  process keeps waiting for the old process's jobs.
 - **Handover in place in a JSON tab has a step function of its own** (`in_place::stream`) beside
   the terminal path's, sharing its deadlines, link, offer and finish; the terminal path is not
   touched.

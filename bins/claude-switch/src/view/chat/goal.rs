@@ -183,6 +183,17 @@ fn held(tab: &Tab, now: Instant, may_write: bool, handover: bool) -> Option<&'st
     if chat.last_terminal_input.is_some_and(|at| now.saturating_duration_since(at) < TYPING_HOLD) {
         return Some(WAIT_TYPING);
     }
+    if let Some(st) = &tab.stream {
+        // The stream has no terminal input line to inspect before sending a Switch message.
+        let ready = st.waiting.is_none()
+            && st.derived.is_none()
+            && !chat.identity_unverified
+            && !(chat.awaiting_transcript && chat.first_sent)
+            && st.session.at_rest()
+            && st.session.hold().is_none()
+            && pane.model.error.is_none();
+        return (!ready).then_some(WAIT_PROMPT);
+    }
     let (gate, reason) = chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
     if reads_as_answer(reason) {
         return Some(WAIT_ANSWER);
@@ -1214,7 +1225,7 @@ impl AppState {
         // (review F10, 2026-12-01).
         pane.chat.editor.set(goal::with_over_notice(OVER_BODY));
         pane.chat.echo_first = true;
-        pane.chat.own_paste = Some(session);
+        pane.chat.own_paste = Some((session, true));
         Self::chat_send(tab, now, false);
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.echo_first = false;
@@ -1271,9 +1282,8 @@ impl AppState {
     }
 
     /// The agent's rollover note is to be asked for (`auto_handover::Note::Ask`): sent once the
-    /// session rests, with the same checks as a goal's reminder and never into open work (a
-    /// subagent, a background shell or task); then followed until its Enter went
-    /// (`Note::Sending`). True when the tab's state changed.
+    /// session rests, and for a new process only after its background jobs finish. A terminal
+    /// request is followed until its Enter goes (`Note::Sending`).
     pub(super) fn rollover_ask_tick(&mut self, now: Instant, window_allows_writes: bool) -> bool {
         use crate::auto_handover::Note;
         if self.config.compact.trigger != claude_switch_core::rollover::Mode::Agent {
@@ -1327,6 +1337,7 @@ impl AppState {
     fn rollover_ask(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
         use crate::auto_handover::{ASK_WAIT, Note};
         let shown = self.tabs.active == Some(id);
+        let new_tab = self.config.compact.new_tab;
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let Some(Note::Ask { session, percent, since }) = tab.auto.note.clone() else { return false };
         if now >= since + ASK_WAIT {
@@ -1340,12 +1351,13 @@ impl AppState {
             return false;
         }
         let Some(pane) = &tab.pane else { return false };
-        // Open work: the rollover waits for it too, so this wait does not count against the ask.
+        // The ask belongs in the main conversation. Only a new process must also wait for jobs.
         if pane.model.agent.is_some()
-            || work_hold(tab).is_some()
-            || agents_running(pane)
-            || live_shells(pane).next().is_some()
-            || open_tasks(pane).next().is_some()
+            || new_tab
+                && (work_hold(tab).is_some()
+                    || agents_running(pane)
+                    || live_shells(pane).next().is_some()
+                    || open_tasks(pane).next().is_some())
         {
             tab.auto.note = Some(Note::Ask { session, percent, since: now });
             return false;
@@ -1370,12 +1382,19 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let pane = tab.pane.as_mut().unwrap();
         let from = transcript_end(pane);
+        let text = claude_switch_core::rollover::ask(percent, new_tab);
+        if tab.stream.is_some() {
+            if !super::stream::say_text(tab, now, text) {
+                return false;
+            }
+            tab.auto.note = Some(Note::Asked { session, from, at: now });
+            return true;
+        }
         let before = (pane.chat.error, pane.chat.retry);
-        let text = claude_switch_core::rollover::ask(percent);
         pane.chat.editor.set(text);
         // Staged and withdrawn as a goal's reminder is, but reporting to no goal (review F2).
         pane.chat.echo_first = true;
-        pane.chat.own_paste = Some(session.clone());
+        pane.chat.own_paste = Some((session.clone(), new_tab));
         Self::chat_send(tab, now, false);
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.echo_first = false;

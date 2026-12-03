@@ -139,11 +139,9 @@ impl Tab {
         let went_on = pane.live_session(found);
         let found = went_on.as_deref().or(found);
         let was_pinned = pane.pinned_id().is_some();
-        let handover = self
-            .in_place
-            .as_ref()
-            .is_some_and(|job| job.stage == crate::handover_in_place::Stage::Follow && job.file_prompt);
-        let pane_changed = pane.update_identity(found, handover);
+        let following = self.in_place.as_ref().filter(|job| job.stage == crate::handover_in_place::Stage::Follow);
+        let pane_changed = pane.update_identity(found, following.is_some_and(|job| job.file_prompt));
+        let handover = following.is_some();
         if let Some(job) = self.in_place.as_mut()
             && job.stage == crate::handover_in_place::Stage::Follow
             && job.seen.clear_entered

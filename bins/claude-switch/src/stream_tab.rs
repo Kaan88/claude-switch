@@ -1007,6 +1007,7 @@ impl AppState {
             match verdict {
                 Some(true) => {
                     st.derived = None;
+                    changed |= tab.apply_live_identity(Some(&derived.new));
                     links.push((derived.new, derived.old, path));
                 }
                 Some(false) => {

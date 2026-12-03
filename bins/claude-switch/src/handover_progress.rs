@@ -17,7 +17,7 @@ pub(crate) enum Phase {
 impl Phase {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Background => "Checking for outstanding background work",
+            Self::Background => "Waiting for background work",
             Self::Note => "Waiting for the agent’s rollover note",
             Self::Summary => "Preparing the compact model summary",
             Self::Save => "Waiting to save the handover",

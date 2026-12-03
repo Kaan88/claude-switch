@@ -1092,9 +1092,10 @@ spinner. A visible live card asks for one redraw per second. Checks record miles
 the elapsed time when Switch witnessed the start. Queued handovers and a first message waiting
 for the user's Enter have a stationary indicator.
 
-* An automatic handover can wait for the background scan or for a requested rollover note.
-  Switch checks off the scan when it reports clear and the handover starts. A received note
-  counts when the watcher takes its actual text for the summary. A timeout can proceed without it.
+* A new-process handover shows **Waiting for background work** while a job is open. If the
+  agent has supplied a note, the card checks it off and keeps the same wait across job reports.
+  Switch checks off the background step when the scan reports clear and the handover starts.
+  An in-place handover can start with jobs still running. A note timeout can proceed without a note.
 * The summary step covers reading the transcript and running the compact model. The manual
   workflow shows the writing job until review. An automatic summary advances when Switch
   takes a usable result. The save step includes waiting for the gate that lets Switch save it.
@@ -1487,7 +1488,7 @@ was written to the transcript for **Quiet means** (`compact.auto.quietMinutes`, 
 default, 1 to 60). While a sample waits for it, the transcript is read again at each poll even
 if unchanged, since the spell ends by the clock. From the hard point the handover starts at the
 next turn end, quiet or not, as before. The soft point applies to the fixed moment only; the agent
-mode chooses its own. Background work still holds every automatic handover (below).
+mode chooses its own. Running jobs hold an automatic handover into a different process (below).
 
 **Claude Code would compact** shows, for the current account, where Claude Code's own compaction
 would come for the same two models and what in its settings decides it (its compaction window,
@@ -1522,8 +1523,9 @@ Once past the threshold and after the turn has ended, **Ask first** opens the ha
 that tab (same account preselected) with a notice, never over another dialog or menu (it asks
 again at the next poll). **Automatic** makes the handover with the configured summarizer
 (**Summary written by**) and the focus from the transcript or, without one, the picked focus, keeps it like any opened handover, and
-opens the new chat in the same account beside the old tab, with the Settings default agent if
-that account and folder have it. It needs that provider's consent already recorded; otherwise it
+continues in the same Claude Code process by default. With **A new tab** it opens the chat beside
+the old tab in the same account, with the Settings default agent if that account and folder have
+it. It needs that provider's consent already recorded; otherwise it
 asks first and says so. Either way it happens once per session in a tab. If an automatic
 handover fails (OpenCode missing, the summary failing, the handover not opening or not
 continuing in place), the notice says why and that tab is watched again, asking with the dialog
@@ -1559,6 +1561,13 @@ process, so this attachment and every later one in that process count as unverif
 automatic handover pauses after the wait below and offers the manual command. A new process
 carries nothing and starts verified.
 
+**Owner's decision, 2026-12-03.** Once the main agent ends a turn with an eligible
+`ROLLOVER: READY`, Switch starts the in-place handover at that turn end, including when a
+subagent, shell, MCP task, workflow or other asynchronous task is still running. The fixed
+hard point follows the same rule. Terminal and JSON tabs send `/clear` to the existing process.
+The background journal carries the open jobs to the new attachment. The source transcript and
+the scan still need to be verified. Switch keeps the chosen destination while making the summary.
+
 A matching terminal notification or task result closes a background job. A system or enveloped
 task notification that names no call closes only an agent run that began before it (by the
 records' times), so a report about an earlier run leaves a run revived by **SendMessage** open;
@@ -1570,7 +1579,7 @@ answer that only starts like it is not a launch. A successful
 by Claude Code count as background work even without an output path. An ordinary foreground
 command whose structured result names no task cannot create a task just by printing a launch notice. A "completed" notification
 saying an agent is waiting on its own background work leaves it open; a successful **SendMessage**
-that resumes an agent starts a new run. The tab shows what Switch is waiting for, and
+that resumes an agent starts a new run. For a handover into another process, the tab shows what Switch is waiting for, and
 a new eligible poll resumes automatic handover when the work is closed. It waits up to two minutes
 while over the threshold, then marks the handover paused and offers the manual command if work is
 still open or couldn't be checked. An unchanged transcript is checked again at the deadline but
@@ -1699,10 +1708,10 @@ paste. A marker inside the window brings the rollover forward; below the window 
 At the threshold without a marker, and only where the handover runs by itself (Automatic, with
 the summary model's consent; Ask first opens the dialog at once as before), Switch asks the
 agent once for its note: one message, sent like a goal's reminder (the composer's own send,
-`echo_first`, with every check a reminder meets) once the session rests, and never while a
-subagent, a background shell or an MCP or background task is open. The message asks it not to
-start anything new, to write what is done, in progress and left with the next step, and to end
-with the marker. The message is staged and withdrawn as a reminder is, but reports to no
+`echo_first`) once the session rests. For a new tab, sending also waits for open jobs.
+The message asks for progress, remaining work, the next step, and each running job's purpose
+and task or job ID. For MCP workers jobs the note says the next session can fetch the result
+with the workers `result` tool by job ID. The message is staged and withdrawn as a reminder is, but reports to no
 goal: its Enter is no reminder of the goal's and its prompt is not the user's message (so a
 running goal is not paused, and a paused one does not take it back). It counts as asked once its
 Enter went, as the staging says, never from what the box shows. A tab hidden meanwhile is looked
@@ -1710,8 +1719,10 @@ at for it, as for a goal. An ask that could not go within 2 minutes (Chat off, a
 box, the window busy; a wait for background work does not count) lets the rollover go on without
 a note. The handover waits for the turn that message starts (or 10 minutes); that
 turn's final text is the note, with the marker or without. With nothing to read in time it goes
-on without a note. The watcher's background gate applies as before: no rollover while
-background work runs. A note asked for or waited for is dropped when the context falls below the
+on without a note. A new-tab handover keeps a usable note while background work finishes, even
+if the agent marked an early break below the hard point. A later marked note replaces it.
+Ordinary job reports leave the note in place, and Switch withdraws outstanding requests for it.
+A note asked for or waited for is dropped when the context falls below the
 window again (`/compact`, a larger window, a higher threshold) or the handover no longer runs by
 itself (Ask first, the dialog), so the goal does not hold on it; an ask still waiting on Claude
 Code's input for its echo is then taken back.
@@ -1736,9 +1747,10 @@ summary was dropped and made again counts once.
 **Hooks and the rule (agent mode only).** A model cannot see its token count, so Switch tells it.
 A Claude tab started with compaction off while the agent mode is chosen gets, for its own process
 only, `--settings` with Switch's hooks file (`rollover/hooks.json` beside config.json) and
-`--append-system-prompt` with a static rule (`rollover::RULE`: what the window is, when to end a
-turn with the note and the marker, and never before the window opens, in a subagent, in an answer
-that asks the user something, with background work running, or with a goal status). The rule has
+`--append-system-prompt` with the rule for the selected destination (`rollover::rule`). For
+this tab the agent may write the marker while jobs run. For a new tab it waits until its jobs
+finish before writing the marker. Both rules reserve it for the main agent after the window
+opens, outside an answer that asks the user a question or gives a goal status. The rule has
 no numbers, so the cached prompt prefix stays; tabs started earlier keep what they had, so both
 ways live side by side. The options go before a `--` that ends Switch's own (a handover's first
 prompt). This is the only place where Switch gives Claude Code a hook: the fixed mode, the goal

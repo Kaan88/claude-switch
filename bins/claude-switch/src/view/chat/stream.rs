@@ -191,6 +191,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                     st.derived = Some(crate::stream_tab::Derived { old, new: new.clone(), since: now });
                 }
                 if pane.follow_reset(&new) {
+                    // Same child, fresh transcript. A job can report before identity verification
+                    // finds the file, so its first records belong to this attachment too.
+                    tab.auto.attach(&new, || 0, None, true);
                     *session = Some(new.clone());
                     *resume_id = Some(new);
                 } else {

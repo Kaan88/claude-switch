@@ -419,10 +419,8 @@ pub struct Chat {
     /// The next message sent is one Chat sends by itself (a goal's reminder): Enter goes only
     /// once the CLI's input line shows it. Taken by the send.
     echo_first: bool,
-    /// With `echo_first`: the message is Switch's own but no goal reminder (the rollover's ask
-    /// for the agent's note, for this session). It is staged and withdrawn as a reminder is, and
-    /// reports to no goal. Taken by the send.
-    own_paste: Option<String>,
+    /// A Switch message that reports to no goal: its session and whether open jobs hold its Enter.
+    own_paste: Option<(String, bool)>,
     /// The tab runs with Claude Code's own compaction while automatic handover is on (it started
     /// before the setting was): said once in the composer until dismissed (`auto_handover`).
     pub unwatched: bool,

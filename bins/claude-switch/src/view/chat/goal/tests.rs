@@ -3729,7 +3729,7 @@ fn rollover_tick(f: &mut Live, time: Duration) -> bool {
 }
 
 fn ask_paste() -> Vec<Vec<u8>> {
-    vec![format!("\x1b[200~{}\x1b[201~", claude_switch_core::rollover::ask(95)).into_bytes()]
+    vec![format!("\x1b[200~{}\x1b[201~", claude_switch_core::rollover::ask(95, false)).into_bytes()]
 }
 
 /// Review F1 and F2 (2026-12-01): the ask was read as "not taken" while it waited for its echo,
@@ -3745,7 +3745,7 @@ fn the_rollover_ask_is_followed_to_its_enter_and_reports_to_no_goal() {
     assert_eq!(f.writes(), ask_paste());
     assert!(matches!(f.tab().auto.note, Some(Note::Sending { .. })), "on its way, not yet asked");
     assert!(!rollover_tick(&mut f, SECOND / 10) && f.writes().is_empty(), "no Enter before the echo");
-    input_holds(&mut f, &claude_switch_core::rollover::ask(95));
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95, false));
     assert!(rollover_tick(&mut f, SECOND / 10));
     assert_eq!(f.writes(), [b"\r".to_vec()]);
     assert!(matches!(f.tab().auto.note, Some(Note::Asked { .. })), "asked once its Enter went");
@@ -3753,7 +3753,7 @@ fn the_rollover_ask_is_followed_to_its_enter_and_reports_to_no_goal() {
     assert_eq!(f.tab().goal_sending, None, "no reminder of the goal's is on its way");
     // Its turn: the ask is in the transcript as a prompt; it is no message of the user's.
     f.show(WORKING_TOOL);
-    prompt(&mut f, 100, &claude_switch_core::rollover::ask(95));
+    prompt(&mut f, 100, &claude_switch_core::rollover::ask(95, false));
     answer(&mut f, 150, "Parser done; next the writer.\n\nROLLOVER: READY");
     idle(&mut f);
     tick(&mut f, SECOND);
@@ -3774,10 +3774,35 @@ fn the_rollover_ask_goes_in_a_tab_whose_goal_is_paused() {
     ask_note(&mut f);
     assert!(rollover_tick(&mut f, SECOND));
     assert_eq!(f.writes(), ask_paste());
-    input_holds(&mut f, &claude_switch_core::rollover::ask(95));
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95, false));
     rollover_tick(&mut f, SECOND / 10);
     assert_eq!(f.writes(), [b"\r".to_vec()], "entered, not taken back as a paused goal's reminder");
     assert!(matches!(f.tab().auto.note, Some(Note::Asked { .. })));
+}
+
+#[test]
+fn an_open_shell_allows_the_in_place_note_request_through_its_enter() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        tool: ItemId { offset: 10, block: 0 },
+        id: "server".into(),
+        command: "server".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    f.app.config.compact.new_tab = true;
+    ask_note(&mut f);
+    assert!(!rollover_tick(&mut f, SECOND) && f.writes().is_empty());
+    f.app.config.compact.new_tab = false;
+    assert!(rollover_tick(&mut f, SECOND));
+    assert_eq!(f.writes(), ask_paste());
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95, false));
+    assert!(rollover_tick(&mut f, SECOND / 10));
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(matches!(f.tab().auto.note, Some(crate::auto_handover::Note::Asked { .. })));
 }
 
 /// Review F5: an ask that cannot be sent (here Chat is off) no longer holds the rollover for good.
@@ -3808,7 +3833,7 @@ fn a_note_dropped_while_its_ask_waits_for_the_echo_takes_the_ask_back() {
     rollover_tick(&mut f, SECOND / 10);
     assert_eq!(f.tab().auto.note, None);
     assert!(!f.chat().goal_echo_pending(), "no longer waiting to be entered");
-    input_holds(&mut f, &claude_switch_core::rollover::ask(95));
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95, false));
     f.pass(SECOND / 10);
     let all = f.writes();
     assert!(

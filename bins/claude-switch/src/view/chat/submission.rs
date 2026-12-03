@@ -991,14 +991,14 @@ impl AppState {
                         && tab
                             .goal
                             .as_ref()
-                            .is_none_or(|g| !g.active() || !paste.first && super::goal::mcp_holds(pane, g))
+                            .is_none_or(|g| !g.active() || paste.wait_for_jobs && super::goal::mcp_holds(pane, g))
                     || tab.in_place.is_some()
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
                     || super::goal::live_shells(pane).any(|s| !paste.shells.contains(&s.tool))
-                    // The goal's first message goes while background work runs (it was there when
-                    // the paste went); a shell new since the paste still interrupts it, above.
-                    || !paste.first
+                    // A goal's first message and a same-process rollover request can reach Enter
+                    // with jobs already open. A new shell or a turn arriving still interrupts them.
+                    || paste.wait_for_jobs
                         && (super::goal::agents_running(pane)
                             || super::goal::live_shells(pane).next().is_some()
                             // Records not read yet are no interruption: the Enter waits for them
@@ -2367,14 +2367,13 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     // A message of Switch's own that is no reminder (the rollover's ask) is never made the goal's:
     // its Enter would count as a reminder and its prompt pause the goal (review F2).
     let session = match own {
-        Some(session) => Some((session, false)),
-        None => tab.goal.as_ref().filter(|_| echo_first).map(|goal| (goal.session.clone(), true)),
+        Some((session, wait_for_jobs)) => Some((session, false, wait_for_jobs)),
+        None => tab.goal.as_ref().filter(|_| echo_first).map(|goal| (goal.session.clone(), true, !goal.first_due())),
     };
-    let first = tab.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::first_due);
-    let goal = session.map(|(session, for_goal)| GoalPaste {
+    let goal = session.map(|(session, for_goal, wait_for_jobs)| GoalPaste {
         session,
         for_goal,
-        first: for_goal && first,
+        wait_for_jobs,
         shells: super::goal::live_shells(tab.pane.as_ref().unwrap()).map(|s| s.tool).collect(),
         marker: None,
         retry_on_clean: false,

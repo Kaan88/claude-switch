@@ -308,6 +308,16 @@ enum Message<'a> {
     Automatic(crate::auto_handover::Stamp, &'a str),
 }
 
+impl crate::tabs::Tab {
+    pub(crate) fn can_continue_in_place(&self, session: &str) -> bool {
+        self.resume_id.as_deref() == Some(session)
+            && self.term.running()
+            && self.pane.is_some()
+            && self.stream.as_ref().is_none_or(|st| st.waiting.is_none() && !st.ended)
+            && self.in_place.is_none()
+    }
+}
+
 impl AppState {
     /// The tab a handover of `session` continues in: one that runs it (verified), with the
     /// Chat view's pane, as `account` when one is named; none when Settings say "A new tab".
@@ -318,15 +328,7 @@ impl AppState {
         self.tabs
             .list
             .iter()
-            .find(|tab| {
-                tab.resume_id.as_deref() == Some(session)
-                    && tab.term.running()
-                    && tab.pane.is_some()
-                    // A JSON tab whose process has started (`in_place::stream`).
-                    && tab.stream.as_ref().is_none_or(|st| st.waiting.is_none() && !st.ended)
-                    && tab.in_place.is_none()
-                    && account.is_none_or(|a| tab.account.as_deref() == Some(a))
-            })
+            .find(|tab| tab.can_continue_in_place(session) && account.is_none_or(|a| tab.account.as_deref() == Some(a)))
             .map(|tab| tab.id)
     }
 

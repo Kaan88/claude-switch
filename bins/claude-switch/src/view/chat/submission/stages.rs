@@ -100,10 +100,8 @@ pub(super) struct GoalPaste {
     /// A goal's reminder (it reports to the tab's goal); false for Switch's other own message,
     /// the rollover's ask, which no goal counts or waits for (review F2, 2026-12-01).
     pub for_goal: bool,
-    /// The goal's first message: background work that already ran when it was pasted (shells,
-    /// agents, tasks, the watcher's process check) does not interrupt its echo; a shell that starts
-    /// meanwhile still does.
-    pub first: bool,
+    /// Whether an already running background job interrupts this paste before Enter.
+    pub wait_for_jobs: bool,
     /// Shell launches the goal already waited out before allowing this paste.
     pub shells: std::collections::BTreeSet<claude_switch_core::transcript::ItemId>,
     /// The first fresh marker seen during echo, never inferred during withdrawal.

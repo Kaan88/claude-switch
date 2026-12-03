@@ -2,7 +2,7 @@
 //!
 //! Only tabs Switch starts in that mode get them, and only for their own process: the launch adds
 //! `--settings` with a file of two hooks (PostToolUse and Stop) that run this program in exec
-//! form, and `--append-system-prompt` with the static rule (`rollover::RULE`). Nothing is written
+//! form, and `--append-system-prompt` with the static rule (`rollover::rule`). Nothing is written
 //! into an account's or the user's settings. Recorded with Claude Code 2.1.333 on 2026-12-01:
 //! hooks from `--settings` run (shell and exec form), PostToolUse's `additionalContext` reaches
 //! the model, and its `continue: false` stops the turn after the tool's result (recorded as a
@@ -140,7 +140,7 @@ fn settings(exe: &Path, dir: &Path) -> String {
 /// Writes the hooks file (when it differs) and gives `launch` the hooks and the rule. The options
 /// go before a `--` that ends them. False when the file cannot be written: the tab then runs
 /// without hooks (the agent mode still works, asking for the note at the threshold).
-pub fn add_to_launch(launch: &mut claude_switch_core::Launch, dir: &Path, exe: &Path) -> bool {
+pub fn add_to_launch(launch: &mut claude_switch_core::Launch, dir: &Path, exe: &Path, new_tab: bool) -> bool {
     static PRUNED: std::sync::Once = std::sync::Once::new();
     PRUNED.call_once(|| prune(dir, std::time::SystemTime::now()));
     let path = dir.join(HOOKS_FILE);
@@ -155,7 +155,7 @@ pub fn add_to_launch(launch: &mut claude_switch_core::Launch, dir: &Path, exe: &
         "--settings".to_owned(),
         path.to_string_lossy().into_owned(),
         "--append-system-prompt".to_owned(),
-        rollover::RULE.to_owned(),
+        rollover::rule(new_tab),
     ];
     let at = launch.args.iter().position(|arg| arg == "--").unwrap_or(launch.args.len());
     launch.args.splice(at..at, options);
@@ -213,10 +213,14 @@ mod tests {
         let exe = Path::new("C:/Program Files/Claude Switch/claude-switch.exe");
         let mut launch = claude_switch_core::launch::shell(Path::new("C:/"));
         launch.args = vec!["--session-id".into(), "x".into(), "--".into(), "## Handover".into()];
-        assert!(add_to_launch(&mut launch, &dir, exe));
+        assert!(add_to_launch(&mut launch, &dir, exe, false));
         assert_eq!(launch.args[2], "--settings");
         assert_eq!(launch.args[4], "--append-system-prompt");
+        assert!(launch.args[5].contains("Write the ready line even if"));
         assert_eq!(launch.args[6..], ["--".to_owned(), "## Handover".to_owned()]);
+        let mut other = claude_switch_core::launch::shell(Path::new("C:/"));
+        assert!(add_to_launch(&mut other, &dir, exe, true));
+        assert!(other.args.iter().any(|arg| arg.contains("Wait until background work you started has finished")));
         let written: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(HOOKS_FILE)).unwrap()).unwrap();
         let post = &written["hooks"]["PostToolUse"][0];
         assert_eq!(post["matcher"], "*");

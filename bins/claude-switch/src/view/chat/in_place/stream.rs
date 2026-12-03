@@ -12,7 +12,6 @@ use crate::state::AppState;
 
 /// Why `/clear` waited in a JSON tab, said when its deadline passes.
 const NOT_AT_REST: &str = "Claude Code was not at rest (a turn, a request or a queued message), so /clear was not sent";
-const BACKGROUND: &str = "background work still ran, so /clear was not sent";
 
 impl AppState {
     pub(super) fn stream_in_place_step(&mut self, id: u64, now: Instant) -> Step {
@@ -24,7 +23,6 @@ impl AppState {
         let Some(st) = tab.stream.as_ref() else { return Step::Wait };
         let at_rest = st.session.at_rest() && st.session.hold().is_none();
         let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
-        let background = pane.chat.question.background_running();
         if now >= job.deadline() {
             if job.stage == Stage::Prompt && !job.seen.prompt_retried {
                 let job = tab.in_place.as_mut().unwrap();
@@ -42,7 +40,6 @@ impl AppState {
                 return Step::Fail(match job.stage {
                     Stage::Clear if pane.chat.identity_unverified => super::UNVERIFIED,
                     Stage::Clear if pane.chat.has_draft() => super::BOX_BUSY,
-                    Stage::Clear if background => BACKGROUND,
                     Stage::Clear if !at_rest => NOT_AT_REST,
                     _ => job.timeout_reason(),
                 });
@@ -73,8 +70,8 @@ impl AppState {
                     return Step::Fail(STALE);
                 }
                 // Never under a draft (it would be the cleared session's first message), never
-                // during a turn, a request or a queued message, never while background work runs.
-                if pane.chat.has_draft() || !at_rest || background {
+                // during a turn, a request or a queued message.
+                if pane.chat.has_draft() || !at_rest {
                     return Step::Wait;
                 }
                 if auto.is_some() {
@@ -126,7 +123,12 @@ impl AppState {
                 if let Some(stop) = destination_not_ready(pane, &new, &from) {
                     return stop;
                 }
-                if pane.chat.has_draft() || st.session.hold().is_some() {
+                // A carried job's report can start a turn between the reset and the first message.
+                if pane.chat.has_draft()
+                    || st.session.hold().is_some()
+                    || st.session.turn().is_some()
+                    || st.session.asks().next().is_some()
+                {
                     return Step::Wait;
                 }
                 // No Ultracode on a handover (as in a terminal tab): Claude Code keeps it over

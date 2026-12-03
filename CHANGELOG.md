@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- An in-place rollover now starts when the agent finishes its ready note or the fixed hard
+  point is reached at turn end. Background jobs keep running through `/clear`. Rollover notes
+  now request each job's purpose and ID. A new-tab rollover shows **Waiting for background work**
+  and uses the latest note when the jobs finish.
+
 ## 0.1.12 (2026-12-03)
 
 - **Claude Switch updates itself.** It checks at startup and prepares verified updates in the

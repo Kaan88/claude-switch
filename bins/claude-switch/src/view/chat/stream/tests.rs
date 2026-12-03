@@ -1175,6 +1175,8 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     ));
     drain(&mut app);
     // At rest, and in a tab that is not the one shown: nothing brings it to the front.
+    fake.push(r#"{"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash","is_backgrounded":true}"#);
+    drain(&mut app);
     app.in_place_tick(Instant::now());
     let sent = says(&fake);
     assert_eq!(sent.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["/clear"]);
@@ -1195,6 +1197,11 @@ fn handover_in_place_flow(ultracode: bool) -> Vec<String> {
     fake.push(&format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{new}"}}"#));
     drain(&mut app);
     assert_eq!(tab(&mut app).resume_id.as_deref(), Some(new));
+    let hold = |app: &mut AppState| tab(app).stream.as_ref().unwrap().session.background_hold();
+    assert_eq!(hold(&mut app), Some("a background shell runs"));
+    fake.push(&format!(r#"{{"type":"system","subtype":"task_notification","task_id":"shell","status":"completed","session_id":"{new}"}}"#));
+    drain(&mut app);
+    assert_eq!(hold(&mut app), None, "the same child reports the job in its new session");
     // The new session's transcript is read by the pane's worker before the first message goes.
     let mut first: Vec<String> = Vec::new();
     let mut on = ultracode;
@@ -1295,7 +1302,7 @@ fn the_handovers_one_read_of_its_file_is_allowed_once_and_any_other_is_shown() {
 }
 
 #[test]
-fn a_handover_in_place_never_clears_while_background_work_runs() {
+fn a_handover_in_place_clears_once_while_a_background_shell_runs() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
     let t = tab(&mut app);
@@ -1316,9 +1323,34 @@ fn a_handover_in_place_never_clears_while_background_work_runs() {
     for _ in 0..3 {
         app.in_place_tick(Instant::now());
     }
-    assert!(says(&fake).is_empty(), "no /clear while a background shell runs");
+    assert_eq!(says(&fake).into_iter().map(|(_, text)| text).collect::<Vec<_>>(), ["/clear"]);
     let stage = tab(&mut app).in_place.as_ref().map(|j| j.stage);
-    assert_eq!(stage, Some(crate::handover_in_place::Stage::Clear));
+    assert_eq!(stage, Some(crate::handover_in_place::Stage::Follow));
+}
+
+#[test]
+fn a_json_rollover_request_is_sent_once_without_a_terminal_echo() {
+    use crate::auto_handover::Note;
+    use claude_switch_core::rollover;
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let root = crate::testing::Scratch::created("stream-rollover-request");
+    let file = root.join(format!("{SID}.jsonl"));
+    std::fs::write(&file, "").unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(file.clone()), root.to_owned());
+    pane.chat.enabled = true;
+    pane.model.chat.sample = Some((0, std::fs::metadata(file).unwrap().modified().unwrap()));
+    let now = Instant::now();
+    let t = tab(&mut app);
+    t.pane = Some(pane);
+    t.apply_live_identity(Some(SID));
+    t.auto.note = Some(Note::Ask { session: SID.into(), percent: 50, since: now });
+    app.config.compact.trigger = rollover::Mode::Agent;
+    assert!(app.rollover_ask_tick(now, true));
+    assert_eq!(says(&fake).into_iter().map(|(_, text)| text).collect::<Vec<_>>(), [rollover::ask(50, false)]);
+    assert!(matches!(tab(&mut app).auto.note, Some(Note::Asked { .. })));
+    assert!(!app.rollover_ask_tick(now, true));
+    assert!(says(&fake).is_empty());
 }
 
 /// A JSON tab on a transcript of two turns whose prompts have uuids (`u1`, `u2`), read. The
