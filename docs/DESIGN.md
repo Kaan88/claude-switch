@@ -4508,7 +4508,10 @@ A new offer is taken to be on its line until then. It used to be laid out as a c
 before its line drew it, and that frame's card, left with nothing to show, fell through to the
 denied permissions' strip: for every shell command that ran a few seconds, a card flashed reading
 "✗ 0 permissions denied since your last message" (owner, 2026-12-03: momentary permission cards
-while an agent worked were distracting). Permission and question cards read from the screen are
+while an agent worked were distracting). The card draws what layout chose for it in that frame:
+with denied permissions, the offer's card carries their count on a line of its own, and if the
+offer went back onto its line before the card was drawn, the card draws nothing, never the
+denials' strip under that line, which read the count twice with a live Show (review, 2026-12-03). Permission and question cards read from the screen are
 not delayed: nothing showed that Claude Code put a prompt on screen for a moment in auto mode.
 A click re-checks all of that and writes one Ctrl+B; it is done once the call ended or newer output
 shows the call's row followed by "Running in the background", and stops with a notice after two

@@ -386,7 +386,7 @@ pub(super) fn parts(chat: &Chat, model: &Model, width: f32) -> Option<Vec<Part>>
         return None;
     }
     let scale = card.scale();
-    match pending(model).map(|p| p.kind) {
+    match card_call(card, model).map(|p| p.kind) {
         Some(Kind::Question(questions)) => Some(question(chat, questions, width, scale)),
         Some(Kind::Tool(kind)) if card.shown.is_some() => Some(permission(chat, kind, width, scale)),
         _ => card.menu.as_ref().map(|menu| self::menu(chat, menu, width, scale)),

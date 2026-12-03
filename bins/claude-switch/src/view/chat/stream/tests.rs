@@ -793,7 +793,9 @@ fn cancel_or_choosing_chat_again_forgets_the_switch() {
 fn stop_then_switch_waits_for_both_the_turn_and_the_text_stop_returns() {
     let (mut app, fake, _) = switch_during_turn();
     let now = Instant::now();
-    assert!(say_text(tab(&mut app), now, "queued text".into()));
+    // A message the user typed into the running turn (Switch's own are never given back).
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("queued text");
+    AppState::chat_send(tab(&mut app), now, false);
     let queued = says(&fake).remove(0).0;
     crate::dialogs::click(&mut app, now, crate::dialogs::STOP_AND_SWITCH, 0.0);
     let request = fake
@@ -1995,4 +1997,171 @@ fn ultracode_is_read_from_get_settings_and_switched_with_claude_codes_effort_com
     // The chip's level is what Claude Code says it applies.
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.cli_report.effort, Some("high"));
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.error.is_none());
+}
+
+/// Two calls in one message: the card was paired with its request's call by `tool_use_id`, but
+/// drew and answered from whichever call was pending last, so the first question's request was
+/// answered with the second question's text (review, 2026-12-03). The card's content and its
+/// answer follow the request's own call.
+#[test]
+fn a_request_is_shown_and_answered_for_its_own_call_when_two_are_pending() {
+    use super::super::question::{Hit, Kind, card_call};
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("jm-two-calls-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{SID}.jsonl"));
+    let question = |q: &str, a: &str, b: &str| serde_json::json!({"questions":[{"question":q,"header":"Pick","options":[{"label":a,"description":""},{"label":b,"description":""}],"multiSelect":false}]});
+    let rows = [
+        serde_json::json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"ask me two"}}),
+        serde_json::json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"content":[
+            {"type":"tool_use","id":"ta","name":"AskUserQuestion","input":question("Pick A","A1","A2")},
+            {"type":"tool_use","id":"tb","name":"AskUserQuestion","input":question("Pick B","B1","B2")}
+        ],"stop_reason":"tool_use"}}),
+    ];
+    std::fs::write(&file, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(file), dir.clone());
+    pane.chat.enabled = true;
+    pane.chat.identity_unverified = false;
+    tab(&mut app).pane = Some(pane);
+    for _ in 0..300 {
+        let pane = tab(&mut app).pane.as_mut().unwrap();
+        pane.model.poll();
+        pane.model.collect();
+        if pane.model.items.len() >= 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ask = serde_json::json!({"type":"control_request","request_id":"ra","request":{
+        "subtype":"can_use_tool","tool_name":"AskUserQuestion","input":question("Pick A","A1","A2"),"tool_use_id":"ta"}});
+    fake.push(&ask.to_string());
+    drain(&mut app);
+    let pane = tab(&mut app).pane.as_ref().unwrap();
+    assert!(pane.chat.question.answerable.is_some(), "the conversation's own card");
+    let Some(Kind::Question(Some(questions))) = card_call(&pane.chat.question, &pane.model).map(|p| p.kind) else {
+        panic!("the card is about a question")
+    };
+    assert_eq!(questions[0].question, "Pick A", "the request's own call, not the last pending one");
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
+    let answer = fake.take_sent().into_iter().find_map(|o| match o {
+        Outgoing::Answer { request_id, answer: Answer::Allow { input, .. } } => {
+            Some((request_id, input.get().to_owned()))
+        }
+        _ => None,
+    });
+    let (id, input) = answer.expect("answered");
+    assert_eq!(id, "ra");
+    assert!(input.contains(r#""answers":{"Pick A":"A1"}"#), "{input}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The process ending gives back what Claude Code had not taken: a message sent while starting,
+/// one queued in a turn (review, 2026-12-03: lost, and its bubble kept a dead Cancel). A draft
+/// typed since stays, after the given-back text.
+#[test]
+fn the_process_ending_puts_unsent_messages_back_before_the_draft() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let now = Instant::now();
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("first");
+    AppState::chat_send(tab(&mut app), now, false);
+    let first = says(&fake)[0].0.clone();
+    fake.push(&format!(
+        r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{first}"]}}"#
+    ));
+    drain(&mut app);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("queued");
+    AppState::chat_send(tab(&mut app), now, false);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("draft");
+    fake.end(Some(1));
+    drain(&mut app);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.editor.text, "queued\n\ndraft");
+    assert!(chat.stream_queued.is_empty(), "no bubble is left");
+    assert_eq!(chat.error, Some(ENDED));
+}
+
+/// After `initialize` got no answer in time, Send keeps the message in the box and says why,
+/// instead of holding it with no word (review, 2026-12-03).
+#[test]
+fn a_send_after_the_start_timed_out_stays_in_the_box() {
+    let (mut app, fake) = stream_app();
+    initialize_id(&mut app, &fake);
+    let late = Instant::now() + claude_switch_stream::session::REPLY_TIME * 7;
+    drain_at(&mut app, late);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("again");
+    AppState::chat_send(tab(&mut app), late, false);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.editor.text, "again");
+    assert_eq!(chat.error, Some(NOT_ANSWERED));
+    assert!(says(&fake).is_empty());
+}
+
+/// The protocol log says each incoming line's size (it said 0 bytes for all).
+#[test]
+fn the_protocol_log_counts_incoming_bytes() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let st = tab(&mut app).stream.as_ref().unwrap();
+    let reply = st.log.entries().find(|e| !e.outgoing).expect("the initialize reply");
+    assert!(reply.bytes > 50, "{reply:?}");
+}
+
+/// The process's end wakes the window as soon as it is gone, possibly before the reader handed
+/// over its last lines: a message Claude Code had taken (its `init` named it) went back into the
+/// box (review, 2026-12-03). The end waits for the end of stdout, and for at most
+/// `EXIT_DRAIN` when a program the process started holds it open.
+#[test]
+fn the_end_waits_for_the_last_lines_before_giving_anything_back() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let now = Instant::now();
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("taken");
+    AppState::chat_send(tab(&mut app), now, false);
+    let uuid = says(&fake)[0].0.clone();
+    fake.hold_stdout(true);
+    fake.end(Some(1));
+    drain_at(&mut app, now);
+    assert!(!tab(&mut app).stream.as_ref().unwrap().ended, "its last lines may still come");
+    // The line naming the message arrives, then the end of stdout.
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{uuid}"]}}"#));
+    fake.hold_stdout(false);
+    drain_at(&mut app, now);
+    let t = tab(&mut app);
+    assert!(t.stream.as_ref().unwrap().ended);
+    assert_eq!(t.pane.as_ref().unwrap().chat.editor.text, "", "it was taken: nothing comes back");
+    // A program holding stdout for ever: the end is taken after the wait, and the text back.
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("not taken");
+    AppState::chat_send(tab(&mut app), now, false);
+    fake.hold_stdout(true);
+    fake.end(Some(1));
+    drain_at(&mut app, now);
+    assert!(!tab(&mut app).stream.as_ref().unwrap().ended);
+    drain_at(&mut app, now + crate::stream_tab::EXIT_DRAIN);
+    let t = tab(&mut app);
+    assert!(t.stream.as_ref().unwrap().ended);
+    assert_eq!(t.pane.as_ref().unwrap().chat.editor.text, "not taken");
+}
+
+/// Past the leave wait the hang rule's kill is asked once, not again on every drain while the
+/// process is still going (review, 2026-12-03).
+#[test]
+fn the_hang_rules_kill_is_asked_once() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    fake.hang();
+    let now = Instant::now();
+    let st = tab(&mut app).stream.as_mut().unwrap();
+    st.leave(now);
+    let late = now + crate::stream_tab::LEAVE_WAIT;
+    st.poll_leave(now);
+    assert_eq!(fake.kills(), 0);
+    for k in 0..3 {
+        st.poll_leave(late + std::time::Duration::from_secs(k));
+    }
+    assert_eq!(fake.kills(), 1);
 }

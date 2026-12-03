@@ -129,6 +129,15 @@ pub(super) fn running_call<'a>(model: &'a Model, tool_use_id: &str) -> Option<Pe
     })
 }
 
+/// The call the card is about: in a JSON tab the one its request was paired with by
+/// `tool_use_id` (`stream_card::sync`), else the pending call.
+pub(super) fn card_call<'a>(card: &Card, model: &'a Model) -> Option<Pending<'a>> {
+    match &card.stream_call {
+        Some(id) => running_call(model, id),
+        None => pending(model),
+    }
+}
+
 pub(super) fn pending(model: &Model) -> Option<Pending<'_>> {
     let at = model.chat.pending.filter(|_| model.agent.is_none())?;
     let running = |item: &claude_switch_core::transcript::Item| {
@@ -566,6 +575,10 @@ pub(super) struct Card {
     /// JSON mode: the request the card answers (the conversation's card or the prompt card). A
     /// click answers this request and no other; the revision changes whenever it does.
     stream_request: Option<String>,
+    /// JSON mode: the call (`tool_use_id`) the conversation's card was paired with. Its content
+    /// and a click's answer are built from this call, never from whichever call is pending last:
+    /// with two calls in one message they differ (review, 2026-12-03).
+    pub(super) stream_call: Option<String>,
     /// The task each background row's Stop named when last painted (JSON mode): a Stop answers
     /// the task it was drawn for, never the one that moved into its place.
     painted_tasks: Vec<Option<String>>,
@@ -710,7 +723,7 @@ impl Card {
             || self.prompt.is_some()
             || self.shown.is_some()
             || self.blocked.is_some()
-            || matches!(pending(model).map(|p| p.kind), Some(Kind::Question(_)))
+            || matches!(card_call(self, model).map(|p| p.kind), Some(Kind::Question(_)))
     }
 
     /// These cards have a live screen boundary; the transcript's question still needs one for
@@ -1596,7 +1609,7 @@ fn rewind_shown(card: &Card, model: &Model) -> bool {
         || card.prompt.is_some()
         || card.blocked.is_some()
         || card.menu.is_some()
-        || matches!(pending(model).map(|p| p.kind), Some(Kind::Question(_)));
+        || matches!(card_call(card, model).map(|p| p.kind), Some(Kind::Question(_)));
     card.rewind.as_ref().is_some_and(|r| !r.failed() || !other)
 }
 
@@ -2354,7 +2367,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     chat.question.hit = None; // Only a field painted in this frame may take a drag.
     let frame = chat.layout.box_frame;
     let inner_w = (frame.w - 2.0 * cards::INSET).max(1.0);
-    if let Some(Kind::Question(Some(questions))) = pending(model).map(|p| p.kind)
+    if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, model).map(|p| p.kind)
         && form(questions)
     {
         chat.question.form.fit(questions, &chat.question.field);
@@ -2367,7 +2380,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     let old = |inside: f32| 2.0 * cards::INSET + inside - 6.0;
     let mut parts = cards::parts(chat, model, inner_w);
     if let Some(parts) = &mut parts {
-        let options = match pending(model).map(|p| p.kind) {
+        let options = match card_call(&chat.question, model).map(|p| p.kind) {
             Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
                 let page = if form(questions) { chat.question.form.page } else { 0 };
                 questions.get(page).map_or(&[][..], |q| q.options.as_slice())
@@ -2439,14 +2452,40 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     prompt::fit(&mut chat.question);
 }
 
-/// The card has something to draw, by the same tests `Draw::card` picks its content with.
-fn has_content(card: &Card, model: &Model) -> bool {
-    rewind_shown(card, model)
-        || card.prompt.is_some()
-        || card.blocked.is_some()
-        || card.laid.is_some()
-        || background::height(card).is_some()
-        || !card.denials.is_empty()
+/// What the card draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Body {
+    Rewind,
+    Prompt,
+    Blocked,
+    Parts,
+    Background,
+    /// The denied permissions' strip, alone.
+    Denials,
+}
+
+/// What the card draws in this frame, by the tests `place` laid it out with: one body, and the
+/// denials' count over it only when layout made room for that line (`denied_row`). The strip is
+/// drawn only where layout chose it alone: a card laid out for something that is gone by the time
+/// it is drawn ("Run in background" moved onto its command's line in this frame) draws nothing,
+/// never the strip under the count's line, which read "✗ N permissions denied" twice (review,
+/// 2026-12-03; the same pattern as the "0 permissions denied" flash).
+fn body(card: &Card, model: &Model) -> Option<Body> {
+    Some(if rewind_shown(card, model) {
+        Body::Rewind
+    } else if card.prompt.is_some() {
+        Body::Prompt
+    } else if card.blocked.is_some() {
+        Body::Blocked
+    } else if card.laid.is_some() {
+        Body::Parts
+    } else if background::height(card).is_some() {
+        Body::Background
+    } else if card.denials_only && !card.denials.is_empty() {
+        Body::Denials
+    } else {
+        return None;
+    })
 }
 
 pub(super) struct Draw<'a> {
@@ -2471,9 +2510,7 @@ impl Draw<'_> {
         // background" went onto the command's own line while the conversation was drawn in this
         // frame. No card is drawn then; before, it fell through to the denials' strip and read
         // "✗ 0 permissions denied" for a frame (owner, 2026-12-03).
-        if r.h <= 0.0 || !has_content(&chat.question, model) {
-            return;
-        }
+        let Some(body) = body(&chat.question, model).filter(|_| r.h > 0.0) else { return };
         let pal = self.pal;
         if chat.question.docked {
             // The composer's own box: same width, radius, surface and shadow.
@@ -2484,7 +2521,7 @@ impl Draw<'_> {
         let clip = p.clip(r);
         let first = hits.len();
         let whole = r;
-        let r = if chat.question.denied_row > 0.0 {
+        let r = if chat.question.denied_row > 0.0 && body != Body::Denials {
             self.denied_line(p, chat, r);
             Rect::new(r.x, r.y + chat.question.denied_row, r.w, (r.h - chat.question.denied_row).max(0.0))
         } else {
@@ -2510,23 +2547,27 @@ impl Draw<'_> {
             r.w - 2.0 * cards::INSET,
             r.h - 2.0 * cards::INSET,
         );
-        if rewind_shown(&chat.question, model) {
-            self.rewind(p, chat, inner, hits);
-        } else if chat.question.prompt.is_some() {
-            let clip = p.clip(r);
-            self.prompt(p, chat, r, hits);
-            p.restore(clip);
-            cards::clip_hits(hits, first, r);
-        } else if chat.question.blocked.is_some() {
-            self.blocked(p, chat, inner, hits);
-        } else if let Some(parts) = chat.question.laid.take() {
-            chat.question.painted_form = chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
-            self.parts(p, chat, r, &parts, hits);
-            chat.question.laid = Some(parts);
-        } else if background::height(&chat.question).is_some() {
-            self.background(p, chat, inner, hits);
-        } else {
-            self.denials(p, chat, Rect::new(r.x, r.y - lift, r.w, r.h.max(chat.question.natural)), hits);
+        match body {
+            Body::Rewind => self.rewind(p, chat, inner, hits),
+            Body::Prompt => {
+                let clip = p.clip(r);
+                self.prompt(p, chat, r, hits);
+                p.restore(clip);
+                cards::clip_hits(hits, first, r);
+            }
+            Body::Blocked => self.blocked(p, chat, inner, hits),
+            Body::Parts => {
+                if let Some(parts) = chat.question.laid.take() {
+                    chat.question.painted_form =
+                        chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
+                    self.parts(p, chat, r, &parts, hits);
+                    chat.question.laid = Some(parts);
+                }
+            }
+            Body::Background => self.background(p, chat, inner, hits),
+            Body::Denials => {
+                self.denials(p, chat, Rect::new(r.x, r.y - lift, r.w, r.h.max(chat.question.natural)), hits)
+            }
         }
         p.restore(clip);
         // Nothing outside the card takes a click meant for it.

@@ -72,6 +72,31 @@ pub struct Replay {
     /// The texts of the messages a Stop's reply listed as cancelled: each must come back into the
     /// box (owner, Q9).
     pub cancelled: Vec<String>,
+    /// The host's answers to the CLI's permission requests, and what came of each.
+    pub answers: Vec<Answered>,
+    /// The text of each turn's `result`, in order.
+    pub said: Vec<String>,
+}
+
+/// One of the host's answers to a `can_use_tool` request, with what the CLI did with it: the tool
+/// call's result in the conversation, and how the turn went on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub tool: String,
+    /// A subagent asked.
+    pub agent: bool,
+    pub allow: bool,
+    pub interrupt: bool,
+    /// A denial's message.
+    pub message: String,
+    /// A question's answers (`updatedInput.answers`), their values.
+    pub answers: Vec<String>,
+    /// The call's `tool_result`: whether it is an error, and its text.
+    pub result: Option<(bool, String)>,
+    /// After the call's result, the model wrote more before the turn's end.
+    pub went_on: bool,
+    /// The turn's end after the answer: its `subtype` and `terminal_reason`.
+    pub turn_end: Option<(String, Option<String>)>,
 }
 
 /// Replays a recording: `stdout` the CLI's lines, `stdin` the host's (the recorder's). The
@@ -136,7 +161,85 @@ pub fn replay(stdout: &str, stdin: &str, id: Option<&str>) -> Replay {
         rewinds: rewinds(stdout, stdin),
         cancelled: cancelled(stdout, stdin),
         ultracode: ultracode(stdout),
+        answers: answers(stdout, stdin),
+        said: stdout
+            .lines()
+            .filter(|l| l.contains(r#""result""#))
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == "result")
+            .map(|v| v["result"].as_str().unwrap_or_default().to_owned())
+            .collect(),
     }
+}
+
+/// The text of a `tool_result`'s content: a string, or the text blocks of a list.
+fn result_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => {
+            blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The host's answers to the CLI's `can_use_tool` requests, each with the call's result and how
+/// its turn went on.
+fn answers(stdout: &str, stdin: &str) -> Vec<Answered> {
+    let out: Vec<serde_json::Value> =
+        stdout.lines().map(|l| serde_json::from_str(l).unwrap_or(serde_json::Value::Null)).collect();
+    let requests: Vec<(usize, &serde_json::Value)> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v["type"] == "control_request" && v["request"]["subtype"] == "can_use_tool")
+        .collect();
+    stdin
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "control_response")
+        .filter_map(|v| {
+            let response = &v["response"];
+            let id = response["request_id"].as_str()?;
+            let (at, request) = requests.iter().find(|(_, r)| r["request_id"] == id)?;
+            let request = &request["request"];
+            let body = &response["response"];
+            let call = request["tool_use_id"].as_str();
+            // The call's result: the first `tool_result` for it after the request.
+            let found = out.iter().enumerate().skip(at + 1).find_map(|(n, line)| {
+                let blocks = line["message"]["content"].as_array().filter(|_| line["type"] == "user")?;
+                blocks
+                    .iter()
+                    .find(|b| b["type"] == "tool_result" && b["tool_use_id"].as_str() == call)
+                    .map(|b| (n, (b["is_error"].as_bool() == Some(true), result_text(&b["content"]))))
+            });
+            let from = found.as_ref().map_or(*at, |(n, _)| *n);
+            let end = out.iter().enumerate().skip(from + 1).find(|(_, l)| l["type"] == "result");
+            let went_on = out
+                .iter()
+                .take(end.map_or(out.len(), |(n, _)| n))
+                .skip(from + 1)
+                .any(|l| l["type"] == "assistant" && l["parent_tool_use_id"].is_null());
+            Some(Answered {
+                tool: request["tool_name"].as_str().unwrap_or_default().to_owned(),
+                agent: request["agent_id"].is_string(),
+                allow: response["subtype"] == "success" && body["behavior"] == "allow",
+                interrupt: body["interrupt"] == true,
+                message: body["message"].as_str().unwrap_or_default().to_owned(),
+                answers: body["updatedInput"]["answers"]
+                    .as_object()
+                    .map(|a| a.values().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default(),
+                result: found.map(|(_, r)| r),
+                went_on,
+                turn_end: end.map(|(_, l)| {
+                    (
+                        l["subtype"].as_str().unwrap_or_default().to_owned(),
+                        l["terminal_reason"].as_str().map(str::to_owned),
+                    )
+                }),
+            })
+        })
+        .collect()
 }
 
 /// The texts of the messages the recorder's Stops (`interrupt` with `cancel_queued`) cancelled,
@@ -224,6 +327,40 @@ pub enum Expect {
     /// `get_settings` said Ultracode off, on after `/effort ultracode`, and off after
     /// `/effort ultracode off` (what a JSON tab's effort menu reads and sends).
     Ultracode,
+    /// Allow was honoured: every call the host allowed (a question's aside) ran without an error.
+    Allowed,
+    /// Each denial was taken: the call's result is an error that carries the denial's words; a
+    /// plain No (with `interrupt`) of the main conversation stopped its turn, one with a reason
+    /// let the model go on.
+    Denied,
+    /// Each question's answers reached the model: its call's result names every answer.
+    Answered,
+    /// A turn's result says this word (any case, a whole word) and does not say it could not see
+    /// the picture: the picture was seen.
+    Says(&'static str),
+}
+
+const QUESTION: &str = "AskUserQuestion";
+
+/// What a reply says when the picture did not reach the model.
+const NOT_SEEN: [&str; 10] = [
+    "can't see",
+    "cannot see",
+    "can not see",
+    "unable to see",
+    "don't see",
+    "do not see",
+    "no image",
+    "no picture",
+    "not able to see",
+    "didn't receive",
+];
+
+/// `text` names `word` as a word of its own (any case), and says nothing of not seeing a picture
+/// (review, 2026-12-03: "shared" or "required" passed for "red").
+fn says(text: &str, word: &str) -> bool {
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| w == word) && !NOT_SEEN.iter().any(|n| text.contains(n))
 }
 
 /// The expectations of each stream script the check records (`tools/screen-recorder/stream`).
@@ -233,12 +370,15 @@ pub fn expected(script: &str) -> &'static [Expect] {
     use Expect::*;
     match script {
         "plain" | "sends" => &[Ready, TurnOk, AtRest],
-        "permission-allow" => &[Ready, Asked(1), TurnOk, AtRest],
-        "permission-deny" | "question" | "plan" => &[Ready, Asked(1), AtRest],
+        "permission-allow" => &[Ready, Asked(1), Allowed, TurnOk, AtRest],
+        "permission-deny" => &[Ready, Asked(1), Denied, AtRest],
+        "question" => &[Ready, Asked(1), Answered, AtRest],
+        "plan" => &[Ready, Asked(1), Allowed, Denied, AtRest],
         "clear" => &[Ready, Reset, AtRest],
         "stop" => &[Ready, PutBack, AtRest],
         "stop-plain" | "messages-in" => &[Ready, AtRest],
-        "picture" => &[Ready, TurnOk],
+        // The picture is a red dot (`stream/files/picture/dot.png`).
+        "picture" => &[Ready, TurnOk, Says("red")],
         "agent-asks" => &[Ready, Asked(2)],
         "rewind" => &[Ready, TurnOk, Rewound, AtRest],
         "suggest" => &[Ready, TurnOk, Suggested, AtRest],
@@ -280,6 +420,31 @@ pub fn check(script: &str, r: &Replay) -> Vec<String> {
                 !r.cancelled.is_empty() && r.cancelled.iter().all(|t| back.contains(&t))
             }
             Expect::Ultracode => r.ultracode == [Some(false), Some(true), Some(false)],
+            Expect::Allowed => {
+                let allowed: Vec<&Answered> =
+                    r.answers.iter().filter(|a| a.allow && a.tool != QUESTION && !a.agent).collect();
+                !allowed.is_empty() && allowed.iter().all(|a| matches!(&a.result, Some((false, _))))
+            }
+            Expect::Denied => {
+                let denied: Vec<&Answered> = r.answers.iter().filter(|a| !a.allow && !a.agent).collect();
+                !denied.is_empty()
+                    && denied.iter().all(|a| {
+                        let taken = matches!(&a.result, Some((true, text)) if a.message.is_empty() || text.contains(a.message.as_str()));
+                        let stopped = a.turn_end.as_ref().is_some_and(|(sub, reason)| {
+                            sub != "success" || reason.as_deref().is_some_and(|r| r != "completed")
+                        });
+                        taken && if a.interrupt { stopped } else { a.went_on }
+                    })
+            }
+            Expect::Answered => {
+                let asked: Vec<&Answered> = r.answers.iter().filter(|a| a.allow && a.tool == QUESTION).collect();
+                !asked.is_empty()
+                    && asked.iter().all(|a| {
+                        !a.answers.is_empty()
+                            && matches!(&a.result, Some((false, text)) if a.answers.iter().all(|x| text.contains(x.as_str())))
+                    })
+            }
+            Expect::Says(word) => r.said.iter().any(|t| says(t, word)),
             Expect::Rewound => {
                 let did = |what: &str| r.rewinds.iter().any(|(s, done)| s == what && *done);
                 r.rewinds.iter().all(|(_, done)| *done) && did("rewind_files") && did("rewind_conversation")
@@ -364,6 +529,50 @@ mod tests {
             ),
         );
         assert_eq!(wrong, ["line types the parser does not know: brand_new"]);
+    }
+
+    /// The expectations of the permission, question and picture scripts passed recordings in
+    /// which the feature had failed (review, 2026-12-03): an Allow not honoured, a denial the turn
+    /// went on after, an answer that never reached the model, a picture never seen.
+    #[test]
+    fn a_recording_where_the_feature_failed_fails_its_expectations() {
+        let wrong = |name: &str, changes: &[(&str, &str)]| {
+            let (mut out, stdin) = fixture(name);
+            for (from, to) in changes {
+                assert_eq!(out.matches(from).count(), 1, "{name}: {from}");
+                out = out.replace(from, to);
+            }
+            check(name, &replay(&out, &stdin, None))
+        };
+        let allowed = wrong(
+            "permission-allow",
+            &[(r#"permission-allow","is_error":false"#, r#"permission-allow","is_error":true"#)],
+        );
+        assert_eq!(allowed, ["expected Allowed"]);
+        let went_on = wrong(
+            "permission-deny",
+            &[
+                (r#""terminal_reason":"aborted_tools""#, r#""terminal_reason":"completed""#),
+                (r#""subtype":"error_during_execution""#, r#""subtype":"success""#),
+            ],
+        );
+        assert_eq!(went_on, ["expected Denied"], "a plain No must stop the turn");
+        let lost = wrong("question", &[(r#"=\"Blue\""#, r#"=\"Red\""#)]);
+        assert_eq!(lost, ["expected Answered"]);
+        let unseen = wrong("picture", &[(r#""result":"Red""#, r#""result":"I cannot see any picture.""#)]);
+        assert_eq!(unseen, ["expected Says(\"red\")"]);
+        // "red" inside another word, or next to a refusal, is not the picture seen.
+        for reply in ["Shared.", "Rendered as required", "I can’t see an image, but red is a guess."] {
+            let to = format!(r#""result":"{reply}""#);
+            assert_eq!(wrong("picture", &[(r#""result":"Red""#, &to)]), ["expected Says(\"red\")"], "{reply}");
+        }
+        assert!(says("Red.", "red") && says("It is red", "red") && !says("bored", "red"));
+        // What each answer came to, as read from the recording.
+        let (out, stdin) = fixture("permission-deny");
+        let r = replay(&out, &stdin, None);
+        let denied: Vec<(bool, bool, bool)> =
+            r.answers.iter().map(|a| (a.interrupt, matches!(a.result, Some((true, _))), a.went_on)).collect();
+        assert_eq!(denied, [(true, true, false), (false, true, true)]);
     }
 
     #[test]

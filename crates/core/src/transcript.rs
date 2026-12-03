@@ -1734,6 +1734,33 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
+/// The `type` and `uuid` of one transcript record, read without building it: a prompt with
+/// pictures can be megabytes, and only these two are wanted (a rewind's ids). `None` when the
+/// line is not a record.
+pub fn record_head(line: &[u8]) -> Option<(String, Option<String>)> {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        uuid: Option<String>,
+    }
+    let head: Head = serde_json::from_slice(line).ok()?;
+    Some((head.kind?, head.uuid))
+}
+
+#[cfg(test)]
+#[test]
+fn a_records_head_is_read_past_a_large_picture() {
+    let picture = "A".repeat(4 << 20);
+    let line = format!(
+        "{{\"parentUuid\":null,\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"data\":\"{picture}\"}}}}]}},\"uuid\":\"u1\",\"n\":1.5e400}}
+"
+    );
+    assert_eq!(record_head(line.as_bytes()), Some(("user".to_owned(), Some("u1".to_owned()))));
+    assert_eq!(record_head(b"{\"type\":\"mode\"}"), Some(("mode".to_owned(), None)));
+    assert_eq!(record_head(b"not json"), None);
+}
+
 #[cfg(test)]
 mod active_pages_tests;
 #[cfg(test)]

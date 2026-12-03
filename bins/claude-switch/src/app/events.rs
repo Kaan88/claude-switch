@@ -716,6 +716,13 @@ impl AppState {
             }
         }
         self.autosave_closed();
+        // Every JSON tab's Claude Code ends as a closed tab's does (the user confirmed "Its program
+        // ends"); `main` waits for that, the window gone, before Switch's process goes.
+        for tab in &mut self.tabs.list {
+            if let Some(st) = tab.stream.as_mut() {
+                st.end();
+            }
+        }
         // Handovers left unopened are no longer this window's: the next start offers them.
         if let crate::source::Source::Real(roots) = &self.source {
             claude_switch_core::compact::release_owner(roots);

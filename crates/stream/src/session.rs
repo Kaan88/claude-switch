@@ -76,6 +76,9 @@ pub struct Sent {
     /// When it was written to the process (`None` while it is held at the start): Claude Code's
     /// confirmation is waited for from then.
     pub written: Option<Instant>,
+    /// Switch wrote it by itself (a goal's reminder, a handover's message), not the user: it is
+    /// not put back into the box when the process ends before it was taken.
+    pub own: bool,
 }
 
 /// The open turn.
@@ -117,6 +120,11 @@ pub enum Event {
     /// never came. Nothing more is sent.
     IdentityLost {
         named: Option<String>,
+    },
+    /// The CLI wrote a request (or a turn's end) Chat could not read and so cannot answer or
+    /// follow: the user is told (docs/JSON-MODE.md, "The state machine").
+    Unreadable {
+        name: String,
     },
     /// The CLI asked something Chat cannot answer; it was refused (`subtype`, the MCP server for
     /// an elicitation).
@@ -212,6 +220,11 @@ struct Pending {
     /// here because Claude Code's `cancelled` frame can come before the reply and take it out of
     /// `sent`.
     message: Option<(String, Option<String>)>,
+    /// For a Stop: the requests of the main conversation its reply drops, those asked when it was
+    /// sent and those that came while the turn it stops ran. A reply that comes late, after the
+    /// next turn asked something, never drops that request unanswered (review, 2026-12-03).
+    /// `None` (a recording's Stop): every request of the main conversation.
+    asks: Option<Vec<String>>,
 }
 
 /// The state of one stream process.
@@ -329,6 +342,7 @@ impl Session {
             picture: false,
             asked: false,
             written: None,
+            own: false,
         });
     }
 
@@ -367,12 +381,20 @@ impl Session {
             cancels,
             texts,
             message,
+            asks: None,
         });
     }
 
     /// The host checked the version the `initialize` reply named and takes it: the session is
     /// up, and what was said while starting is written now (never before the check).
     pub fn accept(&mut self, now: Instant) {
+        self.accept_with(now, None);
+    }
+
+    /// [`Session::accept`], with a launch's first message of Switch's own (a handover's) written
+    /// before what the user typed while starting: the handover's message opens the conversation
+    /// (review, 2026-12-03: the user's message went first).
+    pub fn accept_with(&mut self, now: Instant, first: Option<(String, Content)>) {
         if self.phase != Phase::Starting || !self.answered {
             return;
         }
@@ -385,10 +407,25 @@ impl Session {
         } else {
             Phase::Idle
         };
+        // The messages held while starting are the ones not written yet.
+        let held_from = self.sent.iter().position(|s| s.written.is_none()).unwrap_or(self.sent.len());
         for s in self.sent.iter_mut().filter(|s| s.written.is_none()) {
             s.written = Some(now);
         }
+        if let Some((uuid, content)) = first
+            && !self.identity_lost
+        {
+            self.sent.insert(held_from, sent(uuid.clone(), &content, true, Some(now)));
+            self.outbox.push(Outgoing::Say { uuid, content });
+        }
         self.outbox.append(&mut self.held);
+    }
+
+    /// `initialize` got no answer in its time (a late one still starts the session): a message is
+    /// not held for it any more, it stays in the box (review, 2026-12-03: later Sends were held
+    /// with no word).
+    pub fn start_overdue(&self) -> bool {
+        self.phase == Phase::Starting && !self.answered && self.late.iter().any(|p| p.what == "initialize")
     }
 
     /// The messages said while starting, taken back unsent (a version the host refuses, a start
@@ -402,7 +439,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let texts = self.sent.iter().filter(|s| uuids.contains(&s.uuid)).map(|s| s.text.clone()).collect();
+        let texts = self.sent.iter().filter(|s| uuids.contains(&s.uuid) && !s.own).map(|s| s.text.clone()).collect();
         self.sent.retain(|s| !uuids.contains(&s.uuid));
         texts
     }
@@ -500,8 +537,11 @@ impl Session {
             return None;
         }
         let turn = self.turn.is_some();
+        // Switch's own messages are not the user's to take back or hurry: their bubbles offer
+        // neither (review, 2026-12-03).
         self.sent.iter_mut().find(|s| {
             s.uuid.eq_ignore_ascii_case(uuid)
+                && !s.own
                 && !s.asked
                 && (s.state == SentState::Queued || s.state == SentState::Written && turn)
         })
@@ -587,31 +627,23 @@ impl Session {
     /// `initialize` reply; otherwise it is written now, also during a turn (Claude Code queues
     /// it). Refused only for the holds of [`Session::hold`] other than starting.
     pub fn say(&mut self, uuid: String, content: Content, now: Instant) -> Result<(), Hold> {
+        self.say_as(uuid, content, now, false)
+    }
+
+    /// [`Session::say`] for a message Switch writes by itself (a goal's reminder, a handover's
+    /// step): the same, but never put back into the user's box.
+    pub fn say_own(&mut self, uuid: String, content: Content, now: Instant) -> Result<(), Hold> {
+        self.say_as(uuid, content, now, true)
+    }
+
+    fn say_as(&mut self, uuid: String, content: Content, now: Instant, own: bool) -> Result<(), Hold> {
         match self.hold() {
+            Some(Hold::Starting) if self.start_overdue() => return Err(Hold::Starting),
             None | Some(Hold::Starting) => {}
             Some(hold) => return Err(hold),
         }
-        let picture = matches!(&content, Content::Parts(parts) if parts.iter().any(|p| matches!(p, crate::wire::Part::Image { .. })));
-        let text = match &content {
-            Content::Text(t) => t.clone(),
-            Content::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    crate::wire::Part::Text(t) => Some(t.as_str()),
-                    crate::wire::Part::Image { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-        self.sent.push(Sent {
-            uuid: uuid.clone(),
-            text,
-            state: SentState::Written,
-            unconfirmed: false,
-            picture,
-            asked: false,
-            written: (self.phase != Phase::Starting).then_some(now),
-        });
+        let written = (self.phase != Phase::Starting).then_some(now);
+        self.sent.push(sent(uuid.clone(), &content, own, written));
         let out = Outgoing::Say { uuid, content };
         if self.phase == Phase::Starting {
             self.held.push(out);
@@ -636,10 +668,13 @@ impl Session {
             STOP_REPLY_TIME,
             now,
         );
-        let texts = self.sent.iter().map(|s| (s.uuid.clone(), s.text.clone())).collect();
+        // Only the user's own texts come back into the box; Switch's are cancelled, not given back.
+        let texts = self.sent.iter().filter(|s| !s.own).map(|s| (s.uuid.clone(), s.text.clone())).collect();
+        let asks = self.asks.iter().filter(|a| a.agent_id.is_none()).map(|a| a.request_id.clone()).collect();
         if let Some(p) = self.pending.last_mut() {
             p.cancels = true;
             p.texts = texts;
+            p.asks = Some(asks);
         }
         Some(id)
     }
@@ -688,6 +723,7 @@ impl Session {
             cancels: false,
             texts: Vec::new(),
             message: None,
+            asks: None,
         });
         self.outbox.push(Outgoing::Request { request_id: request_id.clone(), body });
         request_id
@@ -759,15 +795,27 @@ impl Session {
         }
     }
 
-    /// The process ended. Everything asked is dropped.
+    /// The process ended. Everything asked is dropped. What the user said that Claude Code had
+    /// not taken yet (held while starting, written but not started, queued) comes back into the
+    /// box: a message is never lost with the process (review, 2026-12-03). One a turn started
+    /// with is in the conversation already; Switch's own messages are not the user's to send.
     pub fn ended(&mut self, code: Option<i32>) -> Vec<Event> {
         let mut events: Vec<Event> = self.asks.drain(..).map(|a| Event::AskGone { request_id: a.request_id }).collect();
+        let was_ended = self.phase == Phase::Ended;
         self.phase = Phase::Ended;
         self.turn = None;
         self.stopping = false;
         self.pending.clear();
         self.late.clear();
         self.held.clear();
+        let texts: Vec<String> = std::mem::take(&mut self.sent)
+            .into_iter()
+            .filter(|s| !s.own && s.state != SentState::Started && !s.text.trim().is_empty())
+            .map(|s| s.text)
+            .collect();
+        if !texts.is_empty() && !was_ended {
+            events.push(Event::PutBack { texts });
+        }
         events.push(Event::Ended { code });
         events
     }
@@ -900,8 +948,17 @@ impl Session {
             }
             Incoming::Reset(_) => {
                 self.drop_main_asks(&mut events);
-                self.phase = Phase::Resetting;
-                self.reset_since = Some(now);
+                // Only a running session resets. Starting, nothing was said yet; leaving or ended,
+                // the tab is on its way out and must stay so (review, 2026-12-03: a reset turned a
+                // leaving tab into one that lost its identity 10 s later). A new id that follows
+                // is then another session's, and stops sending, never good news.
+                if matches!(
+                    self.phase,
+                    Phase::Idle | Phase::Turn | Phase::Asking | Phase::Compacting | Phase::Resetting
+                ) {
+                    self.phase = Phase::Resetting;
+                    self.reset_since = Some(now);
+                }
             }
             Incoming::Lifecycle(l) => {
                 if l.is_final() {
@@ -964,6 +1021,9 @@ impl Session {
             Incoming::Quiet | Incoming::Unknown { .. } => {}
             Incoming::Ask(ask) => {
                 let request_id = ask.request_id.clone();
+                if self.stopping && ask.agent_id.is_none() {
+                    self.note_stopped_ask(&request_id);
+                }
                 self.asks.push_back(*ask);
                 if !matches!(self.phase, Phase::Ended | Phase::Leaving | Phase::Resetting | Phase::Starting) {
                     self.phase = Phase::Asking;
@@ -986,6 +1046,9 @@ impl Session {
             Incoming::Malformed { name, why } => {
                 if let Some(request_id) = name.strip_prefix("control_request/can_use_tool ") {
                     // A request Chat could not read: offered only Deny, never allowed.
+                    if self.stopping {
+                        self.note_stopped_ask(request_id);
+                    }
                     let ask = Ask::unreadable(request_id.to_owned(), why);
                     self.asks.push_back(ask);
                     // As for a readable one: a reset's wait (or a start, or the end) goes on.
@@ -993,6 +1056,23 @@ impl Session {
                         self.phase = Phase::Asking;
                     }
                     events.push(Event::Asked { request_id: request_id.to_owned() });
+                } else if name == "result" {
+                    // A turn's end Chat could not read is still its end, as an error: the turn
+                    // would otherwise run for ever. Its messages are not closed by it (their names
+                    // were not read): they wait for their confirmation as any other.
+                    self.turn = None;
+                    self.stopping = false;
+                    self.retry = None;
+                    self.compacting = false;
+                    self.drop_main_asks(&mut events);
+                    if !matches!(self.phase, Phase::Resetting | Phase::Leaving | Phase::Ended | Phase::Starting) {
+                        self.phase = if self.asks.is_empty() { Phase::Idle } else { Phase::Asking };
+                    }
+                    events.push(Event::TurnEnded { error: true, reason: Some("unreadable".into()) });
+                    events.push(Event::Unreadable { name });
+                } else if name.starts_with("control_request") {
+                    // A request without an id cannot be answered, so the turn may wait for it.
+                    events.push(Event::Unreadable { name });
                 }
             }
         }
@@ -1035,6 +1115,24 @@ impl Session {
         if matches!(self.phase, Phase::Idle) {
             self.phase = Phase::Turn;
         }
+    }
+
+    /// A request of the main conversation that came while a Stop is on its way: its turn is the
+    /// one stopped, so the Stop's reply drops it.
+    fn note_stopped_ask(&mut self, request_id: &str) {
+        for p in self.pending.iter_mut().chain(&mut self.late).filter(|p| p.cancels) {
+            if let Some(asks) = &mut p.asks {
+                asks.push(request_id.to_owned());
+            }
+        }
+    }
+
+    /// Drops the requests of the main conversation named in `named` (a Stop's), and no other.
+    fn drop_asks_named(&mut self, named: &[String], events: &mut Vec<Event>) {
+        let (gone, kept): (VecDeque<Ask>, VecDeque<Ask>) =
+            self.asks.drain(..).partition(|a| a.agent_id.is_none() && named.contains(&a.request_id));
+        self.asks = kept;
+        events.extend(gone.into_iter().map(|a| Event::AskGone { request_id: a.request_id }));
     }
 
     fn drop_main_asks(&mut self, events: &mut Vec<Event>) {
@@ -1107,7 +1205,7 @@ impl Session {
                     p.texts
                         .iter()
                         .map(|(uuid, text)| (uuid, text))
-                        .chain(self.sent.iter().map(|s| (&s.uuid, &s.text)))
+                        .chain(self.sent.iter().filter(|s| !s.own).map(|s| (&s.uuid, &s.text)))
                         .find(|(uuid, _)| uuid.eq_ignore_ascii_case(id))
                         .map(|(_, text)| text.clone())
                 })
@@ -1116,7 +1214,10 @@ impl Session {
             if !texts.is_empty() {
                 events.push(Event::PutBack { texts });
             }
-            self.drop_main_asks(events);
+            match &p.asks {
+                Some(named) => self.drop_asks_named(named, events),
+                None => self.drop_main_asks(events),
+            }
             if self.phase == Phase::Asking && self.asks.is_empty() {
                 self.phase = if self.turn.is_some() { Phase::Turn } else { Phase::Idle };
             }
@@ -1139,6 +1240,25 @@ impl Session {
         }
         events.push(Event::Replied { request_id: reply.request_id, what: p.what, ok });
     }
+}
+
+/// A message as it is kept until Claude Code finishes it: its text for the box, whether it held a
+/// picture.
+fn sent(uuid: String, content: &Content, own: bool, written: Option<Instant>) -> Sent {
+    let picture =
+        matches!(content, Content::Parts(parts) if parts.iter().any(|p| matches!(p, crate::wire::Part::Image { .. })));
+    let text = match content {
+        Content::Text(t) => t.clone(),
+        Content::Parts(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                crate::wire::Part::Text(t) => Some(t.as_str()),
+                crate::wire::Part::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    Sent { uuid, text, state: SentState::Written, unconfirmed: false, picture, asked: false, written, own }
 }
 
 fn is_rewind(what: &str) -> bool {

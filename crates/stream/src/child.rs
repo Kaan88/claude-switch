@@ -11,12 +11,17 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A line longer than this is skipped to its end and reported as malformed (a `Write` request
 /// holds the whole file).
 pub const LINE_CAP: usize = 64 * 1024 * 1024;
 /// stderr is kept up to this much, the newest part, and shown only when the process ends badly.
 pub const STDERR_RING: usize = 64 * 1024;
+/// How much of a line over [`LINE_CAP`] is kept at each end to find whose request it was.
+const TOO_LARGE_KEPT: usize = 64 * 1024;
+/// The reader's line buffer is given back past this after a long line (a `Write` request's).
+const BUFFER_KEPT: usize = 1024 * 1024;
 
 /// What a tab holds: [`Child`] for a real process, [`crate::fake::Fake`] in tests.
 pub trait Link: Send {
@@ -24,6 +29,10 @@ pub trait Link: Send {
     fn send(&self, out: Outgoing);
     /// Every line read since the last call, oldest first.
     fn drain(&self) -> Vec<Incoming>;
+    /// [`Link::drain`] with each line's size in bytes, for the protocol log.
+    fn drain_sized(&self) -> Vec<(Incoming, usize)> {
+        self.drain().into_iter().map(|l| (l, 0)).collect()
+    }
     /// Lines (or the end of the stream) arrived since the last [`Link::drain`]: one atomic read,
     /// so the window can skip a tab with nothing new without touching its state.
     fn has_news(&self) -> bool;
@@ -34,9 +43,19 @@ pub trait Link: Send {
     /// Closes stdin: Claude Code finishes what is in flight and exits.
     fn leave(&self);
     /// Ends Claude Code, then what it started that has no window (never a program with one).
+    /// Never blocks: what takes time runs on a thread of its own ([`ending`]).
     fn kill(&self);
+    /// [`Link::kill`], returning only once it is done (for a thread that ends a tab).
+    fn kill_and_wait(&self) {
+        self.kill();
+    }
     /// The newest part of stderr.
     fn stderr(&self) -> String;
+    /// The reader reached the end of stdout and handed over every line before it: once the
+    /// process is gone, a drain after this saw all it wrote.
+    fn closed(&self) -> bool {
+        true
+    }
     /// When the process last wrote any line, a quiet one too (a keep-alive is dropped in the
     /// reader, never handed over, but shows the process is alive).
     fn heard(&self) -> Option<std::time::Instant> {
@@ -59,7 +78,7 @@ pub struct Spawn {
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared {
-    lines: Mutex<Vec<Incoming>>,
+    lines: Mutex<Vec<(Incoming, usize)>>,
     wake_pending: AtomicBool,
     stdout_closed: AtomicBool,
     stderr: Mutex<VecDeque<u8>>,
@@ -121,6 +140,19 @@ impl Child {
         std::thread::Builder::new()
             .name("claude stream stderr".into())
             .spawn(move || read_stderr(stderr, &err_shared))?;
+        // The end of the process is news by itself: its stdout can close before it is gone (the
+        // wake then finds it running), or stay open in a program it started (no end of stream at
+        // all), and a tab at rest looks at nothing by itself (review, 2026-12-03).
+        #[cfg(windows)]
+        if let Some(exit) = job::Exit::open(&process) {
+            let exit_shared = shared.clone();
+            let exit_wake = wake.clone();
+            std::thread::Builder::new().name("claude stream exit".into()).spawn(move || {
+                exit.wait();
+                exit_shared.wake_pending.store(true, Ordering::SeqCst);
+                exit_wake();
+            })?;
+        }
         let (tx, rx) = channel::<Outgoing>();
         std::thread::Builder::new().name("claude stream writer".into()).spawn(move || {
             let mut stdin = stdin;
@@ -172,6 +204,10 @@ impl Link for Child {
     }
 
     fn drain(&self) -> Vec<Incoming> {
+        self.drain_sized().into_iter().map(|(l, _)| l).collect()
+    }
+
+    fn drain_sized(&self) -> Vec<(Incoming, usize)> {
         self.shared.wake_pending.store(false, Ordering::SeqCst);
         std::mem::take(&mut *self.shared.lines.lock().expect("lines lock"))
     }
@@ -199,26 +235,39 @@ impl Link for Child {
 
     fn kill(&self) {
         self.leave();
+        // Asked to end, not waited for: the caller may be the window's thread (review,
+        // 2026-12-03). Its end is seen by `running`, and the exit thread wakes the window.
         if let Ok(mut p) = self.process.lock() {
             let _ = p.kill();
-            let _ = p.wait();
         }
         // What it started that has no window (`crate::spare`), on a thread of its own: the
-        // window list is taken a moment after the process list, and the caller may be the
-        // window's thread.
+        // window list is taken a moment after the process list. Quitting Switch waits for it.
         #[cfg(windows)]
         {
             let job = self.job.clone();
             let pid = self.pid;
-            let _ = std::thread::Builder::new()
-                .name("claude stream end windowless".into())
-                .spawn(move || job.end_windowless(pid));
+            ending::spawn("claude stream end windowless", move || job.end_windowless(pid));
         }
+        self.poll_exit();
+    }
+
+    fn kill_and_wait(&self) {
+        self.leave();
+        if let Ok(mut p) = self.process.lock() {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+        #[cfg(windows)]
+        self.job.end_windowless(self.pid);
         self.poll_exit();
     }
 
     fn heard(&self) -> Option<std::time::Instant> {
         *self.shared.heard.lock().expect("heard lock")
+    }
+
+    fn closed(&self) -> bool {
+        self.shared.stdout_closed.load(Ordering::SeqCst)
     }
 
     fn stderr(&self) -> String {
@@ -244,9 +293,17 @@ fn wakes(line: &Incoming) -> bool {
 fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
     let mut reader = BufReader::with_capacity(1 << 16, stdout);
     let mut buf: Vec<u8> = Vec::new();
+    // Of a line over the cap: its head, and its newest bytes, to find whose request it was.
+    let mut tail: VecDeque<u8> = VecDeque::new();
     loop {
-        buf.clear();
+        if buf.capacity() > BUFFER_KEPT {
+            buf = Vec::new();
+        } else {
+            buf.clear();
+        }
+        tail.clear();
         let mut too_large = false;
+        let mut size = 0usize;
         // Reads one line, keeping at most LINE_CAP bytes of it.
         let done = loop {
             let chunk = match reader.fill_buf() {
@@ -259,13 +316,18 @@ fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
                 Some(at) => (at + 1, true),
                 None => (chunk.len(), false),
             };
-            if !too_large {
-                if buf.len() + take > LINE_CAP {
-                    too_large = true;
-                    buf.clear();
-                } else {
-                    buf.extend_from_slice(&chunk[..take]);
-                }
+            size += take;
+            if !too_large && buf.len() + take > LINE_CAP {
+                too_large = true;
+                buf.truncate(TOO_LARGE_KEPT);
+                buf.shrink_to_fit();
+            }
+            if too_large {
+                tail.extend(&chunk[..take]);
+                let over = tail.len().saturating_sub(TOO_LARGE_KEPT);
+                tail.drain(..over);
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
             }
             reader.consume(take);
             if end {
@@ -273,7 +335,7 @@ fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
             }
         };
         let line = if too_large {
-            Some(Incoming::Malformed { name: "(line)".into(), why: "too large" })
+            Some(too_large_line(&buf, tail.make_contiguous()))
         } else if buf.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
@@ -285,7 +347,7 @@ fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
         if let Some(line) = line
             && wakes(&line)
         {
-            shared.lines.lock().expect("lines lock").push(line);
+            shared.lines.lock().expect("lines lock").push((line, size));
             if !shared.wake_pending.swap(true, Ordering::SeqCst) {
                 wake();
             }
@@ -298,6 +360,45 @@ fn read_lines(stdout: impl std::io::Read, shared: &Shared, wake: &Wake) {
     // The end of the stream is news: the host notices the exit.
     shared.wake_pending.store(true, Ordering::SeqCst);
     wake();
+}
+
+/// A line over [`LINE_CAP`], read from its kept ends: a request of the CLI's whose id can be found
+/// is still one that waits for an answer (a permission request can only be denied, any other is
+/// refused); a request without one is reported as unreadable (review, 2026-12-03: the turn waited
+/// for an answer with no card and no word).
+fn too_large_line(head: &[u8], tail: &[u8]) -> Incoming {
+    let has = |what: &str| find(head, what).is_some() || find(tail, what).is_some();
+    if !has(r#""control_request""#) {
+        return Incoming::Malformed { name: "(line)".into(), why: "too large" };
+    }
+    match string_after(head, r#""request_id""#).or_else(|| string_after(tail, r#""request_id""#)) {
+        Some(request_id) if has(r#""can_use_tool""#) => {
+            Incoming::Malformed { name: format!("control_request/can_use_tool {request_id}"), why: "too large" }
+        }
+        Some(request_id) => Incoming::Request { request_id, subtype: "(too large)".into(), server: None },
+        None => Incoming::Malformed { name: "control_request".into(), why: "too large" },
+    }
+}
+
+/// Where `what` stands in `bytes` as JSON text of its own (not inside a string, where its quotes
+/// would be escaped).
+fn find(bytes: &[u8], what: &str) -> Option<usize> {
+    let what = what.as_bytes();
+    (0..bytes.len().saturating_sub(what.len() - 1))
+        .find(|&i| bytes[i..].starts_with(what) && (i == 0 || bytes[i - 1] != b'\\'))
+}
+
+/// The string value of the first key `key` (quoted) in `bytes`: `"key" : "value"`. A value with
+/// an escape is not read (an id has none).
+fn string_after(bytes: &[u8], key: &str) -> Option<String> {
+    let skip = |r: &[u8]| r.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(r.len());
+    let rest = &bytes[find(bytes, key)? + key.len()..];
+    let rest = &rest[skip(rest)..];
+    let rest = rest.strip_prefix(b":")?;
+    let rest = &rest[skip(rest)..];
+    let rest = rest.strip_prefix(b"\"")?;
+    let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+    (rest.get(end) == Some(&b'"') && end > 0).then(|| String::from_utf8_lossy(&rest[..end]).into_owned())
 }
 
 fn read_stderr(mut stderr: impl std::io::Read, shared: &Shared) {
@@ -332,8 +433,8 @@ mod job {
         JobObjectBasicProcessIdList, QueryInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess,
+        INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
 
@@ -347,6 +448,35 @@ mod job {
     const CONSOLE_SUBSYSTEM: u16 = 3;
 
     pub struct Job(HANDLE);
+
+    /// A handle to wait on the process's end from a thread of its own.
+    pub struct Exit(HANDLE);
+
+    // SAFETY: a process handle may be waited on from any thread.
+    unsafe impl Send for Exit {}
+
+    impl Exit {
+        pub fn open(process: &std::process::Child) -> Option<Exit> {
+            open(process.id(), PROCESS_SYNCHRONIZE).map(|h| {
+                let exit = Exit(h.0);
+                std::mem::forget(h);
+                exit
+            })
+        }
+
+        /// Returns once the process is gone.
+        pub fn wait(&self) {
+            // SAFETY: the handle is open and ours.
+            unsafe { WaitForSingleObject(self.0, INFINITE) };
+        }
+    }
+
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            // SAFETY: the handle is ours and open.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
 
     // SAFETY: a job handle may be used from any thread.
     unsafe impl Send for Job {}
@@ -549,5 +679,135 @@ mod job {
         // SAFETY: the callback only touches `pids` during the call.
         unsafe { EnumWindows(Some(each), &mut pids as *mut HashSet<u32> as LPARAM) };
         pids
+    }
+}
+
+/// The threads that end tabs' processes. Quitting Switch waits for them, so a process that did not
+/// leave by itself is still ended as a closed tab's is, instead of being left running unseen when
+/// Switch's own process goes (review, 2026-12-03). The job has no kill-on-close on purpose: a
+/// program a tool started with its own window outlives Switch, as it outlives a closed tab.
+pub mod ending {
+    use super::{Duration, Instant};
+    use std::sync::Mutex;
+    use std::thread::JoinHandle;
+
+    static THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+    /// Runs `f` on a named thread that [`wait`] waits for. Run at once on this thread when no
+    /// thread can be made.
+    pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+        let f = std::sync::Arc::new(Mutex::new(Some(f)));
+        let run = f.clone();
+        let started = std::thread::Builder::new().name(name.into()).spawn(move || {
+            if let Some(f) = run.lock().ok().and_then(|mut f| f.take()) {
+                f();
+            }
+        });
+        match started {
+            Ok(handle) => {
+                let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+                threads.retain(|t| !t.is_finished());
+                threads.push(handle);
+            }
+            Err(_) => {
+                if let Some(f) = f.lock().ok().and_then(|mut f| f.take()) {
+                    f();
+                }
+            }
+        }
+    }
+
+    /// Waits until every such thread is done, a thread one of them started too, or `limit` passed.
+    /// Whether all were done.
+    pub fn wait(limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        loop {
+            let open = {
+                let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+                threads.retain(|t| !t.is_finished());
+                threads.len()
+            };
+            if open == 0 {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line over the cap is still a request of the CLI's when its id can be found at either end:
+    /// a permission request becomes one that can only be denied, another is refused, and one with
+    /// no id is reported (review, 2026-12-03: its id was thrown away and the turn waited).
+    #[test]
+    fn a_line_too_large_keeps_whose_request_it_was() {
+        let head = br#"{"type":"control_request","request_id":"abc-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"content":"xx"#;
+        assert_eq!(
+            too_large_line(head, b"xx\"}}}\n"),
+            Incoming::Malformed { name: "control_request/can_use_tool abc-1".into(), why: "too large" }
+        );
+        // The id at the end, and a string inside the input that only looks like a key.
+        let head = br#"{"request":{"subtype":"can_use_tool","input":{"content":"a \"request_id\":\"no\" b"#;
+        let tail = br#"x"}},"type":"control_request","request_id" : "r-2"}"#;
+        assert_eq!(too_large_line(head, tail).name(), "control_request/can_use_tool r-2");
+        let other = br#"{"type":"control_request","request_id":"m1","request":{"subtype":"mcp_message","message":"#;
+        assert_eq!(
+            too_large_line(other, b"}}"),
+            Incoming::Request { request_id: "m1".into(), subtype: "(too large)".into(), server: None }
+        );
+        let no_id = br#"{"type":"control_request","request":{"subtype":"can_use_tool","input":"#;
+        assert_eq!(
+            too_large_line(no_id, b"}}"),
+            Incoming::Malformed { name: "control_request".into(), why: "too large" }
+        );
+        assert_eq!(
+            too_large_line(br#"{"type":"assistant","message":"#, b"}"),
+            Incoming::Malformed { name: "(line)".into(), why: "too large" }
+        );
+    }
+
+    /// Quitting waits for the threads that end tabs, and for one started from such a thread, up to
+    /// its limit.
+    #[test]
+    fn ending_threads_are_waited_for_up_to_a_limit() {
+        let done = Arc::new(AtomicBool::new(false));
+        let inner = done.clone();
+        ending::spawn("test end", move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            ending::spawn("test end windowless", move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                inner.store(true, Ordering::SeqCst);
+            });
+        });
+        assert!(ending::wait(Duration::from_secs(5)));
+        assert!(done.load(Ordering::SeqCst), "the thread it started too");
+        ending::spawn("test end slow", || std::thread::sleep(std::time::Duration::from_secs(2)));
+        assert!(!ending::wait(Duration::from_millis(50)), "bounded");
+        assert!(ending::wait(Duration::from_secs(5)));
+    }
+
+    /// Each line handed over carries its size, for the protocol log (it said 0 bytes for every
+    /// incoming line).
+    #[test]
+    fn lines_are_handed_over_with_their_size() {
+        let shared = Shared {
+            lines: Mutex::new(Vec::new()),
+            wake_pending: AtomicBool::new(false),
+            stdout_closed: AtomicBool::new(false),
+            stderr: Mutex::new(VecDeque::new()),
+            heard: Mutex::new(None),
+        };
+        let init = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
+        let text = format!("{init}\n{{\"type\":\"keep_alive\"}}\n");
+        read_lines(text.as_bytes(), &shared, &(Arc::new(|| {}) as Wake));
+        let lines = shared.lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "quiet lines are dropped");
+        assert_eq!(lines[0].1, init.len() + 1);
     }
 }

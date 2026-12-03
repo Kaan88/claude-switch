@@ -191,6 +191,8 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
         Some((offset, shown)) => (Some(offset), shown.is_some(), shown),
         None => (None, false, None),
     };
+    // The call the card shows and answers for: the request's own, by its id.
+    let call = answerable.and(main).and_then(|ask| ask.tool_use_id.clone());
     // A request the conversation's card cannot show waits behind that card, as the prompt card:
     // the conversation's own request whose call the transcript does not show (yet), else a
     // subagent's or an unreadable one.
@@ -209,10 +211,12 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
         && card.shown == shown
         && card.prompt == prompt
         && card.stream_request == request
+        && card.stream_call == call
     {
         return background_changed;
     }
     card.stream_request = request;
+    card.stream_call = call;
     card.answerable = answerable;
     card.approval = approval;
     card.shown = shown;
@@ -453,7 +457,9 @@ fn press_main(
         return None;
     }
     let sent = if ask.tool == QUESTION_TOOL {
-        let Some(Kind::Question(Some(questions))) = pending(model).map(|p| p.kind) else { return Some(false) };
+        let Some(Kind::Question(Some(questions))) = super::card_call(card, model).map(|p| p.kind) else {
+            return Some(false);
+        };
         let questions = questions.to_vec();
         let first = questions.first()?.clone();
         if form(&questions) {
