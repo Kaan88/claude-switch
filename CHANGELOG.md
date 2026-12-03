@@ -26,6 +26,12 @@
   with the dialog from then on.
 - A goal's first message now also waits until the tab's latest records are read, so it cannot go
   into a turn that a background report started a moment earlier.
+- A message sent with **Send now** or **Send anyway** while an effort change was ahead is checked
+  again against the screen when its turn comes, so it no longer goes into a turn that started in
+  the meantime.
+- When a queued effort change fails or the queue is interrupted, your drafts and commands come
+  back one by one as unsent drafts instead of joined into one text (where a command could have
+  turned the whole text into one slash command). The draft you were typing is left as it was.
 
 ## 0.1.14 (2026-12-03)
 

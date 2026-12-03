@@ -126,8 +126,13 @@ fn an_interrupted_draft_survives_escape_after_browsing_history() {
     assert!(f.app.set_shown_tab_chat(true));
     let pane = f.tab().pane.as_mut().unwrap();
     assert!(!pane.chat.recall_key(&pane.model, &KeyName::Escape));
-    assert_eq!(pane.chat.editor.text, "queued draft\n\nbefore recall");
-    assert_eq!(pane.chat.editor.caret, pane.chat.editor.text.len());
+    // The user's own draft stays as it was; the queued one waits apart for the box (review D4).
+    assert_eq!(pane.chat.editor.text, "before recall");
+    assert_eq!(unsent(&mut f), ["Unsent draft: queued draft"]);
+}
+
+fn unsent(f: &mut Live) -> Vec<String> {
+    f.chat().outbox.bubbles().into_iter().map(|(_, label, _)| label).collect()
 }
 
 #[test]
@@ -136,7 +141,8 @@ fn an_interrupted_draft_survives_a_session_change_while_the_terminal_is_shown() 
     f.tab().pane.as_mut().unwrap().model.generation += 1;
     assert!(f.app.set_shown_tab_chat(true));
     f.pass(Duration::from_secs(1));
-    assert_eq!(f.chat().editor.text, "queued draft\n\nbefore recall");
+    assert_eq!(f.chat().editor.text, "before recall");
+    assert_eq!(unsent(&mut f), ["Unsent draft: queued draft"]);
 }
 
 #[test]

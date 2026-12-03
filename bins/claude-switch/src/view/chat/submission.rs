@@ -724,7 +724,7 @@ impl AppState {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         if released.is_none() && chat.outbox.has_pending_send() && !chat.locked() {
             if !chat.editor.text.trim().is_empty() || !chat.chips.is_empty() {
-                chat.enqueue_draft(intent);
+                chat.enqueue_draft();
             }
             return;
         }

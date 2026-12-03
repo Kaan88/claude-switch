@@ -4963,13 +4963,19 @@ use the effort's ten-second wait. On expiry the notice gives the gate's reason. 
 is being driven, its progress takes precedence over an earlier refusal, sending is locked, and
 typing still edits the draft. Opening the panel does not close a picker or end history recall.
 A refusal that belongs to another send keeps its retry; submitting the user's own effort line
-clears its earlier refusal. Commands and further effort choices submitted from the list or box
+clears its earlier refusal. A message sent with Send now or Send anyway while an effort was ahead
+waits in the queue like any other; released, it goes through the ordinary send's checks for the
+screen then, never the override judged on the screen it was sent from (review D3, 2026-12-03): a
+turn that started meanwhile holds it until it ends, and a refusal asks again. Commands and further effort choices submitted from the list or box
 while the panel is open join the queue. If the effort fails or the queue is interrupted (including
-a switch to terminal layout), drafts and menu commands return to the box immediately, unsent.
-Their text is in queue order, then any text still being edited, separated by blank lines. When
-history is open, this uses the draft from before Up; the previewed prompt stays in history. All
-attachment chips are kept in queue order too. A lone shell draft keeps shell mode; in a combined
-draft each shell command has its `!` prefix instead. Restored text does not keep the tab awake.
+a switch to terminal layout), drafts and commands (picked from a menu or typed in the box) come
+back unsent, each apart: never joined into one text, since a command joined to a draft would be
+sent as one slash line (review D4, 2026-12-03). The first goes into the box at once if the box is
+empty; the others wait as **Unsent draft** bubbles in queue order and come into the box one at a
+time as it empties, each with its own attachments and shell mode. The box's own draft is left as
+it was; when history is open, the draft from before Up is the box's (the previewed prompt stays
+in history). Effort choices are not kept: the notice says the queue did not go. Restored text
+does not keep the tab awake.
 Once `/effort` is echoed and
 entered, the step reads where the panel's marker is (`screens::effort_panel`: the five levels on
 one row, `▲` on the slider above), moves it one Left or Right at a time (encoded for the

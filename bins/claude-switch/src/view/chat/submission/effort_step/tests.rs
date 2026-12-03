@@ -591,7 +591,7 @@ fn commands_from_the_picker_and_box_and_a_typed_level_wait_behind_the_open_panel
 }
 
 #[test]
-fn interruption_restores_menu_commands_and_all_drafts_with_the_current_box_last() {
+fn interruption_returns_drafts_and_menu_commands_apart_and_leaves_the_box_alone() {
     use crate::view::chat::{Chip, submission::ready_tests::Live};
     let mut f = Live::new();
     let now = f.now;
@@ -606,10 +606,47 @@ fn interruption_restores_menu_commands_and_all_drafts_with_the_current_box_last(
     f.chat().chips.push(Chip::Path("last.md".into()));
 
     f.chat().interrupt_layout();
-    assert_eq!(f.chat().editor.text, "first\n\n/model sonnet\n\n!pwd\n\nstill typing");
-    assert_eq!(f.chat().chips, [Chip::Path("first.md".into()), Chip::Path("last.md".into())]);
-    assert!(!f.chat().shell_mode && f.chat().outbox.is_empty());
+    // Review D4: the box's own draft is left as it was, and nothing is joined into one text (a
+    // command joined to a draft would go as one slash line): each waits apart, unsent.
+    assert_eq!(f.chat().editor.text, "still typing");
+    assert_eq!(f.chat().chips, [Chip::Path("last.md".into())]);
+    assert!(!f.chat().shell_mode);
+    let unsent: Vec<_> = f.chat().outbox.bubbles().into_iter().map(|(_, label, _)| label).collect();
+    assert_eq!(unsent, ["Unsent draft: first", "Unsent draft: /model sonnet", "Unsent draft: pwd"]);
+    assert!(!f.chat().submission_pending(), "none of them is on its way");
+    // Each comes into the box once it is empty, with its own attachments and shell mode.
+    let next = |f: &mut Live| {
+        f.chat().editor.set(String::new());
+        f.chat().chips.clear();
+        f.chat().shell_mode = false;
+        f.pass(std::time::Duration::from_secs(1));
+        (f.chat().editor.text.clone(), std::mem::take(&mut f.chat().chips), f.chat().shell_mode)
+    };
+    assert_eq!(next(&mut f), ("first".into(), vec![Chip::Path("first.md".into())], false));
+    assert_eq!(next(&mut f), ("/model sonnet".into(), vec![], false));
+    assert_eq!(next(&mut f), ("pwd".into(), vec![], true));
+    assert!(f.chat().outbox.is_empty());
     assert!(f.writes().is_empty());
+}
+
+/// Review D3: a draft sent with Send anyway or Send now while an effort was ahead waits in the
+/// queue; released later, it goes through the ordinary send's checks for the screen then, not the
+/// override judged on the screen it was sent from.
+#[test]
+fn a_draft_forced_behind_an_effort_is_released_with_the_checks_for_the_screen_then() {
+    use crate::view::chat::submission::{Intent, ready_tests::Live};
+    let mut f = Live::new();
+    let now = f.now;
+    AppState::chat_effort(f.tab(), now, "high", false);
+    f.chat().editor.set("go anyway".into());
+    AppState::chat_send(f.tab(), now, true);
+    let bubbles = f.chat().outbox.bubbles();
+    let [(effort, _, true), (_, draft, true)] = &bubbles[..] else { panic!("{bubbles:?}") };
+    assert_eq!(draft, "Draft: go anyway");
+    f.chat().outbox.cancel(*effort);
+    assert!(super::super::order::advance(f.tab(), now, true), "released");
+    let intent = f.chat().queue.as_ref().map(|queue| queue.intent);
+    assert!(intent == Some(Intent::Draft), "an ordinary send's checks, not the override");
 }
 
 fn idle_with_cancelled_draft() -> crate::view::chat::submission::ready_tests::Live {
