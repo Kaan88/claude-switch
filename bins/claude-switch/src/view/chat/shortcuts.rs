@@ -377,11 +377,31 @@ impl AppState {
         line: &str,
         from_editor: bool,
     ) {
+        if self.tabs.active == Some(id) {
+            self.confirm_slash(now, id, session, line, from_editor);
+        }
+    }
+
+    /// As `chat_confirm_slash`, for a tab wherever it is: an in-place handover's own `/clear`,
+    /// which runs in its tab without bringing it to the front (owner, 2026-12-03). Its writes
+    /// still go through the gate, with every check a confirmed command has.
+    pub(super) fn chat_confirm_slash_in_tab(
+        &mut self,
+        now: Instant,
+        id: u64,
+        session: Option<String>,
+        line: &str,
+        from_editor: bool,
+    ) {
+        self.confirm_slash(now, id, session, line, from_editor);
+    }
+
+    fn confirm_slash(&mut self, now: Instant, id: u64, session: Option<String>, line: &str, from_editor: bool) {
         self.pump_terms();
         // Every confirmed or delayed command (Compact, Clear, a queued /rename) re-reads the
         // session records right before writing: a /clear typed meanwhile moves the tab on.
         let live = self.recheck_tab_identity(id);
-        let Some(tab) = self.tabs.shown_mut().filter(|t| t.id == id) else { return };
+        let Some(tab) = self.tabs.get_mut(id) else { return };
         let Some(pane) = &mut tab.pane else { return };
         let moved = session.is_some() && live != session;
         if tab.session != session || moved || !pane.chat.enabled {

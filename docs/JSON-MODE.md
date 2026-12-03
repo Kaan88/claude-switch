@@ -1137,8 +1137,10 @@ Not built yet in Stage 4: nothing.
   the one retry of a step and the reasons are the terminal path's, with a separate reason when
   the stream has yet to come to rest.
 - **No focus taken:** a JSON tab's handover runs in the tab where it is, shown or not; it is never
-  brought to the front (`show_in_place_tab` does nothing for it), and nothing holds it for the window
-  being minimized or the tab being behind.
+  brought to the front (`ready_in_place_tab` does nothing for it), and nothing holds it for the window
+  being minimized or the tab being behind. Since 2026-12-03 a terminal tab's handover is not brought
+  to the front either; unlike this one it still needs that tab's Chat view and a window that takes
+  writes (DESIGN.md, "Continuing in place").
 - **The one Read of the handover file** is answered by its request's id: a `can_use_tool` for
   `Read` of exactly the saved file (any spelling of the same absolute path), from the main
   conversation, in the handover's new session, is allowed once (what a new tab gets as

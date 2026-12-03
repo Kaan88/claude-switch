@@ -1446,11 +1446,12 @@ finished worker whose result has not reached the tab yet. If the handover folder
 busy when a tab closes, the window keeps the text in memory and tries the save again on exit.
 If that save fails, the window stays open. Recovery offers a file to review; it does not send it.
 
-The handover does not type or enter `/clear` while the keyboard is in the terminal drawer
-(`Chat::drawer_focus`). A handover takes the keyboard
-from the drawer when it starts (`show_in_place_tab`; the skill is typed there, in a tab that
-already shows Chat) and does not type `/clear` while the drawer has it again (its deadline names
-that reason). Once `/clear` is typed the session is untouched until its Enter, so that wait is
+The handover does not type or enter `/clear` while the keyboard is in the terminal drawer of
+the tab in front (`Chat::drawer_focus`; the gate writes nothing to that tab then). A handover in
+the tab in front takes the keyboard from the drawer when it starts (`ready_in_place_tab`; the
+skill is typed there, in a tab that already shows Chat) and does not type `/clear` while the
+drawer has it again (its deadline names that reason). A tab behind has no keyboard to take: its
+drawer is left as it was, and the gate writes to it as to any tab behind. Once `/clear` is typed the session is untouched until its Enter, so that wait is
 bounded: if the gate has not entered it within `ENTER_WAIT` (20 s, held time not counted) the
 handover stops and the notice names the saved file. Only the gate's exact line can be taken
 back (Ctrl+U); other text is left alone. That withdrawal does not move keyboard focus. A split
@@ -1853,9 +1854,15 @@ whose identity is verified as that session, with a live process and the Chat vie
 for the dialog and automatic handovers, as the chosen account). Otherwise, when **Where it
 continues** is A new tab, or when Switch is not running, it opens a new tab as before.
 
-Switch shows that tab in the Chat view (that tab only; the saved Chat default for new tabs is
-left as it was) and goes through the Chat view's gate for every write; it
-never writes to the terminal itself. Right before `/clear` it checks that the handover still
+Switch turns the Chat view on in that tab (that tab only; the saved Chat default for new tabs is
+left as it was) without bringing it to the front, and goes through the Chat view's gate for every
+write; it never writes to the terminal itself. The handover runs in its tab wherever that tab
+is, as a JSON tab's does and as a goal's reminder is sent: the tab the user is working in stays
+in front (owner, 2026-12-03: a handover moved the user from the tab they were working in; until
+then the tab of a starting handover was brought to the front, and a job whose `/clear` had run
+waited for it to be shown). A tab behind with a handover is read and its gate driven by the chat
+tick's pass over the tabs behind (`has_chat_work`), and before `/clear` its step waits until the
+transcript as it is on disk has been read, so the check below never looks at old records. Right before `/clear` it checks that the handover still
 covers the session: the transcript's length is recorded when it is read for the handover (the
 dialog's, the automatic one's and `compact --open`'s, which passes it in its request), and a
 prompt recorded at or past that offset means the user sent something since, so it stops with that
@@ -1884,18 +1891,21 @@ then done and linked), no deadline runs while the user is asked, and nothing is 
 pass the prompt's check and be refused by the gate's paste after `/clear`).
 
 Time during which Switch cannot act does not count against a step's deadline: while the window
-takes no writes (minimized, a dialog or menu over it), in every step, and, once `/clear` has run,
-while the tab is behind another or shows its terminal. The handover then goes on when the tab is
-back, rather than leaving the session cleared without it. Before `/clear` a tab left behind
-another still stops at the deadline (the session is untouched), and the notice says the tab was
-not in front. An ended program stops the job at once in every case.
+takes no writes (minimized, a dialog or menu over it), in every step; once `/clear` has run,
+while the user has switched the tab to its terminal (every write goes through Chat); and while
+the first message's Enter could not be written and the box offering Press Enter is in a tab not
+in front (`handover_in_place::Held`). The handover then goes on once that is over, rather than
+leaving the session cleared without it. Before `/clear` a tab showing its terminal still stops
+at the deadline (the session is untouched), and the notice says so. A tab merely behind another
+holds nothing. An ended program stops the job at once in every case.
 
 A job held this way after `/clear` for more than five seconds says so until it goes on: a
-"Handover waiting" bar that names the saved file, a mark on its tab with the same text, and one
-tray notice (a click shows the tab), since the session is cleared and nothing happens until the
-tab is shown in the Chat view with no dialog or menu open. Handovers continue one at a time: one
-that starts while another is in progress in another tab does not take the front; its tab is
-shown, and its clock starts, once the other has ended. Closing a tab or the window with a
+"Handover waiting" bar that names the saved file and what lets it go on (the window restored
+with no dialog or menu open; the tab shown in the Chat view; Press Enter in its box), a mark on
+its tab saying the same, and one tray notice (a click shows the tab). Only the last two ask for
+the tab to be shown, since only there does showing it help. Handovers continue one at a time:
+one that starts while another is in progress in another tab waits; once the other has ended it
+starts in its own tab, wherever that tab is, and its clock starts then. Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;
 a paid automatic summary is kept on close if it still covers its source. A crash after the file
 is saved leaves its unopened mark for the next start. Up to 100,000 UTF-16 units the handover goes

@@ -284,19 +284,25 @@ impl AppState {
         }
     }
 
-    /// A handover whose `/clear` ran is waiting for its tab to be shown: said once through
-    /// the tray as well (a click shows that tab), since the window may be minimized or behind.
+    /// A handover whose `/clear` ran is held (`handover_in_place::Held`): said once through the
+    /// tray as well, with what lets it go on (a click shows that tab), since the window may be
+    /// minimized or behind.
     pub(crate) fn alert_waiting_handovers(&mut self, cx: &mut Cx<'_, Msg>) {
-        let waiting = |t: &mut Tab| std::mem::take(&mut t.in_place.as_mut()?.seen.alert).then_some(t.id);
-        let ids: Vec<u64> = self.tabs.list.iter_mut().filter_map(waiting).collect();
+        let waiting = |t: &mut Tab| {
+            let seen = &mut t.in_place.as_mut()?.seen;
+            std::mem::take(&mut seen.alert).then_some((t.id, seen.held_for))
+        };
+        let ids: Vec<_> = self.tabs.list.iter_mut().filter_map(waiting).collect();
         if self.config.notifications.attention == Attention::Off {
             return;
         }
-        for id in ids {
+        for (id, why) in ids {
             // The app's own name is the notice's label: the title names the session.
             let Some(title) = self.tabs.get(id).map(|tab| tab_name(self, tab)) else { continue };
-            let text = "A handover is waiting. Show its tab in Chat to continue.";
-            self.notifications.tray.notice(&title, text, Some(id));
+            // What lets it go on: the tab need not be in front for that, unless only its box can.
+            let why = why.map_or("", crate::handover_in_place::Held::remedy);
+            let text = format!("A handover is waiting. {why}");
+            self.notifications.tray.notice(&title, text.trim_end(), Some(id));
             tray::flash(cx.window());
         }
     }

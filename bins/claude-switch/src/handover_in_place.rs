@@ -100,9 +100,12 @@ pub(crate) struct Seen {
     /// handed over, never a box that is merely empty again (a cancelled send, text removed).
     pub entered: bool,
     /// Since when the step has not been able to run: the window took no writes (minimized, a
-    /// dialog or menu over it) or, once `/clear` ran, the tab was not in front. That time does
-    /// not count against the step's deadline.
+    /// dialog or menu over it) or, once `/clear` ran, the tab showed its terminal, or its Enter
+    /// waits for Press Enter in a tab not in front. That time does not count against the step's
+    /// deadline.
     pub held: Option<Instant>,
+    /// Why, as the last tick found it (`None` while the step runs).
+    pub held_for: Option<Held>,
     /// When the gate last refused this job's `/clear` with a notice it does not retry by itself
     /// (the session could not be checked): the step tries again, but not every tick.
     pub refused: Option<Instant>,
@@ -112,7 +115,7 @@ pub(crate) struct Seen {
     /// That last refusal was the gate's own check of the session right before writing.
     pub unchecked: bool,
     /// Another handover was in progress in another tab when this one started. Handovers go one
-    /// at a time: this tab is shown, and its clock starts, once it is first in line.
+    /// at a time: this one starts in its tab, and its clock starts, once it is first in line.
     pub queued: bool,
     /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on.
     pub noted: bool,
@@ -186,8 +189,43 @@ pub(crate) const TAB_CLOSED: &str = "the tab was closed";
 
 /// The title of the notice for a handover held after its `/clear`.
 pub(crate) const HELD_TITLE: &str = "Handover waiting";
-/// The same on its tab's mark.
-pub(crate) const HELD_TIP: &str = "Handover waiting · Show this tab in the Chat view to continue";
+
+/// Why a handover's step cannot go on by itself for now (`in_place_held`): what the notice, the
+/// tab's mark and the tray say to let it go on. A tab merely behind another is no reason: the
+/// handover runs in its tab wherever that tab is (owner, 2026-12-03: a handover moved the user
+/// from the tab they were working in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// The window takes no writes: minimized, or a dialog or menu over it.
+    Window,
+    /// The tab shows its terminal instead of the Chat view, through which every write goes.
+    Terminal,
+    /// The handover is on Claude Code's input and only its Enter could not be written: the
+    /// message box of its tab, not in front, offers Press Enter.
+    Enter,
+}
+
+impl Held {
+    /// What lets the handover go on, for the notice and the tray.
+    pub(crate) fn remedy(self) -> &'static str {
+        match self {
+            Held::Window => {
+                "It goes on by itself once Switch's window is not minimized and has no dialog or menu open."
+            }
+            Held::Terminal => "Show its tab in the Chat view to continue.",
+            Held::Enter => "Its Enter could not be written: show its tab and use Press Enter in the message box.",
+        }
+    }
+
+    /// The same on its tab's mark.
+    pub(crate) fn tip(self) -> &'static str {
+        match self {
+            Held::Window => "Handover waiting · It goes on once the window has no dialog or menu open",
+            Held::Terminal => "Handover waiting · Show this tab in the Chat view to continue",
+            Held::Enter => "Handover waiting · Use Press Enter in this tab's message box",
+        }
+    }
+}
 
 /// A fresh job token.
 pub(crate) fn token() -> u64 {
@@ -438,27 +476,35 @@ impl AppState {
             self.toast(text.into(), Instant::now());
             return Ok(());
         }
-        self.show_in_place_tab(tab);
-        self.toast(
-            "Continuing here: Claude Code clears the conversation, then gets the handover.".into(),
-            Instant::now(),
-        );
+        self.ready_in_place_tab(tab);
+        let text = if self.tabs.active == Some(tab) {
+            "Continuing here: Claude Code clears the conversation, then gets the handover."
+        } else {
+            "Continuing in its tab: Claude Code clears the conversation, then gets the handover."
+        };
+        self.toast(text.into(), Instant::now());
         Ok(())
     }
 
-    /// Brings the tab of a starting handover to the front, in the Chat view.
-    pub(crate) fn show_in_place_tab(&mut self, tab: u64) {
-        // A JSON tab's handover needs no tab in front: it never takes the view from the user.
+    /// Readies the tab of a starting handover, wherever that tab is: the handover runs in it as a
+    /// JSON tab's or a goal's reminder does, and the tab the user is working in stays in front
+    /// (owner, 2026-12-03: a handover moved the user from the tab they were working in).
+    pub(crate) fn ready_in_place_tab(&mut self, tab: u64) {
+        // A JSON tab writes to its process: it needs neither Chat nor the front.
         if self.tabs.get(tab).is_some_and(|t| t.stream.is_some()) {
             return;
         }
-        self.show_tab(tab);
-        // Chat for this tab only; the saved default for new tabs stays as it was.
-        self.set_shown_tab_chat(true);
-        // The keyboard may still be in the terminal drawer, where the skill that started this
-        // handover was typed (Chat was already showing, so the call above changed nothing): the
-        // gate writes nothing, not even the Enter of `/clear`, while the drawer has it.
-        if let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.pane.as_mut()) {
+        // Every write goes through the Chat gate, so Chat is on for this tab only, shown or not;
+        // the saved default for new tabs stays as it was.
+        self.set_tab_chat(tab, true);
+        // In the tab in front, the keyboard may still be in the terminal drawer, where the skill
+        // that started this handover was typed (Chat was already showing, so the call above
+        // changed nothing): the gate writes nothing to that tab, not even the Enter of `/clear`,
+        // while the drawer has it. A tab behind has no keyboard to take: the gate writes to it
+        // whatever its drawer last had, and the user finds that drawer as they left it.
+        if self.tabs.active == Some(tab)
+            && let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.pane.as_mut())
+        {
             pane.chat.release_drawer_focus();
         }
     }

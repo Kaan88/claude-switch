@@ -127,9 +127,11 @@ impl Tab {
         self.apply_identity(found)
     }
 
-    /// A handover whose `/clear` ran is held here until the tab is shown again: its mark's text.
+    /// A handover whose `/clear` ran is held here for a reason the user can end (`Held`): its
+    /// mark's text, which says what lets it go on.
     pub(crate) fn handover_waiting(&self) -> Option<&'static str> {
-        self.in_place.as_ref().filter(|job| job.seen.noted).map(|_| crate::handover_in_place::HELD_TIP)
+        let job = self.in_place.as_ref().filter(|job| job.seen.noted)?;
+        Some(job.seen.held_for.unwrap_or(crate::handover_in_place::Held::Terminal).tip())
     }
 
     /// As [`apply_live_identity`](Self::apply_live_identity), for an id the pane itself followed.

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A handover no longer moves you to another tab.** A handover that continues in place now runs
+  in its own tab while you keep working in the tab you are in; a queued handover also starts
+  behind. Switch only asks you to show that tab when that is the only fix: you switched it to the
+  terminal view, or Claude Code missed an Enter and you need to choose **Press Enter**.
+
 ## 0.1.14 (2026-12-03)
 
 - Chat and Session Details show Claude Code monitors under Shells, with their start time,

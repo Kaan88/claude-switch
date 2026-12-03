@@ -237,11 +237,14 @@ impl AppState {
 
     /// Switches only the shown tab between Chat and the terminal, leaving the saved default
     /// alone. True when it changed.
+    #[cfg(test)]
     pub fn set_shown_tab_chat(&mut self, enabled: bool) -> bool {
         self.tabs.active.is_some_and(|id| self.set_tab_chat(id, enabled))
     }
 
-    fn set_tab_chat(&mut self, id: u64, enabled: bool) -> bool {
+    /// Switches tab `id`, shown or not, between Chat and the terminal, leaving the saved default
+    /// alone. True when it changed.
+    pub(crate) fn set_tab_chat(&mut self, id: u64, enabled: bool) -> bool {
         let shown = self.tabs.active == Some(id);
         if shown {
             self.clear_session_text_focus();
@@ -498,7 +501,12 @@ impl AppState {
 
     pub(super) fn has_chat_work(tab: &Tab) -> bool {
         tab.pane.as_ref().is_some_and(|pane| {
-            tab.cli_rename.is_some()
+            // An in-place handover runs in its tab wherever that tab is, and one that stopped
+            // after its `/clear` waits there for the new session: a tab behind is read and its
+            // gate driven as the one in front is.
+            tab.in_place.is_some()
+                || tab.handover_offer.as_ref().is_some_and(|offer| offer.put.is_none())
+                || tab.cli_rename.is_some()
                 || pane.chat.job_clear.is_some()
                 || pane.chat.managed_rename_in_flight()
                 || pane.chat.goal_withdrawing()
