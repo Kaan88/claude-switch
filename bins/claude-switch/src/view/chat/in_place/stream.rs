@@ -62,6 +62,8 @@ impl AppState {
                     _ => {}
                 }
                 match job.auto_basis.as_ref().map(|(file, stamp)| crate::auto_handover::coverage(file, *stamp)) {
+                    // A summary kept from an earlier try, stale: sampled again (H3).
+                    Some(Cover::Changed) if job.reused => return Step::RetryAuto,
                     Some(Cover::Changed) => return Step::Fail(SAVED_CHANGED),
                     Some(Cover::Unsettled) => return Step::Wait,
                     _ => {}

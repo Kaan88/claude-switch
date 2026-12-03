@@ -1598,7 +1598,10 @@ see it) does not turn the tab to asking first: the tab is watched again automati
 notice says so, and the next one waits for that before it is paid for. Its summary, saved, is
 kept for that next try: once nothing holds it, the handover continues with it while the
 session's transcript is still as it saw it (checked before `/clear` as a saved automatic summary
-is), and only a session that changed since gets a new one, paid for. In the tab in front such a
+is), and only a session that changed since gets a new one, paid for. One that goes stale after it
+was taken up, before its `/clear`, is dropped and the tab sampled again, as a summary not yet
+saved is (it counts as a changed summary), never asked about with the dialog from then on
+(review round 2, H3). In the tab in front such a
 stop asks with the dialog from then on, as before. Before summarizing unattended, Switch checks for
 background subagents, shells, MCP tasks, workflows and any other task Claude Code reports as
 launched asynchronously (`status: async_launched` with a task id, as a remote agent's would be)
@@ -1958,7 +1961,7 @@ session is refused instead (below).
 
 A handover of a session is refused while one of it is continuing in place in a tab (from its
 start until its first message was taken or it stopped), or while an automatic one is being made
-for it, or while the first message of one that stopped after its `/clear` waits in a tab's
+for it that still covers it, or while the first message of one that stopped after its `/clear` waits in a tab's
 message box for one Send (`Offer`): from the dialog (it does not open; Make and Continue here
 are refused if one started since), from `compact --open` and `/switch-compact` through the pipe,
 and by the automatic watcher, each saying why; for an offer, the notice names the tab and says
@@ -1967,7 +1970,12 @@ and the refusal ends once the box is cleared or the offer is withdrawn. An offer
 session was marked handed over elsewhere since it was made goes as an ordinary message and
 leaves that continuation as it is. Two would give the session two continuations: the old tab still gets
 its `/clear` and its own summary, and the second's link overwrites the first's (review C2,
-2026-12-03). Closing a tab or the window with a
+2026-12-03). An automatic summary the session has moved past since its sample (a skill run in that
+session that asks for a handover writes to it first) would be dropped when it finishes: it holds
+back no handover asked for from the dialog or through the pipe, which cancels it and goes on
+(review round 2, H1; refusing would drop both paid summaries and pay a third). The automatic
+watcher looks for a handover continuing or offered before it pays for a summary, and waits while
+there is one (H2). Closing a tab or the window with a
 handover still continuing there says what becomes of it. The saved file stays and is named;
 a paid automatic summary is kept on close if it still covers its source. A crash after the file
 is saved leaves its unopened mark for the next start. Up to 100,000 UTF-16 units the handover goes
@@ -3049,7 +3057,8 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
   its own version and refuses any other `claude-switch-handover-*` with a notice that says which
   way: a newer one (Switch was updated while the window was open: reopen it) or an older one (a
   command or background handover started before the update: run it again); a kind of request the
-  window does not know counts as newer. A handover the command saved is offered at the next
+  window does not know counts as newer, and one whose version is not a number says neither (it
+  asks to run it again, and to reopen Switch if it is refused again). A handover the command saved is offered at the next
   start. The version is raised whenever the request, or what the window reads of what
   the command wrote, changes meaning; an unchanged protocol means the two versions agree, so a
   window is not made useless by a newer file it has not restarted into.
@@ -3429,7 +3438,8 @@ Reopening resumes that session with the draft in its box; if the session is gone
 kept as a new conversation in its folder (below). It is never turned into a new-conversation row
 at the exit itself, which would reopen as another conversation. The text an
 in-place handover has staged in the box to send as the new session's first message is Switch's
-own, not a draft (it is kept as a handover marked unopened) and is left out of the saved draft.
+own, not a draft (it is kept as a handover marked unopened) and is left out of the saved draft;
+the user's unsent drafts waiting apart beside it are kept.
 
 Typed text is never dropped silently when a row does not reopen. A row with a draft that could not
 be reopened (the session is gone, the user cancelled the question, it runs elsewhere, a new

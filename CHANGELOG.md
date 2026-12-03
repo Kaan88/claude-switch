@@ -21,14 +21,18 @@
   A second handover of a session whose handover is still continuing in its tab, or still waiting
   in a message box for you to send it, is refused, with the reason, instead of starting a second
   continuation. When several handovers wait at once, the "Handover waiting" bar always speaks of
-  one that still waits.
+  one that still waits. A handover you ask for (from the dialog or `/switch-compact`) while an
+  automatic rollover of that session is being made goes ahead when the session has changed since
+  that rollover started, instead of being refused while the rollover would be dropped anyway.
 - **An automatic rollover no longer gives up for something you could not see.** Before it pays
   for a summary, it checks the tab for a draft or picture in the message box, a subagent's
   conversation left open, or (after a rollover there stopped for it) the terminal view. While one
   is there it waits, and the tab's mark and a notice say what for. If a rollover in a tab behind
   still stops for one of these, Switch tries again by itself once it is gone, with the summary it
   already made as long as the conversation has not moved on, instead of asking with the dialog
-  from then on.
+  from then on; if it moves on just before the rollover continues, a new summary is made the same
+  way. A rollover no longer pays for a summary while a handover of the same session is still
+  continuing in another tab or waiting in a message box.
 - A goal's first message now also waits until the tab's latest records are read, so it cannot go
   into a turn that a background report started a moment earlier.
 - A message sent with **Send now** or **Send anyway** while an effort change was ahead is checked
@@ -37,7 +41,8 @@
 - When a queued effort change fails or the queue is interrupted, your drafts and commands come
   back one by one as unsent drafts instead of joined into one text (where a command could have
   turned the whole text into one slash command). The draft you were typing is left as it was, and
-  the unsent drafts are kept when the tab sleeps or Switch closes.
+  the unsent drafts are kept when the tab sleeps or Switch closes, also while a handover's first
+  message waits in the box.
 - The Workers tab no longer blanks a worker's whole output because of one line in another format,
   even when that line comes first, nor takes a few such lines early on for the worker's format.
   An error line in another format is now shown instead of hidden.
@@ -56,7 +61,7 @@
   instead of starting Claude Code under the installer.
 - After Switch updated itself, a handover request whose version does not match the window says
   so plainly: from a newer Switch, reopen Switch; from an older one (started before the update),
-  run it again.
+  run it again. A request whose version cannot be read no longer claims to be from a newer one.
 - Claude Code versions are now marked as checked only by checking the released Switch, and a new
   Switch release is offered only once all its files, including that list, are in place. The list
   no longer disappears for a moment while a new release is made.

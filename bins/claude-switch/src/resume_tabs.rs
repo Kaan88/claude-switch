@@ -440,7 +440,8 @@ fn draft_of_tab(t: &crate::tabs::Tab) -> Option<Draft> {
     let mut draft = t.pane.as_ref()?.chat.draft()?;
     if t.in_place.as_ref().is_some_and(|job| job.is_prompt(&draft.text)) {
         draft.text.clear();
-        return (!draft.files.is_empty() || draft.shell).then_some(draft);
+        // The user's own unsent drafts waiting apart are theirs whatever the box holds.
+        return (!draft.files.is_empty() || draft.shell || !draft.unsent.is_empty()).then_some(draft);
     }
     Some(draft)
 }

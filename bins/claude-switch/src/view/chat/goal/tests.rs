@@ -533,6 +533,7 @@ fn a_handover_in_place_freezes_the_goal_and_sets_it_again_on_the_new_session() {
         basis: u64::MAX,
         pending_auto: None,
         auto_basis: None,
+        reused: false,
         stage: Stage::Follow,
         since: now,
         delete_original: false,

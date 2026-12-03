@@ -1817,6 +1817,7 @@ fn handover_job(f: &mut Live, stage: crate::handover_in_place::Stage) -> u64 {
         basis: u64::MAX,
         pending_auto: None,
         auto_basis: None,
+        reused: false,
         stage,
         since: f.now,
         delete_original: false,

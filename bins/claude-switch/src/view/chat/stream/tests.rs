@@ -1261,6 +1261,7 @@ fn handover_job(saved: &std::path::Path) -> crate::handover_in_place::InPlace {
         basis: u64::MAX,
         pending_auto: None,
         auto_basis: None,
+        reused: false,
         stage: crate::handover_in_place::Stage::Clear,
         since: Instant::now(),
         delete_original: false,

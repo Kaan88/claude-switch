@@ -403,6 +403,7 @@ fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool
         basis: 0,
         pending_auto: None,
         auto_basis: None,
+        reused: false,
         stage: Stage::Sending,
         since: Instant::now(),
         delete_original: delete,

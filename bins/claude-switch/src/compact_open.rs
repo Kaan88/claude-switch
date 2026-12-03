@@ -523,6 +523,9 @@ impl AppState {
             self.warn("Handover not started", why.clone());
             return Err(why);
         }
+        // An automatic one the session has moved past (this request's own skill wrote to it)
+        // would be dropped anyway: this one goes on instead (review round 2, H1).
+        self.auto_give_way(&source_id);
         let account = request.explicit_account.then_some(request.account.as_str());
         let target = request.basis.and_then(|basis| Some((self.in_place_target(&request.session.id, account)?, basis)));
         let result = if let Some((tab, basis)) = target {

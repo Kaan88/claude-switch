@@ -345,16 +345,23 @@ pub(crate) const NEWER_VERSION: &str = "This came from a newer version of Claude
 pub(crate) const OLDER_VERSION: &str = "This came from an older version of Claude Switch, such as a handover started \
      before Claude Switch was updated. Run it again; a handover it saved is offered when Claude Switch starts again.";
 
+/// A request whose version is not a number: which way it is cannot be told.
+pub(crate) const UNKNOWN_VERSION: &str = "This came from a version of Claude Switch this window does not recognise. \
+     Run it again; if it is refused again, close and reopen Claude Switch. A handover it saved is offered when Claude \
+     Switch starts again.";
+
 /// Why a first line of the protocol that is not one this window reads is refused: by whether it
 /// is older or newer than this window's version of the same kind (a kind it does not know is
-/// newer).
+/// newer). One whose version is not a number says neither.
 fn version_refused(first: &str) -> &'static str {
     let known = [REQUEST_VERSION, background::FAILED_VERSION, background::NOTE_VERSION];
-    let number =
-        |line: &str| line.rsplit_once('-').and_then(|(kind, n)| Some((kind.to_owned(), n.parse::<u32>().ok()?)));
-    let older = number(first).is_some_and(|(kind, theirs)| {
-        known.iter().filter_map(|line| number(line)).any(|(own_kind, own)| own_kind == kind && theirs < own)
-    });
+    let number = |line: &str| {
+        let (kind, n) = line.rsplit_once('-')?;
+        let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        Some((kind.to_owned(), if digits { n.parse::<u32>().ok()? } else { return None }))
+    };
+    let Some((kind, theirs)) = number(first) else { return UNKNOWN_VERSION };
+    let older = known.iter().filter_map(|line| number(line)).any(|(own_kind, own)| own_kind == kind && theirs < own);
     if older { OLDER_VERSION } else { NEWER_VERSION }
 }
 
@@ -616,11 +623,18 @@ mod tests {
             ("claude-switch-handover-failed-2\nIt did not work.".to_owned(), NEWER_VERSION),
             ("claude-switch-handover-note-0\nOpened.".to_owned(), OLDER_VERSION),
             ("claude-switch-handover-later-1\nx".to_owned(), NEWER_VERSION),
-            ("claude-switch-handover-x\nx".to_owned(), NEWER_VERSION),
+            // A version that is not a number says neither.
+            ("claude-switch-handover-x\nx".to_owned(), UNKNOWN_VERSION),
+            ("claude-switch-handover-4x\nx".to_owned(), UNKNOWN_VERSION),
+            ("claude-switch-handover-+4\nx".to_owned(), UNKNOWN_VERSION),
+            ("claude-switch-handover-\nx".to_owned(), UNKNOWN_VERSION),
+            ("claude-switch-handover-99999999999\nx".to_owned(), UNKNOWN_VERSION),
+            ("claude-switch-handover-later-x\nx".to_owned(), UNKNOWN_VERSION),
         ] {
             assert_eq!(decode_request(other.as_bytes()).err().as_deref(), Some(why), "{other:?}");
         }
         assert!(OLDER_VERSION.contains("older") && NEWER_VERSION.contains("newer"));
+        assert!(!UNKNOWN_VERSION.contains("older") && !UNKNOWN_VERSION.contains("newer"));
         for invalid in [good.replacen(REQUEST_VERSION, "other-protocol-3", 1), "claude-switch-handover".to_owned()] {
             assert_eq!(
                 decode_request(invalid.as_bytes()).err().as_deref(),
