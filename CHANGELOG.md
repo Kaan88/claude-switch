@@ -57,7 +57,8 @@
   so plainly: from a newer Switch, reopen Switch; from an older one (started before the update),
   run it again.
 - Claude Code versions are now marked as checked only by checking the released Switch, and a new
-  Switch release is offered only once all its files, including that list, are in place.
+  Switch release is offered only once all its files, including that list, are in place. The list
+  no longer disappears for a moment while a new release is made.
 
 In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON)", off by default):
 

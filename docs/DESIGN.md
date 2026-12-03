@@ -2934,7 +2934,9 @@ base address, `https://github.com/<owner>/claude-switch/releases/latest/download
 without credentials (the repository is public). The workflow's job `publish` runs only for a
 whole, recorded `ok`. Only after it succeeds can `remember` save the `ok` marker, so a failed
 publish cannot make the next check skip that version. A whole mismatch is remembered without
-publishing; a partial run (`only`) does neither.
+publishing, and only while the release checked is still the newest (review round 2): a mismatch
+found with the release before, whose reader the new release may have fixed, is checked again on
+the next run. A partial run (`only`) does neither.
 
 **What is checked is what released copies run** (decided 2026-12-03, review B1). The list is read
 by every released Switch, so a run that may publish checks out the newest release's tag (the first
@@ -2955,12 +2957,18 @@ the release workflow's carry job (onto the new release) and the withdrawals work
 run `tools/publish-claude-code-ok.ps1`: it lists the assets of the target release and of the five
 releases before it (GitHub's release API), downloads the file from each that has it,
 joins their versions with the passed one (newest 20), applies the withdrawals file and uploads the
-result to the target (`--clobber`). The release workflow publishes a new release as not the newest
-(`make_latest: false`) and makes it the newest (`gh release edit --latest`) only after its carry
+result to the target (`--clobber`). When the target's list already says the same (its `updated:`
+date aside) nothing is uploaded: an upload with `--clobber` deletes the file before it uploads it
+again, and for that moment `releases/latest/download/` has none (the second carry below, right
+after the release became the newest, usually has nothing new). The release workflow publishes a
+new release as not the newest (`make_latest: false`) and makes it the newest (`gh release edit --latest`) only after its carry
 job has put the list on it (review B3): until then `releases/latest/download/` stays on the release
 before, so it never names an exe still uploading, nor lacks `claude-code-ok.txt`. A carry that
 fails leaves the release before as the newest (Switch is offered nothing new) until the job is run
-again. The newest moves only forwards: a run of the job for an older release (run again later)
+again. `make_latest: false` goes only with a release not published yet: when the job `release`
+is run again (after `carry` made the release the newest) it sends no `make_latest`, so the action's
+update leaves the release the newest; a release that cannot be looked up stops that job before
+anything is published. The newest moves only forwards: a run of the job for an older release (run again later)
 leaves a release with a greater version the newest. Right after the change the job carries the
 lists on once more, so a compatibility pass published on the release before while the first carry
 ran is on the new one too; a publish that finds the new release the newest after its own upload

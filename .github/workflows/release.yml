@@ -79,10 +79,32 @@ jobs:
       # this release the newest. Until then nothing can read a manifest whose exe is not there
       # yet, or find no claude-code-ok.txt (each start would warn, and a missing Claude Code
       # would get no "Put back").
+      # Only a new release is published as not the newest. When this job runs again after
+      # `carry` made the release the newest, the action updates it, and `make_latest: false` would
+      # make the release before the newest again, until `carry` ran again: an empty value sends
+      # nothing (the action's parseMakeLatest), and the release keeps what it is. A release that
+      # cannot be looked up stops the job before anything is published.
+      - name: Is the release new?
+        id: new
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $said = gh release view $env:GITHUB_REF_NAME --json tagName --jq .tagName 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            "$env:GITHUB_REF_NAME is published already: this run leaves it the newest or not, as it is."
+            'make-latest=' >> $env:GITHUB_OUTPUT
+          } elseif ("$said" -match 'release not found') {
+            'make-latest=false' >> $env:GITHUB_OUTPUT
+          } else {
+            throw "Could not tell whether $env:GITHUB_REF_NAME is published already: $said"
+          }
+          $global:LASTEXITCODE = 0
       - name: Publish installer, executable, notices and update manifests
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          make_latest: false
+          make_latest: ${{ steps.new.outputs.make-latest }}
           fail_on_unmatched_files: true
           body_path: dist/notes.md
           files: |

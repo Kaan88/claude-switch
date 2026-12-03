@@ -77,6 +77,12 @@ function Get-Stamp($inputs) {
     ($inputs | ForEach-Object { "$($_.name):$($_.id):$($_.updated_at)" }) -join ','
 }
 
+# A list's lines without its date: two lists that say the same thing.
+function Get-Said([string]$path) {
+    $lines = [IO.File]::ReadAllText($path) -split "`n" | ForEach-Object { $_.TrimEnd("`r") }
+    ($lines | Where-Object { -not $_.StartsWith('updated:', [StringComparison]::Ordinal) }) -join "`n"
+}
+
 try {
     :publishAttempt for ($attempt = 1; $attempt -le 5; $attempt++) {
         if ($attempt -gt 1) {
@@ -134,6 +140,20 @@ try {
         if (!(Select-String -LiteralPath $new -CaseSensitive -Pattern '^(ok|withdrawn):' -Quiet)) {
             Write-Host "Nothing to publish on ${target}: no list, no passed version and no withdrawal."
             return
+        }
+
+        # The release has this list already (its date aside): nothing is uploaded. An upload
+        # with --clobber deletes the file before it uploads it again, and for that moment
+        # releases/latest/download/ has none (the carry runs again right after a release became
+        # the newest, usually with nothing new).
+        $own = @($inputs | Where-Object { $_.name -ceq $file })
+        if ($inputs.Count -eq 1 -and $own.Count -eq 1) {
+            $have = Join-Path $dir "published-$($own[0].id).txt"
+            if ((Test-Path -LiteralPath $have -PathType Leaf) -and (Get-Said $have) -ceq (Get-Said $new)) {
+                if (!$Tag -and (Get-Latest) -ne $target) { continue }
+                Write-Host "$file on $target says this already: nothing was uploaded."
+                return
+            }
         }
 
         # GitHub enforces unique asset names. Without --clobber only one contender gets

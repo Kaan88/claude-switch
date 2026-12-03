@@ -2055,6 +2055,120 @@ mod tests {
         assert!(ok, "still the newest: {log}");
     }
 
+    /// As `on_releases`, with the outputs the step wrote (`GITHUB_OUTPUT`).
+    fn with_outputs(body: &str, env: &[(&str, &str)], tag: &str, published: &[(&str, &str)]) -> (bool, String, String) {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let file = std::env::temp_dir().join(format!("rec-outputs-{}-{nonce}.txt", std::process::id()));
+        let path = file.display().to_string();
+        let mut env = env.to_vec();
+        env.push(("GITHUB_OUTPUT", &path));
+        let (ok, _, log) = on_releases(body, &env, tag, published, "");
+        let outputs = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        (ok, outputs, log)
+    }
+
+    /// A mismatch is remembered as a pass is published: only while the release checked is still
+    /// the newest. A new release may read the screens again, so the next run checks it.
+    #[test]
+    fn a_version_is_marked_only_while_the_checked_release_is_the_newest() {
+        let text = workflow();
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}"));
+        let remember = &text[at("
+  remember:")
+            ..at("
+  publish:")];
+        let steps = steps(remember);
+        let newest = steps.iter().find(|s| s.contains("id: newest")).expect("the newest-release step");
+        assert!(newest.contains("TAG: ${{ needs.version.outputs.tag }}"), "{newest}");
+        for name in ["name: Write the marker", "name: Keep it"] {
+            let step = steps.iter().find(|s| s.contains(name)).unwrap_or_else(|| panic!("{name}"));
+            assert!(step.contains("if: steps.newest.outputs.mark == 'true'"), "{name}");
+        }
+        assert!(at("id: newest") < at("name: Write the marker"));
+        let mark = |tag: &str, newest_now: &str| {
+            with_outputs(&script(newest), &[("VERSION", "2.1.335"), ("TAG", tag)], newest_now, &[])
+        };
+        let (ok, outputs, log) = mark("v0.1.14", "v0.1.14");
+        assert!(ok && outputs.lines().any(|l| l == "mark=true"), "{outputs} {log}");
+        let (ok, outputs, log) = mark("v0.1.14", "v0.1.15");
+        assert!(ok && outputs.lines().any(|l| l == "mark=false"), "moved on: {outputs} {log}");
+        let (ok, outputs, _) = mark("", "v0.1.15");
+        assert!(ok && outputs.lines().any(|l| l == "mark=false"), "no tag checked");
+        let (ok, outputs, _) = mark("v0.1.14", "");
+        assert!(!ok && !outputs.contains("mark="), "no newest release read");
+    }
+
+    /// The carry that runs again after a release became the newest uploads nothing when the list
+    /// is the same (its date aside): an upload deletes the file first, and latest/download/ would
+    /// have none for that moment.
+    #[test]
+    fn a_list_that_says_the_same_is_not_uploaded_again() {
+        let body = "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Tag v0.1.15";
+        let list = "claude-code-ok: 1
+updated: 2026-11-30
+ok: 2.1.333
+ok: 2.1.334
+";
+        let (ok, up, log) = on_releases(body, &[], "v0.1.15", &[("v0.1.15", list), ("v0.1.14", list)], "");
+        assert!(ok, "{log}");
+        assert!(up.is_none() && !log.contains("release upload"), "{log}");
+        // Something new on the release before: it comes on.
+        let more = "claude-code-ok: 1
+ok: 2.1.333
+ok: 2.1.334
+ok: 2.1.335
+";
+        let (ok, up, log) = on_releases(body, &[], "v0.1.15", &[("v0.1.15", list), ("v0.1.14", more)], "");
+        assert!(ok && up.unwrap().contains("ok: 2.1.335"), "{log}");
+        // A withdrawal on main: it goes on.
+        let (ok, up, log) =
+            on_releases(body, &[("FAKE_MAIN_WITHDRAWALS", "2.1.334")], "v0.1.15", &[("v0.1.15", list)], "");
+        assert!(ok && up.unwrap().contains("withdrawn: 2.1.334"), "{log}");
+        // A version that passed again: nothing new either.
+        let body = "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.334 -Tag v0.1.15";
+        let (ok, up, log) = on_releases(body, &[], "v0.1.15", &[("v0.1.15", list)], "");
+        assert!(ok && up.is_none() && !log.contains("release upload"), "{log}");
+    }
+
+    /// The release job sends `make_latest: false` only for a new release: run again after the
+    /// carry made it the newest, it must not make the release before the newest again.
+    #[test]
+    fn a_release_run_again_keeps_whether_it_is_the_newest() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        let (built, _) = release
+            .split_once(
+                "
+  carry:",
+            )
+            .unwrap();
+        let steps = steps(built);
+        let new = steps.iter().find(|s| s.contains("id: new")).expect("the step that looks the release up");
+        let upload = steps.iter().find(|s| s.contains("softprops/action-gh-release@")).unwrap();
+        assert!(upload.contains("make_latest: ${{ steps.new.outputs.make-latest }}"), "{upload}");
+        assert!(built.find("id: new").unwrap() < built.find("softprops/action-gh-release@").unwrap());
+        assert!(!new.contains("continue-on-error") && !new.contains("if:"), "{new}");
+        let look = |env: &[(&str, &str)], published: &[(&str, &str)]| {
+            let mut env = env.to_vec();
+            env.push(("GITHUB_REF_NAME", "v0.1.15"));
+            with_outputs(&script(new), &env, "v0.1.14", published)
+        };
+        let (ok, outputs, log) = look(&[], &[]);
+        assert!(ok && outputs.lines().any(|l| l == "make-latest=false"), "new: {outputs} {log}");
+        let (ok, outputs, log) = look(
+            &[],
+            &[(
+                "v0.1.15",
+                "claude-code-ok: 1
+",
+            )],
+        );
+        assert!(ok && outputs.lines().any(|l| l == "make-latest="), "published already: {outputs} {log}");
+        let (ok, outputs, _) = look(&[("FAKE_VIEW_FAILS", "1")], &[]);
+        assert!(!ok && outputs.is_empty(), "not known: nothing is published");
+    }
+
     /// Runs `body` in PowerShell as the runner does (`$ErrorActionPreference` set first, the last
     /// exit code returned), from the repository's root, with a stand-in `gh` serving `published`
     /// (the newest release `tag` first); a release named `broken` lists the file but its download
@@ -2118,6 +2232,12 @@ if ($args[0] -eq 'api') {
 }
 switch ($args[1]) {
   'view' {
+    # A release by its tag: there when it is one of FAKE_TAGS (FAKE_VIEW_FAILS: no answer).
+    if ($args.Count -gt 2 -and !"$($args[2])".StartsWith('-')) {
+      if ($env:FAKE_VIEW_FAILS) { [Console]::Error.WriteLine('connection reset'); exit 1 }
+      if (($env:FAKE_TAGS -split ',') -ccontains $args[2]) { $args[2]; exit 0 }
+      [Console]::Error.WriteLine('release not found'); exit 1
+    }
     # FAKE_LATEST_AFTER: the newest release once something was uploaded (a release made meanwhile).
     if ($env:FAKE_LATEST_AFTER -and (Test-Path $env:FAKE_UPLOADED)) { $env:FAKE_LATEST_AFTER; exit 0 }
     if ($env:FAKE_TAG) { $env:FAKE_TAG; exit 0 } else { exit 1 }
@@ -2526,8 +2646,16 @@ exit 2
         let key = |k: &str| up.lines().filter_map(|l| l.strip_prefix(k)).map(str::to_owned).collect::<Vec<_>>();
         assert_eq!(key("ok: "), ["2.1.333", "2.1.335"]);
         assert_eq!(key("withdrawn: "), ["2.1.334"], "kept, so later merges honour it too");
-        let (_, up, _) = publish("ok", "2.1.334", "v0.1.12", &[("v0.1.12", newest), ("v0.1.11", before)]);
-        assert!(!up.unwrap().contains("ok: 2.1.334"), "it passed again, and stays withdrawn");
+        // It passed again, and stays withdrawn: the newest release's list says that already, so
+        // nothing is uploaded; with a list to change, it is not in it either.
+        let (ok, up, log) = publish("ok", "2.1.334", "v0.1.12", &[("v0.1.12", newest), ("v0.1.11", before)]);
+        assert!(ok && up.is_none(), "{log}");
+        let only = "claude-code-ok: 1
+withdrawn: 2.1.334
+";
+        let (_, up, _) = publish("ok", "2.1.334", "v0.1.12", &[("v0.1.12", only), ("v0.1.11", before)]);
+        let up = up.unwrap();
+        assert!(up.contains("ok: 2.1.333") && !up.contains("ok: 2.1.334"), "it passed again, and stays withdrawn");
     }
 
     /// The writer and the Forgejo mirror read claude-code-ok.txt by the same grammar as Switch:
@@ -2759,7 +2887,7 @@ exit 2
         // the carry's job makes it the newest after the carry.
         let (built, _) = release.split_once("\n  carry:").unwrap();
         let upload = steps(built).into_iter().find(|s| s.contains("softprops/action-gh-release@")).unwrap();
-        assert!(upload.contains("make_latest: false"), "{upload}");
+        assert!(upload.contains("make_latest: ${{ steps.new.outputs.make-latest }}"), "{upload}");
         let at = |what: &str| job.find(what).unwrap_or_else(|| panic!("{what}"));
         let latest = at("name: Make this release the newest");
         assert!(at("Carry on the passed") < latest && latest < at("name: Carry on what was published meanwhile"));
