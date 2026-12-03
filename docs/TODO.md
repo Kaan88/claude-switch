@@ -2623,3 +2623,24 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 - Decide whether an in-progress task from a rewound turn should count while its parent still runs.
 - Test the Agents badge when the transcript reports that the last MCP task or workflow has ended.
+
+## Left from the monitors review
+
+- Carried monitor rows are appended after the Reader's sorted rows (`transcript.rs:442`), so a running
+  carried monitor shows below finished shells; sort again.
+- While a subagent is selected, `running_monitors` is 0 and the worker builds `shells` from the child reader
+  without carried rows (`view/chat/goal.rs:695`, `model.rs:1061`): a waiting goal nudges at the ordinary time
+  and a hidden tab left on a subagent can sleep while a monitor runs. Count running monitors from the root
+  reader whatever is selected.
+- `awaiting_monitors` can stick when the worker keeps failing before `settle_monitors` (`model.rs:931`):
+  sleep is blocked for good and the nudge waits for the 2 h ceiling. Settle at the start of a Poll, or clear
+  it on an error event.
+- For about one poll while only `awaiting_monitors` is true, the line shows the ordinary "nudge at HH:MM"
+  though `due()` uses the 2 h ceiling (`goal.rs:70`).
+- With a carried monitor open, a /resume'd transcript is read again from byte 0 in monitor-only mode
+  (`watch.rs:175`), and Scanning holds reminders and the rollover meanwhile; limit it to a tail window.
+- With a shell also holding the check, the line says "1 monitor running", not "waiting for background tasks
+  to report" (`goal.rs:70`); the heading "History" replaces "Finished" over command rows when any monitor
+  has an unverified parent (`side/extra.rs:80`), undocumented.
+- The text fallback in `monitor_start` (`background.rs:775`) reads only a simple duration ("10m"), not
+  "1h30m"; structured `timeoutMs` is preferred.
