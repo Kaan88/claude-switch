@@ -1567,6 +1567,8 @@ subagent, shell, MCP task, workflow or other asynchronous task is still running.
 hard point follows the same rule. Terminal and JSON tabs send `/clear` to the existing process.
 The background journal carries the open jobs to the new attachment. The source transcript and
 the scan still need to be verified. Switch keeps the chosen destination while making the summary.
+The owner tried it the same day: a manual in-place handover with subagents running, and the
+subagents and the main agent went on in the new session as before.
 
 A matching terminal notification or task result closes a background job. A system or enveloped
 task notification that names no call closes only an agent run that began before it (by the
