@@ -20,7 +20,7 @@ fn v(s: &str) -> Version {
 /// A stand-in `claude.cmd` in `dir` that says `version`, records each call in `calls.txt`, and
 /// installs by rewriting its version; a file `slow` makes the install wait, `fail` makes it fail,
 /// `touch` makes it change the program's file, and `linger` makes it start a process of its own
-/// (`linger.cmd`) that writes `late.txt` five seconds later.
+/// (`linger.cmd`) that writes `late.txt` five seconds later (thirty with a file `long`).
 fn stand_in(dir: &Path, version: &str) -> PathBuf {
     let program = dir.join("claude.cmd");
     let script = [
@@ -50,7 +50,13 @@ fn stand_in(dir: &Path, version: &str) -> PathBuf {
     ]
     .join("\r\n");
     std::fs::write(&program, script).unwrap();
-    let linger = ["@echo off", "ping -n 6 127.0.0.1 >nul", "echo late>\"%~dp0late.txt\"", ""].join("\r\n");
+    let linger = [
+        "@echo off",
+        "if exist \"%~dp0long\" (ping -n 31 127.0.0.1 >nul) else (ping -n 6 127.0.0.1 >nul)",
+        "echo late>\"%~dp0late.txt\"",
+        "",
+    ]
+    .join("\r\n");
     std::fs::write(dir.join("linger.cmd"), linger).unwrap();
     std::fs::write(dir.join("version.txt"), format!("{version} (Claude Code)\r\n")).unwrap();
     program
@@ -264,10 +270,13 @@ fn a_process_the_installer_leaves_holding_its_output_does_not_hold_the_install()
     let dir = Scratch::created("cs-cc-pipes");
     let program = stand_in(&dir, "2.1.333");
     std::fs::write(dir.join("linger"), "").unwrap();
+    // It lingers 30 s: an install that waited for it would take that long, while a slow runner
+    // (CI on 2026-12-03 took 5.1 s against a 5 s linger and a 4.5 s limit) stays far below.
+    std::fs::write(dir.join("long"), "").unwrap();
     let started = Instant::now();
     let (job, _) = installing(&program, "2.1.335", Vec::new());
     assert_eq!(wait(|| job.take()), Outcome::Installed(v("2.1.335")));
-    assert!(started.elapsed() < Duration::from_millis(4_500), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 fn wait<T>(mut take: impl FnMut() -> Option<T>) -> T {
