@@ -6,11 +6,14 @@
 //! `/goal` and its hooks are never used.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     time::{Duration, Instant},
 };
 
+mod background;
 mod waiting;
+use background::{Backoff, Work};
+pub use background::{FIRST as BACKGROUND_NUDGE_FIRST, MAX as BACKGROUND_NUDGE_MAX};
 use waiting::Waiting;
 pub use waiting::{DEFAULT_MINUTES as DEFAULT_WAIT_MINUTES, MAX_MINUTES as MAX_WAIT_MINUTES};
 
@@ -19,9 +22,6 @@ pub const MAX_CHARS: usize = 400;
 /// Reminders in a row before the goal pauses by itself (Settings › Chat).
 pub const DEFAULT_NUDGES: u8 = 5;
 pub const MAX_NUDGES: u8 = 50;
-/// How long background work holds a reminder back after a turn ends. After that the
-/// goal waits for the user to resume after the work reports.
-pub const BACKGROUND_WAIT: Duration = Duration::from_secs(600);
 /// How long the CLI's input may rest idle with no turn end on record before the goal pauses.
 pub const RECORD_WAIT: Duration = Duration::from_secs(60);
 /// Reminders in all since the goal was set or resumed, as a multiple of the limit in a row: a
@@ -97,7 +97,7 @@ fn squash(text: &str) -> String {
 /// handover leaves them out of the user's prompts).
 pub fn is_nudge(prompt: &str) -> bool {
     let text = squash(prompt);
-    if waiting::is_prompt(&text) {
+    if waiting::is_prompt(&text) || background::is_prompt(&text) {
         return true;
     }
     if !text.starts_with(NUDGE_HEAD) {
@@ -250,12 +250,6 @@ pub enum Paused {
     HookStopped(String),
     /// A turn ended with a status, but the screen never settled so it could be taken; with why.
     Unsettled(&'static str),
-    /// A subagent still ran when the wait for background work was over: nothing is typed while
-    /// an agent may ask for permission.
-    Agents,
-    /// A background task (an MCP task, a workflow, a background agent the terminal's list does
-    /// not show) did not report within the wait.
-    Mcp,
     /// The limit of reminders in all, across handovers, was reached.
     Total,
     StillWaiting,
@@ -290,6 +284,11 @@ pub struct Goal {
     waiting: Option<Waiting>,
     /// A timed reminder varies with its send time. Keep its exact wording for transcript matching.
     check_prompt: Option<String>,
+    /// `check_prompt` is a background nudge: it counts in the streak as an ordinary reminder does.
+    check_background: bool,
+    /// The background nudge this look found due, while it is: what [`Goal::prepare_reminder`]
+    /// stages. Set anew at every look.
+    background_due: Option<String>,
     pub text: String,
     /// The session it belongs to. It follows that session through Switch's own handover only.
     pub session: String,
@@ -328,11 +327,8 @@ pub struct Goal {
     sent: Option<u64>,
     /// The last reminder's verified (transcript generation, prompt, end).
     reply: Option<(u64, u64, u64)>,
-    /// Since when background work has continuously held the reminder.
-    background: Option<Instant>,
-    /// The open MCP tasks (ID, start) being waited on, each since it first held a reminder: one
-    /// stuck task times out on its own clock while others start and report.
-    mcp_wait: BTreeMap<(String, u64), Instant>,
+    /// The wait for the background work that holds the reminder now, and its back-off.
+    backoff: Option<Backoff>,
     /// Only MCP tasks whose start is recorded at or past this offset hold a reminder. Set to where
     /// the current Claude Code process attached to the session (0 in a handover's new session),
     /// so a task started by a process that is gone, before a `/resume`, never holds it, while one
@@ -465,6 +461,8 @@ impl Goal {
         Some(Self {
             waiting: None,
             check_prompt: None,
+            check_background: false,
+            background_due: None,
             text: clean(text)?,
             session: session.to_owned(),
             status: Status::Active,
@@ -479,8 +477,7 @@ impl Goal {
             told: false,
             sent: None,
             reply: None,
-            background: None,
-            mcp_wait: BTreeMap::new(),
+            backoff: None,
             mcp_from: mcp_from.min(end),
             lost: None,
             unsettled: None,
@@ -505,6 +502,8 @@ impl Goal {
         (self.status != Status::Met).then(|| Self {
             waiting: None,
             check_prompt: None,
+            check_background: false,
+            background_due: None,
             text: self.text.clone(),
             session: session.to_owned(),
             // The handover itself starts a new conversation; old offsets don't carry over.
@@ -521,8 +520,7 @@ impl Goal {
             handover: told,
             sent: None,
             reply: None,
-            background: None,
-            mcp_wait: BTreeMap::new(),
+            backoff: None,
             // A new conversation: every task in it is the goal's.
             mcp_from: 0,
             lost: None,
@@ -591,7 +589,9 @@ impl Goal {
         if self.status == Status::Paused(Paused::Restored) {
             self.mcp_from = self.mcp_from.max(attached.unwrap_or(end).min(end));
         }
-        self.mcp_wait.clear();
+        self.backoff = None;
+        self.background_due = None;
+        self.check_background = false;
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
@@ -599,7 +599,6 @@ impl Goal {
         self.floor = Some(end);
         self.sent = None;
         self.reply = None;
-        self.background = None;
         self.lost = None;
         self.unsettled = None;
         self.requeued = false;
@@ -626,7 +625,7 @@ impl Goal {
             // A goal whose first message went waits for background work with the edited text
             // too; one whose first message is still due keeps it due.
             self.told = old.told;
-            self.mcp_wait.clone_from(&old.mcp_wait);
+            self.backoff.clone_from(&old.backoff);
         }
         self
     }
@@ -645,16 +644,27 @@ impl Goal {
             self.reply = None;
         }
         self.generation = Some(generation);
+        let background = self.background_due.take().is_some();
         if matches!(self.status, Status::Waiting(_)) {
             self.floor = Some(end);
             self.status = Status::Active;
             if let Some(waiting) = &mut self.waiting {
                 waiting.count += 1;
             }
+        } else if background {
+            // A background nudge (`check_prompt` holds its words): it counts in the streak, and
+            // the next one for the same work waits twice as long.
+            self.waiting = None;
+            self.nudges = self.nudges.saturating_add(1);
+            if let Some(backoff) = &mut self.backoff {
+                backoff.nudged();
+            }
         } else {
             self.waiting = None;
             self.check_prompt = None;
+            self.check_background = false;
             self.nudges = self.nudges.saturating_add(1);
+            self.backoff = None;
         }
         self.total = self.total.saturating_add(1);
         self.exposed = true;
@@ -662,8 +672,6 @@ impl Goal {
         self.sent = Some(end);
         self.reply = None;
         self.hold = None;
-        self.background = None;
-        self.mcp_wait.clear();
         self.lost = None;
         self.floor.get_or_insert(end);
     }
@@ -690,6 +698,12 @@ impl Goal {
         {
             let text = waiting.prepare(minutes, now, clock);
             self.check_prompt = Some(text.clone());
+            self.check_background = false;
+            return text;
+        }
+        if let Some(text) = self.background_due.clone().filter(|_| self.status == Status::Active) {
+            self.check_prompt = Some(text.clone());
+            self.check_background = true;
             return text;
         }
         nudge(&self.text)
@@ -712,6 +726,28 @@ impl Goal {
     /// never reached the agent). Sent once: [`Goal::sent`] ends it.
     pub fn first_due(&self) -> bool {
         !self.told && self.sent.is_none() && self.status == Status::Active
+    }
+
+    /// The reminder due now is a nudge about background work that has run long: like the first
+    /// message, it goes while that work runs (the gate still holds it for a turn, a card or a
+    /// draft). Set by the look that allowed it, until [`Goal::sent`] or the next look.
+    pub fn background_due(&self) -> bool {
+        self.background_due.is_some() && self.status == Status::Active
+    }
+
+    /// The reminder due now may go while background work runs: the first message, or a nudge
+    /// about that work.
+    pub fn jobs_exempt(&self) -> bool {
+        self.first_due() || self.background_due()
+    }
+
+    /// When the next nudge about the background work the goal holds for is due (Unix seconds),
+    /// while it holds for that work and the wall clock is known.
+    pub fn background_deadline(&self) -> Option<i64> {
+        self.backoff
+            .as_ref()
+            .filter(|b| b.holding && self.hold.is_some() && self.status == Status::Active)
+            .and_then(Backoff::deadline)
     }
 
     /// For a window's tests that begin after the goal's first message: marks it gone without
@@ -755,8 +791,6 @@ impl Goal {
             Status::Paused(Paused::History) => {
                 Some("the last reminder's turn could not be verified in recent history".into())
             }
-            Status::Paused(Paused::Agents) => Some("a subagent is still running: resume when it has reported".into()),
-            Status::Paused(Paused::Mcp) => Some("a background task has not reported; resume after it finishes".into()),
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
             Status::Paused(Paused::StillWaiting) => Some(format!("still waiting after {} nudges", waiting::LIMIT)),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
@@ -779,6 +813,10 @@ impl Goal {
     }
 
     fn decide(&mut self, f: &Facts<'_>, now: Instant) -> Step {
+        self.background_due = None;
+        if let Some(backoff) = &mut self.backoff {
+            backoff.holding = false;
+        }
         if f.carrying {
             self.lost = None;
             self.hold = Some("waiting for the handover");
@@ -839,8 +877,6 @@ impl Goal {
         }
         self.hold = None;
         let mcp: BTreeSet<(&str, u64)> = f.mcp.iter().copied().filter(|(id, at)| self.holds_mcp(id, *at)).collect();
-        // Each task keeps its own clock: one that no longer holds is dropped, the others' go on.
-        self.mcp_wait.retain(|(id, at), _| mcp.contains(&(id.as_str(), *at)));
         if let (Some(sent), Some(prompt), Some(end)) = (self.sent, f.nudge_prompt, f.reminder_end)
             && sent <= prompt
             && prompt < end
@@ -1004,7 +1040,7 @@ impl Goal {
         // workflows). The gate below still holds it for a card, a draft or a turn on the screen.
         // A first reading of a long transcript is no work: it still holds.
         if self.first_due() {
-            self.background = None;
+            self.backoff = None;
             if f.scanning && f.work_hold.is_some() {
                 self.hold = f.work_hold;
                 return Step::Wait;
@@ -1015,32 +1051,34 @@ impl Goal {
             }
             return Step::Send;
         }
-        if !mcp.is_empty() {
-            for (id, at) in mcp {
-                self.mcp_wait.entry((id.to_owned(), at)).or_insert(now);
-            }
-            let over = |since: &Instant| now.saturating_duration_since(*since) >= BACKGROUND_WAIT;
-            if self.mcp_wait.values().any(over) {
-                self.status = Status::Paused(Paused::Mcp);
-            } else {
-                self.hold = Some(WAIT_MCP);
-            }
-            return Step::Wait;
-        }
-        if f.scanning && !f.background && !f.agents && f.work_hold.is_some() {
-            self.hold = f.work_hold;
-            return Step::Wait;
-        }
-        if f.background || f.agents || f.work_hold.is_some() {
-            let since = *self.background.get_or_insert(now);
-            if now.saturating_duration_since(since) < BACKGROUND_WAIT {
-                self.hold = Some(f.work_hold.unwrap_or(WAIT_BACKGROUND));
+        let work = Work {
+            tasks: mcp.iter().copied().collect(),
+            agents: f.agents,
+            shells: f.background,
+            process: f.work_hold.is_some(),
+        };
+        if !work.is_empty() {
+            // The window's first reading of a long transcript is no work: it holds without using
+            // up the wait (review F34).
+            if mcp.is_empty() && f.scanning && !f.background && !f.agents {
+                self.hold = f.work_hold;
                 return Step::Wait;
             }
-            self.status = Status::Paused(if f.agents { Paused::Agents } else { Paused::Mcp });
-            return Step::Wait;
+            // Background work holds the reminder; after a while one nudge goes, and the next for
+            // the same work after twice the wait (owner, 2026-12-03: pausing on long background
+            // work defeated the purpose of a goal).
+            let mut backoff = Backoff::at(self.backoff.take(), &work, end, now, f.wall);
+            let due = backoff.due(now);
+            backoff.holding = !due;
+            let minutes = backoff.minutes(now);
+            self.backoff = Some(backoff);
+            if !due {
+                self.hold = Some(if mcp.is_empty() { f.work_hold.unwrap_or(WAIT_BACKGROUND) } else { WAIT_MCP });
+                return Step::Wait;
+            }
+            self.background_due = Some(work.text(minutes));
         } else {
-            self.background = None;
+            self.backoff = None;
         }
         if let Some(hold) = f.hold {
             self.hold = Some(hold);
@@ -1060,12 +1098,11 @@ impl Goal {
         self.blocked_end = None;
         self.sent = None;
         self.reply = None;
-        self.background = None;
         self.lost = None;
         self.unsettled = None;
         self.mcp_from = self.mcp_from.min(end);
         // MCP tasks are known by their start's offset, which belonged to the old reading.
-        self.mcp_wait.clear();
+        self.backoff = None;
         if let Status::Waiting(_) = self.status {
             // Anything recorded from here on wakes it.
             self.status = Status::Waiting(end.saturating_sub(1));
@@ -1073,6 +1110,8 @@ impl Goal {
     }
 
     fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool, f: &Facts<'_>, now: Instant) {
+        // A status ends the wait for background work: what comes next decides afresh.
+        self.backoff = None;
         self.status = match signal {
             Signal::Met => Status::Met,
             Signal::Blocked(why) => {
@@ -1083,7 +1122,12 @@ impl Goal {
             }
             Signal::Waiting(reason) => {
                 let previous = self.waiting.take();
-                if self.sent.take().is_some() && reminder_answer && self.check_prompt.is_none() {
+                // An ordinary reminder or a background nudge answered WAITING leaves the streak
+                // alone; a timed check never counted in it.
+                if self.sent.take().is_some()
+                    && reminder_answer
+                    && (self.check_prompt.is_none() || self.check_background)
+                {
                     self.nudges = self.nudges.saturating_sub(1);
                 }
                 // The reminder has its answer. Only records after it can wake this wait.
@@ -1132,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn review_no_timeout_or_resume_authorizes_a_send_into_open_work() {
+    fn review_only_the_background_nudge_goes_into_open_work_and_resume_does_not_skip_its_wait() {
         for shell in [true, false] {
             let now = Instant::now();
             let (mut g, mut f) = (goal(), facts());
@@ -1142,10 +1186,14 @@ mod tests {
                 f.mcp = &[("fixture", 120)];
             }
             g.step(&f, now);
-            assert_ne!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
-            assert!(!g.active());
+            assert!(!g.background_due() && !g.jobs_exempt());
+            assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
+            assert!(g.active() && g.background_due() && g.jobs_exempt());
+            let text = g.prepare_reminder(30, now, |_| String::new());
+            assert!(is_nudge(&text) && g.matches_reminder(&text) && !is_nudge_for(&text, &g.text), "{text}");
             g.resume(200, Some(0));
-            assert_ne!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+            assert!(!g.background_due());
+            assert_ne!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send, "Resume starts the wait again");
         }
     }
 
@@ -1185,17 +1233,17 @@ mod tests {
         f.nudge_prompt = Some(151);
         f.ended = None;
         assert_eq!(g.step(&f, now), Step::Wait);
-        // Its turn ends: the next reminder waits for the background work, and then pauses.
+        // Its turn ends: the next reminder waits for the background work, then nudges about it.
         f.ended = Some(300);
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some("waiting for background tasks to report"));
-        g.step(&f, now + BACKGROUND_WAIT);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
+        assert!(g.background_due() && !g.first_due());
         // Resume does not make it a first message again.
         g.resume(400, None);
         f.ended = Some(500);
         f.nudge_prompt = None;
-        assert_ne!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+        assert_ne!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
         // The window's first reading of a long transcript is no work, and it still holds.
         let (mut g, mut f) = (fresh(), facts());
         f.ended = Some(150);
@@ -1763,8 +1811,8 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.status, Status::Active);
         assert_eq!(g.step(&f, now), Step::Send);
-        // Other pauses are not answered by a message: Pause, the limit, a background wait.
-        for paused in [Paused::User, Paused::Limit, Paused::Mcp] {
+        // Other pauses are not answered by a message: Pause, the limit, a lost turn.
+        for paused in [Paused::User, Paused::Limit, Paused::Lost] {
             let (mut g, mut f) = (goal(), facts());
             g.status = Status::Paused(paused.clone());
             f.user_prompt = Some(320);
@@ -1775,7 +1823,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_sent_while_the_gate_holds_and_background_work_holds_for_a_bounded_time() {
+    fn nothing_is_sent_while_the_gate_holds_and_background_work_holds_until_its_nudge() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
@@ -1785,15 +1833,161 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Wait, "still held, nothing new to draw");
         f.hold = None;
         f.background = true;
+        f.wall = 1_000_000;
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_BACKGROUND));
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT - Duration::from_secs(1)), Step::Wait);
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
-        g.resume(501, None);
-        f.background = false;
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Send);
+        assert_eq!(g.state_note().as_deref(), Some(WAIT_BACKGROUND), "nothing says paused or resume");
+        assert_eq!(g.background_deadline(), Some(1_000_000 + 20 * 60));
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST - Duration::from_secs(1)), Step::Wait);
+        // Due: never over a card, a turn or a draft; it waits for the gate and keeps its words.
+        for hold in ["waiting for your answer to Claude's question", "a turn is running", "a draft is in the box"] {
+            f.hold = Some(hold);
+            assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST + Duration::from_secs(60)), Step::Changed);
+            assert_eq!(g.hold, Some(hold));
+            assert!(g.active() && g.background_deadline().is_none());
+        }
+        f.hold = None;
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST + Duration::from_secs(60)), Step::Send);
+        let text = g.prepare_reminder(30, now, |_| String::new());
+        assert_eq!(
+            text,
+            "[Claude Switch: the goal has waited 21 minutes for background work: a background shell is still running. Check on it, go on with other work toward the goal, or end with GOAL STATUS: WAITING - <what for> if you can only wait.]"
+        );
         assert_eq!(g.nudges, 0, "only `sent` counts");
+        // The work reports before the nudge went: an ordinary reminder goes, never paused.
+        f.background = false;
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST * 2), Step::Send);
+        assert!(!g.background_due());
+        assert!(is_nudge_for(&g.prepare_reminder(30, now, |_| String::new()), &g.text));
+    }
+
+    /// One background nudge sent and its turn over, ending at `end`.
+    fn nudge_round(g: &mut Goal, f: &mut Facts<'_>, end: u64, now: Instant) {
+        assert_eq!(g.step(f, now), Step::Send, "due at {end}");
+        let text = g.prepare_reminder(30, now, |_| String::new());
+        assert!(g.background_due() && g.matches_reminder(&text));
+        g.sent(end - 9, 0);
+        f.nudge_prompt = Some(end - 9);
+        f.reminder_answer = true;
+        f.ended = None;
+        assert_eq!(g.step(f, now), Step::Wait, "never into its own turn");
+        f.ended = Some(end);
+    }
+
+    #[test]
+    fn long_background_work_nudges_at_20_40_80_120_120_minutes_and_starts_over_when_it_changes() {
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        let (mut g, mut f) = (goal(), facts());
+        f.limit = 50;
+        f.ended = Some(150);
+        f.mcp = &[("job-7f3a", 120)];
+        assert_eq!(g.step(&f, start), Step::Changed);
+        assert_eq!(g.hold, Some(WAIT_MCP));
+        let mut now = start;
+        let mut end = 200;
+        for (i, gap) in [20, 40, 80, 120, 120].into_iter().enumerate() {
+            assert_eq!(
+                g.step(&f, now + minute * gap - Duration::from_secs(1)),
+                Step::Wait,
+                "nudge {i}: not before {gap}"
+            );
+            assert_eq!(g.status, Status::Active, "never paused");
+            now += minute * gap;
+            nudge_round(&mut g, &mut f, end, now);
+            assert_eq!(g.nudges, i as u8 + 1);
+            // Its turn took a minute; the next gap counts from its end.
+            now += minute;
+            assert_eq!(g.step(&f, now), Step::Changed);
+            assert_eq!(g.hold, Some(WAIT_MCP));
+            end += 100;
+        }
+        // The text names the task and the whole wait.
+        assert_eq!(g.step(&f, now + minute * 120), Step::Send);
+        assert!(g.prepare_reminder(30, now, |_| String::new()).starts_with(
+            "[Claude Switch: the goal has waited 505 minutes for background work: background task job-7f3a has not reported."
+        ));
+        // Another task starts: the back-off starts over, 20 minutes from the change.
+        f.mcp = &[("job-7f3a", 120), ("job-2", 640)];
+        assert_eq!(g.step(&f, now + minute * 121), Step::Changed);
+        assert_eq!(g.step(&f, now + minute * 140), Step::Wait);
+        assert_eq!(g.step(&f, now + minute * 141), Step::Send);
+        // A task reports: the same.
+        f.mcp = &[("job-2", 640)];
+        assert_eq!(g.step(&f, now + minute * 142), Step::Changed);
+        assert_eq!(g.step(&f, now + minute * 161), Step::Wait);
+        assert_eq!(g.step(&f, now + minute * 162), Step::Send);
+        nudge_round(&mut g, &mut f, end, now + minute * 162);
+        // A turn other than the nudge's own runs in between (a delivery, a message): the same.
+        assert_eq!(g.step(&f, now + minute * 163), Step::Changed);
+        assert_eq!(g.step(&f, now + minute * 202), Step::Wait, "40 after the nudge's own turn");
+        f.ended = Some(end + 50);
+        f.reminder_answer = false;
+        assert_eq!(g.step(&f, now + minute * 202), Step::Wait);
+        assert_eq!(g.step(&f, now + minute * 221), Step::Wait);
+        assert_eq!(g.step(&f, now + minute * 222), Step::Send, "20 after the other turn");
+    }
+
+    #[test]
+    fn background_nudges_cover_agents_shells_and_the_process_check_and_the_limits_still_apply() {
+        let now = Instant::now();
+        for (agents, shells, process, what) in [
+            (true, false, false, "a subagent is still running"),
+            (false, true, false, "a background shell is still running"),
+            (true, true, false, "a subagent is still running, a background shell is still running"),
+            (false, false, true, "background work is still running"),
+        ] {
+            let (mut g, mut f) = (goal(), facts());
+            f.ended = Some(150);
+            f.agents = agents;
+            f.background = shells;
+            f.work_hold = process.then_some("a background job of the process runs");
+            assert_eq!(g.step(&f, now), Step::Changed);
+            assert_eq!(g.hold, Some(f.work_hold.unwrap_or(WAIT_BACKGROUND)));
+            assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send, "{what}");
+            let text = g.prepare_reminder(30, now, |_| String::new());
+            assert!(text.contains(&format!("20 minutes for background work: {what}. Check on it")), "{text}");
+        }
+        // The limit in a row: unanswered nudges count as reminders do.
+        let (mut g, mut f) = (goal(), facts());
+        f.limit = 2;
+        f.ended = Some(150);
+        f.agents = true;
+        g.step(&f, now);
+        let mut at = now + BACKGROUND_NUDGE_FIRST;
+        nudge_round(&mut g, &mut f, 200, at);
+        g.step(&f, at);
+        at += BACKGROUND_NUDGE_FIRST * 2;
+        nudge_round(&mut g, &mut f, 300, at);
+        assert_eq!(g.step(&f, at), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Limit));
+        // The limit in all.
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.agents = true;
+        g.total = 15;
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::Total));
+    }
+
+    #[test]
+    fn a_background_nudge_answered_waiting_follows_the_waiting_rule_and_leaves_the_streak_alone() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.wait_minutes = 30;
+        f.ended = Some(150);
+        f.mcp = &[("job", 120)];
+        g.step(&f, now);
+        nudge_round(&mut g, &mut f, 200, now + BACKGROUND_NUDGE_FIRST);
+        assert_eq!(g.nudges, 1);
+        f.signal = Some(Signal::Waiting("the job".into()));
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Changed);
+        assert_eq!((g.status.clone(), g.nudges), (Status::Waiting(200), 0));
+        // No second nudge of its own while the job runs, however long: the waiting rule holds.
+        f.signal = None;
+        assert_ne!(g.step(&f, now + BACKGROUND_NUDGE_MAX * 4), Step::Send);
+        assert_eq!(g.hold, Some(WAIT_BACKGROUND));
+        assert!(!g.background_due());
     }
 
     #[test]
@@ -1804,24 +1998,27 @@ mod tests {
         f.work_hold = Some("checking");
         f.scanning = true;
         assert_eq!(g.step(&f, now), Step::Changed);
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT * 3), Step::Wait);
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_MAX * 3), Step::Wait);
         assert_eq!(g.status, Status::Active, "never paused for a scan");
         f.scanning = false;
         f.work_hold = None;
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT * 3), Step::Send);
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_MAX * 3), Step::Send);
     }
 
     #[test]
-    fn a_running_agent_after_the_wait_pauses_instead_of_typing_under_its_permission_prompt() {
+    fn a_running_agent_after_the_wait_gets_a_nudge_never_under_its_permission_card() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
         f.background = true;
         f.agents = true;
         assert_eq!(g.step(&f, now), Step::Changed);
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Agents));
-        assert!(g.state_note().unwrap().starts_with("a subagent is still running"));
+        // The agent's permission prompt shows as a card: the gate holds the nudge.
+        f.hold = Some("waiting for your answer to a permission prompt");
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Changed);
+        assert_eq!((g.status.clone(), g.hold), (Status::Active, f.hold));
+        f.hold = None;
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
     }
 
     #[test]
@@ -1921,12 +2118,13 @@ mod tests {
             f.agents = work == 1;
             f.mcp = if work == 2 { &[("workflow", 110)] } else { &[] };
             f.work_hold = (work == 3).then_some("scanning");
-            assert_ne!(g.step(&f, due + BACKGROUND_WAIT), Step::Send);
+            assert_ne!(g.step(&f, due + Duration::from_secs(600)), Step::Send);
             assert_eq!(g.status, Status::Waiting(200));
         }
         f.work_hold = None;
-        assert_eq!(g.step(&f, due + BACKGROUND_WAIT), Step::Send);
-        let text = g.prepare_reminder(30, due + BACKGROUND_WAIT, |s| format!("{:02}:{:02}", s / 3600, s / 60 % 60));
+        assert_eq!(g.step(&f, due + Duration::from_secs(600)), Step::Send);
+        let text =
+            g.prepare_reminder(30, due + Duration::from_secs(600), |s| format!("{:02}:{:02}", s / 3600, s / 60 % 60));
         assert_eq!(
             text,
             "[Claude Switch: at 04:14 you said you were waiting for: CI on batch PR #210, about 40 minutes. It is now 05:09. Check on it, carry on if it is done, and end with a GOAL STATUS line.]"
@@ -2049,21 +2247,20 @@ mod tests {
     }
 
     #[test]
-    fn open_mcp_tasks_time_out_across_turns_without_sending_and_release_when_all_report() {
+    fn open_mcp_tasks_hold_across_turns_then_nudge_and_release_when_all_report() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
         f.mcp = &[("a", 120)];
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_MCP));
-        f.ended = Some(200);
-        assert_eq!(g.step(&f, now + BACKGROUND_WAIT), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
-        assert_eq!(g.total, 0);
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
+        assert_eq!(g.total, 0, "only `sent` counts");
         g.resume(201, None);
         assert_eq!(g.step(&f, now), Step::Changed, "Resume still waits");
         f.mcp = &[];
         assert_eq!(g.step(&f, now), Step::Send);
+        assert!(!g.background_due());
     }
 
     #[test]
@@ -2144,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    fn each_mcp_task_times_out_on_its_own_clock_while_others_come_and_go() {
+    fn the_wait_for_mcp_tasks_starts_over_when_one_comes_or_goes_and_an_edit_keeps_it() {
         let now = Instant::now();
         let minute = Duration::from_secs(60);
         let (mut g, mut f) = (goal(), facts());
@@ -2152,44 +2349,34 @@ mod tests {
         f.mcp = &[("stuck", 110)];
         g.step(&f, now);
         assert_eq!(g.hold, Some(WAIT_MCP));
-        // Other tasks start and report, during a turn and after it: the stuck one's clock goes on.
+        // Another task starts during a turn, and reports after it: each change starts over.
         f.ended = None;
         f.mcp = &[("b", 160), ("stuck", 110)];
         g.step(&f, now + minute * 3);
         f.ended = Some(200);
         g.step(&f, now + minute * 4);
-        f.mcp = &[("stuck", 110), ("c", 210)];
-        assert_eq!(g.step(&f, now + minute * 9), Step::Wait);
+        f.mcp = &[("stuck", 110)];
+        g.step(&f, now + minute * 9);
+        assert_eq!(g.step(&f, now + minute * 28), Step::Wait);
         assert_eq!(g.hold, Some(WAIT_MCP));
-        assert_eq!(g.step(&f, now + minute * 10), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
-        // An explicit Resume starts waiting again, for both jobs.
-        g.resume(220, None);
-        assert!(g.holds_mcp("stuck", 110) && g.holds_mcp("c", 210));
-        assert_eq!(g.step(&f, now + minute * 10), Step::Changed);
-        assert_eq!(g.hold, Some(WAIT_MCP));
-        assert_eq!(g.step(&f, now + minute * 19), Step::Wait);
-        assert_eq!(g.step(&f, now + minute * 20), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        assert_eq!(g.step(&f, now + minute * 29), Step::Send);
         // Editing an active wait keeps its clock.
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
         f.mcp = &[("slow", 110)];
         g.step(&f, now);
         let mut edited = Goal::new("edited", S, 160, 0).unwrap().replacing(&g);
-        assert_eq!(edited.step(&f, now + minute * 9), Step::Changed);
-        assert_eq!(edited.step(&f, now + minute * 10), Step::Changed);
-        assert_eq!(edited.status, Status::Paused(Paused::Mcp));
-        // A task with the same ID and another start is another task, with its own ten minutes.
+        assert_eq!(edited.step(&f, now + minute * 19), Step::Changed);
+        assert_eq!(edited.step(&f, now + minute * 20), Step::Send);
+        // A task with the same ID and another start is another task: the wait starts over.
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
         f.mcp = &[("a", 110)];
         g.step(&f, now);
         f.mcp = &[("a", 120)];
         g.step(&f, now + minute * 9);
-        assert_eq!(g.step(&f, now + minute * 10), Step::Wait, "another task: its own ten minutes");
-        assert_eq!(g.step(&f, now + minute * 19), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        assert_eq!(g.step(&f, now + minute * 20), Step::Wait, "another task: its own twenty minutes");
+        assert_eq!(g.step(&f, now + minute * 29), Step::Send);
     }
 
     #[test]
@@ -2372,14 +2559,13 @@ mod tests {
         f.ended = Some(150);
         f.mcp = &[("stuck", 120)];
         g.step(&f, now);
-        g.step(&f, now + BACKGROUND_WAIT);
-        assert_eq!(g.status, Status::Paused(Paused::Mcp));
+        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
         g.resume(160, None);
         assert!(g.holds_mcp("stuck", 120));
         f.generation = 1;
         f.transcript_end = 90;
         f.mcp = &[("other", 120)];
-        g.step(&f, now + BACKGROUND_WAIT);
+        g.step(&f, now + BACKGROUND_NUDGE_FIRST);
         assert!(g.holds_mcp("stuck", 120), "its offset belonged to the old reading");
         assert_eq!(g.hold, Some(WAIT_MCP), "and a task seen there starts its own wait");
     }

@@ -2144,22 +2144,26 @@ for every reminder, records not yet read as they are on disk (a turn a backgroun
 since the goal's step looked shows there before the screen does; review C4, 2026-12-03). It is
 counted when Enter went on its echo, or in a JSON tab when the message was written, and never goes
 twice: `Goal::sent` ends it, a withdrawn paste (a delivery won the input) leaves it due, a failed
-one pauses the goal. Only the reminders after it wait for background work as below. A goal read
+one pauses the goal. Only the reminders after it wait for background work as below (and the nudge
+about that work goes the same way: `Goal::jobs_exempt`). A goal read
 back after a restart, or carried by a handover whose document named it, has been told already; an
 edit keeps what the goal before it had (an edited goal whose first message went waits for the work).
 
 **Background work.** After a turn ends, a running background shell holds the reminder: one the
 tab's own process launched (from where it first attached to the session on: its launch, a first
 verified read, or a `/clear` or `/resume` that found it; a `/resume` away and back keeps the first). A shell a process that is
-gone started never gets an end record and holds nothing, nor keeps the tab awake (review F17). After
-ten minutes Switch pauses (the clock does not run while the window's own first reading of a long transcript is all that holds, review F34) instead of typing; Resume checks for open work again. A background shell is a
+gone started never gets an end record and holds nothing, nor keeps the tab awake (review F17). Long
+background work never pauses the goal (owner, 2026-12-03: pausing on long background work defeated
+the purpose of a goal; until then a shell, subagent or task that ran ten minutes paused it until
+Resume). See **The nudge about background work** below. A background shell is a
 `Bash` or `PowerShell` command that asked to run there, and also one Claude Code moved there
 while it ran: a build whose time ran out, a command set aside so a message could reach Claude,
 one the user sent there with Ctrl+B (a long build or test run most often gets there the first
 way, and Claude then ends its turn to wait for it). A structured task ID counts even without
 an output path; a path printed for another ID is never adopted. An agent's interim report that
 it is waiting on its own background work does not release the reminder. A subagent still listed as
-running after the wait pauses the goal instead, since the agent may ask for permission. Switch
+running after the wait gets the same nudge: its permission prompt shows as a card, which holds
+every reminder, and an agent's view or list drawn between paste and Enter withdraws it. Switch
 also holds reminders while an MCP background task of the goal's is open. The result of a
 recorded MCP call names the task it moved to the background, and a notification with that task
 ID and a terminal status closes it (a confirmed stop also closes it). A task is the goal's when its
@@ -2179,13 +2183,11 @@ offsets are the main session's file only: with a subagent's conversation open, a
 resumed only when that file can be measured (the model then holds the agent's records). A
 handover in place carries the goal only once the tab has followed the new session, and following
 replaces the chat model. The process watcher keeps work still open in the old session.
-Each task has its own ten-minute wait, from when it first holds a reminder (matched by ID and
-start), so one stuck task times out on time while others start and report around it. When any
-task's wait is over Switch pauses with a note instead of prompting Claude to poll. If a notification starts a turn, Switch waits
-for that turn to end before it sends.
+A task is known by its ID and start, so a task with a known ID and another start is another task.
+If a notification starts a turn, Switch waits for that turn to end before it sends.
 
-Workflows and background agents hold a reminder the same way, by the same rules and clocks as an
-MCP task (its point, its ten-minute wait and the pause).
+Workflows and background agents hold a reminder the same way, by the same rules as an MCP task
+(its point, the wait and the nudge).
 The transcript records the launch in the call's result (`toolUseResult.status:
 "async_launched"`, with `taskId` and `taskType: "local_workflow"` for a workflow, `agentId` for
 an agent, also one Ctrl+B moved to the background), and the task is open until a
@@ -2197,17 +2199,53 @@ and the agent's own files are asked first: one the list shows running is held as
 subagent (above, with its pause), one that ended is over, and only an agent neither says
 anything about is held from the transcript. The terminal's list does not show a workflow, and
 cannot always be read. While an ordinary reminder is held for background tasks, its line says
-“waiting for background tasks to report”. A notice that an agent is waiting on its own work is
+“waiting for background tasks to report · nudge at 05:20” (for shells and subagents “waiting for
+background work to report”), with the local time the next nudge is due. A notice that an agent is waiting on its own work is
 not its completion, even if the envelope says `completed`. Monitors and scheduled wake-ups hold
 neither ordinary reminders nor handovers. A monitor may never end. A reminder answered
 WAITING follows the timed-check rule below.
+
+**The nudge about background work** (owner, 2026-12-03: pausing on long background work defeated
+the purpose of a goal; "work out a good middle ground if 10 minutes is too short"). While
+background work of any kind holds the reminder after a turn ended (an MCP task, workflow or
+background agent of the goal's, a background shell, a subagent the terminal lists as running, the
+handover watcher's process check), the goal holds silently. Once it has held for
+`BACKGROUND_NUDGE_FIRST` (20 minutes: long builds and worker reviews commonly take 10 to 20) one
+nudge goes through the normal gate: never into a running turn, over a card or question, beside a
+draft, or past anything else `goal_hold` and the gate hold. Like the first message it is not held
+by the background work itself (`Goal::jobs_exempt`: `goal_send` and the staged paste's
+`wait_for_jobs`), but a shell first seen, a turn, an agent's view or list drawn between paste and
+Enter still withdraws it. It names what still runs, as far as known, in the reminders' style, for
+example “[Claude Switch: the goal has waited 20 minutes for background work: background task
+k-7f3a has not reported, a background shell is still running. Check on it, go on with other work
+toward the goal, or end with GOAL STATUS: WAITING - <what for> if you can only wait.]” (at most
+three task IDs, then “and N more”; a subagent “is still running”; the watcher's check alone is
+“background work”). It is one line, recognized as Switch's own (`is_nudge`), and its turn speaks
+for the goal as a reminder's does (its exact words are kept, as for the timed check).
+
+Each further nudge while the same work still runs waits twice the gap before it, counted from
+the end of the nudge's own turn: 20, 40, 80, then 120 minutes (`BACKGROUND_NUDGE_MAX`) between
+nudges. The back-off and the clock start over when the work changes (a task reports or a new one
+starts, a shell or subagent starts or ends; a second shell beside a running one is not told apart)
+or a turn other than the nudge's own runs in between (a delivery, a message: Claude did
+something), so a fresh long job gets its first nudge at 20 minutes again; also on Resume, an edit
+keeps it. The clock does not run while the window's own first reading of a long transcript is all
+that holds (review F34). A nudge counts toward the limit in a row and the limit in all as a
+reminder does, so `Paused::Limit` and `Paused::Total` still cap the run; a nudge answered WAITING
+leaves the streak alone, and from there the WAITING rule below governs (its check waits while the
+work runs, and Settings › Chat › Nudge a waiting goal after sets its delay): no second nudge of
+this kind. If the work reports before the nudge went, the ordinary reminder goes instead. The
+schedule does not use that setting, whose Off is for the waiting check only. The pauses this
+replaced (`Paused::Agents`, `Paused::Mcp`) were never kept on disk (a goal read back is paused
+as restored), so no goal can come back in either.
 
 **How it is typed.** Nobody watches a reminder go, so it is staged like a send into a running
 turn: the line is pasted into an empty, quiet input, and Enter goes only on a fresh echo of that
 line or Claude Code's stand-alone single-line paste marker (five seconds at most). Neither a
 permission prompt nor a new turn gets the Enter. A shell first seen between paste and echo
-also interrupts it; so does any running shell (it refuses the send and, once waited out, pauses the goal;
-there is no exemption for one the goal already waited for). Records not read yet are no
+also interrupts it; so does any running shell for an ordinary reminder (it refuses the send; only
+the first message and the nudge about background work may reach Enter beside the shells that ran
+when they were pasted). Records not read yet are no
 interruption: the Enter waits (within the five seconds) until they are read, and what they say
 decides (a bookkeeping record written meanwhile no longer pauses the goal; review F33). The box is locked only while the send is staged.
 If nothing was typed, Switch drops the draft and tries again later. The staging records what
@@ -2441,7 +2479,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
     it; a hidden tab is not polled for it, since the user writes in the tab shown. A goal carried
     through a handover while blocked still needs Resume (the new session's records are not
     judged until its first turn ends, which a paused goal does not wait for).
-  - Any other pause (Pause, Stop, the limit, background work, a restart) is not answered by a
+  - Any other pause (Pause, Stop, the limit, a restart) is not answered by a
     message: Resume takes it up.
   Typing alone only holds the reminder, as above.
 - **The send asks everything again.** Right before a reminder is typed, `goal_send` asks the same

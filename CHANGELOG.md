@@ -83,6 +83,12 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   "Claude Code named another session".
 - "Rewind to here…" on a prompt with large pictures reads that prompt faster and with less
   memory.
+- **A goal no longer pauses for long background work.** While a background task, shell or
+  subagent runs, the goal waits; after 20 minutes it nudges Claude once, naming what still runs,
+  to check on it, go on with other work, or say it is waiting. Further nudges for the same work
+  come after 40, 80 and then every 120 minutes, and start over at 20 when the work changes or
+  Claude does something in between. The goal line shows when the next nudge is due. Nudges never
+  go into a running turn, over a card or beside a draft, and count toward the reminder limits.
 
 ## 0.1.14 (2026-12-03)
 

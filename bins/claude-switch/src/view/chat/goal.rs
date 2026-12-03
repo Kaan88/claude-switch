@@ -75,6 +75,8 @@ pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) ->
         Some("Claude is waiting · nudges off".into())
     } else if let Some(at) = goal.waiting_deadline(wait_minutes) {
         Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
+    } else if let (Some(at), Some(hold)) = (goal.background_deadline(), goal.state_note()) {
+        Some(format!("{hold} · nudge at {}", local_hm(at)))
     } else {
         goal.state_note()
     };
@@ -1484,19 +1486,20 @@ impl AppState {
         }
         let hold = self.goal_hold(id, now, window_allows_writes);
         let Some(tab) = self.tabs.get_mut(id) else { return false };
-        // The goal's first message goes while background work runs (owner, 2026-12-02); only the
-        // reminders after it wait for that work.
-        let first = tab.goal.as_ref().is_some_and(Goal::first_due);
+        // The goal's first message goes while background work runs (owner, 2026-12-02), and so
+        // does the nudge about work that ran long (owner, 2026-12-03); the other reminders wait
+        // for that work.
+        let exempt = tab.goal.as_ref().is_some_and(Goal::jobs_exempt);
         // Either way the latest records must have been read: a turn a background report started
         // since the goal's step looked is seen there before the screen shows it (review C4).
         let stale = tab.pane.as_ref().is_none_or(|pane| !current_sample(pane));
         if !matches_session(tab, &session)
             || hold.is_some()
             || stale
-            || !first && work_hold(tab).is_some()
+            || !exempt && work_hold(tab).is_some()
             || tab.pane.as_ref().is_none_or(|p| {
                 p.model.agent.is_some()
-                    || !first
+                    || !exempt
                         && (agents_running(p)
                             || live_shells(p).next().is_some()
                             || tab.goal.as_ref().is_some_and(|g| mcp_holds(p, g)))

@@ -81,6 +81,26 @@ fn reminded(f: &mut Live) {
     f.show(WORKING_TOOL);
 }
 
+/// A nudge about background work was pasted now, and nothing else: its words.
+fn nudge_pasted(f: &mut Live) -> String {
+    let writes = f.writes();
+    assert_eq!(writes.len(), 1, "one paste");
+    let text = std::str::from_utf8(&writes[0]).unwrap().strip_prefix("\x1b[200~").unwrap().strip_suffix("\x1b[201~");
+    let text = text.unwrap().to_owned();
+    assert!(text.starts_with("[Claude Switch: the goal has waited ") && goal::is_nudge(&text), "{text}");
+    assert!(goal(f).matches_reminder(&text) && f.chat().locked());
+    text
+}
+
+/// The pasted nudge `text` is entered once the input line shows it, and its turn starts.
+fn nudge_entered(f: &mut Live, text: &str) {
+    assert!(!tick(f, SECOND / 10) && f.writes().is_empty(), "no Enter before the input line shows it");
+    input_holds(f, text);
+    assert!(tick(f, SECOND / 10));
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    f.show(WORKING_TOOL);
+}
+
 fn record(f: &mut Live, offset: u64, kind: ItemKind) {
     let item = Item { timestamp: None, kind };
     f.tab().pane.as_mut().unwrap().model.items.insert(ItemId { offset, block: 0 }, item);
@@ -692,7 +712,7 @@ fn only_the_turns_last_text_speaks_and_an_older_wordings_reminder_is_not_the_use
 }
 
 #[test]
-fn a_running_agent_holds_the_reminder_and_pauses_the_goal_when_the_wait_is_over() {
+fn a_running_agent_holds_the_reminder_and_gets_a_nudge_never_over_its_card_when_the_wait_is_over() {
     use crate::view::agent_status::Listed;
     use claude_switch_core::transcript::Subagent;
     let mut f = live();
@@ -700,7 +720,7 @@ fn a_running_agent_holds_the_reminder_and_pauses_the_goal_when_the_wait_is_over(
     first_went(&mut f);
     // The terminal's agent list, as the tick before read it, shows one running.
     let look = |f: &mut Live, after: Duration| {
-        f.now += after;
+        f.pass(after);
         let model = &mut f.tab().pane.as_mut().unwrap().model;
         model.agents = vec![Subagent { id: "agent-1".into(), ..Subagent::default() }];
         model.listed.insert("agent-1".into(), Listed::Running);
@@ -709,9 +729,19 @@ fn a_running_agent_holds_the_reminder_and_pauses_the_goal_when_the_wait_is_over(
     };
     assert!(look(&mut f, SECOND));
     assert_eq!((goal(&mut f).hold, f.writes().len()), (Some("waiting for background work to report"), 0));
-    assert!(look(&mut f, goal::BACKGROUND_WAIT));
-    assert!(f.writes().is_empty(), "nothing is typed while an agent may ask for permission");
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Agents));
+    // The agent asks for permission when the wait is over: its card holds the nudge.
+    f.show(PERM_READ_OUTSIDE);
+    look(&mut f, goal::BACKGROUND_NUDGE_FIRST);
+    assert!(f.writes().is_empty(), "nothing is typed over a card");
+    assert_eq!(goal(&mut f).status, Status::Active, "never paused");
+    assert!(goal(&mut f).hold.is_some_and(|hold| hold != "waiting for background work to report"));
+    // Answered: the nudge goes, and is entered on its echo while the agent runs.
+    idle(&mut f);
+    assert!(look(&mut f, SECOND));
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains(" for background work: a subagent is still running. Check on it,"), "{text}");
+    nudge_entered(&mut f, &text);
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 1));
 }
 
 #[test]
@@ -898,7 +928,7 @@ fn the_first_message_is_typed_and_entered_while_a_shell_runs_and_only_the_next_w
 }
 
 #[test]
-fn a_shell_that_outlasts_the_goal_wait_pauses_the_goal_and_sends_nothing() {
+fn a_shell_that_outlasts_the_wait_gets_a_nudge_and_the_next_one_waits_twice_as_long() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
     let mut f = live();
     set(&mut f);
@@ -915,10 +945,30 @@ fn a_shell_that_outlasts_the_goal_wait_pauses_the_goal_and_sends_nothing() {
     });
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
-    tick(&mut f, goal::BACKGROUND_WAIT);
-    // Never a reminder typed over running work: the goal stops and waits for the user.
+    let held = line(&goal(&mut f), 5, 30, 0).detail;
+    assert!(held.starts_with("waiting for background work to report · nudge at "), "{held}");
+    assert!(!held.contains("resume"), "{held}");
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST - SECOND * 2);
     assert!(f.writes().is_empty());
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
+    tick(&mut f, SECOND * 2);
+    // The shell runs on: one nudge, typed and entered on its echo, and never a pause.
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("waited 20 minutes for background work: a background shell is still running."), "{text}");
+    nudge_entered(&mut f, &text);
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges), (Status::Active, 1));
+    prompt(&mut f, 100, &text);
+    assert!(!tick(&mut f, SECOND) && f.writes().is_empty(), "nothing goes into its turn");
+    answer(&mut f, 150, "The server is still starting; the tests need it.");
+    idle(&mut f);
+    // Its turn ended: the next nudge only after twice the wait.
+    tick(&mut f, SECOND);
+    assert_eq!(goal(&mut f).hold, Some("waiting for background work to report"));
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST * 2 - SECOND * 2);
+    assert!(f.writes().is_empty(), "no second nudge before another, longer wait");
+    tick(&mut f, SECOND * 2);
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("a background shell is still running."), "{text}");
+    assert_eq!(goal(&mut f).status, Status::Active);
 }
 
 #[test]
@@ -1230,7 +1280,7 @@ fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
     assert!(f.tab().goal_watches(), "a hidden waiting tab observes its deliveries");
     prompt(&mut f, 160, "/model");
     f.tab().pane.as_mut().unwrap().model.chat.latest = Some((170, ChatPhase::EndTurn));
-    tick(&mut f, goal::BACKGROUND_WAIT * 2);
+    tick(&mut f, Duration::from_secs(1200));
     assert!(matches!(goal(&mut f).status, Status::Waiting(_)) && f.writes().is_empty());
     let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
     info.delivery = Some(200);
@@ -1309,20 +1359,28 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
 }
 
 #[test]
-fn resuming_an_mcp_pause_still_waits_for_the_job_to_report() {
+fn a_long_mcp_job_gets_a_nudge_naming_it_and_a_pause_and_resume_still_wait_for_it() {
     let mut f = live();
     set(&mut f);
     first_went(&mut f);
     let model = &mut f.tab().pane.as_mut().unwrap().model;
     model.mcp_tasks = vec![mcp_task(5, "k-stale")];
     tick(&mut f, SECOND);
-    tick(&mut f, goal::BACKGROUND_WAIT);
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
+    assert!(f.writes().is_empty());
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("for background work: background task k-stale has not reported. Check on it,"), "{text}");
+    nudge_entered(&mut f, &text);
+    prompt(&mut f, 30, &text);
     answer(&mut f, 50, "The task is still running.");
+    idle(&mut f);
     let id = f.tab().id;
+    f.app.toggle_goal(id);
+    assert!(!goal(&mut f).active());
     f.app.toggle_goal(id);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
     f.tab().pane.as_mut().unwrap().model.mcp_tasks[0].status = McpStatus::Completed;
     reminded(&mut f);
     turn(&mut f, 100, "I started a new job.");
@@ -1664,11 +1722,11 @@ fn an_edit_still_waits_for_the_original_task_after_another_job_reports() {
     first_went(&mut f);
     f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-stuck")];
     tick(&mut f, SECOND);
-    tick(&mut f, goal::BACKGROUND_WAIT);
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
+    let id = f.tab().id;
+    f.app.toggle_goal(id);
+    assert!(!goal(&mut f).active());
     // Started by the user while the goal was paused: Resume does not skip it.
     f.tab().pane.as_mut().unwrap().model.mcp_tasks.push(mcp_task(9, "k-started-while-paused"));
-    let id = f.tab().id;
     f.app.toggle_goal(id);
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
@@ -2048,7 +2106,7 @@ fn review_a_lost_first_handover_prompt_eventually_pauses() {
     set(&mut f);
     handed_over(&mut f, Some(&told(GOAL)));
     tick(&mut f, SECOND);
-    tick(&mut f, goal::BACKGROUND_WAIT);
+    tick(&mut f, Duration::from_secs(600));
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Lost));
     assert!(f.writes().is_empty());
 }
@@ -2794,7 +2852,7 @@ fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_i
         reminded(&mut f);
         assert_eq!(goal(&mut f).nudges, 2, "{name}");
     }
-    // A workflow that never reports pauses the goal after the wait, and resume after it finishes.
+    // A workflow that never reports gets a nudge after the wait, naming it; the goal never pauses.
     let mut f = live();
     set(&mut f);
     reminded(&mut f);
@@ -2807,16 +2865,14 @@ fn a_running_workflow_or_an_unlisted_background_agent_holds_the_reminder_until_i
     transcript(&mut f, "goal-workflow-stuck", &all);
     idle(&mut f);
     tick(&mut f, SECOND);
-    tick(&mut f, goal::BACKGROUND_WAIT);
-    assert_eq!(goal(&mut f).status, Status::Paused(Paused::Mcp));
-    let note = "a background task has not reported; resume after it finishes";
-    assert_eq!(goal(&mut f).state_note().as_deref(), Some(note));
+    assert_eq!(goal(&mut f).state_note().as_deref(), Some("waiting for background tasks to report"));
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST - SECOND * 2);
     assert!(f.writes().is_empty());
-    let id = f.tab().id;
-    f.app.toggle_goal(id);
-    idle(&mut f);
-    tick(&mut f, SECOND);
-    assert!(f.writes().is_empty());
+    tick(&mut f, SECOND * 2);
+    assert_eq!(goal(&mut f).status, Status::Active);
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("background task wflow1 has not reported"), "{text}");
+    nudge_entered(&mut f, &text);
     // One that was stopped (TaskStop) holds nothing.
     let mut f = live();
     set(&mut f);

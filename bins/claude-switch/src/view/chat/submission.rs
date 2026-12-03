@@ -990,8 +990,9 @@ impl AppState {
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
                     || super::goal::live_shells(pane).any(|s| !paste.shells.contains(&s.tool))
-                    // A goal's first message and a same-process rollover request can reach Enter
-                    // with jobs already open. A new shell or a turn arriving still interrupts them.
+                    // A goal's first message, its nudge about background work that ran long, and a
+                    // same-process rollover request can reach Enter with jobs already open. A new
+                    // shell or a turn arriving still interrupts them.
                     || paste.wait_for_jobs
                         && (super::goal::agents_running(pane)
                             || super::goal::live_shells(pane).next().is_some()
@@ -2362,7 +2363,7 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     // its Enter would count as a reminder and its prompt pause the goal (review F2).
     let session = match own {
         Some((session, wait_for_jobs)) => Some((session, false, wait_for_jobs)),
-        None => tab.goal.as_ref().filter(|_| echo_first).map(|goal| (goal.session.clone(), true, !goal.first_due())),
+        None => tab.goal.as_ref().filter(|_| echo_first).map(|goal| (goal.session.clone(), true, !goal.jobs_exempt())),
     };
     let goal = session.map(|(session, for_goal, wait_for_jobs)| GoalPaste {
         session,
