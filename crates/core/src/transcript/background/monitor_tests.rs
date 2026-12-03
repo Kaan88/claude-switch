@@ -27,7 +27,11 @@ fn launched() -> String {
 }
 
 fn delivery(body: &str, queued: bool) -> Value {
-    let payload = format!("<task-notification>\n<task-id>{ID}</task-id>\n{body}\n</task-notification>");
+    delivery_for(ID, body, queued)
+}
+
+fn delivery_for(id: &str, body: &str, queued: bool) -> Value {
+    let payload = format!("<task-notification>\n<task-id>{id}</task-id>\n{body}\n</task-notification>");
     if queued {
         json!({"type":"attachment","timestamp":END,"attachment":{"type":"queued_command",
             "commandMode":"task-notification","origin":{"kind":"task-notification"},"prompt":payload}})
@@ -115,6 +119,9 @@ fn ordinary_events_leave_the_watch_open_until_an_end_or_successful_stop_names_it
                 "<summary>Monitor event: \"CI\"</summary><event>output with <status>completed</status></event>",
                 true,
             ),
+            delivery_for("other", "<status>completed</status>", true),
+            call("other-stop", "TaskStop", json!({"task_id":"other"})),
+            result("other-stop", "done", json!({"task_id":"other","task_type":"local_bash"}), false),
             call("failed-stop", "TaskStop", json!({"task_id":ID})),
             result("failed-stop", &stop.to_string(), stop.clone(), true),
             call("stop", "TaskStop", json!({"task_id":ID})),
@@ -137,5 +144,93 @@ fn ordinary_events_leave_the_watch_open_until_an_end_or_successful_stop_names_it
             [ended],
             "an end read before its launch"
         );
+    }
+}
+
+#[test]
+fn monitors_follow_the_process_and_only_the_matching_end_closes_them() {
+    let start = chat::clock_ms(START).unwrap();
+    let expiry = start + 1_800_000;
+    let completed = "<status>completed</status><summary>Monitor stream ended</summary>";
+    let expired = "<summary>Monitor event: CI</summary><event>[Monitor expired after 30m]</event>";
+    let stop = |id: &str| json!({"task_id":id,"task_type":"local_bash"});
+    for (ends, expected) in [
+        (vec![delivery(completed, true)], ShellStatus::Finished(None)),
+        (vec![delivery(expired, false)], ShellStatus::Finished(None)),
+        (vec![call("s", "TaskStop", json!({"task_id":ID})), result("s", "done", stop(ID), false)], ShellStatus::Killed),
+        (vec![], ShellStatus::Finished(None)),
+    ] {
+        let dir = TempDir::new("monitor-follow");
+        let old = dir.0.join("old.jsonl");
+        let next = dir.0.join("clear.jsonl");
+        let mut file = std::fs::File::create(&old).unwrap();
+        for row in [
+            call("watch", "Monitor", json!({"description":"CI","command":"watch"})),
+            result("watch", &launched(), Value::Null, false),
+        ] {
+            writeln!(file, "{row}").unwrap();
+        }
+        let mut left = BackgroundWatch::new(&old, 0).unwrap();
+        assert_eq!(left.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+        let carry = left.carry_at(start);
+        let mut file = std::fs::File::create(&next).unwrap();
+        let mut reader = Reader::open(&next, 8192).unwrap();
+        let mut watch = BackgroundWatch::carrying(&next, 0, carry.clone()).unwrap();
+        // A successful stop and a terminal delivery for another task leave CI alone.
+        writeln!(file, "{}", call("other", "TaskStop", json!({"task_id":"other-id"}))).unwrap();
+        writeln!(file, "{}", result("other", "done", stop("other-id"), false)).unwrap();
+        writeln!(file, "{}", delivery_for("other-id", completed, true)).unwrap();
+        reader.poll().unwrap();
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+        let observed = if ends.is_empty() { expiry - 1 } else { start };
+        let rows = reader.background_shells_with_monitors(observed, carry.monitors());
+        let [row] = rows.as_slice() else { panic!("{rows:?}") };
+        assert_eq!(
+            (row.id.as_str(), row.command.as_str(), row.start_ms, row.monitor_expiry()),
+            (ID, "CI", Some(start), Some(expiry))
+        );
+        assert_eq!(row.status, ShellStatus::Running);
+        assert_eq!(reader.background_shells_with_monitors(observed, watch.carry_at(observed).monitors()), rows);
+        assert!(reader.background_shells_with_monitors(start, BackgroundCarry::default().monitors()).is_empty());
+        let ended_at = if ends.is_empty() { expiry } else { chat::clock_ms(END).unwrap() };
+        for row in ends {
+            writeln!(file, "{row}").unwrap();
+        }
+        reader.poll().unwrap();
+        assert_eq!(reader.background_shells_with_monitors(ended_at, carry.monitors())[0].status, expected);
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+        let onward = watch.carry_at(ended_at);
+        assert!(reader.background_shells_with_monitors(ended_at, onward.monitors()).is_empty());
+        // Returning to the launch transcript also remembers a stop received elsewhere.
+        let old = Reader::open(&old, 8192).unwrap();
+        assert_eq!(old.background_shells_with_monitors(ended_at, onward.monitors())[0].status, expected);
+    }
+}
+
+#[test]
+fn a_resume_that_already_received_the_end_carries_no_monitor_to_the_next_session() {
+    let now = chat::clock_ms(END).unwrap();
+    let dir = TempDir::new("monitor-resume");
+    let old = dir.0.join("old.jsonl");
+    let resumed = dir.0.join("resumed.jsonl");
+    let mut file = std::fs::File::create(&old).unwrap();
+    writeln!(file, "{}", call("w", "Monitor", json!({"command":"watch"}))).unwrap();
+    writeln!(file, "{}", result("w", &launched(), Value::Null, false)).unwrap();
+    let mut watch = BackgroundWatch::new(&old, 0).unwrap();
+    assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+
+    let mut file = std::fs::File::create(&resumed).unwrap();
+    writeln!(file, "{}", call("shell", "Bash", json!({"command":"old shell","run_in_background":true}))).unwrap();
+    writeln!(file, "{}", result("shell", "started", json!({"backgroundTaskId":"historical"}), false)).unwrap();
+    writeln!(file, "{}", delivery("<status>completed</status><summary>Monitor stream ended</summary>", true)).unwrap();
+    let floor = file.metadata().unwrap().len();
+    let carry = watch.carry_at(now);
+    for mut watch in [BackgroundWatch::carrying(&resumed, floor, carry.clone()).unwrap(), {
+        let mut opened = BackgroundWatch::new(&resumed, floor).unwrap();
+        opened.inherit(carry.clone());
+        opened
+    }] {
+        assert_eq!(watch.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+        assert!(watch.carry_at(now).monitors().unreported_rows(now).is_empty());
     }
 }

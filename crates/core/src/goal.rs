@@ -636,7 +636,7 @@ impl Goal {
     }
 
     /// The reminder went, where the transcript of `generation` ended at `end`.
-    pub fn sent(&mut self, end: u64, generation: u64, now: Instant) {
+    pub fn sent(&mut self, end: u64, generation: u64) {
         if self.generation.is_some_and(|known| known != generation) {
             // The goal's start was measured in a transcript since rewritten: it starts here, and
             // a message heard in the old reading means nothing in the new one.
@@ -649,7 +649,7 @@ impl Goal {
             self.floor = Some(end);
             self.status = Status::Active;
             if let Some(waiting) = &mut self.waiting {
-                waiting.sent(now);
+                waiting.count += 1;
             }
         } else {
             self.waiting = None;
@@ -1180,7 +1180,7 @@ mod tests {
         assert_eq!(g.hold, Some("waiting for your answer"));
         f.hold = None;
         assert_eq!(g.step(&f, now), Step::Send);
-        g.sent(151, 0, now);
+        g.sent(151, 0);
         assert!(!g.first_due(), "sent once");
         f.nudge_prompt = Some(151);
         f.ended = None;
@@ -1214,7 +1214,7 @@ mod tests {
         // An edit keeps what the goal before it had.
         let mut old = fresh();
         assert!(Goal::new("Ship it", S, 120, 100).unwrap().replacing(&old).first_due());
-        old.sent(130, 0, Instant::now());
+        old.sent(130, 0);
         assert!(!Goal::new("Ship it", S, 140, 100).unwrap().replacing(&old).first_due());
         // A handover that named it told the new session; one that did not leaves it due.
         let section = handover_section("Make the tile cache tests pass");
@@ -1232,7 +1232,7 @@ mod tests {
         f.ended = Some(end);
         let step = goal.step(f, now);
         if step == Step::Send {
-            goal.sent(end + 1, 0, now);
+            goal.sent(end + 1, 0);
             f.nudge_prompt = Some(end + 1);
             f.ended = None;
         }
@@ -1475,7 +1475,7 @@ mod tests {
             f.ended = Some(150);
             f.signal = Some(status.clone());
             assert_eq!(g.step(&f, now), Step::Send, "{status:?} before the first reminder");
-            g.sent(151, 0, now);
+            g.sent(151, 0);
             f.nudge_prompt = Some(151);
             f.ended = Some(300);
             assert_eq!(g.step(&f, now), Step::Send, "{status:?} from another turn");
@@ -1491,13 +1491,13 @@ mod tests {
         f.handover_turn = true;
         assert_eq!(carried.step(&f, now), Step::Send);
         f.handover_turn = false;
-        carried.sent(41, 0, now);
+        carried.sent(41, 0);
         f.nudge_prompt = Some(41);
         f.ended = Some(90);
         f.signal = Some(Signal::Met);
         assert_eq!(carried.step(&f, now), Step::Send, "not the reminder's turn");
         f.reminder_answer = true;
-        carried.sent(91, 0, now);
+        carried.sent(91, 0);
         f.nudge_prompt = Some(91);
         f.ended = Some(140);
         carried.step(&f, now);
@@ -1602,7 +1602,7 @@ mod tests {
         // Its turn ends: the next reminder goes, once.
         f.ended = Some(400);
         assert_eq!(g.step(&f, now), Step::Send);
-        g.sent(401, 0, now);
+        g.sent(401, 0);
         f.nudge_prompt = Some(401);
         f.ended = None;
         assert_eq!(g.step(&f, now), Step::Wait, "the same message is heard once");
@@ -1684,7 +1684,7 @@ mod tests {
         f.user_prompt = Some(500);
         g.step(&f, now);
         assert_eq!(g.judged_from(), Some(501), "heard: not looked for again");
-        g.sent(40, 3, now);
+        g.sent(40, 3);
         g.nudges = 3;
         f.generation = 3;
         f.user_prompt = Some(60);
@@ -1933,14 +1933,14 @@ mod tests {
         );
         assert!(is_nudge(&text) && g.matches_reminder(&text));
         assert!(!g.matches_reminder(&text.replace("05:09", "05:08")));
-        g.sent(201, 0, due + BACKGROUND_WAIT);
+        g.sent(201, 0);
         assert_eq!((g.nudges, g.total), (0, 2));
     }
 
     #[test]
-    fn monitor_ceiling_restarts_at_the_last_check_and_respects_off_and_other_work() {
+    fn monitor_ceiling_restarts_at_the_new_waiting_and_respects_off_and_other_work() {
         let now = Instant::now();
-        let (mut g, mut f) = waiting_goal(now, "CI in 4 hours");
+        let (mut g, mut f) = waiting_goal(now, "CI");
         f.monitored = true;
         let due = now + Duration::from_secs(7200);
         assert_eq!(g.step(&f, due - Duration::from_secs(1)), Step::Wait);
@@ -1952,19 +1952,33 @@ mod tests {
         f.agents = false;
         assert_eq!(g.step(&f, due), Step::Send);
         g.prepare_reminder(30, due, |_| "10:00".into());
-        let entered = due + Duration::from_secs(2);
-        g.sent(201, 0, entered);
-        let reply = due + Duration::from_secs(600);
-        f.wall += 7800;
+        g.sent(201, 0);
+        let reply = due + Duration::from_secs(3 * 3600);
+        f.wall += 5 * 3600;
         f.ended = Some(202);
         f.nudge_prompt = Some(201);
         f.signal = Some(Signal::Waiting("CI in 1 minute".into()));
         assert_eq!(g.step(&f, reply), Step::Changed);
-        let again = entered + Duration::from_secs(7200);
+        assert_eq!(g.step(&f, reply), Step::Wait);
+        let again = reply + Duration::from_secs(7200);
         assert_eq!(g.step(&f, again - Duration::from_secs(1)), Step::Wait);
         assert_eq!(g.step(&f, again), Step::Send);
         f.monitored = false;
         assert!(g.waiting_deadline(30).is_some_and(|s| s == f.wall + 6 * 60));
+    }
+
+    #[test]
+    fn a_monitor_cannot_advance_a_long_estimate_or_configured_nudge() {
+        let now = Instant::now();
+        for (reason, minutes, due_minutes) in [("CI in 4 hours", 30, 245), ("CI", 240, 240)] {
+            let (mut g, mut f) = waiting_goal(now, reason);
+            f.wait_minutes = minutes;
+            f.monitored = true;
+            let due = now + Duration::from_secs(due_minutes * 60);
+            assert_eq!(g.step(&f, now + Duration::from_secs(7200)), Step::Wait);
+            assert_eq!(g.step(&f, due - Duration::from_secs(1)), Step::Wait);
+            assert_eq!(g.step(&f, due), Step::Send);
+        }
     }
 
     #[test]
@@ -1977,7 +1991,7 @@ mod tests {
             assert_eq!(g.step(&f, now), Step::Send);
             g.prepare_reminder(30, now, |s| s.to_string());
             let at = f.ended.unwrap() + 1;
-            g.sent(at, 0, now);
+            g.sent(at, 0);
             f.wall += delay as i64 * 60;
             f.nudge_prompt = Some(at);
             f.ended = Some(at + 1);
@@ -1999,7 +2013,7 @@ mod tests {
         let due = now + Duration::from_secs(1800);
         assert_eq!(g.step(&f, due), Step::Send);
         g.prepare_reminder(30, due, |s| s.to_string());
-        g.sent(201, 0, due);
+        g.sent(201, 0);
         f.nudge_prompt = Some(201);
         f.ended = Some(220);
         g.step(&f, due);
@@ -2218,7 +2232,7 @@ mod tests {
             assert_eq!(g.status, Status::Active, "{nudge:?} {earlier:?}");
         }
         let (mut g, mut f) = setup();
-        g.sent(170, 0, now);
+        g.sent(170, 0);
         f.earlier_signal = Some((151, 200, Signal::Met));
         g.step(&f, now);
         assert_eq!(g.status, Status::Active, "a reminder sent after it");
@@ -2232,7 +2246,7 @@ mod tests {
         assert_eq!(g.status, Status::Active);
         // Recorded before the goal's start.
         let mut g = Goal::new("Make the tile cache tests pass", S, 160, 160).unwrap();
-        g.sent(150, 0, now);
+        g.sent(150, 0);
         let mut f = facts();
         f.nudge_prompt = Some(151);
         f.earlier_signal = Some((151, 200, Signal::Met));
@@ -2321,7 +2335,7 @@ mod tests {
         f.settled = true;
         f.limit = 50;
         g.step(&f, now + RECORD_WAIT / 2);
-        g.sent(301, 0, now);
+        g.sent(301, 0);
         f.nudge_prompt = Some(302);
         f.ended = Some(400);
         f.signal = Some(Signal::Met);
@@ -2392,7 +2406,7 @@ mod tests {
         // A reminder entered in another generation than the goal's start moves the start there.
         let mut g = goal();
         g.measured_in(0);
-        g.sent(40, 3, now);
+        g.sent(40, 3);
         assert_eq!(g.answers_from(), Some(40));
         // Asleep in WAITING: anything recorded in the new generation wakes it.
         let (mut g, mut f) = (goal(), facts());
@@ -2431,7 +2445,7 @@ mod tests {
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
         assert!(g.active());
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
-        g.sent(301, 0, now);
+        g.sent(301, 0);
         assert_eq!((g.nudges, g.status.clone()), (2, Status::Active));
         // Absorbed again, in a row: now it pauses as lost.
         f.queued_nudge = Some(301);
@@ -2461,14 +2475,14 @@ mod tests {
         g.step(&f, now);
         g.step(&f, now + RECORD_WAIT);
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
-        g.sent(301, 0, now);
+        g.sent(301, 0);
         f.queued_nudge = None;
         f.nudge_prompt = Some(302);
         f.reminder_end = Some(350);
         f.ended = Some(350);
         f.reminder_answer = true;
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
-        g.sent(351, 0, now);
+        g.sent(351, 0);
         f.nudge_prompt = None;
         f.reminder_answer = false;
         f.queued_nudge = Some(352);
@@ -2543,7 +2557,7 @@ mod tests {
         assert_eq!(carried.step(&f, now), Step::Wait, "the handover's first turn runs");
         f.ended = Some(60);
         assert_eq!(carried.step(&f, now), Step::Send);
-        carried.sent(61, 0, now);
+        carried.sent(61, 0);
         f.nudge_prompt = Some(61);
         f.user_prompt = Some(70);
         assert_eq!(carried.step(&f, now), Step::Changed);

@@ -1,6 +1,6 @@
 //! Detect work the main session still expects to hear from. Starts can predate the chat tail,
 //! so stream the main transcript without retaining conversation rows or opening output files.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -23,11 +23,12 @@ pub enum BackgroundWork {
 enum Call {
     Agent { background: bool },
     Shell { background: bool },
+    Monitor { label: String, start_ms: Option<i64> },
     Mcp,
     Workflow,
     Other,
     Send(String),
-    Observe { task: String, stop: bool },
+    Observe { task: String, stop: bool, monitor_only: bool },
 }
 
 /// One run of an agent: its id (if known) and when the result that started it was recorded.
@@ -44,9 +45,74 @@ struct Work {
     agents: HashMap<String, Run>,
     known_agents: HashSet<String>,
     shells: HashSet<String>,
+    monitors: MonitorCarry,
     mcp: HashSet<String>,
     /// Workflows and other asynchronous tasks: kind and launching call by task id.
     tasks: HashMap<String, (BackgroundWork, String)>,
+}
+
+/// Open monitors keyed by the process-wide task id. They can wake a waiting goal but
+/// never contribute to the journal's ordinary work hold.
+#[derive(Clone, Default)]
+pub struct MonitorCarry {
+    open: BTreeMap<String, Monitor>,
+    // A return to the launching transcript must not revive a monitor ended in another one.
+    ended: BTreeMap<String, (super::ShellStatus, Option<i64>)>,
+}
+
+#[derive(Clone)]
+struct Monitor {
+    label: String,
+    start_ms: Option<i64>,
+    expires_ms: Option<i64>,
+}
+
+impl MonitorCarry {
+    /// Rows before the destination transcript has received its first write.
+    pub fn unreported_rows(&self, now_ms: i64) -> Vec<super::BackgroundShell> {
+        self.rows(now_ms, &super::Background::default()).collect()
+    }
+
+    fn finish(&mut self, id: &str, status: super::ShellStatus, at: Option<i64>) {
+        if self.open.remove(id).is_some() {
+            self.ended.insert(id.into(), (status, at));
+        }
+    }
+
+    pub(in crate::transcript) fn reconcile(&self, shell: &mut super::BackgroundShell) {
+        if shell.is_monitor()
+            && let Some(&end) = self.ended.get(&shell.id)
+        {
+            (shell.status, shell.end_ms) = end;
+        }
+    }
+
+    pub(in crate::transcript) fn rows<'a>(
+        &'a self,
+        now_ms: i64,
+        background: &'a super::Background,
+    ) -> impl Iterator<Item = super::BackgroundShell> + 'a {
+        self.open.iter().enumerate().map(move |(index, (id, monitor))| {
+            let reported = background.status.get(id).map(|(_, status, end)| (*status, *end));
+            let expired = monitor
+                .expires_ms
+                .filter(|&end| end <= now_ms)
+                .map(|end| (super::ShellStatus::Finished(None), Some(end)));
+            let (status, end_ms) = reported.or(expired).unwrap_or((super::ShellStatus::Running, None));
+            super::BackgroundShell {
+                // These rows have no byte offset in the new transcript. The snapshot is
+                // immutable and sorted by task id, so their panel keys stay distinct and stable.
+                tool: super::ItemId { offset: u64::MAX, block: index },
+                kind: super::ShellKind::Monitor { expires_ms: monitor.expires_ms },
+                id: id.clone(),
+                command: monitor.label.clone(),
+                output: String::new(),
+                start_ms: monitor.start_ms,
+                status,
+                end_ms,
+            }
+        })
+    }
 }
 
 /// Work still open when a session was left in the same process (`/clear`, `/resume`, an
@@ -55,6 +121,10 @@ struct Work {
 pub struct BackgroundCarry(Work);
 
 impl BackgroundCarry {
+    pub fn monitors(&self) -> &MonitorCarry {
+        &self.0.monitors
+    }
+
     pub fn open(&self) -> Option<BackgroundWork> {
         self.0.open()
     }
@@ -66,6 +136,8 @@ pub struct BackgroundWatch {
     tail: tail::Tail,
     work: Work,
     carried: Work,
+    /// Before this attachment offset only reports for already-carried monitors are relevant.
+    monitor_prefix: u64,
     unreadable: bool,
 }
 
@@ -85,19 +157,28 @@ impl BackgroundWatch {
 
     /// A watch that starts with the open work of the session this one followed.
     pub fn carrying(path: &Path, floor: u64, carry: BackgroundCarry) -> io::Result<Self> {
-        Ok(Self {
+        let mut watch = Self {
             path: path.into(),
             floor,
             tail: tail::Tail::from_offset(path, floor)?,
-            work: carry.0.clone(),
-            carried: carry.0,
+            work: Work::default(),
+            carried: Work::default(),
+            monitor_prefix: 0,
             unreadable: false,
-        })
+        };
+        watch.inherit(carry);
+        Ok(watch)
     }
 
     /// Starts a watch opened ahead of time from `carry`, the work open before its transcript.
     /// Only before its first poll; later the scanned records would not have seen it.
     pub fn inherit(&mut self, carry: BackgroundCarry) {
+        if !carry.0.monitors.open.is_empty() && self.tail.offset() > 0 {
+            // /resume may already have received the report when identity verification measures
+            // the floor. Read those reports too, without admitting historical launches as work.
+            self.monitor_prefix = self.tail.offset();
+            self.tail.rewind_unread();
+        }
         self.work = carry.0.clone();
         self.carried = carry.0;
     }
@@ -105,7 +186,13 @@ impl BackgroundWatch {
     /// The work still open after the last poll, for the session that follows this one. Calls
     /// without a result are not carried: their results would be in this transcript.
     pub fn carry(&self) -> BackgroundCarry {
-        BackgroundCarry(Work { calls: HashMap::new(), ..self.work.clone() })
+        self.carry_at(crate::usage::now_ms() as i64)
+    }
+
+    pub fn carry_at(&self, now_ms: i64) -> BackgroundCarry {
+        let mut work = Work { calls: HashMap::new(), ..self.work.clone() };
+        work.monitors.open.retain(|_, m| m.expires_ms.is_none_or(|end| end > now_ms));
+        BackgroundCarry(work)
     }
 
     pub fn matches(&self, path: &Path, floor: u64) -> bool {
@@ -127,11 +214,18 @@ impl BackgroundWatch {
             // The old offsets no longer identify the same records. Rebuild conservatively.
             self.tail = tail::Tail::from_offset(&self.path, 0)?;
             self.work = self.carried.clone();
+            self.monitor_prefix = 0;
             self.unreadable = false;
         }
-        let complete = self.tail.append_until(&yield_now, |_, line| {
+        let complete = self.tail.append_until(&yield_now, |offset, line| {
+            let monitor_only = offset < self.monitor_prefix;
+            if monitor_only && self.work.monitors.open.is_empty() {
+                return;
+            }
             let Some(line) = line else {
-                self.unreadable = true;
+                if !monitor_only {
+                    self.unreadable = true;
+                }
                 return;
             };
             if let Some((kind, record)) = message_line_with_meta(line)
@@ -139,7 +233,7 @@ impl BackgroundWatch {
                 && record["parent_tool_use_id"].is_null()
                 && record["parentToolUseId"].is_null()
             {
-                self.work.record(kind, &record);
+                self.work.record(kind, &record, monitor_only);
             }
         })?;
         if self.unreadable {
@@ -155,23 +249,38 @@ impl BackgroundWatch {
 }
 
 impl Work {
-    fn record(&mut self, kind: LineKind, record: &Value) {
+    fn record(&mut self, kind: LineKind, record: &Value, monitor_only: bool) {
         if let Some(payload) = incoming::task_payload(kind, record) {
+            if let Some(id) = super::expired_monitor(payload) {
+                self.monitors.finish(id, super::ShellStatus::Finished(None), time(record));
+                return;
+            }
             let header = super::delivery_header(payload);
             let field = |name| incoming::field(header, name);
             if !waiting_notice(field("summary"), field("note"))
                 && field("status").and_then(|s| status(s, None)).is_some()
             {
-                self.report(field("task-id"), field("tool-use-id"), time(record));
+                if let Some((id, state)) = status_xml(header) {
+                    self.monitors.finish(id, state, time(record));
+                }
+                if !monitor_only {
+                    self.report(field("task-id"), field("tool-use-id"), time(record));
+                }
             }
             return;
         }
         if kind == LineKind::System && record["subtype"] == "task_notification" {
+            let code = record["exit_code"].as_i64().and_then(|c| i32::try_from(c).ok());
             if !waiting_notice(record["summary"].as_str(), record["note"].as_str())
-                && record["status"].as_str().and_then(|s| status(s, None)).is_some()
+                && let Some(state) = record["status"].as_str().and_then(|s| status(s, code))
             {
                 let task = record["task_id"].as_str().or(record["taskId"].as_str());
-                self.report(task, record["tool_use_id"].as_str().or(record["toolUseId"].as_str()), time(record));
+                if let Some(id) = task {
+                    self.monitors.finish(id, state, time(record));
+                }
+                if !monitor_only {
+                    self.report(task, record["tool_use_id"].as_str().or(record["toolUseId"].as_str()), time(record));
+                }
             }
             return;
         }
@@ -182,8 +291,12 @@ impl Work {
         if kind == LineKind::Assistant {
             for (tool, name, input) in blocks(content).filter_map(tool_use) {
                 let call = match name {
+                    _ if monitor_only && !matches!(name, "TaskOutput" | "TaskStop" | "KillShell" | "BashOutput") => {
+                        continue;
+                    }
                     "Agent" | "Task" => Call::Agent { background: input["run_in_background"] == true },
                     "Bash" | "PowerShell" => Call::Shell { background: input["run_in_background"] == true },
+                    "Monitor" => Call::Monitor { label: super::monitor_label(input), start_ms: time(record) },
                     "SendMessage" => {
                         let Some(target) = input["to"].as_str().or(input["recipient"].as_str()).filter(|s| valid_id(s))
                         else {
@@ -197,7 +310,14 @@ impl Work {
                         else {
                             continue;
                         };
-                        Call::Observe { task: task.into(), stop: matches!(name, "TaskStop" | "KillShell") }
+                        if monitor_only && !self.monitors.open.contains_key(task) {
+                            continue;
+                        }
+                        Call::Observe {
+                            task: task.into(),
+                            stop: matches!(name, "TaskStop" | "KillShell"),
+                            monitor_only,
+                        }
                     }
                     "Workflow" => Call::Workflow,
                     _ if name.starts_with("mcp__") => Call::Mcp,
@@ -228,6 +348,13 @@ impl Work {
             {
                 let id = structured["agentId"].as_str().filter(|id| valid_id(id)).or_else(|| launch_text(content));
                 self.start_agent(tool, id.unwrap_or_default(), at);
+            }
+            Call::Monitor { label, start_ms } => {
+                let first = chat::result_text(content).next().unwrap_or_default();
+                if let Some((id, timeout)) = super::monitor_start(first, structured) {
+                    let expires_ms = at.zip(timeout).and_then(|(start, ms)| start.checked_add(ms));
+                    self.monitors.open.insert(id.into(), Monitor { label, start_ms, expires_ms });
+                }
             }
             Call::Workflow => {
                 let task = launched_task(structured).or_else(|| {
@@ -274,20 +401,26 @@ impl Work {
                     self.mcp.insert(id.into());
                 }
             }
-            Call::Observe { task, stop }
-                if stop && stopped_id("", structured, &task)
-                    || chat::result_text(content).any(|text| {
-                        stop && stopped_id(text, structured, &task)
-                            || status_xml(text).is_some_and(|(id, _)| {
-                                id == task
-                                    && !waiting_notice(
-                                        incoming::field(text, "summary"),
-                                        incoming::field(header(text), "note"),
-                                    )
-                            })
-                    }) =>
-            {
-                self.ended(Some(&task), None);
+            Call::Observe { task, stop, monitor_only } => {
+                let stopped = stop
+                    && (stopped_id("", structured, &task)
+                        || chat::result_text(content).any(|s| stopped_id(s, structured, &task)));
+                let state = if stopped {
+                    Some(super::ShellStatus::Killed)
+                } else {
+                    chat::result_text(content).find_map(|text| {
+                        let (id, state) = status_xml(text)?;
+                        (id == task
+                            && !waiting_notice(incoming::field(text, "summary"), incoming::field(header(text), "note")))
+                        .then_some(state)
+                    })
+                };
+                if let Some(state) = state {
+                    self.monitors.finish(&task, state, at);
+                    if !monitor_only {
+                        self.ended(Some(&task), None);
+                    }
+                }
             }
             _ => {}
         }

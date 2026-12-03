@@ -433,6 +433,18 @@ impl Background {
 
 type BackgroundCursor = Arc<Mutex<Cursor>>;
 
+/// The new transcript reader takes one snapshot after every left transcript has been
+/// settled. Until then it retries on poll, including when another worker owns the cursor.
+pub(crate) struct MonitorSource(BackgroundCursor);
+
+impl MonitorSource {
+    pub(crate) fn settled(&self) -> Option<claude_switch_core::transcript::MonitorCarry> {
+        let mut cursor = self.0.try_lock().ok()?;
+        let until = Instant::now() + Duration::from_millis(4);
+        cursor.settle(&|| Instant::now() >= until).is_none().then(|| cursor.carry.monitors().clone())
+    }
+}
+
 /// The scan of one attachment. When the tab's process leaves a session for another (`/clear`,
 /// `/resume`, an in-place handover), the work it launched keeps running and reports into the
 /// next one: the transcripts left behind are read to their end first, oldest first, and what is
@@ -696,13 +708,14 @@ impl TabAuto {
         floor: impl FnOnce() -> u64,
         file: Option<&std::path::Path>,
         follows: bool,
-    ) {
+    ) -> Option<MonitorSource> {
         if let Some(at) = self.attachment.as_mut().filter(|at| at.session == session) {
             if let Some(file) = file {
                 at.file = Some(file.to_owned());
             }
-            return;
+            return None;
         }
+        let inherits = follows && self.attachment.is_some();
         let cursor = match &self.attachment {
             Some(left) if follows => Cursor::following(&self.background_cursor, left),
             _ => Cursor::default(),
@@ -718,6 +731,7 @@ impl TabAuto {
         }
         // An in-flight poll for the session we left must not update the new cursor.
         self.background_cursor = Arc::new(Mutex::new(cursor));
+        inherits.then(|| MonitorSource(self.background_cursor.clone()))
     }
 
     /// Left transcripts still to be read (a busy cursor is the worker's, already on it).

@@ -639,3 +639,92 @@ fn a_new_chat_that_resumed_an_old_session_takes_it_from_the_launch() {
     assert!(f.tab().apply_live_identity(Some(A)));
     assert_eq!(f.tab().pane.as_ref().unwrap().attached_at(), Some(old));
 }
+
+#[test]
+fn clear_carries_a_monitor_into_shells_and_the_waiting_goal_until_a_report() {
+    use crate::view::agent_status::Parent;
+    use crate::view::chat::goal::{monitor_may_wake, running_monitors};
+    use claude_switch_core::goal::{Facts, Goal, Signal, Step};
+    use claude_switch_core::transcript::ShellStatus;
+    use serde_json::json;
+    use std::io::Write;
+    use std::time::Duration;
+
+    let mut f = Fixture::new("clear-monitor", discover);
+    let old = f.transcript(A, &f.root);
+    f.tab().apply_live_identity(Some(A));
+    let mut out = std::fs::OpenOptions::new().append(true).open(old).unwrap();
+    for record in [
+        json!({"type":"assistant","timestamp":"2026-12-03T09:24:06Z","message":{"content":[
+            {"type":"tool_use","id":"watch","name":"Monitor","input":{"description":"macOS CI"}}]}}),
+        json!({"type":"user","toolUseResult":{"taskId":"batch","persistent":true},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"watch","content":"Monitor started (task batch, persistent)"}]}}),
+    ] {
+        writeln!(out, "{record}").unwrap();
+    }
+
+    // Follow the live /clear identity through its missing transcript and first write.
+    f.tab().apply_live_identity(Some(B));
+    let wait_state = |tab: &mut Tab, state| {
+        let pane = tab.pane.as_mut().unwrap();
+        pane.model.set_agent_parent(Parent::Running(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pane.model.poll();
+            pane.model.collect();
+            if !pane.model.awaiting_monitors && pane.model.shells.first().is_some_and(|row| row.status == state) {
+                assert_eq!(pane.model.shells.len(), 1);
+                assert_eq!(pane.model.shells[0].command, "macOS CI");
+                assert_eq!(pane.model.running.shells, running_monitors(pane));
+                assert_eq!(running_monitors(pane), usize::from(state == ShellStatus::Running));
+                return monitor_may_wake(pane);
+            }
+            assert!(Instant::now() < deadline, "monitor rows: {:?}", pane.model.shells);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(wait_state(f.tab(), ShellStatus::Running));
+    assert!(!f.tab().pane.as_ref().unwrap().model.loaded, "the new transcript is still missing");
+    let next = f.transcript(B, &f.root);
+    f.tab().apply_live_identity(Some(B));
+
+    // A new process attached to B has no monitor from A to hand to a later session.
+    let mut restarted = f.tab().auto.relaunched(true, false);
+    assert!(restarted.attach(B, || 0, Some(&next), false).is_none());
+    let source = restarted.attach(C, || 0, None, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(carry) = source.settled() {
+            assert!(carry.unreported_rows(0).is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+
+    let now = Instant::now();
+    let mut goal = Goal::new("Finish CI", A, 0, 0).unwrap().carried(B, None).unwrap();
+    goal.sent(1, 0);
+    let mut facts = Facts {
+        session: Some(B),
+        loaded: true,
+        settled: true,
+        idle: true,
+        wait_minutes: 30,
+        monitored: wait_state(f.tab(), ShellStatus::Running),
+        limit: 5,
+        nudge_prompt: Some(2),
+        ended: Some(3),
+        reminder_answer: true,
+        signal: Some(Signal::Waiting("CI".into())),
+        ..Default::default()
+    };
+    assert_eq!(goal.step(&facts, now), Step::Changed);
+    assert_eq!(goal.status, claude_switch_core::goal::Status::Waiting(3));
+    let ordinary = now + Duration::from_secs(30 * 60);
+    assert_eq!(goal.step(&facts, ordinary), Step::Wait);
+    let mut out = std::fs::OpenOptions::new().append(true).open(next).unwrap();
+    writeln!(out, r#"{{"type":"system","subtype":"task_notification","task_id":"batch","status":"completed"}}"#)
+        .unwrap();
+    facts.monitored = wait_state(f.tab(), ShellStatus::Finished(None));
+    assert_eq!(goal.step(&facts, ordinary), Step::Send);
+}

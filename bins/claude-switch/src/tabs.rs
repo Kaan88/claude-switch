@@ -155,7 +155,9 @@ impl Tab {
         {
             let floor = || if !was_pinned || handover { 0 } else { pane.launch_transcript_offset() };
             // A pane already pinned follows the same process on: the work it launched goes on.
-            self.auto.attach(id, floor, pane.verified_transcript(), was_pinned);
+            if let Some(source) = self.auto.attach(id, floor, pane.verified_transcript(), was_pinned) {
+                pane.inherit_monitors(source);
+            }
         }
         // A session awaiting its first transcript is not yet one to route, mark or resume.
         let verified = found.filter(|_| !pane.chat.identity_unverified && !pane.chat.awaiting_transcript);

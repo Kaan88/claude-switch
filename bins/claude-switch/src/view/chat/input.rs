@@ -426,11 +426,7 @@ impl AppState {
                 && pane.chat.goal_echo_pending()
                 && tab.goal.as_ref().is_some_and(|g| {
                     matches!(g.status, claude_switch_core::goal::Status::Waiting(_))
-                        && !g.waiting_due(
-                            self.config.chat.goal_wait_minutes,
-                            super::goal::running_monitors(pane) > 0,
-                            now,
-                        )
+                        && !g.waiting_due(self.config.chat.goal_wait_minutes, super::goal::monitor_may_wake(pane), now)
                 })
             {
                 pane.chat.cancel_goal_echo(now);

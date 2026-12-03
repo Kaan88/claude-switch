@@ -378,7 +378,7 @@ fn a_waiting_json_tab_sends_one_timed_check() {
     pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
     let end = pane.model.chat.latest.unwrap().0;
     let mut kept = Goal::new("Finish the release", SID, 0, 0).unwrap();
-    kept.sent(0, pane.model.chat.generation, now);
+    kept.sent(0, pane.model.chat.generation);
     let t = tab(&mut app);
     t.session = Some(SID.into());
     t.resume_id = Some(SID.into());

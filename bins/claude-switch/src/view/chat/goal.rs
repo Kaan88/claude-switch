@@ -699,6 +699,10 @@ pub(crate) fn running_monitors(pane: &crate::view::Pane) -> usize {
     pane.model.running.monitors
 }
 
+pub(super) fn monitor_may_wake(pane: &crate::view::Pane) -> bool {
+    pane.model.awaiting_monitors || running_monitors(pane) > 0
+}
+
 pub(super) fn mcp_holds(pane: &crate::view::Pane, goal: &Goal) -> bool {
     open_tasks(pane).any(|(id, start)| goal.holds_mcp(id, start))
 }
@@ -773,7 +777,7 @@ pub(crate) fn unrest_for_memory(tab: &Tab, now: Instant, strict: bool) -> Option
     if let Some(work) = background_hold(pane) {
         return Some(work);
     }
-    if strict && wakes_itself(pane) {
+    if strict && (monitor_may_wake(pane) || wakes_itself(pane)) {
         return Some("a loop, timer or monitor may still wake it");
     }
     if strict && set_in_process(pane) {
@@ -929,9 +933,8 @@ pub(crate) fn exit_take_back(tab: &mut Tab, now: Instant, since: Instant) -> boo
     ours && submission::write(tab, CLEAR_LINE, "").is_ok()
 }
 
-/// Tools that leave something in Claude Code's memory that starts a turn later by itself: a
-/// `/loop`'s wakeup, a session's cron job, a background monitor. The transcript does not say when
-/// they end, so a process that called one is never ended to save memory.
+/// Tools that can start a later turn. Sleep conservatively checks their calls in the
+/// current attachment as well as monitors carried from a previous session.
 const SELF_WAKING: [&str; 4] = ["ScheduleWakeup", "CronCreate", "Monitor", "RemoteTrigger"];
 
 /// The process the tab runs called one of [`SELF_WAKING`] (as far as the loaded records go: those
@@ -1121,7 +1124,7 @@ impl AppState {
             }
             tab.goal_sending = None;
             match chat.take_goal_outcome() {
-                Some(GoalOutcome::Entered) => goal.sent(end, generation, now),
+                Some(GoalOutcome::Entered) => goal.sent(end, generation),
                 // A delivery won the input. The unsent reminder does not count, and the normal
                 // turn and gate checks decide when to stage it again.
                 Some(GoalOutcome::Recovered) => {}
@@ -1177,7 +1180,7 @@ impl AppState {
             facts.handover_started = pane.model.chat.prompt.is_some();
             facts.signal = read.signal;
             facts.wake = read.wake;
-            facts.monitored = running_monitors(pane) > 0;
+            facts.monitored = monitor_may_wake(pane);
             facts.reminder_answer = read.reminder_answer;
             facts.handover_turn = read.handover_turn;
             facts.earlier_signal = read.earlier_signal;
@@ -1504,7 +1507,7 @@ impl AppState {
             // JSON mode: the reminder is one message, written once, confirmed by its uuid; there is
             // no input line to see it on. The box (empty: `held` waits for a draft) is not used.
             if super::stream::say_text(tab, now, text) {
-                tab.goal.as_mut().unwrap().sent(end, generation, now);
+                tab.goal.as_mut().unwrap().sent(end, generation);
                 return true;
             }
             return false;
@@ -1519,7 +1522,7 @@ impl AppState {
         chat.echo_first = false;
         if chat.demo && chat.error.is_none() && chat.editor.text.is_empty() {
             // The demo has no CLI to show it.
-            tab.goal.as_mut().unwrap().sent(end, generation, now);
+            tab.goal.as_mut().unwrap().sent(end, generation);
             return true;
         }
         if chat.goal_echo_pending() {

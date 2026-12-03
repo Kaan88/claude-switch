@@ -398,7 +398,7 @@ impl Pane {
         let running = term.running();
         let parent = if term.ended.is_some() || (term.pty.is_some() && !running) {
             Parent::Exited
-        } else if self.verified_transcript().is_some() && running {
+        } else if (self.verified_transcript().is_some() || self.chat.awaiting_transcript) && running {
             Parent::Running(term.started_ms)
         } else {
             Parent::Unverified

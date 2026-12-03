@@ -194,6 +194,7 @@ impl Key {
 }
 
 enum Command {
+    Inherit(crate::auto_handover::MonitorSource),
     Poll,
     Earlier(u64),
     Select(Option<String>),
@@ -209,6 +210,7 @@ enum Command {
 
 #[derive(Default)]
 struct Update {
+    monitors_inherited: bool,
     reset: bool,
     items: Vec<(ItemId, Item)>,
     agents: Option<Vec<Subagent>>,
@@ -230,6 +232,7 @@ struct Update {
 }
 
 enum Event {
+    AwaitingTranscript(Vec<BackgroundShell>),
     Update(Box<Update>),
     Picture(u64, Key, io::Result<Arc<Image>>),
     Markdown(u64, u64, io::Result<Document>),
@@ -274,6 +277,7 @@ impl RunningCounts {
 }
 
 pub struct Model {
+    pub(super) awaiting_monitors: bool,
     pub(super) running: RunningCounts,
     pub items: BTreeMap<ItemId, Item>,
     pub groups: Vec<Group>,
@@ -326,6 +330,12 @@ pub struct Model {
     failed: HashMap<Key, &'static str>,
 }
 
+impl super::Pane {
+    pub(crate) fn inherit_monitors(&mut self, source: crate::auto_handover::MonitorSource) {
+        self.model.awaiting_monitors = self.model.tx.send(Command::Inherit(source)).is_ok();
+    }
+}
+
 impl Model {
     pub fn new(source: Source, cwd: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
         Self::after(source, cwd, 0, false, wake)
@@ -360,6 +370,8 @@ impl Model {
                 refs: Default::default(),
                 shells: Default::default(),
                 monitor_expiry: None,
+                monitor_source: None,
+                inherited_monitors: Default::default(),
                 mcp_tasks: Default::default(),
                 launched: Default::default(),
                 workflows: Default::default(),
@@ -405,6 +417,7 @@ impl Model {
         Self {
             items: Default::default(),
             running: RunningCounts::default(),
+            awaiting_monitors: false,
             groups: vec![],
             agents: vec![],
             agent_roster: 0,
@@ -453,8 +466,20 @@ impl Model {
         let mut changed = false;
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::AwaitingTranscript(rows) => {
+                    self.awaiting_monitors = false;
+                    if self.shells == rows {
+                        continue;
+                    }
+                    self.shells = rows;
+                    self.refresh_running_shells();
+                    self.revision += 1;
+                }
                 Event::Update(u) => {
                     self.loaded = true;
+                    if u.monitors_inherited {
+                        self.awaiting_monitors = false;
+                    }
                     self.missing_notice = None;
                     if u.reset {
                         self.items.clear();
@@ -807,6 +832,8 @@ struct Worker {
     refs: file_refs::FileRefs,
     shells: Vec<BackgroundShell>,
     monitor_expiry: Option<i64>,
+    monitor_source: Option<crate::auto_handover::MonitorSource>,
+    inherited_monitors: claude_switch_core::transcript::MonitorCarry,
     mcp_tasks: Vec<McpTask>,
     launched: Vec<Launched>,
     workflows: Vec<WorkflowRun>,
@@ -834,7 +861,33 @@ fn named_paths(item: &Item) -> Vec<String> {
 }
 
 impl Worker {
+    fn settle_monitors(
+        source: &mut Option<crate::auto_handover::MonitorSource>,
+        inherited: &mut claude_switch_core::transcript::MonitorCarry,
+    ) -> bool {
+        let Some(carry) = source.as_ref().and_then(|source| source.settled()) else { return false };
+        *inherited = carry;
+        *source = None;
+        true
+    }
+
+    /// A /clear can leave the process waiting for input before the new file exists.
+    fn awaiting_transcript(&mut self) -> Option<Event> {
+        let inherited = Self::settle_monitors(&mut self.monitor_source, &mut self.inherited_monitors);
+        let now = claude_switch_core::usage::now_ms() as i64;
+        if !inherited && self.monitor_expiry.is_none_or(|end| end > now) {
+            return None;
+        }
+        let rows = self.inherited_monitors.unreported_rows(now);
+        self.monitor_expiry = rows.iter().filter_map(BackgroundShell::monitor_expiry).min();
+        self.shells.clone_from(&rows);
+        Some(Event::AwaitingTranscript(rows))
+    }
     fn run(&mut self, command: Command) -> io::Result<Option<Event>> {
+        if let Command::Inherit(source) = command {
+            self.monitor_source = Some(source);
+            return Ok(None);
+        }
         let mut reset = false;
         let mut lists = Changes::default();
         let mut visible = Changes::default();
@@ -853,13 +906,15 @@ impl Worker {
                     let id = verified.get().ok_or_else(|| {
                         io::Error::other("Transcript not attached: session identity is unverified or ambiguous.")
                     })?;
-                    let Some(path) = discover(&project(config, cwd), cwd, *started, id)? else { return Ok(None) };
+                    let Some(path) = discover(&project(config, cwd), cwd, *started, id)? else {
+                        return Ok(self.awaiting_transcript());
+                    };
                     path
                 }
             };
             let mut root = match Reader::open_tail_first(&path, self.initial_bytes, CHUNK) {
                 Err(e) if matches!(self.source, Source::Predicted(_)) && e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(None);
+                    return Ok(self.awaiting_transcript());
                 }
                 result => result?,
             };
@@ -995,13 +1050,19 @@ impl Worker {
                 Some((id, outputs::collect(id, reader.item(id)?, reader.result_details(id), self.refs.get(id))))
             })
             .collect();
+        u.monitors_inherited = Self::settle_monitors(&mut self.monitor_source, &mut self.inherited_monitors);
         let now_ms = claude_switch_core::usage::now_ms() as i64;
         if rebuild
+            || u.monitors_inherited
             || change.background_changed
             || self.monitor_expiry.is_some_and(|end| end <= now_ms)
             || u.items.iter().any(|(_, item)| matches!(&item.kind, ItemKind::Tool { .. }))
         {
-            let shells = reader.background_shells_at(now_ms);
+            let shells = if self.child.is_none() {
+                reader.background_shells_with_monitors(now_ms, &self.inherited_monitors)
+            } else {
+                reader.background_shells_at(now_ms)
+            };
             self.monitor_expiry = shells.iter().filter_map(BackgroundShell::monitor_expiry).min();
             if rebuild || self.shells != shells {
                 self.shells.clone_from(&shells);
@@ -1025,6 +1086,7 @@ impl Worker {
             u.workflows = Some(workflows);
         }
         Ok((rebuild
+            || u.monitors_inherited
             || earlier_request
             || metadata_changed
             || !u.items.is_empty()

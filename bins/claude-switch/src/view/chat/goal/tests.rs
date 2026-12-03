@@ -1158,6 +1158,17 @@ fn monitors_hold_only_the_waiting_check_and_the_echo_goes_at_two_hours() {
 }
 
 #[test]
+fn an_active_goal_sends_an_ordinary_reminder_while_a_monitor_runs() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    add_monitor(&mut f, 1);
+    turn(&mut f, 100, "The next check is ready.");
+    reminded(&mut f);
+    assert_eq!(goal(&mut f).nudges, 2);
+}
+
+#[test]
 fn an_overdue_waiting_check_goes_when_the_monitor_ends_without_a_turn() {
     let mut f = live();
     set(&mut f);

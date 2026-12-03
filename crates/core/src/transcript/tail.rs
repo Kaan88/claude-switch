@@ -135,6 +135,16 @@ impl Tail {
         Ok(tail)
     }
 
+    /// Start an unpolled attachment at the beginning, keeping its original open file.
+    pub(super) fn rewind_unread(&mut self) {
+        debug_assert!(self.pending.is_empty());
+        self.cursor = 0;
+        self.pending_start = 0;
+        self.history = History::at(0);
+        self.clipped = false;
+        self.checkpoint.clear();
+    }
+
     pub(super) fn read(&mut self, start: u64, len: u64) -> io::Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();

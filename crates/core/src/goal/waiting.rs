@@ -59,15 +59,12 @@ pub(super) struct Waiting {
     fixed_delay: Option<Duration>,
     pub count: u8,
     staged_delay: Option<Duration>,
-    monitor_deadline: i64,
 }
 
 impl Waiting {
     pub fn new(reason: &str, now: Instant, wall: i64, said: Option<i64>, previous: Option<Self>) -> Self {
         let hint = duration(reason).map(|d| d + GRACE);
         let said = said.unwrap_or(wall).min(wall);
-        let monitor_deadline =
-            previous.as_ref().map_or_else(|| said.saturating_add(MONITOR_WAIT), |w| w.monitor_deadline);
         let (count, last_delay) = previous.map_or((0, None), |w| (w.count, w.staged_delay));
         let fixed_delay = match last_delay {
             Some(delay) => Some(hint.unwrap_or(delay * 2).min(BACKOFF_CAP)),
@@ -78,7 +75,6 @@ impl Waiting {
             observed: now,
             wall,
             said,
-            monitor_deadline,
             fixed_delay,
             count,
             staged_delay: None,
@@ -98,13 +94,9 @@ impl Waiting {
     }
 
     pub fn due(&self, minutes: u8, monitored: bool, now: Instant) -> bool {
-        let deadline = if monitored { self.monitor_deadline } else { self.deadline(minutes) };
+        let ordinary = self.deadline(minutes);
+        let deadline = if monitored { ordinary.max(self.said.saturating_add(MONITOR_WAIT)) } else { ordinary };
         minutes != 0 && self.wall_at(now) >= deadline
-    }
-
-    pub fn sent(&mut self, now: Instant) {
-        self.count += 1;
-        self.monitor_deadline = self.wall_at(now).saturating_add(MONITOR_WAIT);
     }
 
     pub fn prepare(&mut self, minutes: u8, now: Instant, clock: impl Fn(i64) -> String) -> String {

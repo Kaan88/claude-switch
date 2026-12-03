@@ -690,9 +690,9 @@ idle, nothing that ending the process would lose or break is there (`sleep_hold`
 input line is visibly empty (text typed there lives only in that process; Chat's own draft stays in
 the tab), its session is verified and the tab has its account and folder, no goal may still send
 (an active goal, or the notice that a goal is over while it may still go alone), no handover is being written for the session,
-and the process never called a tool that starts a turn by itself later (`ScheduleWakeup` of a
-`/loop`, `CronCreate`, `Monitor`, `RemoteTrigger`; sleep conservatively remembers these calls for the life of the process). The
-tab shown never sleeps, behind a minimized window too.
+and no monitor is running. Sleep also checks the loaded records since the process attached to this
+session for tools that can start a later turn (`ScheduleWakeup` of a `/loop`, `CronCreate`, `Monitor` or
+`RemoteTrigger`). The tab shown never sleeps, behind a minimized window too.
 
 While it sleeps the tab holds its session as an open tab does: opening the session from the list
 shows the tab ("Already open in a tab"), and deleting it is refused. Nothing is sent to it: Chat's
@@ -2280,8 +2280,8 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   remains open. If it finishes without waking Claude, an overdue check goes at the next quiet
   opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
   (or “2 monitors running”). It can wake Claude on its next event, so Switch defers the timed
-  check for up to two hours from the WAITING answer, or from the last nudge if Claude answered
-  that nudge with another WAITING. At the ceiling the usual send gates still apply, including
+  check until the later of the ordinary deadline and two hours after the latest WAITING answer.
+  A WAITING answer after a nudge starts its own two-hour window. The usual send gates still apply, including
   the Off setting and other open work. If the last monitor ends first, the ordinary nudge
   deadline applies again. Deliveries from monitors and scheduled wakes can start a new turn.
   The check quotes the WAITING reason, names the original and current local times, and asks
@@ -4712,6 +4712,11 @@ The replacement macOS watch `b317w1ef2` started at 09:24:06. At 09:28:12 it deli
 Ordinary “Monitor event” notifications carry output and keep the watch open. Notifications
 can be user records that start a turn, or `queued_command` attachments delivered during one.
 Both identify the watch by `<task-id>`.
+
+On a same-process `/clear`, `/resume` or in-place handover, the background journal carries
+each open monitor’s task ID, label, start and expiry into the next session. Its reader matches
+reports and successful stops to that ID, and Shells keeps the row through completion or expiry.
+A new Claude Code process starts with an empty journal.
 
 Other transcripts contain a successful `TaskStop` with matching `task_id` and
 `task_type: "local_bash"`, including a copy with that JSON only in the result text. A later

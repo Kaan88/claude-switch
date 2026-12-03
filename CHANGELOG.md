@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Chat and Session Details show Claude Code monitors under Shells, with their start time,
-  state and running count. A waiting goal shows how many monitors can wake it. If none
-  wakes the goal within two hours, Switch can send its next nudge.
+  state and running count, including across a same-process session change or handover.
+  A waiting goal shows how many monitors can wake it. While one runs, its nudge waits
+  until both the ordinary deadline and two hours after the latest WAITING answer have passed.
 
 ## 0.1.13 (2026-12-03)
 

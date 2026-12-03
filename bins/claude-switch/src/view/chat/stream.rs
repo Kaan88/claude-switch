@@ -211,7 +211,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 if pane.follow_reset(&new) {
                     // Same child, fresh transcript. A job can report before identity verification
                     // finds the file, so its first records belong to this attachment too.
-                    tab.auto.attach(&new, || 0, None, true);
+                    if let Some(source) = tab.auto.attach(&new, || 0, None, true) {
+                        pane.inherit_monitors(source);
+                    }
                     *session = Some(new.clone());
                     *resume_id = Some(new);
                 } else {

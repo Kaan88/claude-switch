@@ -22,7 +22,7 @@ mod monitor_tests;
 mod sidechain;
 mod watch;
 pub(super) use sidechain::Sidechain;
-pub use watch::{BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork};
+pub use watch::{BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, MonitorCarry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellStatus {
@@ -312,13 +312,8 @@ impl Background {
             }
         }
         if name == "Monitor" {
-            let label = input["description"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .or(input["command"].as_str())
-                .unwrap_or("Monitor");
-            self.monitor_calls
-                .insert(tool.into(), (item, label.chars().take(240).collect(), timestamp.and_then(chat::clock_ms)));
+            let label = monitor_label(input);
+            self.monitor_calls.insert(tool.into(), (item, label, timestamp.and_then(chat::clock_ms)));
         }
         if matches!(name, "Bash" | "PowerShell")
             && let Some(command) = input["command"].as_str()
@@ -769,6 +764,17 @@ impl Background {
         shells.sort_unstable_by_key(|s| (s.status != ShellStatus::Running, std::cmp::Reverse(s.tool)));
         shells
     }
+}
+
+fn monitor_label(input: &Value) -> String {
+    input["description"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or(input["command"].as_str())
+        .unwrap_or("Monitor")
+        .chars()
+        .take(240)
+        .collect()
 }
 
 /// A Monitor result, including transcript copies without structured metadata.

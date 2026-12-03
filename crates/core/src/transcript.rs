@@ -25,7 +25,7 @@ mod background;
 mod chat;
 pub use background::{
     BackgroundCarry, BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, LaunchKind, Launched,
-    McpStatus, McpTask, ResultDetails, ShellKind, ShellStatus, is_mcp_start_result,
+    McpStatus, McpTask, MonitorCarry, ResultDetails, ShellKind, ShellStatus, is_mcp_start_result,
 };
 mod decode;
 mod denial;
@@ -434,6 +434,21 @@ impl Reader {
     pub fn background_shells_at(&self, now_ms: i64) -> Vec<BackgroundShell> {
         let mut shells = self.view.background.shells(now_ms);
         shells.retain(|s| s.status == ShellStatus::Running || !self.view.active.hides(s.tool.offset));
+        shells
+    }
+
+    /// Add the open monitors inherited from the previous session in this process.
+    /// Reports in this reader name their task id even though their launch is elsewhere.
+    pub fn background_shells_with_monitors(&self, now_ms: i64, carry: &MonitorCarry) -> Vec<BackgroundShell> {
+        let mut shells = self.background_shells_at(now_ms);
+        for shell in &mut shells {
+            carry.reconcile(shell);
+        }
+        for row in carry.rows(now_ms, &self.view.background) {
+            if !shells.iter().any(|s| s.id == row.id) {
+                shells.push(row);
+            }
+        }
         shells
     }
 
