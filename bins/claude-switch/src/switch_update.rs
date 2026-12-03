@@ -812,7 +812,9 @@ mod tests {
                 assert!(result.is_err(), "{why}: {result:?}");
             }
         }
-        // The release's own file is the first case.
-        assert_eq!(vectors()[0].2, FIXTURE.as_bytes());
+        // The release's own file is the first case, as the release writes it (line feeds): a
+        // checkout that gave the fixture CRLF (core.autocrlf, kept off by .gitattributes) must not
+        // fail the release's tests.
+        assert_eq!(vectors()[0].2, FIXTURE.replace("\r\n", "\n").as_bytes());
     }
 }
