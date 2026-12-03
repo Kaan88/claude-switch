@@ -22,6 +22,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check the screen recorder's lock file
+        # The recorder has its own Cargo.lock (tools/screen-recorder); a version commit or a new
+        # dependency of core or stream must update it too, or the daily compatibility check stops.
+        run: cargo metadata --locked --format-version 1 --manifest-path tools/screen-recorder/Cargo.toml > $null
       - name: Run tests
         run: .\tools\test-release-workspace.ps1
       - name: Generate third-party notices
