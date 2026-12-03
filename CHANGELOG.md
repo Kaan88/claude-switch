@@ -39,7 +39,8 @@
   turned the whole text into one slash command). The draft you were typing is left as it was, and
   the unsent drafts are kept when the tab sleeps or Switch closes.
 - The Workers tab no longer blanks a worker's whole output because of one line in another format,
-  even when that line comes first.
+  even when that line comes first, nor takes a few such lines early on for the worker's format.
+  An error line in another format is now shown instead of hidden.
 
 - **Updates.** A Claude Switch update that could not be installed (a folder Switch cannot write
   to, an older copy still running in another window) is no longer downloaded and failed again at

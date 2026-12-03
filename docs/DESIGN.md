@@ -441,9 +441,13 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   `subtype`, a `result` only with its `subtype` or `is_error`. Once the format is known, a line
   that reads as another format is skipped, not taken as the stream's (review C6, 2026-12-03: one
   stray record, such as an `error` line shaped like Codex's, blanked a worker's whole output).
-  When lines of one other format come to outnumber those of the format first chosen (the first
-  line was the stray), the stream is read again from its start in that format, which is kept from
-  then on. Only then does a stream with more than eight lines of another format, and more of them
+  When lines of one other format, at least three and more than twice those of the format first
+  chosen, follow its lines with none of its own between (the first line was the stray), the
+  stream is read again from its start in that format, which is kept from then on; a few strays
+  early on, or strays between its own lines, never take a stream over (review round 2, H4: one
+  OpenCode line and then two Codex-shaped ones made it Codex for good). A skipped line that reads
+  as an error in its own format is still shown, as that format reads it. An `error` record with
+  an `error` object is OpenCode's even with a top-level `message` beside it. Only then does a stream with more than eight lines of another format, and more of them
   than of its own, count as mixed and clear the output. Mixed and
   unrecognized streams show **No readable output.** An empty log, a partial line or a known stream still waiting for its
   first displayable event shows **No output yet.** once the reader catches up. While more bytes
