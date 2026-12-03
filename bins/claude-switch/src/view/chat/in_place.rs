@@ -445,7 +445,7 @@ impl AppState {
                             card.stop(RETRY);
                             t.handover_card = Some(card);
                         }
-                        if self.auto_retry_changed(id, &job.from_session) {
+                        if self.auto_retry_changed(id, &job.from_session, now) {
                             self.toast(RETRY.into(), now);
                         }
                         changed = true;
@@ -2409,6 +2409,81 @@ mod tests {
         let mut session = crate::demo::scan(&r.st.config).sessions.into_iter().next().unwrap();
         (session.id, session.file, session.cwd) = (OLD.into(), file.to_owned(), r.root.clone());
         session
+    }
+
+    #[test]
+    fn reports_during_automatic_summaries_still_finish_the_handover_in_place() {
+        use serde_json::json;
+
+        let mut now = Instant::now();
+        let (mut r, file) = Real::auto("auto-job-reports", now);
+        let id = r.id;
+        r.tab().in_place = None;
+        r.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let session = session_of(&mut r, &file);
+        for n in 1..=3 {
+            let call = format!("c{n}");
+            let launch = json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":call,"name":"Agent","input":{"run_in_background":true}}
+            ]}});
+            let launched = json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":format!("a{n}")},
+                "message":{"content":[{"type":"tool_result","tool_use_id":call,"content":"Async agent launched"}]}});
+            note(&file, &launch.to_string());
+            note(&file, &launched.to_string());
+        }
+        for n in 1..=3 {
+            assert!(r.tab().auto.in_place_background_ready(OLD, &file, now));
+            r.tab().auto.done = Some(OLD.into());
+            let sampled = crate::auto_handover::stamp(&file).unwrap();
+            r.st.finished_auto_summary(id, session.clone(), "An outdated summary.", sampled);
+            // The first report arrives after the summary is accepted but before /clear.
+            // The next two arrive before the watcher can accept the summary.
+            if n == 1 {
+                r.st.take_auto_handover(now);
+                assert_eq!(r.stage(), Some(Stage::Clear), "{}", r.notice());
+            }
+            let report =
+                json!({"type":"system","subtype":"task_notification","task_id":format!("a{n}"),"status":"completed"});
+            note(&file, &report.to_string());
+            if n == 1 {
+                r.st.in_place_tick(now);
+            } else {
+                r.st.take_auto_handover(now);
+            }
+            assert!(r.stage().is_none() && r.chat().writes.is_empty());
+            assert!(r.tab().auto.done.is_none() && !r.tab().auto.ask);
+            assert_eq!(r.st.auto_retries(id), 0);
+            assert!(!r.tab().auto.in_place_background_ready(OLD, &file, now + Duration::from_secs(5)));
+            now += Duration::from_secs(30);
+        }
+        // Once the last job has reported, a new prompt during the next attempt costs a retry again.
+        assert!(r.tab().auto.in_place_background_ready(OLD, &file, now));
+        r.tab().auto.done = Some(OLD.into());
+        let sampled = crate::auto_handover::stamp(&file).unwrap();
+        r.st.finished_auto_summary(id, session.clone(), "After the reports.", sampled);
+        note(&file, r#"{"type":"user","message":{"role":"user","content":"Include the results."}}"#);
+        r.st.take_auto_handover(now);
+        assert_eq!(r.st.auto_retries(id), 1);
+        assert!(r.tab().auto.in_place_background_ready(OLD, &file, now));
+        r.tab().auto.done = Some(OLD.into());
+        let sampled = crate::auto_handover::stamp(&file).unwrap();
+        let summary = "## Results\n\nAll three agents reported.";
+        r.st.finished_auto_summary(id, session, summary, sampled);
+        r.st.take_auto_handover(now);
+        // The fake terminal echoes /clear and then takes the rebuilt summary in the fresh session.
+        let now = Instant::now();
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes.first().map(Vec::as_slice), Some(b"/clear".as_slice()));
+        r.settle(now);
+        assert!(r.tab().apply_live_identity(Some(NEW)));
+        r.st.in_place_tick(now);
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert!(r.chat().writes.iter().any(|w| String::from_utf8_lossy(w).contains("All three agents reported.")));
+        r.settle(now);
+        r.st.in_place_tick(now);
+        assert!(r.st.marks.completed_handover(NEW).is_some());
+        assert_eq!(r.saved().len(), 1);
     }
 
     #[test]

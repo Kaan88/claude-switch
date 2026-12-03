@@ -33,8 +33,8 @@ const POLL: Duration = Duration::from_secs(5);
 const TAIL: usize = 512 * 1024;
 const BACKGROUND_SCAN: Duration = Duration::from_secs(3);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(120);
-/// Summaries made and then dropped because the session changed meanwhile (a `/loop`, late task
-/// notifications): after this many retries, ask with the dialog instead of paying for more.
+const JOB_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Paid retries for a changed session when the summary started with a clear journal.
 pub(crate) const AUTO_RETRIES: u8 = 2;
 /// The context window when nothing says otherwise, and the long-context one.
 const WINDOW: u64 = 200_000;
@@ -59,6 +59,7 @@ pub struct TabAuto {
     pub ask: bool,
     /// Summaries made for a session and then dropped because it changed before `/clear`.
     retries: Option<(String, u8)>,
+    job_retry: JobRetry,
     /// The rollovers started here, for the loop guard (`rollover::Chain`).
     pub(crate) chain: rollover::Chain,
     /// Where the agent's rollover note stands ([`rollover::Mode::Agent`]).
@@ -78,6 +79,16 @@ pub struct TabAuto {
     small_told: bool,
     /// Told that this tab still has Claude Code's own compaction ([`unwatched`]).
     unwatched_told: bool,
+}
+
+/// A report can close the last job before coverage is checked. Remember the journal from
+/// the start of the summary, then give other reports time to arrive before paying for another.
+#[derive(Default)]
+enum JobRetry {
+    #[default]
+    Ordinary,
+    JobsMayReport,
+    WaitUntil(Instant),
 }
 
 /// The agent's rollover note for one session ([`rollover::Mode::Agent`], owner 2026-12-01): at
@@ -402,6 +413,10 @@ enum Background {
 }
 
 impl Background {
+    fn carries_in_place(self) -> bool {
+        matches!(self, Self::Open(_) | Self::Unreadable)
+    }
+
     fn why(self) -> Option<&'static str> {
         match self {
             Self::Scanning => Some(SCANNING),
@@ -695,6 +710,7 @@ impl TabAuto {
         let file = file.map(ToOwned::to_owned);
         self.attachment = Some(Attachment { session: session.to_owned(), floor: floor(), file });
         self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
+        self.job_retry = JobRetry::Ordinary;
         self.stamp = None;
         self.background = None;
         if matches!(&self.note, Some(Note::Ready { session: of, .. }) if of != session) {
@@ -723,6 +739,12 @@ impl TabAuto {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_place_background_ready(&mut self, session: &str, file: &std::path::Path, now: Instant) -> bool {
+        let work = scan_background(&self.background_cursor, file, self.floor(session), &|| false);
+        self.wait_for_background(session, work, true, now) == BackgroundGate::Clear
+    }
+
     /// Read the session's transcript again at the next poll, also when it did not change.
     pub(crate) fn stamp_again(&mut self) {
         self.stamp = None;
@@ -747,10 +769,6 @@ impl TabAuto {
         same_process: bool,
         now: Instant,
     ) -> BackgroundGate {
-        if same_process && matches!(background, Background::Open(_)) {
-            self.background = None;
-            return BackgroundGate::Clear;
-        }
         if matches!(background, Background::Unchecked) {
             self.stamp = None;
             return BackgroundGate::Wait;
@@ -758,8 +776,14 @@ impl TabAuto {
         if matches!(background, Background::Scanning) {
             self.stamp = None;
         }
-        let Some(why) = background.why() else {
+        let jobs_may_report = same_process && background.carries_in_place();
+        let Some(why) = background.why().filter(|_| !jobs_may_report) else {
             self.background = None;
+            if same_process && matches!(self.job_retry, JobRetry::WaitUntil(until) if now < until) {
+                self.stamp = None;
+                return BackgroundGate::Wait;
+            }
+            self.job_retry = if jobs_may_report { JobRetry::JobsMayReport } else { JobRetry::Ordinary };
             return BackgroundGate::Clear;
         };
         if self.background_status(Some(session)).is_none() {
@@ -1556,10 +1580,9 @@ impl AppState {
                     let session = t.resume_id.clone()?;
                     let elapsed =
                         t.auto.background.as_ref().is_some_and(|w| w.session == session && !w.paused && w.until <= now);
-                    let can_continue_here =
-                        t.auto.background.as_ref().is_some_and(|w| matches!(w.work, Background::Open(_)))
-                            && !prefs.new_tab
-                            && t.can_continue_in_place(&session);
+                    let can_continue_here = t.auto.background.as_ref().is_some_and(|w| w.work.carries_in_place())
+                        && !prefs.new_tab
+                        && t.can_continue_in_place(&session);
                     let old = if elapsed || can_continue_here { None } else { t.auto.stamp };
                     let cli_dir = t
                         .account
@@ -2118,10 +2141,15 @@ impl AppState {
         self.auto_retry(tab, session);
     }
 
-    /// A finished summary was dropped because the session changed: try again, a bounded number
-    /// of times for the session, then ask. True when it retries.
-    pub(crate) fn auto_retry_changed(&mut self, tab: u64, session: &str) -> bool {
+    /// Rebuild a stale summary. Delay the next in-place attempt if jobs could still report.
+    /// Other changes consume the session's retry budget. True when the watcher will retry.
+    pub(crate) fn auto_retry_changed(&mut self, tab: u64, session: &str, now: Instant) -> bool {
         let Some(t) = self.tabs.get_mut(tab) else { return false };
+        if t.auto.done.as_deref() == Some(session) && matches!(t.auto.job_retry, JobRetry::JobsMayReport) {
+            t.auto.job_retry = JobRetry::WaitUntil(now + JOB_RETRY_DELAY);
+            self.auto_retry(tab, session);
+            return true;
+        }
         let tries = match &mut t.auto.retries {
             Some((of, tries)) if of == session => {
                 *tries += 1;
@@ -2208,7 +2236,7 @@ impl AppState {
                     tab,
                     "The session changed while its summary was made. Switch will sample it again.",
                 );
-                self.auto_retry_changed(tab, &session.id);
+                self.auto_retry_changed(tab, &session.id, now);
                 return None;
             }
             Ok(Some((text, basis))) => {
@@ -2245,7 +2273,7 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn finished_auto_summary(&mut self, tab: u64, session: Session, text: &str, sampled: Stamp) {
         let text = text.to_owned();
-        let job = Job::start(|| {}, move |_, _| Ok(Some((text, 0)))).unwrap();
+        let job = Job::start(|| {}, move |_, _| Ok(Some((text, sampled.1)))).unwrap();
         while job.running() {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -2513,7 +2541,12 @@ mod tests {
         use crate::{tabs::NewTab, term::Term};
         use rollover::Mode;
         let scratch = crate::testing::Scratch::created("rollover-open-agent");
-        for (new_tab, mode) in [(false, Mode::Agent), (false, Mode::Fixed), (true, Mode::Agent)] {
+        for (new_tab, mode, lost_left) in [
+            (false, Mode::Agent, false),
+            (false, Mode::Agent, true),
+            (false, Mode::Fixed, false),
+            (true, Mode::Agent, false),
+        ] {
             let mut st = AppState::new(Source::Demo, Some(false), Default::default());
             st.apply_scan(crate::demo::scan(&st.config));
             let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
@@ -2532,7 +2565,10 @@ mod tests {
             let tab = st.tabs.get_mut(id).unwrap();
             tab.pane = Some(pane);
             tab.auto.managed = true;
-            tab.auto.attach(&session, || 0, Some(&file), false);
+            if lost_left {
+                tab.auto.attach("left", || 0, Some(&scratch.join("gone.jsonl")), false);
+            }
+            tab.auto.attach(&session, || 0, Some(&file), lost_left);
             tab.apply_live_identity(Some(&session));
             let prefs = &mut st.config.compact;
             prefs.auto = AutoHandover::Automatic;
@@ -2579,7 +2615,11 @@ mod tests {
                 assert!(matches!(&auto.note, Some(Note::Ready { note: Some(n), .. }) if n == "Updated note"));
                 assert!(auto.decided.as_ref().unwrap().background_wait.is_some());
             }
-            assert_eq!(st.tabs.get(id).unwrap().auto.done.as_ref(), Some(&session), "{mode:?}, new tab {new_tab}");
+            assert_eq!(
+                st.tabs.get(id).unwrap().auto.done.as_ref(),
+                Some(&session),
+                "{mode:?}, new tab {new_tab}, lost left {lost_left}"
+            );
         }
     }
 
@@ -3582,7 +3622,13 @@ ROLLOVER: READY",
         std::fs::write(&later, "").unwrap();
         auto.attach("later", || 0, Some(&later), true);
         let cursor = auto.background_cursor.clone();
-        assert!(matches!(scan_background(&cursor, &later, 0, &|| false), Background::Unreadable));
+        let work = scan_background(&cursor, &later, 0, &|| false);
+        assert!(matches!(work, Background::Unreadable));
+        let time = Instant::now();
+        assert_eq!(auto.wait_for_background("later", work, false, time), BackgroundGate::Wait);
+        assert_eq!(auto.wait_for_background("later", Background::Scanning, true, time), BackgroundGate::Wait);
+        assert_eq!(auto.wait_for_background("later", work, true, time), BackgroundGate::Clear);
+        assert!(auto.background_status(Some("later")).is_none());
         // The lost one last.
         let mut auto = TabAuto::default();
         auto.attach("kept", || 0, Some(&kept), false);
@@ -3600,17 +3646,17 @@ ROLLOVER: READY",
         let tab = st.tabs.open(new, Term::empty((8, 4)));
         for retry in 1..=AUTO_RETRIES {
             st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
-            assert!(st.auto_retry_changed(tab, "s"), "retry {retry}");
+            assert!(st.auto_retry_changed(tab, "s", Instant::now()), "retry {retry}");
             let auto = &st.tabs.get(tab).unwrap().auto;
             assert!(auto.done.is_none() && !auto.ask);
         }
         st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
-        assert!(!st.auto_retry_changed(tab, "s"));
+        assert!(!st.auto_retry_changed(tab, "s", Instant::now()));
         assert!(st.tabs.get(tab).unwrap().auto.ask, "asks with the dialog from now on");
         assert!(st.info.as_ref().is_some_and(|i| i.message().contains("kept changing")));
         // Another session starts counting afresh.
         st.tabs.get_mut(tab).unwrap().auto = TabAuto { done: Some("t".into()), ..TabAuto::default() };
-        assert!(st.auto_retry_changed(tab, "t"));
+        assert!(st.auto_retry_changed(tab, "t", Instant::now()));
     }
 
     #[test]

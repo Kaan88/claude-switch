@@ -1092,10 +1092,12 @@ spinner. A visible live card asks for one redraw per second. Checks record miles
 the elapsed time when Switch witnessed the start. Queued handovers and a first message waiting
 for the user's Enter have a stationary indicator.
 
-* A new-process handover shows **Waiting for background work** while a job is open. If the
-  agent has supplied a note, the card checks it off and keeps the same wait across job reports.
-  Switch checks off the background step when the scan reports clear and the handover starts.
-  An in-place handover can start with jobs still running. A note timeout can proceed without a note.
+* Both destinations show **Waiting for background work** while Switch scans the transcript.
+  A new-process handover also shows it while jobs are open or their status is unknown.
+  If the agent has supplied a note, the card checks it off and keeps the same wait across job
+  reports. Switch checks off the background step when the scan reports clear and the handover
+  starts. An in-place handover can start with jobs still running. A note timeout can proceed
+  without a note.
 * The summary step covers reading the transcript and running the compact model. The manual
   workflow shows the writing job until review. An automatic summary advances when Switch
   takes a usable result. The save step includes waiting for the gate that lets Switch save it.
@@ -1557,16 +1559,17 @@ leaves what it launched unknown. One that ends in a record Claude Code is still 
 newline yet) is not lost: it counts as still being checked and is read again on the next poll,
 and only 20 seconds without any progress make it lost (a record that grew, or a new one begun,
 since the last poll starts the 20 seconds again). For a lost one, that work may still report into every later session of the
-process, so this attachment and every later one in that process count as unverified, and their
-automatic handover pauses after the wait below and offers the manual command. A new process
-carries nothing and starts verified.
+process, so the background journal stays uncertain across its later attachments. Automatic
+handover into a new process pauses after the wait below and offers the manual command.
+An in-place handover can proceed with that uncertainty. A new process starts with an empty journal.
 
 **Owner's decision, 2026-12-03.** Once the main agent ends a turn with an eligible
 `ROLLOVER: READY`, Switch starts the in-place handover at that turn end, including when a
-subagent, shell, MCP task, workflow or other asynchronous task is still running. The fixed
-hard point follows the same rule. Terminal and JSON tabs send `/clear` to the existing process.
-The background journal carries the open jobs to the new attachment. The source transcript and
-the scan still need to be verified. Switch keeps the chosen destination while making the summary.
+subagent, shell, MCP task, workflow or other asynchronous task is still running. An answer to
+a requested note, the quiet soft point and the fixed hard point follow the same rule. Terminal
+and JSON tabs send `/clear` to the existing process. The background journal carries the known
+open jobs to the new attachment. Switch still requires a verified source transcript and waits
+while the scan is in progress. It keeps the chosen destination while making the summary.
 The owner tried it the same day: a manual in-place handover with subagents running, and the
 subagents and the main agent went on in the new session as before.
 
@@ -1614,8 +1617,12 @@ or saved in an in-place job, or guarding its `/clear`) and dropped once it is no
 pairs, the least recently checked go first. While the tab's identity is being rechecked (the tab has
 no session ID meanwhile), an in-place handover waits before `/clear` instead of failing, up to
 the step's deadline (whose notice then says the session could not be verified), and a summary
-that finishes meanwhile is held for up to 90 seconds. A finished summary dropped because the
-session changed counts: after two such retries for a session (three paid summaries), Switch
+that finishes meanwhile is held for up to 90 seconds. When an in-place summary starts with
+open jobs or an uncertain journal and the transcript changes before saving, Switch gives
+further reports 30 seconds to arrive, then retries at an eligible turn end. The new summary covers reports that
+already reached the old conversation. These drops use none of the session's retry budget,
+even if the last job finished during the summary. Other changed summaries count toward the
+budget. After two such retries for a session (three paid summaries), Switch
 stops trying by itself, says so and asks with the dialog from then on. A finished summary of an
 unchanged session that cannot go on (the tab closed or went on to another session, its program
 ended, its identity did not settle, another handover is continuing there) is saved and named,
