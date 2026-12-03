@@ -93,6 +93,12 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   schedule instead of falling silent. Settings › Chat › Nudge a waiting goal after: **Off** turns
   these nudges off too; the goal then waits quietly without pausing.
 
+- **Open one session in JSON mode.** Shift+double-click a session in the list, or choose
+  **Open in JSON mode as…** in its right-click menu and pick an account, to open it with Chat
+  talking to Claude Code directly, whatever Settings › Chat says. It is for that opening only:
+  when the tab is reopened later (a restart, waking after sleep), it follows the setting again.
+  A plain double-click opens as before, and a session already open in a tab shows that tab.
+
 ## 0.1.14 (2026-12-03)
 
 - Chat and Session Details show Claude Code monitors under Shells, with their start time,

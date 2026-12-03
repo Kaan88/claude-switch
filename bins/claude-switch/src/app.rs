@@ -577,7 +577,7 @@ impl AppState {
                 let row = self.session_at(e).is_some();
                 list::click(self, e);
                 if clicks == 2 && row {
-                    self.command(cx.now(), actions::OPEN_LAST, None);
+                    self.command(cx.now(), actions::row_double_click(cx.mods().shift), None);
                 }
             }
             Some(t) => self.pressed = Some(t),
