@@ -89,6 +89,9 @@ In JSON mode (Settings › Chat › "Chat talks to Claude Code": "Directly (JSON
   come after 40, 80 and then every 120 minutes, and start over at 20 when the work changes or
   Claude does something in between. The goal line shows when the next nudge is due. Nudges never
   go into a running turn, over a card or beside a draft, and count toward the reminder limits.
+  If Claude answers that it is waiting while the work still runs, the nudges go on by the same
+  schedule instead of falling silent. Settings › Chat › Nudge a waiting goal after: **Off** turns
+  these nudges off too; the goal then waits quietly without pausing.
 
 ## 0.1.14 (2026-12-03)
 

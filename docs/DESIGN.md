@@ -2232,10 +2232,17 @@ something), so a fresh long job gets its first nudge at 20 minutes again; also o
 keeps it. The clock does not run while the window's own first reading of a long transcript is all
 that holds (review F34). A nudge counts toward the limit in a row and the limit in all as a
 reminder does, so `Paused::Limit` and `Paused::Total` still cap the run; a nudge answered WAITING
-leaves the streak alone, and from there the WAITING rule below governs (its check waits while the
-work runs, and Settings › Chat › Nudge a waiting goal after sets its delay): no second nudge of
-this kind. If the work reports before the nudge went, the ordinary reminder goes instead. The
-schedule does not use that setting, whose Off is for the waiting check only. The pauses this
+leaves the streak alone. A WAITING answer while the work still runs never goes silent for good
+(owner, 2026-12-03): the timed check waits for the work as below, and the schedule goes on,
+continuing the back-off (after a nudge answered WAITING the next comes after twice the gap, not
+after 20 minutes again; after an ordinary reminder answered so, the first comes after 20). The
+nudge goes through the same gate as the timed check and makes the goal run again. If the work
+reports first (its notification usually wakes the goal), the ordinary rules apply: the timed check
+after the WAITING answer, or the ordinary reminder. If the work reports before a nudge went, the
+ordinary reminder goes instead. Settings › Chat › Nudge a waiting goal after only switches these
+nudges off: with **Off** (owner, 2026-12-03: no nudges) the goal holds silently while the work
+runs, never paused, its line “waiting for background work to report · nudges off”; turned on
+again, the wait already run counts. A nudge staged when Off is chosen gets no Enter. The pauses this
 replaced (`Paused::Agents`, `Paused::Mcp`) were never kept on disk (a goal read back is paused
 as restored), so no goal can come back in either.
 
@@ -2404,13 +2411,14 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   duration, Settings › Chat › **Nudge a waiting goal after** supplies the delay (1–240 minutes,
   default 30, or Off). Switch saves this for all accounts in `config.json` under
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
-  reason names a duration.
+  reason names a duration and the nudges about background work (its help: “Off: no nudges at all”).
   The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
   waiting · nudges off”.
 
   A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
-  remains open. If it finishes without waking Claude, an overdue check goes at the next quiet
-  opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
+  remains open; meanwhile the nudges about background work go on by their schedule (above), and
+  the line reads “Claude is waiting · nudge at” their time. If it finishes without waking Claude,
+  an overdue check goes at the next quiet opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
   (or “2 monitors running”). It can wake Claude on its next event, so Switch defers the timed
   check until the later of the ordinary deadline and two hours after the latest WAITING answer.
   A WAITING answer after a nudge starts its own two-hour window. The usual send gates still apply, including

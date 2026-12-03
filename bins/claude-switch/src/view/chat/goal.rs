@@ -75,8 +75,14 @@ pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) ->
         Some("Claude is waiting · nudges off".into())
     } else if let Some(at) = goal.waiting_deadline(wait_minutes) {
         Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
-    } else if let (Some(at), Some(hold)) = (goal.background_deadline(), goal.state_note()) {
+    } else if matches!(goal.status, Status::Waiting(_))
+        && let Some(at) = goal.background_deadline(wait_minutes)
+    {
+        Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
+    } else if let (Some(at), Some(hold)) = (goal.background_deadline(wait_minutes), goal.state_note()) {
         Some(format!("{hold} · nudge at {}", local_hm(at)))
+    } else if let (true, 0, Some(hold)) = (goal.background_holding(), wait_minutes, goal.state_note()) {
+        Some(format!("{hold} · nudges off"))
     } else {
         goal.state_note()
     };

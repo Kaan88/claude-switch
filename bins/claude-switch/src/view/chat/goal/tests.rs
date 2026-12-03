@@ -927,6 +927,87 @@ fn the_first_message_is_typed_and_entered_while_a_shell_runs_and_only_the_next_w
     assert_eq!(goal(&mut f).hold, Some("waiting for background work to report"));
 }
 
+/// A background shell of the session's runs.
+fn shell_runs(f: &mut Live) {
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
+        tool: ItemId { offset: 10, block: 0 },
+        id: "build".into(),
+        command: "build".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+}
+
+#[test]
+fn with_nudges_off_a_long_shell_holds_the_goal_silently_and_never_pauses_it() {
+    let mut f = live();
+    f.app.config.chat.goal_wait_minutes = 0;
+    set(&mut f);
+    first_went(&mut f);
+    shell_runs(&mut f);
+    tick(&mut f, SECOND);
+    let held = line(&goal(&mut f), 5, 0, 0).detail;
+    assert_eq!(held, format!("waiting for background work to report · nudges off · {GOAL}"));
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
+    tick(&mut f, goal::BACKGROUND_NUDGE_MAX * 3);
+    assert!(f.writes().is_empty());
+    assert_eq!(goal(&mut f).status, Status::Active);
+    // Turned on again: the nudge goes.
+    f.app.config.chat.goal_wait_minutes = 30;
+    tick(&mut f, SECOND);
+    nudge_pasted(&mut f);
+}
+
+#[test]
+fn turning_nudges_off_with_a_background_nudge_on_its_way_withholds_enter() {
+    let mut f = live();
+    set(&mut f);
+    first_went(&mut f);
+    shell_runs(&mut f);
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
+    let text = nudge_pasted(&mut f);
+    f.app.config.chat.goal_wait_minutes = 0;
+    input_holds(&mut f, &text);
+    tick(&mut f, SECOND / 10);
+    assert!(!f.writes().iter().any(|write| write == b"\r"));
+    assert_eq!((goal(&mut f).status, goal(&mut f).total), (Status::Active, 0));
+}
+
+#[test]
+fn a_waiting_answer_while_a_shell_runs_keeps_the_nudges_going_on_their_schedule() {
+    let mut f = live();
+    set(&mut f);
+    first_went(&mut f);
+    shell_runs(&mut f);
+    tick(&mut f, SECOND);
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
+    let text = nudge_pasted(&mut f);
+    nudge_entered(&mut f, &text);
+    prompt(&mut f, 100, &text);
+    tick(&mut f, SECOND);
+    answer(&mut f, 150, "The build is still running.\n\nGOAL STATUS: WAITING - the build");
+    idle(&mut f);
+    assert!(tick(&mut f, SECOND));
+    assert!(matches!(goal(&mut f).status, Status::Waiting(_)));
+    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
+    // The line says when the next nudge goes; it goes 40 minutes after that turn, not 20.
+    tick(&mut f, SECOND);
+    let detail = line(&goal(&mut f), 5, 30, 0).detail;
+    assert!(detail.starts_with("Claude is waiting · nudge at "), "{detail}");
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST * 2 - SECOND * 3);
+    assert!(f.writes().is_empty(), "not before the schedule");
+    tick(&mut f, SECOND * 3);
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("a background shell is still running."), "{text}");
+    nudge_entered(&mut f, &text);
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges, goal(&mut f).total), (Status::Active, 1, 2));
+}
+
 #[test]
 fn a_shell_that_outlasts_the_wait_gets_a_nudge_and_the_next_one_waits_twice_as_long() {
     use claude_switch_core::transcript::{BackgroundShell, ShellStatus};

@@ -81,7 +81,10 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             .help("Then the goal pauses. Set a goal from a tab's menu."),
     );
     let wait = if prefs.goal_wait_minutes == 0 { "Off".into() } else { prefs.goal_wait_minutes.to_string() };
-    rows.push(Row::text(SET_GOAL_WAIT, "Nudge a waiting goal after", wait).help("1 to 240 minutes, or Off."));
+    rows.push(
+        Row::text(SET_GOAL_WAIT, "Nudge a waiting goal after", wait)
+            .help("1 to 240 minutes, or Off: no nudges at all."),
+    );
     rows.push(Row::header("How Chat talks to Claude Code"));
     rows.push(
         Row::choice(

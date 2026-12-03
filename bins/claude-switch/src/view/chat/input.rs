@@ -428,8 +428,15 @@ impl AppState {
             if tab.goal_sending.is_some()
                 && pane.chat.goal_echo_pending()
                 && tab.goal.as_ref().is_some_and(|g| {
-                    matches!(g.status, claude_switch_core::goal::Status::Waiting(_))
-                        && !g.waiting_due(self.config.chat.goal_wait_minutes, super::goal::monitor_may_wake(pane), now)
+                    let minutes = self.config.chat.goal_wait_minutes;
+                    // Nudges turned off with one on its way: a nudge about background work, or a
+                    // waiting check no longer due.
+                    if g.background_due() {
+                        minutes == 0
+                    } else {
+                        matches!(g.status, claude_switch_core::goal::Status::Waiting(_))
+                            && !g.waiting_due(minutes, super::goal::monitor_may_wake(pane), now)
+                    }
                 })
             {
                 pane.chat.cancel_goal_echo(now);
