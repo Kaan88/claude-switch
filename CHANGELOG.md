@@ -7,12 +7,6 @@
   A waiting goal shows how many monitors can wake it. While one runs, its nudge waits
   until both the ordinary deadline and two hours after the latest WAITING answer have passed.
 
-- The Workers tab shows Codex CLI messages, commands, exit codes, and file changes. Empty and unreadable logs now finish loading with an explanation.
-
-- The Workers tab shows Codex CLI messages, commands, exit codes, and file changes. Opening a job
-  after a long command shows its output preview. Empty and unreadable logs finish loading with an
-  explanation.
-
 - The Workers tab shows Codex CLI reports with their paragraph breaks, file changes, and commands.
   Each completed command appears once without its shell wrapper, with its exit code or **Declined**
   status and a preview of the end of its output. Unfinished commands, MCP calls, and the current
