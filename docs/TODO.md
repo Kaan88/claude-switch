@@ -2601,3 +2601,20 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - `stream.rs:507`: an ordinary Rename tab whose session differs from the process's now stays on "Checking"
   instead of finishing with a reason; call `finish_cli_rename` with a status.
 - `stream.rs:112`: mark `Drained` `#[must_use]`.
+
+## Left from the waiting-goal nudge review
+
+- The nudge's due time and its "It is now HH:MM" come from the wall time at WAITING plus `Instant` elapsed
+  (`goal/waiting.rs:90`), not the real wall clock; a stepped clock or an `Instant` that stops in sleep puts
+  both off. Pass the current wall time into `due` and `prepare`.
+- No date in the times: "about 48 hours" gives "nudge at 04:19" two days later; add the weekday or date when
+  it is not today.
+- The settings field (`chat_page.rs:144`) rejects "0" though 0 is Off, and keeps showing "241" or "" it
+  dropped; accept 0 as Off and redraw with the saved value, or use a choice row.
+- Duration parsing: misses "40-minute", "an hour", "1h30m", "30+ min", "5–10 minutes" (harmless); matching
+  ignores case so "5 M rows" reads as 5 minutes. Match single-letter units in lower case only.
+- The goal line can show "nudge at HH:MM" in the past while a draft, a dialog, a minimized window or open
+  work holds it; say "nudge due, held: <hold>".
+- `a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends` (`goal/tests.rs:1133`) shortened
+  its wait so the nudge would not fire; set `goal_wait_minutes = 0` there instead. No terminal-tab test of a
+  nudge answered WAITING again.

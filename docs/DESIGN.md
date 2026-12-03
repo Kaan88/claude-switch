@@ -2259,7 +2259,8 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   “CI on batch PR #210, about 40 minutes” at 04:14 makes the nudge due at 04:59. Without a
   duration, Settings › Chat › **Nudge a waiting goal after** supplies the delay (1–240 minutes,
   default 30, or Off). Switch saves this for all accounts in `config.json` under
-  `chat.goalWaitMinutes`, with 0 for Off.
+  `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
+  reason names a duration.
   The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
   waiting · nudges off”. While tracked work is open the usual waiting text remains.
 
