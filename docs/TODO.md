@@ -2543,3 +2543,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - `docs/DESIGN.md` still says the Claude Code lookup runs while sessions are scanned; it now starts after
   the app check. `action-gh-release` publishes before its uploads end, so `latest/download/` can briefly
   404 or name an exe not yet there: publish a draft, then release it.
+- `crates/stream/tests/child.rs` `quiet_lines_wake_nothing_and_wakes_are_coalesced` sleeps a fixed 2.5 s for a
+  2,000-line flood with a 5 MB request; on a loaded PC (the 0.1.12 combined check) the big line had not
+  arrived yet. Wait for the flood's end (the fake's exit or a last marker line) instead of a fixed sleep.
