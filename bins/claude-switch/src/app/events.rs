@@ -707,9 +707,10 @@ impl AppState {
             return;
         }
         if std::mem::take(&mut self.switch_update.restarting) {
+            let forced_dark = self.forced_dark;
             let result = self.switch_update.ready_target().map_or_else(
                 || Err(std::io::Error::other("The updated executable is missing.")),
-                mdshared_app::relaunch::spawn,
+                |target| crate::switch_update::restart_command(target, forced_dark).spawn().map(drop),
             );
             if let Err(error) = result {
                 self.quit = false;
