@@ -747,13 +747,7 @@ impl AppState {
                 cx.wake_at(deadline);
             }
             if let Some(side) = pane.ui.detail_side() {
-                let offset = 31.0 + pane.ui.session_tabs_extra;
-                let area = mdshared_ui::gfx::Rect::new(
-                    rects.2.x,
-                    rects.2.y + offset,
-                    rects.2.w,
-                    (rects.2.h - offset).max(0.0),
-                );
+                let area = pane.ui.session_details_area(rects.2);
                 hits = pane.chat.details.draw(
                     p,
                     pal,

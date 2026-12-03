@@ -943,7 +943,9 @@ fn agent_state_shots() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let now = Instant::now() + Duration::from_secs(1);
         let (mut st, id) = shots::chat_window(dark, &demo);
-        pane(&mut st, id).model.agents.push(unknown.clone());
+        let model = &mut pane(&mut st, id).model;
+        model.agents.push(unknown.clone());
+        model.recount();
         let later = shots::show(&mut st, id, AGENTS_LISTED, now);
         let model = &pane(&mut st, id).model;
         let words: Vec<_> = model.agents.iter().map(|a| model.agent_status(a).word).collect();
@@ -991,6 +993,7 @@ fn agent_state_shots() {
         assert!(model.collect());
         assert!(model.agent_status(model.agents.iter().find(|a| a.id == "caption").unwrap()).running());
         model.agents.push(unknown.clone());
+        model.recount();
         let mut ui = crate::view::ui::Ui::default();
         ui.show_agents();
         let (w, h, scale) = (380.0, 640.0, 1.5);
@@ -1001,7 +1004,7 @@ fn agent_state_shots() {
         let mut details = super::side::Details::default();
         let frame = super::side::Frame::page(
             0,
-            Rect::new(0.0, 31.0, w, h - 31.0),
+            ui.session_details_area(Rect::new(0.0, 0.0, w, h)),
             super::Side::Agents,
             &model,
             demo.cwd(),
@@ -1015,12 +1018,14 @@ fn agent_state_shots() {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 65_000,
         );
         model.mcp_tasks.push(task);
+        model.recount();
+        assert_eq!(model.running.agents, 2, "the caption agent and the MCP task");
         model.revision += 1;
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
         ui.draw(&mut p, &pal, Rect::new(0.0, 0.0, w, h), &mut model, (-1.0, -1.0), Instant::now(), false);
         let frame = super::side::Frame::page(
             0,
-            Rect::new(0.0, 31.0, w, h - 31.0),
+            ui.session_details_area(Rect::new(0.0, 0.0, w, h)),
             super::Side::Agents,
             &model,
             demo.cwd(),
@@ -1077,6 +1082,7 @@ fn mcp_warning_shots() {
             claude_switch_core::transcript::McpStatus::Completed,
             None,
         ));
+        pane.model.recount();
         super::mcp_warning::on_model(pane, stream, &mut tab.mcp_warned);
         let image = shots::settled_at(&mut app, Instant::now(), NARROW);
         for control in [super::Control::SwitchMcpToTerminal, super::Control::DismissMcpWarning] {
@@ -1169,7 +1175,7 @@ fn workflow_shots() {
         details.expand_workflow(&model, RUNNING);
         let frame = super::side::Frame::page(
             0,
-            Rect::new(0.0, 31.0, w, h - 31.0),
+            ui.session_details_area(Rect::new(0.0, 0.0, w, h)),
             super::Side::Agents,
             &model,
             demo.cwd(),

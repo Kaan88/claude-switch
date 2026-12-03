@@ -777,10 +777,15 @@ not yet routed, marked seen or restored.
 Session view has six pages over the incremental transcript reader: Conversation, Tasks, Agents,
 Shells, Files and Outputs. Agents is the same list of cards as in Chat's panel.
 In both views, a tab with active work shows an accent-filled badge with the running count and
-the total, such as **3 / 12**. Tasks counts in-progress rows. Agents counts running and waiting
+the total, such as **3 / 12**. Each number above 99 reads **99+**. Tasks counts in-progress rows
+only while the session has a verified running Claude Code process. After exit or in history
+without a live process, those rows have a neutral mark and read **Last marked in progress**.
+Agents counts running and waiting
 agents, active MCP tasks and active Ultracode workflows, once per card. Shells counts running
 background shells. The counts update with the rows, including changes reported by the terminal
-agent list or the parent process. The tabs wrap when the badges need more room. After the last
+agent list or the parent process. Chat wraps its tabs to fit the panel. Session view keeps its
+proportional tab widths while the running badges fit their tabs. If a running badge would be
+clipped, it sizes the tabs to their contents and wraps only if they need another line. After the last
 item ends, the usual total returns. Files and Outputs always use their ordinary totals.
 In Chat's panel the first tab with something in it shows until the user picks one, and a panel asked
 for by the Shells chip below 900 px stays while another tab is shown. Chat shows the same five beside the conversation in its Details panel. Conversation

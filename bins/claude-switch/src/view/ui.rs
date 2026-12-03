@@ -74,7 +74,8 @@ pub struct Ui {
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
     /// Extra height of the Session tab strip when running badges wrap.
-    pub(super) session_tabs_extra: f32,
+    session_tabs_extra: f32,
+    session_tabs_flex: bool,
     pub(super) cut: Cut,
     cut_top: f32,
     cut_bottom: f32,
@@ -671,7 +672,7 @@ impl Ui {
                         );
                     }
                 }
-                Page::Tasks => r.tasks(&m.tasks),
+                Page::Tasks => r.tasks(m),
                 Page::Details(_) => unreachable!("shared Details draws outside transcript rows"),
             }
             self.rows = r.list;
@@ -911,6 +912,11 @@ impl Ui {
         p.text_center(Face::Semibold, 12.0, r, label, if selected { pal.accent } else { pal.text });
     }
 
+    pub(super) fn session_details_area(&self, area: Rect) -> Rect {
+        let offset = 31.0 + self.session_tabs_extra;
+        Rect::new(area.x, area.y + offset, area.w, (area.h - offset).max(0.0))
+    }
+
     fn draw_session_tabs(&mut self, p: &mut Painter, pal: &Palette, row: Rect, m: &Model) {
         use super::chat::Side;
         use Page::{Conversation, Details, Tasks};
@@ -924,38 +930,45 @@ impl Ui {
         ]
         .map(|page| {
             let side = match page {
-                Conversation => return (page, "Conversation", None),
+                Conversation => return (page, "Conversation", None, false),
                 Tasks => Side::Tasks,
                 Details(side) => side,
             };
             let (name, count) = side.tab(m, self.file_count);
-            (page, name, count.filter(|c| c.running > 0 || side == Side::Shells || row.w >= 365.0))
+            let reserve = count.is_some() && (side == Side::Shells || row.w >= 365.0);
+            (page, name, count, reserve)
         });
-        let mut draw = |p: &mut Painter, page, segment: Segment<'_>, r: Rect| {
+        // The proportions depend on labels and available width, so starting work doesn't move a tab.
+        let needs =
+            tabs.map(|(_, name, _, reserve)| p.measure(Face::Semibold, 12.0, name) + if reserve { 29.0 } else { 4.0 });
+        let need = needs.iter().sum::<f32>();
+        let widths = needs.map(|want| row.w * want / need);
+        let tabs = tabs.map(|(page, name, count, reserve)| {
+            let count = count.filter(|c| c.running > 0 || (reserve && row.w >= need - 5.0));
+            (page, Segment::new(p, name, count))
+        });
+        // Allow one device pixel of headroom before switching back at a resize boundary.
+        let margin = if self.session_tabs_flex { p.px() } else { 0.0 };
+        self.session_tabs_flex = tabs
+            .iter()
+            .zip(widths)
+            .any(|((_, segment), width)| segment.running() && segment.width() + margin > width - 2.0);
+        let rects = if self.session_tabs_flex {
+            wrapped_rects(row, p.px(), &tabs)
+        } else {
+            let mut x = row.x;
+            widths
+                .map(|width| {
+                    let r = Rect::new(x, row.y, (width - 2.0).max(1.0), row.h);
+                    x += width;
+                    r
+                })
+                .to_vec()
+        };
+        self.session_tabs_extra = rects.last().unwrap().y - row.y;
+        for ((page, segment), r) in tabs.into_iter().zip(rects) {
             let state = self.button_state(r, Action::Page(page), page == self.page);
             segment.draw(p, pal, r, state);
-        };
-        if tabs.iter().any(|(_, _, count)| count.is_some_and(|c| c.running > 0)) {
-            let tabs = tabs.map(|(page, label, count)| (page, Segment::new(p, label, count)));
-            let rects = wrapped_rects(row, p.px(), &tabs);
-            let extra = rects.last().unwrap().y - row.y;
-            for ((page, segment), r) in tabs.into_iter().zip(rects) {
-                draw(p, page, segment, r);
-            }
-            self.session_tabs_extra = extra;
-        } else {
-            let needs = tabs.map(|(_, label, count)| {
-                p.measure(Face::Semibold, 12.0, label) + if count.is_some() { 29.0 } else { 4.0 }
-            });
-            let need = needs.iter().sum::<f32>();
-            let mut x = row.x;
-            for ((page, label, count), want) in tabs.into_iter().zip(needs) {
-                let width = row.w * want / need;
-                let segment = Segment::new(p, label, count.filter(|_| row.w >= need - 5.0));
-                draw(p, page, segment, Rect::new(x, row.y, (width - 2.0).max(1.0), row.h));
-                x += width;
-            }
-            self.session_tabs_extra = 0.0;
         }
     }
 

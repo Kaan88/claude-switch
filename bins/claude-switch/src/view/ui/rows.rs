@@ -1,14 +1,12 @@
 //! Shared Chat/Session projection. Stable row identities preserve the reader's scroll anchor.
 use std::collections::{BTreeMap, BTreeSet};
 
-use claude_switch_core::transcript::{
-    Item, ItemId, ItemKind, NoticeKind, Task, TaskStatus, ToolCard, ToolState, timestamp_ms,
-};
+use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState, timestamp_ms};
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::theme::Palette;
 
 use super::super::links::{Files, NamedFile};
-use super::super::model::{Group, Model};
+use super::super::model::{Group, Model, TaskState};
 use super::super::outputs::{Destination, Output};
 use super::super::preview::Preview;
 use super::super::text::TextLayout;
@@ -1117,17 +1115,19 @@ impl Rows<'_> {
         row
     }
 
-    pub fn tasks(&mut self, tasks: &[Task]) {
-        for (i, task) in tasks.iter().enumerate() {
-            let (title, tone) = match task.status {
-                TaskStatus::Pending => ("○  Pending", Tone::Muted),
-                TaskStatus::InProgress => ("◉  In progress", Tone::Accent),
-                TaskStatus::Completed => ("✓  Completed", Tone::Normal),
+    pub fn tasks(&mut self, model: &Model) {
+        for (i, task) in model.tasks.iter().enumerate() {
+            let state = model.task_state(task);
+            let tone = match state {
+                TaskState::Pending | TaskState::Inactive => Tone::Muted,
+                TaskState::Running => Tone::Accent,
+                TaskState::Completed => Tone::Normal,
             };
-            let row = self.card(Id::Task(i), title, "", &task.content, tone, None);
+            let (mark, label) = state.label();
+            let row = self.card(Id::Task(i), &format!("{mark}  {label}"), "", &task.content, tone, None);
             self.put(row);
         }
-        if tasks.is_empty() {
+        if model.tasks.is_empty() {
             self.empty("No tasks yet", "The session’s current plan will appear here.");
         }
     }

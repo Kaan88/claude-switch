@@ -15,7 +15,7 @@ use crate::state::Target;
 use crate::view::agent_status::Parent;
 use crate::view::chat::Control;
 use crate::view::model::Source;
-use claude_switch_core::transcript::{AgentRun, Subagent, WorkflowEnd, WorkflowRun};
+use claude_switch_core::transcript::{AgentRun, Subagent, TaskStatus, WorkflowEnd, WorkflowRun};
 use mdshared_text::bitmap::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::theme::DARK;
@@ -353,6 +353,7 @@ fn a_runs_targets_name_the_run_and_the_agent_not_a_place_in_the_list() {
     assert_eq!(details.action(&model, TAB, Side::Agents, audit), None);
     // An MCP task's index is still the agents' plus its own place: the runs take none of it.
     model.agents = vec![Subagent { id: "a".into(), ..Default::default() }];
+    model.recount();
     let mcp = Hit::new(&model, TAB, Side::Agents, 1, Part::Open);
     assert_eq!(details.action(&model, TAB, Side::Agents, mcp), None, "no MCP task here");
 }
@@ -445,6 +446,7 @@ fn replacing_a_model_at_the_same_revision_rebuilds_the_cards_and_their_hits() {
     settle(&mut old, |m| m.workflows.len() == 3);
     old.agents.push(Subagent { id: "previous".into(), ..Default::default() });
     old.mcp_tasks.push(super::tests::mcp_task(88, "build", McpStatus::Running, None));
+    old.recount();
 
     let new_demo = crate::demo::Transcript::new().unwrap();
     let mut new =
@@ -460,6 +462,7 @@ fn replacing_a_model_at_the_same_revision_rebuilds_the_cards_and_their_hits() {
     old.agents.clear();
     old.mcp_tasks.clear();
     old.workflows.clear();
+    old.recount();
     assert!(draw(&mut details, &old, Side::Agents, false, 1200).is_empty());
     // Exercise the cache's own key, even if Details has already adopted the new generation.
     details.generation = Some(new.generation);
@@ -479,7 +482,8 @@ fn running_cards_sort_first_then_newest_start() {
     let mut model = model_of(&demo);
     settle(&mut model, |m| m.workflows.len() == 3);
     let agents_badge = |m: &Model| Side::Agents.tab(m, None).1.unwrap().text();
-    assert_eq!(agents_badge(&model), "1 / 3", "one card per workflow, including its nested agents");
+    assert!(run(&model, RUNNING).active() > 1);
+    assert_eq!(agents_badge(&model), "1 / 3", "only the workflow itself counts toward the badge");
     model.agents = vec![
         Subagent {
             id: "busy".into(),
@@ -499,6 +503,8 @@ fn running_cards_sort_first_then_newest_start() {
     let mut task = super::tests::mcp_task(88, "build", McpStatus::Running, None);
     task.start_ms = Some(now_ms() - 800_000);
     model.mcp_tasks.push(task);
+    model.recount();
+    assert_eq!(agents_badge(&model), "2 / 6");
     model.set_listed([("busy".into(), crate::view::agent_status::Listed::Running)].into());
     assert_eq!(agents_badge(&model), "3 / 6", "the running agent, workflow and MCP cards");
     model.revision += 1;
@@ -519,7 +525,25 @@ fn running_cards_sort_first_then_newest_start() {
     let order: Vec<_> = entries(&model).into_iter().map(|(e, _)| e).collect();
     assert!(matches!(order[..3], [Entry::Agent(0), Entry::Flow { .. }, Entry::Mcp(0)]));
     model.mcp_tasks[0].status = McpStatus::Reported;
+    model.recount();
+    assert_eq!(agents_badge(&model), "2 / 6");
     assert_eq!(crate::view::agent_card::mcp_status(&model.mcp_tasks[0], false).mark(), "?");
+}
+
+#[test]
+fn the_last_agents_completion_in_the_transcript_clears_the_badge() {
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let mut model = model_of(&demo);
+    let badge = |m: &Model| Side::Agents.tab(m, None).1.unwrap().text();
+    let caption = |m: &Model| m.agent_status(m.agents.iter().find(|a| a.id == "caption").unwrap());
+    assert!(caption(&model).active());
+    assert_eq!(badge(&model), "1 / 3");
+
+    let mut file = fs::OpenOptions::new().append(true).open(demo.path()).unwrap();
+    let notice = json!({"type":"system","subtype":"task_notification","task_id":"caption","status":"completed"});
+    writeln!(file, "{notice}").unwrap();
+    settle(&mut model, |m| caption(m).state == crate::view::agent_status::State::Finished);
+    assert_eq!(badge(&model), "3");
 }
 
 #[test]
@@ -530,7 +554,18 @@ fn task_and_shell_badges_follow_transcript_updates_while_files_and_outputs_only_
     details.refresh_all(&model, demo.cwd());
     let files = details.file_count(&model);
     let badge = |side: Side, m: &Model| side.tab(m, files).1.unwrap().text();
-    assert_eq!(badge(Side::Tasks, &model), "1 / 3");
+    use crate::view::model::TaskState;
+    let doing = model.tasks.iter().position(|t| t.status == TaskStatus::InProgress).unwrap();
+    for (parent, state, count) in [
+        (Parent::Unverified, TaskState::Inactive, "3"),
+        (Parent::Running(0), TaskState::Running, "1 / 3"),
+        (Parent::Exited, TaskState::Inactive, "3"),
+        (Parent::Running(0), TaskState::Running, "1 / 3"),
+    ] {
+        model.set_agent_parent(parent);
+        assert_eq!(model.task_state(&model.tasks[doing]), state);
+        assert_eq!(badge(Side::Tasks, &model), count);
+    }
     assert_eq!(badge(Side::Shells, &model), "1 / 3");
     assert!(files.unwrap() > 0 && !model.output_list.is_empty());
     assert_eq!(badge(Side::Files, &model), files.unwrap().to_string());

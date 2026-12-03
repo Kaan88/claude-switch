@@ -6,7 +6,7 @@ pub(in crate::view) mod workflows;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use claude_switch_core::transcript::{Item, ItemId, ItemKind, TaskStatus, ToolCard, ToolState};
+use claude_switch_core::transcript::{Item, ItemId, ItemKind, ToolCard, ToolState};
 
 use super::super::Pane;
 use super::super::links::{self, Files, NamedFile};
@@ -435,14 +435,6 @@ fn open_action(file: &NamedFile) -> Option<Action> {
 
 fn task_key(index: usize, content: &str) -> Key {
     Key::Task(index, content.to_owned())
-}
-
-fn task_status(status: TaskStatus) -> (&'static str, &'static str) {
-    match status {
-        TaskStatus::Completed => ("✓", "Completed"),
-        TaskStatus::InProgress => ("◉", "In progress"),
-        TaskStatus::Pending => ("○", "Pending"),
-    }
 }
 
 /// The files the session wrote or edited, newest first. Writes of turns a rewind replaced stay

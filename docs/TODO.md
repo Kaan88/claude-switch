@@ -2621,19 +2621,5 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 ## Left from the panel running-highlight review
 
-- The running badge is drawn with the Normal `badge_width`/`draw_badge` (22 px high, 8 px padding) into a
-  16 px rect (`view/segment.rs:89, 111`), so "3 / 12" is much wider than the plain badge and the strip jumps
-  in width when work starts. Use `badge_width_sized`/`draw_badge_sized` with `BadgeSize::Small`.
-- The running text is never shortened (`segment.rs:18`): cap each part like the plain badge's "99+".
-- The Session view switches from proportional widths to the flex layout whenever anything runs
-  (`ui.rs:938`), so tabs shift on every start and stop and a narrow pane's body moves by 31 px. Wrap only
-  when the proportional layout would drop a running badge.
-- In-progress tasks keep their accent badge after Claude Code has exited or in a session opened from history
-  (and from a rewound turn); the rows do the same. Owner's call: gate both on the parent, or leave it.
-- Writing the model's public fields directly skips the recount: `shots.rs:1017` (screenshot
-  `10-agents-page-*` reads "1 / 5" with two Running cards); `workflow_tests.rs:483`, `input.rs:563` pass only
-  because a later call recounts. Add a test-only `recount()`.
-- Tests: nothing ends an agent, MCP task or workflow through a transcript update (`agents_changed`); the
-  "including its nested agents" assertion (`workflow_tests.rs:482`) cannot fail.
-- DESIGN: "the tabs wrap when the badges need more room" holds for the Session view only while something
-  runs.
+- Decide whether an in-progress task from a rewound turn should count while its parent still runs.
+- Test the Agents badge when the transcript reports that the last MCP task or workflow has ended.

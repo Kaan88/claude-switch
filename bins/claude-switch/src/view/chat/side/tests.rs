@@ -2,7 +2,7 @@ use super::*;
 use crate::state::{AppState, Target};
 use crate::view::chat::Control;
 use crate::view::model::Source;
-use claude_switch_core::transcript::{AgentEnd, EndSource, Item, McpStatus, McpTask, Subagent, Task};
+use claude_switch_core::transcript::{AgentEnd, EndSource, Item, McpStatus, McpTask, Subagent, Task, TaskStatus};
 use mdshared_text::bitmap::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::theme::DARK;
@@ -11,7 +11,9 @@ const TAB: u64 = 7;
 
 #[test]
 fn panel_tabs_draw_count_badges_and_mark_the_selection() {
+    use mdshared_ui::controls::display::{Badge, BadgeSize, badge_width_sized, draw_badge_sized};
     use mdshared_ui::gfx::Face;
+    use mdshared_ui::theme::Palette;
 
     let demo = crate::demo::Transcript::new_chat().unwrap();
     let mut model = Model::new(Source::Demo(demo.path().into()), demo.cwd().into(), || {});
@@ -40,12 +42,16 @@ fn panel_tabs_draw_count_badges_and_mark_the_selection() {
         let selected = side == Side::Agents;
         let mut p = Painter::new(&mut expected, &mut gfx, 1.0);
         let bg = if selected { DARK.on } else { DARK.bar };
-        let badge_w = (p.measure(Face::Ui, 11.0, count) + 10.0).max(17.0);
+        let size = BadgeSize::Small;
+        let badge_w = badge_width_sized(&mut p, Badge::Label(count), size);
         let badge_x = r.cx() + (p.measure(Face::Semibold, 12.0, name) + 6.0 - badge_w) / 2.0;
-        let badge = Rect::new(badge_x, r.cy() - 8.0, badge_w, 16.0);
+        let badge = Rect::new(badge_x, r.cy() - size.height() / 2.0, badge_w, size.height());
+        assert!(badge.x >= r.x && badge.right() <= r.right());
         p.fill(r, bg);
-        p.rbox(badge, 8.0, if selected { DARK.pane } else { DARK.on });
-        p.text_center(Face::Ui, 11.0, badge, count, if selected { DARK.accent } else { DARK.text });
+        let ground = if selected { DARK.pane } else { DARK.on };
+        let colors =
+            Palette { field: ground, line: ground, text: if selected { DARK.accent } else { DARK.text }, ..DARK };
+        draw_badge_sized(&mut p, &colors, badge, Badge::Label(count), false, size);
         for y in badge.y.ceil() as usize..badge.bottom() as usize {
             let row = y * bmp.width as usize;
             let range = 4 * (row + badge.x.ceil() as usize)..4 * (row + badge.right() as usize);
@@ -581,6 +587,7 @@ fn chats_panel_lists_the_sections_that_have_something_and_each_folds() {
     ];
     // Running: the terminal's agent list shows it so.
     model.listed.insert("busy".into(), crate::view::agent_status::Listed::Running);
+    model.recount();
     put_tool(&mut model, cwd, 2, "Edit", "notes.md", ToolState::Ok);
     model.revision += 1;
     details.refresh_all(&model, cwd);

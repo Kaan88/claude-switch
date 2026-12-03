@@ -561,6 +561,7 @@ mod tests {
         let demo = crate::demo::Transcript::new_empty().unwrap();
         let mut model = Model::new(Source::File(demo.path().into()), demo.cwd().into(), || {});
         model.agents = (0..12).map(|i| Subagent { id: i.to_string(), waiting: i == 2, ..Default::default() }).collect();
+        model.recount();
         model.set_listed([("0".into(), Listed::Running), ("1".into(), Listed::Running)].into());
         let area = Rect::new(0.0, 0.0, 330.0, 400.0);
         let details = Details::default();
@@ -597,6 +598,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn session_tabs_keep_their_proportions_until_a_running_badge_outgrows_its_tab() {
+        use crate::view::agent_status::Parent;
+        use crate::view::chat::Side;
+        use crate::view::model::Source;
+        use claude_switch_core::transcript::Subagent;
+
+        let demo = crate::demo::Transcript::new_empty().unwrap();
+        let mut model = Model::new(Source::File(demo.path().into()), demo.cwd().into(), || {});
+        model.agents = vec![Subagent { recently_written: true, ..Default::default() }; 120];
+        model.recount();
+        let mut ui = Ui::default();
+        ui.set_file_count(Some(0));
+        let mut bmp = Bitmap::new(900, 90);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let (name, count) = Side::Agents.tab(&model, None);
+        let badge_and_label = Segment::new(&mut p, name, count).width();
+        let mut draw = |ui: &mut Ui, m: &Model, width| {
+            ui.hits.clear();
+            ui.draw_session_tabs(&mut p, &mdshared_ui::theme::DARK, Rect::new(0.0, 0.0, width, 29.0), m);
+            ui.hits.iter().map(|(r, _)| *r).collect::<Vec<_>>()
+        };
+        model.set_agent_parent(Parent::Exited);
+        let idle = draw(&mut ui, &model, 900.0);
+        model.set_agent_parent(Parent::Running(0));
+        assert_eq!(draw(&mut ui, &model, 900.0), idle);
+        assert!(!ui.session_tabs_flex);
+
+        // Derive the boundary from the actual Agents hit box, including the two-pixel tab gap.
+        let share = (idle[2].w + 2.0) / 900.0;
+        let boundary = (badge_and_label + 2.0) / share;
+        assert!(boundary > 365.0);
+        draw(&mut ui, &model, boundary - 0.25);
+        assert!(ui.session_tabs_flex);
+        draw(&mut ui, &model, boundary + 0.25);
+        assert!(ui.session_tabs_flex, "a fractional resize keeps the current layout");
+        draw(&mut ui, &model, boundary + 2.0 / share);
+        assert!(!ui.session_tabs_flex);
     }
 
     #[test]

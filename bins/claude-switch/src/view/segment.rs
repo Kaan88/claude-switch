@@ -1,4 +1,4 @@
-use mdshared_ui::controls::display::{Badge, badge_width, draw_badge};
+use mdshared_ui::controls::display::{Badge, BadgeSize, badge_width_sized, draw_badge_sized};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::layout::{Flex, Item};
 use mdshared_ui::theme::Palette;
@@ -14,13 +14,9 @@ pub(super) struct Count {
 
 impl Count {
     pub fn text(self) -> String {
-        if self.running > 0 {
-            format!("{} / {}", self.running, self.total)
-        } else if self.total > 99 {
-            "99+".to_owned()
-        } else {
-            self.total.to_string()
-        }
+        let part = |n: usize| if n > 99 { "99+".to_owned() } else { n.to_string() };
+        let total = part(self.total);
+        if self.running > 0 { format!("{} / {total}", part(self.running)) } else { total }
     }
 }
 
@@ -85,11 +81,7 @@ impl<'a> Segment<'a> {
         let badge = count.map(|count| {
             let text = count.text();
             let running = count.running > 0;
-            let width = if running {
-                badge_width(p, Badge::Label(&text))
-            } else {
-                (p.measure(Face::Ui, 11.0, &text) + 10.0).max(17.0)
-            };
+            let width = badge_width_sized(p, Badge::Label(&text), BadgeSize::Small);
             (text, width, running)
         });
         Self { name, name_width: p.measure(Face::Semibold, 12.0, name), badge }
@@ -97,6 +89,10 @@ impl<'a> Segment<'a> {
 
     pub fn width(&self) -> f32 {
         self.name_width + self.badge.as_ref().map_or(0.0, |(_, width, _)| 6.0 + width)
+    }
+
+    pub fn running(&self) -> bool {
+        self.badge.as_ref().is_some_and(|(_, _, running)| *running)
     }
 
     pub fn draw(&self, p: &mut Painter, pal: &Palette, r: Rect, state: State) {
@@ -108,12 +104,24 @@ impl<'a> Segment<'a> {
         };
         let x = r.cx() - self.width() * 0.5;
         p.text(Face::Semibold, 12.0, x, r.cy(), self.name, color, self.name_width + 1.0);
-        let badge = Rect::new(x + self.name_width + 6.0, r.cy() - 8.0, *width, 16.0);
-        if *running {
-            draw_badge(p, pal, badge, Badge::Label(text), true);
-        } else {
-            p.rbox(badge, 8.0, if state.selected { pal.pane } else { pal.on });
-            p.text_center(Face::Ui, 11.0, badge, text, color);
+        let h = BadgeSize::Small.height();
+        let badge = Rect::new(x + self.name_width + 6.0, r.cy() - h / 2.0, *width, h);
+        let ground = if state.selected { pal.pane } else { pal.on };
+        let colors = Palette { field: ground, line: ground, text: color, ..*pal };
+        draw_badge_sized(p, &colors, badge, Badge::Label(text), *running, BadgeSize::Small);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Count;
+
+    #[test]
+    fn badge_caps_each_part_above_99() {
+        for (running, total, text) in
+            [(0, 100, "99+"), (99, 99, "99 / 99"), (3, 120, "3 / 99+"), (100, 120, "99+ / 99+")]
+        {
+            assert_eq!(Count { running, total }.text(), text);
         }
     }
 }

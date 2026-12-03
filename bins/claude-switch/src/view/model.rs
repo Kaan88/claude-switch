@@ -237,6 +237,26 @@ enum Event {
     Error(Option<String>),
 }
 
+/// What the task row can say about a recorded plan in this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TaskState {
+    Pending,
+    Running,
+    Inactive,
+    Completed,
+}
+
+impl TaskState {
+    pub fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pending => ("○", "Pending"),
+            Self::Running => ("◉", "In progress"),
+            Self::Inactive => ("○", "Last marked in progress"),
+            Self::Completed => ("✓", "Completed"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RunningCounts {
     pub tasks: usize,
@@ -494,8 +514,8 @@ impl Model {
                         self.refresh_running_agents();
                     }
                     if let Some(tasks) = u.tasks {
-                        self.running.tasks = tasks.iter().filter(|task| task.status == TaskStatus::InProgress).count();
                         self.tasks = tasks;
+                        self.refresh_running_tasks();
                     }
                     self.has_earlier = u.earlier;
                     if u.loaded_earlier {
@@ -586,6 +606,7 @@ impl Model {
             return false;
         }
         self.parent = parent;
+        self.refresh_running_tasks();
         self.refresh_running_agents();
         self.refresh_running_shells();
         self.revision += 1;
@@ -677,6 +698,29 @@ impl Model {
 
     pub(super) fn take_markdown(&mut self) -> Option<io::Result<Document>> {
         self.markdown.take()
+    }
+
+    pub(super) fn task_state(&self, task: &Task) -> TaskState {
+        match task.status {
+            TaskStatus::Pending => TaskState::Pending,
+            TaskStatus::Completed => TaskState::Completed,
+            TaskStatus::InProgress if matches!(self.parent, super::agent_status::Parent::Running(_)) => {
+                TaskState::Running
+            }
+            TaskStatus::InProgress => TaskState::Inactive,
+        }
+    }
+
+    fn refresh_running_tasks(&mut self) {
+        self.running.tasks = self.tasks.iter().filter(|task| self.task_state(task) == TaskState::Running).count();
+    }
+
+    /// Fixtures that edit list rows directly bypass the transcript worker.
+    #[cfg(test)]
+    pub(super) fn recount(&mut self) {
+        self.refresh_running_tasks();
+        self.refresh_running_agents();
+        self.refresh_running_shells();
     }
 
     fn refresh_running_agents(&mut self) {

@@ -7,11 +7,12 @@ use mdshared_ui::gfx::{Face, Painter, Rect, Wrap, mix};
 use mdshared_ui::glyph;
 use mdshared_ui::theme::Palette;
 
-use super::{Details, Hit, Key, Model, Part, Side, plan_update, task_key, task_status};
+use super::{Details, Hit, Key, Model, Part, Side, plan_update, task_key};
 use crate::state::Target;
 use crate::view::agent_card::{self, Card, Entry};
 use crate::view::chat::Control;
 use crate::view::look;
+use crate::view::model::TaskState;
 use crate::view::scroll::{GUTTER, Scrollbar};
 use crate::view::segment::{Segment, State, wrapped_rects};
 use crate::view::text::TextLayout;
@@ -91,7 +92,7 @@ pub(super) enum Line {
     /// A task with its mark: done, current or waiting. The row expands to the whole text.
     Task {
         label: String,
-        status: TaskStatus,
+        status: TaskState,
         index: usize,
         expanded: bool,
     },
@@ -461,24 +462,24 @@ impl Details {
                     };
                     let dot = Rect::new(row.x + 8.0, row.cy() - 8.0, 16.0, 16.0);
                     match status {
-                        TaskStatus::Completed => {
+                        TaskState::Completed => {
                             p.rbox(dot, 8.0, mix(ground, pal.accent, 0.28));
                             p.icon(glyph::CHECK, 10.0, dot.cx(), dot.cy(), pal.accent);
                         }
-                        TaskStatus::InProgress => {
+                        TaskState::Running => {
                             p.rbox(dot, 8.0, pal.accent);
                             p.rbox(dot.inset(1.5), 6.5, ground);
                             p.rbox(dot.inset(5.0), 3.0, pal.accent);
                         }
-                        TaskStatus::Pending => {
+                        TaskState::Pending | TaskState::Inactive => {
                             p.rbox(dot, 8.0, pal.faint);
                             p.rbox(dot.inset(1.5), 6.5, ground);
                         }
                     }
                     let (face, ink) = match status {
-                        TaskStatus::Completed => (Face::Ui, pal.muted),
-                        TaskStatus::InProgress => (Face::Semibold, pal.text),
-                        TaskStatus::Pending => (Face::Ui, pal.text),
+                        TaskState::Completed | TaskState::Inactive => (Face::Ui, pal.muted),
+                        TaskState::Running => (Face::Semibold, pal.text),
+                        TaskState::Pending => (Face::Ui, pal.text),
                     };
                     p.text(face, 12.5, row.x + 34.0, row.cy(), label, ink, (row.w - 42.0).max(0.0));
                 }
@@ -622,7 +623,8 @@ impl Details {
                 for (index, task) in f.model.tasks.iter().enumerate() {
                     let key = task_key(index, &task.content);
                     let expanded = self.expanded.contains(&key);
-                    let (mark, status) = task_status(task.status);
+                    let state = f.model.task_state(task);
+                    let (mark, status) = state.label();
                     // Claude Code keeps a replaced turn's tasks after a rewind: listed, marked.
                     let title = if task.rewound {
                         format!("{} · {}", first_line(&task.content), super::REWOUND)
@@ -631,7 +633,7 @@ impl Details {
                     };
                     if f.sections {
                         let label = title.clone();
-                        out.push(ITEM, Line::Task { label, status: task.status, index, expanded });
+                        out.push(ITEM, Line::Task { label, status: state, index, expanded });
                     } else {
                         let label = format!("{mark}  {title}");
                         out.push(
@@ -640,7 +642,7 @@ impl Details {
                                 label,
                                 index,
                                 expanded,
-                                active: task.status == TaskStatus::InProgress,
+                                active: state == TaskState::Running,
                                 split: opens,
                                 opens,
                             },
