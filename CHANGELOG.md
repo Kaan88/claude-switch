@@ -24,6 +24,8 @@
   is there it waits, and the tab's mark and a notice say what for. If a rollover in a tab behind
   still stops for one of these, Switch tries again by itself once it is gone, instead of asking
   with the dialog from then on.
+- A goal's first message now also waits until the tab's latest records are read, so it cannot go
+  into a turn that a background report started a moment earlier.
 
 ## 0.1.14 (2026-12-03)
 

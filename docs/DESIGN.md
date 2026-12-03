@@ -2123,7 +2123,9 @@ check, hold it neither in the goal's rules (`Goal::first_due`) nor in the send (
 while its echo is awaited (the staged paste's `first`). Everything else still holds it: a turn on
 the screen (it is never typed into a turn), a card, a draft, a send of Chat's on its way, keys in
 the terminal, a subagent's conversation open, the window's first reading of a long transcript, and
-a shell or agent view that appears between the paste and its echo (a new turn's work). It is
+a shell or agent view that appears between the paste and its echo (a new turn's work), and, as
+for every reminder, records not yet read as they are on disk (a turn a background report started
+since the goal's step looked shows there before the screen does; review C4, 2026-12-03). It is
 counted when Enter went on its echo, or in a JSON tab when the message was written, and never goes
 twice: `Goal::sent` ends it, a withdrawn paste (a delivery won the input) leaves it due, a failed
 one pauses the goal. Only the reminders after it wait for background work as below. A goal read
