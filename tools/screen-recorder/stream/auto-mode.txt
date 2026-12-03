@@ -1,5 +1,5 @@
 # The mode chip's step from Plan to Auto. No model turn.
-request initialize {}
+requestx initialize {}
 need control_response/success 30000
 request set_permission_mode {"mode":"plan"}
 need control_response 10000

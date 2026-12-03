@@ -2044,6 +2044,11 @@ fn a_request_is_shown_and_answered_for_its_own_call_when_two_are_pending() {
         panic!("the card is about a question")
     };
     assert_eq!(questions[0].question, "Pick A", "the request's own call, not the last pending one");
+    // The "waits" mark is on that call too, not on the other one of its line (review 2).
+    let own = card_call(&pane.chat.question, &pane.model).map(|p| p.item);
+    let last = super::super::question::pending(&pane.model).map(|p| p.item);
+    assert!(last.is_some() && own != last, "the two calls are told apart");
+    assert_eq!(super::super::question::awaited(&pane.chat.question, &pane.model), own);
     assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
     let answer = fake.take_sent().into_iter().find_map(|o| match o {
         Outgoing::Answer { request_id, answer: Answer::Allow { input, .. } } => {
@@ -2245,4 +2250,68 @@ fn a_one_off_json_opening_that_cannot_be_one_opens_through_the_terminal_and_says
     // `try_open_stream_tab` alone: `open_tab` would go on to start a terminal.
     assert!(app.try_open_stream_tab(&l, Some(&session), Some("main")).is_none());
     assert_eq!(app.streams.json_once, Some(JsonOnce::Terminal(MARKS_READ_ONLY)));
+}
+
+/// A command from a chip or a menu (Compact, `/effort <level>`) is Switch's own: when the process
+/// ends before a turn takes it, it does not come back into the box ahead of the draft, where the
+/// two would go as one slash line (review 2, 2026-12-03). A typed one is the user's and does.
+#[test]
+fn a_chip_or_menu_command_never_comes_back_into_the_box() {
+    let (mut app, fake, _) = queued_app(&[], "[]");
+    let now = Instant::now();
+    AppState::submit_slash(tab(&mut app), now, "/compact", false);
+    AppState::chat_effort(tab(&mut app), now, "high", false);
+    let sent: Vec<String> = says(&fake).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(sent, ["/compact", "/effort high"]);
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("draft");
+    fake.end(Some(1));
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "draft");
+    // Typed in the box, the same command is the user's and is given back.
+    let (mut app, fake, _) = queued_app(&[], "[]");
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("/compact");
+    AppState::submit_slash(tab(&mut app), Instant::now(), "/compact", true);
+    assert_eq!(says(&fake).len(), 1);
+    fake.end(Some(1));
+    drain(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "/compact");
+}
+
+/// Closing a JSON tab that holds a message Claude Code has not taken (held while it starts) asks
+/// first and says it is not sent, even when no program runs yet (review 2, 2026-12-03).
+#[test]
+fn closing_a_tab_with_an_untaken_message_says_it_is_not_sent() {
+    let scratch = crate::testing::Scratch::created("cs-close-untaken");
+    let (mut app, id, _) = waiting_app(&scratch);
+    let st = tab(&mut app).stream.as_mut().unwrap();
+    st.session.say("u1".into(), Content::Text("held".into()), Instant::now()).unwrap();
+    assert!(!tab(&mut app).any_running());
+    app.ask_close_tab(id);
+    let Some(crate::dialogs::Dialog::Confirm { text, then: crate::dialogs::Pending::CloseTab(closing), .. }) =
+        &app.dialog
+    else {
+        panic!("asked first: {:?}", app.dialog.is_some())
+    };
+    assert_eq!(*closing, id);
+    assert_eq!(text, "Your message Claude Code has not taken yet is not sent.");
+    // Nothing waiting, nothing running: closed at once, as before.
+    let (mut app, id, _) = waiting_app(&scratch);
+    app.ask_close_tab(id);
+    assert!(app.dialog.is_none() && app.tabs.get(id).is_none());
+}
+
+/// A click asks only whether the prompt the card named as the newest still is, from what Chat
+/// shows: the transcript is not read again on the window's thread (review 2, 2026-12-03: up to
+/// 64 MiB per click). The file changed under it, unread, the click still goes.
+#[test]
+fn a_rewind_click_does_not_read_the_transcript_again() {
+    use super::super::question::Hit;
+    let (mut app, fake, dir) = rewind_app();
+    offered(&mut app, &fake, "two", "");
+    std::fs::write(dir.join(format!("{SID}.jsonl")), "not a record\n").unwrap();
+    assert!(super::super::question::press(tab(&mut app), Instant::now(), Hit::Option(0)));
+    let sent = rewinds(&fake);
+    let [(_, Request::RewindConversation { target, last_seen })] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!((target.as_str(), last_seen.as_str()), ("u2", "u2"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

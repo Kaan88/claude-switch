@@ -5,7 +5,7 @@ request initialize {"perTaskStopAffordance":true}
 need control_response 30000
 say m1 Reply with exactly the word ok.\n\nultracode
 expect assistant 120000
-request interrupt {"for_user_message_uuids":["$m1"],"spare_background_tasks":false}
+requestx interrupt {"for_user_message_uuids":["$m1"],"spare_background_tasks":false}
 expect result 60000
 quiet 3000 15000
 tscopy ultracode

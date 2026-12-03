@@ -93,10 +93,12 @@ pub struct Answered {
     pub answers: Vec<String>,
     /// The call's `tool_result`: whether it is an error, and its text.
     pub result: Option<(bool, String)>,
-    /// After the call's result, the model wrote more before the turn's end.
+    /// After the call's result, whoever made the call wrote more before its end: the main
+    /// conversation before the turn's end, a subagent before its Task call's result.
     pub went_on: bool,
-    /// The turn's end after the answer: its `subtype` and `terminal_reason`.
-    pub turn_end: Option<(String, Option<String>)>,
+    /// It was stopped there: the turn ended stopped (not a completed success), or the subagent
+    /// ended without writing more.
+    pub stopped: bool,
 }
 
 /// Replays a recording: `stdout` the CLI's lines, `stdin` the host's (the recorder's). The
@@ -214,14 +216,42 @@ fn answers(stdout: &str, stdin: &str) -> Vec<Answered> {
             });
             let from = found.as_ref().map_or(*at, |(n, _)| *n);
             let end = out.iter().enumerate().skip(from + 1).find(|(_, l)| l["type"] == "result");
-            let went_on = out
-                .iter()
-                .take(end.map_or(out.len(), |(n, _)| n))
-                .skip(from + 1)
-                .any(|l| l["type"] == "assistant" && l["parent_tool_use_id"].is_null());
+            let agent = request["agent_id"].is_string();
+            // Who made the call: the main conversation, or the subagent whose Task call is the
+            // result line's parent. Its end: the turn's result, or that Task call's own result.
+            let parent = found.as_ref().and_then(|(n, _)| out[*n]["parent_tool_use_id"].as_str()).filter(|_| agent);
+            let (went_on, stopped) = match parent {
+                Some(task) => {
+                    let ended = out.iter().enumerate().skip(from + 1).find(|(_, l)| {
+                        l["type"] == "user"
+                            && l["message"]["content"].as_array().is_some_and(|blocks| {
+                                blocks.iter().any(|b| b["type"] == "tool_result" && b["tool_use_id"] == task)
+                            })
+                    });
+                    let went_on = out
+                        .iter()
+                        .take(ended.map_or(out.len(), |(n, _)| n))
+                        .skip(from + 1)
+                        .any(|l| l["type"] == "assistant" && l["parent_tool_use_id"] == task);
+                    (went_on, ended.is_some() && !went_on)
+                }
+                // A subagent's call whose result was not found: neither.
+                None if agent => (false, false),
+                None => {
+                    let went_on = out
+                        .iter()
+                        .take(end.map_or(out.len(), |(n, _)| n))
+                        .skip(from + 1)
+                        .any(|l| l["type"] == "assistant" && l["parent_tool_use_id"].is_null());
+                    let stopped = end.is_some_and(|(_, l)| {
+                        l["subtype"] != "success" || l["terminal_reason"].as_str().is_some_and(|r| r != "completed")
+                    });
+                    (went_on, stopped)
+                }
+            };
             Some(Answered {
                 tool: request["tool_name"].as_str().unwrap_or_default().to_owned(),
-                agent: request["agent_id"].is_string(),
+                agent,
                 allow: response["subtype"] == "success" && body["behavior"] == "allow",
                 interrupt: body["interrupt"] == true,
                 message: body["message"].as_str().unwrap_or_default().to_owned(),
@@ -231,12 +261,7 @@ fn answers(stdout: &str, stdin: &str) -> Vec<Answered> {
                     .unwrap_or_default(),
                 result: found.map(|(_, r)| r),
                 went_on,
-                turn_end: end.map(|(_, l)| {
-                    (
-                        l["subtype"].as_str().unwrap_or_default().to_owned(),
-                        l["terminal_reason"].as_str().map(str::to_owned),
-                    )
-                }),
+                stopped,
             })
         })
         .collect()
@@ -335,8 +360,13 @@ pub enum Expect {
     Denied,
     /// Each question's answers reached the model: its call's result names every answer.
     Answered,
-    /// A turn's result says this word (any case, a whole word) and does not say it could not see
-    /// the picture: the picture was seen.
+    /// The subagents' requests were answered as asked: an allowed call ran without an error; a
+    /// denied one's result is an error carrying the denial's words, and a plain No stopped that
+    /// subagent while one with a reason let it go on (review 2, 2026-12-03: only the count of
+    /// requests was checked).
+    AgentsHonoured,
+    /// A turn's result says this word (any case, a whole word) in a sentence that does not say the
+    /// picture could not be seen, with no such sentence before it: the picture was seen.
     Says(&'static str),
 }
 
@@ -356,11 +386,29 @@ const NOT_SEEN: [&str; 10] = [
     "didn't receive",
 ];
 
-/// `text` names `word` as a word of its own (any case), and says nothing of not seeing a picture
-/// (review, 2026-12-03: "shared" or "required" passed for "red").
+/// `text` names `word` as a word of its own (any case), in a sentence that says nothing of not
+/// seeing a picture, with no sentence before it that does (review, 2026-12-03: "shared" or
+/// "required" passed for "red"; review 2: "Red. I don't see anything else." failed). The answer
+/// comes first or not at all: "I can't see an image, but red is a guess" is no answer.
 fn says(text: &str, word: &str) -> bool {
     let text = text.to_lowercase().replace('\u{2019}', "'");
-    text.split(|c: char| !c.is_alphanumeric()).any(|w| w == word) && !NOT_SEEN.iter().any(|n| text.contains(n))
+    for sentence in text.split(['.', '!', '?', ';', '\n']) {
+        if NOT_SEEN.iter().any(|n| sentence.contains(n)) {
+            return false;
+        }
+        if sentence.split(|c: char| !c.is_alphanumeric()).any(|w| w == word) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A denial was taken: the call's result is an error carrying the denial's words (the plain No's
+/// own words are Claude Code's), and the one who made the call stopped for a plain No or went on
+/// for one with a reason.
+fn denial_taken(a: &Answered) -> bool {
+    let taken = matches!(&a.result, Some((true, text)) if a.message.is_empty() || text.contains(a.message.as_str()));
+    taken && if a.interrupt { a.stopped } else { a.went_on }
 }
 
 /// The expectations of each stream script the check records (`tools/screen-recorder/stream`).
@@ -379,7 +427,7 @@ pub fn expected(script: &str) -> &'static [Expect] {
         "stop-plain" | "messages-in" => &[Ready, AtRest],
         // The picture is a red dot (`stream/files/picture/dot.png`).
         "picture" => &[Ready, TurnOk, Says("red")],
-        "agent-asks" => &[Ready, Asked(2)],
+        "agent-asks" => &[Ready, Asked(2), AgentsHonoured],
         "rewind" => &[Ready, TurnOk, Rewound, AtRest],
         "suggest" => &[Ready, TurnOk, Suggested, AtRest],
         "ultracode-effort" => &[Ready, TurnOk, Ultracode, AtRest],
@@ -427,14 +475,14 @@ pub fn check(script: &str, r: &Replay) -> Vec<String> {
             }
             Expect::Denied => {
                 let denied: Vec<&Answered> = r.answers.iter().filter(|a| !a.allow && !a.agent).collect();
-                !denied.is_empty()
-                    && denied.iter().all(|a| {
-                        let taken = matches!(&a.result, Some((true, text)) if a.message.is_empty() || text.contains(a.message.as_str()));
-                        let stopped = a.turn_end.as_ref().is_some_and(|(sub, reason)| {
-                            sub != "success" || reason.as_deref().is_some_and(|r| r != "completed")
-                        });
-                        taken && if a.interrupt { stopped } else { a.went_on }
-                    })
+                !denied.is_empty() && denied.iter().all(|a| denial_taken(a))
+            }
+            Expect::AgentsHonoured => {
+                let agents: Vec<&Answered> = r.answers.iter().filter(|a| a.agent).collect();
+                !agents.is_empty()
+                    && agents
+                        .iter()
+                        .all(|a| if a.allow { matches!(&a.result, Some((false, _))) } else { denial_taken(a) })
             }
             Expect::Answered => {
                 let asked: Vec<&Answered> = r.answers.iter().filter(|a| a.allow && a.tool == QUESTION).collect();
@@ -567,6 +615,24 @@ mod tests {
             assert_eq!(wrong("picture", &[(r#""result":"Red""#, &to)]), ["expected Says(\"red\")"], "{reply}");
         }
         assert!(says("Red.", "red") && says("It is red", "red") && !says("bored", "red"));
+        // A refusal after the answer, about something else, is still the picture seen (review 2);
+        // one before it, or in its sentence, is not.
+        assert!(says("Red. I don't see anything else.", "red"));
+        assert!(says("The dot is red!\nNo image text is in it, I don't see any.", "red"));
+        assert!(!says("I can't see the image. Red would be my guess.", "red"));
+        assert!(!says("Red is likely, but I cannot see it", "red"));
+        // A subagent that went on after a plain No, or whose denial was not taken.
+        let (out, stdin) = fixture("agent-asks");
+        let mut lines: Vec<&str> = out.lines().collect();
+        let (denied, more) = (20, lines[15]);
+        assert!(lines[denied].contains("toolu_01GKkQ12bXE8euEjopKM8DuT") && more.contains(r#""type":"assistant""#));
+        lines.insert(denied + 1, more);
+        let went_on = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+        assert_eq!(check("agent-asks", &replay(&went_on, &stdin, None)), ["expected AgentsHonoured"]);
+        let r = replay(&out, &stdin, None);
+        let agents: Vec<(bool, bool, bool)> =
+            r.answers.iter().map(|a| (a.agent, a.interrupt, a.stopped && !a.went_on)).collect();
+        assert_eq!(agents, [(true, true, true), (true, true, true)]);
         // What each answer came to, as read from the recording.
         let (out, stdin) = fixture("permission-deny");
         let r = replay(&out, &stdin, None);

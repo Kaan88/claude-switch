@@ -296,7 +296,14 @@ needed before the first JSON tab ships:
     those ends, at most 12 s, before it goes (review, 2026-12-03: the end threads died with Switch,
     so a Claude Code held by a background shell or an unanswered request stayed running unseen,
     its session still "running"). The job still has no kill-on-close: a program with its own
-    window outlives Switch as it outlives a closed tab.
+    window outlives Switch as it outlives a closed tab. The saved tabs, written before those
+    ends, keep the user's messages Claude Code had not taken (held while starting, queued;
+    `Session::untaken`) as drafts waiting apart before the box's own (`Draft::unsent`), as the
+    terminal path keeps its unsent drafts: the Stop that ends the tab cancels them and its reply
+    is never read (review 2, 2026-12-03). They come back as unsent drafts, never sent by
+    themselves; one a turn took in the moment between the save and the Stop comes back too, and
+    is then in the conversation and in the box. **Closing a tab** that holds one asks first,
+    even when its process has not started, and says it is not sent: the tab and its box go.
   - If Switch itself dies, the pipes close and Claude Code leaves by the clean end, except with a
     background shell or an unanswered request (Stage 0, item 12). Nothing ends those then.
   - To record first: what each kind of end leaves running in both engines, so the two can be
@@ -512,7 +519,9 @@ Rules it holds:
 - **No stale asks.** A `result`, a Stop's reply and a reset drop the asks of the main
   conversation. A Stop's reply drops only the asks of the turn it stopped: those asked when it was
   sent and those that came while that turn ran (review, 2026-12-03: a reply that came late, after
-  the next turn had asked something, dropped that request unanswered). An ask from a background agent (`agent_id`) stays until answered or cancelled.
+  the next turn had asked something, dropped that request unanswered). A request that comes while
+  a Stop is on its way is named on the newest Stop only, never on an older one kept for its late
+  reply (review 2, 2026-12-03). An ask from a background agent (`agent_id`) stays until answered or cancelled.
   The process ending drops all. A click on a dropped ask sends nothing. To record: whether the
   CLI sends `control_cancel_request` in these cases itself.
 - A reset follows "Identity" in section 2.
@@ -522,9 +531,14 @@ Rules it holds:
 - `Malformed` on a `can_use_tool`: with a `request_id` the card offers only Deny and "Open in
   terminal"; without one the notice says Claude Code asked something Chat could not read. A line
   over the cap keeps its first and last 64 KiB, so a request's id is still found there (a
-  permission request is then denied-only, another request refused). A `result` Chat cannot read
-  still ends the turn, as an error, with the notice (review, 2026-12-03: these had no card and no
-  word, and the turn waited).
+  permission request is then denied-only, another request refused). Only the line's own keys
+  count: the head is read from the line's start and the tail back from its end, each with its
+  depth, so a `request_id` (or `subtype`) inside a tool's input is never taken for the
+  request's; two different ids, or a tail that is not the end of an object, give no id and the
+  notice (review 2, 2026-12-03). A `result` Chat cannot read still ends the turn, as an error,
+  with the notice (review, 2026-12-03: these had no card and no word, and the turn waited), and
+  closes the messages that turn took (named by its `init` or started), so the tab can rest
+  again; a queued one waits for its own turn (review 2, 2026-12-03: the tab never rested again).
 - **The process's end gives back what Claude Code had not taken** (review, 2026-12-03): the
   messages held while starting, and those written but not started by a turn (queued, or not
   confirmed yet), go back into the box before any draft, as a Stop's cancelled ones do. A message a
@@ -534,7 +548,10 @@ Rules it holds:
   `result`) are read first; a program the process started can hold stdout open, so after 2 s the
   end is taken anyway (second review, 2026-12-03: a message Claude Code had taken came back).
 - **Switch's own messages are never given back**, by a Stop, a refused version or the end, and
-  their bubbles offer no Cancel or Send now (second review, 2026-12-03).
+  their bubbles offer no Cancel or Send now (second review, 2026-12-03). A slash command not
+  typed in the box (a chip's Clear or Compact, the effort menu's `/effort <level>`, a menu's
+  command) is one of them (review 2, 2026-12-03: put back before the draft, the two went as one
+  slash line).
 - **After `initialize` got no answer in its time** a Send is refused with its reason and the text
   stays in the box (before, later Sends were held with no word). A late answer still starts the
   tab.
@@ -1227,7 +1244,12 @@ not record it). **Never tried in the running app.**
   error carrying its words, a plain No to have stopped its turn and one with a reason to have let
   the model go on (`Denied`); `question` needs each call's result to name every answer
   (`Answered`); `picture` needs a turn's result to say "red", the picture's colour, as a word of
-  its own and with nothing saying the picture could not be seen (`Says`; "shared" passed at first). Each
+  its own and with nothing saying the picture could not be seen in its sentence or one before it
+  (`Says`; "shared" passed at first, and review 2 found "Red. I don't see anything else." failed);
+  `agent-asks` needs each subagent's answer honoured: an allowed call ran, a denied one's result
+  carries the denial, and a plain No stopped that subagent (no more of its lines before its Task
+  call's result) while one with a reason let it go on (`AgentsHonoured`; review 2: only the
+  number of requests was checked). Each
   is read from the recording by the call's `tool_use_id` (`compat::answers`), and a fixture
   changed to show the feature failing fails (`a_recording_where_the_feature_failed_fails_its_
   expectations`).
@@ -1235,7 +1257,12 @@ not record it). **Never tried in the running app.**
   Deny, and every request the app sends with those fields go through `wire::encode`; a picture is
   the text, then the image block, as Chat sends it (the recorder sent the image first). A request
   the app never sends (`get_context_usage`, `bogus_request`) and the `raw`, `error` and `sayx`
-  forms stay the script's own, and the recorder notes such a request. **Not re-recorded:** the
+  forms stay the script's own, and the recorder notes such a request. A request the app sends,
+  written by the script with other fields, ends the run (review 2, 2026-12-03: it was written as
+  the script had it with only a note, so a recording passed for a line the app does not send);
+  one sent so on purpose is a `requestx` (`initialize {}` in `stop-plain` and the two
+  `auto-mode` scripts, an `interrupt` with `spare_background_tasks: false` in `ultracode`), noted
+  as such. A test reads every script and fails on such a request before any run. **Not re-recorded:** the
   fixtures were made by the older recorder. `picture` is the one whose content differs (its parts'
   order); every other script's lines differ only in key order. Re-recording `picture`,
   `permission-allow`, `permission-deny`, `question` and `plan` with the next version would confirm
@@ -1291,8 +1318,9 @@ Built:
   prompt and the newest prompt Chat shows. The tab must still be at rest at the click, and what
   the card was drawn for must still hold (second review, 2026-12-02: the newest prompt was read
   once, at "Rewind to here…", so a prompt that came before the click restored the files and then
-  had the conversation refused as `stale_target`): the newest prompt is read again and must be
-  the one the card named, no compaction may have come after the message (Claude Code rewinds
+  had the conversation refused as `stale_target`): the newest prompt Chat shows must be the one
+  the card named (the same item of the same transcript, kept when the card was drawn, so the
+  click reads no record on the window's thread; review 2, 2026-12-03), no compaction may have come after the message (Claude Code rewinds
   its conversation only after the last one: `target_not_found`; "Rewind to here…" on such a
   message is refused at once), and a choice that restores files first asks a new dry run, which
   must say what the shown one said (which files, how much, whether it can); else nothing is sent
@@ -1594,7 +1622,8 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   card shows (the command, the plan, the questions) and what a click answers with (a question's
   answers, keyed by its text) come from that same call (review, 2026-12-03: they came from the
   call pending last, so with two calls in one message the card showed the second call's command
-  under the first's title, and a question was answered with the other one's text). A background row's
+  under the first's title, and a question was answered with the other one's text). The line that
+  says the call waits for the card is that call's too (review 2, 2026-12-03). A background row's
   Stop names the task the row was painted for (the painter notes each row's task id), and a
   click painted before the list changed sends nothing.
 - **A subagent's request waits behind the conversation's own card**: the prompt card shows it

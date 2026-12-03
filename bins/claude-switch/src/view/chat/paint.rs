@@ -313,9 +313,8 @@ impl AppState {
         // With the panel closed the working line shows the task list's progress, which opens it;
         // not where the window has no room for the panel (the click could not show it).
         pane.ui.show_progress(l.side.w <= 0.0 && l.panel_room);
-        // The pending call the card asks about has not started: its line says it waits.
-        let own = asking && chat.question.answerable.is_some() && chat.question.answerable == info.pending;
-        pane.ui.set_awaiting(super::question::pending(&pane.model).filter(|_| own).map(|p| p.item));
+        // The call the card asks about has not started: its line says it waits.
+        pane.ui.set_awaiting(super::question::awaited(&chat.question, &pane.model).filter(|_| asking));
         pane.ui.set_diff_colours(diff);
         pane.ui.set_terminal_colours(scheme);
         pane.ui.draw(p, pal, l.conversation, &mut pane.model, transcript_mouse, now, motion);

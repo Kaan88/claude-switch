@@ -129,7 +129,8 @@ Files a script needs in its work folder are in `stream/files/<script>/`; copy th
 | `say LABEL TEXT` | A user message with a fresh uuid, kept as `$LABEL` (`-`: no label). `\n` is a new line. |
 | `sayx LABEL JSON TEXT` | The same with more fields on the message (`{"priority":"now"}`). |
 | `picture LABEL FILE TEXT` | A message with an image block (a PNG or JPEG in the work folder) and text. |
-| `request SUBTYPE {fields}` | A control request; its id is kept as `$req`. `$LABEL` is replaced in the fields. |
+| `request SUBTYPE {fields}` | A control request; its id is kept as `$req`. `$LABEL` is replaced in the fields. One the app sends is written by the app's encoder; with fields the app never writes for it, the run ends. |
+| `requestx SUBTYPE {fields}` | The same, written as the script has it on purpose (an exploration of a form the app does not send), and noted. |
 | `raw JSON` | A line as given, with `$LABEL` replaced. |
 | `expect PATTERN MS` | Until a line from the CLI matches: `type`, `type/subtype`, `*`, each optionally `~text` (`control_request/can_use_tool`, `assistant~"tool_use"`). It moves past every line it reads, matched or not. `need`: the same, and the script ends when it does not come. |
 | `answer HOW [TEXT]` | Answers the oldest unanswered `can_use_tool`: `allow` (the input back unchanged), `allow-merge JSON` (fields added to the input: a question's `answers`), `allow-input JSON`, `allow-grant N` (with suggestion N granted), `deny TEXT`, `deny! TEXT` (with `interrupt`), `raw JSON`, `error TEXT`. |
