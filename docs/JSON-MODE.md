@@ -769,7 +769,9 @@ and the owner has used it as the default for a release.
   or the row menu's "Open in JSON mode as…" (an account), opens that session as a JSON tab in the
   Chat layout whatever the setting and the default layout say. Only for that opening: the tab is
   saved without `engine`, and a restart with tabs, a wake after sleep or a relaunch follows the
-  setting ("no remember, always what the setting is set to"). See "Decided while building".
+  setting ("no remember, always what the setting is set to"). The New session dialog's "Open in
+  JSON mode" tick box (shown only with the setting on the terminal, off at every opening, CLI
+  only) does the same for a new session. See "Decided while building".
 - With "Directly (JSON)": the Terminal layout of a tab is the per-tab way to the terminal
   (section 2). "Answer menus from the chat" is hidden. "Classic terminal view" applies to
   terminal tabs only.
@@ -1757,6 +1759,17 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   another account through the cold-cache question, a session open in a terminal tab, the JSON tab
   with the setting on the terminal (Chat layout, started, saved without engine), restore and wake
   following the setting both ways, the marks fallback. **Never tried in the running app.**
+  The New session dialog's **Open in JSON mode** (owner, 2026-12-03) is the same path for a new
+  session: `new_session_now` with `json` runs its launch through `start_json_once` (shared with
+  `open_json_now`), after `json_once_refused`; the done line says "in JSON mode" or "(not in JSON
+  mode: why)", and a launch that fell back says so in a toast. The box is on the footer's left,
+  shown only with the setting on the terminal, off at every opening (`NewSession::json` is never
+  saved), the last Tab stop with Space, and quiet and ignored with the app on Desktop. The folder
+  default keeps account and app as for any start. Tested: off by default and absent with the
+  setting on JSON or in the OpenCode picker, click and Space, the Tab order with CLI and Desktop,
+  off again after Cancel and after Start, the demo's status with and without it, a real start over
+  the fake (a `once` JSON tab in the Chat layout, saved without engine, setting and default layout
+  untouched), the refusals, and the layout at 760×480. **Never tried in the running app.**
 - **Stop keeps the texts of the messages it may cancel with its request** (review, 2026-12-02):
   the recorded order is the same as for a cancel (`stop.jsonl` lines 54-55: the queued message's
   `cancelled` frame, then the Stop's reply listing it), so looking the text up in the session's

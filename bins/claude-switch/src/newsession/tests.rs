@@ -216,9 +216,9 @@ fn the_arrows_enter_the_list_and_move_through_it_and_enter_picks_before_it_start
 }
 
 #[test]
-fn tab_keeps_its_three_stops_and_home_and_end_stay_the_field_s_until_the_list_has_the_keyboard() {
+fn tab_keeps_its_stops_and_home_and_end_stay_the_field_s_until_the_list_has_the_keyboard() {
     let mut st = state_with(&numbered(5));
-    for want in [ACCOUNT, APP, FOLDER] {
+    for want in [ACCOUNT, APP, JSON, FOLDER] {
         press(&mut st, KeyName::Tab);
         assert_eq!(picker(&st).focus, want);
     }
@@ -453,5 +453,206 @@ fn start_on_a_missing_folder_in_the_demo_only_says_so() {
         assert!(picker.click(&mut st, std::time::Instant::now(), OK));
         assert_eq!(picker.error, Some(MISSING), "the demo creates nothing");
         assert!(picker.create.is_none());
+    }
+}
+
+fn hit(hits: &[(Rect, Target)], id: u32) -> Option<Rect> {
+    hits.iter().find(|(_, t)| *t == Target::Dialog(id)).map(|(r, _)| *r)
+}
+
+fn shift_tab(st: &mut AppState) {
+    dialogs::key(st, Instant::now(), &KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);
+}
+
+/// "Open in JSON mode" (owner, 2026-12-03): off when the dialog opens, there only while Settings ›
+/// Chat talks to Claude Code through the terminal, and never in the OpenCode picker.
+#[test]
+fn open_in_json_mode_is_offered_off_with_the_setting_on_the_terminal_only() {
+    use claude_switch_core::config::ChatEngine;
+    let mut st = state_with(&numbered(5));
+    assert_eq!(st.config.chat.engine(), ChatEngine::Terminal);
+    assert!(picker(&st).json_offered && !picker(&st).json);
+    let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
+    assert!(hit(&hits, JSON_BOX).is_some());
+
+    st.config.chat.engine = Some(ChatEngine::Json);
+    st.dialog = None;
+    st.ask_new_session();
+    assert!(!picker(&st).json_offered);
+    let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
+    assert!(hit(&hits, JSON_BOX).is_none(), "with the setting on JSON a new session opens in JSON mode anyway");
+    for want in [ACCOUNT, APP, FOLDER] {
+        press(&mut st, KeyName::Tab);
+        assert_eq!(picker(&st).focus, want, "three stops, as before");
+    }
+    dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
+    assert!(!picker(&st).json);
+
+    st.config.chat.engine = None;
+    st.dialog = Some(super::super::new_opencode_dialog(&st));
+    assert!(!picker(&st).json_offered);
+    let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
+    assert!(hit(&hits, JSON_BOX).is_none());
+}
+
+#[test]
+fn open_in_json_mode_is_ticked_by_a_click_or_space_and_is_for_the_cli_only() {
+    let mut st = state_with(&numbered(5));
+    let now = Instant::now();
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    assert!(picker(&st).json && picker(&st).focus == JSON);
+    dialogs::key(&mut st, now, &KeyName::Space, Mods::default(), None);
+    assert!(!picker(&st).json, "Space toggles it");
+    let folder = picker(&st).field.text().to_owned();
+    dialogs::text_input(&mut st, " ");
+    assert_eq!(picker(&st).field.text(), folder, "the space typed nothing into the folder");
+    press(&mut st, KeyName::Space);
+    assert!(picker(&st).json);
+    shift_tab(&mut st);
+    assert_eq!(picker(&st).focus, APP);
+    press(&mut st, KeyName::Tab);
+    press(&mut st, KeyName::Tab);
+    assert_eq!(picker(&st).focus, FOLDER);
+    shift_tab(&mut st);
+    assert_eq!(picker(&st).focus, JSON, "Shift+Tab from the folder comes back to it");
+
+    // Desktop: quiet, out of the Tab order and the hits, and Start ignores it.
+    dialogs::click(&mut st, now, DESKTOP, 0.0);
+    assert!(!picker(&st).json_wanted());
+    let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
+    assert!(hit(&hits, JSON_BOX).is_none());
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    assert!(picker(&st).json, "a click on the quiet box changes nothing");
+    press(&mut st, KeyName::Tab);
+    assert_eq!(picker(&st).focus, FOLDER, "from the app to the folder");
+    shift_tab(&mut st);
+    assert_eq!(picker(&st).focus, APP);
+    dialogs::click(&mut st, now, CLI, 0.0);
+    assert!(picker(&st).json_wanted(), "back on the CLI it is as it was");
+}
+
+#[test]
+fn open_in_json_mode_is_off_again_at_the_next_opening() {
+    let mut st = state_with(&numbered(5));
+    let now = Instant::now();
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    assert!(picker(&st).json);
+    dialogs::key(&mut st, now, &KeyName::Escape, Mods::default(), None);
+    assert!(st.dialog.is_none());
+    st.ask_new_session();
+    assert!(!picker(&st).json, "cancelled: not kept");
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    dialogs::click(&mut st, now, ROW, 0.0);
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none());
+    st.ask_new_session();
+    assert!(!picker(&st).json, "started: not kept either");
+    assert_eq!(st.config.chat.engine, None, "nor saved in the settings");
+}
+
+/// Start with it off is as before; with it on the demo says it opened in JSON mode (it starts
+/// nothing) and the setting and the folder default keep no JSON.
+#[test]
+fn start_says_json_mode_only_when_it_was_ticked() {
+    let mut st = state_with(&numbered(5));
+    let now = Instant::now();
+    dialogs::click(&mut st, now, ROW + 1, 0.0);
+    dialogs::click(&mut st, now, OK, 0.0);
+    let plain: Vec<&String> = st.toasts.current().map(|(_, t)| t).collect();
+    assert!(plain.iter().any(|t| t.starts_with("Started a new session in project-01 as Main in the CLI")), "{plain:?}");
+    assert!(plain.iter().all(|t| !t.contains("JSON")), "{plain:?}");
+    assert_eq!(st.streams.json_once, None);
+
+    let mut st = state_with(&numbered(5));
+    dialogs::click(&mut st, now, ROW + 1, 0.0);
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none());
+    assert!(st.toasts.find(|t| t.contains("Started a new session in project-01 as Main in JSON mode")).is_some());
+    assert_eq!(st.streams.json_once, None, "the one-off ends with its launch");
+    assert_eq!(st.config.chat.engine, None);
+    let cwd = PathBuf::from(r"C:\work\project-01");
+    assert_eq!(st.folder_open(&cwd, App::Desktop), ("main", App::Cli), "the folder keeps account and app only");
+}
+
+/// A window reading a scratch home as if real, its stream tabs over a fake, Settings › Chat on the
+/// terminal and new tabs in the Terminal layout, the accounts' folders in the scratch, and the
+/// dialog open on the scratch folder (trusted).
+fn real_dialog(scratch: &Path) -> AppState {
+    let mut st = demo_state();
+    st.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    st.source = Source::Real(claude_switch_core::Roots { home: scratch.to_owned(), appdata: scratch.to_owned() });
+    for account in &mut st.config.accounts {
+        account.cli_dir = scratch.join(&account.slug).join("cli");
+        account.desktop_dir = scratch.join(&account.slug).join("desktop");
+    }
+    st.config.chat.trust(scratch);
+    st.win_file.chat_default = false;
+    st.selected = None;
+    st.ask_new_session();
+    st.new_session_folder_picked(scratch);
+    st
+}
+
+#[test]
+fn start_with_open_in_json_mode_opens_a_json_chat_tab_that_is_not_remembered() {
+    use crate::stream_tab::SavedEngine;
+    let scratch = crate::testing::Scratch::created("cs-new-json");
+    let mut st = real_dialog(&scratch);
+    let now = Instant::now();
+    assert_eq!(picker(&st).app, App::Cli);
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
+    assert!(st.toasts.find(|t| t.contains("as Main in JSON mode")).is_some());
+    let t = st.tabs.list.iter().find(|t| t.stream.is_some()).expect("a JSON tab");
+    assert!(t.stream.as_ref().is_some_and(|s| s.once), "a one-off JSON tab");
+    assert!(t.pane.as_ref().unwrap().chat.enabled, "in the Chat layout though new tabs open as terminals");
+    assert_eq!(st.streams.spawned.as_ref().map(|s| s.args.iter().any(|a| a == "stream-json")), Some(true));
+    assert_eq!(SavedEngine::of(t), None, "not remembered: the saved tab follows the setting");
+    assert_eq!(st.config.chat.engine, None, "the setting is not touched");
+    assert!(!st.win_file.chat_default, "nor is the layout new tabs open in");
+    assert_eq!(st.streams.json_once, None);
+}
+
+#[test]
+fn start_with_open_in_json_mode_where_it_cannot_run_says_why() {
+    let scratch = crate::testing::Scratch::created("cs-new-json-refused");
+    let mut st = real_dialog(&scratch);
+    st.config.embedded_terminal = false;
+    assert_eq!(st.json_once_refused().map(|why| why.contains("Open CLI sessions in a tab")), Some(true));
+    st.config.embedded_terminal = true;
+    st.marks_read_only = true;
+    assert_eq!(st.json_once_refused(), Some(crate::stream_tab::MARKS_READ_ONLY));
+}
+
+/// The dialog with the box at the smallest window and a wide one: the list keeps its rows, the box
+/// sits on the footer's left beside Start and Cancel, and its label and note fit the room left of
+/// them. Set `CS_DIALOG_TEST_SHOTS` to keep pictures.
+#[test]
+fn the_json_box_fits_at_the_minimum_window_size() {
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (size, scale) in [((760.0, 480.0), 1.0), ((760.0, 480.0), 1.5), ((900.0, 700.0), 1.0)] {
+        let mut st = state_with(&numbered(30));
+        dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
+        let (bitmap, hits) = paint(&mut st, size, scale);
+        let rows = row_hits(&hits);
+        assert!((4..=ROWS).contains(&rows.len()), "{size:?}: {} rows", rows.len());
+        let json = hit(&hits, JSON_BOX).unwrap();
+        let (ok, cancel) = (hit(&hits, OK).unwrap(), hit(&hits, CANCEL).unwrap());
+        let app = hit(&hits, CLI).unwrap();
+        let field = hit(&hits, FIELD).unwrap();
+        assert!(app.bottom() <= ok.y && ok.bottom() <= size.1, "{size:?}");
+        assert!((json.cy() - ok.cy()).abs() < 1.0 && json.x == field.x, "{size:?}: on the footer's left");
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(10, 10);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let text = mdshared_ui::check::TICK + 8.0 + p.measure(Face::Ui, 13.0, "Open in JSON mode");
+        let note = 10.0 + p.measure(Face::Ui, 12.0, "for this opening only");
+        assert!(json.w >= text, "{size:?}: the label is whole");
+        assert!(json.x + text + note + 24.0 <= cancel.x.min(ok.x), "{size:?}: the note ends before the buttons");
+        if let Some(folder) = &shots {
+            bitmap.write_png(&folder.join(format!("new-session-json-{}x{}-{scale}.png", size.0, size.1))).unwrap();
+        }
     }
 }
