@@ -1,6 +1,6 @@
 {"type":"thread.started","thread_id":"example"}
 {"type":"item.completed","item":{"id":"0","type":"error","message":"Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (config.toml): example is ignored."}}
-{"type":"item.completed","item":{"id":"1","type":"error","message":"Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (config.toml): example is ignored."}}
+{"type":"item.completed","item":{"id":"1","type":"error","message":"Codex is ignoring 2 unrecognized configuration settings. Check for typos or deprecated settings."}}
 {"type":"turn.started"}
 {"type":"item.completed","item":{"id":"2","type":"agent_message","text":"I’ll read AGENTS.md and the existing UI TODO first."}}
 {"type":"item.started","item":{"id":"3","type":"command_execution","command":"pwsh -Command 'Get-Content -Raw AGENTS.md'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
@@ -12,6 +12,7 @@
 {"type":"item.completed","item":{"id":"6","type":"web_search","query":"Rust documentation"}}
 {"type":"item.started","item":{"id":"7","type":"todo_list","items":[{"text":"Check the build","completed":false}]}}
 {"type":"item.updated","item":{"id":"7","type":"todo_list","items":[{"text":"Check the build","completed":true}]}}
+{"type":"item.completed","item":{"id":"7","type":"todo_list","items":[{"text":"Check the build","completed":true},{"text":"Publish","completed":false}]}}
 {"type":"item.started","item":{"id":"8","type":"mcp_tool_call","server":"demo","tool":"check","status":"in_progress"}}
 {"type":"item.completed","item":{"id":"8","type":"mcp_tool_call","server":"demo","tool":"check","status":"failed","error":{"message":"Unavailable"}}}
 {"type":"item.completed","item":{"id":"9","type":"error","message":"Connection closed."}}

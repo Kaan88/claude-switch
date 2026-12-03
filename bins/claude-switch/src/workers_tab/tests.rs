@@ -163,6 +163,43 @@ fn a_cold_output_stays_reading_until_its_first_large_record_is_complete() {
 }
 
 #[test]
+fn polling_recovers_after_a_panicked_read_and_replaces_the_old_rows() {
+    let scratch = crate::testing::Scratch::created("cs-workers-retry");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let path = scratch.join("job_k3x_5-lint.jsonl");
+    let message =
+        |s| format!("{}\n", serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":s}}));
+    std::fs::write(&path, message("before")).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_mut().unwrap();
+    assert_eq!(output.entries[0].text, "before");
+    let tail = output.tail.take().unwrap();
+    output.reading = Some(
+        Job::start(
+            || {},
+            move |_, _| {
+                drop(tail);
+                panic!("simulated reader panic")
+            },
+        )
+        .unwrap(),
+    );
+    settle(&mut w);
+    assert_eq!(w.output.as_ref().unwrap().empty_message, "The output read did not finish.");
+    std::fs::write(&path, message("after")).unwrap();
+    w.poll(|| {});
+    settle(&mut w);
+    let entries = &w.output.as_ref().unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "after");
+}
+
+#[test]
 fn cancel_asks_first_refuses_a_queued_job_plainly_and_the_demo_ends_nothing() {
     let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     st.start_demo_workers();

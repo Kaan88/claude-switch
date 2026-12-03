@@ -73,6 +73,7 @@ impl WorkersTab {
 /// The selected job's output: its event log's tail, read off the window's thread.
 struct Output {
     id: String,
+    path: PathBuf,
     /// The tail, while no read holds it.
     tail: Option<log::Tail>,
     reading: Option<Job<(log::Tail, io::Result<bool>, bool)>>,
@@ -95,6 +96,7 @@ impl Output {
     fn new(job: &BridgeJob) -> Self {
         Self {
             id: job.id.clone(),
+            path: job.log.clone(),
             tail: Some(log::Tail::new(&job.log)),
             reading: None,
             empty_message: "Reading…".into(),
@@ -120,8 +122,19 @@ impl Output {
             (tail, result, behind)
         }) {
             Ok(job) => self.reading = Some(job),
-            Err(e) => self.empty_message = e.to_string(),
+            Err(e) => self.restart(e.to_string()),
         }
+    }
+
+    /// A worker that did not return its tail also lost its push numbers and measured rows.
+    fn restart(&mut self, message: String) {
+        self.tail = Some(log::Tail::new(&self.path));
+        self.entries.clear();
+        self.heights.clear();
+        self.first = 0;
+        self.resets = 0;
+        self.cut = false;
+        self.empty_message = message;
     }
 
     /// Takes a finished read: true when what is drawn changed.
@@ -130,7 +143,7 @@ impl Output {
         let read = job.take();
         self.reading = None;
         let Some((tail, result, behind)) = read else {
-            self.empty_message = "The output read did not finish.".into();
+            self.restart("The output read did not finish.".into());
             return true;
         };
         let message = match &result {

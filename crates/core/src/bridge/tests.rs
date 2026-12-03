@@ -257,22 +257,20 @@ fn codex_exec_items_render_in_order_without_config_warnings_or_turn_markers() {
     put(&path, include_str!("fixtures/codex.jsonl"));
     let mut tail = Tail::new(&path);
     assert!(tail.read().unwrap());
-    let command = "pwsh -Command 'Get-Content -Raw AGENTS.md'";
     let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
     assert_eq!(
         shown,
         [
             (Kind::Text, "", "I’ll read AGENTS.md and the existing UI TODO first."),
-            (Kind::Tool, "Running", command),
-            (Kind::Tool, "Exit 0", command),
+            (Kind::Tool, "Exit 0", "Get-Content -Raw AGENTS.md"),
             (Kind::Note, "Output", "Build instructions Run tests."),
             (Kind::Thought, "", "Check the paths."),
             (Kind::Tool, "Edited", "README.md (update)"),
             (Kind::Tool, "Edited", "new.rs (add)"),
             (Kind::Tool, "Edited", "old.rs (delete)"),
             (Kind::Tool, "Web search", "Rust documentation"),
-            (Kind::Note, "To do", "Check the build"),
             (Kind::Note, "Done", "Check the build"),
+            (Kind::Note, "To do", "Publish"),
             (Kind::Tool, "MCP call", "demo/check"),
             (Kind::Error, "demo/check", "Unavailable"),
             (Kind::Error, "Error", "Connection closed."),
@@ -285,16 +283,51 @@ fn codex_exec_items_render_in_order_without_config_warnings_or_turn_markers() {
 #[test]
 fn codex_command_previews_are_bounded_and_failures_remain_readable() {
     let event = json!({"type":"item.completed","item":{"type":"command_execution","command":"build",
-        "aggregated_output":"界".repeat(8192),"exit_code":1,"status":"failed"}});
+        "aggregated_output":format!("{} \r\n\u{1b}[31mpanic\u{1b}[0m\n", "界".repeat(300)),"exit_code":1,"status":"failed"}});
     let shown = parse_line(event.to_string().as_bytes());
     assert_eq!((shown[0].kind, shown[0].title.as_str(), shown[0].text.as_str()), (Kind::Error, "Exit 1", "build"));
-    assert_eq!(shown[1].text, "界".repeat(300) + "…");
+    assert_eq!(shown[1].text, format!("…{} panic", "界".repeat(294)));
     for event in [
         json!({"type":"error","message":"Disconnected"}),
         json!({"type":"turn.failed","error":{"message":"Disconnected"}}),
     ] {
         let shown = parse_line(event.to_string().as_bytes());
         assert_eq!((shown[0].kind, shown[0].text.as_str()), (Kind::Error, "Disconnected"));
+    }
+}
+
+#[test]
+fn codex_messages_and_command_previews_strip_terminal_sequences_before_display_limits() {
+    let text = "one\u{1b}[2K\u{7}two\u{1b}[31m!\u{1b}[0m";
+    let message = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+    assert_eq!(parse_line(message.to_string().as_bytes())[0].text, "one two!");
+    let end = format!("one two! {}", "z".repeat(291));
+    assert_eq!(end.chars().count(), 300);
+    for (prefix, marker) in [("", ""), ("earlier  \r\n", "…")] {
+        let event = json!({"type":"item.completed","item":{"type":"command_execution","exit_code":0,
+            "aggregated_output":format!("{prefix}{text}\r\n  {}\t", "z".repeat(291))}});
+        assert_eq!(parse_line(event.to_string().as_bytes())[1].text, format!("{marker}{end}"));
+    }
+}
+
+#[test]
+fn codex_declines_show_the_inner_command_and_leave_unwrapped_commands_intact() {
+    for (command, inner) in [
+        (r#""C:\Program Files\PowerShell\pwsh.exe" -NoProfile -Command 'echo  "two words"'"#, r#"echo  "two words""#),
+        (r#"C:\tools\POWERSHELL.EXE -Command "ls""#, "ls"),
+        (r#"/bin/bash -lc "cargo test""#, "cargo test"),
+        ("zsh -c 'echo ok'", "echo ok"),
+        ("sh -c 'unterminated", "'unterminated"),
+        ("CMD.exe /d /c echo ok", "echo ok"),
+        ("echo 'ordinary quotes'", "echo 'ordinary quotes'"),
+        ("bash script.sh", "bash script.sh"),
+        ("git -c color.ui=true status", "git -c color.ui=true status"),
+    ] {
+        let event =
+            json!({"type":"item.completed","item":{"type":"command_execution","command":command,"status":"declined"}});
+        let shown = parse_line(event.to_string().as_bytes());
+        assert_eq!(shown.len(), 1);
+        assert_eq!((shown[0].kind, shown[0].title.as_str(), shown[0].text.as_str()), (Kind::Error, "Declined", inner));
     }
 }
 
@@ -366,7 +399,7 @@ fn a_cold_codex_tail_shows_a_large_final_command_and_the_preceding_records() {
     assert_eq!(tail.entries[0].text, "message 5");
     assert_eq!((&*tail.entries[7].title, &*tail.entries[7].text), ("Exit 0", "cargo test"));
     assert_eq!(tail.entries[8].title, "Output");
-    assert_eq!(tail.entries[8].text, "x".repeat(300) + "…");
+    assert_eq!(tail.entries[8].text, format!("…{}", "x".repeat(300)));
 }
 
 #[test]

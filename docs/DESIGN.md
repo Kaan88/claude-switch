@@ -445,11 +445,14 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   OpenCode's `run --format json` events (`text`, `reasoning`, `tool_use` with `part.state`, `error`) and Claude
   Code's `stream-json` messages (`system` init and retries, `assistant` text, thinking and tool
   calls, failed `tool_result`s, `result`) are shown as answer text, quiet tool lines and warnings.
-  Codex's `exec --json` items show agent messages, reasoning summaries, running commands and their
-  exit codes, with up to 300 characters of output plus an ellipsis. Each file change gets an
-  **Edited** line with its path and kind. Searches, to-do items, MCP calls and errors have their
-  own lines. The repeated unrecognized-setting warning is skipped. Thread and turn boundaries
-  are quiet, like OpenCode's step boundaries.
+  Codex's `exec --json` items show agent messages and reasoning summaries. A command appears once
+  on completion, with the shell wrapper removed and the exit code or **Declined** status. The
+  preview keeps the last 300 characters of output after collapsing whitespace. A leading ellipsis
+  marks omitted text. Agent messages and previews strip terminal escapes and replace control
+  characters with spaces. The job's in-flight tool shows the command while it runs. Each file
+  change gets an **Edited** line with its path and kind. Searches, final to-do list items, MCP
+  calls and errors have their own lines. Warnings about ignored unrecognized configuration
+  settings are skipped. Thread and turn boundaries are quiet, like OpenCode's step boundaries.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
 - **Cancel** (after a confirm whose Enter is Cancel): reads the job's file again, and refuses
