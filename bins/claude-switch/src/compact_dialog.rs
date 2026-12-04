@@ -37,6 +37,8 @@ const OPENCODE: u32 = 21;
 pub(crate) const DELETE_ORIGINAL: u32 = 22;
 /// The review's “More ▾”: Copy and Save as… when the footer has no room for them.
 const MORE: u32 = 23;
+/// "Open in JSON mode" (Alt+J), as on New session: a new tab's handover opens as a one-off JSON tab.
+pub(crate) const JSON_BOX: u32 = 24;
 const OPTION: u32 = 100;
 const PAGE: usize = 7;
 
@@ -113,6 +115,11 @@ pub struct Compact {
     /// The agent the session ran as (`--agent`, from its transcript's `agent-setting`): what a
     /// new tab starts as, before the Settings default (owner, 2026-12-04). In place keeps it anyway.
     session_agent: Option<String>,
+    /// "Open in JSON mode" is offered: Settings › Chat talks to Claude Code through the terminal.
+    json_offered: bool,
+    /// "Open in JSON mode" is ticked (owner, 2026-12-04): off each time the dialog opens, never
+    /// saved, and only for a handover that opens a new tab (quiet with in place).
+    json: bool,
     agents: Vec<agents::Agent>,
     agents_loaded: bool,
     agent: usize,
@@ -396,6 +403,8 @@ impl Compact {
             account,
             default_agent: st.config.compact.default_agent.clone(),
             session_agent,
+            json_offered: st.config.chat.engine() == claude_switch_core::config::ChatEngine::Terminal,
+            json: false,
             agents: Vec::new(),
             agents_loaded: false,
             agent: 0,
@@ -428,6 +437,16 @@ impl Compact {
         this.reset_agents();
         this.check_in_place(st);
         this
+    }
+
+    /// "Open in JSON mode" can be changed: offered, and the handover opens a new tab.
+    pub(super) fn json_enabled(&self) -> bool {
+        self.json_offered && !self.in_place
+    }
+
+    /// Open in CLI opens the handover's new tab in JSON mode.
+    pub(super) fn json_wanted(&self) -> bool {
+        self.json && self.json_enabled()
     }
 
     pub(super) fn check_in_place(&mut self, st: &AppState) {
@@ -658,7 +677,23 @@ impl Compact {
         self.saved = Some(saved);
         let id = request.id.clone();
         let original = self.delete_original.then(|| crate::auto_handover::stamp(&self.session.file)).flatten();
-        st.open_handover_tab(request).inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
+        let opened = if self.json_wanted() {
+            // As New session's box: a one-off JSON tab, not remembered, and the terminal with
+            // its reason when it cannot be one.
+            let refused = st.json_once_refused();
+            let mut result = Ok(());
+            st.start_json_once(now, refused, |st| {
+                result = st.open_handover_tab(request);
+                result.is_ok()
+            });
+            if let (Ok(()), Some(why)) = (&result, refused) {
+                st.toast(format!("Not in JSON mode: {why}. The handover runs through the terminal."), now);
+            }
+            result
+        } else {
+            st.open_handover_tab(request)
+        };
+        opened.inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         if self.delete_original {
             if let Some(stamp) = original
                 && let Some(job) = st.compact.launched.get_mut(&id)
@@ -719,7 +754,7 @@ impl Compact {
     /// False closes the dialog; the caller hands it to `AppState::compact_closed`, which keeps
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
-        if self.settling(now) && matches!(id, OK | OPENCODE | DELETE_ORIGINAL) {
+        if self.settling(now) && matches!(id, OK | OPENCODE | DELETE_ORIGINAL | JSON_BOX) {
             return true;
         }
         match id {
@@ -768,6 +803,9 @@ impl Compact {
             }
             DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() => {
                 self.delete_original = !self.delete_original;
+            }
+            JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
+                self.json = !self.json;
             }
             REFRESH if self.phase == Phase::Setup => self.load(st, true),
             MODEL if self.phase == Phase::Setup && self.job.is_none() => self.pick(Choice::Model, st),
@@ -833,6 +871,8 @@ impl Compact {
             return Some(AGENT);
         } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('d' | 'D')) && mods.alt && !mods.ctrl {
             return Some(DELETE_ORIGINAL);
+        } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('j' | 'J')) && mods.alt && !mods.ctrl {
+            return self.json_enabled().then_some(JSON_BOX);
         } else if self.phase == Phase::Preview && *k == KeyName::Tab && !mods.ctrl && !mods.alt {
             // From the dialog itself, Tab goes to the name field first.
             self.name_focused = !self.name_focused || self.unfocused;

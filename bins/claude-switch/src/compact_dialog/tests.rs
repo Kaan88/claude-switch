@@ -480,3 +480,29 @@ fn the_sessions_own_agent_is_kept_before_the_settings_default_and_its_loss_is_sa
     dialog.in_place = false;
     assert!(dialog.agent_note().contains("CLI-only"));
 }
+
+/// Owner, 2026-12-04: New session's one-off "Open in JSON mode" box on the handover dialog: off
+/// each time, only while Chat talks through the terminal, and quiet when it continues in place.
+#[test]
+fn the_json_box_is_offered_for_a_new_tab_only_and_starts_off() {
+    use claude_switch_core::config::ChatEngine;
+    let mut st = app();
+    st.config.chat.engine = Some(ChatEngine::Terminal);
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    dialog.apply(&mut st, Ok(Update::Preview("handover".into())));
+    assert!(dialog.json_offered && !dialog.json, "offered, off");
+    let now = Instant::now() + std::time::Duration::from_secs(5);
+    let alt = Mods { alt: true, ..Mods::default() };
+    assert_eq!(dialog.key(&KeyName::Char('j'), alt, None), Some(JSON_BOX));
+    dialog.click(&mut st, now, JSON_BOX, 0.0);
+    assert!(dialog.json_wanted());
+    dialog.in_place = true;
+    assert!(!dialog.json_enabled() && !dialog.json_wanted(), "in place: quiet and ignored");
+    assert_eq!(dialog.key(&KeyName::Char('j'), alt, None), None);
+    dialog.click(&mut st, now, JSON_BOX, 0.0);
+    assert!(dialog.json, "a quiet box does not change");
+    // On JSON, a new tab opens in JSON mode anyway: no box.
+    st.config.chat.engine = Some(ChatEngine::Json);
+    let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    assert!(!dialog.json_offered && !dialog.json_wanted());
+}

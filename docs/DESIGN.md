@@ -1298,7 +1298,12 @@ record (last one wins), and that name is preselected before the Settings default
 same way. Where the target account and folder lack it, the new chat starts as plain Claude and the
 dialog (or the command's notice) says so; the dialog's line under the choices also says that In
 OpenCode starts without it and that continuing in place keeps it with the process. JSON tabs pass
-`--agent` as the terminal does. Built-in and managed agents are not in the catalog, so they cannot be
+`--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
+box) is New session's: shown only while Settings › Chat talks to Claude Code through the terminal,
+off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
+as a one-off JSON tab through the same path (same checks, and the terminal with its reason when it
+cannot be one). With in place it is quiet ("new tab only"), and In OpenCode ignores it. The Review
+handover window after a background handover is the same dialog, so it has the box too. Built-in and managed agents are not in the catalog, so they cannot be
 the Settings default (they can still be named with `--agent`). Changing the target account
 resets to the configured default. A selected custom agent adds
 `--agent <name>` before the first-prompt separator. Discovery runs read-only from that account's

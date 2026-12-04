@@ -217,7 +217,9 @@ impl Compact {
             editor_y += h + 4.0;
         }
         self.draw_editor(d, p, Rect::new(body.x, body.y + editor_y, body.w, (body.h - 60.0 - editor_y).max(0.0)), true);
-        self.draw_delete_box(d, p, Rect::new(body.x, footer.y - 50.0, body.w, 20.0));
+        let row = Rect::new(body.x, footer.y - 50.0, body.w, 20.0);
+        let json_w = if self.json_offered { self.draw_json_box(d, p, row) } else { 0.0 };
+        self.draw_delete_box(d, p, Rect::new(row.x, row.y, (row.w - json_w).max(0.0), row.h));
         // Copy and Save as… keep the text without acting on it: their own group on the left,
         // folded into “More ▾” when the card is too narrow for both groups.
         self.more_at = d.footer_split(
@@ -232,6 +234,27 @@ impl Compact {
             &[("Copy", false, COPY), ("Save as…", false, SAVE)],
             MORE,
         );
+    }
+
+    /// "Open in JSON mode" (Alt+J) at the right of the delete box's row, as on New session; quiet
+    /// and out of the hits while the handover continues in place. The width it took, with a gap.
+    fn draw_json_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) -> f32 {
+        use mdshared_ui::check::{TICK, Tick, draw_tick};
+        let enabled = self.json_enabled();
+        let label = "Open in JSON mode  ·  Alt+J";
+        let note = if enabled { "for this opening only" } else { "new tab only" };
+        let (label_w, note_w) = (p.measure(Face::Ui, FONT, label), p.measure(Face::Ui, 12.0, note));
+        let w = TICK + 8.0 + label_w + 10.0 + note_w;
+        let x = (row.right() - w).max(row.x);
+        let tick = if enabled { Tick::new(self.json) } else { Tick::disabled(self.json) };
+        draw_tick(p, &d.pal, Rect::new(x, row.cy() - TICK / 2.0, TICK, TICK), tick);
+        let text_x = x + TICK + 8.0;
+        p.text(Face::Ui, FONT, text_x, row.cy(), label, if enabled { d.pal.text } else { d.pal.muted }, label_w);
+        p.text(Face::Ui, 12.0, text_x + label_w + 10.0, row.cy(), note, d.pal.muted, note_w);
+        if enabled {
+            d.hits.push((Rect::new(x, row.y, TICK + 8.0 + label_w, row.h), Target::Dialog(super::JSON_BOX)));
+        }
+        w + 24.0
     }
 
     /// "Delete the original session afterwards" (Alt+D), off each time the dialog opens.

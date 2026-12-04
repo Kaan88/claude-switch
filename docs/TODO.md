@@ -199,6 +199,11 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **"Open in JSON mode" on the handover dialog** (done 2026-12-04 on `s-handover`): New session's
+  one-off box on the Compact and open review (Alt+J), shown only on the terminal engine, off each
+  time, quiet with in place, ignored by In OpenCode; a new tab's handover then opens as a one-off
+  JSON tab (`start_json_once`). The Review handover window is the same dialog. Not seen opening a
+  real JSON tab (needs a Claude Code session).
 - **A manual handover keeps the session's agent** (done 2026-12-04 on `s-handover`): nothing knew
   which agent a session ran as, so a new tab started with the Settings default or plain Claude.
   Claude Code records it as an `agent-setting` transcript record (`sessions::agent_setting`); the
@@ -1064,12 +1069,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   go quiet while Shift is held; decide which by what each one opens. Remove "Open in JSON mode
   as…". Shift+double-click on a row and the New session dialog's box stay as they are. Still one-off
   and not remembered, with the same checks and fallback as now.
-- **The same "Open in JSON mode" box on the Compact and open dialog** (`compact_dialog`), as on
-  New session (08c40acf): shown only while Chat talks to Claude Code through the terminal, off each
-  time the dialog opens, never saved, footer left. It applies only when the handover opens a new
-  tab; with in place chosen it is quiet ("new tab only"), and In OpenCode ignores it. With it on,
-  the handover's new tab is a one-off JSON tab, not remembered. Check whether the Review handover
-  window that opens after a background handover shares the same Open path and should get it too.
 - **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
   limit, the session (and a running goal) should be able to carry on by itself once the limit
   resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
