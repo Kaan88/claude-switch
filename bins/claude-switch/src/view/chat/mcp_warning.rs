@@ -26,8 +26,21 @@ struct Evidence {
 #[derive(Clone, Default)]
 pub(crate) struct Knowledge(Rc<RefCell<Evidence>>);
 
+/// Claude Code's `normalizeNameForMCP`: other characters become `_`; a `claude.ai ` name also has
+/// repeated underscores collapsed and leading and trailing ones trimmed.
 fn normalized(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }).collect()
+    let flat: String =
+        s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }).collect();
+    if !s.starts_with("claude.ai ") {
+        return flat;
+    }
+    let mut out = String::with_capacity(flat.len());
+    for c in flat.chars() {
+        if c != '_' || !out.ends_with('_') {
+            out.push(c);
+        }
+    }
+    out.trim_matches('_').to_string()
 }
 
 impl Knowledge {
@@ -93,5 +106,19 @@ fn show(pane: &mut Pane, st: &StreamTab, warned: &mut bool, text: &'static str) 
     if !*warned && pane.chat.enabled && st.session.version.is_some() && !pane.model.mcp_knowledge.supported(st) {
         pane.chat.mcp_warning = Some(text);
         *warned = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_ai_names_collapse_and_trim_underscores_like_claude_code() {
+        assert_eq!(normalized("claude.ai Google Drive (beta)"), "claude_ai_Google_Drive_beta");
+        assert_eq!(normalized("claude.ai  A!!B "), "claude_ai_A_B");
+        // Other servers keep every underscore.
+        assert_eq!(normalized("my server!"), "my_server_");
+        assert_eq!(normalized("a__b"), "a__b");
     }
 }

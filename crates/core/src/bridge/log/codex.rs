@@ -214,6 +214,11 @@ fn line(value: &str, limit: usize) -> String {
     display_chars(value, false).take(limit).collect()
 }
 
+/// Combining marks, joiners and variation selectors, which belong to the character before them.
+fn continues_grapheme(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36F}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}')
+}
+
 /// Keep the final 300 characters after squeezing whitespace, even for multi-MiB output.
 fn output_tail(value: &str) -> String {
     const LIMIT: usize = 300;
@@ -234,7 +239,8 @@ fn output_tail(value: &str) -> String {
         }
         space = false;
     }
-    if truncated && tail.front() == Some(&' ') {
+    // The cut may have taken the base of a grapheme: do not begin with what only goes onto one.
+    while truncated && tail.front().is_some_and(|&c| c == ' ' || continues_grapheme(c)) {
         tail.pop_front();
     }
     truncated.then_some('…').into_iter().chain(tail).collect()

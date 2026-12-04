@@ -61,6 +61,13 @@ fn initial_offset(file: &mut File, len: u64) -> io::Result<(u64, bool)> {
             if byte == b'\n' {
                 let boundary = start + i as u64 + 1;
                 if boundary <= nominal {
+                    if aligned.is_none() && complete >= RECORDS && nominal - boundary >= START {
+                        // The record across the window start is longer than the window itself and
+                        // eight records follow it: begin after it rather than read it whole.
+                        if let Some(after) = records_after_window(file, nominal, len, RECORDS)? {
+                            return Ok((after, false));
+                        }
+                    }
                     aligned = Some(boundary);
                     if complete >= RECORDS {
                         return Ok((boundary, false));
@@ -73,6 +80,33 @@ fn initial_offset(file: &mut File, len: u64) -> io::Result<(u64, bool)> {
         end = if complete >= RECORDS { start.min(nominal) } else { start };
     }
     if floor == 0 { Ok((0, false)) } else { Ok(aligned.map_or((nominal, true), |offset| (offset, false))) }
+}
+
+/// The first record boundary after `nominal`, when at least `records` complete records follow it.
+fn records_after_window(file: &mut File, nominal: u64, len: u64, records: usize) -> io::Result<Option<u64>> {
+    let mut chunk = vec![0; 64 * 1024];
+    let mut at = nominal;
+    let mut first = None;
+    let mut seen = 0;
+    while at < len {
+        let n = chunk.len().min((len - at) as usize);
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut chunk[..n])?;
+        for (i, &byte) in chunk[..n].iter().enumerate() {
+            if byte == b'\n' {
+                if first.is_none() {
+                    first = Some(at + i as u64 + 1);
+                } else {
+                    seen += 1;
+                    if seen >= records {
+                        return Ok(first);
+                    }
+                }
+            }
+        }
+        at += n as u64;
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

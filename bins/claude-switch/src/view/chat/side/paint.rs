@@ -418,8 +418,12 @@ impl Details {
                             let index = f.model.agents.len() + i;
                             let hot = button(r, index, Part::Expand);
                             // The name keeps its shortcut. The chevron and the details toggle the card.
-                            let title =
-                                Rect::new(r.x + agent_card::INSET, r.y, r.w - agent_card::INSET, agent_card::HEAD);
+                            let title = Rect::new(
+                                r.x + agent_card::ARROW_HIT,
+                                r.y,
+                                r.w - agent_card::ARROW_HIT,
+                                agent_card::HEAD,
+                            );
                             (true, button(title, index, Part::Open) || hot)
                         }
                         Entry::Flow { .. } => (false, button(r, 0, Part::Expand)),
@@ -676,10 +680,10 @@ impl Details {
                         }
                         Entry::Mcp(index) => {
                             let Some(task) = f.model.mcp_tasks.get(index) else { continue };
-                            let key = Key::Mcp(task.id.clone());
-                            let expanded = self.expanded.contains(&key);
+                            let expanded = self.is_open(|k| matches!(k, Key::Mcp(id) if *id == task.id));
                             out.push(h, Line::Agent(i, expanded));
                             if expanded {
+                                let key = Key::Mcp(task.id.clone());
                                 let body = cached.body.get_or_init(|| {
                                     let text = super::extra::mcp_text(task, f.model.mcp_running(task));
                                     TextLayout::new(&text, palette, scale, width, BODY_SIZE, None, false)
@@ -695,7 +699,7 @@ impl Details {
                         }
                         Entry::Flow { at, index } => {
                             let Some(run) = f.model.workflows.get(index).filter(|run| run.at == at) else { continue };
-                            let expanded = self.expanded.contains(&Key::Workflow(run.run_id.clone()));
+                            let expanded = self.workflow_open(&run.run_id);
                             out.push(h, Line::Flow(at, Box::new(Line::Agent(i, expanded))));
                             if expanded {
                                 self.flow_body(out, p, f, width, run);

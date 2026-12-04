@@ -416,6 +416,11 @@ fn mcp_tasks_are_cards_among_the_agents() {
     {
         assert_eq!(*target, Target::Chat(Control::Detail(hit(model, Side::Agents, i, part))));
     }
+    assert_eq!(
+        hits[1].0.x - hits[0].0.x,
+        crate::view::agent_card::ARROW_HIT,
+        "a click this far from the card's edge still expands it, the name opens after it"
+    );
     let shells = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Shells, model, demo.cwd(), None);
     assert!(
         details.draw(&mut Painter::new(&mut Bitmap::new(280, 500), &mut Gfx::new(), 1.0), &DARK, shells).is_empty(),
@@ -779,4 +784,57 @@ fn an_mcp_task_of_a_claude_code_that_is_gone_is_not_reported_running() {
     m.set_agent_parent(Parent::Exited);
     assert!(!m.mcp_running(&task));
     assert_eq!(crate::view::agent_card::mcp_status(&task, false).why, "Not reported");
+}
+
+#[test]
+fn the_agent_timer_area_is_the_panel_in_chat_and_the_session_page_without_it() {
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
+    let session = Rect::new(500.0, 0.0, 300.0, 400.0);
+    pane.chat.layout.side = Rect::new(0.0, 0.0, 280.0, 500.0);
+    pane.chat.side = Side::Agents;
+    // Nothing with a timer was painted: no area, wherever it is.
+    assert_eq!(pane.chat.agent_timer_area(Some(Side::Agents), session), None);
+    pane.chat.details.visible_agent_timer = true;
+    pane.chat.enabled = true;
+    assert_eq!(pane.chat.agent_timer_area(None, session), Some(pane.chat.layout.side));
+    pane.chat.side = Side::Tasks;
+    assert_eq!(pane.chat.agent_timer_area(None, session), None, "another page of Chat's panel");
+    // The Session view: its own page and area.
+    pane.chat.enabled = false;
+    assert_eq!(pane.chat.agent_timer_area(Some(Side::Agents), session), Some(session));
+    assert_eq!(pane.chat.agent_timer_area(Some(Side::Tasks), session), None);
+}
+
+#[test]
+fn a_scrollbar_drag_does_not_survive_hiding_the_panel_and_a_track_click_closes_popups() {
+    use crate::view::chat::readme_shots::{Size, chat_window, frame_at};
+    use mdshared_ui::anim::Animator;
+    use std::time::Instant;
+
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let (mut app, _) = chat_window(true, &demo);
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    pane.model.tasks =
+        (0..100).map(|i| Task { content: format!("Task {i}"), status: TaskStatus::Pending, rewound: false }).collect();
+    pane.chat.side = Side::Tasks;
+    pane.chat.side_picked = true;
+    frame_at(&mut app, &mut Animator::new(), Instant::now(), Size { w: 1000.0, h: 620.0, scale: 1.0 });
+    let target = Target::Chat(Control::DetailScroll);
+    let track = app.hits.iter().find(|(_, t)| *t == target).unwrap().0;
+    fn chat(app: &mut AppState) -> &mut crate::view::chat::Chat {
+        &mut app.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat
+    }
+    chat(&mut app).commands.open = true;
+    assert!(app.detail_scroll_press(Some(target), track.cx(), track.y + 1.0));
+    assert!(!chat(&mut app).commands.open, "a click on the panel's scrollbar closes the slash picker");
+    // A drag ended by something else than the mouse is let go, and the editor's own drag with it.
+    chat(&mut app).editor_drag = true;
+    assert!(chat(&mut app).details.grab.is_some());
+    assert!(app.chat_end_drag(None));
+    assert!(!chat(&mut app).editor_drag && chat(&mut app).details.grab.is_none());
+    assert!(app.detail_scroll_press(Some(target), track.cx(), track.y + 1.0));
+    chat(&mut app).details.hide_scrollbar();
+    assert_eq!(app.chat_move(track.cx(), track.bottom()), None, "no grab is left to drag");
 }

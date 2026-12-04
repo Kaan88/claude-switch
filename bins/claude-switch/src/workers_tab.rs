@@ -55,6 +55,8 @@ pub struct WorkersTab {
     details_scroll: f32,
     details_max: f32,
     output: Option<Output>,
+    /// The window's wake, kept from the last poll for reads started between polls.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     cancel: Option<(String, Job<Result<Ended, Refused>>)>,
     /// What the last cancel did, for the job it was for.
     notice: Option<(String, Severity, &'static str, String)>,
@@ -88,12 +90,23 @@ struct Output {
     heights: VecDeque<f32>,
     first: u64,
     resets: u64,
+    /// Reads in a row that did not return their tail (a panic), and the polls still to let go by
+    /// before the next try.
+    failures: u32,
+    wait: u32,
+    /// The last read left more of the file than it took: read again at once.
+    behind: bool,
     width: f32,
     cut: bool,
     area: Rect,
     offset: f32,
     max: f32,
     follow: bool,
+}
+
+/// Polls to skip after the `failures`th failed read in a row.
+fn backoff(failures: u32) -> u32 {
+    (1u32 << failures.saturating_sub(1).min(5)).min(30)
 }
 
 impl Output {
@@ -111,6 +124,9 @@ impl Output {
             heights: VecDeque::new(),
             first: 0,
             resets: 0,
+            failures: 0,
+            wait: 0,
+            behind: false,
             width: 0.0,
             cut: false,
             area: Rect::default(),
@@ -122,6 +138,10 @@ impl Output {
 
     /// Starts a read of what was appended, unless one runs.
     fn read(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        if self.tail.is_some() && self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
         let Some(mut tail) = self.tail.take() else { return };
         match Job::start(wake, move |_, _| {
             let result = tail.read();
@@ -129,8 +149,18 @@ impl Output {
             (tail, result, behind)
         }) {
             Ok(job) => self.reading = Some(job),
-            Err(e) => self.restart(e.to_string()),
+            Err(e) => {
+                self.failed();
+                self.restart(e.to_string());
+            }
         }
+    }
+
+    /// A read that did not return: the next ones wait 1, 2, 4 ... up to 30 polls, so that a read
+    /// that panics every time does not repeat the whole cold read each second.
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.wait = backoff(self.failures);
     }
 
     /// A worker that did not return its tail also lost its push numbers and measured rows.
@@ -152,6 +182,7 @@ impl Output {
         let read = job.take();
         self.reading = None;
         let Some((tail, result, behind)) = read else {
+            self.failed();
             self.restart("The output read did not finish.".into());
             return true;
         };
@@ -161,6 +192,9 @@ impl Output {
             Err(e) if e.kind() == io::ErrorKind::NotFound => "No output yet.".into(),
             Err(e) => e.to_string(),
         };
+        self.failures = 0;
+        self.wait = 0;
+        self.behind = behind;
         let changed = matches!(result, Ok(true)) || message != self.empty_message;
         self.empty_message = message;
         if matches!(result, Ok(true)) {
@@ -240,6 +274,7 @@ impl WorkersTab {
 
     /// Reads the folder and the shown output again (each unless a read runs).
     pub fn poll(&mut self, wake: impl Fn() + Send + Sync + Clone + 'static) {
+        self.wake = Some(Arc::new(wake.clone()));
         if self.scan.is_none() {
             let (dir, scanner, demo) = (self.dir.clone(), self.scanner.clone(), self.demo.is_some());
             self.scan = Job::start(wake.clone(), move |_, _| {
@@ -281,6 +316,12 @@ impl WorkersTab {
         }
         if let Some(output) = &mut self.output {
             changed |= output.take();
+            // More of the log waits: do not leave it to the next tick of the feed timer.
+            if output.behind
+                && let Some(wake) = self.wake.clone()
+            {
+                output.read(move || wake());
+            }
         }
         if let Some((id, job)) = self.cancel.as_ref().filter(|(_, j)| !j.running()) {
             let id = id.clone();
