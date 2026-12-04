@@ -1010,14 +1010,16 @@ as the second account, Windows Terminal, the desktop hand-over.
   or growing only, until it is answered), so a click lands where the user aimed. Find what changes
   the height between parts or after a choice (previews on and off, the "Chat about this" row, the
   denials line, the density fit in `question::place`).
-- **A JSON tab's model chip does not follow the chosen model** (owner's screenshot, 2026-12-04, a
-  new session in JSON mode): the user chose a model with `/model`; the conversation shows
-  "/model opus Set model to `Opus 5.5` for this session only", but the chip still reads "Fable".
-  The chip must show the model the session runs on after a `/model` (typed, from the menu or the
-  picker) and after `set_model`. Check what the JSON tab reads the model from (`init.model`,
-  `system/status`, the `set_model` reply, the local command's output) and whether a new session's
-  chip only takes the model from `init` at start. Also check that the choice made in the picker
-  before the first message reaches the session (and the chip) at all.
+- **The model chip does not follow the chosen model, in JSON and terminal tabs** (owner's
+  screenshot, 2026-12-04, a new session in JSON mode; the owner then saw the same in terminal
+  mode): the user chose a model with `/model`; the conversation shows "/model opus Set model to
+  `Opus 5.5` for this session only", but the chip still reads "Fable". The chip must show the model
+  the session runs on after a `/model` (typed, from the menu or the picker) and, in a JSON tab,
+  after `set_model`. Check what each engine reads the model from (JSON: `init.model`,
+  `system/status`, the `set_model` reply, the local command's output; terminal: the transcript's
+  assistant records, the `/model` local command output, the screen) and whether a new session's
+  chip takes the model only once at start or only from the first assistant reply. Also check that
+  the choice made in the picker before the first message reaches the session (and the chip) at all.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
