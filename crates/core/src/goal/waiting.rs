@@ -61,17 +61,27 @@ fn compound(word: &str) -> Option<u64> {
 /// Also "40-minute", "30+ min", "1h30m" and "an hour".
 fn duration(reason: &str) -> Option<Duration> {
     const TRAIL: [char; 7] = ['.', ',', ';', '!', '?', ')', ']'];
-    let mut words = reason.split_whitespace().peekable();
-    while let Some(word) = words.next() {
+    let all: Vec<&str> = reason.split_whitespace().collect();
+    let lower = |i: usize| all.get(i).map(|w| w.trim_end_matches(TRAIL).to_ascii_lowercase()).unwrap_or_default();
+    let mut words = all.iter().copied().enumerate().peekable();
+    while let Some((i, word)) = words.next() {
         let word = word.trim_start_matches(['~', '(', '[']);
         if word.eq_ignore_ascii_case("a") || word.eq_ignore_ascii_case("an") {
-            let next = words.peek().copied().unwrap_or("").trim_end_matches(TRAIL);
-            if next.len() > 1
-                && let Some(seconds) = unit_seconds(next)
-            {
-                return Some(Duration::from_secs(seconds));
-            }
-            continue;
+            // After an article only a minute or an hour ("a second reviewer" is no duration):
+            // "half an hour" is 30 minutes, "an hour and a half" 90.
+            let seconds = match lower(i + 1).as_str() {
+                "minute" => 60,
+                "hour" => 3600,
+                _ => continue,
+            };
+            let seconds = if i > 0 && lower(i - 1) == "half" {
+                seconds / 2
+            } else if (lower(i + 2), lower(i + 3), lower(i + 4)) == ("and".into(), "a".into(), "half".into()) {
+                seconds * 3 / 2
+            } else {
+                seconds
+            };
+            return Some(Duration::from_secs(seconds));
         }
         let digits = word.bytes().take_while(u8::is_ascii_digit).count();
         let Ok(n @ 1..) = word[..digits].parse::<u32>() else { continue };
@@ -83,7 +93,7 @@ fn duration(reason: &str) -> Option<Duration> {
         }
         let attached = attached.strip_prefix(['-', '+']).filter(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
         let unit = match attached.unwrap_or(&word[digits..]) {
-            "" => words.peek().copied().unwrap_or(""),
+            "" => words.peek().map_or("", |(_, w)| *w),
             attached => attached,
         }
         .trim_end_matches(TRAIL);
@@ -173,6 +183,9 @@ mod tests {
             ("a 40-minute build", 2400),
             ("an hour", 3600),
             ("about an hour.", 3600),
+            ("half an hour", 1800),
+            ("an hour and a half", 5400),
+            ("a minute or two", 60),
             ("1h30m", 5400),
             ("CI (1h30m)", 5400),
             ("30+ min", 1800),
@@ -199,6 +212,8 @@ mod tests {
             "a h",
             "5–10 minutes",
             "1h30x",
+            "a second reviewer",
+            "a few seconds",
         ] {
             assert_eq!(duration(reason), None, "{reason}");
         }

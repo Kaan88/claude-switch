@@ -1896,7 +1896,14 @@ report starts one) leaves the wait and its two-minute pause clock running instea
 them again. While work is open, the Stop hook's ask takes only an answer that ends with the
 marker as the note; an unmarked one ("waiting for X") makes Switch ask again the usual way. A
 kept note is dropped once a user prompt starts a turn after the note's own turn: hours of the
-user's own work never end in a roll on an old note.
+user's own work never end in a roll on an old note. Only a message the user typed counts, not a
+slash command's record (Switch's own `/rename` included), and only a note the agent wrote: a
+"no note" left by an ask that timed out is never dropped this way. The drop happens before the
+sample is decided, so that sample asks for a note rather than rolling without one. While Switch
+does not yet know whether work is open (still scanning), a hook answer without the marker waits
+and the hook's ask is kept; an unreadable journal counts as open work. A composer ask waiting
+for jobs keeps its first time, so its card's clock runs on and the ask's time limit ends it. The
+back-off of rebuilds for job reports starts again once no job is left to report.
 
 ### Continuing in place
 
@@ -2464,7 +2471,12 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   background line shows. Monitors are counted from the root conversation whatever is selected (a
   subagent shown in Chat hides none), and while a carried transcript’s monitors are still being
   read the line shows the two-hour time the check already uses; a reader that keeps failing
-  stops that wait at its error rather than holding sleep and the nudge for good. It can wake Claude on its next event, so Switch defers the timed
+  stops that wait when a poll fails (not on other commands' errors) rather than holding sleep
+  and the nudge for good. A /resume'd transcript with a carried monitor is read again only over
+  its last 4 MB for that monitor's report: a report further back is missed and the monitor
+  stays open until it ends or expires (accepted, against rereading a whole long session while
+  Scanning holds reminders and the rollover). A due check held by a Stop hook says “held: a Stop
+  hook”; a deadline already past gets its date, never a weekday. It can wake Claude on its next event, so Switch defers the timed
   check until the later of the ordinary deadline and two hours after the latest WAITING answer.
   A WAITING answer after a nudge starts its own two-hour window. The usual send gates still apply, including
   the Off setting and other open work. If the last monitor ends first, the ordinary nudge

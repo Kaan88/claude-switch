@@ -241,6 +241,9 @@ enum Event {
     Markdown(u64, u64, io::Result<Document>),
     ShellTail(u64, ItemId, Option<Vec<String>>),
     Error(Option<String>),
+    /// A poll failed: the carried monitors may never settle (other commands' errors say nothing
+    /// about them).
+    PollFailed,
 }
 
 /// What the task row can say about a recorded plan in this session.
@@ -388,10 +391,14 @@ impl Model {
             };
             let mut error = None;
             for command in commands {
-                if matches!(command, Command::Poll) {
+                let poll = matches!(command, Command::Poll);
+                if poll {
                     queued.store(false, Ordering::Release);
                 }
                 let result = worker.run(command);
+                if poll && result.is_err() && events.send(Event::PollFailed).is_err() {
+                    break;
+                }
                 let new_error = result.as_ref().err().map(ToString::to_string);
                 let mut changed = false;
                 if let Ok(Some(event)) = result {
@@ -600,12 +607,14 @@ impl Model {
                     self.shell_tails.insert(id, lines);
                 }
                 Event::ShellTail(..) => continue,
-                Event::Error(e) => {
-                    // A worker that keeps failing never settles the carried monitors: do not
-                    // hold sleep and the nudge on them for good.
-                    if e.is_some() {
-                        self.awaiting_monitors = false;
+                // A poll that fails never settles the carried monitors: do not hold sleep and the
+                // nudge on them for good.
+                Event::PollFailed => {
+                    if !std::mem::replace(&mut self.awaiting_monitors, false) {
+                        continue;
                     }
+                }
+                Event::Error(e) => {
                     self.error = e;
                     self.revision += 1;
                 }
@@ -1254,6 +1263,20 @@ mod tests {
         assert_eq!(send(&mut model, Some(vec![ended]), None), 1, "the MCP task's end");
         let over = WorkflowRun { end: Some(WorkflowEnd::Completed), ..run };
         assert_eq!(send(&mut model, None, Some(vec![over])), 0, "the workflow's end");
+    }
+
+    #[test]
+    fn only_a_failed_poll_ends_the_wait_for_carried_monitors() {
+        let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});
+        let (tx, rx) = mpsc::channel();
+        model.rx = rx;
+        model.awaiting_monitors = true;
+        tx.send(Event::Error(Some("Could not open a picture".into()))).unwrap();
+        model.collect();
+        assert!(model.awaiting_monitors, "another command's error");
+        tx.send(Event::PollFailed).unwrap();
+        model.collect();
+        assert!(!model.awaiting_monitors);
     }
 
     #[test]

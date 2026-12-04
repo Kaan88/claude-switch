@@ -35,6 +35,9 @@ pub struct ChatInfo {
     pub generation: u64,
     pub latest: Option<(u64, Phase)>,
     pub prompt: Option<u64>,
+    /// The latest prompt that is not a slash command's record (`<command-name>`): what the user
+    /// typed as a message.
+    pub message_prompt: Option<u64>,
     /// The newest incoming delivery that starts its own turn, not a prompt the user typed.
     pub delivery: Option<u64>,
     pub(super) boundaries: BTreeMap<u64, TurnBoundary>,
@@ -1031,5 +1034,20 @@ mod tests {
         assert!(!r("<local-command-stdout>Session renamed to: A b c</local-command-stdout>", "A b"));
         assert!(!r("<local-command-stderr>Session renamed to: A b</local-command-stderr>", "A b"));
         assert!(!r("Session renamed to: A b", "A b"));
+    }
+
+    #[test]
+    fn a_slash_command_is_a_prompt_but_not_a_typed_message() {
+        use super::super::Reader;
+        let dir = crate::util::testing::TempDir::new("chat-message-prompt");
+        let path = dir.0.join("chat.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "{}", json!({"type":"user","message":{"content":"Carry on"}})).unwrap();
+        let typed = std::fs::metadata(&path).unwrap().len();
+        writeln!(file, "{}", json!({"type":"user","message":{"content":"<command-name>/rename</command-name><command-args>Next</command-args>"}})).unwrap();
+        drop(file);
+        let chat = Reader::open(&path, 8192).unwrap().chat();
+        assert_eq!(chat.message_prompt, Some(0));
+        assert_eq!(chat.prompt, Some(typed), "the command is still the latest prompt");
     }
 }

@@ -94,7 +94,7 @@ fn when(at: mdshared_app::fmt::Civil, today: mdshared_app::fmt::Civil, days_ahea
     let hm = format!("{:02}:{:02}", at.hour, at.minute);
     if (at.year, at.month, at.day) == (today.year, today.month, today.day) {
         hm
-    } else if (0..7).contains(&days_ahead) {
+    } else if (1..7).contains(&days_ahead) {
         format!("{} {hm}", WEEKDAYS[usize::from(at.weekday % 7)])
     } else {
         format!("{} {} {hm}", MONTHS[usize::from(at.month.clamp(1, 12) - 1)], at.day)
@@ -103,7 +103,9 @@ fn when(at: mdshared_app::fmt::Civil, today: mdshared_app::fmt::Civil, days_ahea
 
 /// The nudge's time in local time, with the weekday or date when it is not today.
 fn nudge_time(at: i64, wall: i64) -> String {
-    when(crate::local_clock::at(at), crate::local_clock::at(wall), at.saturating_sub(wall).div_euclid(86_400) + 1)
+    // Only a time ahead gets a weekday: one already past (held, or yesterday's) gets its date.
+    let days_ahead = if at >= wall { (at - wall) / 86_400 + 1 } else { -1 };
+    when(crate::local_clock::at(at), crate::local_clock::at(wall), days_ahead)
 }
 
 /// What the goal line needs besides the goal: the wall clock now and the monitors that may wake
@@ -1091,6 +1093,7 @@ impl Tab {
     pub(crate) fn drop_rollover_note(&mut self, now: Instant) -> bool {
         use crate::auto_handover::Note;
         let Some(note) = self.auto.note.take() else { return false };
+        self.auto.note_turn = None;
         if matches!(note, Note::Sending { .. })
             && let Some(pane) = self.pane.as_mut()
         {
@@ -1494,6 +1497,7 @@ impl AppState {
             // It could not be sent in time (Chat off, a draft left in the box, the window busy):
             // the rollover goes on without a note, as the fixed mode would have (review F5).
             tab.auto.note = Some(Note::Ready { session, note: None, elapsed: None });
+            tab.auto.note_turn = None;
             tab.auto.stamp_again();
             return true;
         }
@@ -1503,7 +1507,8 @@ impl AppState {
         let Some(pane) = &tab.pane else { return false };
         // The ask belongs in the main conversation. Only a new process must also wait for jobs.
         if pane.model.agent.is_some() || new_tab && rollover_ask_waits_for_jobs(tab) {
-            tab.auto.note = Some(Note::Ask { session, percent, since: now });
+            // Its first time kept: the card's clock, and `ASK_WAIT` ends this wait too.
+            tab.auto.note = Some(Note::Ask { session, percent, since });
             return false;
         }
         let tab = self.tabs.get(id).unwrap();

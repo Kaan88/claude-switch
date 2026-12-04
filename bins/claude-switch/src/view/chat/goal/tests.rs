@@ -4353,6 +4353,12 @@ fn a_nudge_time_names_the_day_when_it_is_not_today() {
     assert_eq!(when(day(6, 6), day(4, 4), 2), "Sun 04:19");
     assert_eq!(when(day(12, 5), day(4, 4), 8), "Dec 12 04:19");
     assert_eq!(when(day(3, 3), day(4, 4), -1), "Dec 3 04:19", "a past day is no weekday ahead");
+    // From the clock: yesterday's deadline is a date, earlier today stays a time.
+    let wall = 1_796_000_000;
+    let yesterday = nudge_time(wall - 86_400, wall);
+    assert!(!WEEKDAYS.iter().any(|d| yesterday.starts_with(d)), "{yesterday}");
+    assert!(nudge_time(wall - 86_400, wall).contains(' '), "a date");
+    assert_eq!(nudge_time(wall - 60, wall).len(), 5, "earlier today: only the time");
 }
 
 #[test]

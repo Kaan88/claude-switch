@@ -54,7 +54,7 @@ pub struct TabAuto {
     pub managed: bool,
     /// Where the turn that gave the kept note started: a user prompt recorded past it drops the
     /// note (hours of the user's own work must not end in a roll on an old note).
-    note_turn: Option<u64>,
+    pub(crate) note_turn: Option<u64>,
     stamp: Option<Stamp>,
     background: Option<Waiting>,
     attachment: Option<Attachment>,
@@ -762,10 +762,12 @@ impl TabAuto {
         self.attachment = Some(Attachment { session: session.to_owned(), floor: floor(), file });
         self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
         self.job_retry = JobRetry::Ordinary;
+        self.job_rebuilds = None;
         self.stamp = None;
         self.background = None;
         if matches!(&self.note, Some(Note::Ready { session: of, .. }) if of != session) {
             self.note = None;
+            self.note_turn = None;
         }
         // An in-flight poll for the session we left must not update the new cursor.
         self.background_cursor = Arc::new(Mutex::new(cursor));
@@ -845,6 +847,10 @@ impl TabAuto {
                 return BackgroundGate::Wait;
             }
             self.job_retry = if jobs_may_report { JobRetry::JobsMayReport } else { JobRetry::Ordinary };
+            if !jobs_may_report {
+                // No job left to report: the next rebuild for reports starts the back-off afresh.
+                self.job_rebuilds = None;
+            }
             return BackgroundGate::Clear;
         };
         if self.background_status(Some(session)).is_none() {
@@ -1362,10 +1368,15 @@ fn drop_stale_note(
     (automatic, now): (bool, Instant),
 ) -> bool {
     let stale = !automatic || !band.has_room() || *decided == rollover::Decision::Wait && sample.context < band.open;
-    // A user prompt that started a turn after the note's own turn: the note is old news.
-    let overtaken = matches!(tab.auto.note, Some(Note::Ready { .. }))
-        && tab.auto.note_turn.zip(sample.prompt).is_some_and(|(note, prompt)| prompt > note);
-    (stale || overtaken) && tab.drop_rollover_note(now)
+    stale && tab.drop_rollover_note(now)
+}
+
+/// A kept note that a message the user typed (not a slash command) has overtaken: a turn started
+/// after the note's own. Only a note the agent wrote; a "no note" (the ask timed out) never is,
+/// or the ask would go again for ever.
+fn overtaken(tab: &crate::tabs::Tab, sample: &Sample) -> bool {
+    matches!(&tab.auto.note, Some(Note::Ready { session, note: Some(_), .. }) if *session == sample.session)
+        && tab.auto.note_turn.zip(sample.prompt).is_some_and(|(note, prompt)| prompt > note)
 }
 
 /// The notice, once per tab, that the agent mode is chosen but this tab's window is too small for
@@ -1437,7 +1448,7 @@ fn answered(
     let hook_answered = answer.as_ref().zip(fed_back).is_some_and(|((at, _), fed)| *at > fed);
     let answer = answer.filter(|(at, _)| *at >= floor).map(|(_, text)| text);
     let turn = chat.prompt.max(chat.delivery);
-    let prompt = chat.prompt;
+    let prompt = chat.message_prompt;
     Some(Answered { context: chat.context?, model: chat.model, ended, answer, turn, prompt, hook_answered, sent_back })
 }
 
@@ -1475,9 +1486,15 @@ fn rollover_due(
             None if hook_asked && sample.ended => {
                 // Its note is taken: should the session go on (a failed rollover), a later
                 // threshold may ask again and force again (verification V1-N3).
-                tab.auto.hook_ask = None;
                 let marked = sample.answer.as_deref().and_then(rollover::marker);
-                if marked.is_none() && matches!(sample.background, Background::Open(_)) {
+                if marked.is_none() && matches!(sample.background, Background::Scanning | Background::Unchecked) {
+                    // Not known yet whether work is open: look again, the hook's ask still pending.
+                    tab.auto.stamp = None;
+                    return (None, false);
+                }
+                tab.auto.hook_ask = None;
+                // Unreadable is treated as open: it may never become readable, so it is not waited on.
+                if marked.is_none() && matches!(sample.background, Background::Open(_) | Background::Unreadable) {
                     // While work is open an unmarked answer ("waiting for X") is no note: it would
                     // never be asked for again. Ask the usual way instead.
                     tab.auto.note = Some(Note::Ask { session, percent, since: now });
@@ -1956,6 +1973,10 @@ impl AppState {
             }
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
                 tab.drop_rollover_note(now);
+            }
+            // Before anything reads the note: an overtaken one is gone for this sample's decision.
+            if overtaken(tab, &sample) {
+                changed |= tab.drop_rollover_note(now);
             }
             sample.note_received = automatic && tab.auto.has_note(&sample.session);
             let calm = quiet(&sample.stamp, self.compact.jobs.typed, self.config.compact.quiet(), now);
@@ -2833,16 +2854,7 @@ mod tests {
         let open = Background::Open(BackgroundWork::Shell);
         for (background, answer, ready) in [
             (open, "Waiting for the CI shell.", false),
-            (
-                open,
-                &format!(
-                    "Done so far.
-
-{}",
-                    rollover::MARKER
-                )[..],
-                true,
-            ),
+            (open, &format!("Done so far.\n\n{}", rollover::MARKER)[..], true),
             (Background::Clear, "Done so far, next the docs.", true),
         ] {
             tab.auto.note = None;
@@ -2862,17 +2874,50 @@ mod tests {
         let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
         let id = st.tabs.open(new, Term::empty((8, 4)));
         let tab = st.tabs.get_mut(id).unwrap();
-        let band = rollover::band(1_000_000, 500_000);
-        assert!(band.has_room());
-        let roll = rollover::Decision::Roll { percent: 80, note: None };
+        let prefs = compact::Preferences {
+            auto: AutoHandover::Automatic,
+            trigger: rollover::Mode::Agent,
+            auto_percent: Some(50),
+            ..Default::default()
+        };
         let now = Instant::now();
-        let noted = Sample { turn: Some(100), prompt: Some(100), answer: Some("Note".into()), ..sample(480_000, true) };
+        let noted = Sample { turn: Some(100), prompt: Some(100), answer: Some("Note".into()), ..sample(190_000, true) };
         tab.auto.receive_note(&noted, Some("Note".into()), now);
         for (prompt, dropped) in [(Some(100), false), (None, false), (Some(150), true)] {
-            let later = Sample { turn: Some(200), prompt, ..sample(480_000, true) };
-            assert_eq!(drop_stale_note(tab, &later, &roll, &band, (true, now)), dropped, "{prompt:?}");
+            let later = Sample { turn: Some(200), prompt, answer: Some("Done.".into()), ..sample(190_000, true) };
+            assert_eq!(overtaken(tab, &later), dropped, "{prompt:?}");
+            if dropped {
+                // Dropped before the sample is decided: no roll on the old note, the note is asked.
+                assert!(tab.drop_rollover_note(now));
+                let mut later = later;
+                later.note_received = tab.auto.has_note("s");
+                let decided = decision(&later, &prefs, &Limits::default(), &tab.auto.chain, (now, false));
+                assert!(matches!(decided, rollover::Decision::AskNote { .. }), "{decided:?}");
+                assert_eq!(tab.auto.note_turn, None);
+            }
         }
-        assert!(tab.auto.note.is_none());
+        // "No note" (the ask timed out) is never overtaken, or the ask would go again for ever.
+        tab.auto.note = Some(Note::Ready { session: "s".into(), note: None, elapsed: None });
+        tab.auto.note_turn = Some(100);
+        assert!(!overtaken(tab, &Sample { prompt: Some(500), ..sample(190_000, true) }));
+    }
+
+    #[test]
+    fn a_hook_answer_waits_while_switch_does_not_know_yet_whether_work_is_open() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.auto.hook_ask = Some("s".into());
+        let s = Sample {
+            background: Background::Scanning,
+            answer: Some("Waiting for CI.".into()),
+            ..sample(480_000, true)
+        };
+        let ask = rollover::Decision::AskNote { percent: 80 };
+        assert_eq!(rollover_due(tab, &s, ask, (true, true), Instant::now()), (None, false));
+        assert!(tab.auto.note.is_none() && tab.auto.hook_ask.is_some(), "the hook's ask is not used up");
     }
 
     #[test]
@@ -3326,6 +3371,7 @@ ROLLOVER: READY",
             answer: Some("Writer next.".into()),
             turn: Some(10),
             hook_answered: true,
+            background: Background::Clear,
             ..sample(410_000, true)
         };
         let due = rollover::Decision::AskNote { percent: 41 };
@@ -4053,6 +4099,17 @@ ROLLOVER: READY",
             assert_eq!(st.auto_job_retry_until(tab), Some(now + Duration::from_secs(wait)), "{session}");
             assert_eq!(st.auto_retries(tab), 0, "no paid retry is counted");
         }
+        // Once no job is left to report, the back-off starts afresh.
+        let t = st.tabs.get_mut(tab).unwrap();
+        assert_eq!(t.auto.wait_for_background("t", Background::Clear, true, now), BackgroundGate::Wait);
+        assert_eq!(
+            t.auto.wait_for_background("t", Background::Clear, true, now + JOB_RETRY_MAX),
+            BackgroundGate::Clear
+        );
+        t.auto.done = Some("t".into());
+        t.auto.job_retry = JobRetry::JobsMayReport;
+        assert!(st.auto_retry_changed(tab, "t", now));
+        assert_eq!(st.auto_job_retry_until(tab), Some(now + Duration::from_secs(30)));
     }
 
     #[test]

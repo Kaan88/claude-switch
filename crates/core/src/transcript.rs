@@ -489,6 +489,8 @@ impl Reader {
                 matches!(item.kind, ItemKind::Prompt { synthetic: false, queued: false, .. }).then_some(id.offset)
             });
         }
+        // A rewound message no longer counts as the latest typed one (none earlier is looked for).
+        info.message_prompt = info.message_prompt.filter(|&at| !self.view.active.hides(at));
         info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
         info.closed_at = info.closed_at.filter(|&at| !self.view.active.hides(at));
         info.delivery = info.delivery.filter(|at| !self.view.active.hides(*at));
@@ -1187,6 +1189,10 @@ impl View {
                             self.chat.local_clear = Some(self.chat.local_clear.map_or(offset, |old| old.max(offset)));
                         }
                         self.chat.prompt = Some(self.chat.prompt.map_or(offset, |old| old.max(offset)));
+                        if !content.as_str().is_some_and(|raw| raw.trim_start().starts_with("<command-name>")) {
+                            self.chat.message_prompt =
+                                Some(self.chat.message_prompt.map_or(offset, |old| old.max(offset)));
+                        }
                         self.chat.observe(offset, ChatPhase::Active);
                     }
                     self.add(

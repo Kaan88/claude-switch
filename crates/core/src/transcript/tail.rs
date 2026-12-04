@@ -154,9 +154,7 @@ impl Tail {
             self.cursor = at;
             self.pending_start = at;
             self.history = History::at(at);
-            self.clipped = self.read(at - 1, 1)?
-                != b"
-";
+            self.clipped = self.read(at - 1, 1)? != b"\n";
         }
         Ok(())
     }

@@ -145,16 +145,17 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             return true;
         }
         (SET_GOAL_WAIT, Some(Value::Text(value))) => {
-            // 0 is Off too. Anything else not taken shows the saved value again.
+            // 0 is Off too. Each keystroke arrives here: the field keeps what is typed (no redraw,
+            // which would undo typing such as "O" on the way to "Off"); a value not taken saves
+            // nothing, and the page shows the saved value when it is drawn again.
             prefs.goal_wait_minutes = if value.trim().eq_ignore_ascii_case("off") {
                 0
             } else if let Ok(n @ 0..=claude_switch_core::goal::MAX_WAIT_MINUTES) = value.trim().parse::<u8>() {
                 n
             } else {
-                refresh(st);
                 return true;
             };
-            true
+            false
         }
         (SET_COMPACT_CHIP, Some(Value::Choice(i))) if i < COMPACT_CHOICES.len() => {
             prefs.compact_handover = i == 0;
@@ -351,23 +352,24 @@ mod tests {
     fn a_waiting_goals_delay_accepts_off_and_whole_minutes() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.dialog = Some(settings(&mut st, Some(CHAT)));
-        let shown = |st: &AppState| {
-            let Some(Dialog::Settings(s)) = &st.dialog else { panic!("Settings must be open") };
-            s.form.value(SET_GOAL_WAIT)
-        };
-        for (input, saved, text) in [
-            ("Off", 0, "Off"),
-            ("1", 1, "1"),
-            ("240", 240, "240"),
-            ("241", 240, "240"),
-            ("", 240, "240"),
-            ("0", 0, "Off"),
-            ("17", 17, "17"),
-            ("x", 17, "17"),
+        // Typed key by key: every prefix goes through, the saved value follows only what is taken.
+        for (input, saved) in [
+            ("O", 30),
+            ("Of", 30),
+            ("Off", 0),
+            ("", 0),
+            ("1", 1),
+            ("12", 12),
+            ("120", 120),
+            ("1200", 120),
+            ("0", 0),
+            ("3", 3),
+            ("30", 30),
         ] {
             change(&mut st, SET_GOAL_WAIT, Value::Text(input.into()));
             assert_eq!(st.config.chat.goal_wait_minutes, saved, "{input:?}");
-            assert_eq!(shown(&st), Some(Value::Text(text.into())), "{input:?} shows the saved value");
+            let Some(Dialog::Settings(form)) = &st.dialog else { panic!("Settings must be open") };
+            assert_eq!(form.form.value(SET_GOAL_WAIT), Some(Value::Text("30".into())), "never redrawn while typed");
         }
     }
 

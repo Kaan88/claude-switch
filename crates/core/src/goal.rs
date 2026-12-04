@@ -449,6 +449,8 @@ pub enum Step {
     Gone,
 }
 
+/// A due waiting check that a Stop hook holds, for the goal line.
+const HELD_BY_HOOK: &str = "a Stop hook";
 const WAIT_BACKGROUND: &str = "waiting for background work to report";
 const WAIT_MCP: &str = "waiting for background tasks to report";
 const WAIT_RECORD: &str = "waiting for a turn end on record";
@@ -919,6 +921,10 @@ impl Goal {
                 return Step::Wait;
             }
         }
+        // What holds a due waiting check is read afresh at every look, whatever path it takes.
+        if let Some(waiting) = &mut self.waiting {
+            waiting.held = None;
+        }
         if let Status::Waiting(end) = self.status {
             if f.wake.max(f.user_prompt).is_none_or(|at| at <= end) {
                 let work = Self::work(f, &mcp);
@@ -950,7 +956,7 @@ impl Goal {
                 self.backoff = None;
                 let due = self.waiting_due(f.wait_minutes, f.monitored, f.wall) && f.ended.is_some() && f.idle;
                 if let Some(waiting) = &mut self.waiting {
-                    waiting.held = f.hold.filter(|_| due);
+                    waiting.held = f.hold.or(f.hook_stop.as_ref().map(|_| HELD_BY_HOOK)).filter(|_| due);
                 }
                 if due && f.hold.is_none() && f.hook_stop.is_none() {
                     if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
@@ -2262,6 +2268,13 @@ mod tests {
         f.hold = Some("a draft");
         assert_eq!(g.step(at(&mut f, start, due), due), Step::Changed, "the line learns what holds it");
         assert_eq!(g.waiting_held(), Some("a draft"));
+        f.hold = None;
+        f.hook_stop = Some("tests failed".into());
+        g.step(at(&mut f, start, due), due);
+        assert_eq!(g.waiting_held(), Some(HELD_BY_HOOK), "a Stop hook holds it too");
+        f.hook_stop = None;
+        f.hold = Some("a draft");
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Changed);
         assert_eq!(g.step(at(&mut f, start, due), due), Step::Wait);
         f.hold = None;
         for work in 0..4 {
