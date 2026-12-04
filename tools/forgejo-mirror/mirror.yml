@@ -37,6 +37,9 @@ jobs:
           changed=""
           # The grammar of claude-code-ok.txt (claude-switch: tools/claude-code-ok-grammar.txt).
           num='(0|[1-9][0-9]{0,8})'
+          # Trimmed are spaces and tabs only (not a no-break space or a vertical tab), as Switch does.
+          tab="$(printf '\t')"
+          cr="$(printf '\r')"
           # is_version <text>: a version as Switch reads one.
           is_version() {
             printf '%s\n' "$1" | grep -qEx "$num\.$num\.$num(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?" || return 1
@@ -54,14 +57,14 @@ jobs:
           }
           # line <text>: `skip`, `ok=<version>`, `withdrawn=<version>` or `bad`.
           line() {
-            t="$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            t="$(printf '%s' "$1" | sed "s/^[ $tab]*//; s/[ $tab]*\$//")"
             case "$t" in
               '' | '#'*) echo skip; return ;;
               ok:*) key=ok; value="${t#ok:}" ;;
               withdrawn:*) key=withdrawn; value="${t#withdrawn:}" ;;
               *) echo skip; return ;;
             esac
-            value="$(printf '%s' "$value" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            value="$(printf '%s' "$value" | sed "s/^[ $tab]*//; s/[ $tab]*\$//")"
             if is_version "$value"; then echo "$key=$value"; else echo bad; fi
           }
           # The grammar's self-check against the vectors (used by claude-switch's tests).
@@ -69,6 +72,8 @@ jobs:
             wrong=0
             count=0
             while IFS= read -r vector || [ -n "$vector" ]; do
+              # A vectors file checked out with CRLF reads as with LF.
+              vector="${vector%"$cr"}"
               case "$vector" in
                 '' | '#'*) continue ;;
                 'version '*)
@@ -214,7 +219,7 @@ jobs:
           # reads <file> <name>: whether Switch (or Hub) would read the file.
           reads() {
             # Without carriage returns, a byte-order mark and blank or comment lines.
-            sed 's/\r$//; 1s/^\xEF\xBB\xBF//' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' |
+            sed 's/\r$//; 1s/^\xEF\xBB\xBF//' "$1" | sed "s/^[ $tab]*//; s/[ $tab]*\$//" |
               grep -v -e '^$' -e '^#' > "$1.lines" || true
             case "$2" in
               hub.txt)

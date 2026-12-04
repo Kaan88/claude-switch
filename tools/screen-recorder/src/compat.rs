@@ -2680,11 +2680,18 @@ withdrawn: 2.1.334
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let file = std::env::temp_dir().join(format!("rec-grammar-{}-{nonce}.sh", std::process::id()));
         std::fs::write(&file, script(&step) + "\n").unwrap();
-        let unix = vectors.display().to_string().replace('\\', "/");
-        let out = Command::new(git_bash()).arg(&file).env("CHECK_GRAMMAR", unix).output().expect("bash runs");
+        // The vectors as checked out, and with CRLF line ends (a Windows checkout).
+        let crlf = std::env::temp_dir().join(format!("rec-grammar-{}-{nonce}.txt", std::process::id()));
+        let lf = std::fs::read_to_string(&vectors).unwrap().replace("\r\n", "\n");
+        std::fs::write(&crlf, lf.replace('\n', "\r\n")).unwrap();
+        for vectors in [&vectors, &crlf] {
+            let unix = vectors.display().to_string().replace('\\', "/");
+            let out = Command::new(git_bash()).arg(&file).env("CHECK_GRAMMAR", unix).output().expect("bash runs");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.trim() == "grammar: 49 vectors", "the mirror: {said}");
+        }
         let _ = std::fs::remove_file(&file);
-        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && said.trim() == "grammar: 44 vectors", "the mirror: {said}");
+        let _ = std::fs::remove_file(&crlf);
     }
 
     /// The withdrawals live in the repository (tools/claude-code-withdrawn.txt), not in a download:

@@ -76,13 +76,17 @@ function Test-Version([string]$v) {
     return $true
 }
 
+# What the grammar trims: spaces and tabs only (.NET's Trim() would also take a no-break space
+# or a vertical tab, which Switch and the mirror keep).
+$Blank = [char[]]@(' ', "`t")
+
 # One line: 'skip', or 'ok'/'withdrawn' and the version, or 'bad'.
 function Read-Line([string]$line) {
-    $t = $line.Trim()
+    $t = $line.Trim($Blank)
     if ($t -eq '' -or $t.StartsWith('#', [StringComparison]::Ordinal)) { return , @('skip') }
     foreach ($key in 'ok', 'withdrawn') {
         if ($t.StartsWith("${key}:", [StringComparison]::Ordinal)) {
-            $value = $t.Substring($key.Length + 1).Trim()
+            $value = $t.Substring($key.Length + 1).Trim($Blank)
             if (Test-Version $value) { return , @($key, $value) }
             return , @('bad')
         }
@@ -185,7 +189,7 @@ $paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Tr
 foreach ($path in $paths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
     $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path))
-    $lines = @($text -split "`n" | ForEach-Object { $_.TrimEnd("`r").Trim() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
+    $lines = @($text -split "`n" | ForEach-Object { $_.TrimEnd("`r").Trim($Blank) } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
     $found = New-Object System.Collections.Generic.List[string]
     $taken = New-Object System.Collections.Generic.List[string]
     $good = $lines.Count -gt 0 -and $lines[0] -ceq 'claude-code-ok: 1'

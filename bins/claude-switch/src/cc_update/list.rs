@@ -31,10 +31,14 @@ pub enum Line {
     Bad,
 }
 
+/// What the grammar trims: spaces and tabs only (not a no-break space or a vertical tab), as
+/// the writer and the mirror do.
+const BLANK: &[char] = &[' ', '\t'];
+
 /// One line: trimmed; `ok:` and `withdrawn:` exactly so (lower case, the colon right after the
 /// key), their value trimmed and a whole version; anything else skipped.
 pub fn line(text: &str) -> Line {
-    let text = text.trim();
+    let text = text.trim_matches(BLANK);
     if text.is_empty() || text.starts_with('#') {
         return Line::Skip;
     }
@@ -43,7 +47,7 @@ pub fn line(text: &str) -> Line {
         (_, Some(value)) => (value, true),
         _ => return Line::Skip,
     };
-    match Version::parse(value.trim()) {
+    match Version::parse(value.trim_matches(BLANK)) {
         Ok(v) if withdrawn => Line::Withdrawn(v),
         Ok(v) => Line::Ok(v),
         Err(_) => Line::Bad,
@@ -58,7 +62,7 @@ pub fn parse(bytes: &[u8]) -> Result<List, String> {
         .map_err(|_| "the list is not text".to_owned())?;
     let mut lines = text
         .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim())
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim_matches(BLANK))
         .filter(|l| !l.is_empty() && !l.starts_with('#'));
     if lines.next() != Some("claude-code-ok: 1") {
         return Err("the address did not give a list of checked versions".into());
