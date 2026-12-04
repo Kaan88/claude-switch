@@ -207,6 +207,11 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   `s-handover`): a JSON tab's in-place handover stopped because Claude Code was not at rest set the
   tab to ask with the dialog, which opened at the next poll over the card. It now keeps the saved
   summary and waits for rest, in front as behind (`rest_blocker`), then rolls over with it.
+- **The row menu follows Shift for JSON mode** (done 2026-12-04 on `s-menu`): with Shift held, the row
+  menu's "Open in CLI" and "Open as…" read "Open in JSON mode" and "Open in JSON mode as…" and open in
+  JSON mode (they follow Shift live while the menu is open, through `ModifiersChanged`); "Open in
+  Desktop" goes quiet meanwhile; the separate "Open in JSON mode as…" entry is gone. Shift+double-click
+  unchanged. Test over the menu items; not seen in the running app.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
   the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
@@ -1060,15 +1065,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **The row menu's JSON entry is not what was asked.** 0.1.15 added a separate "Open in JSON mode
-  as…" entry after "Open as…" (c706c24b). The owner wanted no extra entry: while Shift is held
-  with the session's menu open, its existing open entries switch to JSON mode in place ("Open in
-  CLI" opens in JSON mode, "Open as…" offers the accounts and opens in JSON mode; the labels say
-  so while Shift is down, and go back when it is released). Entries with no JSON meaning ("Open in
-  Desktop", "Continue in another folder…", "Compact and open…" and the like) stay as they are or
-  go quiet while Shift is held; decide which by what each one opens. Remove "Open in JSON mode
-  as…". Shift+double-click on a row and the New session dialog's box stay as they are. Still one-off
-  and not remembered, with the same checks and fallback as now.
 - **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
   limit, the session (and a running goal) should be able to carry on by itself once the limit
   resets. First check what exists (the usage warnings, the goal's handling of a limit message, any

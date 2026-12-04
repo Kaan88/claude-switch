@@ -770,7 +770,7 @@ and the owner has used it as the default for a release.
 - Changing the setting never restarts a running process. It applies to new tabs and to a tab's
   next start or wake.
 - **One session in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a Sessions row,
-  or the row menu's "Open in JSON mode as…" (an account), opens that session as a JSON tab in the
+  or the row menu with Shift held ("Open in JSON mode" or "Open in JSON mode as…"), opens that session as a JSON tab in the
   Chat layout whatever the setting and the default layout say. Only for that opening: the tab is
   saved without `engine`, and a restart with tabs, a wake after sleep or a relaunch follows the
   setting ("no remember, always what the setting is set to"). The New session dialog's "Open in
@@ -1753,7 +1753,7 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   identity check go on and the next `init` is taken as the reset's new session. Once that `init`
   came, what was asked meanwhile is asked.
 - **A one-off JSON opening (owner, 2026-12-03).** Shift+double-click on a Sessions row (the
-  folder's default account) or "Open in JSON mode as…" (right after "Open as…" in the row menu)
+  folder's default account) or the row menu's open entries while Shift is held ("Open in JSON mode as…" for an account)
   sets `Streams::json_once` around the launch; `try_open_stream_tab` takes it and opens a stream
   tab without asking the setting or the default layout (`stream_refused` with `once`), forces the
   Chat layout and marks the tab `StreamTab::once`. Everything else is a new JSON tab's: the
