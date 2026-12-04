@@ -113,10 +113,13 @@ const ENTERED_KEPT: usize = 16;
 /// The bound on unpaired entries.
 const ENTERED_MOST: usize = 32;
 
-/// Whether `prompt` may be `text` as Chat sent it: their last words agree. Compares without
-/// allocating; [`same`] decides.
+/// Whether `prompt` may be `text` as Chat sent it: their last words agree (the prompt's may have a
+/// picture's marker in front, with no space). Compares without allocating; [`same`] decides.
 fn may_be(prompt: &str, text: &str) -> bool {
-    prompt.split_whitespace().next_back() == text.split_whitespace().next_back()
+    match (prompt.split_whitespace().next_back(), text.split_whitespace().next_back()) {
+        (Some(prompt), Some(text)) => prompt.ends_with(text),
+        (prompt, text) => prompt == text,
+    }
 }
 
 /// What the conversation shows for the queue: each message, and whether Send now's keys went.
@@ -185,6 +188,13 @@ fn same_text(prompt: &str, text: &str) -> bool {
     if prompt == text {
         return true;
     }
+    // Claude Code writes a picture's marker before the text, often with no space between
+    // ("[Image #3]sorting and …", 2.1.332 to 2.1.335, the owner's transcripts): a message with a
+    // pasted picture never matched, and its bubble stayed queued (owner, 2026-12-04).
+    let bare = without_picture_markers(prompt);
+    if bare.len() != prompt.len() && (bare == text || same_text(bare, text)) {
+        return true;
+    }
     // Attached files go before the text as paths (quoted when they hold spaces), a picture as
     // its marker: only such a beginning counts.
     let Some(before) = prompt.strip_suffix(&format!(" {text}")) else { return false };
@@ -192,6 +202,19 @@ fn same_text(prompt: &str, text: &str) -> bool {
     let (first, second) = (chars.next(), chars.next());
     matches!(first, Some('"' | '\'' | '/' | '\\' | '~' | '.' | '@' | '['))
         || first.is_some_and(|c| c.is_ascii_alphabetic()) && second == Some(':')
+}
+
+/// `prompt` without the picture markers ("[Image #n]") it begins with, and the spaces among them.
+fn without_picture_markers(prompt: &str) -> &str {
+    let mut rest = prompt.trim_start();
+    while let Some(after) = rest.strip_prefix("[Image #")
+        && let Some((digits, tail)) = after.split_once(']')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        rest = tail.trim_start();
+    }
+    rest
 }
 
 impl Chat {

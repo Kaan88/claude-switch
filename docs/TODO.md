@@ -199,6 +199,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A sent message no longer stays queued** (done 2026-12-04 on `s-chat`): Claude Code records a
+  pasted picture as "[Image #3]text", with no space after the marker, so a message with a picture
+  never matched its bubble (nor its entry); the markers are now taken off first. Send now writes
+  only Claude Code's own key, so it sends nothing again. Not tried in a live session.
 - **The model chip follows `/model`** (done 2026-12-04 on `s-chat`): the reply's backticked
   forms ("`Opus 5.5` for this session only", "… and saved as your default", "`sonnet (claude-sonnet-5-5)`")
   were not read as a model; a JSON tab now takes the reply from its stream (replayed record or local
@@ -1078,13 +1082,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
   whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
   summary is saved and still covers the session) rather than asking.
-- **A sent message can stay shown as queued** (owner's screenshot, 2026-12-04, a terminal tab in
-  Chat): the message (text and a pasted picture) appears in the conversation as sent, followed by
-  tool rows, yet a bubble with the same text stays at the bottom with "Queued — waiting for its
-  turn" and **Send now**. Seen "sometimes", for some commands. The queued bubble must go once the
-  transcript shows the message; check how a queued draft is matched to its echo (the picture
-  marker "[Picture]" against the transcript's image block, text normalisation) and whether a
-  pasted-picture message is never matched. Send now on it must not send it a second time.
 - **A question card's cut-off option text cannot be read** (owner's screenshot, 2026-12-04, a JSON
   tab): a question with previews ("How should Settings be organised?") lists three options whose
   descriptions end in "…" ("Merge into 4 sections: Appearance · Uninstall & leftovers…", "Drop the

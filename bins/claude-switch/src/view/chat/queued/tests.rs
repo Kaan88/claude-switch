@@ -242,6 +242,21 @@ fn a_bubble_goes_only_with_its_own_text() {
     assert!(same("  ok \n", 0, &queued), "spacing aside");
     assert!(same("\"C:\\notes\\a b.md\" ok", 0, &queued), "after an attached path");
     assert!(same("[Image #1] ok", 1, &queued), "after a picture's marker");
+    // As Claude Code records a pasted picture (2.1.332 to 2.1.335): no space after the marker.
+    assert!(same("[Image #3]ok", 1, &queued), "right after a picture's marker");
+    assert!(same("[Image #1] [Image #2]ok", 2, &queued), "after several markers");
+    assert!(
+        same(
+            "[Image #2]
+[Image #3]
+
+ok",
+            2,
+            &queued
+        ),
+        "markers on their own lines"
+    );
+    assert!(!same("[Image #x]ok", 1, &queued), "not a marker");
     assert!(!same("is it ok to delete the cache?", 0, &queued));
     assert!(!same("that is ok", 0, &queued), "the word at the end of another message");
 }
@@ -382,4 +397,19 @@ fn a_message_put_back_with_its_attachment_paths_goes_and_a_dropped_one_is_no_ans
     assert_eq!(chat.entered_at(A, generation, 5_000), Some(1_000), "the dropped one's: queued");
     assert_eq!(chat.entered_at(A, generation, 5_100), Some(1_001), "paired");
     assert_eq!(chat.entered_at(A, generation, 5_200), None, "after a later entry's prompt: typed at rest");
+}
+
+#[test]
+fn a_message_with_a_picture_pairs_with_its_prompt_written_without_a_space() {
+    // The owner's screenshot (2026-12-04): the message with a pasted picture showed as sent and
+    // its bubble stayed queued; Claude Code had written "[Image #1]look at this".
+    let mut chat = Chat::default();
+    let generation = prompts(&[]).chat.generation;
+    chat.note_entered("look at this", A, generation, 100);
+    chat.pair_entered(&prompts(&[(200, "[Image #1]look at this")]), A);
+    assert_eq!(chat.entered_at(A, generation, 200), Some(100));
+    let model = prompts(&[(200, "[Image #1]look at this")]);
+    chat.queued.push(Queued::new("look at this".into(), true, model.chat.generation, 150));
+    assert!(chat.reconcile_queued(&model, false, Instant::now()));
+    assert!(chat.queued.is_empty(), "its bubble goes");
 }
