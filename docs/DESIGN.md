@@ -1292,7 +1292,13 @@ preselected but passed only if the target account and launch folder's catalog ha
 and `compact --open` read that catalog before launching (the dialog even when its picker was
 never opened) and otherwise start plain Claude with a notice, instead of a launch that Claude
 Code refuses with `--agent '<name>' not found`. An explicit `--agent` or an agent picked in the
-dialog is passed as given. Built-in and managed agents are not in the catalog, so they cannot be
+dialog is passed as given. A manual handover (the dialog, `/switch-compact`, `compact --open`) into a new tab first keeps
+the agent the session ran as: Claude Code records `--agent` in the transcript as an `agent-setting`
+record (last one wins), and that name is preselected before the Settings default and checked the
+same way. Where the target account and folder lack it, the new chat starts as plain Claude and the
+dialog (or the command's notice) says so; the dialog's line under the choices also says that In
+OpenCode starts without it and that continuing in place keeps it with the process. JSON tabs pass
+`--agent` as the terminal does. Built-in and managed agents are not in the catalog, so they cannot be
 the Settings default (they can still be named with `--agent`). Changing the target account
 resets to the configured default. A selected custom agent adds
 `--agent <name>` before the first-prompt separator. Discovery runs read-only from that account's

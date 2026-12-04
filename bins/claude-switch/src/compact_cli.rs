@@ -213,12 +213,12 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
     let file = compact::save(&roots, &session.id, &text).map_err(|e| format!("Could not keep the handover: {e}"))?;
     let exe = std::env::current_exe().map_err(|_| "Could not locate Claude Switch.")?;
     let name = file.file_name().and_then(|n| n.to_str()).ok_or("Invalid saved handover path.")?;
-    let (agent, dropped) = resolve_agent(&roots, &config, account, &session.cwd, options.agent.as_deref());
+    let (agent, dropped) = resolve_agent(&roots, &config, account, &session, options.agent.as_deref());
     let request = Handoff {
         id: session.id.clone(),
         account: account.to_owned(),
         file: name.to_owned(),
-        agent: agent.map(str::to_owned),
+        agent: agent.clone(),
         name: options.name.clone(),
         explicit_account: options.account.is_some(),
         basis: Some(data.basis()),
@@ -240,7 +240,7 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         }
         handover_pipe::Sent::NoAnswer(message) => return Err(message.into()),
         handover_pipe::Sent::NotRunning => {
-            window::spawn(&exe, &session.id, account, name, agent, options.name.as_deref())?;
+            window::spawn(&exe, &session.id, account, name, agent.as_deref(), options.name.as_deref())?;
             eprintln!("Claude Switch: started Claude Switch with the handover tab.{}", note(dropped.as_deref()));
         }
     }
@@ -259,23 +259,42 @@ fn note(dropped: Option<&str>) -> String {
     dropped.map(|notice| format!(" {notice}")).unwrap_or_default()
 }
 
-/// An explicit `--agent` is passed as given; the Settings default only when the target account
-/// and folder have it (otherwise none, and the notice).
-fn resolve_agent<'a>(
+/// An explicit `--agent` is passed as given; otherwise the agent the session ran as, else the
+/// Settings default, each only when the target account and folder have it (otherwise none, and
+/// the notice).
+fn resolve_agent(
     roots: &Roots,
-    config: &'a claude_switch_core::Config,
+    config: &claude_switch_core::Config,
     account: &str,
-    cwd: &Path,
-    explicit: Option<&'a str>,
-) -> (Option<&'a str>, Option<String>) {
-    if explicit.is_some() {
-        return (explicit, None);
+    session: &Session,
+    explicit: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let own = claude_switch_core::sessions::agent_setting(&session.file);
+    let Ok(target) = claude_switch_core::account(config, account) else { return (explicit.map(str::to_owned), None) };
+    let found = || crate::compact_dialog::agents::discover(roots, target, &session.cwd, || false);
+    pick_agent(explicit, own.as_deref(), config.compact.default_agent.as_deref(), found, &target.name)
+}
+
+/// [`resolve_agent`]'s choice, `found` read only when a name must be checked.
+fn pick_agent(
+    explicit: Option<&str>,
+    own: Option<&str>,
+    default: Option<&str>,
+    found: impl FnOnce() -> Vec<crate::compact_dialog::agents::Agent>,
+    account: &str,
+) -> (Option<String>, Option<String>) {
+    use crate::compact_dialog::agents::{checked_default, checked_session_agent};
+    if let Some(name) = explicit {
+        return (Some(name.to_owned()), None);
     }
-    let Some(default) = config.compact.default_agent.as_deref() else { return (None, None) };
-    let Ok(target) = claude_switch_core::account(config, account) else { return (None, None) };
-    let found = crate::compact_dialog::agents::discover(roots, target, cwd, || false);
-    match crate::compact_dialog::agents::checked_default(default, &found, &target.name) {
-        Ok(()) => (Some(default), None),
+    type Check = fn(&str, &[crate::compact_dialog::agents::Agent], &str) -> Result<(), String>;
+    let (name, checked): (&str, Check) = match (own, default) {
+        (Some(own), _) => (own, checked_session_agent),
+        (None, Some(default)) => (default, checked_default),
+        (None, None) => return (None, None),
+    };
+    match checked(name, &found(), account) {
+        Ok(()) => (Some(name.to_owned()), None),
         Err(notice) => (None, Some(notice)),
     }
 }
@@ -671,6 +690,26 @@ mod tests {
         assert!(parse("--session latest --model a/b --model c/d").is_err());
         assert!(parse("--session latest --open").unwrap().open);
         assert!(!parse("--session latest").unwrap().open);
+    }
+
+    /// Owner, 2026-12-04: `compact --open` keeps the agent the session ran as, before the Settings
+    /// default; a target without it starts plain Claude with the notice; `--agent` wins.
+    #[test]
+    fn open_keeps_the_sessions_agent_when_the_target_has_it() {
+        use crate::compact_dialog::agents::Agent;
+        let has = |names: &[&str]| {
+            let names: Vec<Agent> =
+                names.iter().map(|n| Agent { name: (*n).to_owned(), description: String::new() }).collect();
+            move || names
+        };
+        let pick = |explicit, own, default, found| pick_agent(explicit, own, default, found, "Work");
+        assert_eq!(pick(None, Some("rev"), Some("set"), has(&["rev", "set"])), (Some("rev".into()), None));
+        let (agent, notice) = pick(None, Some("rev"), Some("set"), has(&["set"]));
+        assert_eq!(agent, None);
+        assert!(notice.unwrap().contains("ran as the agent “rev”"));
+        assert_eq!(pick(None, None, Some("set"), has(&["set"])), (Some("set".into()), None));
+        assert_eq!(pick(Some("x"), Some("rev"), None, has(&[])), (Some("x".into()), None));
+        assert_eq!(pick(None, None, None, has(&[])), (None, None));
     }
 
     #[test]

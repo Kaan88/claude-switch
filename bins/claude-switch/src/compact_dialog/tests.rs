@@ -447,3 +447,36 @@ fn a_restart_for_an_update_waits_for_a_compact_dialogs_running_job() {
     }
     assert!(st.switch_restart_allowed().is_ok());
 }
+
+/// Owner, 2026-12-04: a manual handover into a new tab keeps the agent the session ran as, before
+/// the Settings default; where the target account has no such agent, it says so and starts plain.
+#[test]
+fn the_sessions_own_agent_is_kept_before_the_settings_default_and_its_loss_is_said() {
+    let mut st = app();
+    st.config.compact.set_default_agent("deepseek-flash").unwrap();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    dialog.session_agent = Some("main-reviewer".into());
+    dialog.reset_agents();
+    dialog.apply(&mut st, Ok(Update::Preview("handover".into())));
+    assert_eq!(dialog.agent_name(), Some("main-reviewer"), "the session's agent, not the Settings one");
+    assert_eq!(dialog.check_agents_now(&st), None, "the main account has it");
+    assert_eq!(dialog.agent_name(), Some("main-reviewer"));
+    assert!(dialog.agent_note().contains("Keeps the session's agent “main-reviewer”"), "{}", dialog.agent_note());
+    assert!(dialog.agent_note().contains("OpenCode"));
+    // Another account lacks it: plain Claude, and both the notice and the note say why.
+    let now = Instant::now();
+    dialog.click(&mut st, now, ACCOUNT, 0.0);
+    dialog.click(&mut st, now, OPTION + 1, 0.0);
+    assert_eq!(dialog.agent_name(), Some("main-reviewer"), "reset to the session's agent");
+    let notice = dialog.check_agents_now(&st).unwrap();
+    assert!(notice.contains("ran as the agent “main-reviewer”") && notice.contains("plain Claude"), "{notice}");
+    assert_eq!(dialog.agent_name(), None);
+    assert!(dialog.agent_note().contains("was not found"), "{}", dialog.agent_note());
+    // In place keeps the process, and with it the agent.
+    dialog.in_place = true;
+    assert!(dialog.agent_note().contains("keeps its process and the agent “main-reviewer”"));
+    // A plain session keeps the earlier behaviour.
+    dialog.session_agent = None;
+    dialog.in_place = false;
+    assert!(dialog.agent_note().contains("CLI-only"));
+}

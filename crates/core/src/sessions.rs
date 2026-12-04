@@ -393,6 +393,21 @@ pub struct Group {
 }
 
 /// The key two folders are compared by: lower case, no trailing separator.
+/// The agent the session runs as: Claude Code's own `agent-setting` record (`--agent <name>`,
+/// last one wins, written again with the session's other metadata), read from the head and tail
+/// of the transcript as the titles are. `None` for a plain session or a name Switch would not pass.
+pub fn agent_setting(file: &Path) -> Option<String> {
+    let lines = Lines::read(file, CHUNK)?;
+    lines
+        .iter()
+        .rev()
+        .filter(|line| contains(line, b"\"agent-setting\""))
+        .filter_map(parse)
+        .find(|v| str_field(v, "type") == Some("agent-setting"))
+        .and_then(|v| str_field(&v, "agentSetting").map(str::to_owned))
+        .filter(|name| crate::launch::session_agent_args(name).is_ok())
+}
+
 pub fn folder_key(cwd: &Path) -> String {
     let s = cwd.to_string_lossy().to_lowercase().replace('/', "\\");
     let trimmed = s.trim_end_matches('\\');

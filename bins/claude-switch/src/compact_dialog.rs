@@ -110,6 +110,9 @@ pub struct Compact {
     accounts: Vec<(String, String)>,
     account: usize,
     default_agent: Option<String>,
+    /// The agent the session ran as (`--agent`, from its transcript's `agent-setting`): what a
+    /// new tab starts as, before the Settings default (owner, 2026-12-04). In place keeps it anyway.
+    session_agent: Option<String>,
     agents: Vec<agents::Agent>,
     agents_loaded: bool,
     agent: usize,
@@ -379,6 +382,7 @@ impl Compact {
         let suggested_name = names::suggest(&name);
         let mut new_name = TextField::new();
         new_name.set_text(&suggested_name);
+        let session_agent = claude_switch_core::sessions::agent_setting(&session.file);
         let mut this = Self {
             source_tab: None,
             in_place: false,
@@ -391,6 +395,7 @@ impl Compact {
             accounts,
             account,
             default_agent: st.config.compact.default_agent.clone(),
+            session_agent,
             agents: Vec::new(),
             agents_loaded: false,
             agent: 0,

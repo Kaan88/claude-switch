@@ -57,6 +57,18 @@ pub(crate) fn checked_default(default: &str, found: &[Agent], account: &str) -> 
     }
 }
 
+/// As [`checked_default`], for the agent the session itself ran as (`--agent`, read from its
+/// transcript): a manual handover into a new tab keeps it when the target has it.
+pub(crate) fn checked_session_agent(name: &str, found: &[Agent], account: &str) -> Result<(), String> {
+    if found.iter().any(|agent| agent.name == name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "The session ran as the agent “{name}”, which was not found for {account} in its folder, so the new chat starts as plain Claude."
+        ))
+    }
+}
+
 /// Settings › Handovers: every account's agents, each with the accounts that have it when not all do.
 pub(crate) fn settings_choices(per_account: &[(String, Vec<Agent>)]) -> Vec<(String, String)> {
     let mut names: BTreeMap<&str, Vec<&str>> = BTreeMap::new();

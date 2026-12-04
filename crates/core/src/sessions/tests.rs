@@ -373,3 +373,17 @@ fn the_real_sessions_are_listed() {
         total
     );
 }
+
+/// Owner, 2026-12-04: a manual handover keeps the session's agent, which Claude Code records as
+/// `agent-setting` (last one wins); a plain session and a name Switch would not pass have none.
+#[test]
+fn the_sessions_agent_is_its_last_agent_setting_record() {
+    let dir = TempDir::new("agent-setting");
+    let setting = |name: &str| json!({"type":"agent-setting","agentSetting":name,"sessionId":"s"}).to_string();
+    let file = transcript(&dir.0, "a", &[setting("old"), user("hi"), assistant("hello"), setting("plugin:review")]);
+    assert_eq!(agent_setting(&file).as_deref(), Some("plugin:review"));
+    let plain = transcript(&dir.0, "b", &[user("hi"), assistant("hello")]);
+    assert_eq!(agent_setting(&plain), None);
+    let odd = transcript(&dir.0, "c", &[user("hi"), setting("two words")]);
+    assert_eq!(agent_setting(&odd), None);
+}

@@ -199,6 +199,12 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A manual handover keeps the session's agent** (done 2026-12-04 on `s-handover`): nothing knew
+  which agent a session ran as, so a new tab started with the Settings default or plain Claude.
+  Claude Code records it as an `agent-setting` transcript record (`sessions::agent_setting`); the
+  Compact and open dialog and `compact --open` (so `/switch-compact`) now preselect it before the
+  Settings default, checked against the target account and folder, and say when it is dropped. The
+  dialog's note says In OpenCode starts without it and in place keeps it. JSON tabs pass `--agent`.
 - **An in-place handover keeps the Details panel open** (done 2026-12-04 on `s-handover`): the
   panel opens by itself while the session has something to list, and the tab following `/clear`'s
   new, empty session closed it. Following another session now holds an open panel open on the same
@@ -1106,13 +1112,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   backslash), is not a link. Make Windows paths to folders clickable like file links (open the
   folder in Explorer; Ctrl+click as for files), including quoted ones, ones with a trailing
   backslash, `\\?\` and forward-slash forms, in messages and tool rows. Only paths that exist.
-- **A manual handover must keep the same agent** (owner, 2026-12-04): a handover started by hand
-  (the Compact and open dialog, `/switch-compact`, `compact --open`) must continue with the agent
-  the session ran as (`--agent`), as an in-place handover keeps it by keeping the process. Check
-  the new-tab path (DESIGN.md: "new tabs only: a session continued in place keeps its process and
-  agent" and the "agent was not found for that account" fallback), the dialog's "Open as"/account
-  choice, OpenCode, and JSON tabs; say in the dialog when the agent cannot be kept and why.
-
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on

@@ -198,7 +198,7 @@ impl Compact {
             body.x,
             body.y + 115.0,
             body.w,
-            "Agent choice (Alt+A) is CLI-only. There is no supported Desktop launch option.",
+            &self.agent_note(),
             d.pal.muted,
             Wrap::Words,
         );
