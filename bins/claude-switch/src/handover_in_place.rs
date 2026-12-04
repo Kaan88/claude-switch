@@ -266,6 +266,14 @@ fn sendable(prompt: String) -> String {
 }
 
 impl InPlace {
+    /// Whether this job may be the one that moves its tab to `session`: its new session is that
+    /// one, or not known yet. A job put back for another handover, whose new session is known and
+    /// another, holds nothing for `session` (a rename waits only behind its own job).
+    pub(crate) fn may_target(&self, session: &str) -> bool {
+        let new = self.linked.as_ref().map(|l| l.new.as_str()).or(self.seen.destination.as_deref());
+        new.is_none_or(|new| new.eq_ignore_ascii_case(session))
+    }
+
     /// Whether `text`, as the gate enters it, is this job's own first message.
     pub(crate) fn is_prompt(&self, text: &str) -> bool {
         self.stage == Stage::Sending && !self.prompt.is_empty() && text == self.prompt
@@ -934,6 +942,34 @@ mod tests {
         assert!(job.prompt.starts_with("Read the handover file"));
         job.save_auto(&roots).unwrap();
         assert_eq!(claude_switch_core::compact::list(&roots, "old").unwrap(), [job.saved]);
+    }
+
+    #[test]
+    fn a_job_holds_a_rename_only_for_its_own_new_session() {
+        let mut job = InPlace {
+            from_session: "old".into(),
+            from_name: "Old".into(),
+            name: "Old".into(),
+            prompt: String::new(),
+            saved: PathBuf::new(),
+            file_prompt: true,
+            cwd: PathBuf::new(),
+            basis: 0,
+            pending_auto: None,
+            auto_basis: None,
+            reused: false,
+            stage: Stage::Clear,
+            since: Instant::now(),
+            delete_original: false,
+            goal: None,
+            token: token(),
+            seen: Seen::default(),
+            linked: None,
+        };
+        assert!(job.may_target("new"), "not known yet: it may be");
+        job.seen.destination = Some("other".into());
+        assert!(!job.may_target("new"), "another handover's job");
+        assert!(job.may_target("OTHER"));
     }
 
     #[test]

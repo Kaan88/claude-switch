@@ -135,6 +135,7 @@ fn new_uuid() -> String {
 }
 
 #[derive(Default)]
+#[must_use]
 pub(crate) struct Drained {
     pub redraw: bool,
     rename: Option<ConfirmedRename>,

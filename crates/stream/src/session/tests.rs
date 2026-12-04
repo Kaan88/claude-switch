@@ -932,3 +932,36 @@ fn switchs_own_messages_are_never_given_back() {
     assert_eq!(s.take_held(), ["typed"]);
     assert!(s.sent().is_empty());
 }
+
+#[test]
+fn a_handover_rename_is_confirmed_only_for_the_session_it_was_for() {
+    let ok = |id: &str| {
+        parse(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{}}}}}}"#
+        ))
+    };
+    let renamed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::HandoverRenamed(_)));
+    let ask = |s: &mut Session| {
+        s.rename_for_handover("s1", "Name", t0());
+        let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+        request_id
+    };
+    let reset = r#"{"type":"conversation_reset","trigger":"clear","session_id":"s1"}"#;
+    // At rest: confirmed.
+    let mut s = ready("s1");
+    let id = ask(&mut s);
+    assert!(renamed(&s.feed(ok(&id), t0())));
+    // A success reply while the session resets: not confirmed.
+    let mut s = ready("s1");
+    let id = ask(&mut s);
+    s.feed(parse(reset), t0());
+    assert_eq!(s.hold(), Some(Hold::Resetting));
+    assert!(!renamed(&s.feed(ok(&id), t0())));
+    // After the reset moved to another session: not confirmed for the old one.
+    let mut s = ready("s1");
+    let id = ask(&mut s);
+    s.feed(parse(reset), t0());
+    s.feed(parse(&init("c", &[])), t0());
+    assert_eq!(s.session(), Some("c"));
+    assert!(!renamed(&s.feed(ok(&id), t0())));
+}

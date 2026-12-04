@@ -31,7 +31,7 @@ fn drain(app: &mut AppState) {
 }
 
 fn drain_at(app: &mut AppState, now: Instant) {
-    super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
+    let _ = super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
 }
 
 /// The id of the initialize request the session wrote.
@@ -1213,6 +1213,24 @@ fn a_tab_rename_is_a_request_not_a_typed_command() {
     assert!(app.cli_rename_tick(now, true));
     take_rename_request(&fake, "Parser work");
     assert!(app.tabs.get(id).unwrap().cli_rename.is_none(), "done: the stream's title change follows");
+}
+
+#[test]
+fn a_tab_rename_for_a_session_the_process_does_not_run_finishes_with_a_reason() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let other = "00000000-0000-4000-8000-0000000000cc";
+    let t = tab(&mut app);
+    t.session = Some(other.into());
+    t.cli_rename = Some(crate::tabs::CliRename::new(other, "Parser work"));
+    let id = t.id;
+    app.cli_rename_tick(Instant::now(), true);
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.cli_rename.is_none(), "not left checking");
+    assert_eq!(t.cli_rename_status, Some(super::super::rename::OTHER_SESSION));
+    assert!(
+        !fake.take_sent().iter().any(|o| matches!(o, Outgoing::Request { body: Request::RenameSession { .. }, .. }))
+    );
 }
 
 fn take_rename_request(fake: &Fake, name: &str) -> String {
