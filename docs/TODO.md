@@ -995,6 +995,15 @@ as the second account, Windows Terminal, the desktop hand-over.
   transcript shows the message; check how a queued draft is matched to its echo (the picture
   marker "[Picture]" against the transcript's image block, text normalisation) and whether a
   pasted-picture message is never matched. Send now on it must not send it a second time.
+- **A question card's cut-off option text cannot be read** (owner's screenshot, 2026-12-04, a JSON
+  tab): a question with previews ("How should Settings be organised?") lists three options whose
+  descriptions end in "…" ("Merge into 4 sections: Appearance · Uninstall & leftovers…", "Drop the
+  left index entirely. One scrolling column with ca…", "Keep the approved mockup's 10-section index
+  as is; only…"), and nothing shows the rest: the preview pane beside them says "No preview for this
+  choice." The whole description must be readable: e.g. show the focused option's full
+  description in the preview pane when the option has no preview (and above the preview when it
+  has one), and/or wrap descriptions instead of cutting them, and a tooltip on hover. Check the
+  plain (no-preview) question card and the terminal tab's card for the same cut.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
