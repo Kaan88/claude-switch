@@ -172,6 +172,15 @@ pub(crate) fn tab_tip(goal: &Goal, limit: u8, wait_minutes: u8, watch: Watch) ->
     format!("{} · {}", line.label, line.detail)
 }
 
+/// Open work a rollover ask for a new process waits for (its card then says it waits for
+/// background work, not for the note).
+pub(crate) fn rollover_ask_waits_for_jobs(tab: &crate::tabs::Tab) -> bool {
+    work_hold(tab).is_some()
+        || tab.pane.as_ref().is_some_and(|pane| {
+            agents_running(pane) || live_shells(pane).next().is_some() || open_tasks(pane).next().is_some()
+        })
+}
+
 /// Where the session's transcript ends now; what is recorded later is at or past it.
 pub(super) fn transcript_end(pane: &crate::view::Pane) -> u64 {
     pane.transcript_end()
@@ -1458,9 +1467,11 @@ impl AppState {
     fn rollover_ask(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
         use crate::auto_handover::{ASK_WAIT, Note};
         let shown = self.tabs.active == Some(id);
-        let new_tab = self.config.compact.new_tab;
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let Some(Note::Ask { session, percent, since }) = tab.auto.note.clone() else { return false };
+        // The same mode the hook's line and ask name (`auto_handover`): a new process also when
+        // this tab cannot continue in place.
+        let new_tab = !crate::auto_handover::rollover_in_place(self.config.compact.new_tab, tab, &session);
         if now >= since + ASK_WAIT {
             // It could not be sent in time (Chat off, a draft left in the box, the window busy):
             // the rollover goes on without a note, as the fixed mode would have (review F5).
@@ -1473,13 +1484,7 @@ impl AppState {
         }
         let Some(pane) = &tab.pane else { return false };
         // The ask belongs in the main conversation. Only a new process must also wait for jobs.
-        if pane.model.agent.is_some()
-            || new_tab
-                && (work_hold(tab).is_some()
-                    || agents_running(pane)
-                    || live_shells(pane).next().is_some()
-                    || open_tasks(pane).next().is_some())
-        {
+        if pane.model.agent.is_some() || new_tab && rollover_ask_waits_for_jobs(tab) {
             tab.auto.note = Some(Note::Ask { session, percent, since: now });
             return false;
         }

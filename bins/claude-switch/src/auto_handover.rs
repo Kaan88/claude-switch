@@ -48,6 +48,9 @@ pub const CLAUDE_PERCENT: u8 = 95;
 pub struct TabAuto {
     /// Started with Claude Code's own compaction off; only these tabs are watched.
     pub managed: bool,
+    /// Where the turn that gave the kept note started: a user prompt recorded past it drops the
+    /// note (hours of the user's own work must not end in a roll on an old note).
+    note_turn: Option<u64>,
     stamp: Option<Stamp>,
     background: Option<Waiting>,
     attachment: Option<Attachment>,
@@ -686,6 +689,11 @@ enum BackgroundGate {
 }
 
 impl TabAuto {
+    fn receive_note(&mut self, sample: &Sample, note: Option<String>, now: Instant) {
+        self.note = Some(Note::received(self.note.as_ref(), sample, note, now));
+        self.note_turn = sample.turn;
+    }
+
     fn has_note(&self, session: &str) -> bool {
         matches!(&self.note, Some(Note::Ready { session: of, note: Some(_), .. }) if of == session)
     }
@@ -865,6 +873,8 @@ struct Sample {
     /// Agent mode only: the ended turn's final text, and where the latest turn started.
     answer: Option<String>,
     turn: Option<u64>,
+    /// Agent mode only: where the latest user prompt is recorded.
+    prompt: Option<u64>,
     /// Agent mode only: that final text came after a Stop hook's feedback in the same turn (the
     /// answer to a blocking Stop hook, such as the rollover's ask).
     hook_answered: bool,
@@ -1346,7 +1356,10 @@ fn drop_stale_note(
     (automatic, now): (bool, Instant),
 ) -> bool {
     let stale = !automatic || !band.has_room() || *decided == rollover::Decision::Wait && sample.context < band.open;
-    stale && tab.drop_rollover_note(now)
+    // A user prompt that started a turn after the note's own turn: the note is old news.
+    let overtaken = matches!(tab.auto.note, Some(Note::Ready { .. }))
+        && tab.auto.note_turn.zip(sample.prompt).is_some_and(|(note, prompt)| prompt > note);
+    (stale || overtaken) && tab.drop_rollover_note(now)
 }
 
 /// The notice, once per tab, that the agent mode is chosen but this tab's window is too small for
@@ -1380,6 +1393,8 @@ struct Answered {
     ended: bool,
     answer: Option<String>,
     turn: Option<u64>,
+    /// Where the latest user prompt is recorded.
+    prompt: Option<u64>,
     hook_answered: bool,
     sent_back: bool,
 }
@@ -1416,7 +1431,8 @@ fn answered(
     let hook_answered = answer.as_ref().zip(fed_back).is_some_and(|((at, _), fed)| *at > fed);
     let answer = answer.filter(|(at, _)| *at >= floor).map(|(_, text)| text);
     let turn = chat.prompt.max(chat.delivery);
-    Some(Answered { context: chat.context?, model: chat.model, ended, answer, turn, hook_answered, sent_back })
+    let prompt = chat.prompt;
+    Some(Answered { context: chat.context?, model: chat.model, ended, answer, turn, prompt, hook_answered, sent_back })
 }
 
 /// What a decision means for the tab now: the percentage when the handover is due (as the fixed
@@ -1438,7 +1454,7 @@ fn rollover_due(
         Decision::Roll { percent, note } => {
             // Only a note that will be used is kept: a kept note holds the goal.
             if automatic && note.is_some() {
-                tab.auto.note = Some(Note::received(tab.auto.note.as_ref(), sample, note, now));
+                tab.auto.receive_note(sample, note, now);
             }
             (Some(percent), false)
         }
@@ -1454,11 +1470,18 @@ fn rollover_due(
                 // Its note is taken: should the session go on (a failed rollover), a later
                 // threshold may ask again and force again (verification V1-N3).
                 tab.auto.hook_ask = None;
-                let note = sample
-                    .answer
-                    .as_deref()
-                    .and_then(|text| rollover::marker(text).map_or_else(|| rollover::note(text), |m| m.note));
-                tab.auto.note = Some(Note::received(tab.auto.note.as_ref(), sample, note, now));
+                let marked = sample.answer.as_deref().and_then(rollover::marker);
+                if marked.is_none() && matches!(sample.background, Background::Open(_)) {
+                    // While work is open an unmarked answer ("waiting for X") is no note: it would
+                    // never be asked for again. Ask the usual way instead.
+                    tab.auto.note = Some(Note::Ask { session, percent, since: now });
+                    return (None, true);
+                }
+                let note = match marked {
+                    Some(m) => m.note,
+                    None => sample.answer.as_deref().and_then(rollover::note),
+                };
+                tab.auto.receive_note(sample, note, now);
                 (Some(percent), true)
             }
             Some(Note::Asked { from, at, .. }) => {
@@ -1470,7 +1493,7 @@ fn rollover_due(
                         .as_deref()
                         .filter(|_| answered)
                         .and_then(|text| rollover::marker(text).map_or_else(|| rollover::note(text), |m| m.note));
-                    tab.auto.note = Some(Note::received(tab.auto.note.as_ref(), sample, note, now));
+                    tab.auto.receive_note(sample, note, now);
                     (Some(percent), true)
                 } else {
                     // Looked at again at the next poll, also when the transcript stays as it is.
@@ -1492,6 +1515,15 @@ fn rollover_due(
             }
         },
     }
+}
+
+/// Whether a rollover of `session` in this tab continues in the same process: the one answer
+/// the hook's line and ask, the composer's ask and its card all use (the standing rule given at
+/// launch cannot follow a later change). A demo pane stands for a running process.
+pub(crate) fn rollover_in_place(new_tab: bool, tab: &crate::tabs::Tab, session: &str) -> bool {
+    !new_tab
+        && (tab.can_continue_in_place(session)
+            || tab.pane.as_ref().is_some_and(|p| p.chat.is_demo()) && tab.resume_id.as_deref() == Some(session))
 }
 
 /// The tab's program runs (a demo pane stands for one, as in the in-place steps).
@@ -1660,7 +1692,7 @@ impl AppState {
                         if Some(sampled) == old {
                             return None;
                         }
-                        let Answered { context, model, ended, answer, turn, hook_answered, sent_back } =
+                        let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
                             if prefs.trigger == rollover::Mode::Agent {
                                 read_answer(&file, floor)?
                             } else {
@@ -1671,6 +1703,7 @@ impl AppState {
                                     ended,
                                     answer: None,
                                     turn: None,
+                                    prompt: None,
                                     hook_answered: false,
                                     sent_back: false,
                                 }
@@ -1687,6 +1720,7 @@ impl AppState {
                             attachment_epoch,
                             answer,
                             turn,
+                            prompt,
                             hook_answered,
                             sent_back,
                         };
@@ -1899,7 +1933,7 @@ impl AppState {
             {
                 continue;
             }
-            let in_place = !self.config.compact.new_tab && tab.can_continue_in_place(&sample.session);
+            let in_place = rollover_in_place(self.config.compact.new_tab, tab, &sample.session);
             let status = tab.auto.background_status(Some(&sample.session));
             tab.auto.stamp = Some(sample.stamp);
             let band = sample_band(&sample, &self.config.compact, &limits);
@@ -2039,6 +2073,13 @@ impl AppState {
             return Some(card);
         }
         match tab.auto.note.as_ref().filter(|note| note.session() == id)? {
+            // A new process's ask waits for open jobs first: the card says so.
+            Note::Ask { since, .. }
+                if !rollover_in_place(self.config.compact.new_tab, tab, id)
+                    && crate::view::chat::goal::rollover_ask_waits_for_jobs(tab) =>
+            {
+                Some(Card::new(id, HandoverPhase::Background, *since))
+            }
             Note::Ask { since, .. } | Note::Sending { since, .. } => Some(Card::new(id, HandoverPhase::Note, *since)),
             Note::Asked { at, .. } => Some(Card::new(id, HandoverPhase::Note, *at)),
             Note::Ready { .. } => None,
@@ -2743,9 +2784,64 @@ mod tests {
             attachment_epoch: 0,
             answer: None,
             turn: None,
+            prompt: None,
             hook_answered: false,
             sent_back: false,
         }
+    }
+
+    #[test]
+    fn a_hook_answer_without_the_marker_is_no_note_while_work_is_open() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        let ask = rollover::Decision::AskNote { percent: 80 };
+        let now = Instant::now();
+        let open = Background::Open(BackgroundWork::Shell);
+        for (background, answer, ready) in [
+            (open, "Waiting for the CI shell.", false),
+            (
+                open,
+                &format!(
+                    "Done so far.
+
+{}",
+                    rollover::MARKER
+                )[..],
+                true,
+            ),
+            (Background::Clear, "Done so far, next the docs.", true),
+        ] {
+            tab.auto.note = None;
+            let s = Sample { background, answer: Some(answer.into()), turn: Some(5), ..sample(480_000, true) };
+            let (due, changed) = rollover_due(tab, &s, ask.clone(), (true, true), now);
+            assert!(changed);
+            assert_eq!(due.is_some(), ready, "{answer}");
+            assert_eq!(matches!(tab.auto.note, Some(Note::Ready { .. })), ready, "{answer}");
+            assert_eq!(matches!(tab.auto.note, Some(Note::Ask { .. })), !ready, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_kept_note_is_dropped_once_a_user_prompt_starts_a_later_turn() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        let band = rollover::band(1_000_000, 500_000);
+        assert!(band.has_room());
+        let roll = rollover::Decision::Roll { percent: 80, note: None };
+        let now = Instant::now();
+        let noted = Sample { turn: Some(100), prompt: Some(100), answer: Some("Note".into()), ..sample(480_000, true) };
+        tab.auto.receive_note(&noted, Some("Note".into()), now);
+        for (prompt, dropped) in [(Some(100), false), (None, false), (Some(150), true)] {
+            let later = Sample { turn: Some(200), prompt, ..sample(480_000, true) };
+            assert_eq!(drop_stale_note(tab, &later, &roll, &band, (true, now)), dropped, "{prompt:?}");
+        }
+        assert!(tab.auto.note.is_none());
     }
 
     #[test]

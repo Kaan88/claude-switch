@@ -4013,6 +4013,8 @@ GOAL STATUS: MET",
 /// The rollover's ask for the agent's note is due in the tab (agent mode, `auto_handover::Note`).
 fn ask_note(f: &mut Live) {
     f.app.config.compact.trigger = claude_switch_core::rollover::Mode::Agent;
+    // A running process the rollover can continue in (`rollover_in_place`).
+    f.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
     let now = f.now;
     f.tab().auto.note = Some(crate::auto_handover::Note::Ask { session: OLD.into(), percent: 95, since: now });
 }
@@ -4107,7 +4109,20 @@ fn an_open_shell_allows_the_in_place_note_request_through_its_enter() {
     f.app.config.compact.new_tab = true;
     ask_note(&mut f);
     assert!(!rollover_tick(&mut f, SECOND) && f.writes().is_empty());
+    // The card says what the ask waits for: the open jobs, not yet the note.
+    let card_phase = |f: &mut Live| {
+        let prefs = &mut f.app.config.compact;
+        prefs.auto = claude_switch_core::compact::AutoHandover::Automatic;
+        prefs.model = "test/summary".into();
+        prefs.consents.insert("test".into());
+        f.tab().auto.managed = true;
+        let id = f.tab().id;
+        let tab = f.app.tabs.get(id).unwrap();
+        f.app.rollover_card(tab, OLD).map(|card| card.current)
+    };
+    assert_eq!(card_phase(&mut f), Some(crate::handover_progress::Phase::Background));
     f.app.config.compact.new_tab = false;
+    assert_eq!(card_phase(&mut f), Some(crate::handover_progress::Phase::Note), "in place it asks at once");
     assert!(rollover_tick(&mut f, SECOND));
     assert_eq!(f.writes(), ask_paste());
     input_holds(&mut f, &claude_switch_core::rollover::ask(95, false));
