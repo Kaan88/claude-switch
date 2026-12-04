@@ -147,7 +147,6 @@ dependencies = [
 name = "claude-switch-stream"
 version = "0.1.15"
 dependencies = [
- "claude-switch-core",
  "serde_json",
  "windows-sys 0.61.2",
 ]
