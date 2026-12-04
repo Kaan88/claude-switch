@@ -245,13 +245,23 @@ fn shift_double_click_opens_in_json_mode_as_the_folders_account_and_remembers_no
 }
 
 #[test]
-fn the_row_menu_offers_json_mode_after_open_as_and_opens_as_the_account_chosen() {
+fn the_row_menu_switches_its_open_entries_to_json_mode_in_place_while_shift_is_held() {
     let (mut s, id) = json_once_app();
     s.row_menu(s.entry_of(&id).unwrap(), Rect::new(0.0, 0.0, 0.0, 0.0));
-    let (_, menu) = s.menu.take().unwrap();
-    let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
-    let at = labels.iter().position(|&l| l == "Open as…").unwrap();
-    assert_eq!(labels[at + 1], "Open in JSON mode as…");
+    let labels = |s: &AppState| -> Vec<(u32, String, bool)> {
+        s.menu.as_ref().unwrap().1.items.iter().map(|i| (i.id, i.label.clone(), i.enabled)).collect()
+    };
+    let plain = labels(&s);
+    assert!(plain.iter().all(|(_, l, _)| !l.contains("JSON")), "no separate JSON entry");
+    s.row_menu_shift(true);
+    let held = labels(&s);
+    assert_eq!(held.len(), plain.len(), "entries switch in place, none is added");
+    assert!(held.contains(&(OPEN_JSON, "Open in JSON mode".into(), true)));
+    assert!(held.contains(&(OPEN_JSON_AS, "Open in JSON mode as…".into(), true)));
+    assert!(held.iter().any(|(id, _, on)| *id == OPEN_DESKTOP && !on), "Desktop has no JSON meaning");
+    s.row_menu_shift(false);
+    assert_eq!(labels(&s), plain, "released: everything is back");
+    s.row_menu_shift(true);
     s.command(Instant::now(), OPEN_JSON_AS, None);
     let (_, menu) = s.menu.take().unwrap();
     let work = menu.items.iter().find(|i| i.label == "Work").map(|i| i.id).unwrap();

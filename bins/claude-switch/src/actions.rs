@@ -50,7 +50,8 @@ const MOVE_FOLDER: u32 = 33;
 /// Opens the selected session in JSON mode for this opening, as its folder's account
 /// (Shift+double-click on a row; owner, 2026-12-03).
 pub const OPEN_JSON: u32 = 34;
-/// "Open in JSON mode as…": the accounts, each opening the selected session in JSON mode.
+/// "Open in JSON mode as…": the row menu's "Open as…" while Shift is held (the accounts, each opening
+/// the selected session in JSON mode); never a separate entry.
 pub const OPEN_JSON_AS: u32 = 35;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
@@ -357,6 +358,24 @@ impl AppState {
         }
         items.push(Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL).sep().into());
         items
+    }
+
+    /// The row menu with Shift held or not (owner, 2026-12-04): while Shift is down the open entries
+    /// switch in place to JSON mode ("Open in CLI" opens in JSON mode as the folder's account, "Open
+    /// as…" offers the accounts and opens in JSON mode); "Open in Desktop" has no JSON meaning and
+    /// goes quiet. Called when the menu opens and whenever Shift is pressed or released with it open.
+    pub fn row_menu_shift(&mut self, shift: bool) {
+        let Some((MenuKind::Row, menu)) = &mut self.menu else { return };
+        for item in &mut menu.items {
+            match (item.id, shift) {
+                (OPEN_CLI, true) => (item.id, item.label) = (OPEN_JSON, "Open in JSON mode".into()),
+                (OPEN_JSON, false) => (item.id, item.label) = (OPEN_CLI, "Open in CLI".into()),
+                (OPEN_AS, true) => (item.id, item.label) = (OPEN_JSON_AS, "Open in JSON mode as…".into()),
+                (OPEN_JSON_AS, false) => (item.id, item.label) = (OPEN_AS, "Open as…".into()),
+                (OPEN_DESKTOP, _) => item.enabled = !shift,
+                _ => {}
+            }
+        }
     }
 
     /// The items of "Open in JSON mode as…": every account, independent of the folder default.
@@ -887,7 +906,6 @@ impl AppState {
             Item::new(OPEN_CLI, "Open in CLI"),
             Item::new(OPEN_DESKTOP, "Open in Desktop"),
             Item::new(OPEN_AS, "Open as…"),
-            Item::new(OPEN_JSON_AS, "Open in JSON mode as…"),
             Item::new(OPEN_COPY, "Open a copy"),
             crate::delete::copy_item(self.delete_block(&s.id)),
             Item::new(MOVE_FOLDER, "Continue in another folder…"),

@@ -3723,9 +3723,10 @@ preferred app. Defaults do not change the global account selection.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever
-Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say. The row menu's
-**Open in JSON mode as…**, right after **Open as…**, lists the accounts (one row each, no app
-choice: JSON mode is the CLI). A plain double-click and Enter open as before; there is no key for
+Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say.
+**Open in CLI** and **Open as…** of the row menu switch in place while Shift is held (no separate entry): they read
+**Open in JSON mode** and **Open in JSON mode as…** (the accounts, no app choice: JSON mode is the CLI), follow
+Shift live while the menu is open, and **Open in Desktop** goes quiet. A plain double-click and Enter open as before; there is no key for
 it. The checks are those of Open in CLI: a session open in a tab of this window shows that tab
 unchanged, whatever its engine ("Already open in a tab"); one running elsewhere is refused; the
 cold-cache and desktop-record question is asked first. Not remembered: the folder default is not

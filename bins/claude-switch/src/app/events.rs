@@ -184,6 +184,7 @@ impl AppState {
                         self.mouse = (x, y);
                         self.focus = Focus::List;
                         self.row_menu(e, Rect::new(x, y, 0.0, 0.0));
+                        self.row_menu_shift(cx.mods().shift);
                     }
                     _ => return,
                 }
@@ -433,6 +434,13 @@ impl AppState {
         {
             self.refresh_pointer(cx);
             self.session_tick(cx, false);
+            cx.request_redraw_all();
+        }
+        // The row menu's open entries follow Shift live (`row_menu_shift`).
+        if let winit::event::WindowEvent::ModifiersChanged(m) = event
+            && matches!(self.menu, Some((MenuKind::Row, _)))
+        {
+            self.row_menu_shift(m.state().shift_key());
             cx.request_redraw_all();
         }
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
