@@ -3040,7 +3040,9 @@ and the time; review B4): for a day the automatic check at the start does not do
 version again, and Settings › Claude Code › Updates and About say why and when it is tried again;
 a newer version, Check for updates, or a day later tries again, and a later install that works
 forgets it. An install stopped because the executable changed is not remembered. A failed check
-or download is not remembered either (the next start tries again). The installer registers a fixed display name.
+or download is not remembered either (the next start tries again). A failed automatic check (often
+only offline) is said in the Settings and About row, not as a notice; the automatic check skips a
+folder address without a word (only an https address can serve the app's manifest). The installer registers a fixed display name.
 The swap keeps the uninstall entry and shortcuts in place and updates the matching entry's
 display version, and its `MajorVersion` and `MinorVersion` where the installer wrote them. Only
 the executable is replaced: `THIRD-PARTY-NOTICES`, the licence and the icon in the install folder
