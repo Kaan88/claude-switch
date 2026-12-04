@@ -1,8 +1,11 @@
 //! Carrying on after Claude Code's usage limit: reading the reset time from the limit's notice
 //! and deciding when Switch may send its continue. See DESIGN.md, "Continue after a usage limit".
 //!
-//! No recorded limit notice exists in the repository: the formats below are the ones Claude Code
-//! is documented (and was seen in the field) to write. The live check is open.
+//! No recorded limit notice exists in the repository. The formats below were checked against
+//! the strings of the 2.1.335 binary (2026-12-04): `You've hit your <limit> · resets <time>
+//! (<zone>)`, the older forms kept. There, Claude Code's own continue (`autoContinueAtUsageLimit`,
+//! on unless set off) is started only by the interactive screen, so a `-p` run never continues
+//! by itself.
 
 use serde_json::{Value, json};
 
@@ -22,8 +25,9 @@ pub const WAKE_GAP: i64 = 30;
 /// long after the reset, Claude Code did not continue and the row offers Continue.
 pub const CLAUDE_CODE_FALLBACK: i64 = 600;
 
-/// What Switch sends. As Claude Code's own continuation reads.
-pub const TEXT: &str = "Your usage limit has reset. Continue the task you were working on.";
+/// What Switch sends. As Claude Code's own continuation reads (2.1.335).
+pub const TEXT: &str = "Your claude.ai usage limit has reset. Continue the task you were working on when the limit \
+                        was reached; do not repeat work that is already complete.";
 
 /// Whether an API error notice is the usage limit (not an overloaded server or a bad request).
 pub fn is_limit_text(text: &str) -> bool {
@@ -418,6 +422,26 @@ mod tests {
         for text in ["Claude usage limit reached", "resets soon", "resets 13pm", "resets 25:00", "resets Dec 40, 1am"] {
             assert_eq!(utc(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn the_forms_in_claude_code_2_1_335_are_read() {
+        // From the 2.1.335 binary (2026-12-04): `You've hit your <limit> · resets <time> (<zone>)`,
+        // the limit named "5-hour limit", "weekly limit", "Opus limit", "Sonnet limit" or "Fable
+        // limit", the time "3pm", "3:30pm" or, more than a day ahead, "Dec 8, 9am", and the zone
+        // the machine's own IANA name; " · progress saved" may follow.
+        let utc = |text: &str| reset_from_text(text, Some(AT), &zone(0));
+        for (text, reset) in [
+            ("You've hit your 5-hour limit · resets 3pm (Etc/UTC)", AT + 5 * 3600),
+            ("You've hit your 5-hour limit · resets 3:30pm (Europe/Istanbul) · progress saved", AT + 5 * 3600 + 1800),
+            ("You've hit your weekly limit · resets Dec 8, 9am (Europe/Istanbul)", AT + 4 * 86_400 - 3600),
+            ("You've hit your Fable limit · resets 3pm (America/New_York)", AT + 5 * 3600),
+        ] {
+            assert!(is_limit_text(text), "{text}");
+            assert_eq!(utc(text), Some(reset), "{text}");
+        }
+        // Its own continuation, sent as the user's prompt.
+        assert!(TEXT.starts_with("Your claude.ai usage limit has reset. Continue the task"));
     }
 
     #[test]

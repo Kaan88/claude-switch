@@ -201,8 +201,8 @@ impl AppState {
 
     /// Claude Code's `autoContinueAtUsageLimit` for the tab (default on), read again every half
     /// minute from its settings in Claude Code's order: managed, the project's local and shared
-    /// settings, the account's. A JSON tab: off, as nothing says Claude Code continues by itself
-    /// in a `-p` run (docs/JSON-MODE.md).
+    /// settings, the account's. A JSON tab: off, as Claude Code's continue is armed only by its
+    /// interactive screen, never in a `-p` run (2.1.335's binary; docs/JSON-MODE.md).
     pub(super) fn refresh_claude_code(&mut self, id: u64, wall: i64) {
         let Some(tab) = self.tabs.get(id) else { return };
         if tab.limit.claude_code.is_some_and(|(at, _)| wall < at + SETTING_AGE) {

@@ -1,0 +1,12 @@
+# Rename during a turn: `rename_session` sent while a foreground Bash runs, to see whether the
+# reply comes at once or waits for the turn's end (the app waits 5 s, REPLY_TIME). One request.
+#: args --model haiku --allowedTools Bash(ping:*)
+request initialize {"perTaskStopAffordance":true}
+need control_response 30000
+say m1 Run exactly this with the Bash tool in the foreground: ping -n 21 127.0.0.1 then reply with exactly the word done.
+need system/task_started~"is_backgrounded":false 120000
+request rename_session {"title":"renamed mid-turn"}
+expect control_response 60000
+note rename answered (or not) here
+expect result 120000
+quiet 2000 10000
