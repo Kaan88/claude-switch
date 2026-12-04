@@ -55,8 +55,9 @@ fn roots_and_shares_keep_their_meaning() {
     // As Windows reads them: `..` resolved, a name's trailing dots and spaces dropped.
     assert_eq!(clean(Path::new(r"C:\w\x\..\y")), PathBuf::from(r"C:\w\y"));
     assert_eq!(clean(Path::new(r"C:\w\y. .")), PathBuf::from(r"C:\w\y"));
-    // A verbatim path's names are as written.
-    assert_eq!(clean(Path::new(r"\\?\C:\w\y.")), PathBuf::from(r"C:\w\y."));
+    // Stripped of the verbatim prefix, a drive or share path is read the same way.
+    assert_eq!(clean(Path::new(r"\\?\C:\w\y.")), PathBuf::from(r"C:\w\y"));
+    assert_eq!(clean(Path::new(r"\\?\UNC\server\share\x\..\y")), PathBuf::from(r"\\server\share\y"));
     // A volume GUID path has no spelling without its prefix (stripped, it would be relative).
     let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-000000000000}\w";
     assert_eq!(clean(Path::new(&format!(r"{volume}\"))), PathBuf::from(volume));

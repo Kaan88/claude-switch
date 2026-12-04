@@ -481,10 +481,6 @@ fn an_unrecorded_version_ends_the_stream_with_a_notice() {
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert_eq!(chat.error, Some(UNRECORDED));
     assert!(chat.json_refusal.as_deref().unwrap().contains("Claude Code 9.9.9"));
-    // A new process (`start_stream_tab`) starts without the old refusal and its notice.
-    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
-    chat.clear_json_refusal();
-    assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));
 }
 
 #[test]
@@ -890,6 +886,75 @@ fn a_switch_given_up_in_a_hidden_tab_keeps_its_notice_until_shown() {
     app.progress_chat_tabs(later, true);
     let until = app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.layout_notice.unwrap().1;
     assert_eq!(until, later + crate::stream_tab::LAYOUT_NOTICE, "its time starts when shown");
+}
+
+#[test]
+fn a_foreground_subagent_keeps_stop_in_the_dialog_and_a_backgrounded_one_takes_it_out() {
+    use crate::view::agent_status::Listed;
+    use claude_switch_core::transcript::{ItemId, LaunchKind, Launched, Subagent};
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
+    model.agents = vec![Subagent { id: "agent-1".into(), ..Subagent::default() }];
+    model.listed.insert("agent-1".into(), Listed::Running);
+    // The turn's own Task: a Stop ends it with the turn.
+    app.dialog = None;
+    app.set_chat_layout(false);
+    assert!(
+        matches!(
+            &app.dialog,
+            Some(crate::dialogs::Dialog::Confirm {
+                then: crate::dialogs::Pending::SwitchTerminal { turn: Some(_), .. },
+                ..
+            })
+        ),
+        "Stop offered"
+    );
+    // Moved to the background: a Stop of the turn would not end it.
+    tab(&mut app).pane.as_mut().unwrap().model.launched.push(Launched {
+        at: ItemId { offset: 0, block: 0 },
+        id: "agent-1".into(),
+        kind: LaunchKind::Agent,
+        open: true,
+        workflow: None,
+        start_ms: None,
+        end: None,
+    });
+    fake.push(r#"{"type":"system","subtype":"status","status":null}"#);
+    app.drain_stream_tabs(now);
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { text, then: crate::dialogs::Pending::SwitchTerminal { turn: None, .. }, .. }) if text.contains("a subagent runs")),
+        "Stop gone"
+    );
+    let _ = id;
+}
+
+#[test]
+fn a_new_process_started_in_the_tab_drops_the_old_version_refusal() {
+    let (mut app, id, fake) = waiting_app(&std::env::temp_dir());
+    app.config.chat.trust(&std::env::temp_dir());
+    assert!(app.start_stream_tab(id, Instant::now()));
+    let init = |fake: &Fake| {
+        fake.take_sent()
+            .into_iter()
+            .find_map(|o| match o {
+                Outgoing::Request { request_id, body: Request::Initialize } => Some(request_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let request = init(&fake);
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request}","response":{{"claude_code_version":"9.9.9"}}}}}}"#
+    ));
+    drain(&mut app);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.json_refusal.is_some());
+    // The tab starts again (a new process, as after Send on a waiting tab).
+    let spawn = claude_switch_stream::child::Spawn::default();
+    tab(&mut app).stream = Some(StreamTab::waiting(spawn, std::env::temp_dir(), Some(SID.into()), None));
+    assert!(app.start_stream_tab(id, Instant::now()));
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));
 }
 
 #[test]
