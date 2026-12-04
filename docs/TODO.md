@@ -1519,6 +1519,12 @@ as the second account, Windows Terminal, the desktop hand-over.
     size it will get, and Chat's drawer shows a split shell at its own size, as a window that
     scrolls sideways, rather than resizing it ("Panes in Chat" in DESIGN.md).
 
+24. The updater writes `claude-switch.exe.new` without a lock: two Windows users updating at once
+    (an elevated other admin) can race. Take an exclusive lock around stage and swap, and create
+    `.new` with `create_new` and no write sharing (owner, 2026-12-04: for the toolkit).
+25. `selfupdate::swap_one`: a crash between its two renames leaves no exe. Recover at the next start
+    (rename `.old` back when the exe is missing) or have the installer repair it (owner, 2026-12-04).
+
 ### Done in the toolkit
 
 - 15: `termview::BackgroundOpacity` composites the default terminal background and padding
@@ -1527,6 +1533,10 @@ as the second account, Windows Terminal, the desktop hand-over.
   without overriding DECSCUSR, cursor visibility, or wide-character coverage.
 
 ## The bridge (`claude-workers`)
+
+- To do with Switch's `command_body` (owner, 2026-12-04): fix `codexCommand`'s reading of
+  `pwsh -Command 'a' ; 'b'`, doubled `''` and `bash -x script.sh`, and change Switch's copy in the
+  same step so the Workers tab shows what the bridge runs.
 
 The worker-account setting (`claudeAccounts`, `claudeWorkersUse` in `workers.json`) is committed
 (3.2.0, `5cc9ca9`) and installed (the installed clone runs 3.6.0). The app's Settings dialog writes
@@ -2597,15 +2607,14 @@ Code's update), B7 in part (a request of another protocol version is refused wit
 B8 (the mirror reads the update manifest as Switch does, redirects over https only), B9 (the restart
 keeps `--theme`). Not run: any workflow (the compatibility check, a release, the mirror on Forgejo).
 Left:
-- B1: the check of a release tag runs that tag's recorder and scripts with main's workflow; a change
-  to how the workflow calls them must be released before the daily run can use it. If that hurts, give
-  the check job a second checkout of main for the tools.
-- B5: a window that takes over the channel does not run the automatic check; it waits for Check for
-  updates or the next start.
+- B1, B4 and B5 stay as they are (owner, 2026-12-04, on the recommendation that each only costs a
+  delay that Check for updates already gets around): B1, a change to how the workflow calls a
+  release's recorder takes effect from the next release; B5, a window that takes over the channel
+  waits for Check for updates or the next start; B4, below.
 - B7: a newer `claude-switch.exe` still runs the old window's rollover hooks and, on the same request
   version, its handovers; that is by design (the contracts are versioned, DESIGN.md "A window older than
   its file"). Not seen in the running app: the refusal notice of another version.
-- B4: the failure is remembered per version, not per cause: an unwritable folder fixed by hand still
+- B4 (kept, see above): the failure is remembered per version, not per cause: an unwritable folder fixed by hand still
   waits a day unless Check for updates is used.
 - Second review (2026-12-03, fixed on the same branch): a pass published while a release's carry ran
   is carried again after the release becomes the newest, and a publish that sees another newest
@@ -2641,4 +2650,5 @@ Left:
 ## Left from the Codex worker output reviews
 
 - `command_body` mirrors the bridge's `codexCommand` and its weak spots (`pwsh -Command 'a' ; 'b'`, doubled
-  `''`, `bash -x script.sh`); change both together.
+  `''`, `bash -x script.sh`); change both together (owner, 2026-12-04: yes, in one change with the bridge,
+  `claude-workers`; see "The bridge").
