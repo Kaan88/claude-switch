@@ -2575,7 +2575,6 @@ impl AppState {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn auto_job_retry_until(&self, tab: u64) -> Option<Instant> {
         match self.tabs.get(tab)?.auto.job_retry {
             JobRetry::WaitUntil(until) => Some(until),
@@ -2583,6 +2582,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn auto_retries(&self, tab: u64) -> u8 {
         self.tabs.get(tab).and_then(|t| t.auto.retries.as_ref()).map_or(0, |(_, n)| *n)
     }
