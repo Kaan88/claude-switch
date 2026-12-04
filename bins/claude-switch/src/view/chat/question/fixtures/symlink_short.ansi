@@ -1,0 +1,19 @@
+cursor 15 99
+@size 100 16
+@modes paste
+ [0;2m 15[0m 15
+ [0;2m 16[0m 16
+ [0;2m 17[0m 17
+ [0;2m 18[0m 18
+ [0;2m 19[0m 19
+ [0;2m 20[0m 20
+[0;38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+ Do you want to create [0;1mnote.md[0m?
+ [0;38;2;177;185;249m❯ [0;38;2;153;153;153m1. [0;38;2;177;185;249mYes[0m
+   [0;38;2;153;153;153m2. [0mYes, and always allow access to
+      [0;1mC:\Users\runneradmin\AppData\Local\Temp\cs-compat\work\linked,[0m
+      [0;1mC:\Users\runneradmin\AppData\Local\Temp\cs-compat\linked-target[0m for this session [0;1m(shift+tab)[0m
+   [0;38;2;153;153;153m3. [0mNo
+[0;38;2;255;193;7m ↑ 21 more lines[0m
+ [0;38;2;153;153;153mEsc to cancel · Tab to amend · ctrl+x r to report unwanted prompt[0m
+

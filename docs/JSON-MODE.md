@@ -1276,11 +1276,12 @@ not record it). **Never tried in the running app.**
   the script had it with only a note, so a recording passed for a line the app does not send);
   one sent so on purpose is a `requestx` (`initialize {}` in `stop-plain` and the two
   `auto-mode` scripts, an `interrupt` with `spare_background_tasks: false` in `ultracode`), noted
-  as such. A test reads every script and fails on such a request before any run. **Not re-recorded:** the
-  fixtures were made by the older recorder. `picture` is the one whose content differs (its parts'
-  order); every other script's lines differ only in key order. Re-recording `picture`,
-  `permission-allow`, `permission-deny`, `question` and `plan` with the next version would confirm
-  the new expectations against what the app now sends.
+  as such. A test reads every script and fails on such a request before any run. **Re-recorded** (2026-12-04)
+  by this recorder: `plain`, `sends`, `permission-allow`, `permission-deny`, `question`,
+  `picture` (text, then the image), `clear`, `stop` and `rewind` with 2.1.336 (CI run
+  47306198892, `crates/stream/fixtures/2.1.336`) and `plan` with 2.1.335 (`fixtures/2.1.335`);
+  each passes its expectations (`the_newer_recordings_by_the_current_recorder_pass_their_
+  expectations`). The 2.1.333 fixtures, by the older recorder, stay for the other scripts.
 - `recorder names` and `recorder stream-check` (the recorder now depends on the stream crate, as
   the design said).
 - `.github/workflows/cli-compat.yml`: after the screen check, the names (no key; the SDK package

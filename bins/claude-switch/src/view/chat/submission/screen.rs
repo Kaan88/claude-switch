@@ -30,7 +30,8 @@ pub(in crate::view::chat) fn queue_placeholder(text: &str) -> bool {
 }
 
 /// The whole input after its mark is dim: a placeholder, not an echo. The same
-/// words without that styling can be a perfectly ordinary draft.
+/// words without that styling can be a perfectly ordinary draft. Claude Code 2.1.336 sometimes
+/// dims the hint word by word, the spaces between plain (`recorded::QUEUED_EMPTY`).
 fn dim_input(screen: &Screen, row: usize) -> Option<String> {
     let cells = screen.line(row)?.cells();
     let (mark, cells) = cells.split_first()?;
@@ -40,7 +41,7 @@ fn dim_input(screen: &Screen, row: usize) -> Option<String> {
     let start = cells.iter().position(|c| !matches!(c.ch, ' ' | '\u{a0}'))?;
     let end = cells.iter().rposition(|c| !matches!(c.ch, ' ' | '\u{a0}'))?;
     let content = &cells[start..=end];
-    content.iter().all(faint).then(|| content.iter().map(|c| c.ch).collect())
+    content.iter().all(|c| faint(c) || matches!(c.ch, ' ' | '\u{a0}')).then(|| content.iter().map(|c| c.ch).collect())
 }
 
 fn blank(cell: &Cell) -> bool {

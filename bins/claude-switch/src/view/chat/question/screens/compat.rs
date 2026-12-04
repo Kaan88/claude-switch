@@ -987,6 +987,36 @@ fn a_memory_folder_reads_as_the_memory_write_script_checks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Snapshots kept as fixtures from Claude Code 2.1.336's `recorder compat` run (2026-12-04), each
+/// with its script and state.
+const RECORDED_336: [(&str, &str, &str); 10] = [
+    ("queued", "sent", include_str!("../fixtures/queued_sent.ansi")),
+    ("queued-esc", "waiting", include_str!("../fixtures/queued_esc_waiting.ansi")),
+    ("queued-now", "waiting", include_str!("../fixtures/queued_now_waiting.ansi")),
+    ("queued-text", "one_sent", include_str!("../fixtures/queued_text_one_sent.ansi")),
+    ("queued-text", "two_sent", include_str!("../fixtures/queued_text_two_sent.ansi")),
+    ("queued-text", "long_sent", include_str!("../fixtures/queued_text_long_sent.ansi")),
+    ("symlink-write", "write", include_str!("../fixtures/symlink_write.ansi")),
+    ("symlink-write", "short", include_str!("../fixtures/symlink_short.ansi")),
+    ("symlink-write", "regrown", include_str!("../fixtures/symlink_regrown.ansi")),
+    ("symlink-write", "declined", include_str!("../fixtures/symlink_declined.ansi")),
+];
+
+#[test]
+fn the_recorded_fixtures_read_as_their_scripts_expect() {
+    let dir = crate::testing::unique("cs-compat-336");
+    for (script, state, text) in RECORDED_336 {
+        let folder = dir.join(script);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{state}.ansi")), text).unwrap();
+        let expect = format!("{}/../../tools/screen-recorder/expect/{script}.expect", env!("CARGO_MANIFEST_DIR"));
+        let sections = sections(&std::fs::read_to_string(expect).expect("the expectations"));
+        let wanted = &sections.iter().find(|(name, _)| name == state).expect("the state's section").1;
+        assert_eq!(check(&folder, state, wanted), Ok(vec![]), "{script}/{state}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_pattern_matches_whole_texts_with_stars_for_any_text() {
     assert!(matches(
