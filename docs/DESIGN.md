@@ -2912,8 +2912,8 @@ withdrawn) is a list with nothing to install, not a broken one.
 
 The grammar is one, written down as test vectors in `tools/claude-code-ok-grammar.txt` that its
 three readers are tested against: Switch (`cc_update/list.rs`), the writer
-(`write-claude-code-ok.ps1 -CheckGrammar`) and the Forgejo mirror (`CHECK_GRAMMAR`). Lines are
-trimmed; the keys `ok:` and `withdrawn:` are case-sensitive, the colon right after them; a value
+(`write-claude-code-ok.ps1 -CheckGrammar`) and the Forgejo mirror (`CHECK_GRAMMAR`); CI runs
+all three. Lines are trimmed of spaces and tabs only (not a no-break space or a vertical tab); the keys `ok:` and `withdrawn:` are case-sensitive, the colon right after them; a value
 is a version as `mdshared_app::update::Version` reads one (three numbers without leading zeros,
 at most 9 digits each, an optional pre-release of at most 32 characters whose numeric identifiers
 follow the same rule; no build metadata), else the whole list is refused.
