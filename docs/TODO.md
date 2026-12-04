@@ -970,6 +970,31 @@ as the second account, Windows Terminal, the desktop hand-over.
   tab; with in place chosen it is quiet ("new tab only"), and In OpenCode ignores it. With it on,
   the handover's new tab is a one-off JSON tab, not remembered. Check whether the Review handover
   window that opens after a background handover shares the same Open path and should get it too.
+- **An in-place handover tends to close the Details panel.** After a handover continues in place,
+  the session's Details panel is often closed. It should stay as the user left it (open, on the
+  same view) while the tab follows the new session. Find what closes it: the session change after
+  `/clear`, the tab following the new id, or the layout switch to Chat.
+- **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
+  limit, the session (and a running goal) should be able to carry on by itself once the limit
+  resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
+  "resume at reset" offer) and say what is missing; confirm with the owner which limit is meant if
+  it is not the usage limit.
+- **A stopped automatic handover also pops up the manual handover dialog** (owner's screenshot,
+  2026-12-04): the card read "Handover stopped · Received the agent's rollover note · Prepared the
+  summary · ! Waiting to save the handover · Stopped because Claude Code was not at rest (a turn, a
+  request or a queued message), so /clear was not sent. Nothing else was sent. The handover is saved
+  at …\handover\<id>.md; open it from the session's Handovers list." and the manual Compact and open
+  dialog opened as well. The card already says what happened and where the file is; the dialog on
+  top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
+  whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
+  summary is saved and still covers the session) rather than asking.
+- **A sent message can stay shown as queued** (owner's screenshot, 2026-12-04, a terminal tab in
+  Chat): the message (text and a pasted picture) appears in the conversation as sent, followed by
+  tool rows, yet a bubble with the same text stays at the bottom with "Queued — waiting for its
+  turn" and **Send now**. Seen "sometimes", for some commands. The queued bubble must go once the
+  transcript shows the message; check how a queued draft is matched to its echo (the picture
+  marker "[Picture]" against the transcript's image block, text normalisation) and whether a
+  pasted-picture message is never matched. Send now on it must not send it a second time.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
