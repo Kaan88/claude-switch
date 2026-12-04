@@ -63,6 +63,11 @@ const RECORDS_UNREAD: &str = "the tab's latest records could not be read, so /cl
 const WAITS_BOX: &str = "its message box holds a draft, a picture or a send; it starts once the box is empty";
 const WAITS_AGENT: &str = "a subagent's conversation is open in the tab; it starts once the main conversation is shown";
 const WAITS_TERMINAL: &str = "the tab shows its terminal; it starts once the tab shows the Chat view";
+/// A JSON tab's Claude Code stayed busy until `/clear`'s deadline (owner, 2026-12-04: the stop
+/// card said where the handover was saved, and the dialog opened on top of it as well). Waited
+/// for in front as behind: the summary is kept and the tab rolls over by itself once at rest.
+const WAITS_REST: &str =
+    "Claude Code is busy (a turn, a request or a queued message); it starts once Claude Code is at rest";
 
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
@@ -107,6 +112,12 @@ pub(crate) fn visible_blocker(reason: &str) -> Option<(&'static str, bool)> {
         CHAT_OFF => Some((WAITS_TERMINAL, true)),
         _ => None,
     }
+}
+
+/// An automatic handover stopped before `/clear` only because Claude Code was not at rest: waited
+/// for in a tab in front as well as behind (`in_place_failed`), never asked with the dialog.
+pub(crate) fn rest_blocker(reason: &str) -> Option<(&'static str, bool)> {
+    (reason == stream::NOT_AT_REST).then_some((WAITS_REST, false))
 }
 
 /// The reason a handover stopped for says that its `/clear` may have run (`in_place_failed`).
@@ -362,8 +373,15 @@ impl AppState {
         let pane = t.pane.as_ref()?;
         let chat = &pane.chat;
         if t.stream.is_some() {
-            // A JSON tab writes to its process: only a draft in its box holds it.
-            return chat.has_draft().then_some(WAITS_BOX);
+            // A JSON tab writes to its process: only a draft in its box holds it, and Claude Code
+            // still busy after a try stopped for that (`rest_blocker`).
+            if chat.has_draft() {
+                return Some(WAITS_BOX);
+            }
+            let waited =
+                t.auto.blocked.as_ref().is_some_and(|(of, why)| of.eq_ignore_ascii_case(session) && *why == WAITS_REST);
+            let busy = t.stream.as_ref().is_some_and(|st| !st.session.at_rest() || st.session.hold().is_some());
+            return (waited && busy).then_some(WAITS_REST);
         }
         if pane.model.agent.is_some() || chat.question.cli_agent.is_some() {
             return Some(WAITS_AGENT);

@@ -619,9 +619,14 @@ impl AppState {
         // that stopped before `/clear` only for something its tab behind showed (a draft, a
         // subagent's view, its terminal) is watched again instead, and the next waits for that
         // before a summary is paid for: the user, in another tab, could not see it (review C1).
+        // One that stopped only because a JSON tab's Claude Code stayed busy waits for rest the
+        // same way, in front too: its card already says where the handover is, and the dialog
+        // on top of it was unwanted (owner, 2026-12-04).
         let automatic = job.pending_auto.is_some() || job.auto_basis.is_some();
         let behind = self.tabs.active != Some(tab);
-        let blocker = crate::view::chat::visible_blocker(given).filter(|_| automatic && behind);
+        let blocker = crate::view::chat::visible_blocker(given)
+            .filter(|_| automatic && behind)
+            .or_else(|| crate::view::chat::rest_blocker(given).filter(|_| automatic));
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
             None => self.auto_ask_again(tab, &job.from_session),

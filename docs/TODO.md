@@ -199,6 +199,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A stopped automatic handover no longer also opens the handover dialog** (done 2026-12-04 on
+  `s-handover`): a JSON tab's in-place handover stopped because Claude Code was not at rest set the
+  tab to ask with the dialog, which opened at the next poll over the card. It now keeps the saved
+  summary and waits for rest, in front as behind (`rest_blocker`), then rolls over with it.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
   the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
@@ -1065,15 +1069,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
   "resume at reset" offer) and say what is missing. The owner confirmed (2026-12-04) that the
   usage limit is meant.
-- **A stopped automatic handover also pops up the manual handover dialog** (owner's screenshot,
-  2026-12-04): the card read "Handover stopped · Received the agent's rollover note · Prepared the
-  summary · ! Waiting to save the handover · Stopped because Claude Code was not at rest (a turn, a
-  request or a queued message), so /clear was not sent. Nothing else was sent. The handover is saved
-  at …\handover\<id>.md; open it from the session's Handovers list." and the manual Compact and open
-  dialog opened as well. The card already says what happened and where the file is; the dialog on
-  top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
-  whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
-  summary is saved and still covers the session) rather than asking.
 - **A sent message can stay shown as queued** (owner's screenshot, 2026-12-04, a terminal tab in
   Chat): the message (text and a pasted picture) appears in the conversation as sent, followed by
   tool rows, yet a bubble with the same text stays at the bottom with "Queued — waiting for its
