@@ -209,10 +209,13 @@ mod tree {
         let child = command.spawn()?;
         // SAFETY: a new unnamed job, checked below.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        let job = (!raw.is_null()).then_some(Job(raw));
-        if let Some(job) = &job {
-            // SAFETY: both handles are open; a failure leaves the process outside the job.
-            unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as _) };
+        let mut job = (!raw.is_null()).then_some(Job(raw));
+        if let Some(held) = &job {
+            // SAFETY: both handles are open. A failure leaves the process outside the job: then
+            // there is no job to hold or end, only the installer itself (`freeze`, `end`).
+            if unsafe { AssignProcessToJobObject(held.0, child.as_raw_handle() as _) } == 0 {
+                job = None;
+            }
         }
         // A process none of whose threads could be let go would wait suspended for ever.
         let mut child = child;
@@ -263,7 +266,7 @@ mod tree {
     }
 
     /// The threads of the job's processes (or the installer's alone, without a job), held still.
-    pub struct Frozen(#[cfg(windows)] Vec<windows_sys::Win32::Foundation::HANDLE>);
+    pub struct Frozen(#[cfg(windows)] pub(super) Vec<windows_sys::Win32::Foundation::HANDLE>);
 
     impl Frozen {
         /// Lets the threads go on (`resume`), or only lets go of them (their processes ended).
@@ -293,7 +296,9 @@ mod tree {
         use windows_sys::Win32::System::JobObjects::{
             JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
         };
-        use windows_sys::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        };
         let mut pids = vec![child];
         if let Some(job) = job {
             // Room for 512 processes, aligned as the list is.
@@ -327,9 +332,12 @@ mod tree {
             let mut ok = Thread32First(snapshot, &mut t);
             while ok != 0 {
                 if pids.contains(&t.th32OwnerProcessID) {
-                    let h = OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                    let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, t.th32ThreadID);
                     if !h.is_null() {
                         if SuspendThread(h) != u32::MAX {
+                            // `SuspendThread` only asks; reading the context waits until the
+                            // thread has stopped, before the program's stamp is checked.
+                            settled(h);
                             held.push(h);
                         } else {
                             CloseHandle(h);
@@ -342,6 +350,26 @@ mod tree {
         }
         Frozen(held)
     }
+
+    /// Waits until a suspended thread has really stopped: `GetThreadContext` returns only then.
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn settled(thread: windows_sys::Win32::Foundation::HANDLE) {
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+        #[cfg(target_arch = "x86_64")]
+        const FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
+        #[cfg(target_arch = "aarch64")]
+        const FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_ARM64;
+        // SAFETY: a zeroed CONTEXT is valid plain data; boxed for its alignment; the handle is
+        // open with THREAD_GET_CONTEXT (a failure only means no wait, as before).
+        unsafe {
+            let mut context: Box<CONTEXT> = Box::new(std::mem::zeroed());
+            context.ContextFlags = FLAGS;
+            GetThreadContext(thread, &mut *context);
+        }
+    }
+
+    #[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    fn settled(_thread: windows_sys::Win32::Foundation::HANDLE) {}
 
     #[cfg(not(windows))]
     pub fn freeze(_job: Option<&Job>, _child: u32) -> Frozen {
@@ -559,5 +587,19 @@ mod tests {
         assert_eq!(clean("\u{1b}[32m✔\u{1b}[0m Installed 2.1.335"), "✔ Installed 2.1.335");
         assert_eq!(clean("Downloading 10%\rDownloading 55%"), "Downloading 55%");
         assert_eq!(clean(&"x".repeat(400)).len(), 160);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_frozen_installer_is_in_its_job_held_still_and_ended_with_it() {
+        let mut command = Command::new("cmd");
+        command.args(["/c", "ping -n 30 127.0.0.1 >NUL"]);
+        let (mut child, job) = tree::spawn(&mut command).unwrap();
+        assert!(job.is_some(), "the installer was put in its job");
+        let frozen = tree::freeze(job.as_ref(), child.id());
+        assert!(!frozen.0.is_empty(), "its threads are held (and confirmed stopped)");
+        frozen.release(true);
+        tree::end(&mut child, job.as_ref());
+        assert!(child.try_wait().unwrap().is_some());
     }
 }
