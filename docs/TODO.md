@@ -199,6 +199,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **A question card shows whole descriptions and keeps its size** (done 2026-12-04 on `s-chat`):
+  a choice's description is wrapped under it at its list's width (beside a preview or not, in JSON
+  and terminal tabs; a short window still drops descriptions first), and a question's card keeps
+  the tallest height it had until it is answered, its foot at the bottom. Not seen on screen.
 - **A sent message no longer stays queued** (done 2026-12-04 on `s-chat`): Claude Code records a
   pasted picture as "[Image #3]text", with no space after the marker, so a message with a picture
   never matched its bubble (nor its entry); the markers are now taken off first. Send now writes
@@ -1082,21 +1086,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
   whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
   summary is saved and still covers the session) rather than asking.
-- **A question card's cut-off option text cannot be read** (owner's screenshot, 2026-12-04, a JSON
-  tab): a question with previews ("How should Settings be organised?") lists three options whose
-  descriptions end in "…" ("Merge into 4 sections: Appearance · Uninstall & leftovers…", "Drop the
-  left index entirely. One scrolling column with ca…", "Keep the approved mockup's 10-section index
-  as is; only…"), and nothing shows the rest: the preview pane beside them says "No preview for this
-  choice." The whole description must be readable: e.g. show the focused option's full
-  description in the preview pane when the option has no preview (and above the preview when it
-  has one), and/or wrap descriptions instead of cutting them, and a tooltip on hover. Check the
-  plain (no-preview) question card and the terminal tab's card for the same cut.
-- **The question card jumps in size while answering** (owner, 2026-12-04): as the user answers a
-  question with several parts, the card resizes from big to normal and back, so it jumps under the
-  pointer. It should keep one size for the whole question (e.g. sized once for its tallest part,
-  or growing only, until it is answered), so a click lands where the user aimed. Find what changes
-  the height between parts or after a choice (previews on and off, the "Chat about this" row, the
-  denials line, the density fit in `question::place`).
 - **Folder paths in Chat should be clickable** (owner, 2026-12-04): a path printed in the
   conversation, e.g. `"C:\Users\kaank\Desktop\screenshot-tool\mockups\out\"` (quoted, ending in a
   backslash), is not a link. Make Windows paths to folders clickable like file links (open the

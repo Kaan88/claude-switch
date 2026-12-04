@@ -200,6 +200,7 @@ impl Draw<'_> {
                 number: Some(i + 1),
                 label: entry.clone(),
                 wrapped: None,
+                note_h: None,
                 note: String::new(),
                 hit: Hit::Option(i),
                 on: false,

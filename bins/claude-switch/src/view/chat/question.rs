@@ -559,6 +559,10 @@ pub(super) struct Card {
     laid: Option<Vec<cards::Part>>,
     /// The card's whole height, before it was fitted to its room, and how far it is scrolled.
     natural: f32,
+    /// The tallest a question's card has been while it is answered (the transcript's generation
+    /// and its call): it does not shrink between its parts or after a choice, so a click lands
+    /// where it was aimed (owner, 2026-12-04: the card jumped from big to normal and back).
+    tallest: Option<((u64, ItemId), f32)>,
     scroll: f32,
     /// The scale the card was last painted at (0 before the first paint), and that it changed:
     /// the question is measured at it.
@@ -2397,6 +2401,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         };
         let scale = chat.question.scale();
         preview::lay(&mut chat.question, parts, inner_w, scale, options);
+        cards::wrap_notes(parts, inner_w, scale);
     } else {
         chat.question.previews.clear();
     }
@@ -2442,6 +2447,15 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
             // Denser, then shorter where it can be read elsewhere; what still does not fit scrolls.
             chat.question.density = cards::fit(parts, room - denied_row);
             chat.question.natural = cards::height(parts, chat.question.density) + denied_row;
+            let question = card_call(&chat.question, model)
+                .filter(|p| matches!(p.kind, Kind::Question(Some(_))))
+                .map(|p| (model.chat.generation, p.item));
+            let tallest = match (question, chat.question.tallest) {
+                (Some(key), Some((was, h))) if was == key => h,
+                _ => 0.0,
+            };
+            chat.question.natural = chat.question.natural.max(tallest);
+            chat.question.tallest = question.map(|key| (key, chat.question.natural));
             h = chat.question.natural.min(room);
         }
         chat.question.rect = Rect::new(frame.x, frame.bottom() - h, frame.w, h);

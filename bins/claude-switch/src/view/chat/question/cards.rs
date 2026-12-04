@@ -21,6 +21,11 @@ const HEAD_GAP: f32 = 10.0;
 /// A choice without and with a description under it.
 pub(super) const CHOICE_ROW: f32 = 38.0;
 const NOTED_ROW: f32 = 54.0;
+/// Where a choice's description starts under its label.
+const NOTE_TOP: f32 = 30.0;
+const NOTE_SIZE: f32 = 12.5;
+/// Kept free right of a choice's text (its tick when picked).
+const MARK: f32 = 30.0;
 /// A choice when the card must be short.
 pub(super) const TIGHT_ROW: f32 = 30.0;
 const LIST_GAP: f32 = 10.0;
@@ -91,6 +96,8 @@ pub(super) struct Choice {
     pub wrapped: Option<f32>,
     /// The description under it.
     pub note: String,
+    /// The description's height wrapped to the row's width (`wrap_notes`): read whole, never cut.
+    pub note_h: Option<f32>,
     pub hit: Hit,
     /// Picked in a form's card (the card's own pick, never the terminal's highlight).
     pub on: bool,
@@ -204,7 +211,7 @@ impl Part {
 
 pub(super) fn choice_height(choice: &Choice, density: Density) -> f32 {
     let row = match density {
-        Density::Roomy if !choice.note.is_empty() => NOTED_ROW,
+        Density::Roomy if !choice.note.is_empty() => NOTED_ROW.max(NOTE_TOP + choice.note_h.unwrap_or(0.0) + 8.0),
         Density::Roomy | Density::Plain => CHOICE_ROW,
         Density::Tight => TIGHT_ROW,
     };
@@ -218,6 +225,7 @@ impl Choice {
             number: Some(i + 1),
             label: label.into(),
             wrapped: Some(h),
+            note_h: None,
             note: String::new(),
             hit: Hit::Option(i),
             on: false,
@@ -249,6 +257,45 @@ fn ask_layout(text: &str, pal: &Palette, scale: f32, width: f32, size: f32) -> s
         cache.push(((text.into(), dims, pal.text), layout.clone()));
         layout
     })
+}
+
+/// A choice's description wrapped at `width`, as the card draws it (plain interface text). The
+/// last few are kept: the card is laid out every frame.
+fn note_layout(text: &str, pal: &Palette, scale: f32, width: f32) -> std::rc::Rc<TextLayout> {
+    type Entry = ((String, [u32; 2], mdshared_ui::gfx::Rgb), std::rc::Rc<TextLayout>);
+    thread_local! { static NOTES: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let dims = [scale.to_bits(), width.to_bits()];
+    NOTES.with_borrow_mut(|cache| {
+        if let Some((_, layout)) = cache.iter().find(|((t, d, ink), _)| t == text && *d == dims && *ink == pal.text) {
+            return layout.clone();
+        }
+        let layout = std::rc::Rc::new(TextLayout::new(text, pal, scale, width.max(40.0), NOTE_SIZE, None, false));
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push(((text.into(), dims, pal.text), layout.clone()));
+        layout
+    })
+}
+
+/// Where a choice's text starts in its row.
+fn text_x(choice: &Choice) -> f32 {
+    if choice.number.is_some() { 44.0 } else { 14.0 }
+}
+
+/// Measures each choice's description wrapped to the width its list has (beside a preview or
+/// not), so the whole of it is shown (owner, 2026-12-04: descriptions ended in "…" and nothing
+/// showed the rest).
+pub(super) fn wrap_notes(parts: &mut [Part], width: f32, scale: f32) {
+    for part in parts {
+        if let Part::Choices { rows, side, .. } = part {
+            let list_w = side.map_or(width, |size| (width - size.w - preview::GAP).max(1.0));
+            for choice in rows.iter_mut().filter(|c| !c.note.is_empty()) {
+                let w = (list_w - text_x(choice) - MARK).max(1.0);
+                choice.note_h = Some(note_layout(&choice.note, &mdshared_ui::theme::DARK, scale, w).height());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +490,7 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
             number: Some(i + 1),
             label: option.label.clone(),
             wrapped: None,
+            note_h: None,
             note: collapse(&option.description),
             hit: Hit::Option(i),
             on: chosen.get(i).copied().unwrap_or(false),
@@ -697,6 +745,7 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
                 note: if note.trim() == label { String::new() } else { note },
                 label: label.to_owned(),
                 wrapped: None,
+                note_h: None,
                 hit: Hit::Option(i),
                 // A box the terminal shows ticked, drawn as the card's own tick.
                 on: ticked,
@@ -838,6 +887,7 @@ impl Draw<'_> {
                 p.fill(Rect::new(x + 1.0, top, w - 2.0, p.px()), edge);
             }
             let noted = density == Density::Roomy && !choice.note.is_empty();
+            let note_w = (row.right() - x - text_x(choice) - MARK).max(1.0);
             let cy = if noted { top + 18.0 } else { row.cy() };
             let mut tx = x + 14.0;
             if let Some(number) = choice.number {
@@ -863,7 +913,13 @@ impl Draw<'_> {
                 p.text(Face::Semibold, 13.5, tx, cy, &choice.label, ink, label_w);
             }
             if noted {
-                p.text(Face::Ui, 12.5, tx, top + 38.0, &choice.note, pal.muted, (row.right() - tx - mark).max(0.0));
+                if choice.note_h.is_some() {
+                    let mut colours = *pal;
+                    colours.text = pal.muted;
+                    note_layout(&choice.note, &colours, p.scale, note_w).draw(p, tx, top + NOTE_TOP, None, &colours);
+                } else {
+                    p.text(Face::Ui, NOTE_SIZE, tx, top + 38.0, &choice.note, pal.muted, note_w);
+                }
             }
             if choice.on {
                 p.icon(glyph::CHECK, 13.0, row.right() - 18.0, cy, pal.accent);
@@ -1062,7 +1118,9 @@ impl Draw<'_> {
         let (x, w) = (r.x + INSET, (r.w - 2.0 * INSET).max(1.0));
         let over = (height(parts, density) - r.h).max(0.0).floor();
         let scroll = chat.question.scroll_parts(over);
-        let pinned = over > 0.0 && matches!(parts.last(), Some(Part::Foot { .. }));
+        // A card kept as tall as its tallest part (`place`) keeps its foot at the bottom too.
+        let spare = r.h - height(parts, density) > 0.5;
+        let pinned = (over > 0.0 || spare) && matches!(parts.last(), Some(Part::Foot { .. }));
         let foot_y = r.bottom() - (INSET - 6.0) - FOOT;
         let body = if pinned { Rect::new(r.x, r.y, r.w, (foot_y - 6.0 - r.y).max(0.0)) } else { r };
         let clip = p.clip(body);
@@ -1085,12 +1143,14 @@ impl Draw<'_> {
         if pinned {
             // The foot stays in view over the scrolled parts, with a hairline and the scroll's
             // place along the card's right edge.
-            let edge = look::edge(pal);
-            p.fill(Rect::new(r.x + INSET, foot_y - 6.0, w, p.px()), edge);
-            let track = Rect::new(r.right() - 7.0, body.y + 10.0, 3.0, (body.h - 20.0).max(0.0));
-            let thumb_h = (track.h * body.h / (body.h + over)).clamp(16.0_f32.min(track.h), track.h);
-            let thumb_y = track.y + (track.h - thumb_h) * if over > 0.0 { scroll / over } else { 0.0 };
-            p.rbox(Rect::new(track.x, thumb_y, track.w, thumb_h), 1.5, pal.thumb);
+            if over > 0.0 {
+                let edge = look::edge(pal);
+                p.fill(Rect::new(r.x + INSET, foot_y - 6.0, w, p.px()), edge);
+                let track = Rect::new(r.right() - 7.0, body.y + 10.0, 3.0, (body.h - 20.0).max(0.0));
+                let thumb_h = (track.h * body.h / (body.h + over)).clamp(16.0_f32.min(track.h), track.h);
+                let thumb_y = track.y + (track.h - thumb_h) * (scroll / over);
+                p.rbox(Rect::new(track.x, thumb_y, track.w, thumb_h), 1.5, pal.thumb);
+            }
             if let Some(part) = parts.last() {
                 let foot = Rect::new(x, foot_y, w, FOOT);
                 let hint;
@@ -1462,6 +1522,7 @@ mod tests {
             number: Some(n),
             label: format!("Choice {n}"),
             wrapped: None,
+            note_h: None,
             note: "What it means.".into(),
             hit: Hit::Option(n - 1),
             on: false,
@@ -1481,6 +1542,37 @@ mod tests {
         assert_eq!(fitted(roomy - 1.0), Density::Plain);
         assert_eq!(fitted(plain - 1.0), Density::Tight);
         assert_eq!(fitted(10.0), Density::Tight);
+    }
+
+    /// A long description is wrapped whole under its choice, at the width its list has, and the
+    /// row grows to hold it (owner, 2026-12-04: descriptions ended in "…" with nothing showing
+    /// the rest).
+    #[test]
+    fn a_choices_whole_description_is_shown_wrapped() {
+        let choice = |note: &str| Choice {
+            number: Some(1),
+            label: "Merge".into(),
+            wrapped: None,
+            note_h: None,
+            note: note.into(),
+            hit: Hit::Option(0),
+            on: false,
+        };
+        let long = "Merge into 4 sections: Appearance · Uninstall & leftovers · Accounts · About, each with                     its own heading and the rows it holds today, in the order they are used.";
+        let mut parts = vec![Part::Choices { rows: vec![choice("Short."), choice(long)], enabled: true, side: None }];
+        wrap_notes(&mut parts, 420.0, 1.0);
+        let Part::Choices { rows, .. } = &parts[0] else { unreachable!() };
+        let (short, long_h) = (rows[0].note_h.unwrap(), rows[1].note_h.unwrap());
+        assert!(long_h >= 2.0 * short, "wrapped over lines: {short} {long_h}");
+        assert_eq!(choice_height(&rows[0], Density::Roomy), NOTED_ROW);
+        assert!(choice_height(&rows[1], Density::Roomy) > NOTED_ROW);
+        assert_eq!(choice_height(&rows[1], Density::Plain), CHOICE_ROW, "a short window still drops it");
+        // Beside a preview the list is narrower: more lines.
+        let side = preview::Size { w: 200.0, rows: 3, cell: 16.0 };
+        let mut parts = vec![Part::Choices { rows: vec![choice(long)], enabled: true, side: Some(side) }];
+        wrap_notes(&mut parts, 420.0, 1.0);
+        let Part::Choices { rows, .. } = &parts[0] else { unreachable!() };
+        assert!(rows[0].note_h.unwrap() > long_h);
     }
 
     fn card_hits(st: &crate::state::AppState) -> Vec<(Rect, Hit)> {
@@ -1638,6 +1730,7 @@ mod tests {
                     number: Some(1),
                     label: "One".into(),
                     wrapped: None,
+                    note_h: None,
                     note: String::new(),
                     hit: Hit::Option(0),
                     on: false,

@@ -3308,3 +3308,30 @@ fn back_from_a_pick_moves_up_to_main() {
     advance(f.tab(), now, true);
     assert_eq!(f.chat().question.cli_agent, None);
 }
+
+#[test]
+fn a_forms_card_keeps_its_tallest_height_while_its_questions_are_answered() {
+    // Owner, 2026-12-04: the card resized from big to normal and back between a question's parts,
+    // so it jumped under the pointer. Fruits has three choices, Size two.
+    let qs = [fruits(), size()];
+    let mut f = Fixture::new(qs.to_vec());
+    let now = Instant::now();
+    f.screen(&form_screen(&qs, 0, 0, &[false; 3], None), now);
+    f.sync();
+    let place = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_mut().unwrap();
+        pane.chat.layout.conversation = Rect::new(0.0, 0.0, 700.0, 900.0);
+        pane.chat.layout.box_frame = Rect::new(0.0, 910.0, 700.0, 90.0);
+        super::place(&mut pane.chat, &pane.model);
+        (pane.chat.question.rect, cards::height(pane.chat.question.laid.as_ref().unwrap(), pane.chat.question.density))
+    };
+    let (first, fruits_h) = place(&mut f);
+    assert!(first.h > 0.0);
+    assert!(press(f.tab(), now, Hit::Next));
+    assert_eq!(f.chat().question.form.page, 1);
+    let (second, size_h) = place(&mut f);
+    assert!(size_h < fruits_h, "the second question alone is shorter");
+    assert_eq!(second, first, "the card keeps its place and size");
+    assert!(press(f.tab(), now, Hit::Back));
+    assert_eq!(place(&mut f).0, first);
+}
