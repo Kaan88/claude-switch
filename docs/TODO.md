@@ -188,11 +188,12 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
-- **Continue after a limit** (done 2026-12-04 on `s-limit`): a terminal or JSON tab stopped on the
-  usage limit continues by itself two minutes after the reset (read from the notice or the JSON
-  run's `rejected` `rate_limit_event`), through the goal's gate, with a "Usage limit · Continues
-  by itself at …" row and Cancel; a running goal's reminders wait and then are the continue; no
-  second continue when the limit hits again with nothing done. DESIGN.md, "Continue after a usage
+- **Continue after a limit** (done 2026-12-04 on `s-limit`, behind Settings › Chat › "Continue
+  after the usage limit", off by default): a terminal or JSON tab stopped on the usage limit
+  continues by itself two minutes after the reset when Claude Code's own continue is off and the
+  stop was seen before its reset (a stop first read later offers Continue); a running goal's
+  reminders wait and then are the continue; Cancel, and no second continue when the limit hits
+  again with nothing done, both kept per session in marks. DESIGN.md, "Continue after a usage
   limit". Not checked against a recorded limit notice.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets

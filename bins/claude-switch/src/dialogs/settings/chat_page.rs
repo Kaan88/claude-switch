@@ -21,6 +21,7 @@ pub(super) const SET_GOAL_NUDGES: u32 = 233;
 pub(super) const SET_ENGINE: u32 = 234;
 pub(super) const SET_SUGGESTIONS: u32 = 235;
 pub(super) const SET_GOAL_WAIT: u32 = 236;
+pub(super) const SET_CONTINUE_LIMIT: u32 = 237;
 /// How Chat talks to Claude Code, in the order of the choice: the terminal first (the default
 /// while JSON mode is being built; owner: default only once fully built).
 const ENGINE_CHOICES: [&str; 2] = ["Through the terminal", "Directly (JSON)"];
@@ -85,6 +86,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::text(SET_GOAL_WAIT, "Nudge a waiting goal after", wait)
             .help("1 to 240 minutes, or Off: no nudges at all."),
     );
+    rows.push(Row::header("Usage limit"));
+    rows.push(
+        Row::toggle(SET_CONTINUE_LIMIT, "Continue after the usage limit", prefs.continue_after_limit)
+            .help("Early: once it resets, if Claude Code does not."),
+    );
     rows.push(Row::header("How Chat talks to Claude Code"));
     rows.push(
         Row::choice(
@@ -119,6 +125,7 @@ pub(super) fn owns(id: u32) -> bool {
                 | SET_GOAL_WAIT
                 | SET_ENGINE
                 | SET_SUGGESTIONS
+                | SET_CONTINUE_LIMIT
         )
 }
 
@@ -164,6 +171,10 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
         // Applies to new tabs and a tab's next start; a running process is never restarted.
         (SET_ENGINE, Some(Value::Choice(i))) if i < ENGINE_CHOICES.len() => {
             prefs.engine = Some(if i == 1 { ChatEngine::Json } else { ChatEngine::Terminal });
+            false
+        }
+        (SET_CONTINUE_LIMIT, Some(Value::Bool(b))) => {
+            prefs.continue_after_limit = b;
             false
         }
         (SET_ANSWER_MENUS, Some(Value::Bool(b))) => {
@@ -232,6 +243,17 @@ mod tests {
                 _ => panic!("slot {n} must be a choice"),
             })
             .collect()
+    }
+
+    #[test]
+    fn continue_after_the_usage_limit_is_off_until_switched_on() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.dialog = Some(settings(&mut st, Some(CHAT)));
+        assert!(!st.config.chat.continue_after_limit);
+        change(&mut st, SET_CONTINUE_LIMIT, Value::Bool(true));
+        assert!(st.config.chat.continue_after_limit);
+        change(&mut st, SET_CONTINUE_LIMIT, Value::Bool(false));
+        assert!(!st.config.chat.continue_after_limit);
     }
 
     #[test]
@@ -393,7 +415,9 @@ mod tests {
                     assert!(owns(*id) && *id < OWN_COMMAND && options.len() == QUICK_CHIPS.len() + 1)
                 }
                 Row::Text { id, .. } => assert!(*id == SET_GOAL_WAIT || (OWN_COMMAND..RESET_CHIPS).contains(id)),
-                Row::Toggle { id, .. } => assert!(matches!(*id, SET_ANSWER_MENUS | SET_SUGGESTIONS)),
+                Row::Toggle { id, .. } => {
+                    assert!(matches!(*id, SET_ANSWER_MENUS | SET_SUGGESTIONS | SET_CONTINUE_LIMIT))
+                }
                 Row::Action { id, .. } => assert_eq!(*id, RESET_CHIPS),
                 Row::Header(_) => {}
                 Row::Number { .. } => panic!("no number rows"),

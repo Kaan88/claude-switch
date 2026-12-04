@@ -277,8 +277,9 @@ pub struct Session {
     next_request: u64,
     retry: Option<u32>,
     /// The newest `rate_limit_event` said the usage limit stopped the run: the reset it named
-    /// (Unix seconds; 0 when it named none). Cleared by the next event that is not `rejected`.
-    pub limit_rejected: Option<i64>,
+    /// (Unix seconds; 0 when it named none), its `rateLimitType`, and when it arrived (Unix
+    /// seconds). Cleared by the next event that is not `rejected`.
+    pub limit_rejected: Option<(i64, Option<String>, i64)>,
 }
 
 impl Session {
@@ -1042,7 +1043,12 @@ impl Session {
                 }
             }
             Incoming::ApiRetry { attempt } => self.retry = Some(attempt),
-            Incoming::RateLimit { rejected_until } => self.limit_rejected = rejected_until,
+            Incoming::RateLimit { rejected_until, kind } => {
+                let arrived = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                self.limit_rejected = rejected_until.map(|r| (r, kind, arrived));
+            }
             Incoming::LocalCommand => events.push(Event::Read),
             Incoming::Quiet | Incoming::Unknown { .. } => {}
             Incoming::Ask(ask) => {

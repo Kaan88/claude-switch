@@ -76,6 +76,8 @@ pub enum Incoming {
     /// limit stopped the run), `None` for any other status.
     RateLimit {
         rejected_until: Option<i64>,
+        /// `rateLimitType` (`five_hour`, `seven_day`, …).
+        kind: Option<String>,
     },
     /// Lines that change nothing shown: `system/thinking_tokens`,
     /// `keep_alive`, `stream_event`, `system/hook_*`.
@@ -545,7 +547,8 @@ pub fn parse(line: &str) -> Incoming {
             let info = &v["rate_limit_info"];
             let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
             let resets = info.get("resetsAt").and_then(Value::as_i64).filter(|&r| r > 0);
-            Incoming::RateLimit { rejected_until: if rejected { resets.or(Some(0)) } else { None } }
+            let kind = info.get("rateLimitType").and_then(Value::as_str).map(str::to_owned);
+            Incoming::RateLimit { rejected_until: if rejected { resets.or(Some(0)) } else { None }, kind }
         }
         "keep_alive" | "stream_event" | "tool_progress" => Incoming::Quiet,
         other => Incoming::Unknown { name: other.to_owned() },

@@ -167,7 +167,7 @@ impl AppState {
                                 if let Some((status, why)) = tab.auto.waiting_status(tab.resume_id.as_deref()) {
                                     return Some(format!("{status} · {why}"));
                                 }
-                                if let Some(tip) = crate::view::chat::limit_wait::tab_tip(tab) {
+                                if let Some(tip) = self.limit_tab_tip(tab) {
                                     return Some(tip);
                                 }
                                 let limit = self.config.chat.goal_nudges;

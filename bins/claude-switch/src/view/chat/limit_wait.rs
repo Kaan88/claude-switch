@@ -1,18 +1,39 @@
-//! Continue after a usage limit (DESIGN.md, "Continue after a usage limit"). The stop is read
-//! afresh from the transcript each look: its newest turn ended in an API error notice that is the
-//! usage limit, and nothing started a turn since (Claude Code's own continuation included). The
-//! tab keeps only what Switch did: a cancel and its continues (`limit::Tracker`).
+//! Continue after a usage limit (DESIGN.md, "Continue after a usage limit"), behind Settings ›
+//! Chat › "Continue after the usage limit" (off by default). The stop is read afresh from the
+//! transcript each look: its newest turn ended in an API error notice that is the usage limit, and
+//! nothing started a turn since (Claude Code's own continuation included). The tab keeps what
+//! Switch did (`limit::Tracker`); the cancel and the continues are kept per session in marks.
 use std::time::{Duration, Instant};
 
-use claude_switch_core::limit::{self, State, Stop};
+use claude_switch_core::limit::{self, State, Stop, Tracker};
 use claude_switch_core::transcript::{ItemKind, NoticeKind};
 
 use super::goal::{self, Line, Tone};
 use crate::state::AppState;
 use crate::tabs::Tab;
 
+pub(super) const LABEL: &str = "Usage limit";
 const HOLD_WAIT: &str = "waiting for the usage limit to reset";
 const HOLD_STOPPED: &str = "stopped on the usage limit";
+pub(super) const CANCEL: &str = "Cancel";
+pub(super) const CONTINUE: &str = "Continue";
+/// A JSON run's `rate_limit_event` counts for a notice written this close to its arrival.
+const EVENT_NEAR: i64 = 300;
+/// How often Claude Code's own setting is read again.
+const SETTING_AGE: i64 = 30;
+
+/// The local zone's offset (seconds) at instant `t`, with that date's rules.
+fn offset_at(t: i64) -> i64 {
+    let c = crate::local_clock::at(t);
+    limit::civil_seconds(
+        c.year,
+        i64::from(c.month),
+        i64::from(c.day),
+        i64::from(c.hour),
+        i64::from(c.minute),
+        i64::from(c.second),
+    ) - t
+}
 
 /// The session's newest turn stopped on the usage limit: the notice and its reset.
 pub(crate) fn stop(tab: &Tab) -> Option<Stop> {
@@ -41,13 +62,16 @@ pub(crate) fn stop(tab: &Tab) -> Option<Stop> {
     if chat.delivery.max(chat.prompt).is_some_and(|at| at > id.offset) {
         return None;
     }
-    let at = timestamp
-        .and_then(claude_switch_core::transcript::timestamp_ms)
-        .map_or_else(|| goal::wall_now(Instant::now()), |ms| ms / 1000);
-    let offset = claude_switch_core::clock::local_offset_minutes();
-    let from_text = limit::reset_from_text(text, at, offset);
-    // A JSON run's `rate_limit_event` says the reset exactly.
-    let from_stream = tab.stream.as_ref().and_then(|st| st.session.limit_rejected).filter(|&r| r > 0);
+    // Without the notice's own time only a reset in Unix seconds is read.
+    let at = timestamp.and_then(claude_switch_core::transcript::timestamp_ms).map(|ms| ms / 1000);
+    let from_text = limit::reset_from_text(text, at, &offset_at);
+    // A JSON run's `rate_limit_event` says the reset exactly, if it came with this notice.
+    let from_stream = tab
+        .stream
+        .as_ref()
+        .and_then(|st| st.session.limit_rejected.as_ref())
+        .filter(|(r, _, arrived)| *r > 0 && at.is_some_and(|at| (arrived - at).abs() <= EVENT_NEAR))
+        .map(|(r, _, _)| *r);
     Some(Stop { key: id.offset, resets: from_stream.or(from_text) })
 }
 
@@ -62,90 +86,190 @@ fn progressed(tab: &Tab, from: u64, to: u64) -> bool {
     })
 }
 
+/// Claude Code's own continue as last read for the tab; unknown counts as on (it is Claude Code's
+/// default), so Switch stands down rather than send twice.
+fn claude_code_continues(tab: &Tab) -> bool {
+    tab.limit.claude_code.is_none_or(|(_, on)| on)
+}
+
 /// What Switch does about the tab's stop now, if it stopped on the limit.
 pub(crate) fn state(tab: &Tab, wall: i64) -> Option<(Stop, State)> {
     let stop = stop(tab)?;
     let progressed = tab.limit.sent_key().is_some_and(|from| progressed(tab, from, stop.key));
-    Some((stop, tab.limit.state(stop, progressed, wall)))
+    Some((stop, tab.limit.state(stop, progressed, wall, claude_code_continues(tab))))
 }
 
-/// Why a goal's reminder waits: it never goes into a limit that has not reset, nor after the
-/// continue was cancelled or the limit hit again. Once the continue is due the goal's own reminder
-/// is the continue.
-pub(super) fn hold(tab: &Tab, wall: i64) -> Option<&'static str> {
-    match state(tab, wall)?.1 {
-        State::Waiting { .. } => Some(HOLD_WAIT),
-        State::Unknown | State::Cancelled | State::Again | State::GaveUp => Some(HOLD_STOPPED),
-        State::Due | State::Sent => None,
+/// A hidden tab is read once a second while a continue is pending, or while its turn runs (a
+/// limit may stop it).
+pub(crate) fn watches(tab: &Tab, on: bool) -> bool {
+    on && tab
+        .pane
+        .as_ref()
+        .is_some_and(|pane| tab.limit.watch || pane.model.chat.latest.is_some() && !pane.model.chat.turn_closed())
+}
+
+/// The goal's reminder Switch held for the stop went in: it was the continue.
+pub(super) fn goal_reminded(tab: &mut Tab, wall: i64) {
+    if let Some((stop, State::Due)) = state(tab, wall) {
+        tab.limit.sent(stop.key, wall);
     }
 }
 
-/// The row over the toolbar while the tab is stopped on the limit (in place of the goal's).
-pub(super) fn line(tab: &Tab, wall: i64) -> Option<Line> {
-    let (_, state) = state(tab, wall)?;
-    let goal = tab.goal.as_ref().is_some_and(|g| g.active());
-    let then = if goal { " · the goal's reminder goes then" } else { "" };
-    let (detail, toggle, tone) = match state {
-        State::Waiting { at } => {
-            (format!("Continues by itself at {}{then}", goal::nudge_time(at, wall)), Some("Cancel"), Tone::Running)
-        }
-        State::Due => ("Reset · continues as soon as Claude Code is at rest".to_owned(), Some("Cancel"), Tone::Running),
-        State::Sent => ("Reset · continue sent".to_owned(), None, Tone::Running),
-        State::Unknown => ("The reset time could not be read · continue by hand".to_owned(), None, Tone::Paused),
-        State::Cancelled => ("Not continued by itself (cancelled)".to_owned(), None, Tone::Paused),
-        State::Again => ("Hit again right after the continue · not continued by itself".to_owned(), None, Tone::Paused),
-        State::GaveUp => ("The continue was not taken · continue by hand".to_owned(), None, Tone::Paused),
-    };
-    Some(Line { label: "Usage limit".to_owned(), detail, toggle, tone })
-}
-
-/// The tab's tooltip line.
-pub(crate) fn tab_tip(tab: &Tab) -> Option<String> {
-    line(tab, goal::wall_now(Instant::now())).map(|l| format!("{} · {}", l.label, l.detail))
-}
-
 impl AppState {
+    fn limit_on(&self) -> bool {
+        self.config.chat.continue_after_limit
+    }
+
+    /// Why a goal's reminder waits: it never goes into a limit that has not reset, nor after the
+    /// continue was cancelled or the limit hit again. Once due, the goal's reminder is the
+    /// continue.
+    pub(super) fn limit_hold(&self, tab: &Tab, wall: i64) -> Option<&'static str> {
+        if !self.limit_on() {
+            return None;
+        }
+        match state(tab, wall)?.1 {
+            State::Waiting { .. } | State::ClaudeCode { .. } => Some(HOLD_WAIT),
+            State::Unknown | State::Cancelled | State::Again | State::GaveUp | State::Late => Some(HOLD_STOPPED),
+            State::Due | State::Sent => None,
+        }
+    }
+
+    /// The row over the toolbar while the tab is stopped on the limit (in place of the goal's).
+    pub(super) fn limit_line(&self, tab: &Tab, wall: i64) -> Option<Line> {
+        if !self.limit_on() {
+            return None;
+        }
+        let (_, state) = state(tab, wall)?;
+        let goal = tab.goal.as_ref().is_some_and(|g| g.active());
+        let then = if goal { " · the goal's reminder goes then" } else { "" };
+        let cancel = Tracker::may_cancel(state, tab.limit.tries_left()).then_some(CANCEL);
+        let (detail, toggle, tone) = match state {
+            State::Waiting { at } => {
+                (format!("Continues by itself at {}{then}", goal::nudge_time(at, wall)), cancel, Tone::Running)
+            }
+            State::Due if goal => ("Reset · the goal's reminder goes next".to_owned(), cancel, Tone::Running),
+            State::Due => ("Reset · continues as soon as Claude Code is at rest".to_owned(), cancel, Tone::Running),
+            State::Late => ("Reset".to_owned(), Some(CONTINUE), Tone::Paused),
+            State::ClaudeCode { resets } => (
+                format!("Claude Code continues by itself after {}", goal::nudge_time(resets, wall)),
+                None,
+                Tone::Paused,
+            ),
+            State::Sent => ("Reset · continue sent".to_owned(), cancel, Tone::Running),
+            State::Unknown => ("The reset time could not be read · continue by hand".to_owned(), None, Tone::Paused),
+            State::Cancelled => ("Not continued by itself (cancelled)".to_owned(), None, Tone::Paused),
+            State::Again => {
+                ("Hit again right after the continue · not continued by itself".to_owned(), None, Tone::Paused)
+            }
+            State::GaveUp => ("The continue was not taken · continue by hand".to_owned(), None, Tone::Paused),
+        };
+        Some(Line { label: LABEL.to_owned(), detail, toggle, tone })
+    }
+
+    /// The tab's tooltip line.
+    pub(crate) fn limit_tab_tip(&self, tab: &Tab) -> Option<String> {
+        self.limit_line(tab, goal::wall_now(Instant::now())).map(|l| format!("{} · {}", l.label, l.detail))
+    }
+
+    /// Claude Code's `autoContinueAtUsageLimit` for the tab's account (default on), read again
+    /// every half minute.
+    fn refresh_claude_code(&mut self, id: u64, wall: i64) {
+        let Some(tab) = self.tabs.get(id) else { return };
+        if tab.limit.claude_code.is_some_and(|(at, _)| wall < at + SETTING_AGE) {
+            return;
+        }
+        let on = tab
+            .account
+            .as_deref()
+            .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+            .map(|a| a.cli_dir.join("settings.json"))
+            .and_then(|path| claude_switch_core::cc_config::read(&path).ok())
+            .map(|v| v.and_then(|v| v.get("autoContinueAtUsageLimit").and_then(|b| b.as_bool())).unwrap_or(true));
+        // An unknown account: counted as on.
+        self.tabs.get_mut(id).unwrap().limit.claude_code = Some((wall, on.unwrap_or(true)));
+    }
+
+    /// A new session in the tab: what was kept for it.
+    fn limit_session(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get(id) else { return };
+        let Some(session) = goal::current_session(tab) else { return };
+        if tab.limit.session.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&session)) {
+            return;
+        }
+        let saved = self.marks.limit(&session).cloned();
+        self.tabs.get_mut(id).unwrap().limit.restore(&session, saved.as_ref());
+    }
+
+    /// Keeps the tab's cancel and continues for its session (as `goal_persist` keeps a goal).
+    fn limit_persist(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get(id) else { return };
+        let Some(session) = tab.limit.session.clone() else { return };
+        let saved = tab.limit.saved();
+        if self.marks.limit(&session) != saved.as_ref()
+            && self.marks.set_limit(&session, saved)
+            && !self.marks_read_only
+        {
+            self.save_marks();
+        }
+    }
+
     /// One look at every tab's stop. Returns whether something shown changed and when to look
     /// again.
     pub(super) fn limit_tick(&mut self, now: Instant, window_allows_writes: bool) -> (bool, Option<Instant>) {
+        if !self.limit_on() {
+            return (false, None);
+        }
         let wall = goal::wall_now(now);
         let ids: Vec<u64> = self.tabs.list.iter().filter(|t| t.pane.is_some()).map(|t| t.id).collect();
         let (mut changed, mut next) = (false, None::<Instant>);
         let mut wake = |at: Instant| next = Some(next.map_or(at, |n: Instant| n.min(at)));
         for id in ids {
+            self.limit_session(id);
             let Some(tab) = self.tabs.get(id) else { continue };
-            let found = state(tab, wall);
-            if let Some((stop, State::Due)) = found {
-                wake(now + goal::POLL);
-                let goal = tab.goal.as_ref().is_some_and(|g| g.active());
-                // A running goal: its reminder, held until now, is the continue.
-                if goal || self.limit_send(id, now, window_allows_writes, stop.key) {
-                    self.tabs.get_mut(id).unwrap().limit.sent(stop.key, wall);
+            let found = stop(tab);
+            if found.is_some() {
+                self.refresh_claude_code(id, wall);
+            }
+            let tab = self.tabs.get_mut(id).unwrap();
+            tab.limit.observe(found, wall);
+            match state(tab, wall) {
+                Some((stop, State::Due)) => {
+                    wake(now + goal::POLL);
+                    // A running goal: its reminder, held until now, is the continue; it is
+                    // counted when it goes in (`goal_reminded`).
+                    let goal = tab.goal.as_ref().is_some_and(|g| g.active());
+                    if !goal && self.limit_send(id, now, window_allows_writes, stop.key) {
+                        self.tabs.get_mut(id).unwrap().limit.sent(stop.key, wall);
+                    }
                 }
-            } else if let Some((_, State::Waiting { at })) = found {
-                wake(now + Duration::from_secs((at - wall).clamp(1, 3600) as u64));
-            } else if let Some((_, State::Sent)) = found {
-                wake(now + Duration::from_secs(limit::RETRY as u64));
+                Some((_, State::Waiting { at })) => {
+                    wake(now + Duration::from_secs((at - wall).clamp(1, 3600) as u64));
+                }
+                Some((_, State::Sent)) => wake(now + goal::POLL),
+                _ => {}
             }
             let tab = self.tabs.get_mut(id).unwrap();
             let shown = state(tab, wall).map(|(_, s)| s);
+            tab.limit.watch = matches!(shown, Some(State::Waiting { .. } | State::Due | State::Sent));
             if tab.limit.shown != shown {
                 tab.limit.shown = shown;
                 changed = true;
             }
+            self.limit_persist(id);
         }
         (changed, next)
     }
 
-    /// Sends the continue into tab `id` when nothing holds it: the same gate a goal's reminder
-    /// meets (a draft, typing, a card or menu, a send on its way, the window), and the session at
-    /// rest. Whether it went.
+    /// Sends the continue into tab `id` when nothing holds it: the newest records read, the same
+    /// gate a goal's reminder meets (a draft, typing, a card or menu, a send on its way, the
+    /// window), and the session at rest. Whether it went.
     fn limit_send(&mut self, id: u64, now: Instant, window_allows_writes: bool, key: u64) -> bool {
         let shown = self.tabs.active == Some(id);
         let held = |tab: &Tab| {
             let Some(pane) = tab.pane.as_ref() else { return true };
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
-            goal::held(tab, now, may_write, tab.in_place.is_some()).is_some()
+            !goal::current_sample(pane)
+                || goal::held(tab, now, may_write, tab.in_place.is_some()).is_some()
                 || !goal::rests(tab, now)
                 || tab.goal_sending.is_some()
                 || stop(tab).is_none_or(|s| s.key != key)
@@ -188,18 +312,18 @@ impl AppState {
         went
     }
 
-    /// The Cancel on the limit's row: Switch will not continue after this stop. Whether there
-    /// was a continue to cancel.
-    pub(crate) fn cancel_limit(&mut self, id: u64) -> bool {
+    /// The button on the limit's row, as it was painted: Cancel drops the continue for this stop;
+    /// Continue lets a late stop go. A row painted for the limit never toggles the goal, however
+    /// late the click comes.
+    pub(crate) fn limit_button(&mut self, id: u64, painted: &str) {
         let wall = goal::wall_now(Instant::now());
-        let Some(tab) = self.tabs.get_mut(id) else { return false };
-        match state(tab, wall) {
-            Some((stop, State::Waiting { .. } | State::Due)) => {
-                tab.limit.cancel(stop.key);
-                true
-            }
-            _ => false,
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        match (state(tab, wall), painted) {
+            (Some((stop, s)), CANCEL) if Tracker::may_cancel(s, tab.limit.tries_left()) => tab.limit.cancel(stop.key),
+            (Some((stop, State::Late)), CONTINUE) => tab.limit.release(stop.key),
+            _ => return,
         }
+        self.limit_persist(id);
     }
 }
 

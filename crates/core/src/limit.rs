@@ -1,16 +1,22 @@
-//! Carrying on after Claude Code's usage limit: reading the reset time from the limit's notice and deciding when Switch may send its continue. See DESIGN.md,
-//! "Continue after a usage limit".
+//! Carrying on after Claude Code's usage limit: reading the reset time from the limit's notice
+//! and deciding when Switch may send its continue. See DESIGN.md, "Continue after a usage limit".
 //!
 //! No recorded limit notice exists in the repository: the formats below are the ones Claude Code
 //! is documented (and was seen in the field) to write. The live check is open.
 
-/// The continue goes this long after the reset: Claude Code's own `autoContinueAtUsageLimit`
-/// (on by default for claude.ai plans) continues at the reset itself, and its turn wins.
+use serde_json::{Value, json};
+
+/// The continue goes this long after the reset (and after the computer woke from sleep).
 pub const GRACE: i64 = 120;
 /// A continue that started no turn in this time may go once more.
 pub const RETRY: i64 = 180;
 /// How many continues one limit notice gets.
 pub const TRIES: u8 = 3;
+/// A notice that names a clock time at most this long before its own timestamp means today (it
+/// was written just after the reset), not tomorrow.
+pub const LATE_NOTICE: i64 = 15 * 60;
+/// Ticks further apart than this on the wall clock: the computer slept.
+pub const WAKE_GAP: i64 = 30;
 
 /// What Switch sends. As Claude Code's own continuation reads.
 pub const TEXT: &str = "Your usage limit has reset. Continue the task you were working on.";
@@ -21,14 +27,19 @@ pub fn is_limit_text(text: &str) -> bool {
     if !t.contains("limit") {
         return false;
     }
-    // "You've used 90% of your 5-hour limit" is a warning, not a stop.
-    if t.contains("you've used") || t.contains("you have used") {
+    // "You've used 90% of your 5-hour limit", "Approaching usage limit": warnings, not a stop.
+    if t.contains("you've used") || t.contains("you have used") || t.contains("approaching") {
         return false;
     }
     t.contains("limit reached") || t.contains("hit your") || t.contains("usage limit") || t.contains("resets")
 }
 
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/// Unix seconds of a civil date and time read as UTC (for a local clock's offset).
+pub fn civil_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
+}
 
 /// Days since 1970-01-01 of a civil date (proleptic Gregorian).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -77,18 +88,23 @@ fn clock(words: &[&str]) -> Option<(i64, i64)> {
     (m < 60).then_some((h, m))
 }
 
-/// The reset time (Unix seconds) a limit notice names. `at` is when the notice was written (the
-/// clock time it names is the next one after it), `offset_minutes` the local zone's offset. The
-/// time is read as local time, as Claude Code shows it ("(local time)" or the machine's own zone
-/// name); a zone other than the machine's is not converted (DESIGN.md says why).
-pub fn reset_from_text(text: &str, at: i64, offset_minutes: i32) -> Option<i64> {
-    // The older form: "Claude AI usage limit reached|1735000000".
+/// The reset time (Unix seconds) a limit notice names. `at` is when the notice was written (with
+/// none, only the Unix-seconds form is read; the
+/// clock time it names is the next one after it, or one just before it); `offset_at(t)` is the
+/// local zone's offset in seconds at instant `t`, so a reset across a daylight-saving change is
+/// read with that date's rules. The time is read as local time, as Claude Code shows it ("(local
+/// time)" or the machine's own zone name); a zone other than the machine's is not converted
+/// (DESIGN.md says why); "UTC" is.
+pub fn reset_from_text(text: &str, at: Option<i64>, offset_at: &dyn Fn(i64) -> i64) -> Option<i64> {
+    // The older form: "Claude AI usage limit reached|1735000000" (seconds, or milliseconds).
     if let Some((_, tail)) = text.rsplit_once('|')
         && let Ok(epoch) = tail.trim().parse::<i64>()
         && epoch > 1_000_000_000
     {
-        return Some(epoch);
+        return Some(if epoch > 1_000_000_000_000 { epoch / 1000 } else { epoch });
     }
+    // A clock time needs the notice's own time: without it the day is unknown.
+    let at = at?;
     let lower = text.to_ascii_lowercase();
     let start = lower.find("reset")?;
     let tail = &lower[start..];
@@ -96,9 +112,8 @@ pub fn reset_from_text(text: &str, at: i64, offset_minutes: i32) -> Option<i64> 
         tail.chars().map(|c| if c.is_ascii_alphanumeric() || c == ':' || c == '/' { c } else { ' ' }).collect();
     let words: Vec<&str> = cleaned.split_whitespace().skip(1).filter(|w| !matches!(*w, "at" | "on" | "will")).collect();
     let utc = words.contains(&"utc");
-    let offset = if utc { 0 } else { i64::from(offset_minutes) * 60 };
-    let local = at + offset;
-    let today = local.div_euclid(86_400);
+    let offset = |t: i64| if utc { 0 } else { offset_at(t) };
+    let today = (at + offset(at)).div_euclid(86_400);
     let (day, words) = match words.first().and_then(|w| MONTHS.iter().position(|m| w.starts_with(m))) {
         Some(month) => {
             let d: i64 = words.get(1)?.parse().ok()?;
@@ -115,14 +130,21 @@ pub fn reset_from_text(text: &str, at: i64, offset_minutes: i32) -> Option<i64> 
         None => (None, &words[..]),
     };
     let (h, m) = clock(words)?;
-    let mut when = day.unwrap_or(today) * 86_400 + h * 3600 + m * 60 - offset;
-    if day.is_none() && when <= at {
-        when += 86_400;
+    // Local wall seconds to an instant, with the offset in force at that instant.
+    let instant = |local: i64| {
+        let guess = local - offset(local - offset(at));
+        local - offset(guess)
+    };
+    let local = day.unwrap_or(today) * 86_400 + h * 3600 + m * 60;
+    let mut when = instant(local);
+    if day.is_none() && when <= at - LATE_NOTICE {
+        when = instant(local + 86_400);
     }
     Some(when)
 }
 
-/// The session stopped on the limit: its notice's position (the key) and the reset, if known.
+/// The session stopped on the limit: its notice's position (the key), when it was written, and
+/// the reset, if known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stop {
     pub key: u64,
@@ -131,10 +153,15 @@ pub struct Stop {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Switch continues at this time (the reset plus [`GRACE`]).
+    /// Switch continues at this time (the reset plus [`GRACE`], or a wake plus it).
     Waiting { at: i64 },
     /// Time to send.
     Due,
+    /// First read already past its reset (a restart, an old session): nothing goes by itself; the
+    /// row offers Continue.
+    Late,
+    /// Claude Code continues by itself (`autoContinueAtUsageLimit` on): Switch only shows it.
+    ClaudeCode { resets: i64 },
     /// A continue went for this stop; waiting for its turn.
     Sent,
     /// The notice names no time Switch can read: nothing is sent.
@@ -155,12 +182,26 @@ struct Sent {
 }
 
 /// Per tab: what Switch did about the limit. Everything else is read afresh from the transcript.
+/// The cancel and the continues are kept per session (`saved`, `restore`; marks.json).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tracker {
+    /// The session the kept part belongs to.
+    pub session: Option<String>,
     cancelled: Option<u64>,
     sent: Option<Sent>,
+    /// The stop this run first read, and when: only one read before its reset continues by itself.
+    seen: Option<(u64, i64)>,
+    /// The user pressed Continue on a late stop.
+    released: Option<u64>,
+    /// The wall clock at the last look, and the last wake from sleep.
+    last_wall: Option<i64>,
+    woke: Option<i64>,
     /// The state last shown, so a change can be redrawn.
     pub shown: Option<State>,
+    /// The tab is looked at while hidden: a continue is pending.
+    pub watch: bool,
+    /// Claude Code's own `autoContinueAtUsageLimit` for the tab's account, and when it was read.
+    pub claude_code: Option<(i64, bool)>,
 }
 
 impl Tracker {
@@ -170,9 +211,22 @@ impl Tracker {
         self.sent.map(|s| s.key)
     }
 
+    /// One look at `stop` (or none) at `wall`: notes the first read of a stop and a wake.
+    pub fn observe(&mut self, stop: Option<Stop>, wall: i64) {
+        if self.last_wall.is_some_and(|last| wall - last > WAKE_GAP) {
+            self.woke = Some(wall);
+        }
+        self.last_wall = Some(wall);
+        if let Some(stop) = stop
+            && self.seen.is_none_or(|(key, _)| key != stop.key)
+        {
+            self.seen = Some((stop.key, wall));
+        }
+    }
+
     /// `progressed`: Claude did something (an answer, a tool call) between the stop Switch last
-    /// continued from and `stop`.
-    pub fn state(&self, stop: Stop, progressed: bool, wall: i64) -> State {
+    /// continued from and `stop`. `claude_code`: Claude Code's own continue is on.
+    pub fn state(&self, stop: Stop, progressed: bool, wall: i64, claude_code: bool) -> State {
         if self.cancelled == Some(stop.key) {
             return State::Cancelled;
         }
@@ -187,10 +241,24 @@ impl Tracker {
                 return State::Again;
             }
         }
-        match stop.resets {
-            None => State::Unknown,
-            Some(r) if wall < r + GRACE => State::Waiting { at: r + GRACE },
-            Some(_) => State::Due,
+        let Some(resets) = stop.resets else { return State::Unknown };
+        if self.released == Some(stop.key) {
+            return State::Due;
+        }
+        if claude_code {
+            return State::ClaudeCode { resets };
+        }
+        let due = resets + GRACE;
+        if wall < due {
+            return State::Waiting { at: due };
+        }
+        // Only a stop this run read before it was due goes by itself.
+        if self.seen.is_none_or(|(key, at)| key != stop.key || at >= due) {
+            return State::Late;
+        }
+        match self.woke.map(|w| w + GRACE) {
+            Some(at) if wall < at => State::Waiting { at },
+            _ => State::Due,
         }
     }
 
@@ -198,9 +266,54 @@ impl Tracker {
         self.cancelled = Some(key);
     }
 
+    /// Continue pressed on a late stop.
+    pub fn release(&mut self, key: u64) {
+        self.released = Some(key);
+    }
+
     pub fn sent(&mut self, key: u64, wall: i64) {
         let tries = self.sent.filter(|s| s.key == key).map_or(0, |s| s.tries) + 1;
         self.sent = Some(Sent { key, at: wall, tries });
+    }
+
+    /// Whether the cancel may still be pressed: before the continue went, or after it while it
+    /// may go again.
+    pub fn may_cancel(state: State, tries_left: bool) -> bool {
+        matches!(state, State::Waiting { .. } | State::Due | State::Late) || state == State::Sent && tries_left
+    }
+
+    pub fn tries_left(&self) -> bool {
+        self.sent.is_none_or(|s| s.tries < TRIES)
+    }
+
+    /// What is kept for the session: the cancel and the continues.
+    pub fn saved(&self) -> Option<Value> {
+        let mut v = json!({});
+        if let Some(key) = self.cancelled {
+            v["cancelled"] = json!(key);
+        }
+        if let Some(sent) = self.sent {
+            v["sent"] = json!(sent.key);
+            v["sentAt"] = json!(sent.at);
+            v["tries"] = json!(sent.tries);
+        }
+        (v.as_object().is_some_and(|o| !o.is_empty())).then_some(v)
+    }
+
+    /// A new session in the tab: what was kept for it, nothing of the one before.
+    pub fn restore(&mut self, session: &str, saved: Option<&Value>) {
+        *self = Tracker {
+            session: Some(session.to_owned()),
+            last_wall: self.last_wall,
+            claude_code: self.claude_code,
+            ..Tracker::default()
+        };
+        let Some(v) = saved else { return };
+        self.cancelled = v["cancelled"].as_u64();
+        if let (Some(key), Some(at)) = (v["sent"].as_u64(), v["sentAt"].as_i64()) {
+            let tries = v["tries"].as_u64().unwrap_or(1).min(u64::from(TRIES)) as u8;
+            self.sent = Some(Sent { key, at, tries });
+        }
     }
 }
 
@@ -210,6 +323,10 @@ mod tests {
 
     // 2026-12-04 10:00:00 UTC.
     const AT: i64 = 1_796_378_400;
+
+    fn zone(offset: i64) -> impl Fn(i64) -> i64 {
+        move |_| offset
+    }
 
     #[test]
     fn the_limit_is_told_from_other_api_errors_and_warnings() {
@@ -226,6 +343,7 @@ mod tests {
             "API Error: 529 Overloaded",
             "unavailable",
             "You've used 90% of your 5-hour limit · resets 11pm (local time) · /usage-credits to keep u…",
+            "Approaching usage limit · resets 3pm",
             "Prompt is too long",
         ] {
             assert!(!is_limit_text(text), "{text}");
@@ -234,57 +352,139 @@ mod tests {
 
     #[test]
     fn the_reset_is_read_from_each_form() {
-        let utc = |text: &str| reset_from_text(text, AT, 0);
+        let utc = |text: &str| reset_from_text(text, Some(AT), &zone(0));
         assert_eq!(utc("Claude AI usage limit reached|1796392800"), Some(1_796_392_800));
+        assert_eq!(utc("Claude AI usage limit reached|1796392800000"), Some(1_796_392_800), "milliseconds");
         assert_eq!(utc("5-hour limit reached ∙ resets 3pm"), Some(AT + 5 * 3600));
         assert_eq!(utc("You've hit your limit · resets 3:30pm (local time)"), Some(AT + 5 * 3600 + 1800));
         assert_eq!(utc("Your limit will reset at 3 pm (Europe/Berlin)."), Some(AT + 5 * 3600));
         assert_eq!(utc("limit reached · resets 15:00"), Some(AT + 5 * 3600));
-        // A time already past today is tomorrow's.
+        // A time well past today is tomorrow's.
         assert_eq!(utc("limit reached · resets 9am"), Some(AT + 23 * 3600));
         assert_eq!(utc("limit reached · resets 12am"), Some(AT + 14 * 3600));
         assert_eq!(utc("weekly limit reached · resets Dec 8, 9am"), Some(AT + 4 * 86_400 - 3600));
         // In a zone three hours ahead, 3pm local is noon UTC.
-        assert_eq!(reset_from_text("resets 3pm", AT, 180), Some(AT + 2 * 3600));
+        assert_eq!(reset_from_text("resets 3pm", Some(AT), &zone(3 * 3600)), Some(AT + 2 * 3600));
         // "UTC" named: the machine's offset does not apply.
-        assert_eq!(reset_from_text("resets 3pm (UTC)", AT, 180), Some(AT + 5 * 3600));
+        assert_eq!(reset_from_text("resets 3pm (UTC)", Some(AT), &zone(3 * 3600)), Some(AT + 5 * 3600));
         // A date early in the next year.
         assert_eq!(utc("resets Jan 2, 1am"), Some(1_798_851_600));
+        // No time of its own: only the Unix-seconds form.
+        assert_eq!(reset_from_text("resets 3pm", None, &zone(0)), None);
+        assert_eq!(reset_from_text("limit reached|1796392800", None, &zone(0)), Some(1_796_392_800));
         for text in ["Claude usage limit reached", "resets soon", "resets 13pm", "resets 25:00", "resets Dec 40, 1am"] {
             assert_eq!(utc(text), None, "{text}");
         }
     }
 
     #[test]
+    fn a_notice_written_just_after_the_time_it_names_means_today() {
+        // Written at 10:05 naming 10am: the reset just passed, not tomorrow's.
+        let at = AT + 300;
+        assert_eq!(reset_from_text("limit reached · resets 10am", Some(at), &zone(0)), Some(AT));
+        // Written at 10:20 naming 10am: tomorrow's.
+        let at = AT + 20 * 60;
+        assert_eq!(reset_from_text("limit reached · resets 10am", Some(at), &zone(0)), Some(AT + 86_400));
+    }
+
+    #[test]
+    fn a_reset_across_a_daylight_saving_change_uses_that_dates_offset() {
+        // A zone at +1 h until 12:00 UTC today, +2 h after. 3pm local after the change is 13:00 UTC.
+        let change = AT + 2 * 3600;
+        let offset = move |t: i64| if t < change { 3600 } else { 7200 };
+        assert_eq!(reset_from_text("resets 3pm", Some(AT), &offset), Some(AT + 3 * 3600));
+        // With the offset of the notice's time (+1 h) it would have read 14:00 UTC.
+        assert_eq!(reset_from_text("resets 3pm", Some(AT), &zone(3600)), Some(AT + 4 * 3600));
+    }
+
+    fn seen(t: &mut Tracker, stop: Stop, wall: i64) {
+        t.observe(Some(stop), wall);
+    }
+
+    #[test]
     fn the_continue_waits_for_the_reset_goes_once_and_never_loops() {
         let mut t = Tracker::default();
         let stop = Stop { key: 100, resets: Some(AT) };
-        assert_eq!(t.state(stop, false, AT - 60), State::Waiting { at: AT + GRACE });
-        assert_eq!(t.state(stop, false, AT + GRACE - 1), State::Waiting { at: AT + GRACE });
-        assert_eq!(t.state(stop, false, AT + GRACE), State::Due);
+        seen(&mut t, stop, AT - 60);
+        assert_eq!(t.state(stop, false, AT - 60, false), State::Waiting { at: AT + GRACE });
+        assert_eq!(t.state(stop, false, AT + GRACE - 1, false), State::Waiting { at: AT + GRACE });
+        assert_eq!(t.state(stop, false, AT + GRACE, false), State::Due);
         t.sent(100, AT + GRACE);
-        assert_eq!(t.state(stop, false, AT + GRACE + 1), State::Sent);
+        assert_eq!(t.state(stop, false, AT + GRACE + 1, false), State::Sent);
         // Not taken: tried again, up to the limit.
-        assert_eq!(t.state(stop, false, AT + GRACE + RETRY), State::Due);
+        assert_eq!(t.state(stop, false, AT + GRACE + RETRY, false), State::Due);
         t.sent(100, AT + GRACE + RETRY);
         t.sent(100, AT + GRACE + 2 * RETRY);
-        assert_eq!(t.state(stop, false, AT + GRACE + 3 * RETRY), State::GaveUp);
+        assert!(!t.tries_left());
+        assert_eq!(t.state(stop, false, AT + GRACE + 3 * RETRY, false), State::GaveUp);
         // The limit again right after the continue: never another continue.
         let again = Stop { key: 200, resets: Some(AT + 3600) };
-        assert_eq!(t.state(again, false, AT + 7200), State::Again);
+        seen(&mut t, again, AT + 3000);
+        assert_eq!(t.state(again, false, AT + 7200, false), State::Again);
         // Claude worked in between: a new stop, continued as the first.
-        assert_eq!(t.state(again, true, AT + 3600), State::Waiting { at: AT + 3600 + GRACE });
-        assert_eq!(t.state(again, true, AT + 7200), State::Due);
+        assert_eq!(t.state(again, true, AT + 3600, false), State::Waiting { at: AT + 3600 + GRACE });
+        assert_eq!(t.state(again, true, AT + 7200, false), State::Due);
+    }
+
+    #[test]
+    fn a_stop_first_read_past_its_reset_waits_for_a_click() {
+        let mut t = Tracker::default();
+        let stop = Stop { key: 100, resets: Some(AT) };
+        seen(&mut t, stop, AT + GRACE + 5);
+        assert_eq!(t.state(stop, false, AT + GRACE + 5, false), State::Late);
+        assert_eq!(t.state(stop, false, AT + 86_400, false), State::Late, "however long");
+        t.release(100);
+        assert_eq!(t.state(stop, false, AT + 86_400, false), State::Due);
+        // Positive control: read before the reset, it goes by itself.
+        let mut t = Tracker::default();
+        seen(&mut t, stop, AT - 1);
+        assert_eq!(t.state(stop, false, AT + GRACE + 5, false), State::Due);
+    }
+
+    #[test]
+    fn claude_codes_own_continue_and_a_wake_from_sleep_hold_it() {
+        let mut t = Tracker::default();
+        let stop = Stop { key: 100, resets: Some(AT) };
+        seen(&mut t, stop, AT - 600);
+        assert_eq!(t.state(stop, false, AT + 3600, true), State::ClaudeCode { resets: AT });
+        // Asleep across the reset: woke at AT + 600, a grace from the wake.
+        t.observe(Some(stop), AT + 600);
+        assert_eq!(t.state(stop, false, AT + 600, false), State::Waiting { at: AT + 600 + GRACE });
+        t.observe(Some(stop), AT + 601);
+        assert_eq!(t.state(stop, false, AT + 600 + GRACE, false), State::Due);
     }
 
     #[test]
     fn a_cancel_holds_only_its_own_stop_and_an_unknown_reset_sends_nothing() {
         let mut t = Tracker::default();
         let stop = Stop { key: 100, resets: Some(AT) };
+        seen(&mut t, stop, AT - 1);
         t.cancel(100);
-        assert_eq!(t.state(stop, false, AT + 3600), State::Cancelled);
+        assert_eq!(t.state(stop, false, AT + 3600, false), State::Cancelled);
         let next = Stop { key: 300, resets: Some(AT) };
-        assert_eq!(t.state(next, false, AT + 3600), State::Due);
-        assert_eq!(t.state(Stop { key: 400, resets: None }, false, AT), State::Unknown);
+        seen(&mut t, next, AT - 1);
+        assert_eq!(t.state(next, false, AT + 3600, false), State::Due);
+        assert_eq!(t.state(Stop { key: 400, resets: None }, false, AT, false), State::Unknown);
+        // Cancel stays possible after a continue while it may go again.
+        assert!(Tracker::may_cancel(State::Sent, true) && !Tracker::may_cancel(State::Sent, false));
+    }
+
+    #[test]
+    fn the_cancel_and_the_continues_are_kept_for_their_session() {
+        let mut t = Tracker::default();
+        t.restore("a", None);
+        t.cancel(100);
+        t.sent(50, AT);
+        t.sent(50, AT + 1);
+        let saved = t.saved().unwrap();
+        let mut back = Tracker::default();
+        back.restore("a", Some(&saved));
+        let stop = Stop { key: 100, resets: Some(AT) };
+        assert_eq!(back.state(stop, false, AT + 3600, false), State::Cancelled);
+        assert_eq!(back.sent_key(), Some(50));
+        back.sent(50, AT + 2);
+        assert!(!back.tries_left(), "the tries counted before are kept");
+        back.restore("b", None);
+        assert_eq!((back.saved(), back.session.as_deref()), (None, Some("b")));
     }
 }

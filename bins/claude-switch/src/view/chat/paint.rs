@@ -35,7 +35,7 @@ impl AppState {
         let limit = self.config.chat.goal_nudges;
         let goal = self.tabs.shown().and_then(|t| {
             // Stopped on the usage limit: that line, with its Cancel, in place of the goal's.
-            if let Some(line) = super::limit_wait::line(t, super::goal::wall_now(std::time::Instant::now())) {
+            if let Some(line) = self.limit_line(t, super::goal::wall_now(std::time::Instant::now())) {
                 return Some(line);
             }
             Some(super::goal::line(

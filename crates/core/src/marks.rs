@@ -359,6 +359,24 @@ impl Marks {
         had
     }
 
+    /// What Switch did about the usage limit in session `id` (`limit::Tracker::saved`): the
+    /// cancel and the continues, so a restart neither forgets a cancel nor sends again.
+    pub fn limit(&self, id: &str) -> Option<&Value> {
+        self.data["sessions"][id].get("usageLimit").filter(|v| v.is_object())
+    }
+
+    /// Keeps (or with `None` forgets) what [`limit`](Self::limit) reads. Whether it changed.
+    pub fn set_limit(&mut self, id: &str, value: Option<Value>) -> bool {
+        match value {
+            Some(v) => crate::launch::validate_session_id(id).is_ok() && self.set("sessions", id, "usageLimit", v),
+            None => {
+                let had = self.data["sessions"][id].get("usageLimit").is_some();
+                self.clear_session_key(id, "usageLimit");
+                had
+            }
+        }
+    }
+
     /// The session a handover continued this one in, once it was handed over.
     pub fn handed_over_to(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["handedOverTo"]
@@ -618,6 +636,22 @@ mod tests {
         put(&path(&roots), r#"{"sessions":{"s":{"hidden":"yes"}}}"#);
         assert!(!Marks::load(&roots).unwrap().unchanged(&roots));
     }
+    #[test]
+    fn the_usage_limits_record_is_kept_per_session_and_cleared_without_leaving_an_empty_entry() {
+        let t = TempDir::new("marks-limit");
+        let roots = t.roots();
+        let mut marks = Marks::default();
+        let a = "aaaaaaaa-0000-4000-8000-000000000001";
+        assert!(marks.set_limit(a, Some(json!({"cancelled": 100}))));
+        assert!(!marks.set_limit(a, Some(json!({"cancelled": 100}))), "unchanged");
+        assert!(!marks.set_limit("not an id", Some(json!({"cancelled": 1}))));
+        marks.save(&roots).unwrap();
+        let mut read = Marks::load(&roots).unwrap();
+        assert_eq!(read.limit(a), Some(&json!({"cancelled": 100})));
+        assert!(read.set_limit(a, None) && !read.set_limit(a, None));
+        assert_eq!(read.data, json!({"sessions": {}}));
+    }
+
     #[test]
     fn a_goal_is_kept_per_session_as_one_clean_line_and_cleared_without_leaving_an_empty_entry() {
         let (a, b) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");

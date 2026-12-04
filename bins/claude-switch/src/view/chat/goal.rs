@@ -1207,7 +1207,7 @@ impl AppState {
                 })
         };
         held(tab, now, may_write, handover)
-            .or_else(|| super::limit_wait::hold(tab, wall_now(now)))
+            .or_else(|| self.limit_hold(tab, wall_now(now)))
             .or_else(|| rollover().then_some(WAIT_ROLLOVER))
             .or_else(|| context_full().then_some(WAIT_CONTEXT))
     }
@@ -1231,7 +1231,10 @@ impl AppState {
             }
             tab.goal_sending = None;
             match chat.take_goal_outcome() {
-                Some(GoalOutcome::Entered) => goal.sent(end, generation),
+                Some(GoalOutcome::Entered) => {
+                    goal.sent(end, generation);
+                    super::limit_wait::goal_reminded(tab, wall_now(now));
+                }
                 // A delivery won the input. The unsent reminder does not count, and the normal
                 // turn and gate checks decide when to stage it again.
                 Some(GoalOutcome::Recovered) => {}
@@ -1622,6 +1625,7 @@ impl AppState {
             // no input line to see it on. The box (empty: `held` waits for a draft) is not used.
             if super::stream::say_text(tab, now, text) {
                 tab.goal.as_mut().unwrap().sent(end, generation);
+                super::limit_wait::goal_reminded(tab, wall_now(now));
                 return true;
             }
             return false;

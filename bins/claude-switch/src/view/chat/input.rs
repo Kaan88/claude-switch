@@ -411,7 +411,9 @@ impl AppState {
             let notice = tab.watches_rename_notice(now);
             // A running or waiting goal reads a hidden tab's turn end and gate once a second, as
             // does the rollover's ask for the agent's note.
-            let goal = tab.goal_watches() || tab.rollover_watches();
+            let goal = tab.goal_watches()
+                || tab.rollover_watches()
+                || super::limit_wait::watches(tab, self.config.chat.continue_after_limit);
             if !shown && !work && !notice && !goal {
                 continue;
             }
@@ -964,10 +966,17 @@ impl AppState {
                 return;
             }
             Control::GoalToggle => {
-                if let Some(id) = self.tabs.active
-                    && !self.cancel_limit(id)
-                {
-                    self.toggle_goal(id);
+                // Decided by the row as it was painted: a limit's button never toggles the goal.
+                let painted = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|p| p.chat.goal_line.clone());
+                if let Some(id) = self.tabs.active {
+                    match painted {
+                        Some(line) if line.label == super::limit_wait::LABEL => {
+                            if let Some(button) = line.toggle {
+                                self.limit_button(id, button);
+                            }
+                        }
+                        _ => self.toggle_goal(id),
+                    }
                 }
                 return self.arm_chat_tick(cx);
             }
