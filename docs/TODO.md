@@ -1025,6 +1025,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   backslash), is not a link. Make Windows paths to folders clickable like file links (open the
   folder in Explorer; Ctrl+click as for files), including quoted ones, ones with a trailing
   backslash, `\\?\` and forward-slash forms, in messages and tool rows. Only paths that exist.
+- **A manual handover must keep the same agent** (owner, 2026-12-04): a handover started by hand
+  (the Compact and open dialog, `/switch-compact`, `compact --open`) must continue with the agent
+  the session ran as (`--agent`), as an in-place handover keeps it by keeping the process. Check
+  the new-tab path (DESIGN.md: "new tabs only: a session continued in place keeps its process and
+  agent" and the "agent was not found for that account" fallback), the dialog's "Open as"/account
+  choice, OpenCode, and JSON tabs; say in the dialog when the agent cannot be kept and why.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
