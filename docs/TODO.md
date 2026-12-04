@@ -199,6 +199,11 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
+  sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
+  the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
+  Switch leaves; tests for the note's check and time on the card, the RetryAuto card, Dismiss
+  (`dismiss_handover_card`) and Open when the source is gone. The two-tab card and two tests stay.
 - **Rollover-with-running-work review follow-ups** (done 2026-12-04 on `fu-handover`): one
   `rollover_in_place` for the hook's line and ask, the composer's ask and its card; a "Checking for
   background work" phase while scanning and the work named when paused; a new process's ask waiting
@@ -2615,13 +2620,10 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - With two tabs on one session, the in-place target can differ from the tab that prepared the handover
   (`auto_handover.rs:2213`, `handover_in_place.rs:405`): the target starts a fresh card without the earlier checks
   or the percent, and a hidden card stays in the source tab. Pass the source tab along and move its card.
-- A harmless "sample again" (`auto_handover.rs:2128, 2136`) shows a "Handover stopped" card that can stay if the
-  retry never fires; show no card for it, or drop it when the handover is no longer due.
-- `details_scroll.conversation` is cleared only when details draw (`details.rs:169`, `handover_progress.rs:101`);
-  clear it in `open_handover_source` when details are not shown.
-- An older Switch finishing the pin leaves `launchPercent` in the mark (`marks.rs:351`); note it in DESIGN.md.
-- Tests missing: the Note and Background checks and their times, the RetryAuto card, the card from
-  `drop_unwritten_launch`, a Dismiss click, two tabs handing over at once, Open when the source is gone.
+  (Not done 2026-12-04: the manual path picks its target with `in_place_target` in `compact_open.rs`
+  `run_loaded`, and which card is the source's there needs a closer look than this round had.)
+- Tests missing: the card from `drop_unwritten_launch` (needs a `Source::Real` fixture with marks awaiting
+  a pin), two tabs handing over at once.
 
 ## Left from the app self-update review
 

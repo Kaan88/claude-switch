@@ -106,6 +106,14 @@ impl AppState {
         }
     }
 
+    /// Dismiss on a stopped card in the shown tab: only that card (by its start), and only once
+    /// it has stopped.
+    pub(crate) fn dismiss_handover_card(&mut self, since: Instant) {
+        if let Some(t) = self.tabs.shown_mut() {
+            t.handover_card.take_if(|c| c.since == since && c.failure.is_some());
+        }
+    }
+
     pub(crate) fn stop_handover_card(&mut self, tab: u64, why: &str) {
         if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
             card.stop(why);
@@ -152,5 +160,37 @@ impl AppState {
             card.stop(why);
             tab.handover_card = Some(card);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+    use crate::{tabs::NewTab, term::Term};
+
+    #[test]
+    fn dismiss_takes_only_the_stopped_card_it_was_drawn_for() {
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        st.tabs.active = Some(id);
+        let since = Instant::now();
+        let card = |stopped: bool| {
+            let mut card = Card::new("s", Phase::Fresh, since);
+            if stopped {
+                card.stop("The handover’s tab ended before Claude Code wrote the new session.");
+            }
+            Some(card)
+        };
+        let has_card = |st: &AppState| st.tabs.get(id).unwrap().handover_card.is_some();
+        st.tabs.get_mut(id).unwrap().handover_card = card(false);
+        st.dismiss_handover_card(since);
+        assert!(has_card(&st), "a card still going has no Dismiss");
+        st.tabs.get_mut(id).unwrap().handover_card = card(true);
+        st.dismiss_handover_card(since + Duration::from_secs(1));
+        assert!(has_card(&st), "another card's Dismiss");
+        st.dismiss_handover_card(since);
+        assert!(!has_card(&st));
     }
 }

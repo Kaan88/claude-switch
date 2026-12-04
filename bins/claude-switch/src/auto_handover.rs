@@ -3003,6 +3003,15 @@ mod tests {
             (card.current.label(), card.waiting)
         };
         assert_eq!(set(&mut st, Background::Scanning, false), ("Checking for background work", None));
+        // The note's check and its time go on the card while it waits for the work.
+        let elapsed = Some(Duration::from_secs(7));
+        st.tabs.get_mut(id).unwrap().auto.note =
+            Some(Note::Ready { session: session.clone(), note: Some("Next: docs.".into()), elapsed });
+        set(&mut st, Background::Open(BackgroundWork::Shell), false);
+        let card = st.rollover_card(st.tabs.get(id).unwrap(), &session).unwrap();
+        assert_eq!(card.done, [(HandoverPhase::Note, elapsed)]);
+        assert_eq!(card.done[0].0.finished(), "Received the agent’s rollover note");
+        st.tabs.get_mut(id).unwrap().auto.note = None;
         assert_eq!(set(&mut st, Background::Open(BackgroundWork::Shell), false), ("Waiting for background work", None));
         assert_eq!(
             set(&mut st, Background::Open(BackgroundWork::Shell), true),

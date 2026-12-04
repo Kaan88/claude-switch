@@ -2409,6 +2409,12 @@ mod tests {
             note(&file, &report.to_string());
             if n == 1 {
                 r.st.in_place_tick(now);
+                // The job's own retry before /clear: its card says it will retry.
+                let card = r.tab().handover_card.clone().expect("the RetryAuto card");
+                assert_eq!(
+                    card.failure.as_deref(),
+                    Some("Automatic handover will retry: the old session changed before /clear.")
+                );
             } else {
                 r.st.take_auto_handover(now);
                 assert!(r.tab().handover_card.is_none(), "a harmless sample again shows no stopped card");
