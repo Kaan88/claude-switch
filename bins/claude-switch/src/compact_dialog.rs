@@ -621,6 +621,14 @@ impl Compact {
     }
 
     fn open(&mut self, st: &mut AppState, now: Instant) -> Result<(), String> {
+        // Where it continues is judged again now: a ticked JSON box shown for a new tab is never
+        // dropped silently because the session's tab can now continue in place.
+        let json = self.json_wanted();
+        self.check_in_place(st);
+        if json && self.in_place {
+            return Err("The handover now continues in this session's tab, where Open in JSON mode does not apply.                 Choose again: Continue here, or another account for a new tab."
+                .into());
+        }
         let dropped = self.check_agents_now(st);
         if let Some(notice) = &dropped {
             st.toast(notice.clone(), now);

@@ -392,22 +392,48 @@ pub struct Group {
     pub sessions: Vec<usize>,
 }
 
-/// The key two folders are compared by: lower case, no trailing separator.
 /// The agent the session runs as: Claude Code's own `agent-setting` record (`--agent <name>`,
-/// last one wins, written again with the session's other metadata), read from the head and tail
-/// of the transcript as the titles are. `None` for a plain session or a name Switch would not pass.
+/// last one wins). The transcript is read backwards from its end, a chunk at a time and at most
+/// [`AGENT_SCAN`] bytes, so the newest record wins and an older one from the head never stands in
+/// for a later change; `None` when none was found within that, for a plain session, or for a name
+/// Switch would not pass.
 pub fn agent_setting(file: &Path) -> Option<String> {
-    let lines = Lines::read(file, CHUNK)?;
-    lines
-        .iter()
-        .rev()
-        .filter(|line| contains(line, b"\"agent-setting\""))
-        .filter_map(parse)
-        .find(|v| str_field(v, "type") == Some("agent-setting"))
-        .and_then(|v| str_field(&v, "agentSetting").map(str::to_owned))
-        .filter(|name| crate::launch::session_agent_args(name).is_ok())
+    let mut f = File::open(file).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut end = len;
+    // Bytes of a line cut at the start of the chunk read last, carried into the next one back.
+    let mut carry: Vec<u8> = Vec::new();
+    while end > 0 && len - end < AGENT_SCAN {
+        let start = end.saturating_sub(CHUNK);
+        let mut buf = vec![0; (end - start) as usize];
+        f.seek(SeekFrom::Start(start)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+        buf.extend_from_slice(&carry);
+        let (first, whole) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) if start > 0 => (buf[..i].to_vec(), &buf[i + 1..]),
+            _ => (Vec::new(), &buf[..]),
+        };
+        let found = whole
+            .rsplit(|&b| b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .filter(|line| contains(line, b"\"agent-setting\""))
+            .filter_map(parse)
+            .find(|v| str_field(v, "type") == Some("agent-setting"));
+        if let Some(v) = found {
+            return str_field(&v, "agentSetting")
+                .map(str::to_owned)
+                .filter(|name| crate::launch::session_agent_args(name).is_ok());
+        }
+        carry = first;
+        end = start;
+    }
+    None
 }
 
+/// How far back from a transcript's end [`agent_setting`] looks.
+const AGENT_SCAN: u64 = 64 * 1024 * 1024;
+
+/// The key two folders are compared by: lower case, no trailing separator.
 pub fn folder_key(cwd: &Path) -> String {
     let s = cwd.to_string_lossy().to_lowercase().replace('/', "\\");
     let trimmed = s.trim_end_matches('\\');

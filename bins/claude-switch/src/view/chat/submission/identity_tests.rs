@@ -207,17 +207,22 @@ fn following_a_new_session_keeps_the_details_panel_as_it_was() {
     let root = f.root.clone();
     f.transcript(A, &root);
     assert!(f.tab().apply_live_identity(Some(A)));
-    let chat = f.chat();
-    chat.side_hidden = false;
-    chat.side = Side::Files;
+    // Never drawn: nothing to keep, nothing pinned open.
+    assert!(!f.chat().side_hidden && f.chat().layout.side.w <= 0.0);
     assert!(f.tab().apply_live_identity(Some(B)));
+    assert_eq!(f.chat().side_choice, None, "a tab never laid out is not pinned open");
     let chat = f.chat();
-    assert_eq!((chat.side_choice, chat.side_picked, chat.side), (Some(true), true, Side::Files));
+    chat.side = Side::Files;
+    chat.layout.side = mdshared_ui::gfx::Rect::new(500.0, 0.0, 300.0, 400.0);
+    f.transcript(C, &root);
+    f.tab().apply_live_identity(Some(C));
+    let chat = f.chat();
+    assert_eq!((chat.side_choice, chat.side_picked), (Some(true), false), "open, the tab left to F47's rule");
     // Closed (and never chosen): it opens by itself again when the new session has a list.
     chat.side_hidden = true;
     chat.side_choice = None;
-    f.transcript(C, &root);
-    f.tab().apply_live_identity(Some(C));
+    f.transcript(A, &root);
+    f.tab().apply_live_identity(Some(A));
     assert_eq!(f.chat().side_choice, None);
 }
 

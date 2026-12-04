@@ -1020,12 +1020,11 @@ impl Chat {
 
     /// The Details panel stays as the user left it when the tab follows another session (an
     /// in-place handover's `/clear`): open on the same tab, rather than closed because the new
-    /// session has nothing to list yet (owner, 2026-12-04). A panel the user never chose to open
-    /// or close is held open only when it showed.
+    /// session has nothing to list yet (owner, 2026-12-04). Held open only when it was laid out
+    /// (a tab never drawn has no panel to keep); the tab shown is left to the first-useful-tab rule.
     pub(super) fn keep_side(&mut self) {
-        if !self.side_hidden {
+        if !self.side_hidden && self.layout.side.w > 0.0 {
             self.side_choice = Some(true);
-            self.side_picked = true;
         }
     }
 

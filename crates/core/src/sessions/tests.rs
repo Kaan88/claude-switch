@@ -387,3 +387,19 @@ fn the_sessions_agent_is_its_last_agent_setting_record() {
     let odd = transcript(&dir.0, "c", &[user("hi"), setting("two words")]);
     assert_eq!(agent_setting(&odd), None);
 }
+
+/// Review: in a transcript larger than the windows read for titles, an old record at the head
+/// does not win over a later one in the middle; the scan goes back from the end.
+#[test]
+fn the_newest_agent_setting_wins_in_a_large_transcript() {
+    let dir = TempDir::new("agent-setting-large");
+    let setting = |name: &str| json!({"type":"agent-setting","agentSetting":name,"sessionId":"s"}).to_string();
+    let filler: Vec<String> = (0..4000).map(|i| assistant(&format!("{i} {}", "x".repeat(200)))).collect();
+    let mut lines = vec![setting("old")];
+    lines.extend(filler.iter().cloned());
+    lines.push(setting("new"));
+    lines.extend(filler.iter().cloned());
+    let file = transcript(&dir.0, "big", &lines);
+    assert!(std::fs::metadata(&file).unwrap().len() > 3 * CHUNK);
+    assert_eq!(agent_setting(&file).as_deref(), Some("new"));
+}

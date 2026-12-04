@@ -624,9 +624,10 @@ impl AppState {
         // on top of it was unwanted (owner, 2026-12-04).
         let automatic = job.pending_auto.is_some() || job.auto_basis.is_some();
         let behind = self.tabs.active != Some(tab);
-        let blocker = crate::view::chat::visible_blocker(given)
-            .filter(|_| automatic && behind)
-            .or_else(|| crate::view::chat::rest_blocker(given).filter(|_| automatic));
+        let blocker = crate::view::chat::visible_blocker(given).filter(|_| automatic && behind).or_else(|| {
+            // Counted against the session's retries: a tab that never comes to rest asks in the end.
+            crate::view::chat::rest_blocker(given).filter(|_| automatic && self.auto_count_try(tab, &job.from_session))
+        });
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
             None => self.auto_ask_again(tab, &job.from_session),

@@ -272,31 +272,13 @@ fn resolve_agent(
     let own = claude_switch_core::sessions::agent_setting(&session.file);
     let Ok(target) = claude_switch_core::account(config, account) else { return (explicit.map(str::to_owned), None) };
     let found = || crate::compact_dialog::agents::discover(roots, target, &session.cwd, || false);
-    pick_agent(explicit, own.as_deref(), config.compact.default_agent.as_deref(), found, &target.name)
-}
-
-/// [`resolve_agent`]'s choice, `found` read only when a name must be checked.
-fn pick_agent(
-    explicit: Option<&str>,
-    own: Option<&str>,
-    default: Option<&str>,
-    found: impl FnOnce() -> Vec<crate::compact_dialog::agents::Agent>,
-    account: &str,
-) -> (Option<String>, Option<String>) {
-    use crate::compact_dialog::agents::{checked_default, checked_session_agent};
-    if let Some(name) = explicit {
-        return (Some(name.to_owned()), None);
-    }
-    type Check = fn(&str, &[crate::compact_dialog::agents::Agent], &str) -> Result<(), String>;
-    let (name, checked): (&str, Check) = match (own, default) {
-        (Some(own), _) => (own, checked_session_agent),
-        (None, Some(default)) => (default, checked_default),
-        (None, None) => return (None, None),
-    };
-    match checked(name, &found(), account) {
-        Ok(()) => (Some(name.to_owned()), None),
-        Err(notice) => (None, Some(notice)),
-    }
+    crate::compact_dialog::agents::pick(
+        explicit,
+        own.as_deref(),
+        config.compact.default_agent.as_deref(),
+        found,
+        &target.name,
+    )
 }
 
 fn print(roots: &Roots, id: &str, text: &str, save: bool, mut out: impl Write) -> Result<(), String> {
@@ -702,7 +684,8 @@ mod tests {
                 names.iter().map(|n| Agent { name: (*n).to_owned(), description: String::new() }).collect();
             move || names
         };
-        let pick = |explicit, own, default, found| pick_agent(explicit, own, default, found, "Work");
+        let pick =
+            |explicit, own, default, found| crate::compact_dialog::agents::pick(explicit, own, default, found, "Work");
         assert_eq!(pick(None, Some("rev"), Some("set"), has(&["rev", "set"])), (Some("rev".into()), None));
         let (agent, notice) = pick(None, Some("rev"), Some("set"), has(&["set"]));
         assert_eq!(agent, None);

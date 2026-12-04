@@ -506,3 +506,18 @@ fn the_json_box_is_offered_for_a_new_tab_only_and_starts_off() {
     let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
     assert!(!dialog.json_offered && !dialog.json_wanted());
 }
+
+/// Review: Open checks again where the handover continues; a ticked box shown for a new tab is
+/// not dropped silently (here the stale in-place flag is cleared, as no tab runs the session).
+#[test]
+fn open_judges_in_place_again_before_using_the_json_box() {
+    use claude_switch_core::config::ChatEngine;
+    let mut st = app();
+    st.config.chat.engine = Some(ChatEngine::Terminal);
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    dialog.apply(&mut st, Ok(Update::Preview("handover".into())));
+    dialog.in_place = true;
+    dialog.json = true;
+    assert!(dialog.open(&mut st, Instant::now()).is_ok());
+    assert!(!dialog.in_place, "judged again at Open");
+}

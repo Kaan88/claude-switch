@@ -1297,7 +1297,11 @@ the agent the session ran as: Claude Code records `--agent` in the transcript as
 record (last one wins), and that name is preselected before the Settings default and checked the
 same way. Where the target account and folder lack it, the new chat starts as plain Claude and the
 dialog (or the command's notice) says so; the dialog's line under the choices also says that In
-OpenCode starts without it and that continuing in place keeps it with the process. JSON tabs pass
+OpenCode starts without it and that continuing in place keeps it with the process. An agent that discovery cannot see (a built-in or managed one, or one
+defined only by `--agents` JSON) is dropped the same way, with the notice. The record is looked
+for backwards from the transcript's end (at most 64 MiB), so a later change wins over an older one.
+An automatic rollover into a new tab picks the agent the same way. A stop because a JSON tab was
+not at rest counts against the rollover's retries, after which it asks. JSON tabs pass
 `--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
 box) is New session's: shown only while Settings › Chat talks to Claude Code through the terminal,
 off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
