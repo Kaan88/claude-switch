@@ -977,8 +977,8 @@ as the second account, Windows Terminal, the desktop hand-over.
 - **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
   limit, the session (and a running goal) should be able to carry on by itself once the limit
   resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
-  "resume at reset" offer) and say what is missing; confirm with the owner which limit is meant if
-  it is not the usage limit.
+  "resume at reset" offer) and say what is missing. The owner confirmed (2026-12-04) that the
+  usage limit is meant.
 - **A stopped automatic handover also pops up the manual handover dialog** (owner's screenshot,
   2026-12-04): the card read "Handover stopped · Received the agent's rollover note · Prepared the
   summary · ! Waiting to save the handover · Stopped because Claude Code was not at rest (a turn, a
