@@ -697,7 +697,6 @@ impl Rows<'_> {
             )))
         } else {
             let mono = matches!(kind, BodyKind::Mono | BodyKind::Shell | BodyKind::Diff);
-            let literal = matches!(kind, BodyKind::Shell | BodyKind::Diff);
             if kind == BodyKind::Diff {
                 // Wrapped at the column (a long word or URL breaks anywhere), and spaced as rows.
                 let layout = TextLayout::spaced(raw, self.pal, self.scale, width, 12.0, DIFF_SPACING);
@@ -710,7 +709,9 @@ impl Rows<'_> {
                 self.scale,
                 width,
                 if mono { 12.0 } else { size },
-                if literal { None } else { Some(files.unwrap_or(&empty)) },
+                // A command's text and result link what resolved for its row (its folders) and
+                // web addresses, as other rows do.
+                Some(files.unwrap_or(&empty)),
                 mono,
             )))
         };

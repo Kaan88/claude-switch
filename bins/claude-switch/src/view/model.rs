@@ -900,8 +900,20 @@ fn named_paths(item: &Item) -> Vec<String> {
         ItemKind::Prompt { text, .. } | ItemKind::Notice { text, .. } => {
             links::detect(text).into_iter().map(|(_, name)| name).collect()
         }
-        ItemKind::Tool { file_path: Some(path), .. } => vec![path.clone()],
-        _ => Vec::new(),
+        ItemKind::Tool { file_path, summary, card, .. } => {
+            // A tool row links its file, and the folders its command and result name.
+            let mut names: Vec<String> = file_path.iter().cloned().collect();
+            let mut folders = |text: &str| {
+                names.extend(links::detect(text).into_iter().map(|(_, n)| n).filter(|n| links::folder_shaped(n)));
+            };
+            folders(summary);
+            if let Some(claude_switch_core::transcript::ToolCard::Shell { command, result }) = card {
+                folders(command);
+                result.iter().take(200).for_each(|line| folders(line));
+            }
+            names.dedup();
+            names
+        }
     }
 }
 
@@ -1219,6 +1231,33 @@ mod tests {
     use super::*;
     use claude_switch_core::transcript::ToolState;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn a_tool_row_names_its_file_and_the_folders_its_command_and_result_print() {
+        use claude_switch_core::transcript::ToolCard;
+        let item = Item {
+            timestamp: None,
+            kind: ItemKind::Tool {
+                id: "t".into(),
+                name: "Bash".into(),
+                summary: r#"ls "C:\shots\out\""#.into(),
+                file_path: None,
+                state: ToolState::Ok,
+                duration_ms: None,
+                pictures: Vec::new(),
+                subagent: None,
+                card: Some(ToolCard::Shell {
+                    command: r#"ls "C:\shots\out\""#.into(),
+                    result: vec![r"Saved to C:/shots/out/a.png and C:\shots\other\".into()],
+                }),
+                denial: None,
+            },
+        };
+        let names = named_paths(&item);
+        assert!(names.contains(&r"C:\shots\out\".to_owned()), "{names:?}");
+        assert!(names.contains(&r"C:\shots\other\".to_owned()), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("a.png")), "a file in a result is not a folder: {names:?}");
+    }
 
     #[test]
     fn the_agents_badge_drops_when_the_transcript_reports_the_last_mcp_task_or_workflow_ended() {

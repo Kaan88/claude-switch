@@ -199,6 +199,12 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Folder paths in Chat are links** (done 2026-12-04 on `s-chat`): a folder written quoted, with a
+  trailing separator, as `\\?\` or with forward slashes links when it exists on a local fixed volume
+  (anywhere when absolute; in the session folder when relative and ending in a separator), in
+  messages, answers and tool rows (summary, command, result); a click opens it in Explorer,
+  Ctrl+click shows it in its parent. Decided: opening a folder starts nothing, so it is not held to
+  the session folder as files are. A command's text now also links web addresses. Not seen on screen.
 - **A question card shows whole descriptions and keeps its size** (done 2026-12-04 on `s-chat`):
   a choice's description is wrapped under it at its list's width (beside a preview or not, in JSON
   and terminal tabs; a short window still drops descriptions first), and a question's card keeps
@@ -1086,11 +1092,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
   whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
   summary is saved and still covers the session) rather than asking.
-- **Folder paths in Chat should be clickable** (owner, 2026-12-04): a path printed in the
-  conversation, e.g. `"C:\Users\kaank\Desktop\screenshot-tool\mockups\out\"` (quoted, ending in a
-  backslash), is not a link. Make Windows paths to folders clickable like file links (open the
-  folder in Explorer; Ctrl+click as for files), including quoted ones, ones with a trailing
-  backslash, `\\?\` and forward-slash forms, in messages and tool rows. Only paths that exist.
 - **A manual handover must keep the same agent** (owner, 2026-12-04): a handover started by hand
   (the Compact and open dialog, `/switch-compact`, `compact --open`) must continue with the agent
   the session ran as (`--agent`), as an in-place handover keeps it by keeping the process. Check
